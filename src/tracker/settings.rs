@@ -164,6 +164,7 @@ impl Slot {
                 host: host.to_owned(),
                 project,
                 open_runs: Vec::new(),
+                accepted_reopens: BTreeMap::new(),
                 hide_plan_details,
                 new_issues: NewIssues::default(),
             },
@@ -211,7 +212,12 @@ impl OpenRuns {
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    pub(super) fn load(&self, expected: &TrackerConfig) -> Result<Vec<u64>> {
+    /// `expected`'s repository's [`TrackerConfig::open_runs`] and
+    /// [`TrackerConfig::accepted_reopens`].
+    pub(super) fn load(
+        &self,
+        expected: &TrackerConfig,
+    ) -> Result<(Vec<u64>, BTreeMap<u64, String>)> {
         let found = match self {
             Self::Linked(path) => {
                 TrackerConfig::load(path)?.filter(|config| config.same_repo(expected))
@@ -220,20 +226,29 @@ impl OpenRuns {
                 .into_iter()
                 .find(|config| config.same_repo(expected)),
         };
-        Ok(found.map(|config| config.open_runs).unwrap_or_default())
+        Ok(found
+            .map(|config| (config.open_runs, config.accepted_reopens))
+            .unwrap_or_default())
     }
 
+    /// Saves what `update` makes of what [`Self::load`] answers, if it says it changed it. The
+    /// reopens of the run issues it removed go too.
     pub(super) fn update(
         &self,
         expected: &TrackerConfig,
-        update: impl FnOnce(&mut Vec<u64>) -> bool,
+        update: impl FnOnce(&mut Vec<u64>, &mut BTreeMap<u64, String>) -> bool,
     ) -> Result<()> {
+        let update = |numbers: &mut Vec<u64>, reopens: &mut BTreeMap<u64, String>| {
+            let changed = update(numbers, reopens);
+            reopens.retain(|number, _| numbers.contains(number));
+            changed
+        };
         match self {
             Self::Linked(path) => {
                 let _lock = FileLock::acquire(path)?;
                 if let Some(mut config) =
                     TrackerConfig::load(path)?.filter(|config| config.same_repo(expected))
-                    && update(&mut config.open_runs)
+                    && update(&mut config.open_runs, &mut config.accepted_reopens)
                 {
                     config.save(path)?;
                 }
@@ -242,21 +257,23 @@ impl OpenRuns {
                 let _lock = FileLock::acquire(path)?;
                 let mut configs = Self::load_other(path)?;
                 if let Some(index) = configs.iter().position(|config| config.same_repo(expected)) {
-                    if !update(&mut configs[index].open_runs) {
+                    let config = &mut configs[index];
+                    if !update(&mut config.open_runs, &mut config.accepted_reopens) {
                         return Ok(());
                     }
                     if configs[index].open_runs.is_empty() {
                         configs.remove(index);
                     }
                 } else {
-                    let mut open_runs = Vec::new();
-                    if !update(&mut open_runs) || open_runs.is_empty() {
+                    let (mut open_runs, mut accepted_reopens) = Default::default();
+                    if !update(&mut open_runs, &mut accepted_reopens) || open_runs.is_empty() {
                         return Ok(());
                     }
                     configs.push(TrackerConfig {
                         repo: expected.repo.clone(),
                         host: expected.host.clone(),
                         open_runs,
+                        accepted_reopens,
                         project: None,
                         hide_plan_details: false,
                         new_issues: NewIssues::default(),
@@ -282,6 +299,11 @@ pub struct TrackerConfig {
     /// all their sub-issues are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_runs: Vec<u64>,
+    /// The event that last reopened each of `open_runs` before it was kept there, such as the
+    /// run reopening it as it started: one reopened after that is a person's again, and stays
+    /// open.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accepted_reopens: BTreeMap<u64, String>,
     /// Keeps the steps' instructions and the plan's text out of a run's plan record on
     /// GitHub (`proofkin tracker link … --plan-details off`), leaving its table and
     /// statuses.
@@ -504,7 +526,7 @@ mod tests {
                 tracking
                     .finish(&RunRecord::new("boss", "id", text, &plan, &states, 0))
                     .await;
-                assert_eq!(store.load(&config).unwrap(), [1]);
+                assert_eq!(store.load(&config).unwrap().0, [1]);
                 assert!(!profile.tracker_path().exists());
             }
         }

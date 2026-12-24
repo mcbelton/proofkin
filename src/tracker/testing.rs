@@ -64,6 +64,8 @@ pub(super) struct FakeIssue {
     pub(super) open: bool,
     /// Why it was closed, as closeIssue's stateReason (none, if closed: completed).
     pub(super) reason: Option<String>,
+    /// How many times it was reopened, each an event of its own.
+    pub(super) reopens: u64,
     pub(super) body: String,
     pub(super) parent: Option<u64>,
     pub(super) parent_repo: Option<&'static str>,
@@ -260,6 +262,21 @@ impl Fake {
         }
     }
 
+    fn reopen_events(i: &FakeIssue) -> Value {
+        let last =
+            (i.reopens > 0).then(|| json!({ "id": format!("RE{}-{}", i.number, i.reopens) }));
+        json!({ "nodes": last.into_iter().collect::<Vec<_>>() })
+    }
+
+    /// Someone reopens issue `n`.
+    pub(super) fn reopen(&self, n: u64) {
+        let mut issues = self.issues.lock().unwrap();
+        let issue = issues.get_mut(&n).unwrap();
+        issue.open = true;
+        issue.reason = Some("REOPENED".into());
+        issue.reopens += 1;
+    }
+
     fn issue_json(&self, n: u64) -> Value {
         let issues = self.issues.lock().unwrap();
         let Some(i) = issues.get(&n) else {
@@ -286,6 +303,7 @@ impl Fake {
             node
         };
         let mut v = node(i);
+        v["timelineItems"] = Fake::reopen_events(i);
         v["parent"] = i
             .parent
             .map(|p| json!({ "number": p, "repository": { "nameWithOwner": i.parent_repo } }))
@@ -548,13 +566,14 @@ impl Fake {
                 let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
                 issue.open = true;
                 issue.reason = Some("REOPENED".into());
-                json!({ "clientMutationId": null })
+                issue.reopens += 1;
+                json!({ "issue": { "id": s("issueId"), "timelineItems": Fake::reopen_events(issue) } })
             }
             "updateIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("id"))).unwrap();
                 issue.title = s("title");
                 issue.body = s("body");
-                json!({ "clientMutationId": null })
+                json!({ "issue": { "id": s("id"), "timelineItems": Fake::reopen_events(issue) } })
             }
             "createLabel" if self.label_fails => {
                 json!({ "__error": "Resource not accessible by integration" })
@@ -1042,6 +1061,7 @@ pub(super) fn config() -> TrackerConfig {
             number: 4,
         }),
         open_runs: Vec::new(),
+        accepted_reopens: Default::default(),
         hide_plan_details: false,
         new_issues: NewIssues::default(),
     }

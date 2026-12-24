@@ -10,7 +10,8 @@ impl Tracker {
     /// Closes the run issues left open whose sub-issues are all closed now (see
     /// [`TrackerConfig::open_runs`]); returns those it closed. Keeps the rest in
     /// `config.open_runs` (the caller saves it), with those a run in this process still works
-    /// on (see [`WorkingIssues`]), but not those closed already, nor an issue
+    /// on (see [`WorkingIssues`]), but not those closed already or reopened since they were kept
+    /// there (see [`TrackerConfig::accepted_reopens`]), nor an issue
     /// a person named (see [`made_by_a_run`]) that an earlier version kept there: a run
     /// never closes one.
     pub async fn settle(&mut self) -> Result<Vec<u64>> {
@@ -42,7 +43,8 @@ impl Tracker {
                 open.push(n);
                 continue;
             };
-            if !issue.open || issue.reopened || !made_by_a_run(issue) {
+            let accepted = self.config.accepted_reopens.get(&n);
+            if !issue.open || issue.reopened_since(accepted) || !made_by_a_run(issue) {
                 continue;
             }
             // A run still works on it: it closes when that run ends.
@@ -282,7 +284,7 @@ async fn settle_saved(
     closed.extend(tracker.settle_except(&retried).await?);
     if tracker.config.open_runs != before {
         // Only remove issues this settle disposed of, keeping concurrent changes.
-        store.update(&tracker.config, |now| {
+        store.update(&tracker.config, |now, _| {
             let count = now.len();
             now.retain(|num| !before.contains(num) || tracker.config.open_runs.contains(num));
             now.len() != count
@@ -458,6 +460,7 @@ async fn other_runs(
             let (source, mut config) =
                 Slot::for_repo(profile, &saved.repo, &saved.host, Slot::Main)?;
             config.open_runs = saved.open_runs;
+            config.accepted_reopens = saved.accepted_reopens;
             let mut tracker = config.connect(profile).await?;
             if let Some(retries) = retries {
                 // Runs from before the repository was linked still wait in this store.
@@ -482,9 +485,13 @@ async fn other_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Fake, FakeIssue, config, done, evidence};
-    use crate::tracker::tracking::start_with;
+    use crate::tracker::testing::{Fake, FakeIssue, config, done, evidence, running};
+    use crate::tracker::tracking::{start_with, take_up_with};
     use std::sync::Mutex;
+
+    const MERGED: &str = "claim: C-1 It works\n\
+         work @worker:app verify=test claims=C-1 Make it\n\
+         ship after work pr @worker:app";
 
     async fn merged_run(
         profile: &Profile,
@@ -492,10 +499,7 @@ mod tests {
         before_finish: impl FnOnce(&mut Run),
     ) -> TrackedRun {
         config().save(&profile.tracker_path()).unwrap();
-        let text = "claim: C-1 It works\n\
-                    work @worker:app verify=test claims=C-1 Make it\n\
-                    ship after work pr @worker:app";
-        let plan = Plan::parse(text).unwrap();
+        let plan = Plan::parse(MERGED).unwrap();
         let mut run = Run::begin(
             Tracker::connect(fake.clone(), config()).await.unwrap(),
             &plan,
@@ -507,7 +511,12 @@ mod tests {
         .await
         .unwrap();
         before_finish(&mut run);
-        let tracking = tracking::follow(run, &plan);
+        end_merged(profile, tracking::follow(run, &plan), MERGED).await
+    }
+
+    /// Ends run `r1` of plan `text`, passed with its pull request merged, and saves it.
+    async fn end_merged(profile: &Profile, tracking: tracking::Tracking, text: &str) -> TrackedRun {
+        let plan = Plan::parse(text).unwrap();
         let mut ship = done("worker", None);
         if let StepState::Done { output, .. } = &mut ship {
             *output = "Pull request #9 was merged: https://github.com/acme/app/pull/9".into();
@@ -771,6 +780,219 @@ mod tests {
             Ok(true)
         })
         .unwrap();
+    }
+
+    /// A later run took the step's issue over and failed: its work isn't done.
+    #[tokio::test]
+    async fn settle_leaves_a_step_issue_a_later_run_took_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let fake = Fake::with(&[]);
+        merged_run(&profile, &fake, |_| {
+            *fake.fail_closes.lock().unwrap() = vec![2, 1]
+        })
+        .await;
+        let plan = Plan::parse("track: #1\nwork @worker:app Make it again").unwrap();
+        let later = start_with(fake.clone(), config(), &plan, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(later.tracked.steps["work"].number, 2);
+        let feed = Mutex::default();
+        let waiting = pass(&profile, &fake, &feed).await;
+        assert!(fake.open(2) && !waiting.pending_closes.contains_key("I2"));
+        later.stop().await;
+        let saved = pass(&profile, &fake, &feed).await;
+        assert!(fake.open(2) && fake.open(1));
+        assert!(!saved.pending_closes.contains_key("I2"), "{saved:?}");
+        let why = "acme/app#2: left open because it no longer names this run";
+        assert!(saved.close_problems.iter().any(|p| p.contains(why)));
+        let feed = feed.lock().unwrap();
+        assert_eq!(feed.iter().filter(|s| s.contains(why)).count(), 1);
+    }
+
+    /// Resuming a run leaves its step issues' text as it was, so it may name a run resumed
+    /// some runs ago.
+    #[tokio::test]
+    async fn settle_closes_a_step_issue_that_names_a_run_resumed_before() {
+        for (resumes, closes) in [(Some("r0b"), true), (None, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(dir.path(), "boss").unwrap();
+            let fake = Fake::with(&[]);
+            merged_run(&profile, &fake, |_| {
+                fake.fail_closes.lock().unwrap().push(2);
+            })
+            .await;
+            {
+                let mut issues = fake.issues.lock().unwrap();
+                let body = &mut issues.get_mut(&2).unwrap().body;
+                assert!(body.contains("run `r1`"), "{body}");
+                *body = body.replace("run `r1`", "run `r0a`");
+            }
+            let runs = profile.runs_dir();
+            let mut between = RunRecord::load(&runs, "r1").unwrap();
+            between.id = "r0b".into();
+            between.resumes = Some("r0a".into());
+            between.tracked = None;
+            between.save(&runs).unwrap();
+            RunRecord::update_saved(&runs, "r1", |record| {
+                record.resumes = resumes.map(str::to_owned);
+                Ok(true)
+            })
+            .unwrap();
+            let saved = pass(&profile, &fake, &Mutex::default()).await;
+            assert_eq!(!fake.open(2), closes, "{saved:?}");
+            assert!(!saved.pending_closes.contains_key("I2"), "{saved:?}");
+        }
+    }
+
+    /// A resumed run reopens its closed issues itself, which GitHub goes on saying: only a
+    /// reopen after that is a person's.
+    #[tokio::test]
+    async fn settle_retries_closing_issues_the_run_itself_reopened() {
+        for person in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(dir.path(), "boss").unwrap();
+            config().save(&profile.tracker_path()).unwrap();
+            let fake = Fake::with(&[]);
+            let plan = Plan::parse(MERGED).unwrap();
+            let stopped = start_with(fake.clone(), config(), &plan, "r0", "boss", None)
+                .await
+                .unwrap();
+            let tracked = stopped.tracked.clone();
+            stopped.stop().await;
+            for n in [1, 2] {
+                fake.issues.lock().unwrap().get_mut(&n).unwrap().open = false;
+            }
+            let resumed = take_up_with(
+                fake.clone(),
+                config(),
+                &plan,
+                "r1",
+                "boss",
+                Some(OpenRuns::Linked(profile.tracker_path())),
+                &tracked,
+                &PlanInfo {
+                    resumes: Some(Resumed {
+                        run: "r0".into(),
+                        ..Resumed::default()
+                    }),
+                    ..PlanInfo::default()
+                },
+            )
+            .await
+            .unwrap();
+            resumed.update("work", &running("worker"));
+            fake.fail_closes.lock().unwrap().push(2);
+            let ended = end_merged(&profile, resumed, MERGED).await;
+            assert_eq!(fake.calls("reopenIssue").len(), 2);
+            assert_eq!(ended.pending_closes.len(), 2, "{ended:?}");
+            RunRecord::update_saved(&profile.runs_dir(), "r1", |record| {
+                record.resumes = Some("r0".into());
+                Ok(true)
+            })
+            .unwrap();
+            if person {
+                fake.reopen(1);
+                fake.reopen(2);
+            }
+            let saved = pass(&profile, &fake, &Mutex::default()).await;
+            assert!(saved.pending_closes.is_empty(), "{saved:?}");
+            assert_eq!((fake.open(1), fake.open(2)), (person, person), "{saved:?}");
+            let said = saved
+                .close_problems
+                .iter()
+                .filter(|p| p.contains("reopened"));
+            assert_eq!(said.count(), if person { 2 } else { 0 }, "{saved:?}");
+        }
+    }
+
+    /// A step issue someone had reopened before the run took it over is the run's to close.
+    #[tokio::test]
+    async fn settle_retries_closing_an_issue_reopened_before_the_run_took_it_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        config().save(&profile.tracker_path()).unwrap();
+        let fake = Fake::with(&[
+            FakeIssue {
+                number: 10,
+                open: true,
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 11,
+                body: format!("Earlier run\n{}", step_marker("work")),
+                parent: Some(10),
+                ..FakeIssue::default()
+            },
+        ]);
+        fake.reopen(11);
+        fake.fail_closes.lock().unwrap().push(11);
+        let text = format!("track: #10\n{MERGED}");
+        let plan = Plan::parse(&text).unwrap();
+        let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let ended = end_merged(&profile, tracking, &text).await;
+        assert!(ended.pending_closes.contains_key("I11"), "{ended:?}");
+        let saved = pass(&profile, &fake, &Mutex::default()).await;
+        assert!(
+            !fake.open(11) && saved.pending_closes.is_empty(),
+            "{saved:?}"
+        );
+    }
+
+    /// The same for a run without a pull request, whose issue only waits among the open runs.
+    #[tokio::test]
+    async fn a_waiting_run_issue_the_run_reopened_settles_unless_a_person_reopens_it() {
+        for person in [false, true] {
+            let fake = Fake::with(&[
+                FakeIssue {
+                    number: 10,
+                    body: format!("An earlier run's issue.\n\n{RUN_MARKER}r0 -->\n"),
+                    ..FakeIssue::default()
+                },
+                FakeIssue {
+                    number: 13,
+                    open: true,
+                    body: "Another part".into(),
+                    parent: Some(10),
+                    ..FakeIssue::default()
+                },
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tracker.json");
+            config().save(&path).unwrap();
+            let store = OpenRuns::Linked(path.clone());
+            let text = "track: #10\nnotes @worker Write the release notes";
+            let plan = Plan::parse(text).unwrap();
+            let store_of_run = Some(store.clone());
+            let tracking = start_with(fake.clone(), config(), &plan, "r4", "boss", store_of_run)
+                .await
+                .unwrap();
+            assert!(fake.open(10));
+            tracking.update("notes", &done("worker", None));
+            let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+            let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            record.id = "r4".into();
+            tracking.finish(&record).await;
+            let settle = || async {
+                let config = TrackerConfig::load(&path).unwrap().unwrap();
+                let mut tracker = Tracker::connect(fake.clone(), config).await.unwrap();
+                let closed = settle_tracker(&store, &mut tracker).await.unwrap();
+                (closed, TrackerConfig::load(&path).unwrap().unwrap())
+            };
+            let (closed, waiting) = settle().await;
+            assert!(closed.is_empty());
+            assert_eq!(waiting.open_runs, [10]);
+            fake.issues.lock().unwrap().get_mut(&13).unwrap().open = false;
+            if person {
+                fake.reopen(10);
+            }
+            let (closed, left) = settle().await;
+            assert_eq!(closed, if person { vec![] } else { vec![10] });
+            assert_eq!(fake.open(10), person);
+            assert!(left.open_runs.is_empty() && left.accepted_reopens.is_empty());
+        }
     }
 
     #[tokio::test]

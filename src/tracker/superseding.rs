@@ -173,6 +173,8 @@ pub struct ClosedSteps {
     pub issues: Vec<IssueRef>,
     pub(super) ids: Vec<String>,
     pub run_issue: Option<u64>,
+    /// The event that last reopened that issue before it was superseded, if one did.
+    pub run_issue_reopen: Option<String>,
     /// What went wrong closing some of them.
     pub problems: Vec<String>,
 }
@@ -790,11 +792,12 @@ pub async fn close_superseded(
         ));
         closing.push(issue);
     }
+    let to_settle = run_issue
+        .as_ref()
+        .filter(|i| run.whole() && i.open && made_by_a_run(i));
     let mut closed = ClosedSteps {
-        run_issue: run_issue
-            .as_ref()
-            .filter(|i| run.whole() && i.open && made_by_a_run(i))
-            .map(|i| i.number),
+        run_issue: to_settle.map(|i| i.number),
+        run_issue_reopen: to_settle.and_then(|i| i.last_reopen.clone()),
         ..ClosedSteps::default()
     };
     if comments.is_empty() {
@@ -851,27 +854,42 @@ pub async fn close_superseded(
 }
 
 /// Keeps run issue `number` among the open run issues of `config`'s repository in `store`, which
-/// close once all their sub-issues are (see [`settle_tracker`]).
-pub(super) fn keep_to_settle(store: &OpenRuns, config: &TrackerConfig, number: u64) -> Result<()> {
-    store.update(config, |numbers| {
-        if numbers.contains(&number) {
-            false
-        } else {
+/// close once all their sub-issues are (see [`settle_tracker`]), unless a person reopens them
+/// after `reopen`, the event that last reopened the issue before.
+pub(super) fn keep_to_settle(
+    store: &OpenRuns,
+    config: &TrackerConfig,
+    number: u64,
+    reopen: Option<String>,
+) -> Result<()> {
+    store.update(config, |numbers, reopens| {
+        let new = !numbers.contains(&number);
+        if new {
             numbers.push(number);
-            true
         }
+        let accepted = reopen.is_some() && reopens.get(&number) != reopen.as_ref();
+        reopens.extend(reopen.map(|event| (number, event)));
+        new || accepted
     })
 }
 
 /// Settles the issue `number` of a run `close_superseded` closed the step issues of, in
 /// `tracker`'s repository (see [`ClosedSteps::run_issue`]): closed now if all its sub-issues are,
-/// else kept among the profile's open run issues, settled later (see [`settle`]).
-pub async fn settle_superseded(profile: &Profile, tracker: &Tracker, number: u64) -> Result<()> {
+/// else kept among the profile's open run issues, settled later (see [`settle`]). `reopen` is
+/// its [`ClosedSteps::run_issue_reopen`].
+pub async fn settle_superseded(
+    profile: &Profile,
+    tracker: &Tracker,
+    number: u64,
+    reopen: Option<String>,
+) -> Result<()> {
     let config = &tracker.config;
     let (store, _) = Slot::for_repo(profile, &config.repo, &config.host, Slot::Main)?;
-    keep_to_settle(&store, config, number)?;
+    keep_to_settle(&store, config, number, reopen)?;
+    let (_, reopens) = store.load(config)?;
     let mut tracker = tracker.clone();
     tracker.config.open_runs = vec![number];
+    tracker.config.accepted_reopens = reopens;
     settle_tracker(&store, &mut tracker).await.map(|_| ())
 }
 
@@ -1563,7 +1581,7 @@ mod tests {
         let path = dir.path().join("tracker.json");
         repo.save(&path).unwrap();
         let store = OpenRuns::Linked(path.clone());
-        keep_to_settle(&store, &repo, 11).unwrap();
+        keep_to_settle(&store, &repo, 11, None).unwrap();
 
         let mut tracker = Tracker::connect(fake.clone(), repo.clone()).await.unwrap();
         tracker.config.open_runs = vec![11];

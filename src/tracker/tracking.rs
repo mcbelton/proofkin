@@ -121,6 +121,13 @@ impl Tracking {
         self.kept.set_keep(Box::new(keep));
     }
 
+    /// Lets the run's issues go without ending it on them, as when its agent stops.
+    #[cfg(test)]
+    pub(super) async fn stop(self) {
+        drop(self.tx);
+        self.task.await.unwrap();
+    }
+
     /// Ends the run on its issues (waiting for the updates before it) and returns
     /// where it is tracked, with every problem.
     pub async fn finish(self, run: &RunRecord) -> TrackedRun {
@@ -578,7 +585,7 @@ pub(super) async fn take_up_with(
     run.post_record(Wait::Paced).await;
     let mut ops = Vec::new();
     if !run.issue.open {
-        ops.push(op(
+        ops.push(issue_op(
             "reopenIssue",
             "ReopenIssueInput",
             json!({ "issueId": run.issue.id }),

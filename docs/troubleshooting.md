@@ -1538,7 +1538,9 @@ retries pending closes, even after a restart. The tracker checks the steps befor
 issue, even if the run issue is already closed. A GitHub 5xx leaves the close pending for
 another check. A closed issue or one someone reopened leaves the retry list, and so does one
 that no longer exists (deleted or transferred), is on another host, or whose number is now
-another issue's. After 7 days (`tracked.pending_since` says when each started), an issue
+another issue's. A reopen the run itself made, as when it resumes, doesn't count:
+`tracked.accepted_reopens` names it. A step issue a later run took over leaves the list too,
+as its text names that run. After 7 days (`tracked.pending_since` says when each started), an issue
 that still can't be closed leaves it too: close it by hand. The web UI logs retries in the
 feed, each problem once until it changes; the command prints them. The record keeps the
 original problem and the latest retry problem for each issue, even after it closes.

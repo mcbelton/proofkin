@@ -533,7 +533,9 @@ async fn clean_up_with(
                     cleaned.closed.extend(closed.issues);
                     cleaned.problems.extend(closed.problems);
                     if let (Some(number), Some(profile)) = (closed.run_issue, profile)
-                        && let Err(err) = settle_superseded(profile, tracker, number).await
+                        && let Err(err) =
+                            settle_superseded(profile, tracker, number, closed.run_issue_reopen)
+                                .await
                     {
                         cleaned.problems.push(format!(
                             "closing run issue {}#{number}: {err:#}",

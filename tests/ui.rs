@@ -15158,6 +15158,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         host: "github.com".into(),
         project: None,
         open_runs: Vec::new(),
+        accepted_reopens: Default::default(),
         hide_plan_details: false,
         new_issues: Default::default(),
     }
@@ -16010,6 +16011,7 @@ impl TrackerFixture {
                 host: "github.com".into(),
                 project: None,
                 open_runs: vec![number],
+                accepted_reopens: Default::default(),
                 hide_plan_details: false,
                 new_issues: Default::default(),
             }

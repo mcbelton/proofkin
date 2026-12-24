@@ -389,6 +389,9 @@ struct Issue {
     /// Closed as completed, not as not planned or a duplicate (#2975).
     completed: bool,
     reopened: bool,
+    /// The event that last reopened it, while it counts as reopened (sub-issues are read
+    /// without it).
+    last_reopen: Option<String>,
     body: String,
     parent: Option<u64>,
     parent_repo: Option<String>,
@@ -400,6 +403,14 @@ struct Issue {
     summary: (u64, u64),
     /// Its labels' names (the sub-issues of an issue are read without them).
     labels: Vec<String>,
+}
+
+impl Issue {
+    /// Whether someone reopened it after the reopen `accepted` (an event's ID). GitHub keeps
+    /// saying an issue was reopened, even when the run did it before working on it.
+    fn reopened_since(&self, accepted: Option<&String>) -> bool {
+        self.reopened && (self.last_reopen.is_none() || self.last_reopen.as_ref() != accepted)
+    }
 }
 
 /// What a plan draft reads from GitHub about its issue.
@@ -473,6 +484,20 @@ fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
         input,
         select: "clientMutationId",
     }
+}
+
+/// [`op`], answering with the issue's last reopen (see [`Run::note_reopen`]).
+fn issue_op(field: &'static str, input_type: &'static str, input: Value) -> Op {
+    Op {
+        select: "issue { id timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { id } } } }",
+        ..op(field, input_type, input)
+    }
+}
+
+/// The event that last reopened issue `v`, if it was read with it.
+fn last_reopen(v: &Value) -> Option<String> {
+    let id = v.pointer("/timelineItems/nodes/0/id")?.as_str()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// The comment `body` on issue `subject` (its id) that a run's tracking posts, marked as its
@@ -788,6 +813,10 @@ pub struct TrackedRun {
     /// stop after a time however often the agent restarts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_since: BTreeMap<String, u64>,
+    /// The reopens the run accepted, by its issues' GitHub node IDs: the event that last
+    /// reopened each before the run worked on it. Any later one is a person's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accepted_reopens: BTreeMap<String, String>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -950,6 +979,8 @@ struct StepIssue {
     open: bool,
     /// Already reopened when we took it up, or reopened by this run.
     reopened: bool,
+    /// The event of that reopen.
+    last_reopen: Option<String>,
 }
 
 impl From<&Issue> for StepIssue {
@@ -962,6 +993,7 @@ impl From<&Issue> for StepIssue {
             item: i.item.clone(),
             open: i.open,
             reopened: i.reopened,
+            last_reopen: i.last_reopen.clone(),
         }
     }
 }
@@ -1379,6 +1411,7 @@ mod tests {
             open: true,
             completed: false,
             reopened: false,
+            last_reopen: None,
             body,
             parent: None,
             parent_repo: None,
@@ -1415,6 +1448,7 @@ mod tests {
             open: true,
             completed: false,
             reopened: false,
+            last_reopen: None,
             body: "GET /orders".into(),
             parent: None,
             parent_repo: None,

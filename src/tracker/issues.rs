@@ -168,7 +168,7 @@ impl Tracker {
 
     fn issue_fields(&self) -> String {
         let mut fields =
-            "id number title url state stateReason body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
+            "id number title url state stateReason timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { id } } } body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
                           subIssues(first: 100) { nodes { id number title url state stateReason body repository { nameWithOwner } } }"
                 .to_owned();
         if let Some(board) = &self.board {
@@ -194,6 +194,7 @@ impl Tracker {
         };
         let number = v.get("number")?.as_u64()?;
         let state = v.get("state")?.as_str()?;
+        let reopened = text(v, "stateReason") == "REOPENED";
         if !matches!(state, "OPEN" | "CLOSED") {
             return None;
         }
@@ -216,7 +217,8 @@ impl Tracker {
             url: text(v, "url"),
             open: state == "OPEN",
             completed: state == "CLOSED" && text(v, "stateReason") == "COMPLETED",
-            reopened: text(v, "stateReason") == "REOPENED",
+            reopened,
+            last_reopen: last_reopen(v).filter(|_| reopened),
             body: text(v, "body"),
             parent: v.pointer("/parent/number").and_then(Value::as_u64),
             parent_repo: v

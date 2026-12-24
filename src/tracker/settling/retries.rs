@@ -138,13 +138,7 @@ impl<'a> Retries<'a> {
             };
             let prefix = format!("Retry closing {label}: ");
             let result = self
-                .retry_issue(
-                    tracker,
-                    &node,
-                    &reference,
-                    is_parent.then_some(&run),
-                    &mut tracked,
-                )
+                .retry_issue(tracker, &node, &reference, &run, is_parent, &mut tracked)
                 .await;
             let pending_for = now.saturating_sub(tracked.pending_since[&node]);
             let result = match result {
@@ -230,7 +224,8 @@ impl<'a> Retries<'a> {
         tracker: &Tracker,
         node: &str,
         reference: &IssueRef,
-        parent: Option<&RunRecord>,
+        run: &RunRecord,
+        is_parent: bool,
         tracked: &mut TrackedRun,
     ) -> Result<Outcome> {
         // An error is for what a later check can fix; anything else stops the retries.
@@ -255,7 +250,7 @@ impl<'a> Retries<'a> {
         if issue.id != node || issue.number != n {
             return stop("left open: another issue has its number now");
         }
-        if let Some(run) = parent {
+        if is_parent {
             for sub in issue.subs.iter().filter(|s| s.open) {
                 let confirmed = tracked.completed.iter().flatten().any(|i| i.url == sub.url);
                 // A restart can lose a step's reference, and the first read of
@@ -290,16 +285,23 @@ impl<'a> Retries<'a> {
         if !issue.open {
             return stop("already closed, not as completed");
         }
-        if issue.reopened || tracked.completed.iter().flatten().any(|i| i == reference) {
+        if issue.reopened_since(tracked.accepted_reopens.get(node))
+            || tracked.completed.iter().flatten().any(|i| i == reference)
+        {
             return stop("left open because it was reopened");
         }
-        if parent.is_some() {
+        if is_parent {
             if !made_by_a_run(&issue) {
                 return stop("left open because it is not a run's own issue");
             }
             if issue.summary.0 < issue.summary.1 || issue.subs.iter().any(|s| s.open) {
                 bail!("the run still has open sub-issues");
             }
+        } else if !self.still_owns(run, tracked, &issue, reference)? {
+            return stop(
+                "left open because it no longer names this run and its step, as when a later run \
+                 takes it over",
+            );
         }
         if self.busy.has(reference) || tracker.in_use(&issue) {
             bail!("another run still works on it");
@@ -320,6 +322,50 @@ impl<'a> Retries<'a> {
             );
         }
         Ok(Outcome::Completed { just_closed: true })
+    }
+
+    /// Whether step issue `issue` is still `run`'s: its plan named it, or its text names the
+    /// step and the run or one it resumes, directly or not, as a resumed run leaves the text
+    /// as it was. Fails when one of those runs can't be read, so it can't tell.
+    fn still_owns(
+        &self,
+        run: &RunRecord,
+        tracked: &TrackedRun,
+        issue: &Issue,
+        reference: &IssueRef,
+    ) -> Result<bool> {
+        let known = |s: &&crate::runs::StepRecord| tracked.steps.get(&s.step.id) == Some(reference);
+        if run
+            .steps
+            .iter()
+            .filter(known)
+            .any(|s| s.step.issue.is_some())
+        {
+            return Ok(true);
+        }
+        // One found by its marker isn't among the known ones: any step may be its.
+        let found = !run.steps.iter().any(|s| known(&s));
+        let steps: Vec<&str> = run
+            .steps
+            .iter()
+            .filter(|s| found || known(s))
+            .map(|s| s.step.id.as_str())
+            .collect();
+        let mut seen = HashSet::new();
+        let mut next = Some(run.id.clone());
+        while let Some(id) = next.filter(|id| seen.insert(id.clone())) {
+            if steps.iter().any(|step| made_for_step(issue, &id, step)) {
+                return Ok(true);
+            }
+            next = if id == run.id {
+                run.resumes.clone()
+            } else {
+                RunRecord::load(&self.dir, &id)
+                    .with_context(|| format!("reading run {id}, which it resumes"))?
+                    .resumes
+            };
+        }
+        Ok(false)
     }
 }
 

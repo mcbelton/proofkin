@@ -46,8 +46,12 @@ impl Run {
         let results = self.tracker.run_ops_by(name, ops, wait).await;
         let mut held = Vec::new();
         for (i, result) in results.into_iter().enumerate() {
-            let Err(e) = result else {
-                continue;
+            let e = match result {
+                Ok(data) => {
+                    self.note_reopen(&data);
+                    continue;
+                }
+                Err(e) => e,
             };
             if e.is::<HeldBack>() {
                 held.extend(kept.get_mut(i).and_then(Option::take));
@@ -61,6 +65,23 @@ impl Run {
         if !held.is_empty() {
             self.late.ops.push((name.to_owned(), held, what.to_owned()));
         }
+    }
+
+    /// Keeps the reopen `data`, what GitHub answered a change (see [`issue_op`]), says of one
+    /// of the run's issues: the run did it, or took the issue over after it.
+    fn note_reopen(&mut self, data: &Value) {
+        let Some(issue) = data.get("issue") else {
+            return;
+        };
+        let (Some(id), Some(event)) = (issue["id"].as_str(), last_reopen(issue)) else {
+            return;
+        };
+        for known in std::iter::once(&mut self.issue).chain(self.steps.values_mut()) {
+            if known.id == id {
+                known.last_reopen = Some(event.clone());
+            }
+        }
+        self.kept.github(self);
     }
 
     pub(super) fn tracked(&self) -> TrackedRun {
@@ -83,6 +104,10 @@ impl Run {
             pending_closes: self.pending_closes.clone().unwrap_or_default(),
             // Dated once the run ends (see [`Tracking::finish`]).
             pending_since: BTreeMap::new(),
+            accepted_reopens: std::iter::once(&self.issue)
+                .chain(self.steps.values())
+                .filter_map(|i| Some((i.id.clone(), i.last_reopen.clone()?)))
+                .collect(),
         }
     }
 
@@ -111,6 +136,9 @@ impl Run {
         let results = self.tracker.run_ops(name, ops).await;
         let retry_at = tokio::time::Instant::now() + Duration::from_secs(1);
         for (i, result) in results.into_iter().enumerate() {
+            if let Ok(data) = &result {
+                self.note_reopen(data);
+            }
             let Some((_, issue)) = closing.next_if(|(at, _)| *at == i) else {
                 if let Err(e) = result {
                     let message = format!("{e:#}");
@@ -499,7 +527,7 @@ impl Run {
         let continues = first.filter(|n| *n != run_issue.number);
         let mut ops = Vec::new();
         if !run_issue.open {
-            ops.push(op(
+            ops.push(issue_op(
                 "reopenIssue",
                 "ReopenIssueInput",
                 json!({ "issueId": run_issue.id }),
@@ -786,7 +814,7 @@ impl Run {
                     return;
                 }
                 if !issue.open {
-                    ops.push(op(
+                    ops.push(issue_op(
                         "reopenIssue",
                         "ReopenIssueInput",
                         json!({ "issueId": issue.id }),
@@ -1102,10 +1130,10 @@ impl Run {
         }
         if let Some(store) = self.open_runs.clone() {
             if closes && open && !finished {
-                self.settle_later(self.issue.number);
+                self.settle_later(self.issue.number, self.issue.last_reopen.clone());
             }
-            let mut numbers = match store.load(&self.tracker.config) {
-                Ok(numbers) => numbers,
+            let (mut numbers, reopens) = match store.load(&self.tracker.config) {
+                Ok(found) => found,
                 Err(err) => {
                     self.problem(format!("reading open run issues: {err:#}"));
                     return;
@@ -1115,6 +1143,7 @@ impl Run {
             if !numbers.is_empty() {
                 let mut tracker = self.tracker.clone();
                 tracker.config.open_runs = numbers;
+                tracker.config.accepted_reopens = reopens;
                 if let Err(err) = settle_tracker(&store, &mut tracker).await {
                     self.problem(format!("settling earlier runs: {err:#}"));
                 }
@@ -1189,7 +1218,7 @@ impl Run {
                             .or_else(|| Some(earlier.issue.as_ref()?.location()?.1))
                             .unwrap_or_default();
                         if repo.eq_ignore_ascii_case(&self.tracker.config.repo) {
-                            self.settle_later(n);
+                            self.settle_later(n, closed.run_issue_reopen);
                         } else {
                             self.problem(format!(
                                 "{repo}#{n}, the issue of {}, is in another repository than this \
@@ -1209,12 +1238,13 @@ impl Run {
     }
 
     /// Adds run issue `number` to those settled once all their sub-issues are closed (see
-    /// [`settle_tracker`]).
-    fn settle_later(&mut self, number: u64) {
+    /// [`settle_tracker`]), having accepted its last reopen `reopen`, if any.
+    fn settle_later(&mut self, number: u64, reopen: Option<String>) {
         let Some(store) = self.open_runs.clone() else {
             return;
         };
-        if let Err(err) = superseding::keep_to_settle(&store, &self.tracker.config, number) {
+        let config = &self.tracker.config;
+        if let Err(err) = superseding::keep_to_settle(&store, config, number, reopen) {
             self.problem(format!("saving the tracker: {err:#}"));
         }
     }
@@ -1799,7 +1829,7 @@ fn take_over(sub: &str, step: &str, issue: &NewIssue, run: &str, agent: &str) ->
         "🔁 {run} of **{agent}** took this issue over for its step `{step}`: the title and text above are that step's now (the earlier run's are in the issue's history)."
     );
     [
-        op(
+        issue_op(
             "updateIssue",
             "UpdateIssueInput",
             json!({ "id": sub, "title": issue.title, "body": issue.body }),
