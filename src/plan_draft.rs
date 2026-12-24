@@ -930,9 +930,13 @@ const PARALLEL: &str = "## Steps in parallel\n\n\
     run in parallel. Join their work in one fan-in step on a light model: `after` each of them \
     and `apply=` naming each, in the order their work should merge, with its target's \
     mechanical pick in the Models section (the smallest capable model, at low effort), only to \
-    merge their work and resolve any conflict. Then the review, which applies the fan-in's \
-    work, and the pull request step after the review, which opens one pull request with all of \
-    it. The review fixes what it finds: draft one told to change nothing only when the goal \
+    merge their work and resolve any conflict. Give it at least `timeout=45m`, plus 5 minutes \
+    for each branch past three it joins (`timeout=50m` for four). Where its folder's plan \
+    conventions give another time than 45m (`fan_in_timeout:`), start from theirs. On a busy \
+    worker a shorter one often runs out, and the whole join runs again. Then the review, which \
+    applies the fan-in's work, and the pull request step after the review, which opens one \
+    pull request with all of it. The \
+    review fixes what it finds: draft one told to change nothing only when the goal \
     asks for a report-only review, since its findings then go back to the steps that made the \
     work only when its checks fail. Steps that build on each other's work stay in order \
     (`after`, with `apply=`). For \
@@ -941,8 +945,8 @@ const PARALLEL: &str = "## Steps in parallel\n\n\
     claim: C-1 The orders export as CSV\n\
     core @peer:folder verify=test claims=C-1 Change src/export.rs: write the orders as CSV\n\
     docs @peer:folder Change docs/export.md: describe the CSV export\n\
-    join after core,docs @peer:folder apply=core,docs effort=low Join the work of core and \
-    docs: resolve any conflict, and change nothing else\n\
+    join after core,docs @peer:folder apply=core,docs effort=low timeout=45m Join the work of \
+    core and docs: resolve any conflict, and change nothing else\n\
     review after join @peer:folder apply=join Review the whole change against the goal, and \
     fix what it finds\n\
     ship after review pr @peer:folder\n\
@@ -4367,6 +4371,67 @@ mod tests {
             .map(|step| step.id.as_str())
             .collect();
         assert_eq!(branches, ["review"]);
+    }
+
+    /// Issue #3827: this repository's own conventions give a fan-in step at least 45 minutes
+    /// (`fan_in_timeout:`), plus 5 for each branch past three. The drafter is told so by them
+    /// and by its guidance, and a draft that follows the guidance's example keeps that timeout
+    /// on its fan-in, and on no other step.
+    #[tokio::test]
+    async fn a_drafted_fan_in_step_gets_the_conventions_timeout() {
+        use crate::plan::conventions::{Conventions, RepoConventions};
+
+        let conventions =
+            Conventions::parse(include_str!("../.proofkin/plan-conventions.md")).unwrap();
+        let least = conventions.fan_in_timeout;
+        assert_eq!(least, Some(45 * 60));
+        let mut f = checked();
+        let share = &mut f.available.peers[0].shares[0];
+        share.pull_requests = true;
+        share.checks = vec!["test".into(), "fmt".into(), "clippy".into()];
+        f.available.conventions = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions,
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        };
+        let ask = goal("Add CSV export of the orders, and document it");
+        let asked = prompt(&ask, &f.available);
+        for said in [
+            "Give it at least `timeout=45m`, plus 5 minutes for each branch past three it joins \
+             (`timeout=50m` for four). Where its folder's plan conventions give another time \
+             than 45m (`fan_in_timeout:`), start from theirs.",
+            "- A fan-in step (`apply=a,b`) gets at least `timeout=45m`, plus 5 minutes for each \
+             branch past three it joins (`fan_in_timeout: 45m`).\n",
+            "`after a,b,c apply=a,b,c model=claude-haiku-5.5 effort=low timeout=45m`",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+
+        let (_, guidance) = asked.split_once("## Steps in parallel").unwrap();
+        let (_, example) = guidance.split_once("```plan\n").unwrap();
+        let (example, _) = example.split_once("```").unwrap();
+        let written = example.trim().replace("@peer:folder", "@alice:app");
+        let model = Scripted::new(&[fenced(&written)]);
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        for step in &plan.steps {
+            let given = if step.apply.len() > 1 { least } else { None };
+            assert_eq!(step.timeout, given, "{}", step.id);
+        }
+        assert!(plan.steps.iter().any(|step| step.apply.len() > 1));
     }
 
     /// Issue #2277: POST /api/plans/draft takes the owner's answers to an earlier draft's

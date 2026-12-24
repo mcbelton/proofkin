@@ -142,7 +142,7 @@ the order their work should merge:
 claim: F-1 Reports can be exported as CSV
 core @alice:shop verify=test claims=F-1 Change src/export.rs: write the report as CSV
 docs @alice:shop Change docs/export.md: describe the CSV export
-join after core,docs @alice:shop apply=core,docs effort=low Join the work of core and docs: resolve any conflict, and change nothing else
+join after core,docs @alice:shop apply=core,docs effort=low timeout=45m Join the work of core and docs: resolve any conflict, and change nothing else
 review after join #qa:shop apply=join verify=test claims=F-1 Review the whole change
 ok after review approve @carol claims=F-1 Ship the CSV export?
 ship after ok pr @alice:shop
@@ -173,6 +173,9 @@ ship after ok pr @alice:shop
   function, and nothing unrelated. A fan-in whose checks pass makes one attempt, on its own
   light model. Its result names the checks run on the joined work, by attempt, or says none
   ran, and its model is told not to say a target compiles unless a check it ran built it.
+- Give it time to resolve conflicts and run its checks on a busy worker: a repository's plan
+  conventions can say how much, and the plan check then warns of a shorter `timeout=`
+  ([a fan-in's timeout](plan-conventions.md#a-fan-ins-timeout)).
 - Its commit has all the work. A step after it applies it (`apply=join`, here a review), and a
   [pull request step](pull-request-steps.md) after it
   opens one pull request with all of it. Where a pull request step has work on separate
