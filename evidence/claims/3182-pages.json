@@ -29,6 +29,20 @@
         "lib::ui::develop::pages::a_pages_message_is_a_summary_with_its_text_cut_and_its_calls_counted",
         "lib::ui::develop::pages::a_session_is_read_whole_by_pages_and_a_message_whole_by_itself"
       ]
+    },
+    {
+      "id": "UI-DEVELOP-SESSION-MADE",
+      "area": "web ui",
+      "claim": "Every page of a Lead session and the whole session include what it made, oldest first, without opening any messages (#3689). A first read restores and saves this list for an older session. A refused or waiting plan adds nothing; a kept plan joins the list with its number when it starts. Follow-through counts the same plans and filed issues, but also wakes on issues the runs are tracked on.",
+      "tests": [
+        "lib::develop::an_older_session_counts_kept_plans_at_start_and_skips_failures_and_duplicates",
+        "lib::ui::develop::pages::every_page_has_what_the_session_made_even_before_a_message_is_opened",
+        "lib::ui::develop::pages::a_shelf_action_before_the_first_get_recovers_cut_tool_results",
+        "lib::ui::develop::a_plan_kept_for_an_issue_starts_when_it_closes_as_completed_even_after_a_restart",
+        "lib::ui::develop::a_paused_session_keeps_nothing_and_wakes_again_once_resumed",
+        "lib::ui::develop::each_kind_of_event_on_what_a_session_made_wakes_its_lead_once_with_all_of_them",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
     }
   ]
 }

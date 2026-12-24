@@ -156,6 +156,9 @@ pub struct Session {
     pub mode: Mode,
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// What it made, oldest first. Only sessions saved before #3689 have no list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<Vec<Made>>,
     /// What it follows of what it made, and what happened to it since its last wake.
     #[serde(default, skip_serializing_if = "FollowThrough::is_empty")]
     pub follow: FollowThrough,
@@ -178,6 +181,66 @@ pub struct Session {
     /// (#3047): the owner's only, never told to the lead.
     #[serde(default, skip_serializing_if = "factory::Suggestions::is_empty")]
     pub factory: factory::Suggestions,
+}
+
+/// A plan the session started or an issue it filed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Made {
+    Plan { plan: u64 },
+    Issue(FollowedIssue),
+}
+
+impl Made {
+    fn from_call(call: &ToolCall) -> Option<Self> {
+        if call.error
+            || !matches!(
+                call.name.as_str(),
+                "file_issue" | "run_plan" | "run_plan_after" | "resume_run" | "release_bump"
+            )
+        {
+            return None;
+        }
+        // Approvals keep the result itself; a lead acting on its own wraps it in {done, result}.
+        // A request for approval has only text, and a waiting plan has no number yet.
+        let answer: Value = serde_json::from_str(&call.result)
+            .ok()
+            .or_else(|| Self::cut_result(&call.result))?;
+        let result = answer.get("result").unwrap_or(&answer);
+        if call.name == "file_issue" {
+            Some(Self::Issue(FollowedIssue {
+                repo: result["repo"].as_str()?.to_owned(),
+                number: result["number"].as_u64()?,
+            }))
+        } else {
+            Some(Self::Plan {
+                plan: result["plan"].as_u64()?,
+            })
+        }
+    }
+
+    /// Older calls can end midway through a large steps map or list of filing problems.
+    /// Read only the complete leading fields of the result, never the prose in `done`.
+    fn cut_result(text: &str) -> Option<Value> {
+        let (text, _) = text.split_once("\n[... cut: ")?;
+        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
+        // Filed starts with repo and number, a started plan with plan and run.
+        let (fields, _) = result
+            .split_once("\"url\":")
+            .or_else(|| result.split_once("\"steps\":"))?;
+        let fields = fields.trim_end().strip_suffix(',')?;
+        serde_json::from_str(&format!("{fields}}}")).ok()
+    }
+
+    fn record(self, made: &mut Vec<Self>) {
+        let duplicate = made.iter().any(|item| match (item, &self) {
+            (Self::Issue(a), Self::Issue(b)) => a.matches(&b.repo, b.number),
+            _ => item == &self,
+        });
+        if !duplicate {
+            made.push(self);
+        }
+    }
 }
 
 /// What a session wakes on (#1814).
@@ -252,6 +315,20 @@ pub struct Did {
     pub at_ms: u64,
     pub text: String,
     pub link: String,
+}
+
+impl Did {
+    /// The plan it started, if that is what it did: other changes, such as cancelling a step,
+    /// may link to a plan the session didn't start.
+    fn started_plan(&self) -> Option<u64> {
+        if !["ran plan ", "ran the live checks of "]
+            .iter()
+            .any(|ran| self.text.starts_with(ran))
+        {
+            return None;
+        }
+        self.link.strip_prefix("#plan-")?.parse().ok()
+    }
 }
 
 impl Default for Watch {
@@ -454,6 +531,12 @@ pub struct FollowedIssue {
     pub number: u64,
 }
 
+impl FollowedIssue {
+    fn matches(&self, repo: &str, number: u64) -> bool {
+        self.number == number && self.repo.eq_ignore_ascii_case(repo)
+    }
+}
+
 /// What happened to something a session made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -541,6 +624,18 @@ impl Event {
             at_ms,
         }
     }
+
+    /// The plan and run a [`EventKind::PlanStarted`] event says started: "... started as plan
+    /// 9 (run r9): ...".
+    fn started_plan(&self) -> Option<(u64, &str)> {
+        if self.kind != EventKind::PlanStarted {
+            return None;
+        }
+        let (_, started) = self.text.split_once(" started as plan ")?;
+        let (plan, rest) = started.split_once(" (run ")?;
+        let (run, _) = rest.split_once(')')?;
+        Some((plan.parse().ok()?, run))
+    }
 }
 
 impl FollowThrough {
@@ -583,9 +678,7 @@ impl FollowThrough {
     }
 
     pub fn follows_issue(&self, repo: &str, number: u64) -> bool {
-        self.issues
-            .iter()
-            .any(|i| i.number == number && i.repo.eq_ignore_ascii_case(repo))
+        self.issues.iter().any(|issue| issue.matches(repo, number))
     }
 
     /// Whether the event `key` names was added already.
@@ -950,6 +1043,56 @@ pub struct Summary {
 }
 
 impl Session {
+    fn backfill_made(&mut self) {
+        if self.made.is_none() {
+            self.made = Some(self.made_from_history());
+        }
+    }
+
+    /// Older sessions kept deferred starts only in Follow-through, which lets the oldest runs
+    /// go: the events that told the lead, and what a session keeping watch did, still name
+    /// those. Use the run's start time, not when the lead asked to keep the plan or woke to
+    /// hear it started.
+    pub(crate) fn made_from_history(&self) -> Vec<Made> {
+        let mut items = Vec::new();
+        for message in &self.messages {
+            for item in message.tools.iter().filter_map(Made::from_call) {
+                items.push((message.at_ms, item));
+            }
+        }
+        let started = |run: &str, or| crate::factory::work::started_ms(run).unwrap_or(or);
+        let followed = self.follow.runs.iter();
+        let followed = followed.map(|run| (started(&run.run, u64::MAX), run.plan));
+        let told = self.messages.iter().flat_map(|message| &message.events);
+        let told = told.chain(&self.follow.pending).filter_map(|event| {
+            let (plan, run) = event.started_plan()?;
+            Some((started(run, event.at_ms), plan))
+        });
+        let did = self.watch.iter().flat_map(|watch| &watch.did);
+        let did = did.filter_map(|did| Some((did.at_ms, did.started_plan()?)));
+        for (at, plan) in followed.chain(told).chain(did) {
+            let item = Made::Plan { plan };
+            if !items.iter().any(|(_, made)| made == &item) {
+                items.push((at, item));
+            }
+        }
+        items.sort_by_key(|(at, _)| *at);
+        let mut made = Vec::new();
+        for (_, item) in items {
+            item.record(&mut made);
+        }
+        made
+    }
+
+    pub(crate) fn filed_issue(&mut self, repo: &str, number: u64) {
+        self.follow.follow_issue(repo, number);
+        Made::Issue(FollowedIssue {
+            repo: repo.to_owned(),
+            number,
+        })
+        .record(self.made.get_or_insert_default());
+    }
+
     pub fn summary(&self) -> Summary {
         Summary {
             id: self.id.clone(),
@@ -1789,7 +1932,16 @@ impl Sessions {
 
     /// Session `id`, at hand or archived.
     pub fn get(&self, id: &str) -> Result<Option<Session>> {
-        self.shelves.get(id)
+        let session = self.shelves.get(id)?;
+        if session.as_ref().is_some_and(|s| s.made.is_none()) {
+            // Read again under the lock so a concurrent turn's changes are never overwritten.
+            let saved = self.shelves.update_any(id, |session| {
+                session.backfill_made();
+                Ok(())
+            })?;
+            return Ok(saved.map(|(session, ())| session));
+        }
+        Ok(session)
     }
 
     /// Starts a session (see [`Sessions::start`]).
@@ -1826,6 +1978,7 @@ impl Sessions {
             updated_ms: now_ms,
             mode: new.mode,
             messages: Vec::new(),
+            made: Some(Vec::new()),
             follow: FollowThrough::default(),
             named_by,
             pinned: false,
@@ -1937,7 +2090,33 @@ impl Sessions {
         id: &str,
         change: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<Option<(Session, T)>> {
-        self.shelves.update(id, change)
+        self.shelves.update(id, |session| {
+            session.backfill_made();
+            let first = session.messages.len();
+            let value = change(session)?;
+            for message in session.messages.iter().skip(first) {
+                for item in message.tools.iter().filter_map(Made::from_call) {
+                    item.record(session.made.get_or_insert_default());
+                }
+            }
+            Ok(value)
+        })
+    }
+
+    /// A kept plan can start after its session was archived. Remember it there too,
+    /// without waking the lead until the session is restored.
+    pub(crate) fn follow_run(
+        &self,
+        id: &str,
+        plan: u64,
+        run: &str,
+    ) -> Result<Option<(Session, ())>> {
+        self.shelves.update_any(id, |session| {
+            session.backfill_made();
+            session.follow.follow_run(plan, run);
+            Made::Plan { plan }.record(session.made.get_or_insert_default());
+            Ok(())
+        })
     }
 
     /// The session at hand other than `except` that keeps watch, if one does. It reads
@@ -2353,6 +2532,7 @@ mod tests {
             updated_ms: 0,
             mode: Mode::AskFirst,
             messages: messages.clone(),
+            made: Some(Vec::new()),
             follow: FollowThrough::default(),
             named_by: NamedBy::Owner,
             pinned: false,
@@ -2505,6 +2685,128 @@ mod tests {
         assert!(!follow.add(event("again", 3), Some("pull:1"), BATCH_MS));
         assert!(follow.add(event("after", 4), None, BATCH_MS));
         assert_eq!(follow.wake_at(), Some(4 + BATCH_MS));
+    }
+
+    #[test]
+    fn an_older_session_counts_kept_plans_at_start_and_skips_failures_and_duplicates() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let id = store.create(new("app"), 1).unwrap().id;
+        let call = |name: &str, result: Value, error| ToolCall {
+            name: name.to_owned(),
+            arguments: json!({}),
+            result: result.to_string(),
+            error,
+        };
+        // Before `made`, the deferred start was saved only as a followed run.
+        store
+            .shelves
+            .update(&id, |session| {
+                session.made = None;
+                let calls = vec![
+                    call("run_plan_after", json!({ "waiting": "later" }), false),
+                    call(
+                        "file_issue",
+                        json!({ "repo": "Acme/App", "number": 7 }),
+                        false,
+                    ),
+                    call("run_plan", json!({ "plan": 99 }), true),
+                ];
+                session.answer(Message::answer("Kept.", None, calls, 10));
+                session.follow.follow_run(1848, "19700101-000000-020ab");
+                let calls = vec![
+                    call(
+                        "file_issue",
+                        json!({ "repo": "acme/app", "number": 7 }),
+                        false,
+                    ),
+                    call(
+                        "file_issue",
+                        json!({ "repo": "acme/lib", "number": 7 }),
+                        true,
+                    ),
+                    call("run_plan_after", json!({ "plan": 1849 }), false),
+                ];
+                session.answer(Message::answer("Started.", None, calls, 30));
+                session.follow.follow_run(1849, "19700101-000000-030ab");
+                Ok(())
+            })
+            .unwrap();
+        store.set_archived(&id, true, 40, |_| false).unwrap();
+        let made = json!([
+            { "kind": "issue", "repo": "Acme/App", "number": 7 },
+            { "kind": "plan", "plan": 1848 },
+            { "kind": "plan", "plan": 1849 },
+        ]);
+        assert_eq!(json!(store.get(&id).unwrap().unwrap().made), made);
+        assert_eq!(json!(store.archived().unwrap()[0].made), made);
+        store.follow_run(&id, 1850, "later").unwrap();
+        store.follow_run(&id, 1850, "later").unwrap();
+        let saved = store.get(&id).unwrap().unwrap();
+        assert!(saved.follow.follows_run("later"));
+        let items = saved.made.unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[3], Made::Plan { plan: 1850 });
+    }
+
+    /// The deferred starts of an older session that its Follow-through let go are still in the
+    /// events it was told, or waits to be told, and in what it did while it kept watch.
+    #[test]
+    fn an_older_session_recovers_the_deferred_starts_its_follow_through_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let id = store.create(new("app"), 1).unwrap().id;
+        let told = |kind, text: &str| Event::new(kind, text, 90_000);
+        let later = 10..10 + MAX_FOLLOWED_RUNS as u64;
+        store
+            .shelves
+            .update(&id, |session| {
+                session.made = None;
+                let mut watch = Watch::default();
+                for (text, plan) in [
+                    ("ran plan 3, as issue acme/app#3 closed as completed", 3),
+                    ("cancelled step a of plan 900", 900),
+                ] {
+                    watch.did(Did {
+                        at_ms: 3_000,
+                        text: text.to_owned(),
+                        link: format!("#plan-{plan}"),
+                    });
+                }
+                session.watch = Some(watch);
+                for plan in (1..=3).chain(later.clone()) {
+                    let run = format!("19700101-0000{plan:02}-000ab");
+                    session.follow.follow_run(plan, &run);
+                }
+                assert_eq!(
+                    session.follow.runs[0].plan, 10,
+                    "the first three were let go"
+                );
+                let woke = vec![
+                    told(
+                        EventKind::PlanStarted,
+                        "The plan you kept with run_plan_after started as plan 1 (run \
+                         19700101-000001-000ab): issue acme/app#5 closed as completed.",
+                    ),
+                    told(
+                        EventKind::PlanNotStarted,
+                        "The plan won't start: another started as plan 901 (run x): no.",
+                    ),
+                ];
+                session.messages.push(Message::happened(woke, 0, 90_000));
+                session.follow.pending.push(told(
+                    EventKind::PlanStarted,
+                    "The live checks of v0.99.0 started as plan 2 (run 19700101-000002-000ab): \
+                     every peer runs it.",
+                ));
+                Ok(())
+            })
+            .unwrap();
+        let made = store.get(&id).unwrap().unwrap().made.unwrap();
+        let plans = (1..=3).chain(later).map(|plan| Made::Plan { plan });
+        assert_eq!(made, plans.collect::<Vec<_>>());
     }
 
     /// What a session follows and the events waiting to wake it are kept in its file, so
