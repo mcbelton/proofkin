@@ -3,7 +3,7 @@
     {
       "id": "CHAT-WEB-1",
       "area": "ui",
-      "claim": "Under each answer in Ask an agent with a receipt (#2064, part 3), and under word of why none came, a Context chip (a button with aria-expanded and aria-controls) says how many parts its context used and withheld, and opens its receipt: the budget and what set it, the tokens of the context, the question and the attachments, how far down the ladder it went, each part used with its tokens and whether it was cut, and each part withheld with why (labels named), by the messages' ids, naming the question a turn starts with where the page has it. An answer asked before receipts were kept has no chip. An open receipt stays open as the conversation is drawn again, and Escape closes it, the focus back on its chip.",
+      "claim": "Under each answer in Ask an agent with a receipt (#2064, part 3), and under word of why none came, a Context chip (a button with aria-expanded and aria-controls) says how many parts its context used and withheld, and opens its receipt: the budget and what set it, the tokens of the context, the question and the attachments, how far down the ladder it went, each part used with its tokens and whether it was cut, and each part withheld with why (labels named), each turn by its question. An answer asked before receipts were kept has no chip. An open receipt stays open as the conversation is drawn again, and Escape closes it, the focus back on its chip.",
       "tests": [
         "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
       ]
