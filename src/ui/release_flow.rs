@@ -1,19 +1,24 @@
 //! The running boss supplies the automatic release engine with its usual draft and run paths.
 
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::json;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
-use super::{ApiError, AppState, draft_plan, internal, plan_start, repo_skill};
+use super::{ApiError, AppState, Shared, draft_plan, internal, plan_start, repo_skill};
+use crate::agent::WorkKind;
 use crate::github::{Repo, RepoStore};
 use crate::plan::ReleaseBump;
 use crate::plan_draft::Ask;
 use crate::repo_account::{Cli, github_for};
-use crate::repo_lessons::release_auto::Settings;
+use crate::repo_lessons::release_auto::{Settings, check_repo};
 use crate::repo_lessons::release_flow::{self as flow, Boss, Progress};
 use crate::runs::RunRecord;
 use crate::tracker::GhApi;
@@ -55,9 +60,18 @@ impl Boss for Hands {
     async fn upgrade(
         &self,
         version: Version,
+        manifest: &str,
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()> {
-        self.0.agent.deploy_release(version, reserve).await
+        self.0
+            .agent
+            .deploy_release(version, manifest, reserve)
+            .await
+    }
+
+    fn admit_draft(&self) -> Option<Box<dyn Send>> {
+        let work = self.0.agent.try_new_work(WorkKind::PlanDraft).ok()?;
+        Some(Box::new(work))
     }
 
     fn previous(&self, repo: &Repo) -> Result<Option<String>> {
@@ -108,6 +122,36 @@ impl Boss for Hands {
     }
 
     fn progress(&self, run: &str) -> Result<Option<Progress>> {
+        let mut run = run.to_owned();
+        let mut seen = BTreeSet::new();
+        let mut last = None;
+        while seen.insert(run.clone()) {
+            if let Some(progress) = self.progress_of(&run)? {
+                if !progress.ended || progress.pull.is_some() {
+                    return Ok(Some(progress));
+                }
+                last = Some(progress);
+            }
+            // The owner, or the boss itself, can resume a plan that stopped.
+            let Some(next) = self.resumed_by(&run) else {
+                break;
+            };
+            run = next;
+        }
+        Ok(last)
+    }
+}
+
+impl Hands {
+    fn progress_of(&self, run: &str) -> Result<Option<Progress>> {
+        let progress = |plan, pull, ended| {
+            Ok(Some(Progress {
+                plan,
+                run: run.to_owned(),
+                pull,
+                ended,
+            }))
+        };
         let profile = &self.0.info.profile;
         // Read the live run before the finished one, so the handoff can't lose a run.
         let live = self
@@ -126,7 +170,7 @@ impl Boss for Hands {
                 .iter()
                 .filter(|t| t.plan == Some(plan) && t.pull_request)
                 .find_map(|t| t.pull.clone());
-            return Ok(Some(Progress { plan, pull }));
+            return progress(plan, pull, false);
         }
         // Tracking may still be finishing after the plan left the live list.
         if let Some(going) = super::plans_going(&profile.runs_in_progress_dir())
@@ -138,27 +182,46 @@ impl Boss for Hands {
                 .values()
                 .find_map(|s| s.finished_pull())
                 .map(|pull| pull.link());
-            return Ok(Some(Progress {
-                plan: going.plan,
-                pull,
-            }));
+            return progress(going.plan, pull, false);
         }
         let dir = profile.runs_dir();
         if !dir.join(run).join("run.json").try_exists()? {
             return Ok(None);
         }
         let record = RunRecord::load(&dir, run)?;
-        let plan = record.plan.context("missing bump plan number")?;
         let pull = record
             .steps
             .iter()
             .find(|s| s.step.pr)
             .and_then(|s| s.state.finished_pull())
-            .with_context(|| format!("Plan {plan} ended without a bump pull request"))?;
-        Ok(Some(Progress {
-            plan,
-            pull: Some(pull.link()),
-        }))
+            .map(|pull| pull.link());
+        let plan = record.plan.context("missing bump plan number")?;
+        progress(plan, pull, true)
+    }
+
+    /// The newest run that resumes `run`.
+    fn resumed_by(&self, run: &str) -> Option<String> {
+        let live = self
+            .0
+            .plans
+            .lock()
+            .unwrap()
+            .values()
+            .find(|control| control.resumes.as_deref() == Some(run))
+            .map(|control| control.run.clone());
+        live.or_else(|| {
+            super::plans_going(&self.0.info.profile.runs_in_progress_dir())
+                .into_iter()
+                .find(|going| going.resumes.as_deref() == Some(run))
+                .map(|going| going.run_id)
+        })
+        .or_else(|| {
+            let (_, runs) = self.0.runs_index.kept();
+            runs.iter()
+                .filter(|(_, r)| r.summary.resumes.as_deref() == Some(run))
+                .max_by_key(|(_, r)| (r.summary.started_unix, &r.summary.id))
+                .map(|(id, _)| id.clone())
+        })
     }
 }
 
@@ -178,19 +241,78 @@ pub(super) fn refresh(s: &AppState) {
     }
 }
 
+async fn signed_in(profile: &crate::Profile, repo: &Repo) -> Result<GhApi> {
+    check_repo(repo)?;
+    let creds = github_for(profile, &repo.host, &repo.slug, &Cli::gh()).await?;
+    ensure!(
+        creds.host.eq_ignore_ascii_case(&repo.host),
+        "wrong GitHub host"
+    );
+    Ok(GhApi::new(creds))
+}
+
 async fn look(s: &AppState, repo: &Repo) -> Result<()> {
     let profile = s.profile_now();
     if !Settings::read(&profile, repo)?.enabled {
         return Ok(());
     }
-    let creds = github_for(&profile, &repo.host, &repo.slug, &Cli::gh()).await?;
-    ensure!(
-        creds.host.eq_ignore_ascii_case(&repo.host),
-        "wrong GitHub host"
-    );
-    let api = GhApi::new(creds);
-    flow::tick(&profile, repo, &api, &Hands(s.clone())).await?;
-    Ok(())
+    let api = signed_in(&profile, repo).await;
+    flow::note_setup(&profile, repo, api.as_ref().err())?;
+    flow::tick(&profile, repo, &api?, &Hands(s.clone())).await
+}
+
+/// How often to see which repositories are due for a look.
+const ROUND: Duration = Duration::from_secs(10);
+
+/// One look per repository at a time, so a slow draft, download or deployment in one doesn't
+/// hold up the others.
+#[derive(Default)]
+struct Looks {
+    running: JoinSet<Duration>,
+    started: HashMap<tokio::task::Id, (Repo, Instant)>,
+    due: Vec<(Repo, Instant)>,
+}
+
+impl Looks {
+    /// `look` answers how long after its start the repository is due again.
+    fn start<F>(&mut self, repos: Vec<Repo>, look: impl Fn(Repo) -> F)
+    where
+        F: Future<Output = Duration> + Send + 'static,
+    {
+        let now = Instant::now();
+        self.due.retain(|(_, at)| *at > now);
+        for repo in repos {
+            if self.due.iter().any(|(r, _)| *r == repo)
+                || self.started.values().any(|(r, _)| r.name == repo.name)
+            {
+                continue;
+            }
+            let task = self.running.spawn(look(repo.clone()));
+            self.started.insert(task.id(), (repo, now));
+        }
+    }
+
+    /// Waits for the next look to end; forever while none runs.
+    async fn ended(&mut self) {
+        let Some(ended) = self.running.join_next_with_id().await else {
+            return std::future::pending().await;
+        };
+        let (id, wait) = ended.unwrap_or_else(|error| (error.id(), ROUND));
+        if let Some((repo, at)) = self.started.remove(&id) {
+            self.due.push((repo, at + wait));
+        }
+    }
+}
+
+async fn look_once(weak: Weak<Shared>, repo: Repo) -> Duration {
+    let Some(s) = weak.upgrade() else {
+        return ROUND;
+    };
+    if let Err(error) = look(&s, &repo).await {
+        let why = crate::redact::redact(&format!("{error:#}")).0;
+        eprintln!("Automatic release of {}: {why}", repo.slug);
+    }
+    flow::next_look(&s.info.profile, &repo).unwrap_or(ROUND)
 }
 
 pub(super) fn start(s: &AppState) {
@@ -201,26 +323,117 @@ pub(super) fn start(s: &AppState) {
     let weak = Arc::downgrade(s);
     let agent = s.agent.clone();
     tokio::spawn(async move {
+        let mut looks = Looks::default();
+        let mut round = tokio::time::interval(ROUND);
         loop {
-            let Some(s) = weak.upgrade() else { return };
-            let result = RepoStore::load(&s.info.profile.repos_path());
-            match result {
-                Ok(linked) => {
-                    for repo in linked.repos {
-                        if let Err(error) = look(&s, &repo).await {
-                            let why = crate::redact::redact(&format!("{error:#}")).0;
-                            eprintln!("Automatic release of {}: {why}", repo.slug);
+            tokio::select! {
+                () = agent.wait_stopped() => {
+                    looks.running.detach_all();
+                    return;
+                }
+                () = looks.ended() => {}
+                _ = round.tick() => {
+                    let Some(s) = weak.upgrade() else { return };
+                    match RepoStore::load(&s.info.profile.repos_path()) {
+                        Ok(linked) => {
+                            looks.start(linked.repos, |repo| look_once(weak.clone(), repo));
+                        }
+                        Err(error) => {
+                            eprintln!("Reading automatic release repositories: {error:#}");
                         }
                     }
                 }
-                Err(error) => eprintln!("Reading automatic release repositories: {error:#}"),
             }
+            let Some(s) = weak.upgrade() else { return };
             refresh(&s);
-            drop(s);
-            tokio::select! {
-                () = agent.wait_stopped() => return,
-                () = tokio::time::sleep(Duration::from_secs(30)) => {}
-            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::{Access, Agent, AgentConfig, Network, Profile, ui::UiInfo};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_repository_neither_holds_up_another_nor_is_looked_at_twice() {
+        let repo = |name: &str| Repo {
+            name: name.into(),
+            slug: format!("example/{name}"),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path: name.into(),
+        };
+        let looked = Arc::new(Mutex::new(Vec::new()));
+        let look = |repo: Repo| {
+            looked.lock().unwrap().push(repo.name.clone());
+            async move {
+                if repo.name == "slow" {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+                Duration::from_secs(300)
+            }
+        };
+        let repos = vec![repo("slow"), repo("quick")];
+        let mut looks = Looks::default();
+        looks.start(repos.clone(), look);
+        looks.ended().await;
+        looks.start(repos.clone(), look);
+        assert_eq!(*looked.lock().unwrap(), ["slow", "quick"], "neither is due");
+        tokio::time::advance(Duration::from_secs(301)).await;
+        looks.start(repos.clone(), look);
+        assert_eq!(*looked.lock().unwrap(), ["slow", "quick", "quick"]);
+        looks.ended().await;
+        looks.ended().await;
+        looks.start(repos, look);
+        assert_eq!(looked.lock().unwrap()[3..], ["slow", "quick"]);
+    }
+
+    #[tokio::test]
+    async fn a_bump_follows_the_run_that_resumed_its_stopped_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let text = "retro: off\nok approve @me Bump?";
+        let plan = crate::plan::Plan::parse(text).unwrap();
+        let (first, second) = ("20261201-120000-000aa", "20261201-130000-000bb");
+        for (id, resumes, number) in [(first, None, 3), (second, Some(first), 4)] {
+            let mut saved = RunRecord::new("boss", "id", text, &plan, &Default::default(), 1);
+            saved.id = id.to_owned();
+            saved.plan = Some(number);
+            saved.resumes = resumes.map(str::to_owned);
+            saved.save(&profile.runs_dir()).unwrap();
+        }
+        let server = crate::ui::start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let hands = Hands(server.shared.clone());
+        let progress = hands.progress(first).unwrap().unwrap();
+        assert_eq!((progress.run.as_str(), progress.plan), (second, 4));
+        assert!(progress.ended && progress.pull.is_none());
+        assert!(hands.progress("20261201-140000-000cc").unwrap().is_none());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
 }

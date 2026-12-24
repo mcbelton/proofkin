@@ -19,13 +19,15 @@ async fn pages(hub: &dyn Hub, path: &str, key: &str) -> Result<Vec<Value>> {
     bail!("GitHub returned too many checks to verify this release")
 }
 
-fn passed(run: &Value, name: &str, sha: &str) -> Result<bool> {
+/// `protection`: branch protection takes a skipped or neutral check for a passed one, but a
+/// workflow the owner named must have run.
+fn passed(run: &Value, name: &str, sha: &str, protection: bool) -> Result<bool> {
     if run["status"] != "completed" {
         return Ok(false);
     }
     let conclusion = run["conclusion"].as_str().unwrap_or("no conclusion");
     ensure!(
-        conclusion == "success",
+        conclusion == "success" || (protection && matches!(conclusion, "skipped" | "neutral")),
         "Workflow {name} on commit {sha} did not pass: {conclusion}"
     );
     Ok(true)
@@ -43,7 +45,13 @@ fn workflow<'a>(runs: &'a [Value], name: &str) -> Option<&'a Value> {
         .max_by_key(|run| (run["id"].as_u64(), run["run_attempt"].as_u64()))
 }
 
-fn job_passed(runs: &[Value], jobs: &[Value], check: &RequiredCheck, sha: &str) -> Result<bool> {
+/// None while the newest runs don't have the job.
+fn job_passed(
+    runs: &[Value],
+    jobs: &[Value],
+    check: &RequiredCheck,
+    sha: &str,
+) -> Result<Option<bool>> {
     let name = &check.name;
     let job = jobs
         .iter()
@@ -57,7 +65,9 @@ fn job_passed(runs: &[Value], jobs: &[Value], check: &RequiredCheck, sha: &str) 
         })
         .max_by_key(|job| job["id"].as_u64());
     let Some(job) = job else {
-        return Ok(false);
+        // GitHub adds a job only once those it needs are done.
+        let running = runs.iter().any(|run| run["status"] != "completed");
+        return Ok(running.then_some(false));
     };
     let run = runs
         .iter()
@@ -66,12 +76,12 @@ fn job_passed(runs: &[Value], jobs: &[Value], check: &RequiredCheck, sha: &str) 
     let workflow_name = run["name"].as_str().context("missing workflow name")?;
     let latest = workflow(runs, workflow_name).context("missing required workflow")?;
     // The newest run can fail before it even creates the required job.
-    let workflow_ok = passed(latest, workflow_name, sha)?;
+    let workflow_ok = passed(latest, workflow_name, sha, true)?;
     if latest["id"] != run["id"] {
-        return Ok(false);
+        return Ok((!workflow_ok).then_some(false));
     }
-    let job_ok = passed(job, &format!("{workflow_name} / {name}"), sha)?;
-    Ok(workflow_ok && job_ok)
+    let job_ok = passed(job, &format!("{workflow_name} / {name}"), sha, true)?;
+    Ok(Some(workflow_ok && job_ok))
 }
 
 pub(super) async fn green(
@@ -98,6 +108,13 @@ pub(super) async fn green(
             )
     });
     let mut green = true;
+    let mut missing = Vec::new();
+    let mut check = |name: &str, passed: Option<bool>| {
+        green &= passed == Some(true);
+        if passed.is_none() {
+            missing.push(name.to_owned());
+        }
+    };
     if settings.workflows.is_empty() {
         let rules = crate::repo_fit::github_rules(hub, slug, branch).await;
         ensure!(
@@ -115,24 +132,33 @@ pub(super) async fn green(
             "check_runs",
         )
         .await?;
-        for check in &rules.checks {
+        for required in &rules.checks {
             ensure!(
                 matches!(
-                    check.source,
+                    required.source,
                     CheckSource::GithubActions | CheckSource::AnySource
                 ),
                 "Required check {} on commit {sha} is not a GitHub Actions workflow",
-                check.name
+                required.name
             );
-            green &= job_passed(&runs, &jobs, check, sha)?;
+            check(&required.name, job_passed(&runs, &jobs, required, sha)?);
         }
     } else {
         for name in &settings.workflows {
-            green &= match workflow(&runs, name) {
-                Some(run) => passed(run, name, sha)?,
-                None => false,
-            };
+            let run = workflow(&runs, name);
+            check(
+                name,
+                run.map(|run| passed(run, name, sha, false)).transpose()?,
+            );
         }
     }
+    let waited = Duration::from_millis(now_ms().saturating_sub(state.entered_ms));
+    ensure!(
+        missing.is_empty() || waited < WAIT,
+        "No run of {} on commit {sha} within {} minutes; run it on that commit or correct the \
+         required workflows",
+        missing.join(", "),
+        WAIT.as_secs() / 60
+    );
     Ok(green)
 }

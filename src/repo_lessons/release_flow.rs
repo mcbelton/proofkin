@@ -1,5 +1,7 @@
 //! One automatic release at a time, checkpointed with the linked repository's settings.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,9 @@ mod checks;
 mod publish;
 #[cfg(test)]
 mod tests;
+
+/// How long required or tag workflows may take to appear.
+const WAIT: Duration = Duration::from_secs(90 * 60);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -55,14 +60,30 @@ pub(crate) struct State {
     pub held_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication: Option<publish::Publication>,
+    /// The bump ended unmerged, so turning the flow off and on starts another release.
+    #[serde(default)]
+    pub(super) abandoned: bool,
+    /// Why the flow can't look at GitHub at all, apart from its own stage's hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup: Option<SetupHold>,
     drafting: bool,
     submitting: bool,
     scheduled_from_ms: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct SetupHold {
+    why: String,
+    since_ms: u64,
+}
+
 pub(crate) struct Progress {
     pub plan: u64,
+    /// The run asked about, or the one that resumed it.
+    pub run: String,
     pub pull: Option<PullRef>,
+    /// It finished or was stopped, and nothing resumed it.
+    pub ended: bool,
 }
 
 pub(crate) fn merged_bump(run: &crate::runs::RunRecord) -> Option<PullRef> {
@@ -84,15 +105,19 @@ pub(crate) fn merged_bump(run: &crate::runs::RunRecord) -> Option<PullRef> {
 #[async_trait::async_trait]
 pub(crate) trait Boss: Sync {
     fn previous(&self, repo: &Repo) -> Result<Option<String>>;
+    /// Holds the boss busy while it drafts; None while a restart or an upgrade is due.
+    fn admit_draft(&self) -> Option<Box<dyn Send>>;
     async fn draft(&self, ask: Ask) -> Result<String>;
     async fn submit(&self, run: &str, plan: &str, bump: ReleaseBump) -> Result<u64>;
     fn progress(&self, run: &str) -> Result<Option<Progress>>;
     async fn upgrade_file(&self, name: &str, url: &str) -> Result<Vec<u8>>;
     fn attest(&self, repo: &str, bundles: &[u8]) -> Result<crate::upgrade::attestation::Attested>;
     fn running(&self, repo: &Repo) -> Result<Version>;
+    /// `manifest`: the SHA-256 of the SHA256SUMS that was verified.
     async fn upgrade(
         &self,
         version: Version,
+        manifest: &str,
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()>;
 }
@@ -101,13 +126,53 @@ pub(crate) fn read(profile: &Profile, repo: &Repo) -> Result<Option<State>> {
     Ok(Store::read(&profile.dir, repo)?.release_flow)
 }
 
-/// The ordinary Latest poll must leave this release to its own verification and deploy.
+/// Records why the flow can't reach GitHub, or that it can again.
+pub(crate) fn note_setup(
+    profile: &Profile,
+    repo: &Repo,
+    error: Option<&anyhow::Error>,
+) -> Result<()> {
+    let why = error.map(|error| crate::redact::redact(&format!("{error:#}")).0);
+    let known = |flow: &Option<State>| {
+        let setup = flow.as_ref().and_then(|s| s.setup.as_ref());
+        setup.map(|s| &s.why) == why.as_ref()
+    };
+    if known(&read(profile, repo)?) {
+        return Ok(());
+    }
+    Store::update(&profile.dir, repo, |store| {
+        if store.release_auto.enabled && !known(&store.release_flow) {
+            let flow = store
+                .release_flow
+                .get_or_insert_with(State::waiting_for_trigger);
+            let since_ms = flow.setup.as_ref().map_or_else(now_ms, |s| s.since_ms);
+            flow.setup = why.clone().map(|why| SetupHold { why, since_ms });
+        }
+    })
+}
+
+/// How long until this repository needs another look. A trigger reads up to 1,000 pull
+/// requests, so it isn't read as often as a release under way.
+pub(crate) fn next_look(profile: &Profile, repo: &Repo) -> Result<Duration> {
+    let store = Store::read(&profile.dir, repo)?;
+    let reads_history = store.release_auto.enabled
+        && store.release_flow.is_none_or(|s| match s.stage {
+            // Until a schedule is due, a look reads nothing from GitHub.
+            Stage::Trigger => {
+                s.hold.is_some() || !matches!(store.release_auto.trigger, Trigger::Schedule(_))
+            }
+            stage => stage == Stage::Deployed,
+        });
+    Ok(Duration::from_secs(if reads_history { 300 } else { 30 }))
+}
+
+/// The ordinary Latest poll must leave this release to its own verification and deploy,
+/// even while automatic releases are off: that doesn't verify what it published.
 pub(crate) fn manages(profile: &Profile, source: &str, version: Version) -> Result<bool> {
     for repo in RepoStore::load(&profile.repos_path())?.repos {
         if repo.host.eq_ignore_ascii_case("github.com") && repo.slug.eq_ignore_ascii_case(source) {
             let store = Store::read(&profile.dir, &repo)?;
-            if store.release_auto.enabled
-                && let Some(state) = store.release_flow
+            if let Some(state) = store.release_flow
                 && state.publication.is_some()
                 && state.version == Some(version.to_string())
             {
@@ -126,10 +191,14 @@ pub(crate) fn cards(profile: &Profile) -> Result<Vec<Value>> {
         if store.release_auto.enabled
             && let Some(s) = store.release_flow
         {
+            let (hold, held_ms) = match s.setup {
+                Some(setup) => (Some(setup.why), Some(setup.since_ms)),
+                None => (s.hold, s.held_ms),
+            };
             cards.push(json!({
                 "folder":repo.name, "repo":repo.slug, "stage":s.stage, "entered_ms":s.entered_ms,
                 "version":s.version, "plan_id":s.plan_id, "run":s.run, "pull_request":s.pull_request,
-                "commit":s.commit, "hold":s.hold, "held_ms":s.held_ms,
+                "commit":s.commit, "hold":hold, "held_ms":held_ms,
             }));
         }
     }
@@ -153,6 +222,8 @@ impl State {
             hold: None,
             held_ms: None,
             publication: None,
+            abandoned: false,
+            setup: None,
             drafting: false,
             submitting: false,
             scheduled_from_ms: now,
@@ -164,10 +235,11 @@ impl State {
         self.entered_ms = now_ms();
         self.hold = None;
         self.held_ms = None;
+        self.abandoned = false;
     }
 
-    /// Only the owner re-arms a failed publication. Each write already attempted
-    /// advanced the checkpoint, so this never re-tags, re-edits or re-installs.
+    /// Only the owner re-arms a failed publication. A tag or release edit is then made
+    /// again only when GitHub shows that it never happened; an install never is.
     pub(super) fn resume_publication(&mut self) {
         if matches!(self.stage, Stage::Publish | Stage::Verify | Stage::Deploy) {
             self.hold = None;
@@ -213,6 +285,11 @@ impl State {
             *self = Self::waiting_for_trigger();
             return Ok(());
         }
+        ensure!(
+            notes.notes.is_empty(),
+            "incomplete release notes: {}",
+            notes.notes.join("; ")
+        );
         let count = notes
             .groups
             .iter()
@@ -320,6 +397,13 @@ impl State {
         if let Some(progress) = boss.progress(run)? {
             self.submitting = false;
             self.plan_id = Some(progress.plan);
+            self.run = Some(progress.run);
+            self.abandoned = progress.ended && progress.pull.is_none();
+            ensure!(
+                !self.abandoned,
+                "Plan {} ended without a bump pull request",
+                progress.plan
+            );
             if let Some(pull) = progress.pull {
                 ensure!(
                     pull.in_repo(&repo.host, &repo.slug),
@@ -330,8 +414,9 @@ impl State {
                 self.enter(Stage::Merge);
             }
         } else {
+            self.abandoned = self.plan_id.is_some() || self.submitting;
             ensure!(
-                self.plan_id.is_none() && !self.submitting,
+                !self.abandoned,
                 "the saved bump run {run} is missing; check the plan before continuing"
             );
             let policy = self.policy(repo, text)?;
@@ -354,6 +439,7 @@ impl State {
         let pr = hub
             .get(&format!("repos/{}/pulls/{number}", repo.slug))
             .await?;
+        self.abandoned = pr["state"] == "closed" && pr["merged"] == false;
         let branch = self.branch.as_deref().context("missing default branch")?;
         let base = &pr["base"];
         ensure!(
@@ -394,7 +480,7 @@ pub(crate) async fn tick(
         return Ok(());
     }
     // A checkpoint can predate the restrictions on enabling a repository.
-    crate::release_publish::check_target(&repo.slug)?;
+    super::release_auto::check_repo(repo)?;
     let mut before = store.release_flow;
     let mut state = before.clone().unwrap_or_else(State::waiting_for_trigger);
     let reserve = |reserved: &State| -> Result<()> {
@@ -413,6 +499,9 @@ pub(crate) async fn tick(
                     "release drafting was interrupted; check the bump with the owner"
                 ))
             } else {
+                let Some(_busy) = boss.admit_draft() else {
+                    return Ok(());
+                };
                 // Reserve the model call durably. A crash cannot cause a second draft.
                 state.drafting = true;
                 save(profile, repo, &settings, &before, &state)?;

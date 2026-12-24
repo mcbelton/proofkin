@@ -98,6 +98,9 @@ pub struct PullRequest {
     /// The author's login (none for a deleted account).
     pub author: Option<String>,
     pub merged_at: String,
+    /// The commit it merged as: an automatic release lists only those its tag has.
+    #[serde(skip)]
+    pub merge_commit: Option<String>,
     /// The issues it closed.
     pub issues: Vec<ClosedIssue>,
 }
@@ -370,6 +373,7 @@ fn pull_request(pr: &Value) -> Option<PullRequest> {
         url: pr["url"].as_str().unwrap_or_default().to_owned(),
         author: pr["author"]["login"].as_str().map(str::to_owned),
         merged_at: pr["mergedAt"].as_str()?.to_owned(),
+        merge_commit: pr["mergeCommit"]["oid"].as_str().map(str::to_owned),
         issues,
     })
 }

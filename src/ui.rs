@@ -4063,6 +4063,8 @@ pub fn running_steps(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoingPlan {
     pub run_id: String,
+    /// The stopped run it resumes.
+    pub resumes: Option<String>,
     /// The plan, as the web UI numbers it (a saved run's [`RunRecord::plan`]).
     pub plan: u64,
     /// The plan, as started.
@@ -4090,6 +4092,7 @@ pub fn plans_going(dir: &std::path::Path) -> Vec<GoingPlan> {
         .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
         .map(|kept| GoingPlan {
             run_id: kept.run_id,
+            resumes: kept.resumes.map(|earlier| earlier.run),
             plan: kept.plan,
             text: kept.text,
             started: kept.started,

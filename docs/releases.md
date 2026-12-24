@@ -1,6 +1,6 @@
 # Releases: the boss cuts, checks, publishes and deploys a release
 
-Automatic releases are **off by default** for each linked GitHub repository. With the
+Automatic releases are **off by default** for each linked github.com repository. With the
 flow on, the owner's boss running the web UI checks for work in the background. It
 starts a version bump plan, follows its pull request, checks the merge commit, publishes
 the release and verifies it before upgrading. A hold appears in **Needs you**.
@@ -44,14 +44,18 @@ proofkin release auto [on|off|show] --repo <REPO> --profile <PROFILE>
 | `--repo REPO` | The repository: its linked folder's name, or `owner/repo`. |
 | `--after N` | Start a release after N merged items. |
 | `--after-set` | Start a release after a completed set of items. This is the default trigger. |
-| `--urgent` | Start a release at once when a P0 or P1 item has merged. |
+| `--urgent` | Start a release at the next look, within about five minutes, when a P0 or P1 item has merged. |
 | `--schedule WHEN` | Start a release on a schedule, in the syntax of [scheduled plans](plans.md#scheduled-plans), such as `"weekdays 08:30"`. |
 | `--workflow NAME` | A workflow to wait for on the default branch. Repeat it for several. |
 | `--branch-protection` | Wait for the workflows the branch's protection requires again (the default). |
 | `--json` | Print the settings as JSON. |
 
 Changing the trigger or the workflows alone keeps the switch as it was. Turning the
-flow off stops polling and automatic sign-off, not a plan already running.
+flow off stops polling and automatic sign-off, not a plan already running. While a release
+it tagged is unfinished, the boss's ordinary upgrade check doesn't install that version,
+even with the flow off.
+
+The flow needs a repository on github.com: it refuses GitHub Enterprise Server.
 
 ```powershell
 proofkin release auto show --repo acme/shop --profile boss
@@ -85,14 +89,15 @@ only the fields to change, and it refuses an invalid one, saying why, and saves 
 
 ## When a release starts
 
-The boss looks at pull requests merged into the default branch since the latest
-published release. Choose one trigger:
+The boss looks about every five minutes at pull requests merged into the default branch
+since the latest published release. If GitHub can't list them all, it holds rather than
+decide from part of them. Choose one trigger:
 
 - **After N merged items** (`--after N`): at least N distinct pull requests have merged.
 - **After a set** (`--after-set`): a merged pull request or an issue it closed belongs
   to a closed GitHub milestone.
-- **At once for a P0 or P1 item** (`--urgent`): a merged pull request or an issue it
-  closed has the `P0` or `P1` label.
+- **As soon as it sees a P0 or P1 item** (`--urgent`): a merged pull request or an issue
+  it closed has the `P0` or `P1` label.
 - **On a schedule** (`--schedule WHEN`): at the next scheduled time in the boss's
   local time, if at least one pull request has merged.
 
@@ -110,12 +115,18 @@ Only this run's designated sign-off uses the **bump sign-off policy**, without a
 
 - It approves **only** a verified, signed patch for that repository changing exactly
   the root package's `version` in `Cargo.toml` and the same local package's `version`
-  in `Cargo.lock`, both from the expected old version to the new one.
+  in `Cargo.lock`, both from the expected old version to the new one. It reads that
+  package's whole entry in `Cargo.lock` at the signed base commit, to see that it is local.
 - It **refuses** any other diff: another file, another line in those two files, a deleted or
   renamed file. A refusal leaves the decision to you, even with model delegation on.
 - It **audits each decision**: the approval and each refusal go in the audit log
   ([commands](commands.md#audit-log)), with its reason. An approval says that the policy
   gave it, and no person.
+
+If the plan is stopped and resumed, the release follows the run that resumed it, and its
+sign-off is yours. To **give up a bump** before it is tagged, stop its plan or close its pull
+request, wait for the hold, then turn automatic releases off and back on. The audit log
+records it, and the flow waits for its trigger again.
 
 ## The checks on the merge commit
 
@@ -123,8 +134,12 @@ When the bump's pull request has merged, the boss waits for the default branch's
 workflows (the ones `--workflow` names, else those the branch's protection requires) to
 finish on the **merge commit**.
 
-- Missing or unfinished runs wait. Unreadable or empty branch requirements hold the
-  release; fix access or name the GitHub Actions workflows with `--workflow`.
+- Unfinished runs wait. So does a missing one, for up to 90 minutes; then the release is
+  held until it runs on that commit or you correct the required workflows. Unreadable or
+  empty branch requirements hold the release; fix access or name the GitHub Actions
+  workflows with `--workflow`.
+- A skipped or neutral check passes branch protection, as on GitHub. A workflow you named
+  with `--workflow` must succeed.
 - A failed check **holds** the release in **Needs you** with the workflow, commit and
   conclusion. The release flow checks again but **never requests a rerun**, even for
   a known flake. You or another service can rerun the check on that commit.
@@ -135,8 +150,8 @@ finish on the **merge commit**.
 
 When the checks pass, the boss runs the repository's publish as
 [`proofkin release publish`](lifecycle.md#when-a-task-branch-is-done-with) does, with the
-notes `proofkin release notes` writes for what was merged since the last release through
-the bump, including pull requests merged while the plan ran:
+notes `proofkin release notes` writes for the pull requests whose merge commits the tag has
+and the last release doesn't, including those merged while the plan ran:
 
 1. It checks the commit's combined CI status and, if present, its UX workflow. It tags
    the merge commit, never moves or adopts an existing tag, and waits up to 90 minutes
@@ -155,8 +170,9 @@ release in **Needs you**. A tag already made stays.
 ## Deploy
 
 The boss upgrades only from the GitHub repository that built it. When idle, it checks
-its upgrade pin and that its configured release source offers the expected version,
-installs that version and restarts. Deployment is complete when the running boss reports
+its upgrade pin and that its configured release source, which can be a mirror, offers the
+expected version with the verified `SHA256SUMS` and an attested build for its machine. It
+then installs that version and restarts. Deployment is complete when the running boss reports
 the new version. A source build cannot upgrade itself.
 
 [Automatic peer upgrades](plans.md) are separate and off by default. With
@@ -167,7 +183,7 @@ upgrade them follow it when idle. The release does not wait for each peer.
 
 **Tasks → Releases** shows each enabled repository, the version once chosen, the current
 stage and how long it has been there. A **Needs you** item opens the card and shows the
-hold reason. **Bump plan** opens the plan or its saved run. After deployment, the card
+hold reason, including when the boss can't sign in to GitHub. **Bump plan** opens the plan or its saved run. After deployment, the card
 returns to waiting for the next trigger once Latest catches up.
 
 ## After a restart
@@ -178,8 +194,10 @@ in **Needs you** until it passes. If drafting was interrupted before the plan wa
 turn automatic releases off and back on to retry. For a hold during publication,
 verification or before installation, check what happened and correct the problem first,
 then turn the flow off and back on. The boss checkpoints before creating the tag
-reference, editing the release or installing, and won't repeat those writes. If
-installation or restart failed, finish it manually.
+reference, editing the release or installing. When you resume, it makes the tag or the
+release edit again only if GitHub shows that it never happened, and never over someone
+else's change. It never repeats an installation: if that or the restart failed, finish it
+manually.
 
 [Releasing](develop.md#releasing) shows how Proofkin's own releases are made, and
 [the lifecycle](lifecycle.md#when-a-task-branch-is-done-with) has the `release notes` and

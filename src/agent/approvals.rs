@@ -328,7 +328,7 @@ impl Agent {
                 let result = if review.interrupted {
                     Err(anyhow!("the sign-off was superseded before the restart"))
                 } else {
-                    bump.check(self, &steps, &review.profile)
+                    bump.check(self, &steps, &review.profile).await
                 };
                 let log = AuditLog::new(review.profile.audit_path());
                 let entry = bump.audit(self, task_id, ask, &review.origin, &steps, &result);

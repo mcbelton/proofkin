@@ -809,9 +809,11 @@ impl Agent {
 
     /// A release the boss itself just published. Don't queue a replaceable peer request:
     /// try again next tick if busy and checkpoint the exact version before installing.
+    /// `manifest`: the SHA-256 of the SHA256SUMS it was verified with.
     pub(crate) async fn deploy_release(
         &self,
         version: Version,
+        manifest: &str,
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()> {
         let upgrades = &self.inner.upgrades;
@@ -835,6 +837,9 @@ impl Agent {
             latest == version,
             "the boss's --upgrade source offers v{latest}, not v{version}"
         );
+        // It can be a mirror that is still copying the release. After the checkpoint, a
+        // failed install needs the owner.
+        updater.check(version, manifest).await?;
         self.inner.check_pin(version)?;
         reserve()?;
         self.inner
@@ -2285,6 +2290,12 @@ mod tests {
                 "1.2.4".parse()
             }
 
+            async fn check(&self, version: Version, manifest: &str) -> Result<()> {
+                assert_eq!(version.to_string(), "1.2.4");
+                ensure!(manifest == "sums", "another SHA256SUMS");
+                Ok(())
+            }
+
             async fn install(&self, version: Version) -> Result<Installed> {
                 self.0.send(format!("install {version}"))?;
                 let log = self.0.clone();
@@ -2315,20 +2326,32 @@ mod tests {
             log.send("checkpoint".into())?;
             Ok(())
         };
-        boss.deploy_release(version, &mut reserve).await.unwrap();
+        boss.deploy_release(version, "sums", &mut reserve)
+            .await
+            .unwrap();
         drop(busy);
         profile
             .set_upgrade_pin(Some("1.2.3".parse().unwrap()))
             .unwrap();
-        assert!(boss.deploy_release(version, &mut reserve).await.is_err());
+        assert!(
+            boss.deploy_release(version, "sums", &mut reserve)
+                .await
+                .is_err()
+        );
         profile.set_upgrade_pin(None).unwrap();
         assert!(
-            boss.deploy_release("1.2.5".parse().unwrap(), &mut reserve)
+            boss.deploy_release("1.2.5".parse().unwrap(), "sums", &mut reserve)
+                .await
+                .is_err()
+        );
+        // The upgrade source is a mirror with other files: hold before the checkpoint.
+        assert!(
+            boss.deploy_release(version, "other", &mut reserve)
                 .await
                 .is_err()
         );
         assert!(events.is_empty());
-        let deploy = boss.deploy_release(version, &mut reserve);
+        let deploy = boss.deploy_release(version, "sums", &mut reserve);
         tokio::pin!(deploy);
         assert!(futures_util::poll!(&mut deploy).is_pending());
         assert!(boss.restarting());

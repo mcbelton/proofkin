@@ -341,7 +341,7 @@ fn listed(files: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn full_commit(id: &str) -> bool {
+pub(crate) fn full_commit(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1921,7 +1921,7 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
     }
 }
 
-async fn has_commit(clone: &Path, commit: &str) -> bool {
+pub(crate) async fn has_commit(clone: &Path, commit: &str) -> bool {
     git(clone, &["cat-file", "-e", &format!("{commit}^{{commit}}")])
         .await
         .is_ok()
@@ -1944,7 +1944,7 @@ async fn ensure_commit(github: &dyn Github, repo: &Repo, commit: &str) -> Result
 }
 
 /// `git -C dir <args>`, without prompts or inherited credentials.
-async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)

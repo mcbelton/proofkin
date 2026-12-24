@@ -1771,7 +1771,7 @@ proofkin mcp add shop github --url https://api.githubcopilot.com/mcp/x/projects 
 ```
 
 **[Automatic release settings](releases.md).** `proofkin release auto --repo shop --profile boss`
-shows the settings for a linked GitHub repository (folder name or `owner/repo`).
+shows the settings for a linked github.com repository (folder name or `owner/repo`).
 Add `--json` for JSON. Releases are **off by default**. Use `on` or `off` to change
 the switch, or `show` for a read-only command. Changing the trigger or workflows alone
 leaves the switch as it was. The running boss with the web UI checks enabled repositories
@@ -1785,7 +1785,7 @@ proofkin release auto off --repo shop --profile boss
 ```
 
 Choose one trigger: `--after N` merged items (N must be positive), `--after-set`
-when a set finishes (the default), `--urgent` as soon as a P0 or P1 item merges, or
+when a set finishes (the default), `--urgent` within about five minutes of a P0 or P1 item's merge, or
 `--schedule "weekdays 08:30"` using the boss's local plan schedule syntax.
 By default, the required workflows are those the default branch's protection rules
 require. Repeat `--workflow NAME` to replace the list, or use `--branch-protection`
@@ -1803,12 +1803,15 @@ the plan. The three steps are the version edit, its `approve @me` sign-off and t
 pull request. Only a signed change of the two matching package version lines in
 `Cargo.toml` and `Cargo.lock` qualifies for automatic sign-off. A refusal waits for
 you. Turning the flow off stops polling and automatic sign-off, not a running plan.
+To give up a bump, stop its plan or close its pull request, then turn the flow off and on
+once it is held.
 
 After the merge, the boss waits for the required GitHub Actions workflows on the
 **merge commit**. A failed workflow appears in **Needs you** with its name, commit
-and conclusion. The boss checks again but never requests a rerun. Missing runs
-wait; unreadable or empty branch requirements hold the release until you fix access
-or choose workflows.
+and conclusion. The boss checks again but never requests a rerun. A missing run
+waits up to 90 minutes, then holds the release; unreadable or empty branch requirements
+hold it until you fix access or choose workflows. Skipped and neutral checks pass branch
+protection, but not a workflow you named.
 
 When the release is **ready**, the boss refreshes `release notes` through the bump,
 including pull requests merged while the plan ran. It uses the same CI, UX and tag
@@ -1823,11 +1826,12 @@ notes, then checks that both Latest and the version-specific `--upgrade` lookup 
 that release. It downloads the manifest, attestations and archives without a token
 and checks the hashes and build provenance. A missing or failed check goes to
 **Needs you**. The tag stays. Fix the problem on GitHub, then turn automatic releases
-off and back on to resume from the checkpoint, not to repeat a write.
+off and back on to resume from the checkpoint. A tag or release edit is made again only
+if GitHub shows that it never happened.
 
 **Deploy.** Only a release build of the boss can upgrade itself, and only for the
-GitHub repository that built it. When idle it checks its upgrade pin and configured
-release source, installs the exact version and restarts. The running boss must report
+GitHub repository that built it. When idle it checks its upgrade pin and that its
+configured release source has the verified files, installs the exact version and restarts. The running boss must report
 that version before the release counts as deployed. If installation or restart fails,
 finish it manually; the boss won't install twice. With `proofkin plans upgrade-peers on`,
 older peers that allow the boss to upgrade them follow it when idle, as described in
@@ -1836,7 +1840,8 @@ older peers that allow the boss to upgrade them follow it when idle, as describe
 `GET /api/repos/{name}/release` returns the saved stage (`trigger`, `bump`, `merge`,
 `checks`, `ready`, `publish`, `verify`, `deploy`, `restart` or `deployed`),
 `entered_ms`, `version`, `plan`, `plan_id`, `run`, `pull_request`,
-`commit`, `hold` and `held_ms`, or `null` before setup. `GET /api/state` includes
+`commit`, `hold` and `held_ms`, with `setup` while the boss can't sign in to GitHub,
+or `null` before setup. `GET /api/state` includes
 `releases` summaries for enabled repositories; `release-flows` events update them.
 A restart follows the saved plan, pull request, checks, tag or deployment without
 starting over. If a draft was interrupted before it was saved, the boss holds instead

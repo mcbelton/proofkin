@@ -336,6 +336,13 @@ impl Prepared {
         Ok(())
     }
 
+    /// Whether GitHub shows the repository without any such tag.
+    pub(crate) async fn absent(&self, api: &dyn GitHub) -> Result<bool> {
+        let repository = target(api, &self.repo, &self.tag).await?;
+        Ok(repository["nameWithOwner"] == self.repo
+            && repository.get("ref").is_some_and(Value::is_null))
+    }
+
     pub(crate) async fn confirmed<'a>(&'a self, api: &'a dyn GitHub) -> Result<Tagged<'a>> {
         let repository = target(api, &self.repo, &self.tag).await?;
         let tag = &repository["ref"]["target"];

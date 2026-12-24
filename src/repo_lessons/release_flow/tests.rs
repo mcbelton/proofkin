@@ -31,6 +31,13 @@ struct Fake {
     foreign_tag: bool,
     building: bool,
     running: Option<&'static str>,
+    /// This write fails before GitHub makes it.
+    rejected: Option<&'static str>,
+    closed: bool,
+    stopped: bool,
+    no_runs: bool,
+    truncated: bool,
+    restart_due: bool,
 }
 
 #[async_trait]
@@ -45,7 +52,7 @@ impl Api for Fake {
                     "oid":"old","committedDate":"2026-01-01T00:00:00Z"}}})
         } else if query.contains("query ReleaseTarget") {
             assert_eq!(vars["tag"], "refs/tags/v1.2.4");
-            let tagged = self.foreign_tag || self.called("POST git/refs") > 0;
+            let tagged = self.foreign_tag || self.called("tagged") > 0;
             let object = if self.foreign_tag {
                 "someone-elses-tag"
             } else {
@@ -65,12 +72,19 @@ impl Api for Fake {
                     "labels":{"nodes":[{"name":if self.ordinary {"P2"} else {"P1"}}]},
                     "milestone":{"state":if self.ordinary {"OPEN"} else {"CLOSED"}}}]}})];
             if self.called("pulls/17") > 0 {
-                for (number, title, day) in [(9, "Late", 3), (17, "Bump", 4), (18, "Next", 5)] {
+                // The next one merged in the same second as the bump, but after it.
+                for (number, title, day, commit) in [
+                    (9, "Late", 3, "late"),
+                    (17, "Bump", 4, SHA),
+                    (18, "Next", 4, "next"),
+                ] {
                     nodes.push(json!({"number":number,"title":title,
-                        "mergedAt":format!("2026-01-0{day}T00:00:00Z")}));
+                        "mergedAt":format!("2026-01-0{day}T00:00:00Z"),
+                        "mergeCommit":{"oid":commit}}));
                 }
             }
-            json!({"pullRequests":{"nodes":nodes}})
+            json!({"pullRequests":{"nodes":nodes,
+                "pageInfo":{"hasNextPage":self.truncated,"endCursor":"next"}}})
         };
         Ok(Reply {
             data: json!({"repository":repo}),
@@ -98,7 +112,8 @@ impl Hub for Fake {
             "in_progress"
         };
         Ok(match path {
-            "pulls/17" => json!({"merged":self.merged, "state":"open",
+            "pulls/17" => json!({"merged":self.merged,
+                "state":if self.closed {"closed"} else {"open"},
                 "base":{"ref":"main","repo":{"full_name":"example/app","default_branch":"main"}},
                 "merge_commit_sha":SHA}),
             "rules/branches/main" if self.protected => json!([]),
@@ -111,12 +126,15 @@ impl Hub for Fake {
                     json!({"name":"windows","head_branch":branch,"head_sha":sha,"event":"push",
                         "id":id,"run_number":id,"status":status,"conclusion":result,"check_suite_id":id})
                 };
-                json!({"workflow_runs":[
+                let mut runs = vec![
                     run("topic", SHA, 8, "completed", Some("success")),
                     run("main", "other", 7, "completed", Some("success")),
-                    run("main", SHA, 6, status, self.conclusion),
-                    run("main", SHA, 5, "completed", Some("success"))
-                ]})
+                ];
+                if !self.no_runs {
+                    runs.push(run("main", SHA, 6, status, self.conclusion));
+                    runs.push(run("main", SHA, 5, "completed", Some("success")));
+                }
+                json!({"workflow_runs":runs})
             }
             p if p.starts_with(&format!("commits/{SHA}/check-runs?")) && self.protected => {
                 let (status, conclusion) = if self.failed_job {
@@ -166,8 +184,10 @@ impl Boss for Fake {
     async fn upgrade(
         &self,
         version: Version,
+        manifest: &str,
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()> {
+        assert_eq!(manifest, crate::evidence::sha256_hex(&self.file(FILES[0])));
         reserve()?;
         self.calls
             .lock()
@@ -178,6 +198,10 @@ impl Boss for Fake {
 
     fn previous(&self, _: &Repo) -> Result<Option<String>> {
         Ok(Some(PLAN.replace("1.2.4", "1.2.3")))
+    }
+
+    fn admit_draft(&self) -> Option<Box<dyn Send>> {
+        (!self.restart_due).then(|| Box::new(()) as Box<dyn Send>)
     }
 
     async fn draft(&self, ask: Ask) -> Result<String> {
@@ -203,14 +227,16 @@ impl Boss for Fake {
         Ok(42)
     }
 
-    fn progress(&self, _: &str) -> Result<Option<Progress>> {
+    fn progress(&self, run: &str) -> Result<Option<Progress>> {
         let started = self.calls.lock().unwrap().iter().any(|c| c == "submit");
         Ok(started.then(|| Progress {
             plan: 42,
-            pull: Some(PullRef {
+            run: run.to_owned(),
+            pull: (!self.stopped).then(|| PullRef {
                 number: 17,
                 url: "https://github.com/example/app/pull/17".into(),
             }),
+            ended: self.stopped,
         }))
     }
 }
@@ -274,9 +300,15 @@ impl Fake {
 impl GitHub for Fake {
     async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
         let path = endpoint.strip_prefix("repos/example/app/").unwrap();
-        self.calls.lock().unwrap().push(format!("{method} {path}"));
+        let call = format!("{method} {path}");
+        self.calls.lock().unwrap().push(call.clone());
+        ensure!(self.rejected != Some(call.as_str()), "connection lost");
         Ok(match (method, path) {
             ("GET", p) if p == format!("compare/{SHA}...main") => json!({"status":"ahead"}),
+            ("GET", p) if p == format!("compare/old...{SHA}?per_page=100&page=1") => {
+                json!({"total_commits":3,
+                    "commits":[{"sha":"other"},{"sha":"late"},{"sha":SHA}]})
+            }
             ("POST", "git/tags") => {
                 let body = body.unwrap();
                 assert_eq!(body["object"], SHA);
@@ -288,6 +320,7 @@ impl GitHub for Fake {
                     body.unwrap(),
                     json!({"ref":"refs/tags/v1.2.4","sha":OBJECT})
                 );
+                self.calls.lock().unwrap().push("tagged".into());
                 json!({"ref":"refs/tags/v1.2.4"})
             }
             ("GET", p) if p.starts_with("actions/runs?event=push") => {
@@ -307,7 +340,7 @@ impl GitHub for Fake {
                 *self.published.lock().unwrap() = Some(body);
                 self.release()
             }
-            ("GET", "releases/latest" | "releases/tags/v1.2.4") => self.release(),
+            ("GET", "releases/71" | "releases/latest" | "releases/tags/v1.2.4") => self.release(),
             _ => panic!("unexpected {method} {endpoint}"),
         })
     }
@@ -593,24 +626,220 @@ async fn a_failed_public_upgrade_download_holds_the_published_release_across_res
     assert_eq!(fake.called("PATCH releases/71"), 1);
     assert_eq!(fake.called("upgrade 1.2.4"), 0);
     fake.broken_upgrade = None;
-    for enabled in [false, true] {
-        Change {
-            enabled: Some(enabled),
-            ..Default::default()
-        }
-        .save(
-            &p,
-            &repo,
-            &By {
-                name: "owner".into(),
-                id: "id".into(),
-            },
-            "test",
-        )
-        .unwrap();
-    }
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
     reach(&p, &repo, &fake, Stage::Deploy).await;
     assert_eq!(fake.called("PATCH releases/71"), 1);
+}
+
+fn switch(p: &Profile, repo: &Repo, enabled: bool) {
+    let change = Change {
+        enabled: Some(enabled),
+        ..Default::default()
+    };
+    let by = By {
+        name: "owner".into(),
+        id: "id".into(),
+    };
+    change.save(p, repo, &by, "test").unwrap();
+}
+
+fn hold(p: &Profile, repo: &Repo) -> String {
+    let state = read(p, repo).unwrap().unwrap();
+    state
+        .hold
+        .unwrap_or_else(|| panic!("not held at {:?}", state.stage))
+}
+
+fn ready() -> Fake {
+    Fake {
+        merged: true,
+        conclusion: Some("success"),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_lost_tag_or_release_edit_is_made_once_more_after_the_owner_resumes() {
+    for (write, stage) in [
+        ("POST git/refs", Stage::Publish),
+        ("PATCH releases/71", Stage::Verify),
+    ] {
+        let (_root, p, repo) = fixture(false);
+        let mut fake = ready();
+        fake.rejected = Some(write);
+        reach(&p, &repo, &fake, Stage::Ready).await;
+        for _ in 0..4 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+        }
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, stage);
+        assert!(hold(&p, &repo).contains("connection lost"));
+        assert_eq!(fake.called(write), 1, "not again by itself");
+        // Turned off, the ordinary Latest poll still leaves this release alone.
+        switch(&p, &repo, false);
+        assert!(manages(&p, "example/app", "1.2.4".parse().unwrap()).unwrap());
+        fake.rejected = None;
+        switch(&p, &repo, true);
+        reach(&p, &repo, &fake, Stage::Deploy).await;
+        assert_eq!(fake.called(write), 2);
+        assert_eq!(fake.called("tagged"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_release_edit_never_overwrites_someone_elses() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    fake.rejected = Some("PATCH releases/71");
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert!(hold(&p, &repo).contains("connection lost"));
+    fake.rejected = None;
+    *fake.published.lock().unwrap() = Some(json!({"name":"Mine","body":"By hand"}));
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert!(hold(&p, &repo).contains("changed on GitHub"));
+    assert_eq!(fake.called("PATCH releases/71"), 1);
+}
+
+#[tokio::test]
+async fn an_abandoned_bump_is_replaced_once_the_owner_turns_releases_off_and_on() {
+    for closed in [true, false] {
+        let (_root, p, repo) = fixture(false);
+        let mut fake = Fake {
+            closed,
+            stopped: !closed,
+            ..Default::default()
+        };
+        reach(&p, &repo, &fake, Stage::Bump).await;
+        for _ in 0..4 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+        }
+        let why = hold(&p, &repo);
+        assert!(why.contains("without"), "{why}");
+        switch(&p, &repo, false);
+        switch(&p, &repo, true);
+        let state = read(&p, &repo).unwrap().unwrap();
+        assert_eq!(state.stage, Stage::Trigger);
+        assert!(state.plan.is_none() && state.pull_request.is_none());
+        let audit = crate::audit::AuditLog::read(&p.audit_path(), 10).unwrap();
+        let origin = audit.last().unwrap().origin.as_deref().unwrap();
+        assert!(origin.contains("giving up the untagged release v1.2.4"));
+        fake.calls.lock().unwrap().clear();
+        (fake.closed, fake.stopped) = (false, false);
+        reach(&p, &repo, &fake, Stage::Merge).await;
+        assert_eq!(fake.called("draft"), 1);
+        // An open bump isn't abandoned.
+        switch(&p, &repo, false);
+        switch(&p, &repo, true);
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, Stage::Merge);
+    }
+}
+
+#[tokio::test]
+async fn a_required_workflow_that_never_runs_holds_after_ninety_minutes() {
+    for protected in [false, true] {
+        let (_root, p, repo) = fixture(protected);
+        let mut fake = ready();
+        (fake.protected, fake.no_runs) = (protected, true);
+        reach(&p, &repo, &fake, Stage::Checks).await;
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        assert!(read(&p, &repo).unwrap().unwrap().hold.is_none());
+        Store::update(&p.dir, &repo, |s| {
+            s.release_flow.as_mut().unwrap().entered_ms -= WAIT.as_millis() as u64;
+        })
+        .unwrap();
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        let why = hold(&p, &repo);
+        let name = if protected { "tests" } else { "windows" };
+        assert!(why.contains(name) && why.contains(SHA) && why.contains("90 minutes"));
+        fake.no_runs = false;
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, Stage::Ready);
+    }
+}
+
+#[tokio::test]
+async fn skipped_and_neutral_pass_branch_protection_but_not_a_named_workflow() {
+    for conclusion in ["skipped", "neutral"] {
+        for protected in [true, false] {
+            let (_root, p, repo) = fixture(protected);
+            let mut fake = ready();
+            (fake.protected, fake.conclusion) = (protected, Some(conclusion));
+            reach(&p, &repo, &fake, Stage::Checks).await;
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            if protected {
+                assert_eq!(read(&p, &repo).unwrap().unwrap().stage, Stage::Ready);
+            } else {
+                assert!(hold(&p, &repo).contains(conclusion));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_history_holds_the_trigger_and_is_read_less_often() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = Fake {
+        truncated: true,
+        ..Default::default()
+    };
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert!(hold(&p, &repo).contains("incomplete release notes"));
+    assert_eq!(next_look(&p, &repo).unwrap(), Duration::from_secs(300));
+    fake.truncated = false;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(read(&p, &repo).unwrap().unwrap().stage, Stage::Bump);
+    assert_eq!(next_look(&p, &repo).unwrap(), Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_draft_waits_while_the_boss_is_due_to_restart() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = Fake {
+        restart_due: true,
+        ..Default::default()
+    };
+    let due = reach(&p, &repo, &fake, Stage::Bump).await;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(read(&p, &repo).unwrap().unwrap(), due);
+    assert_eq!(fake.called("draft"), 0);
+    fake.restart_due = false;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(fake.called("draft"), 1);
+}
+
+#[tokio::test]
+async fn a_setup_failure_is_the_cards_hold_until_it_ends() {
+    let (_root, p, repo) = fixture(false);
+    let error = anyhow::anyhow!("no GitHub account can read example/app");
+    note_setup(&p, &repo, Some(&error)).unwrap();
+    let held = cards(&p).unwrap();
+    let why = held[0]["hold"].as_str().unwrap();
+    assert!(why.contains("no GitHub account"));
+    note_setup(&p, &repo, Some(&error)).unwrap();
+    assert_eq!(cards(&p).unwrap(), held);
+    note_setup(&p, &repo, None).unwrap();
+    assert!(cards(&p).unwrap()[0]["hold"].is_null());
+    reach(&p, &repo, &Fake::default(), Stage::Bump).await;
+}
+
+#[test]
+fn only_github_com_repositories_can_turn_automatic_releases_on() {
+    let (_root, p, mut repo) = fixture(false);
+    repo.host = "github.example.com".into();
+    let change = Change {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    let by = By {
+        name: "owner".into(),
+        id: "id".into(),
+    };
+    let error = change.save(&p, &repo, &by, "test").unwrap_err();
+    assert!(error.to_string().contains("github.com"), "{error}");
+    assert!(!Settings::read(&p, &repo).unwrap().enabled);
 }
 
 fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {

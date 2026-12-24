@@ -8,7 +8,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::{By, Store, audit_repo};
 use crate::Profile;
 use crate::github::Repo;
-use crate::repo_account::RepoHost;
 use crate::schedule::When;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,15 +57,22 @@ fn supplied<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Opti
     T::deserialize(d).map(Some)
 }
 
+/// Checking the assets and deploying read github.com itself: a release on another host
+/// would stop after it was published.
+pub(crate) fn check_repo(repo: &Repo) -> Result<()> {
+    ensure!(
+        repo.host.eq_ignore_ascii_case("github.com"),
+        "automatic releases need a repository on github.com, not {}",
+        repo.host
+    );
+    crate::release_publish::check_target(&repo.slug)
+}
+
 impl Change {
     pub fn save(self, profile: &Profile, repo: &Repo, by: &By, from: &str) -> Result<Settings> {
         ensure!(self != Self::default(), "say enabled, trigger or workflows");
-        ensure!(
-            self.enabled != Some(true) || RepoHost::of_host(&repo.host) == RepoHost::Github,
-            "automatic releases need a GitHub repository"
-        );
         if self.enabled == Some(true) {
-            crate::release_publish::check_target(&repo.slug)?;
+            check_repo(repo)?;
         }
         if let Some(Trigger::Schedule(when)) = &self.trigger {
             When::parse(when)?;
@@ -79,7 +85,7 @@ impl Change {
                 );
             }
         }
-        let (settings, changed) = Store::update(&profile.dir, repo, |store| {
+        let (settings, changed, abandoned) = Store::update(&profile.dir, repo, |store| {
             let old = &mut store.release_auto;
             let settings = Settings {
                 enabled: self.enabled.unwrap_or(old.enabled),
@@ -87,14 +93,20 @@ impl Change {
                 workflows: self.workflows.unwrap_or_else(|| old.workflows.clone()),
             };
             let changed = *old != settings;
+            let mut abandoned = None;
             if settings.enabled
                 && (!old.enabled || old.trigger != settings.trigger)
                 && store.release_flow.as_ref().is_none_or(|s| {
                     s.stage == super::release_flow::Stage::Trigger
-                        || (!old.enabled && s.hold.is_some() && s.plan.is_none())
+                        || (!old.enabled && (s.abandoned || (s.hold.is_some() && s.plan.is_none())))
                 })
             {
-                store.release_flow = Some(super::release_flow::State::waiting_for_trigger());
+                let next = super::release_flow::State::waiting_for_trigger();
+                abandoned = store
+                    .release_flow
+                    .replace(next)
+                    .filter(|s| s.abandoned)
+                    .and_then(|s| s.version);
             } else if settings.enabled
                 && !old.enabled
                 && let Some(flow) = &mut store.release_flow
@@ -102,17 +114,20 @@ impl Change {
                 flow.resume_publication();
             }
             *old = settings.clone();
-            (settings, changed)
+            (settings, changed, abandoned)
         })?;
         if changed {
             let state = if settings.enabled { "on" } else { "off" };
+            let gave_up = abandoned.map_or_else(String::new, |version| {
+                format!(", giving up the untagged release v{version}")
+            });
             audit_repo(
                 profile,
                 repo,
                 by,
                 &serde_json::to_string(&settings)?,
                 format!(
-                    "automatic releases of {} set to {state} by {} from {from}",
+                    "automatic releases of {} set to {state} by {} from {from}{gave_up}",
                     repo.slug, by.name
                 ),
             );

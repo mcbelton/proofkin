@@ -8,9 +8,11 @@ use regex::Regex;
 use crate::agent::{Agent, ApprovalAsk, ApprovalSteps};
 use crate::audit::AuditEntry;
 use crate::evidence::EvidenceKind;
+use crate::github::Repo;
 use crate::llm::{Access, LlmTask, Provider};
 use crate::plan::StepState;
-use crate::repo_account::RepoRef;
+use crate::repo_account::{Cli, RepoRef, github_for};
+use crate::repo_lessons::{full_commit, git, has_commit};
 use crate::signoff_changes::signed_patch;
 use crate::upgrade::Version;
 
@@ -24,12 +26,63 @@ pub struct ReleaseBump {
     pub new: Version,
 }
 
+/// A version edit's package, and the lines its hunk had before it.
+struct VersionEdit<'a> {
+    name: &'a str,
+    /// The hunk's first line in the file, from 0.
+    start: usize,
+    lines: Vec<&'a str>,
+    /// Where in `lines` the package's table starts.
+    table: usize,
+}
+
+impl VersionEdit<'_> {
+    /// A hunk can end before the entry's `source`. Read the whole entry in the base's
+    /// Cargo.lock: Cargo writes just these lines for a package of the repository itself.
+    fn ensure_local(&self, lock: &str) -> Result<()> {
+        let lines: Vec<_> = lock.split('\n').collect();
+        ensure!(
+            lines.get(self.start..self.start + self.lines.len()) == Some(self.lines.as_slice()),
+            "the patch doesn't match Cargo.lock at its signed base"
+        );
+        let local = |line: &str| {
+            line.is_empty()
+                || line == "]"
+                || ["name = \"", "version = \"", "dependencies = [", " \""]
+                    .iter()
+                    .any(|start| line.starts_with(start))
+        };
+        let other = lines[self.start + self.table + 1..]
+            .iter()
+            .take_while(|line| !line.starts_with('['))
+            .find(|line| !local(line));
+        if let Some(line) = other {
+            bail!("the Cargo.lock change isn't in a local package: its entry has {line:?}");
+        }
+        Ok(())
+    }
+}
+
+/// Cargo.lock at the signed base, from the boss's own clone.
+async fn base_lock(profile: &crate::Profile, repo: &Repo, base: &str) -> Result<String> {
+    ensure!(full_commit(base), "the signed base isn't a full commit id");
+    if !has_commit(&repo.path, base).await {
+        github_for(profile, &repo.host, &repo.slug, &Cli::gh())
+            .await?
+            .fetched_branch_head(repo)
+            .await?;
+    }
+    git(&repo.path, &["show", &format!("{base}:Cargo.lock")])
+        .await
+        .context("could not read Cargo.lock at the signed base")
+}
+
 impl ReleaseBump {
     pub(crate) fn ensure_enabled(
         &self,
         profile: &crate::Profile,
         name: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Repo> {
         crate::release_publish::check_target(&self.repository.slug)?;
         let linked = crate::github::RepoStore::load(&profile.repos_path())?;
         let folder = linked.get(name.context("missing bump folder")?)?;
@@ -39,7 +92,7 @@ impl ReleaseBump {
                 && crate::repo_lessons::release_auto::Settings::read(profile, folder)?.enabled,
             "automatic releases are off for this repository"
         );
-        Ok(())
+        Ok(folder.clone())
     }
 
     pub(crate) fn audit(
@@ -83,7 +136,7 @@ impl ReleaseBump {
         entry
     }
 
-    pub(crate) fn check(
+    pub(crate) async fn check(
         &self,
         agent: &Agent,
         steps: &ApprovalSteps,
@@ -131,9 +184,10 @@ impl ReleaseBump {
             ),
             "the signed folder isn't known to be in the release repository"
         );
-        self.check_patch(patch)?;
+        let lock = self.check_patch(patch)?;
         // A running plan can outlive a settings change (including across a restart).
-        self.ensure_enabled(profile, evidence.share.as_deref())?;
+        let folder = self.ensure_enabled(profile, evidence.share.as_deref())?;
+        lock.ensure_local(&base_lock(profile, &folder, &git.base).await?)?;
         let digest = git
             .patch_sha256
             .as_deref()
@@ -145,7 +199,8 @@ impl ReleaseBump {
         ))
     }
 
-    fn check_patch(&self, patch: &str) -> Result<()> {
+    /// The Cargo.lock edit of a patch that changes just the version in both files.
+    fn check_patch<'a>(&self, patch: &'a str) -> Result<VersionEdit<'a>> {
         ensure!(self.old < self.new, "the release version must increase");
         ensure!(
             patch.len() <= crate::worktree::MAX_PATCH_BYTES && patch.ends_with('\n'),
@@ -161,17 +216,18 @@ impl ReleaseBump {
         } else {
             (second, first)
         };
-        let name = self.package(manifest, "Cargo.toml")?;
+        let name = self.package(manifest, "Cargo.toml")?.name;
+        let lock = self.package(lock, "Cargo.lock")?;
         ensure!(
-            self.package(lock, "Cargo.lock")? == name,
+            lock.name == name,
             "the Cargo.lock version belongs to another package"
         );
-        Ok(())
+        Ok(lock)
     }
 
     /// Consume a whole Git file diff, not just its +/- lines. This rules out mode changes,
     /// renames, extra hunks and unrecognised metadata as well as extra edits.
-    fn package<'a>(&self, file: &'a str, path: &str) -> Result<&'a str> {
+    fn package<'a>(&self, file: &'a str, path: &str) -> Result<VersionEdit<'a>> {
         static INDEX: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^index [0-9a-f]{4,64}\.\.[0-9a-f]{4,64} 100644$").unwrap()
         });
@@ -240,14 +296,23 @@ impl ReleaseBump {
                 "the Cargo.lock change isn't in a local package"
             );
         }
-        name.strip_prefix(" name = \"")
+        let name = name
+            .strip_prefix(" name = \"")
             .and_then(|s| s.strip_suffix('"'))
             .filter(|s| {
                 !s.is_empty()
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
-            .ok_or_else(|| anyhow!("missing package name in {path}"))
+            .ok_or_else(|| anyhow!("missing package name in {path}"))?;
+        // Every line but the added one was there before, after its one-byte mark.
+        let old = before.iter().chain([removed]).chain(after);
+        Ok(VersionEdit {
+            name,
+            start: hunk[1].parse::<usize>()? - 1,
+            lines: old.map(|line| &line[1..]).collect(),
+            table: prefix.len(),
+        })
     }
 }
 
@@ -354,19 +419,64 @@ index 3456789..4567890 100644
         }
     }
 
+    /// Cargo.lock where PATCH's hunk expects its package, then `rest`.
+    fn lock(rest: &str) -> String {
+        format!(
+            "{}[[package]]\nname = \"widget\"\nversion = \"1.2.3\"\ndependencies = [\n \"other\",\n{rest}",
+            "\n".repeat(50)
+        )
+    }
+
+    #[test]
+    fn a_bump_refuses_a_registry_package_whose_source_is_outside_the_hunk() {
+        let next = "\n[[package]]\nname = \"other\"\nsource = \"registry+example\"\n";
+        let own = lock(&format!("]\n{next}"));
+        let release = bump();
+        let edit = release.check_patch(PATCH).unwrap();
+        edit.ensure_local(&own).unwrap();
+        for other in [
+            lock(&format!("]\nsource = \"registry+example\"\n{next}")),
+            lock(&format!("]\n# One\n# Two\n# Three\nsource = \"x\"\n{next}")),
+            lock(&format!("]\n\"source\" = \"registry+example\"\n{next}")),
+        ] {
+            let error = edit.ensure_local(&other).unwrap_err().to_string();
+            assert!(error.contains("local package"), "{error}");
+        }
+        let moved = edit.ensure_local(&own[1..]).unwrap_err().to_string();
+        assert!(moved.contains("signed base"), "{moved}");
+    }
+
+    /// A clone in `dir` whose only commit has `lock`; its id.
+    async fn clone_with(dir: &std::path::Path, lock: &str) -> String {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), lock).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "core.autocrlf", "false"],
+            &["add", "Cargo.lock"],
+            &["commit", "--no-gpg-sign", "-m", "base"],
+        ] {
+            git(dir, args).await.unwrap();
+        }
+        let head = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
+        head.trim().to_owned()
+    }
+
     const WORKER: &str = r#"{ "name": "worker", "trust": { "own": true },
         "hello": { "capabilities": ["copilot"],
             "shares": [{ "name": "app", "repo": "example/widgets", "access": "workspace-write" }] },
         "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }] }"#;
 
-    fn signed(boss: iroh::EndpointId, patch: &str) -> StepState {
+    fn signed(boss: iroh::EndpointId, base: &str, patch: &str) -> StepState {
         let key = serde_json::from_str::<TestPeer>(WORKER).unwrap().key();
         let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key.public(), boss, 7);
         evidence.provider = Some(Provider::Codex);
         evidence.share = Some("app".into());
         evidence.git = Some(GitCommit {
             branch: "release".into(),
-            base: "base".into(),
+            base: base.into(),
             commit: Some("head".into()),
             files: vec!["Cargo.lock".into(), "Cargo.toml".into()],
             patch_sha256: Some(sha256_hex(patch.as_bytes())),
@@ -406,7 +516,9 @@ index 3456789..4567890 100644
             let review =
                 delegated_review(&plan, &plan.steps[1], &ancestors(&plan, "ok"), &ctx, &[])
                     .unwrap();
-            let steps = vec![("bump".into(), signed(agent.id(), patch))].into();
+            let folder = self.ensure_enabled(profile, Some("app")).unwrap();
+            let base = git(&folder.path, &["rev-parse", "HEAD^"]).await.unwrap();
+            let steps = vec![("bump".into(), signed(agent.id(), base.trim(), patch))].into();
             let answer = tokio::time::timeout(
                 Duration::from_secs(30),
                 agent.ask_approval(
@@ -460,6 +572,7 @@ index 3456789..4567890 100644
             .unwrap();
         };
         enable(true);
+        let base = clone_with(&repo.path, &lock("]\n")).await;
         let agent = boss_with(WORKER).await;
         let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
         let mut ctx = RunContext {
@@ -490,7 +603,7 @@ index 3456789..4567890 100644
                 task,
                 &ask,
                 false,
-                Some(steps(signed(agent.id(), PATCH))),
+                Some(steps(signed(agent.id(), &base, PATCH))),
                 Some(review(&ctx)),
             ),
         )
@@ -513,17 +626,29 @@ index 3456789..4567890 100644
 
         // Even with ordinary delegation on, a refusal waits for the owner, not a model.
         profile.set_delegate_signoffs(true).unwrap();
-        let mut tampered = signed(agent.id(), "different");
+        let mut tampered = signed(agent.id(), &base, "different");
         if let StepState::Done { patch, .. } = &mut tampered {
             *patch = Some(PATCH.into());
         }
         let wrong = PATCH.replacen("widget", "other", 1);
         let extra = PATCH.replace(" edition", "-edition = \"2021\"\n+edition");
         for (state, repo, why) in [
-            (signed(agent.id(), &extra), "example/widgets", "version"),
-            (signed(agent.id(), &wrong), "example/widgets", "package"),
+            (
+                signed(agent.id(), &base, &extra),
+                "example/widgets",
+                "version",
+            ),
+            (
+                signed(agent.id(), &base, &wrong),
+                "example/widgets",
+                "package",
+            ),
             (tampered, "example/widgets", "signed"),
-            (signed(agent.id(), PATCH), "example/another", "repository"),
+            (
+                signed(agent.id(), &base, PATCH),
+                "example/another",
+                "repository",
+            ),
         ] {
             ctx.release_bump.as_mut().unwrap().repository = RepoRef::parse(repo).unwrap();
             let task = agent.new_task_id();
@@ -555,7 +680,8 @@ index 3456789..4567890 100644
         enable(false);
         assert!(
             bump()
-                .check(&agent, &steps(signed(agent.id(), PATCH)), &profile)
+                .check(&agent, &steps(signed(agent.id(), &base, PATCH)), &profile)
+                .await
                 .unwrap_err()
                 .to_string()
                 .contains("off")

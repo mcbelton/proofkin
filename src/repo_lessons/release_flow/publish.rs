@@ -1,19 +1,19 @@
 //! Checkpoint the intended tag, release edit and installation before each visible write.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::evidence::sha256_hex;
 use crate::release_publish::{self, Prepared, Publish, SUMS};
 use crate::upgrade::{self, ATTESTATIONS};
 
-const WAIT: Duration = Duration::from_secs(90 * 60);
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Publication {
     prepared: Prepared,
     notes: String,
+    /// GitHub took the tag.
+    #[serde(default)]
+    tagged: bool,
     checked: Option<Checked>,
 }
 
@@ -22,6 +22,51 @@ struct Checked {
     id: u64,
     assets: BTreeMap<String, u64>,
     manifest: String,
+    /// What the release said before our edit, to tell a lost edit from someone else's.
+    #[serde(default)]
+    before: Option<Value>,
+    #[serde(default)]
+    edited: bool,
+}
+
+/// The release fields our edit sets.
+fn edits(release: &Value) -> Value {
+    json!({"name":release["name"], "body":release["body"], "draft":release["draft"],
+        "prerelease":release["prerelease"]})
+}
+
+fn shows(release: &Value, title: &str, notes: &str) -> bool {
+    release["draft"] == false
+        && release["prerelease"] == false
+        && release["name"] == title
+        // GitHub may answer with other line endings.
+        && release["body"]
+            .as_str()
+            .is_some_and(|text| text.lines().eq(notes.lines()))
+}
+
+/// Every commit `sha` has that `since` doesn't.
+async fn commits(api: &dyn GitHub, repo: &str, since: &str, sha: &str) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for page in 1..=100 {
+        let path = format!("repos/{repo}/compare/{since}...{sha}?per_page=100&page={page}");
+        let answer = api.rest("GET", &path, None).await?;
+        let rows = answer["commits"]
+            .as_array()
+            .context("missing release commits")?;
+        found.extend(
+            rows.iter()
+                .filter_map(|c| c["sha"].as_str())
+                .map(str::to_owned),
+        );
+        if answer["total_commits"].as_u64() == Some(found.len() as u64) {
+            return Ok(found);
+        }
+        if rows.is_empty() {
+            break;
+        }
+    }
+    bail!("GitHub listed only some of the commits between {since} and {sha}")
 }
 
 // The build matrix in release.yml, including both Windows symbols archives.
@@ -81,6 +126,14 @@ impl State {
         repo: &Repo,
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
+        // GitHub may have been slow to show a tag that an earlier try made.
+        if let Some(saved) = &mut self.publication
+            && saved.prepared.confirmed(api).await.is_ok()
+        {
+            saved.tagged = true;
+            self.enter(Stage::Publish);
+            return Ok(());
+        }
         let branch = self.branch.as_deref().context("missing default branch")?;
         let sha = self.commit.as_deref().context("missing merge commit")?;
         ensure!(
@@ -106,17 +159,24 @@ impl State {
             "incomplete release notes: {}",
             notes.notes.join("; ")
         );
-        let cutoff = notes
-            .groups
-            .iter()
-            .flat_map(|g| &g.pull_requests)
-            .find(|pr| pr.number == bump)
-            .with_context(|| format!("release notes are missing bump #{bump}"))?
-            .merged_at
-            .clone();
+        let released = commits(api, &repo.slug, &notes.since_commit, sha).await?;
+        let mut listed = BTreeSet::new();
+        for pr in notes.groups.iter().flat_map(|g| &g.pull_requests) {
+            let merge = pr
+                .merge_commit
+                .as_ref()
+                .with_context(|| format!("GitHub didn't say which commit merged #{}", pr.number))?;
+            if released.contains(merge) {
+                listed.insert(pr.number);
+            }
+        }
+        ensure!(
+            listed.contains(&bump),
+            "release notes are missing bump #{bump}"
+        );
         let quote = |title: &str| crate::outbound::code_span(&title.replace(['\r', '\n'], " "), 0);
         for group in &mut notes.groups {
-            group.pull_requests.retain(|pr| pr.merged_at <= cutoff);
+            group.pull_requests.retain(|pr| listed.contains(&pr.number));
             for pr in &mut group.pull_requests {
                 pr.title = quote(&pr.title);
                 for issue in &mut pr.issues {
@@ -136,11 +196,16 @@ impl State {
         self.publication = Some(Publication {
             prepared: prepared.clone(),
             notes: request.notes,
+            tagged: false,
             checked: None,
         });
         self.enter(Stage::Publish);
         reserve(self)?;
-        prepared.push(api).await
+        prepared.push(api).await?;
+        if let Some(publication) = &mut self.publication {
+            publication.tagged = true;
+        }
+        Ok(())
     }
 
     pub(super) async fn publish(
@@ -149,7 +214,13 @@ impl State {
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
         let publication = self.publication.as_mut().context("missing saved tag")?;
+        if !publication.tagged && publication.prepared.absent(api).await? {
+            // The tag was never made. Check the commit again before another try.
+            self.enter(Stage::Checks);
+            return Ok(());
+        }
         let tagged = publication.prepared.confirmed(api).await?;
+        publication.tagged = true;
         let elapsed = || Duration::from_millis(now_ms().saturating_sub(self.entered_ms));
         if !tagged
             .workflows(
@@ -172,6 +243,8 @@ impl State {
             id,
             assets,
             manifest,
+            before: Some(edits(&release)),
+            edited: false,
         });
         let prepared = publication.prepared.clone();
         let tagged = prepared.confirmed(api).await?;
@@ -181,19 +254,44 @@ impl State {
         tagged
             .set_notes(id, &publication.prepared.title, &publication.notes)
             .await?;
+        if let Some(checked) = self.publication.as_mut().and_then(|p| p.checked.as_mut()) {
+            checked.edited = true;
+        }
         Ok(())
     }
 
     pub(super) async fn verify(&mut self, api: &dyn GitHub, boss: &dyn Boss) -> Result<()> {
-        let publication = self.publication.as_ref().context("missing saved tag")?;
-        let prepared = &publication.prepared;
+        let wanted = self.wanted()?;
+        let publication = self.publication.as_mut().context("missing saved tag")?;
+        let (prepared, notes) = (&publication.prepared, &publication.notes);
         let checked = publication
             .checked
-            .as_ref()
+            .as_mut()
             .context("missing checked assets")?;
-        prepared.confirmed(api).await?;
+        let tagged = prepared.confirmed(api).await?;
         let repo = &prepared.repo;
         let tag = &prepared.tag;
+        if !checked.edited
+            && let Some(before) = &checked.before
+        {
+            let release = api
+                .rest(
+                    "GET",
+                    &format!("repos/{repo}/releases/{}", checked.id),
+                    None,
+                )
+                .await?;
+            if !shows(&release, &prepared.title, notes) {
+                ensure!(
+                    release["tag_name"] == *tag
+                        && edits(&release) == *before
+                        && assets(&release)? == checked.assets,
+                    "release {tag} changed on GitHub before its notes were published"
+                );
+                tagged.set_notes(checked.id, &prepared.title, notes).await?;
+            }
+            checked.edited = true;
+        }
         // Both `--upgrade` and `--upgrade X.Y.Z` must find exactly the release we edited.
         let mut urls = BTreeMap::new();
         for path in ["latest".to_owned(), format!("tags/{tag}")] {
@@ -203,12 +301,7 @@ impl State {
             ensure!(
                 release["tag_name"] == *tag
                     && release["id"] == checked.id
-                    && release["draft"] == false
-                    && release["prerelease"] == false
-                    && release["body"]
-                        .as_str()
-                        .is_some_and(|text| text.lines().eq(publication.notes.lines()))
-                    && release["name"] == prepared.title,
+                    && shows(&release, &prepared.title, notes),
                 "--upgrade path {path} does not show the published release {tag} and its notes"
             );
             ensure!(
@@ -238,10 +331,7 @@ impl State {
         let attested = boss
             .attest(repo, &bundles)
             .context("checking ATTESTATIONS.jsonl")?;
-        ensure!(
-            attested.version == self.wanted()?,
-            "attestation is not for {tag}"
-        );
+        ensure!(attested.version == wanted, "attestation is not for {tag}");
         for name in archives() {
             let bytes = boss.upgrade_file(&name, &urls[&name]).await?;
             ensure!(
@@ -278,7 +368,14 @@ impl State {
             self.stage != Stage::Restart && running < wanted,
             "expected the boss to be running v{wanted}, but it runs v{running}; check the upgrade and restart"
         );
-        boss.upgrade(wanted, &mut || {
+        let manifest = self
+            .publication
+            .as_ref()
+            .and_then(|p| p.checked.as_ref())
+            .context("missing checked assets")?
+            .manifest
+            .clone();
+        boss.upgrade(wanted, &manifest, &mut || {
             self.enter(Stage::Restart);
             reserve(self)
         })
