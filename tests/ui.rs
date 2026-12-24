@@ -6482,9 +6482,13 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
             .await
             .unwrap();
             boss.connect(worker.addr()).await.unwrap();
-            while boss.peers().is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            tokio::time::timeout(wait(), async {
+                while boss.peers().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the worker connects");
             let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
             let (port, token) = rest.split_once("/#t=").unwrap();
             (boss, port.parse::<u16>().unwrap(), token.to_owned())

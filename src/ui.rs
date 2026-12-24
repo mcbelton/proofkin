@@ -4571,6 +4571,7 @@ mod tests {
         let text = "check @worker Report the health of the service";
         let link = |name: &str, created_unix| ScheduleLink {
             name: name.into(),
+            id: format!("id-{name}"),
             created_unix,
             run_unix: 1_700_000_000,
         };

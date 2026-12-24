@@ -335,6 +335,11 @@ pub(super) mod tests {
     }
 
     pub(crate) async fn boss() -> Boss {
+        boss_with(None).await
+    }
+
+    /// [`boss`], its own model `own` when given.
+    pub(crate) async fn boss_with(own: Option<Arc<dyn Executor>>) -> Boss {
         let root = tempfile::tempdir().unwrap();
         let share = root.path().join("app");
         std::fs::create_dir(&share).unwrap();
@@ -364,7 +369,7 @@ pub(super) mod tests {
                 accounts: Vec::new(),
                 workers: None,
             },
-            Some(executor),
+            Some(own.unwrap_or(executor)),
             "127.0.0.1:0".parse().unwrap(),
         )
         .await

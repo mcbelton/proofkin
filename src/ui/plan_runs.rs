@@ -993,6 +993,7 @@ async fn run_plan_here(
     let step_ids = progress.steps.clone();
     let by_watch = progress.by_watch;
     let via = progress.via.clone();
+    let schedule = progress.schedule.clone();
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -1562,13 +1563,42 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
+    let let_go = || {
+        let path = PlanProgress::path(&dir, plan_id);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            shared.system("warn", format!("Could not remove {}: {e}", path.display()));
+        }
+    };
+    // The schedule that started it has its verdict before the file kept for a restart goes: the
+    // agent may stop while its lessons are drawn, and nothing else ties the two together then.
+    let on_schedule = |run: &RunRecord| {
+        let Some(link) = &schedule else {
+            return true;
+        };
+        let outcome = crate::schedule::Outcome {
+            verdict: run.verdict_line(),
+            run_id: Some(run.id.clone()),
+        };
+        link.record(&shared.info.profile.schedules_path(), &outcome)
+            .inspect_err(|e| {
+                shared.system(
+                    "warn",
+                    format!(
+                        "Could not record run {} on schedule '{}': {e:#}",
+                        run.id, link.name
+                    ),
+                );
+            })
+            .is_ok()
+    };
+    let mut recorded = true;
     let saved_run = match run.save(&runs_dir) {
         Ok(_) => {
-            let path = PlanProgress::path(&dir, plan_id);
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                shared.system("warn", format!("Could not remove {}: {e}", path.display()));
+            recorded = on_schedule(&run);
+            if recorded {
+                let_go();
             }
             let level = if run.passed() || run.checked_pull_request().is_some() {
                 "info"
@@ -1654,6 +1684,10 @@ async fn run_plan_here(
         |line| shared.system("info", line),
     )
     .await;
+    // Still not recorded: the file stays, and the next start records it.
+    if !recorded && on_schedule(&run) {
+        let_go();
+    }
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
         run_id: saved_run.ok(),
@@ -2336,6 +2370,94 @@ mod tests {
         );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// The boss's model, which answers once the test lets it.
+    struct HeldModel {
+        asked: std::sync::atomic::AtomicBool,
+        go: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for HeldModel {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            _: &crate::llm::LlmTask,
+            _: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            self.asked.store(true, Ordering::Relaxed);
+            self.go.acquire().await?.forget();
+            Ok(crate::llm::Ran::new("[]", None))
+        }
+    }
+
+    /// A scheduled run's verdict and evidence run are on its schedule before the file kept for
+    /// a restart goes, while its retrospective is still drawn: an agent that stops then keeps
+    /// them at its next start, instead of saying the run didn't go on. The schedule is held
+    /// until the run ends.
+    #[tokio::test]
+    async fn a_scheduled_runs_verdict_is_kept_when_the_agent_stops_during_its_retrospective() {
+        use super::super::images::tests::{Recorder, boss_with, model};
+        use crate::schedule::{Launch, ScheduleStore, Scheduler};
+
+        let held = Arc::new(HeldModel {
+            asked: Default::default(),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        let boss = boss_with(Some(held.clone())).await;
+        let s = boss.server.shared.clone();
+        let mut profile = s.info.profile.clone();
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let worker = boss
+            .peer(
+                "worker",
+                Arc::new(Recorder::default()),
+                vec![model("sees", false)],
+            )
+            .await;
+        let body = json!({
+            "name": "nightly", "when": "every 1h", "plan": "check @worker model=sees Say hello",
+        });
+        let (status, added) = boss.post("/api/schedules", body).await;
+        assert_eq!(status, 200, "{added}");
+        let (status, ran) = boss.post("/api/schedules/nightly/run", Value::Null).await;
+        assert_eq!(status, 200, "{ran}");
+        until("the retrospective is asked for", || {
+            held.asked.load(Ordering::Relaxed)
+        })
+        .await;
+
+        let path = profile.schedules_path();
+        let saved = || {
+            let store = ScheduleStore::load(&path).unwrap();
+            store.get("nightly").unwrap().clone()
+        };
+        let kept = std::fs::read_dir(profile.runs_in_progress_dir()).unwrap();
+        assert_eq!(kept.count(), 0, "nothing goes on after a restart");
+        let ended = saved();
+        let run = ended.last_run_id.as_deref().expect("its evidence run");
+        let run = RunRecord::load(&profile.runs_dir(), run).unwrap();
+        assert_eq!(ended.last_result, Some(run.verdict_line()));
+        let scheduler = s.scheduler.get().unwrap();
+        assert!(scheduler.is_running_schedule(&ended), "held until it ends");
+
+        // The next start, after the agent stopped here.
+        let launch: Launch = Arc::new(|_| bail!("nothing is due"));
+        Scheduler::new(path.clone(), launch).release_unheld(&[]);
+        assert_eq!(saved(), ended);
+
+        held.go.add_permits(100);
+        until("the run ends", || !scheduler.is_running("nightly")).await;
+        assert_eq!(saved(), ended);
+        worker.agent.shutdown().await;
+        boss.agent.shutdown().await;
     }
 
     /// The release of the owner's factory agent the plan tests below recommend.
