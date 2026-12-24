@@ -95,6 +95,18 @@ section is the source.
   and text for the answer box comes only with a kind that sends text, never as advice about
   replying ([#3044](https://github.com/mcbelton/proofkin/issues/3044),
   [the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions)).
+- **What a draft looks up, and what it remembers**
+  ([#3799](https://github.com/mcbelton/proofkin/issues/3799)). Before a draft asks the owner,
+  it may read the owner's memory and the knowledge base, under the same label rules as a
+  topic's knowledge (`may_have`): an item whose labels the place's askers may not get is left
+  out, and the draft says so. It may call the MCP tools and follow the skills the owner allows
+  for drafts: both are off until the owner picks them, and a tool is offered only while its
+  server says it only reads. What a tool returns, and a skill, come with no labels to check, so
+  the owner's choice is what lets drafts use them. When people outside the stand-in's audience asked the question or can
+  read the answer (rule 6), no memory, knowledge base, tool or skill result reaches the
+  model. A draft remembers nothing the owner doesn't choose: an answer is kept for later only
+  when the owner presses **Remember for later**, with the labels they pick
+  ([what drafts may use](stand-in.md#what-drafts-may-use)).
 - **Questions and build failures** ([#2618](https://github.com/mcbelton/proofkin/issues/2618)).
   For the built-in repo-question, status-question and build-failure handlers, a question's
   text, the thread around it and a failed job's log are untrusted. Each reaches a model only

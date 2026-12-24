@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions|formatted|messages|reading|compose> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions|formatted|messages|reading|compose|draft-sources> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,7 +19,8 @@ const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "
   "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
   "practice", "going-live", "evals", "learning", "learning-stop", "a-topic-is-added-with-no-knowledge-then-given-sources",
   "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits", "a-knowledge-refusal-shows-the-web-apis-words",
-  "a-topic-with-knowledge-keeps-its-card-and-change", "questions", "formatted", "messages", "reading", "compose"];
+  "a-topic-with-knowledge-keeps-its-card-and-change", "questions", "formatted", "messages", "reading", "compose",
+  "draft-sources"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -1395,7 +1396,9 @@ async function answerCases() {
   assert.equal(document.activeElement, part(B2, "text"));
   assert.ok(!part(B2, "sources").hidden);
   const shownSources = part(B2, "sources").querySelectorAll("li").map((li) => words(li));
-  assert.deepEqual(shownSources, [...expected.sources.map((s) => s.shown), ...(expected.left_out ?? [])].map(clean));
+  // What it went without is said once: listed only where the Used line doesn't say it (#3803).
+  const unsaid = (expected.left_out ?? []).filter((why) => !expected.used?.includes(why));
+  assert.deepEqual(shownSources, [...expected.sources.map((s) => s.shown), ...unsaid].map(clean));
   assert.equal(textOf(at(B2, "send-hint")), "Posts your answer as you in a group chat with Megan Bowen, quoting their question, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.");
   assert.ok(!part(B2, "undo").hidden);
 
@@ -1432,9 +1435,12 @@ async function answerCases() {
   assert.ok(!part(B2, "context").hidden);
   assert.equal(part(B2, "context-toggle").getAttribute("aria-expanded"), "true");
   const sourceBoxes = () => part(B2, "context-body").querySelectorAll(".draft-context-sources input");
+  // Then what the Drafts tab lets it look up: memory and the knowledge base, on at first (#3799).
+  assert.deepEqual(reads.allowed.map((s) => s.key), ["memory", "knowledge"]);
+  const all = [...reads.sources, ...reads.allowed];
   assert.deepEqual(part(B2, "context-body").querySelectorAll(".draft-context-sources label").map(words),
-    reads.sources.map((s) => clean(s.default_on ? s.label : `${s.label} (you may add)`)));
-  assert.deepEqual(sourceBoxes().map((b) => b.checked), reads.sources.map((s) => s.default_on));
+    all.map((s) => clean(s.default_on ? s.label : `${s.label} (you may add)`)));
+  assert.deepEqual(sourceBoxes().map((b) => b.checked), all.map((s) => s.default_on));
   const threadBox = sourceBoxes().find((b) => b.getAttribute("data-source") === "thread");
   threadBox.checked = false;
   await fire(threadBox, "change");
@@ -1783,7 +1789,7 @@ async function listeningCases() {
   // listed, no mention names, and the channel `channel add` watches, as the CLI set it.
   await fire($("#standin-open"), "click");
   assert.deepEqual(document.querySelectorAll("#standin-tabs [role=tab]").map((t) => t.textContent),
-    ["General", "Topics", "Where it listens", "Who and limits", "Try it"]);
+    ["General", "Topics", "Where it listens", "Who and limits", "Drafts", "Try it"]);
   await fire($("#standin-tab-listening"), "click");
   assert.ok(!$("#standin-panel-listening").hidden && $("#standin-panel-general").hidden);
   assert.equal($("#standin-tab-listening").getAttribute("aria-selected"), "true");
@@ -3600,8 +3606,10 @@ async function accessibilityCases() {
   assert.equal(document.activeElement, $(at("b2b2b2b2", "text")));
   assert.equal(textOf(`#${answering.getAttribute("aria-labelledby")}`), "Your answer to Megan Bowen");
   audit(answering);
-  inOrder(answering, at("b2b2b2b2", "text"), at("b2b2b2b2", "draft"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
+  inOrder(answering, at("b2b2b2b2", "draft"), at("b2b2b2b2", "context-toggle"), at("b2b2b2b2", "text"), at("b2b2b2b2", "note"),
     at("b2b2b2b2", "send"), at("b2b2b2b2", "save"), at("b2b2b2b2", "hide"), at("b2b2b2b2", "cancel"), at("b2b2b2b2", "submit"));
+  // Redraft is there once Your answer has text (#3803).
+  await type(at("b2b2b2b2", "text"), "Mine.");
   tick(at("b2b2b2b2", "save"));
   await fire($(at("b2b2b2b2", "save")), "change");
   for (const name of ["text", "note", "send", "topic"]) {
@@ -3614,7 +3622,7 @@ async function accessibilityCases() {
   $(at("b2b2b2b2", "draft-error")).textContent = "the server's words";
   assert.equal($(at("b2b2b2b2", "draft-error")).getAttribute("role"), "alert");
   audit(answering);
-  inOrder(answering, at("b2b2b2b2", "text"), at("b2b2b2b2", "draft"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
+  inOrder(answering, at("b2b2b2b2", "draft"), at("b2b2b2b2", "text"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
     at("b2b2b2b2", "send"), at("b2b2b2b2", "save"), at("b2b2b2b2", "topic"), at("b2b2b2b2", "hide"), at("b2b2b2b2", "cancel"),
     at("b2b2b2b2", "submit"));
   // Context… (#2826) opens what a draft reads in the reply, labelled and listed like the rest.
@@ -3682,6 +3690,11 @@ async function accessibilityCases() {
       ["Limits", ["#standin-per-day", "#standin-cooldown"]],
       ["Going live", ["#standin-least-graded", "#standin-share-passed"]],
     ],
+    "#standin-panel-drafts": [
+      ["Memory and knowledge", ["#standin-drafts-memory", "#standin-drafts-knowledge"]],
+      ["MCP tools", ["#standin-drafts-mcp-list"]],
+      ["Skills", ["#standin-drafts-skill-search", "#standin-drafts-skills-list"]],
+    ],
     "#standin-panel-try": [
       ["Try a question", ["#standin-try-asker", "#standin-try-place", "#standin-try-question"]],
       ["Result", ["#standin-try-result"]],
@@ -3704,7 +3717,7 @@ async function accessibilityCases() {
     assert.ok(at <= level + 1, `${desc(heading)} (h${at}) skips a level after h${level}`);
     level = at;
   }
-  for (const id of ["general", "listening", "rules"]) {
+  for (const id of ["general", "listening", "rules", "drafts"]) {
     const footer = $(`#standin-${id}-submit`).closest(".form-footer");
     assert.ok(footer && footer.contains($(`#standin-${id}-cancel`)) && footer.contains($(`#standin-${id}-unsaved`)),
       `${id}'s footer holds Cancel, Save changes and what is unsaved`);
@@ -3742,6 +3755,11 @@ async function accessibilityCases() {
   await key("Home");
   assert.deepEqual(selected(), ["standin-tab-general"]);
   await key("ArrowLeft");
+  await key("ArrowLeft");
+  assert.deepEqual(selected(), ["standin-tab-drafts"]);
+  audit(dialog);
+  inOrder(dialog, "#standin-tab-drafts", "#standin-panel-drafts", "#standin-drafts-memory", "#standin-drafts-knowledge",
+    "#standin-drafts-cancel", "#standin-drafts-submit");
   await key("ArrowLeft");
   assert.deepEqual(selected(), ["standin-tab-rules"]);
   assert.equal(document.activeElement, $("#standin-tab-rules"));
@@ -5299,6 +5317,87 @@ async function composeCases() {
   }
 }
 
+// ---------- what drafts may use: the Drafts tab (#3799) ----------
+// tests/ui.rs gives alice the MCP servers team-wiki, which lets every tool be called and lists
+// none, and tickets, with two tools, and the skill release-notes.
+async function draftSourcesCases() {
+  const panel = () => $("#standin-panel-drafts");
+  const switches = () => panel().querySelectorAll('input[role="switch"]');
+  const nameOf = (input) => textOf(`label[for="${input.id}"]`);
+  const on = () => switches().filter((input) => input.checked).map(nameOf);
+  /// Turns the source `name` on or off, as the browser does.
+  const turn = async (name, to) => {
+    const input = switches().find((found) => nameOf(found) === name);
+    assert.ok(input, `the tab lists ${name}`);
+    input.checked = to;
+    await fire(input, "change");
+  };
+  /// Names tools of team-wiki in its field.
+  const more = () => panel().querySelector('.standin-drafts-tools[data-server="team-wiki"]');
+  const typeMore = async (value) => {
+    more().value = value;
+    await fire(more(), "input");
+  };
+  const save = () => submit("#standin-drafts-form", "#standin-drafts-submit", "Saving…");
+
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-drafts"), "click");
+  assert.ok(!panel().hidden);
+  assert.deepEqual(on(), ["Your memory", "Your knowledge base"], "tools and skills are off until picked");
+  const listed = switches().map(nameOf);
+  for (const name of ["get_ticket", "search_tickets", "release-notes"]) assert.ok(listed.includes(name), `${name} in ${listed}`);
+  assert.deepEqual($("#standin-drafts-mcp-list").querySelectorAll("legend").map(words), ["team-wiki", "tickets"]);
+  assert.doesNotMatch(words(panel()), /\byet\b/, "drafts use what is on, and the tab doesn't say otherwise");
+
+  // Nothing is sent until Save changes, which sends only what changed.
+  let sent = requests.length;
+  await turn("search_tickets", true);
+  await turn("release-notes", true);
+  await turn("Your memory", false);
+  await typeMore("search_pages");
+  assert.equal(textOf("#standin-drafts-unsaved"), "Unsaved changes on this tab");
+  assert.equal(requests.length, sent);
+  await save();
+  assert.deepEqual(bodies.at(-1), { draft_sources: {
+    memory: false, mcp: { "team-wiki": ["search_pages"], tickets: ["search_tickets"] }, skills: ["release-notes"],
+  } });
+  assert.equal(lastToast(), "Stand-in settings saved");
+  assert.equal(textOf("#standin-drafts-unsaved"), "");
+  // A tool named in the field has its switch from now on.
+  assert.deepEqual(on(), ["Your knowledge base", "search_pages", "search_tickets", "release-notes"]);
+  assert.equal(more().value, "");
+  sent = requests.length;
+  await submit("#standin-drafts-form");
+  assert.equal(requests.length, sent, "nothing changed, so nothing is sent");
+  assert.equal(lastToast(), "Nothing to save: no setting changed");
+
+  // Turning one tool off keeps the others on.
+  await turn("search_tickets", false);
+  await save();
+  assert.deepEqual(bodies.at(-1), { draft_sources: { mcp: { "team-wiki": ["search_pages"] } } });
+
+  // The search narrows the skills, never hiding one that is on, and is no change to save.
+  await type("#standin-drafts-skill-search", "no skill is called this");
+  assert.deepEqual($("#standin-drafts-skills-list").querySelectorAll(".standin-switch").filter((row) => !row.hidden)
+    .map((row) => nameOf(row.querySelector("input"))), ["release-notes"]);
+  assert.equal(textOf("#standin-drafts-skill-status"), 'No skill matches "no skill is called this".');
+  assert.equal(textOf("#standin-drafts-unsaved"), "");
+
+  // What the agent refuses shows by its group, in its words, and what was typed stays.
+  await typeMore("*");
+  const why = await refusal("PUT", "/api/standin", { draft_sources: { mcp: { "team-wiki": ["*", "search_pages"] } } }, "draft_sources.mcp");
+  await save();
+  shownAt("standin-drafts-mcp", why);
+  assert.equal(more().value, "*");
+  await confirming($("#standin-drafts-cancel"), true, "Discard your changes?");
+  assert.ok(!dialog.open);
+
+  // Opened again, it shows what was saved.
+  await fire($("#standin-open"), "click");
+  assert.deepEqual(on(), ["Your knowledge base", "search_pages", "release-notes"]);
+}
+
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
@@ -5315,6 +5414,7 @@ const cases = {
   messages: messagesCases,
   reading: readingCases,
   compose: composeCases,
+  "draft-sources": draftSourcesCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

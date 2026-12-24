@@ -988,6 +988,14 @@ pub enum Kind {
     Search,
     /// An MCP server, with the tools the draft may use.
     Mcp,
+    /// The owner's memory.
+    Memory,
+    /// The owner's knowledge base.
+    Knowledge,
+    /// One tool of an MCP server, which the owner turned on for every draft.
+    Tool,
+    /// A skill of the profile.
+    Skill,
 }
 
 /// A source a draft may read, as the Context choice lists it: its checkbox and its count.

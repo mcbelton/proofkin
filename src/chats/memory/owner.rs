@@ -426,7 +426,7 @@ pub fn panel<'a>(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -438,13 +438,13 @@ pub(super) mod tests {
     use crate::workiq::content::{Audience, Source};
 
     /// The conversations kept in `dir`, with their audit log beside them.
-    pub(in crate::chats::memory) fn store_in(dir: &Path) -> Conversations {
+    pub(crate) fn store_in(dir: &Path) -> Conversations {
         Conversations::in_dir(dir.join("chats"), dir.join("audit.jsonl"))
     }
 
     /// A new conversation in `store` with `turns`, each a question and the answer it got, asked
     /// as the turn's number: its id, and each turn's question's and answer's ids.
-    pub(in crate::chats::memory) fn talk(
+    pub(crate) fn talk(
         store: &Conversations,
         turns: Vec<(&str, Message)>,
     ) -> (String, Vec<[String; 2]>) {
@@ -474,12 +474,12 @@ pub(super) mod tests {
     }
 
     /// `by`'s answer saying `text`.
-    pub(in crate::chats::memory) fn said(by: &str, text: &str) -> Message {
+    pub(crate) fn said(by: &str, text: &str) -> Message {
         Message::answer(by, text, 0, 10)
     }
 
     /// Microsoft 365 Copilot's answer saying `text`, citing a document labeled `label`.
-    pub(in crate::chats::memory) fn labeled(text: &str, label: &str) -> Message {
+    pub(crate) fn labeled(text: &str, label: &str) -> Message {
         let source = Source {
             title: "Board deck".to_owned(),
             kind: "document".to_owned(),
@@ -492,12 +492,7 @@ pub(super) mod tests {
     }
 
     /// Active item `id` of `kind` saying `text`, citing `sources`.
-    pub(in crate::chats::memory) fn noted(
-        id: &str,
-        kind: Kind,
-        text: &str,
-        sources: &[&String],
-    ) -> Item {
+    pub(crate) fn noted(id: &str, kind: Kind, text: &str, sources: &[&String]) -> Item {
         Item {
             id: id.to_owned(),
             kind,
@@ -512,11 +507,7 @@ pub(super) mod tests {
     }
 
     /// `items` saved as conversation `id`'s working memory, at revision 1: its file.
-    pub(in crate::chats::memory) fn remember(
-        store: &Conversations,
-        id: &str,
-        items: Vec<Item>,
-    ) -> PathBuf {
+    pub(crate) fn remember(store: &Conversations, id: &str, items: Vec<Item>) -> PathBuf {
         let path = store.folder_of(id).unwrap().unwrap().join(MEMORY);
         let added = items
             .iter()

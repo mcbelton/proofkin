@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-TOOLS-3799",
+      "area": "stand-in",
+      "claim": "A draft of the owner's answer is offered, in its one model call, the MCP tools the owner turned on for drafts, besides those of the question's topic (#3799), and only those their servers say now only read. A tool that is off, turned off for this draft, or that may change something is never offered to the model; one that is on but withheld is named with why, as all are where the stand-in's model runs on Codex, which can't use MCP servers. Each tool the draft called is named with its server in the line of what it used and among its sources, and one whose calls failed in what it went without. Where people outside the stand-in's audience asked or can read the answer (rule 6), the model is offered no MCP tool, so no tool result reaches it.",
+      "tests": [
+        "lib::standin::drafting::a_draft_calls_a_tool_the_owner_allows_and_cites_it_and_is_never_offered_another",
+        "lib::standin::drafting::a_topics_tools_and_those_for_drafts_go_together_and_a_failed_call_is_no_source",
+        "lib::standin::drafting::with_people_outside_the_audience_no_tool_result_reaches_the_model",
+        "lib::standin::drafting::a_draft_on_codex_goes_without_the_tools_and_says_so"
+      ]
+    },
+    {
+      "id": "MCP-CALLS-NAMED-3799",
+      "area": "stand-in",
+      "claim": "A model run whose caller asks names each MCP tool it called, by server and tool as the run was given them, from Copilot's session events and from the bridge's report for Claude, with those whose every call failed apart; never a call's arguments or result (#3799). An attempt's timing keeps none of these names.",
+      "tests": [
+        "lib::llm::mcp_calls::a_run_names_the_mcp_tools_it_called_as_it_was_given_them",
+        "bridge::the_bridge_times_tool_calls_by_kind_and_model_turns_without_their_output"
+      ]
+    }
+  ]
+}

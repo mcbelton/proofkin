@@ -560,24 +560,76 @@ pub async fn check_reads_only(
             )
         })?;
         for tool in tools {
-            let effect = listed
-                .iter()
-                .find(|listed| listed.name == *tool)
-                .map(|listed| Effect::of(listed.annotations.as_ref()));
-            match effect {
-                Some(Effect::Reads) => {}
-                None => bail!(
-                    "the MCP server '{name}' doesn't list a tool '{tool}' now, so it can't be \
-                     checked to only read"
-                ),
-                Some(_) => bail!(
-                    "'{tool}' of the MCP server '{name}' can change things: its server doesn't \
-                     say it only reads, and the stand-in uses only tools that only read"
-                ),
+            if let Some(why) = may_change(name, tool, &listed) {
+                bail!("{why}");
             }
         }
     }
     Ok(())
+}
+
+/// Why the tool `tool` of the MCP server `name`, which lists `listed` now, may do more than
+/// read (see [`check_reads_only`]); none for one that only reads.
+fn may_change(name: &str, tool: &str, listed: &[crate::workiq::client::Tool]) -> Option<String> {
+    let effect = listed
+        .iter()
+        .find(|listed| listed.name == *tool)
+        .map(|listed| Effect::of(listed.annotations.as_ref()));
+    match effect {
+        Some(Effect::Reads) => None,
+        None => Some(format!(
+            "the MCP server '{name}' doesn't list a tool '{tool}' now, so it can't be checked to \
+             only read"
+        )),
+        Some(_) => Some(format!(
+            "'{tool}' of the MCP server '{name}' can change things: its server doesn't say it \
+             only reads, and the stand-in uses only tools that only read"
+        )),
+    }
+}
+
+/// `servers`, `profile`'s, each with only those of its tools that only read, as it lists them
+/// now (see [`check_reads_only`]), and why each other tool is left out, for the owner. A server
+/// that can't be asked, or has none left, is left out whole. They are asked all at once.
+pub(super) async fn only_reading(
+    profile: &Profile,
+    servers: BTreeMap<String, McpServer>,
+) -> (BTreeMap<String, McpServer>, Vec<String>) {
+    let asked = servers.into_iter().map(|(name, mut server)| async move {
+        let listed = match server_of(profile, &name) {
+            Ok(Some((_, dir))) => tools_of(&server, &dir).await,
+            Ok(None) => Err(anyhow!("it isn't set up")),
+            Err(e) => Err(e),
+        };
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(e) => {
+                let why = crate::redact::redact(&super::brief_error(&e)).0;
+                let line = format!(
+                    "the tools of {name} ({}): couldn't check that they only read: {why}",
+                    server.tools.join(", ")
+                );
+                return (None, vec![line]);
+            }
+        };
+        let mut left_out = Vec::new();
+        server.tools.retain(|tool| {
+            let why = may_change(&name, tool, &listed);
+            left_out.extend(
+                why.iter()
+                    .map(|why| format!("the tool {tool} of {name}: {why}")),
+            );
+            why.is_none()
+        });
+        let kept = (!server.tools.is_empty()).then_some((name, server));
+        (kept, left_out)
+    });
+    let checked = futures_util::future::join_all(asked).await;
+    let (kept, left_out): (Vec<_>, Vec<_>) = checked.into_iter().unzip();
+    (
+        kept.into_iter().flatten().collect(),
+        left_out.into_iter().flatten().collect(),
+    )
 }
 
 #[cfg(test)]

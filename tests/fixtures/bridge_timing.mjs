@@ -64,6 +64,34 @@ assert.deepEqual(claudeReport, {
 });
 assert(!JSON.stringify(claudeReport).includes("SECRET"), "no output or content in the timing");
 
+// Claude's MCP calls say their server and tool, and one that failed says so (#3799); never what
+// they were asked or returned.
+now = 0;
+const mcpTiming = new Timing(() => now);
+const mcpQuery = () => (async function* () {
+  yield {
+    type: "assistant",
+    message: { content: [
+      tool("t1", "mcp__tickets__get_ticket", { id: CONTENT }),
+      tool("t2", "mcp__tickets__find", { text: CONTENT }),
+    ] },
+  };
+  now = 100;
+  yield { type: "user", message: { content: [done("t1", OUTPUT), { ...done("t2", OUTPUT), is_error: true }] } };
+  yield { type: "result", subtype: "success", result: "done", modelUsage: {} };
+})();
+await runClaude(
+  { prompt: "answer it", cwd: process.cwd(), access: "read-only", question_only: true },
+  new AbortController(),
+  { loadSdk: async () => ({ query: mcpQuery }), timing: mcpTiming },
+);
+const mcpReport = mcpTiming.report();
+assert.deepEqual(mcpReport.calls, [
+  { kind: "mcp", server: "tickets", tool: "get_ticket", at: 0, ms: 100 },
+  { kind: "mcp", server: "tickets", tool: "find", failed: true, at: 0, ms: 100 },
+]);
+assert(!JSON.stringify(mcpReport).includes("SECRET"), "no argument or output in the timing");
+
 // Codex, streamed: a command, a file change it reports only when done, and an MCP tool call.
 now = 0;
 const codexTiming = new Timing(() => now);
