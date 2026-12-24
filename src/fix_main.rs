@@ -516,13 +516,35 @@ fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
 fn failing_tests(body: &str) -> impl Iterator<Item = String> + '_ {
     body.lines().filter_map(|line| {
         let id = line.trim().strip_prefix("- `")?.strip_suffix('`')?;
-        let plain = !id.is_empty()
-            && id.len() <= 200
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-'));
-        plain.then(|| id.to_owned())
+        test_id(id).then(|| id.to_owned())
     })
+}
+
+pub(crate) fn test_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-'))
+}
+
+/// Read the triage from GitHub, even when another agent took the issue. Only a
+/// report of a run here, from a workflow or a writer, can name tests to leave alone.
+pub(crate) async fn flaky_tests(
+    creds: &crate::github::GithubCredentials,
+    repo: &str,
+) -> Result<BTreeMap<u64, Vec<String>>> {
+    let gh = Github::new(creds.clone());
+    let mut tests = BTreeMap::new();
+    for issue in gh.open_with(repo, FLAKY).await? {
+        if run_of_repo_named(&issue.body, repo).is_some()
+            && let Some((_, list)) = issue.body.split_once("Failing tests:")
+            && (issue.bot || gh.can_push(repo, &issue.author).await?)
+        {
+            tests.insert(issue.number, failing_tests(list).collect());
+        }
+    }
+    Ok(tests)
 }
 
 #[derive(Default)]
@@ -541,7 +563,7 @@ pub(crate) async fn main_ci(
 ) -> Result<MainCi> {
     let gh = Github::new(creds.clone());
     let mut ci = MainCi::default();
-    for issue in gh.open_p0(&repo.slug).await? {
+    for issue in gh.open_with(&repo.slug, P0).await? {
         let Some(run) = run_of_repo_named(&issue.body, &repo.slug) else {
             continue;
         };
@@ -939,7 +961,7 @@ impl Intake<'_> {
     /// The open `P0` issues of `repo`, whose default branch is `branch`: the new ones taken, each
     /// taken one as far as it can go.
     async fn repo(&mut self, repo: &str, branch: &str, problems: &mut Vec<String>) -> Result<()> {
-        let open = self.gh.open_p0(repo).await?;
+        let open = self.gh.open_with(repo, P0).await?;
         let issues = self.state.repos.entry(key(repo)).or_default();
         for (number, taken) in &mut issues.issues {
             match open.iter().find(|issue| issue.number == *number) {

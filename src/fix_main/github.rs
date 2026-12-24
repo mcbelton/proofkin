@@ -152,23 +152,29 @@ impl Github {
         self.api.rest("GET", endpoint, None).await
     }
 
-    /// The open issues of `repo` labeled `P0`, pull requests left out.
-    pub(super) async fn open_p0(&self, repo: &str) -> Result<Vec<OpenIssue>> {
-        let listed = self
-            .get(&format!(
-                "repos/{repo}/issues?labels={}&state=open&per_page=100",
-                super::P0
-            ))
-            .await?;
-        let issues = listed
-            .as_array()
-            .context("GitHub didn't list the issues")?
-            .iter()
-            .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
-            .filter_map(issue_of)
-            .filter(|issue| issue.open && super::has_label(&issue.labels, super::P0))
-            .collect();
-        Ok(issues)
+    /// The open issues of `repo` labeled `P0` or `flaky`, pull requests left out.
+    pub(super) async fn open_with(&self, repo: &str, label: &str) -> Result<Vec<OpenIssue>> {
+        let path = format!("repos/{repo}/issues?labels={label}&state=open&per_page=100");
+        let mut issues = Vec::new();
+        for page in 1..=30 {
+            let endpoint = if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let listed = self.get(&endpoint).await?;
+            let rows = listed.as_array().context("GitHub didn't list the issues")?;
+            issues.extend(
+                rows.iter()
+                    .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
+                    .filter_map(issue_of)
+                    .filter(|issue| issue.open && super::has_label(&issue.labels, label)),
+            );
+            if rows.len() < 100 {
+                return Ok(issues);
+            }
+        }
+        bail!("GitHub listed too many open {label} issues of {repo}")
     }
 
     /// Issue `number` of `repo`.

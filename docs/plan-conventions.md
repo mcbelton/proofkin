@@ -51,6 +51,7 @@ models: docs claude-sonnet-5.5 high, design max
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
 | `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
+| `flaky: a, b` | Extra [known flaky tests](#known-flaky-tests) by test ID, such as `pull_reviews::a_test` | None: the folder's agent reads them when a pull request's check fails |
 | `models: kind model effort, ...` | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
 
 The time the runtime runs a step's `verify=` checks after its model, those a `verify:`
@@ -176,7 +177,8 @@ except `checks: ci`, which also guides the review rounds and CI fixes of the rep
 pull requests, whatever the plan's own `checks:` line says, `models:`, which those rounds also
 pick their model and effort within ([The owner's models](#the-owners-models)), and
 `pr_labels:`, which the boss gives every pull request step in the repository's folders when it
-sends it ([Labels for pull requests](#labels-for-pull-requests)).
+sends it ([Labels for pull requests](#labels-for-pull-requests)), and `flaky:`, which the folder's agent reads
+when a pull request's check fails ([Known flaky tests](#known-flaky-tests)).
 
 ## The owner's models
 
@@ -492,6 +494,21 @@ The line names at most 10 labels, each at most 50 characters, with no comma. On 
 they are the pull request's tags, and start no pipeline
 ([Reviewers and tags](azure-devops.md#tags)). A peer on a release before v0.56.6 opens its pull
 requests without the labels: the step's card says so when the boss sends it to one.
+
+## Known flaky tests
+
+`flaky: pull_reviews::a_test, ui::another_test` names tests of the repository that are known
+to be flaky (#3617), for the repository's pull requests. The agent already knows the tests
+named in the open `flaky` issues of [Fix main first](fix-main-first.md#known-flakes-in-pull-request-steps);
+this line adds more. A test is a **known flake** if either names it.
+
+When known flakes explain every failure, the pull request step re-runs the workflow's failed
+jobs once, before any CI-fix round and without spending one. Its card names the tests and
+their [sources](pull-request-steps.md#known-flakes). Any other failure, or a
+re-run that fails again, starts a CI fix as usual, and its prompt names the known flakes it
+must leave alone ([Pull request steps](pull-request-steps.md)). The line doesn't change
+drafted plans. Take a test off the line once its fix has shipped: it is an ordinary failure
+again.
 
 ## How the plan check warns
 

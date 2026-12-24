@@ -443,11 +443,12 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
 }
-if (args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
+const flakyIssues = args.includes("repos/acme/app/issues?labels=flaky&state=open&per_page=100");
+if (flakyIssues || args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(process.env.GH_TOKEN, "fake-token");
-  record({ op: "OpenP0", variables: {} });
-  console.log(JSON.stringify(state.p0 ?? []));
+  record({ op: flakyIssues ? "OpenFlaky" : "OpenP0", variables: {} });
+  console.log(JSON.stringify((flakyIssues ? state.flaky : state.p0) ?? []));
   process.exit(0);
 }
 // The labels a pull request step adds to the pull request it opened (#1646), with the account

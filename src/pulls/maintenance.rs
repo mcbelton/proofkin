@@ -114,6 +114,7 @@ pub(crate) struct RetryRound {
     pub(crate) kept: Option<KeptRound>,
     /// A CI fix leaves these tests to main, without counting a round if it waits.
     pub(crate) main: super::ci::MainFailures,
+    pub(crate) flakes: super::ci::KnownFlakes,
     /// Limits on this head's CI fix, including a checked fix kept for another push.
     pub(crate) comments: super::ci::CiComments,
     /// The folder's checks that run its whole test suite and timed out on this machine in a try

@@ -17,7 +17,9 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
-use crate::pulls::ci::{CiComments, CiRerun, ClaimsFix, MainFailures, NoCiChange, nextest_failed};
+use crate::pulls::ci::{
+    CiComments, CiRerun, ClaimsFix, MainFailures, NoCiChange, Rerun, nextest_failed,
+};
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
     KeptRound, LateMerge, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
@@ -89,9 +91,8 @@ struct CleanMergeChecks {
 pub(super) enum CiRound {
     /// The model's round ran on the failed checks named, and pushed its fix if it has one.
     Fixed(Option<String>, Vec<String>),
-    /// The named check's job failed for GitHub's reasons, so its run's failed jobs run again
-    /// instead.
-    Reran(String, CiRerun),
+    /// The failed jobs run again instead of spending a round.
+    Reran(Vec<(String, CiRerun)>),
     /// Once it had its slot, its head had moved or no check failed there any more (#2086): it
     /// didn't run, and used none of the step's rounds.
     Dropped,
@@ -101,8 +102,8 @@ pub(super) enum CiRound {
 enum CiWork {
     /// The pushed fix, the round's summary and its development fact for the boss (#1550).
     Fixed(String, String, Option<crate::repo_lessons::Observed>),
-    Reran(String, CiRerun),
-    WaitingForMain(String),
+    Reran(Vec<(String, CiRerun)>),
+    Waiting(String),
     /// What the step waits for now that the round didn't run (#2086), and whether its head is
     /// still the one it was queued on.
     Dropped(String, bool),
@@ -1325,7 +1326,7 @@ enum AtSlot {
 /// CI may have changed while it waited, as when someone ran a failed check again or another
 /// check failed. The round fixes the checks failing there now, as the step's `labels` count
 /// them, each as the latest attempt of its check run failed: a check whose latest attempt
-/// hasn't finished isn't failing, nor is one whose job the step re-ran for GitHub's reasons
+/// hasn't finished isn't failing, nor is one whose job the step re-ran
 /// (`reruns`, by check name) while GitHub doesn't report its re-run yet. It doesn't run when
 /// the pull request's head moved, or when no check fails there now: the step then waits for
 /// GitHub's checks, as after a push.
@@ -1535,8 +1536,8 @@ impl PullStatuses<'_> {
 impl Inner {
     /// Runs a CI-fix round (`round`, as the step's card names it) on `tip`, the pull request's
     /// head, for failed checks `queued`, the one to look at first first, which GitHub reported
-    /// failing there with the step's `labels`. `reruns` are the jobs re-run on `tip` because
-    /// they failed for GitHub's reasons, by their checks' names. It reads the first check's log
+    /// failing there with the step's `labels`. `reruns` are the jobs re-run on `tip` for
+    /// GitHub's reasons or known flakes, by their checks' names. It reads the first check's log
     /// before it waits for a slot, then CI again once it has one (#2086): the checks failing on
     /// its head then, each as the latest attempt of its check run failed, are what it fixes,
     /// with their logs. It doesn't run, and uses none of the step's rounds, once its head moved
@@ -1578,8 +1579,7 @@ impl Inner {
         let job = &check.name;
         // The checks the round fixes: those it was queued for, until it has its slot.
         let mut fixing: Vec<String> = queued.iter().map(|check| check.name.clone()).collect();
-        // What the round's report says of re-runs, when jobs failed for GitHub's reasons, each
-        // with the check it says it of.
+        // What the round's report says of re-runs, each with the check it says it of.
         let mut reran: Vec<(String, String)> = fixing
             .iter()
             .filter_map(|name| Some((name.clone(), rerun_of(name)?.tried(name))))
@@ -1594,14 +1594,19 @@ impl Inner {
             }
             let default_base = base == Some(repo.branch.as_str());
             let unread = |error: anyhow::Error| {
-                CiWork::WaitingForMain(format!(
+                CiWork::Waiting(format!(
                     "waiting for GitHub: couldn't read main's P0 issues or push checks: {error:#}"
+                ))
+            };
+            let waiting_to_rerun = |name: &str| {
+                CiWork::Waiting(format!(
+                    "waiting for the other jobs to finish before re-running `{name}`"
                 ))
             };
             // Poll a held head without taking a slot or downloading its logs again.
             if default_base && retry.main.waited_for(queued) {
                 match retry.main.still_open(&repo, &creds, closes).await {
-                    Ok(true) => return Ok(CiWork::WaitingForMain(format!(
+                    Ok(true) => return Ok(CiWork::Waiting(format!(
                         "{}: waiting for main's fix", retry.main.reason()
                     ))),
                     Err(error) => return Ok(unread(error)),
@@ -1610,7 +1615,7 @@ impl Inner {
             } else if retry.main.waiting() {
                 retry.end_main_wait(has_round);
                 if !has_round {
-                    return Ok(CiWork::WaitingForMain(CHANGED_WHILE_WAITING.to_owned()));
+                    return Ok(CiWork::Waiting(CHANGED_WHILE_WAITING.to_owned()));
                 }
             }
             report(&format!("{round}: {}", fixing_words(&fixing)));
@@ -1642,9 +1647,13 @@ impl Inner {
                     && check.on_actions()
                     && let Some(why) = crate::pulls::ci::github_failure(&log.text)
                 {
-                    match check.rerun(&repo, &creds, why.clone()).await? {
-                        Some(rerun) => return Ok(CiWork::Reran(job.clone(), rerun)),
-                        None => {
+                    match check.rerun(&repo, &creds).await? {
+                        Rerun::Started => {
+                            let job = check.reran(format!("for GitHub's reasons ({why})"));
+                            return Ok(CiWork::Reran(vec![job]));
+                        }
+                        Rerun::Waiting => return Ok(waiting_to_rerun(job)),
+                        Rerun::AlreadyTried => {
                             let it = if fixing.len() == 1 {
                                 "It".to_owned()
                             } else {
@@ -1710,7 +1719,7 @@ impl Inner {
                 if retry.main.waiting() && !retry.main.waited_for(&failing) {
                     retry.end_main_wait(has_round);
                     if !has_round {
-                        return Ok(CiWork::WaitingForMain(CHANGED_WHILE_WAITING.to_owned()));
+                        return Ok(CiWork::Waiting(CHANGED_WHILE_WAITING.to_owned()));
                     }
                 }
                 let kept = retry
@@ -1820,9 +1829,13 @@ impl Inner {
                 if github.len() == failures.len() {
                     let (first, _) = &failures[0];
                     let why = github[0].clone();
-                    match first.rerun(&repo, &creds, why.clone()).await? {
-                        Some(rerun) => return Ok(CiWork::Reran(first.name.clone(), rerun)),
-                        None => reran.push((
+                    match first.rerun(&repo, &creds).await? {
+                        Rerun::Started => {
+                            let job = first.reran(format!("for GitHub's reasons ({why})"));
+                            return Ok(CiWork::Reran(vec![job]));
+                        }
+                        Rerun::Waiting => return Ok(waiting_to_rerun(&first.name)),
+                        Rerun::AlreadyTried => reran.push((
                             first.name.clone(),
                             format!(
                                 "`{}` failed for GitHub's reasons ({why}), but its run was \
@@ -1830,6 +1843,20 @@ impl Inner {
                                 first.name
                             ),
                         )),
+                    }
+                }
+                let jobs = match retry.flakes.check(&repo, &creds, &failures).await {
+                    Ok(jobs) => jobs,
+                    Err(error) => return Ok(CiWork::Waiting(format!(
+                        "couldn't read known flaky tests: {error:#}"
+                    ))),
+                };
+                if reran.is_empty() && !jobs.is_empty() {
+                    let first = &failures[0].0;
+                    match first.rerun(&repo, &creds).await? {
+                        Rerun::Started => return Ok(CiWork::Reran(jobs)),
+                        Rerun::Waiting => return Ok(waiting_to_rerun(&first.name)),
+                        Rerun::AlreadyTried => {}
                     }
                 }
                 retry.main = if default_base {
@@ -1852,7 +1879,7 @@ impl Inner {
                     {
                         note += &redact(&format!("; couldn't comment on GitHub: {error:#}"));
                     }
-                    return Ok(CiWork::WaitingForMain(note));
+                    return Ok(CiWork::Waiting(note));
                 }
                 if retry.comments.wait() {
                     retry.kept = Some(KeptRound::take_newer_base(
@@ -2097,21 +2124,23 @@ impl Inner {
         }
         .await;
         let result = match result {
-            Ok(CiWork::WaitingForMain(note)) => {
+            Ok(CiWork::Waiting(note)) => {
                 self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
                 return CiRound::Dropped;
             }
-            Ok(CiWork::Reran(name, rerun)) => {
-                let note = rerun.note(&name);
+            Ok(CiWork::Reran(jobs)) => {
+                let names = jobs
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
                 statuses
                     .set(
                         &tip.commit,
                         CommitStatus::Success,
-                        &format!("Re-ran CI: {name}"),
+                        &format!("Re-ran CI: {}", names.join(", ")),
                     )
                     .await;
-                self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
-                return CiRound::Reran(name, rerun);
+                return CiRound::Reran(jobs);
             }
             // It ran nothing: the step waits for the checks, as after a push (#2086).
             Ok(CiWork::Dropped(note, same_head)) => {
@@ -3950,7 +3979,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .zip(&saved)
                     .map(|((check, log), saved)| (check, log, saved.as_slice()))
                     .collect();
-                let guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers);
+                let guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers)
+                    + &retry.flakes.guidance();
                 // A fix of the claims is told what CI's claims gate found, and its check.
                 let prompt = match &claims_fix {
                     Some(fix) => crate::pulls::ci::claims_fix_prompt(

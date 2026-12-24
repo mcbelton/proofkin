@@ -557,14 +557,12 @@ ship after ok pr @alice:shop
   changed files outside the conflicts (which a conflict round may not change), they name
   those files and say to resolve the conflicts by hand. The step
   waits
-  for the head or base to change, or for a person to resolve the conflicts. When a running
-  step needs a person after failed conflict resolution, a failed CI fix, failed checks once
-  its rounds are used up (one CI fix per head, below), review threads it couldn't
-  address or a cancelled check whose re-run was cancelled too or refused (it then re-runs the
-  job, [cancelled checks](cancelled-checks.md)),
-  its card offers **Try another round** (and, for review threads,
-  **Address review comments**, below). There is no button while
-  the model works or while the step is only waiting for checks or a merge. You can also
+  for the head or base to change, or for a person to resolve the conflicts. For review
+  threads and CI failures, the card offers **Try another round** only once both budgets
+  are used up (below). Conflict resolution and [cancelled checks](cancelled-checks.md)
+  are separate: the button can retry a failed resolution or re-run a cancelled job whose
+  re-run was cancelled too or refused. There is no button while the model works or
+  while the step is only waiting for checks or a merge. You can also
   run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
   matches more than one repository. If the step stopped, **Try again** or `proofkin pr retry`
   resumes its saved run and follows the same pull request.
@@ -658,7 +656,7 @@ ship after ok pr @alice:shop
     merge on hold. Once the thread is resolved, automatic
     merging can continue without a new commit (#3436). If GitHub refuses to reopen one
     thread, an open Copilot thread doesn't stop the boss from trying again on its next
-    merge check. If the pull request has used all its rounds, its card says it needs a
+    merge check. If the pull request has used all its review rounds, its card says it needs a
     person and names the thread by the new comment's link or, without a link, its ID.
     If a person resolves a thread the boss reopened, the boss doesn't reopen it for
     that same comment again unless it restarts.
@@ -676,7 +674,7 @@ ship after ok pr @alice:shop
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
   go on by itself (it waits for a person, for example for threads a round declined; its rounds
   are used up or stopped; or the boss's judgment of a decline failed), its card offers
-  **Address review comments**, beside **Try another round**. `POST /api/pr/address-reviews`
+  **Address review comments** even before **Try another round** is available. `POST /api/pr/address-reviews`
   with `{"pr": "<number or URL>"}` does the same; a pull request no running step follows is
   refused. The step runs one round at once, past the round limit, on every open thread its
   rounds act on, the declined ones included, and judges each comment as above: one that holds
@@ -687,10 +685,10 @@ ship after ok pr @alice:shop
   conflict or CI round. A step with `comments=off` says it did nothing.
 - A failed round says why a person is needed and the pull request stays open. The step tries
   a thread automatically only once per new reviewer comment, with at most three automatic
-  rounds per pull request shared with CI fixes. It counts earlier rounds from its own summary
+  review rounds per pull request. CI fixes don't use any of them. It counts earlier rounds from its own summary
   comments. If the agent serves no model or the limit is reached, it leaves the remaining
-  threads to people. If it serves a model, you can ask for another round for open threads, or
-  use **Address review comments** to have one round judge them all, declined ones included.
+  threads to people. If it serves a model, use **Address review comments** to have one
+  round judge them all, declined ones included.
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
@@ -731,6 +729,7 @@ ship after ok pr @alice:shop
   If it can't, it says *CI needs a person: a comment asks to wait for main*. Its
   comment links the comments it followed. If the limits change before the push,
   it stops rather than pushing a fix checked under the old limits.
+  The step first checks for [known flakes](#known-flakes).
   **When a test fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643)),
   the agent leaves it to [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
   For a pull request targeting the default branch, it compares the failed tests in GitHub
@@ -741,8 +740,8 @@ ship after ok pr @alice:shop
   Once the matching issues close and the latest push has no pending or failing runs,
   if those same checks still fail on the same attempts, it checks and pushes just the
   merge of the newer main as below, then waits for CI on that head. It does so even if
-  review rounds used up the step's rounds meanwhile; if other checks fail by then, it asks
-  for a person.
+  review rounds used up their budget meanwhile. If other checks fail by then, the step
+  can still use its CI fixes.
   With other failures, the model is told which tests to leave to main and to fix only the
   others. The round's `failing-tests` check leaves out main's tests too.
   The task is to fix the cause and change nothing else, never skipping or deleting a
@@ -763,7 +762,8 @@ ship after ok pr @alice:shop
   round otherwise can't make a checked fix, it comments `CI needs a person: <job>` and
   keeps waiting.
   It reads the failed job's own log as soon as that job ends, even while other jobs of its
-  run still go, and sends a test failure to the model at once. While the log can't be read
+  run still go, and can send a test failure to the model at once unless it waits for a
+  known flake's re-run or main's fix. While the log can't be read
   yet because the job's run is still in progress, the round waits as long as the run's other
   jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
   (issue #2968, [when the failed job's run is still going](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
@@ -797,18 +797,24 @@ ship after ok pr @alice:shop
   once it has one, by the latest attempt of each check run, and fixes the checks failing then.
   It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
   ([the checks failing once it has its slot](ci-fix-logs.md#the-checks-failing-once-it-has-its-slot)).
-  It tries a failed head only once automatically
-  and uses at most two of the three shared rounds for CI. You can ask for another round on the
-  failed head. Once the three rounds are used up (#1680), failed checks on the head wait for a
-  person, whatever made the head, a review round's commit included: no CI fix starts by
-  itself. The card says why, with how the rounds were used, which check failed on which
-  commit, and what its **Try another round** button does, e.g. "waiting for a person: its 3
-  rounds are used up (review rounds 2, CI fixes 1) and `test` failed on `abc1234`; Try
-  another round starts one more CI fix".
-  **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head (here
-  `CI fix 2, asked for`), and the step records it for that head. If that fix fails, the
-  card says "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2,
-  CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round
+  **Separate budgets** (#3614). The step tries a failed head only once automatically.
+  It gets two CI fixes independent of its three review rounds. Each head a review round
+  pushed gets a CI fix of its own, even after both budgets are spent. That fix never
+  uses one of the two. A review that pushed nothing earns no extra fix, and a CI fix's
+  push doesn't earn one either. The card shows both budgets, for example
+  `review rounds 3 of 3, CI fixes 2 of 2, and 1 for a review round's head`.
+  If an automatic fix fails before both budgets are spent, the step names the head
+  and check, for example, "waiting for a person to fix CI on `abc1234`: `test`
+  (review rounds 0 of 3, CI fixes 1 of 2)". Push a fix or use **Address review comments**
+  for open threads.
+  Once both budgets are spent and no automatic fix remains for the failed head, the
+  card says, for example, "waiting for a person: its rounds are used up (review rounds
+  3 of 3, CI fixes 2 of 2) and `test` failed on `abc1234`; Try another round starts one
+  more CI fix".
+  **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head
+  (#1680), even if review threads are open. The step records it for that head. If that fix fails, the
+  card says "waiting for a person to push a fix: its rounds are used up (review rounds
+  3 of 3, CI fixes 2 of 2), and `test` still fails on `abc1234` after the CI fix Try another round
   started", no longer offers **Try another round**, and another **Try another round** on the same head
   starts no CI fix.
   A fix whose every try stopped for the machine or GitHub's connection doesn't count: the
@@ -817,6 +823,20 @@ ship after ok pr @alice:shop
   that record only while it runs: after a restart, **Try another round** can start one more
   CI fix on the head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- <a id="known-flakes"></a>**Known flakes** (#3617). Before a CI fix, if known flaky
+  tests account for every failure in the GitHub Actions logs, the step waits for the
+  workflow to finish and re-runs its failed jobs once, without a model or a round.
+  It doesn't re-run a workflow already tried again. The worker reports, for example,
+  ``re-ran `test`: it failed only on a known flake: `ui::opens` (#41)``. The card says
+  ``re-ran `test` once without using a CI fix: it failed only on a known flake: `ui::opens` (#41)``.
+  Sources are the *Failing tests* lists on [Fix main first's open `flaky` issues](fix-main-first.md#known-flakes-in-pull-request-steps)
+  and the repository's [plan conventions](plan-conventions.md#known-flaky-tests),
+  for example `flaky: agents::reconnects, ui::opens`. Closing the issue or removing a
+  test from the line removes that source.
+  If another test fails, a check has no named test failure, or the re-run fails,
+  the usual CI fix uses the latest logs. Its prompt names the known flakes seen on
+  this head and tells the model not to change, skip or delete them, add retries or
+  raise their timeouts.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and
   reasoning effort by what it is about, among the models the folder's agent offers: a fix of
   the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
