@@ -81,6 +81,8 @@ impl Run {
             completed: Some(self.completed.clone()),
             close_problems: self.close_problems.clone(),
             pending_closes: self.pending_closes.clone().unwrap_or_default(),
+            // Dated once the run ends (see [`Tracking::finish`]).
+            pending_since: BTreeMap::new(),
         }
     }
 

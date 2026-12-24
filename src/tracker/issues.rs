@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Why [`Tracker::find_issues_in`] has no issue for a number.
+#[derive(Debug, Clone)]
+pub(super) struct Missing {
+    why: String,
+    /// GitHub says the repository has no such issue, rather than failing to answer.
+    pub(super) gone: bool,
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 impl Tracker {
     /// Connects `config` with `api`: checks the repository and opens the board.
     pub async fn connect(api: Arc<dyn Api>, config: TrackerConfig) -> Result<Tracker> {
@@ -279,7 +293,7 @@ impl Tracker {
     pub(super) async fn find_issues(
         &self,
         numbers: &[u64],
-    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
+    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, Missing>)> {
         self.find_issues_in(&self.config.repo, numbers).await
     }
 
@@ -287,7 +301,7 @@ impl Tracker {
         &self,
         repo: &str,
         numbers: &[u64],
-    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
+    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, Missing>)> {
         let (mut found, mut missing) = (HashMap::new(), BTreeMap::new());
         if numbers.is_empty() {
             return Ok((found, missing));
@@ -317,7 +331,12 @@ impl Tracker {
                     found.insert(*n, issue);
                 }
                 None => {
-                    missing.insert(*n, reply.error_for(&format!("n{n}")));
+                    let alias = format!("n{n}");
+                    let missed = Missing {
+                        why: reply.error_for(&alias),
+                        gone: reply.not_found(&alias),
+                    };
+                    missing.insert(*n, missed);
                 }
             }
         }

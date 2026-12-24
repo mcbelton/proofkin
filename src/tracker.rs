@@ -784,6 +784,10 @@ pub struct TrackedRun {
     /// history in `close_problems`, these are removed once settled.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_closes: BTreeMap<String, IssueRef>,
+    /// When each of `pending_closes` started, in seconds since the Unix epoch, so retries
+    /// stop after a time however often the agent restarts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_since: BTreeMap<String, u64>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -918,6 +922,15 @@ impl TrackedRun {
         }
         lines.extend(self.warnings(0).map(|p| format!("tracker: {p}")));
         lines
+    }
+
+    /// Keeps when each pending close started: `now` for a new one, none for one settled.
+    fn date_pending(&mut self, now: u64) {
+        self.pending_since
+            .retain(|node, _| self.pending_closes.contains_key(node));
+        for node in self.pending_closes.keys() {
+            self.pending_since.entry(node.clone()).or_insert(now);
+        }
     }
 
     /// Problems since tracking started, including close decisions made at the end.

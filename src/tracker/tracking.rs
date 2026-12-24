@@ -127,7 +127,7 @@ impl Tracking {
         let section = self.section();
         let _ = self.tx.send(Msg::Finish(Box::new(run.clone()), section));
         drop(self.tx);
-        match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
+        let mut tracked = match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
             Ok(Ok(tracked)) => tracked,
             _ => {
                 let mut fallback = self.kept.unconfirmed(run);
@@ -136,7 +136,9 @@ impl Tracking {
                     .push("tracking didn't catch up in time: the issues may be behind".into());
                 fallback
             }
-        }
+        };
+        tracked.date_pending(crate::runs::unix_now());
+        tracked
     }
 }
 

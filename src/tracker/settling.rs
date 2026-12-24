@@ -4,7 +4,7 @@
 use super::*;
 
 mod retries;
-use retries::{Notify, Retries};
+use retries::{Notify, Parents, Retries};
 
 impl Tracker {
     /// Closes the run issues left open whose sub-issues are all closed now (see
@@ -269,11 +269,16 @@ async fn settle_saved(
     retries: Option<&Retries<'_>>,
 ) -> Result<Vec<u64>> {
     let before = tracker.config.open_runs.clone();
-    let mut retried = HashSet::new();
-    let mut closed = Vec::new();
+    let mut parents = Parents::default();
     if let Some(retries) = retries {
-        retries.run(tracker, &mut retried, &mut closed).await;
+        retries.run(tracker, &mut parents).await;
     }
+    let Parents {
+        retried,
+        mut closed,
+        left,
+    } = parents;
+    tracker.config.open_runs.retain(|n| !left.contains(n));
     closed.extend(tracker.settle_except(&retried).await?);
     if tracker.config.open_runs != before {
         // Only remove issues this settle disposed of, keeping concurrent changes.
@@ -757,6 +762,117 @@ mod tests {
         assert!(!fake.open(2));
         assert!(settled.pending_closes.is_empty());
         assert!(settled.completed.unwrap().contains(&tracked.steps["work"]));
+    }
+
+    /// Changes the saved run's tracking, as time or GitHub would.
+    fn change_saved(profile: &Profile, change: impl FnOnce(&mut TrackedRun)) {
+        RunRecord::update_saved(&profile.runs_dir(), "r1", |record| {
+            change(record.tracked.as_mut().unwrap());
+            Ok(true)
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_drops_a_close_no_later_check_can_make_with_one_warning() {
+        for (case, why) in [
+            ("gone", "the issue no longer exists in acme/app"),
+            ("host", "the issue is on another host"),
+            ("changed", "another issue has its number now"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(dir.path(), "boss").unwrap();
+            let fake = Fake::with(&[]);
+            merged_run(&profile, &fake, |_| {
+                *fake.fail_closes.lock().unwrap() = vec![2, 1]
+            })
+            .await;
+            match case {
+                "gone" => {
+                    fake.issues.lock().unwrap().remove(&2);
+                }
+                "host" => change_saved(&profile, |tracked| {
+                    let step = tracked.pending_closes.get_mut("I2").unwrap();
+                    step.url = step.url.replace("github.com", "ghe.example.com");
+                }),
+                _ => change_saved(&profile, |tracked| {
+                    let step = tracked.pending_closes.remove("I2").unwrap();
+                    tracked.pending_closes.insert("I99".into(), step);
+                }),
+            }
+            let feed = Mutex::default();
+            let saved = pass(&profile, &fake, &feed).await;
+            assert!(
+                !saved.pending_closes.values().any(|i| i.number == 2),
+                "{case}: {saved:?}"
+            );
+            assert!(!saved.pending_since.contains_key("I2"), "{case}: {saved:?}");
+            assert!(
+                saved.close_problems.iter().any(|p| p.contains(why)),
+                "{case}: {saved:?}"
+            );
+            pass(&profile, &fake, &feed).await;
+            let feed = feed.lock().unwrap();
+            let said = feed.iter().filter(|s| s.contains("acme/app#2: ")).count();
+            assert_eq!(said, 1, "{case}: {feed:?}");
+            assert!(feed.iter().any(|s| s.contains(why)), "{case}: {feed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_says_a_wait_once_and_leaves_the_issue_for_a_person_after_seven_days() {
+        const DAY: u64 = 24 * 60 * 60;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let fake = Fake::with(&[]);
+        let tracked = merged_run(&profile, &fake, |_| {
+            let person = FakeIssue {
+                number: 50,
+                open: true,
+                parent: Some(1),
+                ..FakeIssue::default()
+            };
+            fake.issues.lock().unwrap().insert(50, person);
+        })
+        .await;
+        let since = tracked.pending_since["I1"];
+        let feed = Mutex::<Vec<String>>::default();
+        let said = || feed.lock().unwrap().clone();
+        pass(&profile, &fake, &feed).await;
+        let waiting = pass(&profile, &fake, &feed).await;
+        assert_eq!(waiting.pending_since["I1"], since);
+        assert_eq!(said().len(), 1, "{:?}", said());
+        assert!(said()[0].contains("the run still has open sub-issues"));
+
+        // Another problem is news, and so is the first one after it.
+        fake.read_failures.lock().unwrap().push_back(true);
+        pass(&profile, &fake, &feed).await;
+        assert!(said()[1].contains("TLS handshake timeout"), "{:?}", said());
+        pass(&profile, &fake, &feed).await;
+        assert_eq!(said().len(), 3, "{:?}", said());
+
+        change_saved(&profile, |t| {
+            t.pending_since.insert("I1".into(), since - 6 * DAY);
+        });
+        let waiting = pass(&profile, &fake, &feed).await;
+        assert!(waiting.pending_closes.contains_key("I1"));
+        assert_eq!(said().len(), 3, "{:?}", said());
+
+        change_saved(&profile, |t| {
+            t.pending_since.insert("I1".into(), since - 7 * DAY);
+        });
+        let left = pass(&profile, &fake, &feed).await;
+        assert!(left.pending_closes.is_empty() && left.pending_since.is_empty());
+        let why = "left open after 7 days of retries: the run still has open sub-issues; \
+                   close it by hand";
+        assert!(said()[3].contains(why), "{:?}", said());
+        assert!(left.close_problems.iter().any(|p| p.contains(why)));
+
+        // It is a person's now, even once its sub-issues are closed.
+        fake.issues.lock().unwrap().get_mut(&50).unwrap().open = false;
+        pass(&profile, &fake, &feed).await;
+        assert!(fake.open(1));
+        assert_eq!(said().len(), 4, "{:?}", said());
     }
 
     /// The issue of a run that passed waits while it has other open work, then settling

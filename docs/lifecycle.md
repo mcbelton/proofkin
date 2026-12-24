@@ -1352,7 +1352,8 @@ When a run is tracked:
   own. Failed steps, reopened issues and issues another run still works on stay open. The
   [feed and evidence report](troubleshooting.md#a-tracked-runs-step-issues) explain skipped
   or failed closes (#3611). Each tracker check retries outstanding closes from these
-  runs, checking step issues first, even when their run issue is already closed. It
+  runs for up to 7 days, checking step issues first, even when their run issue is already
+  closed. It
   also closes as not planned the step issues still open that earlier ended runs made when
   they didn't pass, such as failed tries at a fix, each with a comment naming the plan that
   did the work, so their run issues can close too (#2813; a running plan's, a run's it

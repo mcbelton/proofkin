@@ -1536,9 +1536,12 @@ didn't have time to confirm.
 Each periodic tracker check and **Check now** (`proofkin tracker sync --profile boss`)
 retries pending closes, even after a restart. The tracker checks the steps before the run
 issue, even if the run issue is already closed. A GitHub 5xx leaves the close pending for
-another check. A closed issue or one someone reopened leaves the retry list. The web UI
-logs retries in the feed; the command prints them. The record keeps the original problem
-and the latest retry problem for each issue, even after it closes.
+another check. A closed issue or one someone reopened leaves the retry list, and so does one
+that no longer exists (deleted or transferred), is on another host, or whose number is now
+another issue's. After 7 days (`tracked.pending_since` says when each started), an issue
+that still can't be closed leaves it too: close it by hand. The web UI logs retries in the
+feed, each problem once until it changes; the command prints them. The record keeps the
+original problem and the latest retry problem for each issue, even after it closes.
 
 **Earlier runs that didn't pass.** Runs on the same issue, such as
 [Fix main first](fix-main-first.md)'s tries on a `P0` issue, each make step issues, and those of a

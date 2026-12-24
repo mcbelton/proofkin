@@ -690,6 +690,7 @@ impl Api for Fake {
             }
             "Issues" => {
                 let mut repo = serde_json::Map::new();
+                let mut errors = Vec::new();
                 for part in query.split(": issue(number: ").skip(1) {
                     let n: u64 = part.split(')').next().unwrap().parse().unwrap();
                     let slug = format!(
@@ -701,9 +702,23 @@ impl Api for Fake {
                         .foreign
                         .filter(|(repo, number, _)| *repo == slug && *number == n)
                         .map_or(n, |(_, _, stored)| stored);
-                    repo.insert(format!("n{n}"), self.issue_json(key));
+                    let issue = self.issue_json(key);
+                    if issue.is_null() {
+                        errors.push(GqlError {
+                            message: format!(
+                                "Could not resolve to an Issue with the number of {n}."
+                            ),
+                            kind: Some("NOT_FOUND".into()),
+                            path: vec![json!("repository"), json!(format!("n{n}"))],
+                        });
+                    }
+                    repo.insert(format!("n{n}"), issue);
                 }
-                json!({ "repository": repo })
+                return Ok(Reply {
+                    data: json!({ "repository": repo }),
+                    errors,
+                    retry_after: None,
+                });
             }
             "Waiting" => {
                 let mut repo = serde_json::Map::new();

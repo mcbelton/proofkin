@@ -8,6 +8,18 @@ use crate::tracker::cleanup::Busy;
 
 pub(crate) type Notify<'a> = dyn Fn(&str, String) + Sync + 'a;
 
+/// How long a pending close is retried before it is left for a person.
+const RETRY_DAYS: u64 = 7;
+
+/// The run issues a pass retried, by number.
+#[derive(Default)]
+pub(super) struct Parents {
+    pub(super) retried: HashSet<u64>,
+    pub(super) closed: Vec<u64>,
+    /// Those it won't try again: they leave the tracker's open runs too.
+    pub(super) left: HashSet<u64>,
+}
+
 pub(super) struct Retries<'a> {
     dir: PathBuf,
     runs: BTreeMap<(String, String), Vec<String>>,
@@ -71,17 +83,12 @@ impl<'a> Retries<'a> {
         Ok(())
     }
 
-    pub(super) async fn run(
-        &self,
-        tracker: &Tracker,
-        retried: &mut HashSet<u64>,
-        closed: &mut Vec<u64>,
-    ) {
+    pub(super) async fn run(&self, tracker: &Tracker, parents: &mut Parents) {
         let Some(ids) = self.ids(&tracker.config) else {
             return;
         };
         for id in ids {
-            if let Err(e) = self.retry_run(tracker, id, retried, closed).await {
+            if let Err(e) = self.retry_run(tracker, id, parents).await {
                 (self.notify)(
                     "warn",
                     format!(
@@ -93,13 +100,7 @@ impl<'a> Retries<'a> {
         }
     }
 
-    async fn retry_run(
-        &self,
-        tracker: &Tracker,
-        id: &str,
-        retried: &mut HashSet<u64>,
-        closed: &mut Vec<u64>,
-    ) -> Result<()> {
+    async fn retry_run(&self, tracker: &Tracker, id: &str, parents: &mut Parents) -> Result<()> {
         // A manual sync and the timer (or another process) may see the same index.
         crate::profile::validate_name(id)?;
         let lock = std::fs::OpenOptions::new()
@@ -124,10 +125,12 @@ impl<'a> Retries<'a> {
         // Read the parent after the step closes, so its sub-issue counts are fresh.
         pending.sort_by_key(|(_, issue)| *issue == parent);
         let before = tracked.clone();
+        let now = crate::runs::unix_now();
+        tracked.date_pending(now);
         for (node, reference) in pending {
             let is_parent = reference == parent;
             if is_parent {
-                retried.insert(reference.number);
+                parents.retried.insert(reference.number);
             }
             let label = match reference.location() {
                 Some((_, repo)) => format!("{repo}#{}", reference.number),
@@ -143,6 +146,15 @@ impl<'a> Retries<'a> {
                     &mut tracked,
                 )
                 .await;
+            let pending_for = now.saturating_sub(tracked.pending_since[&node]);
+            let result = match result {
+                Err(e) if pending_for >= RETRY_DAYS * 24 * 60 * 60 => Ok(Outcome::Stop(format!(
+                    "left open after {RETRY_DAYS} days of retries: {}; close it by hand once \
+                     this is resolved",
+                    safe(&format!("{e:#}"), 500)
+                ))),
+                result => result,
+            };
             let (level, message) = match result {
                 Ok(Outcome::Completed { just_closed }) => {
                     tracked.pending_closes.remove(&node);
@@ -151,7 +163,7 @@ impl<'a> Retries<'a> {
                         done.push(reference.clone());
                     }
                     if is_parent && just_closed {
-                        closed.push(reference.number);
+                        parents.closed.push(reference.number);
                     }
                     (
                         "info",
@@ -165,19 +177,27 @@ impl<'a> Retries<'a> {
                 }
                 Ok(Outcome::Stop(why)) => {
                     tracked.pending_closes.remove(&node);
-                    ("warn", why.to_owned())
+                    if is_parent {
+                        parents.left.insert(reference.number);
+                    }
+                    ("warn", why)
                 }
                 Err(e) => ("warn", safe(&format!("{e:#}"), 500)),
             };
             let message = format!("{prefix}{message}");
-            (self.notify)(level, format!("Tracker: run {id}: {message}"));
             // Keep the original problem and latest retry, not an unbounded log of
-            // identical waits for another run or a person's open sub-issue.
+            // identical waits for another run or a person's open sub-issue. The feed
+            // says each problem once too.
+            if tracked.close_problems.contains(&message) {
+                continue;
+            }
+            (self.notify)(level, format!("Tracker: run {id}: {message}"));
             if level == "warn" {
                 tracked.close_problems.retain(|p| !p.starts_with(&prefix));
                 tracked.close_problems.push(message);
             }
         }
+        tracked.date_pending(now);
         if tracked != before {
             let dir = self.dir.clone();
             let id = id.to_owned();
@@ -189,6 +209,7 @@ impl<'a> Retries<'a> {
                         bail!("the pending closes changed during settlement");
                     }
                     saved.pending_closes = tracked.pending_closes;
+                    saved.pending_since = tracked.pending_since;
                     saved.close_problems = tracked.close_problems;
                     let done = saved.completed.get_or_insert_default();
                     for issue in tracked.completed.into_iter().flatten() {
@@ -212,18 +233,27 @@ impl<'a> Retries<'a> {
         parent: Option<&RunRecord>,
         tracked: &mut TrackedRun,
     ) -> Result<Outcome> {
-        let (host, repo) = reference.location().context("invalid issue URL")?;
+        // An error is for what a later check can fix; anything else stops the retries.
+        let stop = |why: &str| Ok(Outcome::Stop(why.to_owned()));
+        let Some((host, repo)) = reference.location() else {
+            return stop("left open: its saved URL is invalid");
+        };
         if !host.eq_ignore_ascii_case(&tracker.config.host) {
-            bail!("the issue is on another host");
+            return stop("left open: the issue is on another host than the tracker");
         }
         let n = reference.number;
-        let issue = tracker
-            .issues_in(repo, &[n])
-            .await?
-            .remove(&n)
-            .context("issue not found")?;
+        let (mut found, missing) = tracker.find_issues_in(repo, &[n]).await?;
+        let Some(issue) = found.remove(&n) else {
+            let missing = &missing[&n];
+            if missing.gone {
+                return stop(&format!(
+                    "left open: the issue no longer exists in {repo} (deleted or transferred)"
+                ));
+            }
+            bail!("could not read the issue: {missing}");
+        };
         if issue.id != node || issue.number != n {
-            bail!("the issue changed");
+            return stop("left open: another issue has its number now");
         }
         if let Some(run) = parent {
             for sub in issue.subs.iter().filter(|s| s.open) {
@@ -258,16 +288,14 @@ impl<'a> Retries<'a> {
             return Ok(Outcome::Completed { just_closed: false });
         }
         if !issue.open {
-            return Ok(Outcome::Stop("already closed, not as completed"));
+            return stop("already closed, not as completed");
         }
         if issue.reopened || tracked.completed.iter().flatten().any(|i| i == reference) {
-            return Ok(Outcome::Stop("left open because it was reopened"));
+            return stop("left open because it was reopened");
         }
         if parent.is_some() {
             if !made_by_a_run(&issue) {
-                return Ok(Outcome::Stop(
-                    "left open because it is not a run's own issue",
-                ));
+                return stop("left open because it is not a run's own issue");
             }
             if issue.summary.0 < issue.summary.1 || issue.subs.iter().any(|s| s.open) {
                 bail!("the run still has open sub-issues");
@@ -296,6 +324,9 @@ impl<'a> Retries<'a> {
 }
 
 enum Outcome {
-    Completed { just_closed: bool },
-    Stop(&'static str),
+    Completed {
+        just_closed: bool,
+    },
+    /// No later check can close it: why.
+    Stop(String),
 }
