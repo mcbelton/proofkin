@@ -33,7 +33,7 @@ const sandbox = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), stat
   showAuthError: () => assert.fail("the agent refused the page's token"),
   fetch: async (p, options = {}) => {
     requests.push({ method: options.method ?? "GET", path: p, body: options.body });
-    const { status = 200, body } = answer();
+    const { status = 200, body } = await answer();
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   toast: () => {},
@@ -145,7 +145,14 @@ const preview = {
 };
 const opener = sandbox.el("button", { type: "button", "aria-label": "Resume evidence run r1" });
 document.body.append(opener);
-const open = (resume = preview) => sandbox.openResumeDialog("r1", opener, { resume });
+const open = async (body = preview) => {
+  answer = () => ({ body });
+  const before = requests.length;
+  await sandbox.openResumeDialog("r1", opener);
+  assert.equal(requests.length, before + 1);
+  assert.equal(requests.at(-1).method, "GET");
+  assert.equal(requests.at(-1).path, "/api/runs/r1/resume-preview");
+};
 const fieldset = (step, status = "failed") => $("#resume-failed").querySelectorAll("fieldset")
   .find((f) => f.querySelector("legend").textContent === `Step ${step} ${status} on w1`);
 const field = (step = "docs") => document.getElementById(`resume-timeout-${step}`);
@@ -165,6 +172,30 @@ async function resume(status = 200, body = { plan: 4, run: "r2", steps: {} }) {
 }
 
 async function dialogCases() {
+  // The evidence view offers Resume without reading placements. Reopening while an old
+  // request is in flight must not replace a fresh refusal with the old choices.
+  document.body.append(sandbox.el("p", { id: "run-resume" }));
+  sandbox.renderRunResume("r1", { summary: { id: "r1" }, can_resume: true });
+  assert.equal(requests.length, 0);
+  let finish;
+  answer = () => new Promise((resolve) => { finish = resolve; });
+  const pending = fire($("#run-resume").querySelector("button"), "click");
+  assert.ok($("#resume-dialog").open);
+  assert.match($("#resume-loading").textContent, /Loading the resume preview/);
+  assert.equal($("#resume-submit").getAttribute("aria-disabled"), "true");
+  await fire($("#resume-form"), "submit");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/api/runs/r1/resume-preview");
+  $("#resume-dialog").close();
+  const tampered = "step impl of run r1 doesn't check out: invalid signature";
+  await open({ refused: tampered });
+  finish({ body: preview });
+  await pending;
+  assert.equal($("#resume-error").textContent, tampered);
+  assert.equal($("#resume-submit").getAttribute("aria-disabled"), "true");
+  assert.equal(field(), null);
+  $("#resume-dialog").close();
+
   await open();
   // It says how long the step ran and had waited, and offers a timeout under Run it again:
   // labelled above, filled in with twice the timeout it ran with, which shows beside it,

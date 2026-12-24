@@ -355,15 +355,17 @@ pub(super) async fn get_run(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    run_details(&s, id).await.map(Json).map_err(|e| {
-        if e.is::<tokio::task::JoinError>() {
-            return internal(e);
-        }
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("{e:#}") })),
-        )
-    })
+    run_details(&s, id).await.map(Json).map_err(run_read_error)
+}
+
+fn run_read_error(e: anyhow::Error) -> ApiError {
+    if e.is::<tokio::task::JoinError>() {
+        return internal(e);
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("{e:#}") })),
+    )
 }
 
 /// Saved run `id`'s run.json as it is, to download: anyone can re-check its
@@ -403,12 +405,15 @@ pub(super) async fn run_details(s: &AppState, id: String) -> Result<Value> {
     tokio::task::spawn_blocking(move || read_run_details(&s, &id)).await?
 }
 
-fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
+fn verified_run(s: &Shared, id: &str) -> Result<crate::resume::Reverified> {
     let dir = s.info.profile.runs_dir();
     let run = RunRecord::load(&dir, id)?;
-    let report = run.reverified(Some(&dir.join(&run.id)));
-    let resume = run_resume_json(s, id, &report);
-    let (run, checks) = report;
+    Ok(run.reverified(Some(&dir.join(&run.id))))
+}
+
+fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
+    let dir = s.info.profile.runs_dir();
+    let (run, checks) = verified_run(s, id)?;
     let checks: Vec<Value> = checks
         .into_iter()
         .map(|(step, r)| match r {
@@ -437,9 +442,17 @@ fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
     // How many documents its steps created (POST /api/documents shows them).
     let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
     let mut summary = run.summary();
+    // Only a button hint. The preview and the start each check reuse and placement anew.
+    let unfinished = summary.steps_done < summary.steps;
+    let refused = if unfinished {
+        crate::resume::still_going(&s.info.profile.runs_in_progress_dir(), id)
+            .or_else(|| crate::resume::another_agents(id, &run.boss_id, &s.agent.id().to_string()))
+    } else {
+        None
+    };
     // Keep the freshly verified summary; only its incoming links need the index.
-    if let Some(indexed) = s.runs_index.snapshot().iter().find(|r| r.id == run.id) {
-        summary.resumed_by.clone_from(&indexed.resumed_by);
+    if let Some(links) = resumed_by(s, &run.id) {
+        summary.resumed_by = links;
     }
     Ok(json!({
         "summary": summary,
@@ -452,12 +465,35 @@ fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
-        "resume": resume,
+        "can_resume": unfinished && refused.is_none() && summary.resumed_by.is_empty(),
+        "resume_refused": refused,
         // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
         "e2e": run.e2e_reports().count(),
         // Performance reports: GET /api/runs/{id}/perf shows them.
         "perf": run.perf_reports().count(),
     }))
+}
+
+fn resumed_by(s: &Shared, id: &str) -> Option<Vec<String>> {
+    let runs = s.runs_index.snapshot();
+    // newest_first orders the snapshot by descending run id.
+    let at = runs.binary_search_by(|r| id.cmp(&r.id)).ok()?;
+    Some(runs[at].resumed_by.clone())
+}
+
+/// Read and verify the saved run independently of both the report and a subsequent resume.
+pub(super) async fn resume_preview(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let preview = tokio::task::spawn_blocking(move || {
+        let report = verified_run(&s, &id)?;
+        Ok(run_resume_json(&s, &id, &report))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(run_read_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
 }
 
 /// What resuming run `id` would reuse and run, where each failed step's work could be sent
@@ -470,6 +506,14 @@ fn run_resume_json(s: &Shared, id: &str, report: &crate::resume::Reverified) -> 
     }
     match crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report) {
         Ok(resumed) => {
+            // Another tab or process may have resumed it since the report opened, or the run
+            // that did may be gone: follow the runs folder, which a snapshot doesn't. Starting
+            // a resume still checks the saved records under the start lock, not this index.
+            let runs = s.runs_index.runs();
+            if let Some(next) = runs.iter().find(|r| r.resumes.as_deref() == Some(id)) {
+                let next = &next.id;
+                return json!({ "refused": format!("run {id} was already resumed in run {next}") });
+            }
             let peers = s.agent.peers();
             let squads = s.squads.lock().unwrap().clone();
             let profile = s.profile_now();
@@ -907,6 +951,9 @@ pub(super) async fn audit(
 }
 
 #[cfg(test)]
+mod timing;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::runs::RunSummary;
@@ -947,6 +994,68 @@ mod tests {
         assert_eq!(loads[0].0, expected.id);
         // This test's runtime has one async worker, the test thread.
         assert_ne!(loads[0].1, std::thread::current().id());
+        boss.agent.shutdown().await;
+    }
+
+    fn stopped_run(boss_id: &str) -> RunRecord {
+        let text = "work @worker Do it";
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::from([("work".to_owned(), StepState::Waiting)]);
+        let mut run = RunRecord::new("boss", boss_id, text, &plan, &states, 0);
+        run.id = "run-1".into();
+        run
+    }
+
+    #[tokio::test]
+    async fn a_resume_preview_follows_runs_another_process_saves_and_removes() {
+        let boss = crate::ui::images::tests::boss().await;
+        let dir = boss.server.shared.info.profile.runs_dir();
+        let mut run = stopped_run(&boss.agent.id().to_string());
+        run.save(&dir).unwrap();
+        let (_, list) = boss.get("/api/runs?limit=20").await;
+        assert_eq!(list["total"], 1);
+        let path = "/api/runs/run-1/resume-preview";
+        let (_, preview) = boss.get(path).await;
+        assert_eq!(preview["runs"], json!(["work"]), "{preview}");
+
+        // Saved elsewhere and copied in, so that this process's save doesn't tell the index.
+        let elsewhere = tempfile::tempdir().unwrap();
+        run.id = "run-2".into();
+        run.resumes = Some("run-1".into());
+        run.save(elsewhere.path()).unwrap();
+        let made = dir.join("run-2");
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::copy(
+            elsewhere.path().join("run-2/run.json"),
+            made.join("run.json"),
+        )
+        .unwrap();
+        let (_, preview) = boss.get(path).await;
+        assert_eq!(
+            preview["refused"],
+            "run run-1 was already resumed in run run-2"
+        );
+
+        std::fs::remove_dir_all(&made).unwrap();
+        let (_, preview) = boss.get(path).await;
+        assert_eq!(preview["runs"], json!(["work"]), "{preview}");
+        boss.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_runs_details_say_when_only_another_agent_can_resume_it() {
+        let boss = crate::ui::images::tests::boss().await;
+        let dir = boss.server.shared.info.profile.runs_dir();
+        stopped_run("another").save(&dir).unwrap();
+        let (status, details) = boss.get("/api/runs/run-1").await;
+        assert_eq!(status, 200, "{details}");
+        assert_eq!(details["can_resume"], false);
+        assert_eq!(
+            details["resume_refused"],
+            "run run-1 is another agent's: only the agent that ran it resumes it"
+        );
+        let (_, preview) = boss.get("/api/runs/run-1/resume-preview").await;
+        assert_eq!(preview["refused"], details["resume_refused"]);
         boss.agent.shutdown().await;
     }
 

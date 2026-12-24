@@ -961,9 +961,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Evidence runs**: every plan run, and every task kept as evidence, with what it was
   about and its verdict. Open one and the dialog shows **Loading the run…** right away,
   with the title, verdict and step counts it already knows. Opening it again while it loads
-  shares the same request. If the read fails, the dialog says why and offers **Try again**.
+  shares the same request. Once it finishes, reopening reads the run and checks its signed
+  steps again. If the read fails, the dialog says why and offers **Try again**.
+  Opening a run doesn't look through the profile's pull request receipts or check where
+  to run steps again.
   Read its report (claims, checks, commits, signatures)
-  and a fresh signature check, or **Download** its `run.json` for anyone to verify
+  or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there
   ([after the run](pull-request-steps.md)), or a new
   plan can start from it before it is merged (**Build on it…**, `base=RUN:STEP`), even once
@@ -982,9 +985,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   up ([the run performance ledger](evidence-driven-development.md#the-run-performance-ledger)).
 - <a id="web-ui-resume"></a>**Resume…**: a plan whose run stopped (a step failed, was
   cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
-  run ([resuming a run](plans.md#run-resume)). Its dialog lists the steps it reuses and those that
-  run, each with why, and for each failed step how it goes on: **Run it again** (the
-  default), where it ran or on another peer or folder the plan check accepts (`#any:folder`
+  run ([resuming a run](plans.md#run-resume)), which says why instead while the run is being
+  resumed or if it is another agent's. Opening the evidence run doesn't wait for
+  a resume preview. Each time you open **Resume…**, the dialog shows **Loading the resume
+  preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work and available
+  peers and squads afresh; once loaded, the focus stays where it is. It then lists the steps it reuses and those that run, each
+  with why, and for each failed step how it goes on: **Run it again** (the default),
+  where it ran or on another peer or folder the plan check accepts (`#any:folder`
   among them; for a step with `apply=`, the peers other than the one that made the applied
   work first), or **Send its
   work back with its result**, offered only when the step builds on a model step's work.
@@ -998,7 +1005,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   most 7d), filled in with the one it ran with; for a step its timeout cancelled, with twice
   that, beside the one it ran with (*instead of 1h*). Left empty, the step keeps the one it
   ran with. An availability step takes none.
-  **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
+  **Resume run** checks the signed work and placement again, without relying on the
+  preview, and starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, a record it would reuse doesn't check
   out, or a new timeout is over 7 days), the dialog says why in the agent's words,
   naming the step. A run and the runs that
@@ -2860,7 +2868,8 @@ same gets `304 Not Modified`, and another page doesn't.
 - **Evidence runs.** `GET /api/runs?limit=N` answers rows of what a run's card shows, with
   `total`, `next`, `limit` and the runs index's `version`
   (see [`GET /api/runs`](runs-and-audit-search.md#get-apiruns)). `GET /api/runs/{id}` reads
-  a run whole.
+  a run whole, without the resume preview: **Resume…** reads that with
+  `GET /api/runs/{id}/resume-preview` when it opens ([Resume…](#web-ui-resume)).
 - **Activity feed.** `GET /api/feed` answers the feed's newest items, newest first. `q` looks
   in an item's text and sender. The filters are `kind` (`system` or `chat`) and `level`
   (`info`, `warn`, `error`, `task`, `join` or `leave`). Asked for none of the parameters, it
