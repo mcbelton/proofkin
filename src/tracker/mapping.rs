@@ -773,6 +773,51 @@ mod tests {
         )
     }
 
+    /// Issue #3851: the profile's tracker is acme/app, but a plan that works in acme/docs is
+    /// tracked there: Fix main first takes a bare number in it as of acme/docs, for the plan it
+    /// looks for and for the merge hold. In a plan nothing tracks, a step's bare number is of the
+    /// repository that step works in.
+    #[test]
+    fn a_live_plans_bare_issues_are_of_its_runs_tracker_or_its_steps_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        let linked = |name: &str| crate::github::Repo {
+            name: name.into(),
+            slug: format!("acme/{name}"),
+            host: "github.com".into(),
+            path: name.into(),
+            branch: "main".into(),
+        };
+        let store = crate::github::RepoStore {
+            repos: vec![linked("docs"), linked("site")],
+        };
+        store.save(&profile.repos_path()).unwrap();
+        let docs = repo("github.com", "acme/docs");
+        map(&profile, docs.clone(), TrackerRef::Own, None);
+        let issues = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            crate::fix_main::live_issues(&profile, &plan, &[], &Default::default())
+        };
+        let of = |repo: &str, number: u64| (repo.to_owned(), number);
+
+        let tracked = "track: #7\nfix @w1:docs issue=#8 Fix it";
+        assert_eq!(issues(tracked), [of("acme/docs", 7), of("acme/docs", 8)]);
+        let plan = Plan::parse(tracked).unwrap();
+        assert_eq!(
+            crate::fix_main::hold::tracked(&profile, &plan, Some(&docs)).as_deref(),
+            Some("acme/docs#7")
+        );
+        assert_eq!(
+            issues("fix @w1:site issue=#8 Fix it"),
+            [of("acme/app", 8)],
+            "acme/site is mapped to no tracker of its own"
+        );
+        assert_eq!(
+            issues("track: off\nfix @w1:docs issue=#8 Fix it\nweb @w1:site issue=#9 Fix it"),
+            [of("acme/docs", 8), of("acme/site", 9)]
+        );
+    }
+
     #[tokio::test]
     async fn own_on_a_ghe_host_tracks_the_run_there_with_that_hosts_account_and_assigns_it() {
         let dir = tempfile::tempdir().unwrap();

@@ -2,7 +2,9 @@
 //! boss links, it merges no other pull request there ([`State::holds`]). That is one it took, or
 //! one it left to another agent of the owner once that agent found it real (#2435, see
 //! [`super::takers`]). A pull request whose Closes names one of those issues fixes main, and
-//! merges; one its owner released with Merge anyway merges too (kept with its plan run, see
+//! merges, as does one of a plan that tracks its run on such an issue (see [`tracked`]), or that
+//! the boss follows as such an issue's plan (see [`State::follows`]); one
+//! its owner released with Merge anyway merges too (kept with its plan run, see
 //! [`crate::plan::RunPauses::merge_anyway`]). The held ones keep their place in their merge
 //! queue, and go on in their order once the issue closes. A flaky issue holds nothing: the
 //! triage removed its `P0`. Nor does an urgent one, a person's that names no failed run on the
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{State, Verdict, key};
 use crate::plan::Plan;
 use crate::profile::Profile;
+use crate::repo_account::RepoRef;
 
 /// What the card of a held pull request says, and its merge's reason: "held: main is failing
 /// (#7)".
@@ -57,6 +60,16 @@ impl State {
             .any(|number| closes.iter().any(|r| names(r, slug, *number)));
         (!fixes).then_some(first)
     }
+
+    /// Whether the boss follows run `run`, of a plan it didn't start, as the plan of an open real
+    /// issue of `slug` (#3851): it starts no other, so the run's pull requests fix main, whatever
+    /// their Closes name.
+    pub fn follows(&self, slug: &str, run: &str) -> bool {
+        self.open_issues(slug).into_iter().any(|(_, taken)| {
+            let plan = taken.plan.as_ref().filter(|plan| plan.followed);
+            taken.verdict == Some(Verdict::Real) && plan.is_some_and(|plan| plan.run == run)
+        })
+    }
 }
 
 /// [`State::holds`] for `profile`'s boss: none while Fix main first is turned off. An agent on
@@ -64,10 +77,39 @@ impl State {
 /// it took, and forget what the agents it left issues to found (see [`super::look`]). An
 /// unreadable `fix-main.json` holds nothing: the boss's looks, which read it too, say why.
 pub fn holding(profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
+    holding_run(profile, slug, closes, None)
+}
+
+/// [`holding`] for a pull request of plan run `run`: none either when the boss follows that run
+/// (see [`State::follows`]).
+pub fn holding_run(
+    profile: &Profile,
+    slug: &str,
+    closes: &[String],
+    run: Option<&str>,
+) -> Option<u64> {
     if profile.config.fix_main_first_off {
         return None;
     }
-    State::load(profile).ok()?.holds(slug, closes)
+    let state = State::load(profile).ok()?;
+    if run.is_some_and(|run| state.follows(slug, run)) {
+        return None;
+    }
+    state.holds(slug, closes)
+}
+
+/// The issue plan `plan`, whose run works in repository `work`, tracks its run on (`track: #N`),
+/// as `owner/repo#N`, if it names one: its pull requests fix it, though their Closes name the
+/// run's step issues instead (#3851).
+pub fn tracked(profile: &Profile, plan: &Plan, work: Option<&RepoRef>) -> Option<String> {
+    let issue = plan.run_issue()?;
+    let repo = match issue.repo() {
+        Some(repo) => repo.to_owned(),
+        None => crate::tracker::run_repository(profile, plan, work)
+            .ok()
+            .flatten()?,
+    };
+    Some(format!("{repo}#{}", issue.number()))
 }
 
 /// A line of the Health card about a repository's main (see [`health`]).
@@ -93,7 +135,7 @@ pub struct Health {
 /// each repository whose main is really failing, the issue that holds its merges, the plan that
 /// fixes it (that of another agent, for an issue left to it) and how many pull requests
 /// `held(repo, issue)` counts; then each flaky issue whose plan hasn't started yet, or waits or
-/// runs (its run among `live`).
+/// runs (its run among `live`), but one that closed before its plan started.
 pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize) -> Vec<Health> {
     let mut lines = Vec::new();
     for (repo, issues) in &state.repos {
@@ -139,7 +181,10 @@ pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize)
     }
     for (repo, issues) in &state.repos {
         for (issue, taken) in &issues.issues {
-            let running = taken.plan.as_ref().is_none_or(|p| live.contains(&p.run));
+            let running = match &taken.plan {
+                Some(plan) => live.contains(&plan.run),
+                None => !taken.dropped,
+            };
             if taken.verdict == Some(Verdict::Flaky) && running {
                 lines.push(Health {
                     repo: repo.clone(),
@@ -209,15 +254,20 @@ mod tests {
             cancelled: Vec::new(),
             only_cancelled: false,
             joined: None,
+            fix: None,
             plan: plan.map(|(plan, run)| PlanRef {
                 plan,
                 run: run.into(),
                 priority: Priority::Urgent,
+                followed: false,
+                untold: false,
             }),
+            dropped: false,
             problem: None,
             real_ms: None,
             revert: None,
             overdue_told: false,
+            stuck_told: false,
             resolved: false,
             comment: None,
             acted_ms: None,
@@ -264,6 +314,25 @@ mod tests {
             lines[0].text,
             "main is failing (#7): plan 41, 2 pull requests held"
         );
+    }
+
+    /// Only the run the boss follows as an open real issue's plan is let through the hold for it:
+    /// not the boss's own plan, whose pull request names the issue, nor another run, nor in
+    /// another repository, nor once the issue closed.
+    #[test]
+    fn only_the_run_followed_as_an_open_real_issues_plan_is_let_through() {
+        let on = |verdict, open, followed| {
+            let mut issue = taken(verdict, open, Some((9, "run-9")));
+            issue.plan.as_mut().unwrap().followed = followed;
+            state(vec![(7, issue)])
+        };
+        let now = on(Verdict::Real, true, true);
+        assert!(now.follows("Acme/App", "run-9"));
+        assert!(!now.follows("acme/app", "run-10"));
+        assert!(!now.follows("acme/lib", "run-9"));
+        assert!(!on(Verdict::Real, true, false).follows("acme/app", "run-9"));
+        assert!(!on(Verdict::Real, false, true).follows("acme/app", "run-9"));
+        assert!(!on(Verdict::Flaky, true, true).follows("acme/app", "run-9"));
     }
 
     /// A flaky issue holds nothing, and the Health card says "flaky: #N" while its plan waits

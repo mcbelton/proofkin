@@ -313,6 +313,20 @@ pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>
     Ok(Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo))
 }
 
+/// The repository whose issues the bare numbers of a run of `plan` that works in `work` name
+/// (none: in no one repository): the one the plan names, else its tracker's, as
+/// [`Slot::for_run`] finds it, which `work` may map to. None for a run nothing tracks on GitHub.
+pub fn run_repository(
+    profile: &Profile,
+    plan: &Plan,
+    work: Option<&crate::repo_account::RepoRef>,
+) -> Result<Option<String>> {
+    if let Some(repo) = plan.tracking_repo() {
+        return Ok(Some(repo.to_owned()));
+    }
+    Ok(Slot::for_run(profile, plan, work)?.map(|(_, config)| config.repo))
+}
+
 /// Checks issue references without needing to connect to GitHub, and that the project the
 /// plan names (`project:`) is one of the profile's. A run the profile's link tracks in Azure
 /// Boards names no GitHub issue.
