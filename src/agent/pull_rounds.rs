@@ -3899,7 +3899,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 (file == *path && !file.contains('\u{fffd}')).then_some(file)
             })
             .collect();
-        if let Some(lessons) = self.lessons_repair(id, task_id) {
+        if let Some(lessons) = self.lessons_repair(id, task_id)
+            && !changes.contains(&lessons.file)
+        {
             changes.push(lessons.file);
         }
         if !allow.is_empty() && !self.owns_peer(id) {
