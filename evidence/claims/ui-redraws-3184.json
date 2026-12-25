@@ -31,7 +31,7 @@
     {
       "id": "UI-ELEMENT-BUDGET-3595",
       "area": "ui",
-      "claim": "After startup at today's volume and ten times it, the whole document holds at most 5,000 elements (#3184, #3595). The test loads ui/index.html and its scripts with the performance fixture's tasks, peers and newest feed page. Hidden elements count, but detached template contents do not. No closed dialog or hidden Settings view has its body built, even if the total is under budget.",
+      "claim": "After startup at today's volume and ten times it, the whole document holds at most 5,000 elements (#3184, #3595). The test loads ui/index.html and its scripts with the performance fixture's tasks, peers and newest feed page. After the feed, peers and Tasks draw in separate frames; a task update between them appears on the first card draw and the message box keeps its focus and draft (#3688). Hidden elements count, but detached template contents do not. No closed dialog or hidden Settings view has its body built, even if the total is under budget.",
       "tests": [
         "ui::the_first_view_keeps_its_element_budget_at_todays_volume",
         "ui::a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume"

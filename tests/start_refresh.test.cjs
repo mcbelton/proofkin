@@ -117,7 +117,8 @@ async function run(ms) {
   }
   await settle();
 }
-const live = (msg) => S.receiveEvent({ seq: 1, ...msg });
+let seq = 0;
+const live = (msg) => S.receiveEvent({ seq: ++seq, ...msg });
 async function visibility(state) {
   win.document.visibilityState = state;
   for (const fn of onVisibility) fn();

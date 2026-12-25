@@ -20,7 +20,12 @@ const WORKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 
 /// `accounts`: also the GitHub CLI's accounts, to sign in to Copilot with (slower).
 async function loadWorkers(accounts = false) {
+  const request = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
   const w = await api(accounts ? "/api/workers?accounts=true" : "/api/workers");
+  // The dialog's account lookup can outlast a newer worker notification.
+  if (accounts) workerState.ghAccounts = w.gh_accounts ?? [];
+  if (request < (loadWorkers.applied ?? 0)) return;
+  loadWorkers.applied = request;
   Object.assign(workerState, {
     loaded: true,
     canOwn: w.can_own,
@@ -28,7 +33,6 @@ async function loadWorkers(accounts = false) {
     owner: w.owner,
     list: w.workers,
     signedIn: w.signed_in,
-    ghAccounts: accounts ? w.gh_accounts ?? [] : workerState.ghAccounts,
     folders: w.folders,
   });
   renderWorkers();
@@ -36,7 +40,8 @@ async function loadWorkers(accounts = false) {
   // boss's has digital workers), and the peers' and squad members' this agent owns.
   renderMeAvatar();
   if (state.me) {
-    renderPeers();
+    // A pending frame already draws the cards with the latest worker marks.
+    if (!redraws().due.has("peers")) renderPeers();
     renderSquads();
   }
 }

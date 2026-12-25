@@ -1,14 +1,13 @@
-// The web UI performance check's own tests (#3185, part of #3186): two regressions the issue
-// names, each put into the page by the test alone (an init script; ui/ stays as it is), and
-// each caught by the check on the fixture's boss (fixture.mjs) in a headless Chromium whose
-// page says it is shown:
+// The web UI performance check's own tests (#3185, #3688): regressions put into the page by
+// the test alone, caught on the fixture's boss in a headless Chromium whose page says it is shown:
 //
+// - a slow state request and a blocking first draw: the shipped cold-load budgets fail;
 // - the whole Inbox read again every 20 s: the live idle data budget is missed, and the report
 //   names GET /api/inbox with its bytes a minute;
 // - renderTasks rebuilding every row of Tasks on each task event: the live long task budget is
 //   missed, and the report names the long tasks and renderTasks behind them.
 //
-// Each test judges its budget twice, with budgets.json's budget set to mode fail and to mode
+// Each live test judges its budget twice, with budgets.json's budget set to mode fail and to mode
 // warn here only: in process (judge, failing) and through report.mjs's command, as CI does.
 // With fail the check fails, naming the regression; with warn it reports the same and passes.
 //
@@ -21,13 +20,67 @@ import { test, expect } from "@playwright/test";
 import { startPerfAgent } from "./fixture.mjs";
 import { NetworkLog, liveResult } from "./measure.mjs";
 import { failing, judge, loadBudgets, writeReport } from "./report.mjs";
-import { VIEWPORT, liveWindow, showTasks, shown } from "./browser.mjs";
+import { LIVE_SHAPED_VIEWPORT, VIEWPORT, coldLoad, liveWindow, showTasks, shown, sleep } from "./browser.mjs";
 
 const REPORT = fileURLToPath(new URL("./report.mjs", import.meta.url));
 /** How often the first regression reads the whole Inbox again. */
 const REREAD_EVERY = 20000;
 
 test.use({ viewport: VIEWPORT });
+
+test("a delayed state read and a blocking cold task fail the shipped budgets on their fixtures", async ({ browser, page }, testInfo) => {
+  const warnings = [];
+  const results = { warnings };
+  const small = await startPerfAgent({ scale: 1 });
+  try {
+    const first = await browser.newPage({ viewport: LIVE_SHAPED_VIEWPORT });
+    try {
+      await first.route(/\/api\/state(?:\?|$)/, async (route) => {
+        await sleep(150);
+        await route.continue();
+      }, { times: 1 });
+      const { cold } = await coldLoad(first, small, warnings, "Live-shaped (1x)");
+      results.live_shaped = { cold, fixture: small.fixture, viewport: LIVE_SHAPED_VIEWPORT };
+    } finally {
+      await first.close();
+    }
+  } finally {
+    await small.stop();
+  }
+
+  const agent = await startPerfAgent();
+  try {
+    await page.addInitScript({ content: `
+      addEventListener("DOMContentLoaded", () => setTimeout(function blockFirstDraw() {
+        const until = performance.now() + 250;
+        while (performance.now() < until) {}
+      }, 0));
+      //# sourceURL=${agent.origin}/test-only-cold-task.js
+    ` });
+    const { cold } = await coldLoad(page, agent, warnings, "10x");
+    Object.assign(results, { cold, fixture: agent.fixture, viewport: VIEWPORT });
+  } finally {
+    await agent.stop();
+  }
+
+  const verdicts = judge(results, loadBudgets());
+  const { json } = writeReport(testInfo.outputPath("cold"), results, verdicts);
+  const run = spawnSync(process.execPath, [REPORT, json, "--annotate"], { encoding: "utf8" });
+  if (run.error) throw run.error;
+  expect(run.status, run.stderr).toBe(1);
+  for (const [id, label, pattern] of [
+    ["live-shaped-cold-slowest-endpoint", "Live-shaped (1x)", /GET \/api\/state: [\d.,]+ ms/],
+    ["cold-longest-task", "10x", /[\d.,]+ ms at .*blockFirstDraw/],
+  ]) {
+    const verdict = failing(verdicts).find((v) => v.id === id);
+    const line = verdict?.behind.find((text) => pattern.test(text));
+    expect(line, run.stderr).toBeTruthy();
+    expect(verdict.title).toContain(label);
+    expect(run.stderr).toContain(verdict.title);
+    expect(run.stderr).toContain(line);
+    console.log(`Caught: ${label}: ${line}`);
+  }
+});
 
 /** In the page, before its scripts: the whole Inbox read again every `every` ms through the
  * page's own api(), as a change that polls the collection would. `window.__perfRegression`

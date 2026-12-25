@@ -308,6 +308,11 @@ async function hiddenTab() {
   tab.streams()[1].open();
   await tab.clock.advance(0);
   assert.deepEqual([tab.seen.state, tab.seen.chat], [4, 4]);
+  tab.agent.feed.push("missed before the native reconnect");
+  tab.streams()[1].opened(5);
+  await tab.clock.advance(0);
+  assert.equal(tab.seen.state, 5, "the cached state on reconnect predated the stream's watermark");
+  assert.equal(tab.seen.feed.at(-1), "missed before the native reconnect");
   assert.equal(tab.seen.toasts.length, 0);
 
   const later = page({ hidden: true });

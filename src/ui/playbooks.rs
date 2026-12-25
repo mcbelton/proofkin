@@ -1,7 +1,13 @@
 use super::*;
 
-pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
-    let skills = s.info.profile.skills();
+pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<Value>> {
+    cached::Cached::new(Duration::from_secs(5), move || {
+        Arc::new(skills_json(&profile))
+    })
+}
+
+fn skills_json(profile: &Profile) -> Value {
+    let skills = profile.skills();
     // The profile's own skills with their sharing scopes (none while those can't be read).
     let scopes = skills.scopes().ok();
     let listed: Vec<Value> = skills
@@ -19,7 +25,30 @@ pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
             entry
         })
         .collect();
-    Json(json!({ "skills": listed, "agents": skills.agents() }))
+    json!({ "skills": listed, "agents": skills.agents() })
+}
+
+pub(super) async fn list_skills(
+    State(s): State<AppState>,
+    Query(query): Query<cached::Refresh>,
+) -> Result<Response, ApiError> {
+    #[derive(Serialize)]
+    struct Listing<'a> {
+        #[serde(flatten)]
+        listing: &'a Value,
+        state_at_ms: Option<u128>,
+        state_refreshing: bool,
+    }
+    let kept = s.skills.read(&query);
+    Ok(Json(Listing {
+        listing: kept
+            .value
+            .as_deref()
+            .ok_or_else(|| internal("no skills listing yet"))?,
+        state_at_ms: kept.at_ms,
+        state_refreshing: kept.refreshing,
+    })
+    .into_response())
 }
 
 pub(super) async fn agent_def(

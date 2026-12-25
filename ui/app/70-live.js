@@ -255,7 +255,9 @@ async function loadState() {
   heldEvents ??= [];
   // Live events mutate the page's lists. Keep the versioned snapshot separate so
   // a delta always merges into the exact state its `since` names.
-  const asked = readKept("/api/state", { list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store" }).then(loadCopy);
+  const asked = readKept("/api/state", {
+    list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store", reread: loadState,
+  }).then(loadCopy);
   stateRead = asked.then((s) => (Number.isFinite(s?.seq) ? s.seq : null), () => null);
   const s = await asked.catch((err) => {
     endLoad(load);
@@ -264,6 +266,10 @@ async function loadState() {
   });
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return endLoad(load);
   try {
+    // A cached snapshot can predate events already drawn before this read began.
+    // Keep those rows and replay only the events held during the read.
+    if (s.seq < snapshotSeq) return releaseHeldEvents(snapshotSeq);
+    const first = !state.me;
     // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
     // changes wait already: it is newer than those.
     const paused = live().paused;
@@ -297,7 +303,6 @@ async function loadState() {
     renderMe();
     if (delayedRefresh) showStreamDelayed();
     renderPlanDraftModels();
-    // A whole new state draws at once, with any redraws asked for before it (#3184).
     requestRedraw("peers");
     if (typeof renderProjects === "function") renderProjects();
     if (typeof startRender === "function") startRender();
@@ -305,7 +310,10 @@ async function loadState() {
       renderFeed();
       requestRedraw("tasks");
     }
-    flushRedraws();
+    // Keep the snapshot and event replay together. Only the first draw is
+    // split across frames; each pane reads the latest state when it draws.
+    if ((first || redraws().first) && typeof requestAnimationFrame === "function") redraws().first = true;
+    else flushRedraws();
     // The Ask conversation's turns follow their tasks, paused or not.
     syncAskTurns(paused ? s.tasks : undefined);
     renderApprovals();
@@ -418,7 +426,7 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed", "release-flows"]);
+const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows"]);
 let heldEvents = [];
 let snapshotSeq;
 // The events that bring what changed with them: the others make the page read something again,
@@ -433,6 +441,7 @@ function receiveEvent(msg) {
     }
     // An older agent may not send sequence numbers.
     if (msg.seq <= snapshotSeq) return;
+    if (Number.isFinite(msg.seq)) snapshotSeq = msg.seq;
   }
   applyEvent(msg);
   // Get started, shown, reads its steps again on the events that change them (ui/start.js).
@@ -455,6 +464,7 @@ function connectEvents() {
     // A reconnect can be to a restarted agent whose sequence starts over.
     heldEvents = [];
     snapshotSeq = undefined;
+    heardSeq = null;
     beginLoad();
     loadState().catch((err) => toast(err.message, "error"));
     Promise.resolve(liveSkills()).catch(() => {});
@@ -475,7 +485,9 @@ function connectEvents() {
       source.awaitOpened = true;
       return;
     }
-    source.awaitOpened = false;
+    // A native reconnect can read the cached state before the server's `opened`
+    // watermark is ready. Check that read against the watermark as well.
+    source.awaitOpened = true;
     reload();
   };
   source.addEventListener("opened", async (e) => {
@@ -645,6 +657,7 @@ function refreshSlowPanels() {
 
 function applyEvent(msg) {
   if (msg.type === "feed") {
+    if (msg.item.id != null && state.feed.some((item) => item.id === msg.item.id)) return;
     // The owner's own message shows at once, after what the feed held back.
     if (msg.item.self) liveRelease("feed");
     if (msg.item.self || !liveHold({ part: "feed", item: msg.item, count: 1 })) {

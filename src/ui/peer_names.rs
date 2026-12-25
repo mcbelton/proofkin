@@ -127,6 +127,7 @@ pub(in crate::ui) mod tests {
         boss.agent.allow(trusted(name, peer.id(), Vec::new()));
         boss.agent.connect(peer.addr()).await.unwrap();
         until(|| boss.agent.peers().iter().any(|p| p.name == name)).await;
+        boss.server.shared.page_state.refreshed().await;
         (peer, events)
     }
 

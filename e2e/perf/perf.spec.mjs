@@ -1,5 +1,6 @@
 // The web UI performance check (#3185, part of #3186): what the page costs on a boss with about
-// ten times a busy live boss's data (fixture.mjs), in a headless Chromium whose page says it is
+// ten times a busy live boss's data, plus a cold load at today's volume (fixture.mjs),
+// in a headless Chromium whose page says it is
 // shown (document.visibilityState "visible"), so its live updates run as they do for a person
 // looking at it. It measures, through the DevTools protocol (measure.mjs):
 //
@@ -22,11 +23,9 @@
 import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { startPerfAgent } from "./fixture.mjs";
-import { NetworkLog, analyzeTrace, interactiveAt, liveResult, staticSummary } from "./measure.mjs";
+import { analyzeTrace, liveResult } from "./measure.mjs";
 import { REPORT_DIR, describeMissed, failing, judge, loadBudgets, writeReport } from "./report.mjs";
-import { VIEWPORT, liveWindow, showTasks, shown, sleep, startTrace, stopTrace } from "./browser.mjs";
-/** The quiet after the page is ready in which a long task still delays interaction. */
-const INTERACTIVE_QUIET = 5000;
+import { LIVE_SHAPED_VIEWPORT, VIEWPORT, coldLoad, liveWindow, showTasks, startTrace, stopTrace } from "./browser.mjs";
 
 test.use({ viewport: VIEWPORT });
 
@@ -119,32 +118,45 @@ async function checkFirstView(page, agent) {
   await expect(page.locator("dialog[open], dialog > :not(template), #settings > :not(template)")).toHaveCount(0);
 }
 
-test("the first view at today's volume holds at most 5,000 elements", async ({ page }) => {
+async function liveShapedLoad(browser, warnings) {
   const agent = await startPerfAgent({ scale: 1 });
   try {
-    await page.clock.setFixedTime(agent.nowMs);
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.addInitScript(shown);
-    await page.goto(agent.link);
-    await expect(page.locator("#me-name")).toHaveText("boss", { timeout: 120000 });
-    await sleep(INTERACTIVE_QUIET);
-    await checkFirstView(page, agent);
+    const page = await browser.newPage({ viewport: LIVE_SHAPED_VIEWPORT });
+    try {
+      const { cold } = await coldLoad(page, agent, warnings, "Live-shaped (1x)");
+      await checkFirstView(page, agent);
+      return { fixture: agent.fixture, viewport: LIVE_SHAPED_VIEWPORT, cold };
+    } finally {
+      await page.close();
+    }
   } finally {
     await agent.stop();
   }
-});
+}
 
-test("the web UI's cost on ten times a busy boss's data, held against its budgets", async ({ page }, testInfo) => {
+test("the web UI's budgets on a live-shaped boss and ten times its data", async ({ browser, page }, testInfo) => {
+  const warnings = [];
+  const liveShaped = await liveShapedLoad(browser, warnings);
   const agent = await startPerfAgent();
   try {
-    await page.clock.setFixedTime(agent.nowMs);
-    await page.addInitScript(shown);
-    const cdp = await page.context().newCDPSession(page);
-    const net = new NetworkLog(agent.origin);
-    net.attach(cdp);
-    await cdp.send("Network.enable");
-    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-    const warnings = [];
+    const { cdp, net, cold, statics } = await coldLoad(page, agent, warnings, "10x");
+    const results = {
+      version: 1,
+      at: new Date().toISOString(),
+      commit: process.env.GITHUB_SHA ?? null,
+      fixture: agent.fixture,
+      viewport: VIEWPORT,
+      cold,
+      live_shaped: liveShaped,
+      static: statics,
+      warnings,
+    };
+    // CI can still judge both loads if a later screen fails to open.
+    const dir = process.env.PERF_REPORT_DIR || REPORT_DIR;
+    const budgets = loadBudgets();
+    writeReport(dir, results, judge(results, budgets.filter((b) => b.per_fixture)));
+    expect(await page.evaluate(() => developState.open), "the conversation waits for the Lead tab").toBeNull();
+    await checkFirstView(page, agent);
     const elements = { max: 0, where: "", largest: [], by_screen: [] };
     const countElements = async (where) => {
       const { count, largest } = await page.evaluate(domSize);
@@ -153,46 +165,6 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
       return count;
     };
 
-    // The cold load: from the link, in a new context with nothing cached, until the API is quiet
-    // and the page has had its quiet time to show whether a long task still holds it.
-    await startTrace(cdp);
-    const from = net.now();
-    await page.goto(agent.link, { waitUntil: "commit" });
-    const ready = await (await page.waitForFunction(
-      () => document.querySelector("#me-name")?.textContent === "boss" && performance.now(),
-      undefined, { polling: "raf", timeout: 120000 },
-    )).jsonValue();
-    const readyAt = net.now();
-    expect(await page.evaluate(() => document.visibilityState), "the page must say it is shown, so its live updates run").toBe("visible");
-    const settled = await net.waitForQuiet({ since: from, quiet: 1000, cap: 30000 });
-    await sleep(Math.max(0, readyAt + INTERACTIVE_QUIET - net.now()));
-    const coldTrace = analyzeTrace(await stopTrace(cdp, warnings, "the cold load"), { origin: agent.origin, zero: "navigation" });
-    expect(await page.evaluate(() => developState.open), "the conversation waits for the Lead tab").toBeNull();
-    const timing = await page.evaluate(() => {
-      const nav = performance.getEntriesByType("navigation")[0];
-      const fcp = performance.getEntriesByName("first-contentful-paint")[0];
-      return { dcl: nav?.domContentLoadedEventEnd ?? 0, fcp: fcp?.startTime ?? null };
-    });
-    const coldUse = net.usage(from, settled.at);
-    const cold = {
-      requests: coldUse.requests,
-      api_bytes: coldUse.bytes,
-      // Without the trace's long tasks, when interaction could start is unknown.
-      interactive_ms: coldTrace.longest_task_ms === null
-        ? null
-        : interactiveAt({ ready, dcl: timing.dcl, longTasks: coldTrace.long_tasks, quiet: INTERACTIVE_QUIET }),
-      ready_ms: Math.round(ready),
-      fcp_ms: timing.fcp === null ? null : Math.round(timing.fcp),
-      dcl_ms: Math.round(timing.dcl),
-      settled_ms: Math.round(settled.at - from),
-      settled_capped: settled.capped,
-      endpoints: coldUse.endpoints,
-      longest_task_ms: coldTrace.longest_task_ms,
-      long_tasks: coldTrace.long_tasks,
-      redraw: coldTrace.redraw,
-    };
-    const statics = staticSummary(net.staticFiles(from, net.now()));
-    await checkFirstView(page, agent);
     await countElements("the main page, loaded");
 
     // Live updates: a minute with nothing new, then a minute of the stream, each after the page
@@ -230,21 +202,9 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
       });
     }
 
-    const results = {
-      version: 1,
-      at: new Date().toISOString(),
-      commit: process.env.GITHUB_SHA ?? null,
-      fixture: agent.fixture,
-      viewport: VIEWPORT,
-      cold,
-      live: liveResult(stream, idle),
-      openings,
-      elements,
-      static: statics,
-      warnings,
-    };
-    const verdicts = judge(results, loadBudgets());
-    const { json, md } = writeReport(process.env.PERF_REPORT_DIR || REPORT_DIR, results, verdicts, { summary: true });
+    Object.assign(results, { live: liveResult(stream, idle), openings, elements });
+    const verdicts = judge(results, budgets);
+    const { json, md } = writeReport(dir, results, verdicts, { summary: true });
     await testInfo.attach("summary.md", { path: md, contentType: "text/markdown" });
     await testInfo.attach("results.json", { path: json, contentType: "application/json" });
     console.log(`The performance report: ${path.relative(process.cwd(), md)}`);

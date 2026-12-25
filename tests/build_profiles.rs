@@ -1842,12 +1842,11 @@ fn the_ux_check_builds_its_test_agent_with_the_bundle_a_release_serves() {
 /// Issue #3185: the web UI's performance check is ux.yml's perf job. It runs on the pull
 /// requests the UX check's paths take, on pushes to main, nightly and by hand, and never on a
 /// batch branch, while the UX check's jobs keep running on every event. It needs no job and no
-/// job needs it, and continue-on-error keeps its failure out of the workflow's result. It builds
+/// job needs it, and its failure fails the workflow on pull requests (#3688). It builds
 /// the test agent on the release's bundle and runs the perf spec alone, which adds its report to
-/// the job's summary; the spec's own failure fails nothing, and the next step judges what it
-/// saved, so the job fails only on a missed fail budget. Then it turns the missed budgets into
+/// the job's summary; even a missing measurement fails on pull requests. It turns misses into
 /// annotations and uploads results.json and summary.md. Nightly and by hand only, it runs the
-/// check's own tests on two regressions, whose failure only warns.
+/// check's own regression tests, whose failure only warns.
 #[test]
 fn the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the_ux_check() {
     let ux = workflow("ux.yml");
@@ -1890,7 +1889,8 @@ fn the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the
             .all(|line| !line.contains("perf")),
         "{ux}"
     );
-    assert!(perf.contains("\n    continue-on-error: true\n"), "{perf}");
+    let advisory = "continue-on-error: ${{ github.event_name != 'pull_request' }}";
+    assert!(perf.contains(&format!("\n    {advisory}\n")), "{perf}");
     assert_eq!(job_block(perf, "permissions"), ["contents: read"], "{perf}");
 
     // The release's bundle, the test agent and the spec, in that order.
@@ -1904,14 +1904,14 @@ fn the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the
     };
     let bundle = at("        run: node scripts/bundle-ui.mjs \"$PROOFKIN_UI_BUNDLE\"\n");
     let build = at("        run: cargo build --locked --features test-peers\n");
-    // The check alone, whose own failure only the next step's judging turns into the job's.
-    let spec = at(
-        "- name: Run the performance check\n        continue-on-error: true\n        \
+    // A pull request must not pass if the spec failed before saving the measurements.
+    let spec = at(&format!(
+        "- name: Run the performance check\n        {advisory}\n        \
          working-directory: e2e\n        run: npx playwright test -c perf --project perf\n",
-    );
+    ));
     let annotate = at("- name: Annotate the missed budgets\n        if: ${{ !cancelled() }}\n");
     let upload = at("- name: Upload the performance report\n        if: always()\n");
-    let regressions = at("- name: Test the check on two regressions\n");
+    let regressions = at("- name: Test the check on cold and live regressions\n");
     assert!(
         bundle < build
             && build < spec

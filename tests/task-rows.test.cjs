@@ -64,6 +64,7 @@ async function seedLiveState() {
     state.peers.push({ ...peer, ...hello, load, machine: load?.machine, version: state.me.version });
   }
   answer("GET /api/state", state);
+  return state.seq;
 }
 
 // The whole page has no layout: the Tasks section comes into view as the browser would say it.
@@ -132,7 +133,32 @@ function running(t, text) {
 }
 
 (async () => {
-  await seedLiveState();
+  seq = await seedLiveState();
+  // Run frames on the page's virtual clock. Between the first draws, type into the
+  // composer and deliver a newer version of a task on the first page.
+  const frames = [];
+  const panes = () => [
+    $("#feed .sys") && "feed", $("#peer-list .peer") && "peers", cards().size && "tasks",
+  ].filter(Boolean).join(" ");
+  const id = scale === "1" ? 354 : 2708;
+  context.requestAnimationFrame = (draw) => context.setTimeout(() => {
+    const before = panes();
+    draw(clock.now());
+    const after = panes();
+    if (before === after) return;
+    frames.push(`${before} -> ${after}`);
+    if (after !== "feed peers") return;
+    $("#chat-input").focus();
+    $("#chat-input").value = "Draft while loading";
+    const tasks = vm.runInContext("state.tasks", context);
+    EventSource.last.open();
+    EventSource.last.send({ type: "opened", seq }, "opened");
+    EventSource.last.send({
+      type: "tasks", seq: ++seq,
+      tasks: tasks.map((t) => t.id === id ? { ...t, title: "Updated during first draw" } : t),
+    });
+  }, 0);
+  context.cancelAnimationFrame = context.clearTimeout;
   // A null check can hide missing wiring. During startup, record even lookups that
   // don't throw when a form or setting is still in a detached template.
   const deferred = new Set(document.querySelectorAll("template")
@@ -145,10 +171,8 @@ function running(t, text) {
     return node;
   };
   await load();
-  seq = await vm.runInContext("stateRead", context);
-  assert.ok(Number.isFinite(seq), `the page read the state's seq: ${seq}`);
-  EventSource.last.open();
-  EventSource.last.send({ type: "opened", seq }, "opened");
+  const read = await vm.runInContext("stateRead", context);
+  assert.ok(Number.isFinite(read), `the page read the state's seq: ${read}`);
   await settled();
   document.getElementById = byId;
   assert.deepEqual([...early], [], "startup looked for controls before first use");
@@ -157,6 +181,11 @@ function running(t, text) {
   assert.deepEqual(pageErrors.map(String), []);
   assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
   assert.ok($("#feed .sys") && $("#peer-list .peer") && cards().size, "the first view drew the fixture");
+  assert.deepEqual(frames, ["feed -> feed peers", "feed peers -> feed peers tasks"],
+    "the browser gets a turn after the feed and again after the peers");
+  assert.match(cards().get(`task:${id}`).textContent, /Updated during first draw/);
+  assert.equal(document.activeElement, $("#chat-input"));
+  assert.equal($("#chat-input").value, "Draft while loading");
   const elements = elementBudget();
   checkFirstView(scale, { live: true });
   if (scale === "1") {

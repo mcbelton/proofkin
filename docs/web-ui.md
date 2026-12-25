@@ -114,6 +114,11 @@ its connection to the agent, the cards stay, each part says *Last seen* with the
 banner under the top bar says **Lost contact** and *Reconnecting…*; the agent's tasks haven't
 failed. The banner goes once the page has the agent's state again.
 
+**The first view draws in stages** ([#3688](https://github.com/mcbelton/proofkin/issues/3688)).
+After the feed, the browser gets a turn to handle input before drawing the connected peers,
+and another before drawing Tasks. Each pane uses the latest updates when it draws, without
+moving the focus out of the message box.
+
 **Live updates draw once a frame** ([#3184](https://github.com/mcbelton/proofkin/issues/3184)).
 When many updates come at once, as when a plan starts many steps, Tasks, the connected peers,
 the Inbox, Needs you and the stand-in are each drawn once for the lot, not once for each update.
@@ -1256,8 +1261,17 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/github` | The GitHub state, as last worked out |
 | `GET /api/repo-accounts` | The last [repository accounts](repository-accounts.md), tracker mappings and GitHub event subscriptions; `?refresh=1` starts a new read |
 | `GET /api/start` | Get started's steps, as last worked out |
+| `GET /api/state` | The page snapshot, including task summaries, peer listings, feed, approvals and run links |
+| `GET /api/skills` | Skills with their sharing scopes and agent definitions |
+| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker dialog adds `?accounts=true` to look up current GitHub CLI accounts when needed |
 
-Each answer keeps every field it had, and adds two:
+After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
+without waiting for a lock, a peer or a disk scan, even while plans run (#3688). Session
+authentication still checks the signed-in devices file so revocation takes effect at once.
+The [performance check](#the-performance-check) includes authentication in the 100 ms
+budget for every API request during load.
+
+Each answer in the table keeps every field it had, and adds two:
 
 - `state_at_ms`: when the state was worked out, in milliseconds since the epoch. It is `null`
   before the first refresh has ended: the answer then says there is no state yet, and doesn't
@@ -1265,6 +1279,16 @@ Each answer keeps every field it had, and adds two:
   checks, people, knowledge or runs (counts of 0), and `GET /api/start` doesn't show, with no
   steps or accounts, empty facts and the scopes it needs.
 - `state_refreshing`: `true` while a refresh runs.
+
+The agent prepares the first page, skills and worker snapshots before advertising the UI link
+([#3688](https://github.com/mcbelton/proofkin/issues/3688)). A read after five seconds starts
+a background refresh, as does `?refresh=1`. Live events refresh the page snapshot, tool and
+factory changes refresh skills, and worker, peer, sign-in or folder changes refresh workers.
+An edit that publishes changes gives the snapshots up to a second to catch up. Reads don't
+wait. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
+refresh. Its version doesn't advance just because a refresh checked the same data again.
+If a refresh finds a change without a live event, it notifies open pages. A page keeps
+newer live updates when a cached reply arrives late.
 
 The refresh runs in the background, on a blocking thread, never on the server's async workers,
 and only one at a time per endpoint. It starts when the state has gone stale while a page asks
@@ -2404,14 +2428,18 @@ Tests: `the_perf_fixture_writes_a_profile_the_boss_reads_whole` and
 
 ### The performance check
 
-The check ([e2e/perf/perf.spec.mjs](../e2e/perf/perf.spec.mjs), #3185) opens the page on the
-fixture in a headless Chromium at 1440 × 900. The page reports that it is shown
+The check ([e2e/perf/perf.spec.mjs](../e2e/perf/perf.spec.mjs), #3185) opens a fresh page in
+headless Chromium on the live-shaped fixture (1x, 1440 × 1000), then another on the 10x
+fixture (1440 × 900). It measures the cold load and checks the 5,000-element first-view
+limit on both. The other measurements are on 10x. The page reports that it is shown
 (`document.visibilityState` is `"visible"`), and Chromium doesn't slow its timers, so live
 updates run as they do in a tab someone is looking at. Through the DevTools protocol
 ([e2e/perf/measure.mjs](../e2e/perf/measure.mjs)) it measures:
 
 - **Cold load**: the page opened from its link with nothing cached. It counts the API requests
-  and their bytes on the wire, by endpoint, until the API has been quiet for a second. The time
+  and their bytes on the wire, by endpoint, waiting for a second of API quiet and at least
+  five seconds after the page shows who you are. It times each request through completion,
+  or through the response headers for an event stream that stays open. The time
   to first interaction runs from navigation to when the page shows who you are and its
   DOMContentLoaded has run, then past any long task that follows within 5 seconds. It also
   records the longest task.
@@ -2432,18 +2460,17 @@ A long task is a main-thread task over 50 ms. The check names it by the page's f
 ran it, from the trace's CPU profile, such as `onEvent › renderTasks › el`, and splits its time
 into script, style, layout, paint and other.
 
-[e2e/perf/budgets.json](../e2e/perf/budgets.json) holds the budgets: cold-load requests, API
-data, time to first interaction and longest task; API data a minute with nothing new; longest
-task during live updates; elements on the page; and uncompressed or uncached static files.
-Each budget has a limit, a margin (10%) and a mode. A budget is missed only when its value
-passes the limit plus the margin, or when the value wasn't measured. A missed budget says by
-how much it was missed and what is behind it: the endpoints, long tasks, parts of the page or
-files. Only a missed budget whose mode is `fail` fails the check. A missed `warn` budget is
-only reported. Every budget starts as `warn`, and each becomes `fail` as the redesign of #3186
-meets it.
+[e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two hard cold-load limits on **each**
+fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. Equality
+passes. There is no margin on these two limits. A miss names the fixture, endpoint or
+task and duration. Missing measurements also fail, including a request still waiting at
+the 30-second cap. The other budgets keep their 10% margin and `warn` mode: cold-load
+requests, API data and time to first interaction; API data a minute with nothing new;
+longest task during live updates; elements; and uncompressed or uncached static files.
 
 The report goes to `e2e/perf-report/` (or `$PERF_REPORT_DIR`) as `results.json`, with the
-measurements and each budget's verdict, and `summary.md`. In GitHub Actions the Markdown is
+measurements (`cold` for 10x and `live_shaped.cold` for 1x) and each budget's verdict, and
+`summary.md`. In GitHub Actions the Markdown is
 also added to the job's summary. `report.mjs` judges saved results again, for example after a
 budget changes; with `--annotate` it also prints a GitHub Actions warning for each missed `warn`
 budget (an error for a `fail` one), naming it and by how much it was missed:
@@ -2466,18 +2493,16 @@ check's paths take (the web UI and the server's API), on pushes to main, nightly
 but not on the merge queue's batch branches. It builds the test agent on the bundle a release
 serves, runs the check (its project `perf`), and adds its report to the job's summary. Each
 missed budget shows as an annotation on the run, and the report's `results.json` and
-`summary.md` are uploaded as the `perf-report` artifact, even when a step fails. The job never
-blocks a merge. The check's own failure fails nothing: the job judges what the check saved, and
-fails only on a missed `fail` budget. A missed `warn` budget, or a check that saved nothing,
-leaves the job passing with a warning. A failed job is still a failed check on the commit, and
-the boss's pull request steps and a release read every check there. `continue-on-error` keeps
-any failure of the job out of the workflow's result. It is not a required check, and it runs
-apart from the UX check's jobs, so it neither waits for them nor holds them up. Nightly and by
+`summary.md` are uploaded as the `perf-report` artifact, even when a step fails. A missed
+`fail` budget or a failed measurement fails the pull request's workflow. Warnings alone
+do not. On other events `continue-on-error` keeps a failure of this job out of the workflow's
+result. It runs apart from the UX check's jobs, so it neither waits for them nor holds them up. Nightly and by
 hand, the job also runs the check's own tests (its project `regressions`, below). A failure
 there only warns, in the annotations and the job's summary.
 
 Test: `the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them`
-(tests/ui.rs, which runs tests/perf_budgets.test.cjs). It covers judging with the margin, the
+(tests/ui.rs, which runs tests/perf_budgets.test.cjs). It covers both cold limits down to a
+microsecond over, missing answers, event stream setup, judging with the margin, the
 report's exit code and annotations, an idle page that reads the whole task list again every 20
 seconds, a long task named from a trace, and the longest task of each kind named before a second
 of one kind, so many long redraw frames don't hide the task that caused them. The CI job:
@@ -2486,15 +2511,17 @@ of one kind, so many long redraw frames don't hide the task that caused them. Th
 
 The check's own tests run in a real browser on the fixture
 ([e2e/perf/regressions.spec.mjs](../e2e/perf/regressions.spec.mjs), run with
-`npm run perf:regressions`). Each test adds one regression to the page with an init script,
-leaving `ui/` unchanged:
+`npm run perf:regressions`). They leave `ui/` unchanged:
 
+- **Cold loads:** Playwright delays the first `GET /api/state` by 150 ms on 1x and runs
+  `blockFirstDraw` for 250 ms on 10x. The shipped budgets must catch both and `report.mjs`
+  must exit 1 naming the fixture, request or task, and duration.
 - **The whole Inbox read again every 20 seconds** with nothing new. The live idle data budget is
   missed, and the report names `GET /api/inbox` with its bytes a minute.
 - **`renderTasks` rebuilding every row of Tasks on each task event** of the live stream. The live
   long task budget is missed, and the report names the long tasks and `renderTasks` behind them.
 
-Each test sets its budget's mode to `fail`, only inside the test, and checks that the check
+Each live-update test sets its budget's mode to `fail`, only inside the test, and checks that the check
 fails: only that budget fails, and `report.mjs` exits 1 naming the regression. Then it sets the
 mode to `warn` and checks that the same regression is reported but the check passes (exit 0).
 

@@ -886,7 +886,9 @@ struct Shared {
     /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
     standin_versions: standin_versions::Versions,
     tasks: Mutex<Vec<TaskView>>,
-    state_changes: Mutex<live::StateChanges>,
+    page_state: live::PageState,
+    skills: cached::Cached<Arc<Value>>,
+    workers: cached::Cached<Result<Arc<Value>, String>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
     cleared: Mutex<cleared_tasks::ClearedTasks>,
@@ -1073,6 +1075,7 @@ impl CheckTimes {
 /// process made, or saved again.
 struct RunLists {
     index: Arc<crate::runs::index::RunIndex>,
+    reading: Mutex<()>,
     kept: Mutex<KeptRunLists>,
     /// How many times the lists were worked out.
     reads: AtomicU64,
@@ -1136,6 +1139,7 @@ impl RunLists {
     fn new(index: Arc<crate::runs::index::RunIndex>) -> Self {
         Self {
             index,
+            reading: Mutex::new(()),
             kept: Mutex::default(),
             reads: AtomicU64::new(0),
             #[cfg(test)]
@@ -1146,6 +1150,8 @@ impl RunLists {
     /// The lists kept, or worked out from the runs index if a change came since. It blocks:
     /// it follows the runs folder (see [`crate::runs::index::RunIndex::version`]).
     fn now(&self, profile: &Profile) -> Arc<ReadRunLists> {
+        // The page refresh and a runs request can race to fill the same empty slot.
+        let _reading = self.reading.lock().unwrap();
         let version = self.index.version();
         let changes = {
             let kept = self.kept.lock().unwrap();
@@ -1270,7 +1276,20 @@ impl Shared {
     /// have (a peer joined, a sign-in, a folder shared): they are worked out again (#3180), and
     /// the pages hear once more if that changes them.
     fn send(&self, msg: Value) {
-        match msg["type"].as_str() {
+        let kind = msg["type"].as_str();
+        if kind == Some("tools") || (kind == Some("factory") && msg.get("progress").is_none()) {
+            self.skills.changed();
+        }
+        match kind {
+            Some("me" | "workers" | "tools") => {
+                self.workers.changed();
+            }
+            Some("peers") if self.info.workers.is_some() => {
+                self.workers.changed();
+            }
+            _ => {}
+        }
+        match kind {
             Some("ops") => {
                 self.ops.changed();
             }
@@ -1282,13 +1301,17 @@ impl Shared {
         self.publish(msg);
     }
 
-    /// Sends `msg` to the open pages, and nothing else.
+    /// Publishes without invalidating the cache that sent the notification.
     fn publish(&self, mut msg: Value) {
         // Sequence assignment and publication must happen in the same order.
         let mut seq = self.event_seq.lock().unwrap();
         *seq += 1;
         msg["seq"] = json!(*seq);
         let _ = self.tx.send(msg.to_string());
+        // The page's watermark covers every published event, not just task changes.
+        if self.port.load(Ordering::Relaxed) != 0 {
+            self.page_state.changed();
+        }
     }
 
     /// The profile as its files say now: sign-ins made while the agent runs (Work IQ, GitHub)
@@ -1793,6 +1816,7 @@ impl Shared {
     /// unlinked): the Start page, while it is shown, reads them again (GET /api/start).
     fn start_changed(&self) {
         self.start.changed();
+        self.workers.changed();
     }
 
     /// The owner's name changed (#1890): its peers read the new one from now on, and pages
@@ -2160,6 +2184,9 @@ async fn start_inner(
         tokio::task::spawn_blocking(move || index.build());
     }
     let start_steps = start::kept(info.profile.clone()).with_clock(clock);
+    let skills = playbooks::kept_skills(info.profile.clone())
+        .with_clock(clock)
+        .with_publication();
     // Where the collections the page keeps in step keep their versions across restarts (#3181).
     let versions_dir = info.profile.dir.join("collection-versions");
     let version = clock.millis();
@@ -2183,7 +2210,13 @@ async fn start_inner(
         chats: chats::Chats::default(),
         standin_versions: standin_versions::Versions::kept_in(&versions_dir, version),
         tasks: Mutex::new(tasks),
-        state_changes: Mutex::new(live::StateChanges::new(&versions_dir, version)),
+        page_state: live::kept(me.clone(), &versions_dir, version)
+            .with_clock(clock)
+            .with_publication(),
+        skills,
+        workers: workers::kept(me.clone())
+            .with_clock(clock)
+            .with_publication(),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -3512,6 +3545,10 @@ async fn start_inner(
         .route("/api/devices", get(sessions::devices))
         .route("/api/devices/{id}", delete(sessions::revoke))
         .route("/api/devices/revoke-others", post(sessions::revoke_others))
+        .route_layer(middleware::from_fn_with_state(
+            shared.clone(),
+            live::after_action,
+        ))
         // Approve, Merge and Send act once for their Idempotency-Key (#2670), once signed in.
         .route_layer(middleware::from_fn_with_state(
             idempotency::Replies::default(),
@@ -3791,27 +3828,6 @@ async fn start_inner(
         .await
         .context("binding the UI server")?;
     let port = listener.local_addr()?.port();
-    shared.port.store(port, Ordering::Relaxed);
-    let url = format!("http://127.0.0.1:{port}/#t={token}");
-    let link_path = shared.info.profile.ui_link_path();
-    crate::store::write_atomic_private(&link_path, url.as_bytes())?;
-    // Tells `proofkin connect` where other agents reach this agent.
-    let _ = std::fs::write(shared.info.profile.ui_port_path(), port.to_string());
-    let agent = shared.agent.clone();
-    let task = tokio::spawn(async move {
-        let served = tokio::select! {
-            result = async {
-                axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
-            } => result.context("serving the web UI"),
-            _ = agent.wait_stopped() => Ok(()),
-        };
-        let removed = match std::fs::remove_file(&link_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("removing {}", link_path.display())),
-        };
-        served.and(removed)
-    });
     shared.system("info", "Agent started");
     // Existing accountless peers that already used account-backed access stay working once,
     // but only by acquiring an explicit ownership mark.
@@ -3882,6 +3898,28 @@ async fn start_inner(
             ),
         );
     }
+    shared.port.store(port, Ordering::Relaxed);
+    live::warm(&shared).await?;
+    let url = format!("http://127.0.0.1:{port}/#t={token}");
+    let link_path = shared.info.profile.ui_link_path();
+    crate::store::write_atomic_private(&link_path, url.as_bytes())?;
+    // Tells `proofkin connect` where other agents reach this agent.
+    let _ = std::fs::write(shared.info.profile.ui_port_path(), port.to_string());
+    let agent = shared.agent.clone();
+    let task = tokio::spawn(async move {
+        let served = tokio::select! {
+            result = async {
+                axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
+            } => result.context("serving the web UI"),
+            _ = agent.wait_stopped() => Ok(()),
+        };
+        let removed = match std::fs::remove_file(&link_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing {}", link_path.display())),
+        };
+        served.and(removed)
+    });
     Ok(UiServer {
         url,
         task,

@@ -78,7 +78,11 @@ fn widen(s: &AppState, ask: &KnowledgeAsk, scope: Scope) -> anyhow::Result<()> {
             .knowledge()
             .set_sharing(&ask.name, Some(scope), None)
             .map(|_| ()),
-        Kind::Skill => profile.skills().set_scope(&ask.name, scope).map(|_| ()),
+        Kind::Skill => {
+            profile.skills().set_scope(&ask.name, scope)?;
+            s.skills.changed();
+            Ok(())
+        }
     }
 }
 

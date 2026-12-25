@@ -407,7 +407,9 @@ async function submitKbImport(e) {
 }
 
 async function loadSkills() {
+  const request = loadSkills.request = (loadSkills.request ?? 0) + 1;
   const res = await api("/api/skills");
+  if (request !== loadSkills.request) return null;
   state.skills = res.skills;
   state.agents = res.agents ?? [];
   renderSkills();

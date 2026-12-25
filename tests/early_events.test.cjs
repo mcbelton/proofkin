@@ -105,7 +105,7 @@ function earlyPage() {
     await new Promise((resolve) => setImmediate(resolve));
     page.flushRedraws();
   };
-  return { nodes, state, seen, send, answer };
+  return { nodes, state, seen, send, answer, reload: () => page.loadState() };
 }
 
 async function earlyPeers() {
@@ -133,7 +133,7 @@ async function earlyPeers() {
 }
 
 async function earlyTasks() {
-  const { seen, send, answer } = earlyPage();
+  const { seen, send, answer, reload, state } = earlyPage();
   const task = (seq, id, status) => send({ type: "task", seq, task: { id, status } });
   task(4, 1, "running");
   task(5, 3, "running");
@@ -144,6 +144,13 @@ async function earlyTasks() {
   await answer(5, [{ id: 1, status: "done" }, { id: 3, status: "running" }]);
   assert.deepEqual(seen.taskRenders, [["1:done", "3:running"], ["1:done", "3:running", "2:waiting"]],
     "only tasks newer than the snapshot are replayed, in order, and drawn once together");
+
+  const loading = reload();
+  task(8, 3, "waiting");
+  await answer(6, [{ id: 2, status: "running" }]);
+  await loading;
+  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done", "3:waiting", "2:waiting"],
+    "a background snapshot behind the stream cannot undo a drawn event or lose a held one");
 }
 
 function cardsWithoutMe() {

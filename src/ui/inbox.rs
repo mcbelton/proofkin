@@ -785,6 +785,9 @@ pub(super) async fn set_repo(
         let field = repos::Invalid::field_of(&e).unwrap_or("repo");
         refused(field, format!("{e:#}"))
     })?;
+    // The page shows whether the Inbox is reading even when nobody has opened its
+    // request list yet, so there may be no collection event for this edit.
+    s.page_state.refreshed_within(super::live::CATCH_UP).await;
     Ok(Json(json!({
         "repo": set.repo.to_string(),
         "line": view::describe_repo(&set, true),

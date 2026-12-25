@@ -15,7 +15,7 @@
  * frames waited for the asks to stop. */
 function redraws() {
   redraws.state ??= {
-    due: new Set(), whole: new Set(), frame: null, asked: 0, waited: 0, burstFrames: 8, frameMs: 16, budgetMs: 40,
+    due: new Set(), whole: new Set(), frame: null, first: false, asked: 0, waited: 0, burstFrames: 8, frameMs: 16, budgetMs: 40,
   };
   return redraws.state;
 }
@@ -67,6 +67,9 @@ function redrawFrame() {
   const s = redraws();
   s.frame = null;
   if (!s.due.size || pageHidden()) return;
+  // The first state already drew the feed. Give peers their own frame, without
+  // waiting for a quiet stream, and leave Tasks for the next frame (#3688).
+  if (s.first) return flushRedraws({ budgetMs: 0 });
   if (s.asked > 0 && s.waited < s.burstFrames) {
     s.asked = 0;
     s.waited += 1;
@@ -83,7 +86,7 @@ function flushRedraws({ budgetMs = Infinity } = {}) {
   const s = redraws();
   if (s.frame?.raf != null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(s.frame.raf);
   if (s.frame?.timer != null) clearTimeout(s.frame.timer);
-  Object.assign(s, { frame: null, asked: 0, waited: 0 });
+  Object.assign(s, { frame: null, first: false, asked: 0, waited: 0 });
   const drawn = [];
   if (pageHidden()) return drawn;
   const start = redrawClock();

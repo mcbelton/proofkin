@@ -4,7 +4,8 @@
 //! the state has gone stale while pages ask for it, and on a change the server knows of.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -45,10 +46,35 @@ struct Inner<T> {
     /// What went wrong, when a state is a failure: it doesn't replace a state that isn't.
     failure: fn(&T) -> Option<String>,
     slot: Mutex<Slot<T>>,
+    published: Option<Published<T>>,
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// How many refreshes have ended, counted under the slot's lock, for
     /// [`Cached::refreshed`] to wait on.
     ended: tokio::sync::watch::Sender<u64>,
+}
+
+struct Published<T> {
+    copies: [RwLock<Snapshot<T>>; 2],
+    queued: AtomicU8,
+}
+
+const CHECK_AGE: u8 = 1;
+const FORCE_REFRESH: u8 = 2;
+
+impl<T: Clone> Published<T> {
+    fn last(&self) -> Snapshot<T> {
+        // The writer replaces one copy at a time. Retry only if publication
+        // advanced between probes, never wait for a writer to release a lock.
+        loop {
+            for copy in &self.copies {
+                match copy.try_read() {
+                    Ok(last) => return last.clone(),
+                    Err(TryLockError::WouldBlock) => continue,
+                    Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+                }
+            }
+        }
+    }
 }
 
 struct Slot<T> {
@@ -83,7 +109,7 @@ impl<T> Snapshot<T> {
     }
 }
 
-impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
+impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
     /// A state that `work` works out, on a blocking thread, and that goes stale after `max_age`.
     /// It has no state until the first request asks for it.
     pub fn new(max_age: Duration, work: impl Fn() -> T + Send + Sync + 'static) -> Self {
@@ -109,6 +135,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
                 delay,
                 work: Box::new(work),
                 failure,
+                published: None,
                 slot: Mutex::new(Slot {
                     clock: Default::default(),
                     value: None,
@@ -127,6 +154,18 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     /// Stamp answers with the UI's clock. Cache expiry still uses `Instant`.
     pub fn with_clock(self, clock: super::clock::Clock) -> Self {
         self.inner.slot.lock().unwrap().clock = clock;
+        self
+    }
+
+    /// For the first view, even contention on the refresh bookkeeping mustn't hold up
+    /// a read. Only use this with cheap, shared snapshots.
+    pub fn with_publication(mut self) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).unwrap();
+        let first = snapshot(inner.slot.get_mut().unwrap());
+        inner.published = Some(Published {
+            copies: [RwLock::new(first.clone()), RwLock::new(first)],
+            queued: AtomicU8::new(0),
+        });
         self
     }
 
@@ -161,26 +200,34 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
 
     fn fetch_if(&self, force: bool) -> (Snapshot<T>, bool) {
         let mut slot = self.inner.slot.lock().unwrap();
+        self.fetch_locked(&mut slot, force)
+    }
+
+    fn fetch_locked(&self, slot: &mut Slot<T>, force: bool) -> (Snapshot<T>, bool) {
         let stale = slot.at.is_none_or(|at| at.elapsed() >= self.inner.max_age);
         let started = (force || stale) && !slot.refreshing;
         if started {
             slot.refreshing = true;
             start(self.inner.clone());
         }
-        (snapshot(&slot), started)
+        (snapshot(slot), started)
     }
 
     /// Something the state depends on changed: refreshes it now, or once the refresh that runs
     /// ends, as that one may have missed the change. Answers at once, as [`Cached::get`] does.
     pub fn changed(&self) -> Snapshot<T> {
         let mut slot = self.inner.slot.lock().unwrap();
+        self.schedule_change(&mut slot);
+        snapshot(&slot)
+    }
+
+    fn schedule_change(&self, slot: &mut Slot<T>) {
         if slot.refreshing {
             slot.again = true;
         } else {
             slot.refreshing = true;
             start(self.inner.clone());
         }
-        snapshot(&slot)
     }
 
     /// Something the state depends on changed, as [`Cached::changed`] says, and an action
@@ -192,22 +239,27 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
         self.refreshed_within(REFRESHED_WAIT).await
     }
 
-    async fn refreshed_within(&self, wait: Duration) -> Snapshot<T> {
+    pub async fn refreshed_within(&self, wait: Duration) -> Snapshot<T> {
+        self.wait_for_refresh(wait, true).await
+    }
+
+    /// Join work already scheduled (including a change during the current refresh).
+    /// Later events don't extend the wait. Only writers and stream setup wait, never a GET
+    /// for the cached data.
+    pub async fn settled_within(&self, wait: Duration) -> Snapshot<T> {
+        self.wait_for_refresh(wait, false).await
+    }
+
+    async fn wait_for_refresh(&self, wait: Duration, changed: bool) -> Snapshot<T> {
         let (target, mut ended) = {
             let mut slot = self.inner.slot.lock().unwrap();
-            let ended = *self.inner.ended.borrow();
-            // A refresh that runs may have begun before the change: the one after it counts.
-            let target = if slot.refreshing {
-                ended + 2
-            } else {
-                ended + 1
-            };
-            if slot.refreshing {
-                slot.again = true;
-            } else {
-                slot.refreshing = true;
-                start(self.inner.clone());
+            if changed {
+                self.schedule_change(&mut slot);
+            } else if !slot.refreshing {
+                return snapshot(&slot);
             }
+            let ended = *self.inner.ended.borrow();
+            let target = ended + 1 + u64::from(slot.again);
             (target, self.inner.ended.subscribe())
         };
         let _ = tokio::time::timeout(wait, ended.wait_for(|ended| *ended >= target)).await;
@@ -217,10 +269,47 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     /// The state as an endpoint's request asks for it: [`Cached::changed`] with `?refresh=1`,
     /// else [`Cached::get`].
     pub fn read(&self, query: &Refresh) -> Snapshot<T> {
+        let mut slot = match &self.inner.published {
+            None => self.inner.slot.lock().unwrap(),
+            Some(published) => match self.inner.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+                Err(TryLockError::WouldBlock) => {
+                    // Coalesce contending requests, including explicit refreshes.
+                    let ask = if query.refresh.is_some() {
+                        FORCE_REFRESH
+                    } else {
+                        CHECK_AGE
+                    };
+                    if published.queued.fetch_max(ask, Ordering::AcqRel) == 0 {
+                        let cache = Self {
+                            inner: self.inner.clone(),
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let mut slot = cache.inner.slot.lock().unwrap();
+                            let published = cache.inner.published.as_ref().unwrap();
+                            if published.queued.swap(0, Ordering::AcqRel) == FORCE_REFRESH {
+                                cache.schedule_change(&mut slot);
+                            } else {
+                                cache.fetch_locked(&mut slot, false);
+                            }
+                        });
+                    }
+                    let mut last = published.last();
+                    last.refreshing = true;
+                    return last;
+                }
+            },
+        };
         if query.refresh.is_some() {
-            self.changed()
+            self.schedule_change(&mut slot);
+            snapshot(&slot)
         } else {
-            self.get()
+            let mut last = self.fetch_locked(&mut slot, false).0;
+            if let Some(published) = &self.inner.published {
+                last.refreshing |= published.queued.load(Ordering::Acquire) != 0;
+            }
+            last
         }
     }
 
@@ -233,6 +322,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
         slot.value = Some(value);
         slot.at = Some(Instant::now());
         slot.at_ms = Some(slot.clock.ms());
+        self.inner.publish(&slot);
         drop(slot);
         if changed {
             self.inner.notify();
@@ -242,7 +332,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
 
 impl<V, E> Cached<Result<V, E>>
 where
-    Result<V, E>: Clone + PartialEq + Send + 'static,
+    Result<V, E>: Clone + PartialEq + Send + Sync + 'static,
     E: std::fmt::Display,
 {
     /// [`Cached::new`] for work that may fail (`name`: what the state is of, for the log). A
@@ -264,6 +354,17 @@ where
 }
 
 impl<T> Inner<T> {
+    fn publish(&self, slot: &Slot<T>)
+    where
+        T: Clone,
+    {
+        if let Some(published) = &self.published {
+            for copy in &published.copies {
+                *copy.write().unwrap() = snapshot(slot);
+            }
+        }
+    }
+
     fn notify(&self) {
         if let Some(notify) = self.on_change.get() {
             notify();
@@ -282,7 +383,7 @@ fn snapshot<T: Clone>(slot: &Slot<T>) -> Snapshot<T> {
 
 /// Runs the refresh off the async workers: on the runtime's blocking threads, or on a thread of
 /// its own outside a runtime.
-fn start<T: Clone + PartialEq + Send + 'static>(inner: Arc<Inner<T>>) {
+fn start<T: Clone + PartialEq + Send + Sync + 'static>(inner: Arc<Inner<T>>) {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
             runtime.spawn_blocking(move || refresh(&inner));
@@ -317,6 +418,8 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
         let worked = catch_unwind(AssertUnwindSafe(|| (inner.work)()));
         let mut slot = inner.slot.lock().unwrap();
         let mut changed = false;
+        let mut previous = None;
+        let mut failure = None;
         if let Ok(value) = worked
             && slot.at.is_none_or(|at| at <= began)
         {
@@ -326,24 +429,30 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
                 .value
                 .as_ref()
                 .is_some_and(|last| (inner.failure)(last).is_none());
-            if let (Some(error), true) = (&failed, kept) {
-                eprintln!(
-                    "refreshing the {}: {error} (it answers from its last state)",
-                    inner.name
-                );
+            if failed.is_some() && kept {
+                failure = failed;
                 // Stale, so the next request tries again.
                 slot.at = None;
             } else {
                 changed = slot.value.as_ref() != Some(&value);
-                slot.value = Some(value);
+                previous = slot.value.replace(value);
                 slot.at = Some(Instant::now());
                 slot.at_ms = Some(slot.clock.ms());
             }
         }
         let again = std::mem::take(&mut slot.again);
         slot.refreshing = again;
+        inner.publish(&slot);
         inner.ended.send_modify(|ended| *ended += 1);
         drop(slot);
+        // Dropping a large page of task summaries must not hold up readers.
+        drop(previous);
+        if let Some(error) = failure {
+            eprintln!(
+                "refreshing the {}: {error} (it answers from its last state)",
+                inner.name
+            );
+        }
         if changed {
             inner.notify();
         }
@@ -389,6 +498,24 @@ mod tests {
             assert!(Instant::now() < deadline, "waiting: {now:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_reads_do_not_wait_for_the_refresh_slot() {
+        let cached = Cached::new(Duration::from_secs(60), || 2).with_publication();
+        cached.set(1);
+        {
+            let _slot = cached.inner.slot.lock().unwrap();
+            let copies = &cached.inner.published.as_ref().unwrap().copies;
+            let _publishing = copies[0].write().unwrap();
+            let query = Refresh {
+                refresh: Some("1".into()),
+            };
+            let last = cached.read(&query);
+            assert_eq!(last.value, Some(1));
+            assert!(last.refreshing);
+        }
+        until(&cached, |state| state.value == Some(2));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

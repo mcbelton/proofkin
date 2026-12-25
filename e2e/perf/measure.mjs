@@ -93,11 +93,11 @@ export class NetworkLog {
       const request = {
         id: params.requestId, method: params.request.method, url: url.href, path: url.pathname,
         endpoint: endpointOf(params.request.method, url.href), api, type: params.type ?? "",
-        start: at, end: null, bytes: 0, chunks: [], status: null, mime: "", headers: {},
+        start: at, timestamp: params.timestamp, end: null, ms: null, bytes: 0, chunks: [], status: null, mime: "", headers: {},
         stream: params.type === "EventSource", failed: false,
       };
       this.requests.set(params.requestId, request);
-      if (api && !request.stream) this.lastApi = at;
+      if (api) this.lastApi = at;
       return;
     }
     const request = this.requests.get(params.requestId);
@@ -118,7 +118,14 @@ export class NetworkLog {
       request.end = at;
       request.failed = true;
     }
-    if (request.api && !request.stream) this.lastApi = at;
+    // Time the stream's opening, not its lifetime. Use Chromium's clock so a backlog
+    // of DevTools messages in the test runner can't hide or invent a slow answer.
+    if (request.ms === null && (request.end !== null || (request.stream && request.status !== null))) {
+      request.ms = params.timestamp === undefined || request.timestamp === undefined
+        ? at - request.start
+        : (Math.round(params.timestamp * 1e6) - Math.round(request.timestamp * 1e6)) / 1000;
+      if (request.api) this.lastApi = at;
+    }
   }
 
   add(request, at, bytes) {
@@ -127,10 +134,10 @@ export class NetworkLog {
     request.chunks.push([at, bytes]);
   }
 
-  /** API requests still waiting for their answer, live streams left out. */
+  /** API requests still waiting for their answer, including streams not yet open. */
   inFlight() {
     let n = 0;
-    for (const r of this.requests.values()) if (r.api && !r.stream && r.end === null) n += 1;
+    for (const r of this.requests.values()) if (r.api && r.ms === null) n += 1;
     return n;
   }
 
@@ -152,8 +159,8 @@ export class NetworkLog {
   /**
    * What the requests `filter` keeps cost from `from` to `to`: the requests that started then,
    * the bytes that came then (a stream opened before counts what it sent in the window), and
-   * each endpoint's share, most bytes first, with its slowest answer among those that started
-   * and ended (`ms`).
+   * each endpoint's share, most bytes first, with its slowest answer (`ms`). At the quiet
+   * cap an unfinished request has only a lower bound, not a zero-duration answer.
    */
   usage(from, to, filter = (r) => r.api) {
     const endpoints = new Map();
@@ -169,7 +176,9 @@ export class NetworkLog {
       if (started) {
         e.requests += 1;
         requests += 1;
-        if (r.end !== null && !r.stream) e.ms = Math.max(e.ms, Math.round(r.end - r.start));
+        if (r.failed || r.status >= 400) e.failure = r.failed ? "request failed" : `HTTP ${r.status}`;
+        if (r.ms === null) e.pending_ms = Math.max(e.pending_ms ?? 0, to - r.start);
+        else e.ms = Math.max(e.ms, r.ms);
       }
       e.bytes += got;
       bytes += got;
@@ -474,11 +483,11 @@ export function analyzeTrace(events, { origin = null, zero = "start" } = {}) {
     if (ms <= LONG_TASK_MS) return;
     const breakdown = Object.fromEntries(REDRAW.map((c) => [c, round1(byTask[i][c])]));
     breakdown.other = round1(Math.max(0, ms - REDRAW.reduce((sum, c) => sum + byTask[i][c], 0)));
-    long.push({ start_ms: round1((task.ts - start) / 1000), duration_ms: round1(ms), ...nameTask(samples, task, origin), breakdown });
+    long.push({ start_ms: round1((task.ts - start) / 1000), duration_ms: ms, ...nameTask(samples, task, origin), breakdown });
   });
   const redraw = Object.fromEntries(REDRAW.map((c) => [c, round1(totals[c])]));
   redraw.total = round1(REDRAW.reduce((sum, c) => sum + totals[c], 0));
-  return { tasks: tasks.length, longest_task_ms: round1(longestTask), long_tasks: long.sort((a, b) => b.duration_ms - a.duration_ms), redraw };
+  return { tasks: tasks.length, longest_task_ms: longestTask, long_tasks: long.sort((a, b) => b.duration_ms - a.duration_ms), redraw };
 }
 
 /**

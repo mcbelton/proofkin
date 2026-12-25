@@ -82,11 +82,11 @@ fn needs_you(tasks: &[TaskView]) -> usize {
     waiting + plans.len()
 }
 
-/// State has many publishers. Compare the actual summaries at read time, including
-/// changes to restored tasks, and version the other fields (including `seq`) too.
+/// Publish the task log and the rows it describes as one immutable snapshot.
 pub(super) struct StateChanges {
-    collection: Collection,
-    previous: Option<StateSnapshot>,
+    collection: versioned::Frozen,
+    now: StateSnapshot,
+    notice: Option<Value>,
 }
 
 pub(super) struct StateSnapshot {
@@ -94,42 +94,157 @@ pub(super) struct StateSnapshot {
     tasks: Vec<(String, Value)>,
 }
 
-impl StateChanges {
-    pub fn new(dir: &std::path::Path, now: u64) -> Self {
-        Self {
-            collection: Collection::kept_in("state", dir, now),
-            previous: None,
-        }
+impl PartialEq for StateChanges {
+    fn eq(&self, other: &Self) -> bool {
+        self.collection.version() == other.collection.version()
     }
+}
 
-    fn read(
-        &mut self,
-        s: &Shared,
-        since: Option<u64>,
-        headers: &HeaderMap,
-    ) -> Result<Response, ApiError> {
-        let now = snapshot(s)?;
-        if let Some(previous) = self.previous.take() {
-            let mut before: BTreeMap<_, _> = previous.tasks.into_iter().collect();
+pub(super) type PageState = cached::Cached<Result<Arc<StateChanges>, String>>;
+
+/// A page often reads a list immediately after an edit. Give the refresh already
+/// scheduled by the action's events a chance to catch up before acknowledging it.
+/// A stuck refresh mustn't keep the action open.
+pub(super) const CATCH_UP: Duration = Duration::from_secs(1);
+
+pub(super) async fn after_action(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return next.run(req).await;
+    }
+    let before = *s.event_seq.lock().unwrap();
+    let response = next.run(req).await;
+    if response.status().is_success() && *s.event_seq.lock().unwrap() != before {
+        tokio::join!(
+            s.page_state.settled_within(CATCH_UP),
+            s.skills.settled_within(CATCH_UP),
+            s.workers.settled_within(CATCH_UP),
+        );
+    }
+    response
+}
+
+/// Seed the first view before advertising the link. In particular the page needs a real
+/// identity, event watermark and collection version even on the very first request.
+pub(super) async fn warm(s: &AppState) -> Result<()> {
+    let (state, skills, workers) = tokio::join!(
+        s.page_state.refreshed(),
+        s.skills.refreshed(),
+        s.workers.refreshed(),
+    );
+    state
+        .value
+        .context("timed out preparing the first page state")?
+        .map_err(anyhow::Error::msg)?;
+    skills
+        .value
+        .context("timed out preparing the first skills")?;
+    workers
+        .at_ms
+        .context("timed out preparing the first workers")?;
+    let notify = |kind: &'static str| {
+        let weak = Arc::downgrade(s);
+        move || {
+            if let Some(s) = weak.upgrade() {
+                s.publish(json!({ "type": kind }));
+            }
+        }
+    };
+    s.skills.on_change(notify("tools"));
+    s.workers.on_change(notify("workers"));
+    let weak = Arc::downgrade(s);
+    s.page_state.on_change(move || {
+        if let Some(s) = weak.upgrade()
+            && let Some(Ok(page)) = s.page_state.peek().value
+            && let Some(event) = &page.notice
+        {
+            s.publish(event.clone());
+        }
+    });
+    Ok(())
+}
+
+/// State has many publishers. Compare actual summaries on the single refresh thread,
+/// including changes to restored tasks, and version the other fields (including `seq`) too.
+pub(super) fn kept(me: Weak<Shared>, dir: &std::path::Path, version: u64) -> PageState {
+    let collection = Collection::kept_in("state", dir, version);
+    cached::Cached::fallible("page state", Duration::from_secs(5), move || {
+        let s = me.upgrade().ok_or("the web UI stopped")?;
+        let now = snapshot(&s).map_err(|(_, Json(body))| {
+            body["error"]
+                .as_str()
+                .unwrap_or("could not read page state")
+                .to_owned()
+        })?;
+        let mut notice = None;
+        if let Some(Ok(last)) = s.page_state.peek().value {
+            let previous = &last.now;
+            let mut before: BTreeMap<_, _> =
+                previous.tasks.iter().map(|(id, row)| (id, row)).collect();
             let mut changes = Vec::new();
             for (id, row) in &now.tasks {
                 match before.remove(id) {
                     None => changes.push((id.clone(), Change::Added)),
-                    Some(old) if old != *row => changes.push((id.clone(), Change::Changed)),
+                    Some(old) if old != row => changes.push((id.clone(), Change::Changed)),
                     Some(_) => {}
                 }
             }
-            changes.extend(before.into_keys().map(|id| (id, Change::Removed)));
-            // The existing events already notify pages. Publishing another here would
-            // advance the snapshot's own watermark on every read.
-            if self.collection.record(changes).is_none() && previous.fields != now.fields {
-                self.collection.fields_changed();
+            changes.extend(before.into_keys().map(|id| (id.clone(), Change::Removed)));
+            let event = if let Some(event) = collection.record(changes) {
+                event
+            } else {
+                if previous.fields == now.fields {
+                    return Ok(last);
+                }
+                collection.fields_changed()
+            };
+            // A stale read can discover an edit made outside the UI. Tell the
+            // reader once, not on every live update or on our own watermark.
+            if previous.fields["seq"] == now.fields["seq"] {
+                notice = Some(event);
             }
         }
-        let now = self.previous.insert(now);
+        Ok(Arc::new(StateChanges {
+            collection: collection.frozen(),
+            now,
+            notice,
+        }))
+    })
+}
+
+impl StateChanges {
+    fn read(
+        &self,
+        since: Option<u64>,
+        headers: &HeaderMap,
+        kept: &cached::Snapshot<Result<Arc<Self>, String>>,
+    ) -> Response {
+        let now = &self.now;
         let reading = self.collection.reading(since);
         if let Some(response) = reading.not_modified(headers) {
-            return Ok(response);
+            return response;
+        }
+        // The cold view sends every row. Serialize the shared values directly
+        // instead of deep-copying hundreds of task cards and peer listings.
+        if since.is_none() {
+            #[derive(Serialize)]
+            struct FirstView<'a> {
+                #[serde(flatten)]
+                metadata: Value,
+                tasks: Vec<&'a Value>,
+                #[serde(flatten)]
+                fields: &'a Value,
+            }
+            let mut metadata = reading.body([]);
+            metadata.as_object_mut().unwrap().remove("items");
+            kept.stamp(&mut metadata);
+            return reading.respond(FirstView {
+                metadata,
+                tasks: now.tasks.iter().map(|(_, row)| row).collect(),
+                fields: &now.fields,
+            });
         }
         let listed = reading.listed();
         let items = now
@@ -138,17 +253,15 @@ impl StateChanges {
             .filter(|(id, _)| listed.as_ref().is_none_or(|ids| ids.contains(id.as_str())));
         let mut body = reading.body(items.cloned());
         let fields = body.as_object_mut().unwrap();
-        if since.is_none() {
-            let tasks = fields.remove("items").unwrap();
-            fields.insert("tasks".into(), tasks);
-        } else if let Some(removed) = fields.get_mut("removed").and_then(Value::as_array_mut) {
+        if let Some(removed) = fields.get_mut("removed").and_then(Value::as_array_mut) {
             // The collection log keys by string, but the page merges tasks by numeric id.
             for id in removed {
                 *id = json!(id.as_str().unwrap().parse::<u64>().unwrap());
             }
         }
         fields.extend(now.fields.as_object().unwrap().clone());
-        Ok(reading.respond(body))
+        kept.stamp(&mut body);
+        reading.respond(body)
     }
 }
 
@@ -157,13 +270,18 @@ impl StateChanges {
 pub(super) async fn state(
     State(s): State<AppState>,
     Query(query): Query<Since>,
+    Query(refresh): Query<cached::Refresh>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let since = query.version()?;
-    // Serialize reads, including the run and Inbox files, off the async workers.
-    tokio::task::spawn_blocking(move || s.state_changes.lock().unwrap().read(&s, since, &headers))
-        .await
-        .map_err(internal)?
+    let kept = s.page_state.read(&refresh);
+    let page = kept
+        .value
+        .as_ref()
+        .ok_or_else(|| internal("no page state yet"))?
+        .as_ref()
+        .map_err(internal)?;
+    Ok(page.read(since, &headers, &kept))
 }
 
 pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
@@ -246,7 +364,14 @@ pub(super) async fn events_stream(
         let seq = s.event_seq.lock().unwrap();
         (s.tx.subscribe(), *seq)
     };
-    live_events(rx, chat, seq)
+    // Subscribe first so later events queue while the snapshot catches up. Don't
+    // hold up the response headers or the opening comment while we wait.
+    live_events(rx, chat, seq, async move {
+        let state = s.page_state.settled_within(CATCH_UP).await;
+        state
+            .value
+            .is_some_and(|page| page.is_ok_and(|page| page.now.fields["seq"].as_u64() >= Some(seq)))
+    })
 }
 
 /// A page's live stream: `opened`, with the number of the last event sent before it (`seq`),
@@ -259,6 +384,7 @@ fn live_events(
     rx: broadcast::Receiver<String>,
     chat: broadcast::Receiver<chat::Item>,
     seq: u64,
+    caught_up: impl Future<Output = bool> + Send + 'static,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let opened = SseEvent::default()
         .event("opened")
@@ -267,7 +393,11 @@ fn live_events(
         .map(|msg| msg.ok().map(|msg| SseEvent::default().data(msg)))
         .merge(chat::page_updates(chat).map(|event| event.ok()))
         .map_while(|event| event.map(Ok));
-    page_stream(tokio_stream::once(Ok(opened)).chain(stream)).keep_alive(page_keep_alive())
+    // A page reloads only once on `opened`. If the state still predates the
+    // subscription, reopen instead of silently losing that gap.
+    let ready = futures_util::stream::once(async move { caught_up.await.then_some(Ok(opened)) });
+    page_stream(ready.chain(stream.map(Some)).map_while(|event| event))
+        .keep_alive(page_keep_alive())
 }
 
 /// A page's stream says it is still open every 15 seconds while nothing else is sent, as a
@@ -607,6 +737,10 @@ mod tests {
         };
         let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
         let first = cancel_at_signoff(&s, &plan["steps"]["work"]).await;
+        // A background refresh can already have read the saved run. Start the count
+        // at a known invalidation, with no earlier refresh still filling the lists.
+        s.page_state.refreshed().await;
+        s.run_lists.changed();
         let before = reads();
         assert_eq!(lists().await, (json!([]), json!([])));
         assert_eq!(lists().await, (json!([]), json!([])));
@@ -635,13 +769,26 @@ mod tests {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .count();
         assert_eq!(going, 0, "the links come from the saved run");
+        // Saving updates the index and ending invalidates the lists separately. A
+        // background snapshot can land between them. Check the saved run itself,
+        // then count reads of the same generation as above.
+        let saved = s.page_state.refreshed().await.value.unwrap().unwrap();
+        assert!(
+            saved.now.fields["saved_runs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(next))
+        );
+        assert!(reads() > before + 2);
+        s.run_lists.changed();
+        let after_save = reads();
         assert_eq!(lists().await, (links.clone(), json!([])), "saved");
         let Json(runs) = list_runs(State(s.clone()), Query(Default::default()))
             .await
             .unwrap();
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
-        assert_eq!(reads(), before + 3);
+        assert_eq!(reads(), after_save + 1);
         // Asked for the lists alone (#3182), it answers them, with no saved run.
         let query = serde_json::from_value(json!({ "lists": "true" })).unwrap();
         let Json(only) = list_runs(State(s.clone()), Query(query)).await.unwrap();
@@ -649,7 +796,7 @@ mod tests {
         assert_eq!(only["auto_resumes"], json!([]));
         assert_eq!(only["resuming"], json!([]));
         assert!(only.get("runs").is_none(), "no saved run: {only}");
-        assert_eq!(reads(), before + 3, "the lists are kept");
+        assert_eq!(reads(), after_save + 1, "the lists are kept");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
@@ -713,7 +860,7 @@ mod tests {
         drop(tx);
         let chat = broadcast::channel(1).1;
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat, 7)).await,
+            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(true))).await,
             format!(": open\nretry: 3000\n\n{opened}data: one\n\ndata: two\n\n{reopen}")
         );
 
@@ -723,10 +870,18 @@ mod tests {
         }
         let chat = broadcast::channel(1);
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat.1, 7)).await,
+            sent_until_it_ends(live_events(rx, chat.1, 7, std::future::ready(true))).await,
             format!(": open\nretry: 3000\n\n{opened}{reopen}"),
             "missed one: reopen at once, though the channels are still open"
         );
         drop((tx, chat.0));
+
+        let rx = broadcast::channel(1).1;
+        let chat = broadcast::channel(1).1;
+        assert_eq!(
+            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(false))).await,
+            format!(": open\nretry: 3000\n\n{reopen}"),
+            "don't announce a watermark the snapshot can't cover"
+        );
     }
 }
