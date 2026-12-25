@@ -110,6 +110,26 @@ pub(crate) const CLAIMS_BUILD_TO_CI: &str =
 
 const REUSED: &str = "reused the checks tool's run at ";
 
+/// The warning on a pull request's first push or a round that left checks to CI.
+pub(crate) fn timed_out_note(results: &[CheckResult]) -> Option<String> {
+    let (builds, others): (Vec<_>, Vec<_>) = results
+        .iter()
+        .filter(|r| r.timed_out_for_ci())
+        .partition(|r| r.claims_build_timeout());
+    let mut notes = Vec::new();
+    if !builds.is_empty() {
+        notes.push(format!("{CLAIMS_BUILD_TO_CI}."));
+    }
+    if !others.is_empty() {
+        let names: Vec<_> = others.iter().map(|r| r.name.clone()).collect();
+        notes.push(format!(
+            "{} timed out on this worker; CI decides.",
+            crate::worktree::conflicts_named(&names)
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 impl CheckResult {
     /// Keep provenance in the signed output, not a new wire field which an older verifier
     /// would discard. Keep the command, exit code, elapsed time, cost and output intact.
@@ -177,14 +197,13 @@ impl CheckResult {
     /// pull request's CI runs the folder's tests: it no longer blocks its step, and shows as a
     /// warning. Other checks, and other ways it fails, stay as they are.
     pub(crate) fn leave_timeout_to_ci(&mut self) {
-        let timed_out = format!("check {} timed out after ", self.name);
-        if self.name == crate::spec::CHANGED
-            && self
-                .stop_reason()
-                .is_some_and(|why| why.starts_with(&timed_out))
-        {
+        if self.name == crate::spec::CHANGED && self.timed_out() {
             self.timed_out_to_ci = true;
         }
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timeout_message().is_some()
     }
 
     /// ✅ passed, ⚠️ failed without the change too or left to CI after a timeout, ❌ failed

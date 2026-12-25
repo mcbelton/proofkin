@@ -11,13 +11,14 @@ use tokio::sync::{Notify, watch};
 use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
-    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, ReviewPoll, VerifiedPullTask, merge_wait_on,
-    merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
+    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, VerifiedPullTask,
+    merge_wait_on, merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis,
+    pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
 use crate::authorship;
-use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
+use crate::evidence::{Evidence, EvidenceKind, sha256_hex, timed_out_note};
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
@@ -26,12 +27,12 @@ use crate::pulls::ci::{
     CiRerun, FlakeRerun, MainFailures, SavedFlakes, StalledCi, StalledLook, same_attempts,
 };
 use crate::pulls::maintenance::{
-    KeptOn, KeptReply, KeptRound, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
+    KeptOn, KeptReply, KeptRound, MachineStop, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewThread};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
-    PullRequestAsk, PullRequests, ReviewThreads,
+    PullRequestAsk, PullRequests, Resumed, ReviewThreads, Updated,
 };
 use crate::shares::Share;
 use crate::worktree::{Worktree, conflicts_named};
@@ -243,8 +244,7 @@ fn merged_head_checks(
     if let Some(pull) = pull.as_ref().filter(|_| !left.is_empty()) {
         *output += &format!("\n\n{}", crate::pulls::ci_left(left, pull));
     }
-    let record = crate::pulls::signs_merged_checks(signed, task.record_pull_request_checks);
-    pull.filter(|pull| record && pull.has_passing_checks())
+    pull.filter(|pull| pull.has_passing_checks())
         .map(|mut pull| {
             // Older requesters can't verify a job's time they don't know.
             if !task.record_ci_times {
@@ -579,6 +579,10 @@ impl Inner {
                 work_item: None,
                 // Its plan's `supersedes:` (#2529), which its description names.
                 supersedes: ask.supersedes.clone(),
+                opening_timeouts: resume
+                    .as_ref()
+                    .map(|resumed| resumed.opening_timeouts.clone())
+                    .unwrap_or_default(),
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
@@ -682,7 +686,7 @@ impl Inner {
             }
             let mut head = resume
                 .as_ref()
-                .map_or_else(|| ask.commit.clone(), |(head, _)| head.clone());
+                .map_or_else(|| ask.commit.clone(), |resumed| resumed.head.clone());
             let opened = if let Some(lessons) = &ask.lessons {
                 let (opened, fetched) = self
                     .adopt_lessons_pull(pulls.as_ref(), id, task_id, &share, ask, lessons)
@@ -693,9 +697,13 @@ impl Inner {
                 let (opened, fetched) = self
                     .adopt_pull_request(pulls.as_ref(), id, task_id, &share, ask, takeover)
                     .await?;
+                // This agent may have opened it itself, before the run was resumed.
+                asked.opening_timeouts =
+                    Updated::opening_timeouts(&share.path, &ask.branch, &ask.commit, &fetched)
+                        .await?;
                 head = fetched;
                 opened
-            } else if let Some((head, number)) = &resume {
+            } else if let Some(Resumed { head, number, .. }) = &resume {
                 let mut at_tip = checked.clone();
                 at_tip.commit.clone_from(head);
                 pulls
@@ -713,7 +721,7 @@ impl Inner {
                     &share,
                     ctx.access,
                     &signed,
-                    (&checked, &task.issues, &asked),
+                    (&checked, &task.issues, &mut asked),
                     &run.leftovers,
                 ))
                 .await?;
@@ -724,6 +732,10 @@ impl Inner {
                     .open(&share.name, &checked, &task.issues, &asked)
                     .await?
             };
+            let warning = timed_out_note(&asked.opening_timeouts);
+            if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+                served.opening_warning = warning.as_deref().map(Into::into);
+            }
             if opened.state == "OPEN" {
                 self.send_progress(
                     id,
@@ -873,6 +885,9 @@ impl Inner {
                 crate::pulls::reviews_text(&reviews)
             );
             output += &crate::pulls::labels_text(&labeled, &unlabeled);
+            if let Some(warning) = warning {
+                output += &format!("\n\n⚠️ {warning}");
+            }
             if let Some(record) = without_ci.as_ref().filter(|_| merged) {
                 output += &format!(
                     "\n\nThis repository has no CI: it merged on {}.",
@@ -888,13 +903,22 @@ impl Inner {
             );
             evidence.share = Some(share.name.clone());
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-            if merged && crate::pulls::signs_merged_checks(&signed, task.record_pull_request_checks)
+            evidence.checks = asked.opening_timeouts;
+            if merged
+                && (crate::pulls::signs_merged_checks(&signed, task.record_pull_request_checks)
+                    || crate::pulls::signs_merged_checks(&evidence, false))
             {
                 match pulls
                     .merged_evidence(&share.name, opened.number, &ask.branch)
                     .await
                 {
                     Ok(pull) => {
+                        if let Some(pull) = &pull
+                            && !evidence.checks.is_empty()
+                        {
+                            let left = crate::pulls::timed_out_checks(&evidence);
+                            output += &format!("\n\n{}", crate::pulls::ci_left(&left, pull));
+                        }
                         evidence.pull_request =
                             merged_head_checks(&signed, task, pull, &mut output);
                     }
@@ -946,7 +970,7 @@ impl Inner {
         share: &Share,
         access: Access,
         signed: &Evidence,
-        (ask, issues, asked): (&PullRequestAsk, &[String], &crate::pulls::Asked),
+        (ask, issues, asked): (&PullRequestAsk, &[String], &mut crate::pulls::Asked),
         leftovers: &workspace::Leftovers,
     ) -> Result<(Opened, String)> {
         // One an earlier try opened from the branch as it is needs no merge.
@@ -979,28 +1003,62 @@ impl Inner {
                         ..ask.clone()
                     };
                     if let Some(found) = pulls.find(&share.name, &at_pushed).await? {
+                        asked.opening_timeouts = Updated::opening_timeouts(
+                            &repo.path,
+                            &ask.branch,
+                            &ask.commit,
+                            &pushed,
+                        )
+                        .await?;
                         return Ok(Err((found, pushed)));
                     }
                     on = pushed;
                 }
             }
-            let late = Box::pin(self.merge_base_before_push(
-                id,
-                task_id,
-                None,
-                access,
-                share,
-                &mut wt,
-                signed,
-                (&repo, &creds),
-                Some(&base),
-                &on,
-                None,
-                None,
-                pulls.maintenance_check_timeout(),
-                false,
-            ))
-            .await?;
+            let mut retry = RetryRound::default();
+            let late = loop {
+                let (current, active) = self
+                    .pull_update_access(id, share)
+                    .map_err(WorkFailed::hold)?;
+                let result = Box::pin(self.merge_base_before_push(
+                    id,
+                    task_id,
+                    Push::Opening(&mut retry.loaded),
+                    access.min(current),
+                    &active,
+                    &mut wt,
+                    signed,
+                    (&repo, &creds),
+                    Some(&base),
+                    &on,
+                    None,
+                    None,
+                    pulls.maintenance_check_timeout(),
+                ))
+                .await;
+                match result {
+                    Err(error) if retry.defer(&error, pulls) => {
+                        let wait = retry.scheduled();
+                        self.send_progress(
+                            id,
+                            task_id,
+                            Progress {
+                                waiting: Some(Waiting::Retry),
+                                ..Progress::new(Phase::Checking, wait.message())
+                            },
+                        );
+                        tokio::time::sleep(wait.remaining()).await;
+                    }
+                    other => break other?,
+                }
+            };
+            // The merge an earlier try pushed keeps what timed out checking it, unless a newer
+            // merge on it was checked now.
+            asked.opening_timeouts = if late.commit.is_none() && on != ask.commit {
+                Updated::opening_timeouts(&repo.path, &ask.branch, &ask.commit, &on).await?
+            } else {
+                late.timed_out
+            };
             let head = late.commit.or((on != ask.commit).then_some(on));
             Ok::<_, anyhow::Error>(Ok((head, late.note)))
         }
@@ -1019,7 +1077,7 @@ impl Inner {
                 }
                 return Ok((found, head));
             }
-            Err(error) if error.is::<crate::pulls::maintenance::MachineStop>() => {
+            Err(error) if error.is::<MachineStop>() || error.is::<WorkFailed>() => {
                 return Err(error);
             }
             Err(error) => {
@@ -1037,11 +1095,29 @@ impl Inner {
                 Progress::new(Phase::PullRequest, crate::redact::redact(note).0),
             );
         }
+        // Recorded before the push too: a try that stops before it records the pull request
+        // leaves the next one what timed out.
+        if let Some(head) = &head
+            && !asked.opening_timeouts.is_empty()
+        {
+            let record = serde_json::to_string(&Updated {
+                branch: ask.branch.clone(),
+                signed: ask.commit.clone(),
+                number: 0,
+                opening_timeouts: asked.opening_timeouts.clone(),
+            })?;
+            wt.note_under(crate::worktree::PR_UPDATES_REF, head, &record)
+                .await
+                .context("recording the checks left to CI")?;
+        }
         let (opened, at_head) = pulls
             .open_at(&share.name, ask, issues, asked, head.as_deref())
             .await?;
         let merged = head.is_some();
         let head = head.filter(|_| at_head);
+        if head.is_none() {
+            asked.opening_timeouts.clear();
+        }
         // Its comment says why it left the base out too; not what it said of a merge the pull
         // request didn't open at.
         let mut said = if merged && head.is_none() {
@@ -3594,7 +3670,7 @@ impl Inner {
             let late = Box::pin(self.merge_base_before_push(
                 id,
                 task_id,
-                Some((opened, original)),
+                Push::Review(opened, original, &mut retry.loaded),
                 kept.access,
                 &active,
                 &mut wt,
@@ -3605,17 +3681,16 @@ impl Inner {
                 kept.late.take(),
                 None,
                 pulls.maintenance_check_timeout(),
-                true,
             ))
             .await?;
             // A check changed the merge's checks left to the pull request's CI after it timed
             // out here (#3365): the replies to the threads the round fixed say so, as they say
             // it of the round's own checks.
-            if let Some(note) = &late.timed_out {
+            if let Some(note) = timed_out_note(&late.timed_out) {
                 for reply in kept.replies.iter_mut().filter(|reply| {
                     !reply.replied
                         && reply.body.starts_with(FIXED_IN)
-                        && !reply.body.ends_with(note)
+                        && !reply.body.ends_with(&note)
                 }) {
                     reply.body = format!("{} {note}", reply.body.trim_end());
                 }

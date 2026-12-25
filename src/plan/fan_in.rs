@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Plan, Resume, Step, StepState};
 use crate::llm::policy::repository_path;
-use crate::llm::{FanIn, JoinRetry, LlmTask, StepWork};
+use crate::llm::{FanIn, JoinRetry, LlmTask, Provider, StepWork};
 
 /// How `apply=` is saved (see [`Step::apply`]): one step's name as a string, as before
 /// fan-ins, so that older agents read a run's steps as they did; several as a list; none as
@@ -644,8 +644,15 @@ pub(super) fn applied_work(
 const JOIN_ATTEMPTS: u32 = 2;
 
 /// Whether `step` is a fan-in its model runs: one that applies the work of several steps.
-fn joins(step: &Step) -> bool {
+pub(super) fn joins(step: &Step) -> bool {
     step.apply.len() > 1 && step.runs_model()
+}
+
+/// The timeout the runtime gives model step `step` when it sets no `timeout=`, in seconds: the
+/// longest one Copilot run, an attempt, may take. None for the other providers, whose runs
+/// have no limit of their own.
+pub(super) fn default_timeout(step: &Step) -> Option<u64> {
+    (step.provider == Provider::Copilot).then_some(crate::llm::copilot::TASK_TIMEOUT.as_secs())
 }
 
 /// The attempts `step`'s task makes: those its `attempts=` names, else a fan-in's

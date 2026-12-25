@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PR-FIRST-PUSH-CI-DECIDES-3833",
+      "area": "pull-requests",
+      "claim": "A check changed that timed out as a pull request opened leaves every claim whose work runs tests to that pull request's CI, whatever the work's own check is called: pending while the step runs, unverified if it closes unmerged or merges without that CI passing. The timeout survives a restart of the worker and later rounds, and each progress of the step, and its card on the plan graph while it waits, keeps the warning.",
+      "tests": [
+        "lib::runs::a_first_push_timeout_leaves_the_claims_of_tested_work_to_the_pull_requests_ci",
+        "lib::agent::pull_rounds::a_resumed_pull_request_step_knows_what_timed_out_as_it_opened",
+        "pull_updates::a_first_push_whose_changed_build_times_out_opens_with_a_warning_and_ci_decides",
+        "lib::agent::connections::every_progress_after_the_opening_keeps_its_warning",
+        "ui::a_waiting_pull_requests_plan_graph_card_warns_of_the_check_it_left_to_ci"
+      ]
+    }
+  ]
+}

@@ -64,6 +64,14 @@
       "tests": [
         "lib::plan_draft::the_prompt_lays_out_independent_steps_in_parallel_joined_by_a_light_fan_in"
       ]
+    },
+    {
+      "id": "PLAN-DRAFT-FAN-IN-TIMEOUT-3827",
+      "area": "plans",
+      "claim": "A repository's plan conventions can give fan-in steps a least timeout (fan_in_timeout: 45m). The drafter's prompt tells the model to give a fan-in step at least that timeout, plus 5 minutes for each branch past three, in the conventions and in its own guidance on steps in parallel, whose example has timeout=45m on the fan-in. A draft that follows the example keeps that timeout on its fan-in and on no other step.",
+      "tests": [
+        "lib::plan_draft::a_drafted_fan_in_step_gets_the_conventions_timeout"
+      ]
     }
   ]
 }

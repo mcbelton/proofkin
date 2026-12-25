@@ -1045,20 +1045,27 @@ ship after ok pr @alice:shop
   machine stops it again. After three machine stops on the same fetched base, head or
   review round, it leaves that work to a person. Checks that found a problem and conflict
   markers left in the files still count as failed attempts.
-- <a id="a-review-round-whose-changed-timed-out"></a>**A review round whose `changed` times
-  out** (#3365), on a pull request whose CI runs the folder's tests (as for `changed` in a
-  step, see
-  [When `changed` would take too long](check-time.md#when-changed-would-take-too-long)),
-  leaves it to that CI as a warning, not a machine stop: the round pushes its work, and its
-  comment, its card and its replies to the threads it fixed say "`changed` timed out on this
-  worker; CI decides." The push starts that CI, which decides. A test that fails, or a build
-  error, still fails the round, and where the pull request's CI doesn't run the tests a
-  timeout stops the round's try as above. A CI fix's `changed` that times out still stops its
-  try: the fix is judged by the tests CI named, and pushing it with them unrun would only
+- <a id="a-review-round-whose-changed-timed-out"></a><a id="the-first-push-follows-the-rounds-rules"></a>**A `changed` timeout on the first push or a review round**
+  (#3833, #3365) is a warning, not a machine stop, where the pull request's CI runs the
+  folder's tests ([check time](check-time.md#when-changed-would-take-too-long)). On the
+  first push, the step checks the merge with the latest base. Even if building the tests
+  took all the time, the step opens the pull request. Its card, the plan graph and the
+  description say "`changed` timed out on this worker; CI decides." The merged head's CI
+  decides the claims of all the work it ships whose checks run tests, whatever those checks
+  are called: they stay pending while the step runs, and unverified if the pull request
+  closes unmerged or merges without that CI passing. A step resumed after its worker
+  restarted keeps the timeout. A review round pushes its work with the same warning on its
+  card, in its
+  comment and in its replies to the threads it fixed. A failing test or build error still
+  fails the step before opening, or fails the round. Without test CI, a timeout stops the
+  try as above. A CI fix's `changed` timeout still stops its try: the fix is judged by
+  the tests CI named, and pushing it with them unrun would only
   hand CI back what it failed. The tests have their own time, which starts after the test
   binaries are built ([check time](check-time.md#the-tests-own-time)).
-- **A review round or CI fix whose check times out on a loaded worker** (#3365) waits for the
-  machine without spending one of its three tries. The worker is loaded when its memory or
+- **A first push, review round or CI fix stopped by a check timeout on a loaded worker**
+  (#3833, #3365) waits for the machine without spending one of its three tries. On the first
+  push the step releases its slot, then takes a slot and checks the latest merge again before
+  opening the pull request. The worker is loaded when its memory or
   disk space is under its floor, when all its task slots are in use (with other tasks
   besides the round), or when its machine runs as many tasks as its budget allows, as the
   check starts or as it times out. The round keeps what its model changed and its answer,
@@ -1117,8 +1124,9 @@ ship after ok pr @alice:shop
   <files>.` The push leaves main out, and says why, when the merge conflicts as the step
   opens its pull request, or the round can't resolve it, its scope rule refuses a file or
   its checks fail (the step's conflict round merges it next), when the merge conflicts in a
-  round of a lessons repair, which leaves its base to the boss, when a check fails because
-  of a clean merge (an update round merges it and fixes that) or changes a tracked file,
+  round of a lessons repair, which leaves its base to the boss, when a round's check fails
+  because of a clean merge (an update round merges it and fixes that), when a check changes
+  a tracked file,
   when CI failed on main's latest commit, or when main can't be read or merged. Opening on
   Azure Repos pushes the signed work as it is.
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
