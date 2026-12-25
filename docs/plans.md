@@ -101,7 +101,7 @@ report after api,tests @helper Write a one-paragraph status report
   its budget, this leaves none out, and the step waits for a free slot where it goes.
 - **The boss's own machine comes last.** A squad or `#any` step keeps off the boss's own
   machine (the same machine ID), so that machine keeps its room for the boss, and with
-  [work kept off it](#work-off) never goes there. Otherwise it goes to an agent there only
+  [work kept off it](#work-off) doesn't go there. Otherwise it goes to an agent there only
   when no member elsewhere can run it, or when none elsewhere can start it now (a free task
   slot, and its machine under its task budget) and one there can, its card saying why: *on
   w1 (the boss's machine): no member elsewhere has a free slot (w2 2 of 2, worker3's machine
@@ -118,8 +118,15 @@ report after api,tests @helper Write a one-paragraph status report
   checks another step's work waits too, instead of going back to the member that did that
   work, when the only other members that can run it are on that machine; its card says
   whom it waits for (below). A step that names a peer on that machine (`@w1`) still runs
-  there. `proofkin machine work on` (the default) lets work run there again, and waiting
-  steps go on at once.
+  there. So does a pull request step whose branch is on that machine, on the agent that holds
+  it, CI fix rounds included, because no other member can open its pull request. Its card
+  says so: *runs here though work is kept off this machine: its branch is here*. Once the
+  pull request is open and the step is sent again in its run, such as after its timeout, a
+  member of its squad elsewhere that can take the pull request over gets it first. A resumed
+  run goes back to the agent that followed the pull request. [Fix main
+  first](fix-main-first.md) places its steps off that machine too, unless no other member can
+  run them, and then its plan's card says why. `proofkin machine work on` (the default) lets
+  work run there again, and waiting steps go on at once.
 - **A step held back by its machine moves.** A squad or `#any` step that has waited 30
   minutes on its worker for memory, disk space, the processors or a free task slot on that
   machine moves to another member that can run it now, on another machine that isn't under

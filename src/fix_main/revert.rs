@@ -315,7 +315,10 @@ impl Intake<'_> {
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {
-            Ok(text) => crate::plan::with_priority(&text, Priority::Urgent),
+            Ok(text) => {
+                let text = self.placed(repo, number, text);
+                crate::plan::with_priority(&text, Priority::Urgent)
+            }
             Err(e) => return self.failed(repo, number, "draft the revert's plan", &e),
         };
         if !self.still_holds(repo, number).await? {

@@ -23,7 +23,7 @@ pub(super) fn follows_squad(step: &Step) -> bool {
 /// folder run on or fall back to (of several, the one most of them use, then the first),
 /// else the one the folder's plan conventions name (`conventions`), else `#any`, whose members
 /// are the peers that share the folder with the access the step needs.
-pub(super) fn squad_of(plan: &Plan, step: &Step, conventions: Option<&str>) -> String {
+pub(crate) fn squad_of(plan: &Plan, step: &Step, conventions: Option<&str>) -> String {
     let mut used: Vec<(&str, usize)> = Vec::new();
     let others = plan
         .steps
