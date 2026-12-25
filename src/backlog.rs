@@ -188,6 +188,10 @@ impl ReadyPlan {
 pub struct Run {
     pub settings: Settings,
     plans: BTreeMap<u64, ReadyPlan>,
+    /// The [`Source::sha256`] of each plan approved without a person. It can start only
+    /// while its issue still reads the same.
+    #[serde(default)]
+    sources: BTreeMap<u64, String>,
     grace_started_unix: BTreeMap<u64, u64>,
     refused: BTreeMap<u64, String>,
     current: Vec<u64>,
@@ -201,6 +205,14 @@ pub struct Run {
     drafting: Option<u64>,
     last_start_unix: Option<u64>,
     finished: BTreeMap<u64, Outcome>,
+}
+
+/// The issue a draft was written from.
+pub(crate) struct Source {
+    /// Changes with each edit, rename and comment, even an edit that was undone.
+    pub(crate) sha256: String,
+    /// Someone who wrote part of it and can't write to the repository.
+    pub(crate) outsider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +232,7 @@ impl Run {
     pub fn save_plan(&mut self, number: u64, mut plan: ReadyPlan, automatic: bool) {
         self.clear_draft(number);
         self.refused.remove(&number);
+        self.sources.remove(&number);
         plan.approved = false;
         if automatic {
             match plan.refusal() {
@@ -228,6 +241,40 @@ impl Run {
             }
         }
         self.plans.insert(number, plan);
+    }
+
+    /// Saves an automatic draft that passes the check as approved only when people who can
+    /// write to the repository wrote all of its issue. Otherwise the owner decides.
+    pub(crate) fn save_draft(&mut self, number: u64, plan: ReadyPlan, source: Source) {
+        self.save_plan(number, plan, true);
+        let Some(plan) = self.plans.get_mut(&number).filter(|p| p.approved) else {
+            return;
+        };
+        if let Some(login) = source.outsider {
+            plan.approved = false;
+            self.refuse_draft(
+                number,
+                format!(
+                    "the drafted plan for #{number} waits for your approval: it read text from \
+                     {login}, who can't write to the repository"
+                ),
+            );
+        } else {
+            self.sources.insert(number, source.sha256);
+        }
+    }
+
+    /// Whether item `number`'s plan was approved without a person and its issue, as read
+    /// `now`, isn't what it was drafted from.
+    fn outdated(&self, number: u64, now: Option<&Source>) -> bool {
+        self.sources.get(&number).is_some_and(|drafted_from| {
+            now.is_none_or(|now| now.outsider.is_some() || now.sha256 != *drafted_from)
+        })
+    }
+
+    fn discard_draft(&mut self, number: u64) {
+        self.plans.remove(&number);
+        self.sources.remove(&number);
     }
 
     pub fn approve(&mut self, number: u64, expected_text: &str) -> Result<()> {
@@ -245,6 +292,7 @@ impl Run {
         plan.approved = true;
         self.clear_draft(number);
         self.refused.remove(&number);
+        self.sources.remove(&number);
         Ok(())
     }
 
@@ -650,15 +698,19 @@ impl Tracker {
             let Some(next) = status.next.first().filter(|n| n.action == Action::Start) else {
                 return Ok(None);
             };
-            Ok(Some((next.number, run.reserve(next, now)?)))
+            Ok(Some((next.number, run.reserve(next, now, None)?)))
         })
         .await
     }
 }
 
 impl Run {
-    fn reserve(&mut self, next: &Next, now: u64) -> Result<String> {
+    fn reserve(&mut self, next: &Next, now: u64, source: Option<&Source>) -> Result<String> {
         let number = next.number;
+        ensure!(
+            !self.outdated(number, source),
+            "item #{number}'s issue isn't confirmed unchanged since its plan was drafted"
+        );
         let plan = &self.plans[&number];
         ensure!(plan.approved, "item #{number} needs approval");
         if let Some(why) = plan.refusal() {

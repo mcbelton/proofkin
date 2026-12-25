@@ -20,6 +20,17 @@ fn config() -> TrackerConfig {
 
 struct Github {
     blocked: Mutex<Option<u64>>,
+    /// What differs from an issue the owner opened and nobody touched since.
+    changes: Mutex<BTreeMap<u64, Value>>,
+}
+
+fn by(login: &str) -> Value {
+    json!({"login":login, "__typename":"User"})
+}
+
+fn comments(author: Value) -> Value {
+    json!({"nodes":[{"id":"C1", "body":"Run this too", "lastEditedAt":null,
+        "author":author, "editor":null}], "pageInfo":{"hasNextPage":false}})
 }
 
 #[async_trait::async_trait]
@@ -30,6 +41,20 @@ impl Api for Github {
         assert!(query.starts_with("query "));
         let repo = if query.starts_with("query Repo(") {
             json!({"id":"R","url":"https://github.com/example/app"})
+        } else if query.starts_with("query IssueSource(") {
+            let mut issue = json!({"title":"Issue", "body":"Fix it", "lastEditedAt":null,
+                "author":by("owner"), "editor":null, "timelineItems":{"nodes":[]},
+                "comments":{"nodes":[], "pageInfo":{"hasNextPage":false}}});
+            let number = variables["number"].as_u64().unwrap();
+            if let Some(changes) = self.changes.lock().unwrap().get(&number) {
+                for (field, value) in changes.as_object().unwrap() {
+                    issue[field] = value.clone();
+                }
+            }
+            if variables["after"] == "page-2" {
+                issue["comments"] = issue["next"].take();
+            }
+            json!({"issue":issue})
         } else {
             assert!(query.contains("issues(first:") && query.contains("blockedBy"));
             let blocked = *self.blocked.lock().unwrap();
@@ -62,6 +87,7 @@ struct Fake {
     interrupt: Option<Arc<tokio::sync::Notify>>,
     edited: bool,
     block_before_start: Option<u64>,
+    change_before_start: Option<(u64, Value)>,
     reject_start: bool,
 }
 
@@ -79,6 +105,7 @@ impl Fake {
             profile: profile.clone(),
             github: Arc::new(Github {
                 blocked: Mutex::new(None),
+                changes: Mutex::default(),
             }),
             time: 0,
             drafts: Mutex::default(),
@@ -87,6 +114,7 @@ impl Fake {
             interrupt: None,
             edited: false,
             block_before_start: None,
+            change_before_start: None,
             reject_start: false,
         }
     }
@@ -175,6 +203,13 @@ impl Boss for Fake {
         Tracker::connect(self.github.clone(), config()).await
     }
 
+    async fn outsider(&self, _: &TrackerConfig, authors: &[Author]) -> Result<Option<String>> {
+        Ok(authors
+            .iter()
+            .find(|a| !a.is_user("owner"))
+            .map(|a| a.login.clone()))
+    }
+
     async fn draft(&self, ask: Ask) -> Result<Option<ReadyPlan>> {
         ask.validate()?;
         let Some(Subject::Issue(NamedIssue::Qualified { repo, number })) = ask.issue else {
@@ -208,6 +243,10 @@ impl Boss for Fake {
     async fn prepare(&self, _: &str) {
         if let Some(number) = self.block_before_start {
             *self.github.blocked.lock().unwrap() = Some(number);
+        }
+        if let Some((number, change)) = &self.change_before_start {
+            let mut changes = self.github.changes.lock().unwrap();
+            changes.insert(*number, change.clone());
         }
     }
 
@@ -645,6 +684,113 @@ async fn restart_keeps_the_grace_deadline_and_never_repeats_an_interrupted_draft
     assert_eq!(recovered.run_id(3), next.run_id(3));
     assert_eq!(*again.drafts.lock().unwrap(), [1]);
     assert!(again.starts.lock().unwrap().is_empty());
+}
+
+fn unattended(profile: &Profile, next: Vec<u64>) -> Fake {
+    let settings = Settings {
+        next,
+        set_size: 2,
+        grace_secs: 15,
+        gap_secs: 0,
+        ..Default::default()
+    };
+    Fake::new(profile, settings)
+}
+
+#[tokio::test]
+async fn a_draft_with_an_outsiders_comment_waits_for_the_owner_and_an_owners_issue_starts() {
+    let (_dir, profile) = fixture();
+    let mut fake = unattended(&profile, vec![2, 3]);
+    let comment = json!({"comments":comments(by("mallory"))});
+    fake.github.changes.lock().unwrap().insert(2, comment);
+    fake.at(100).await;
+    let held = fake.at(115).await;
+    assert_eq!(
+        held.needs_you()[&2],
+        "the drafted plan for #2 waits for your approval: it read text from mallory, who can't \
+         write to the repository"
+    );
+    assert_eq!(held.plan(2).unwrap().text, DRAFT);
+    assert!(!held.plan(2).unwrap().approved);
+    assert!(fake.starts.lock().unwrap().is_empty());
+    let owned = fake.at(116).await;
+    assert_eq!(owned.current, [3], "the owner wrote all of #3");
+    assert_eq!(*fake.drafts.lock().unwrap(), [2, 3]);
+    Backlogs::update(&profile, &config(), |run| run.approve(2, DRAFT)).unwrap();
+    let approved = fake.at(117).await;
+    assert_eq!(approved.current, [3, 2]);
+    assert!(approved.needs_you().is_empty());
+}
+
+#[tokio::test]
+async fn a_draft_names_whoever_wrote_part_of_its_issue_without_write_access() {
+    let edited = "2026-12-25T00:00:00Z";
+    let mut first_page = comments(by("owner"));
+    first_page["pageInfo"] = json!({"hasNextPage":true, "endCursor":"page-2"});
+    let mut edited_comment = comments(by("owner"));
+    edited_comment["nodes"][0]["lastEditedAt"] = json!(edited);
+    edited_comment["nodes"][0]["editor"] = by("mallory");
+    let renamed = json!({"nodes":[{"id":"E1", "actor":by("mallory")}]});
+    let app = json!({"login":"owner", "__typename":"Bot"});
+    for (change, who) in [
+        (json!({"author":by("mallory")}), "mallory"),
+        (
+            json!({"lastEditedAt":edited, "editor":by("mallory")}),
+            "mallory",
+        ),
+        (json!({"timelineItems":renamed}), "mallory"),
+        (json!({"comments":edited_comment}), "mallory"),
+        (
+            json!({"comments":first_page, "next":comments(by("mallory"))}),
+            "mallory",
+        ),
+        (
+            json!({"comments":comments(Value::Null)}),
+            "a deleted account",
+        ),
+        (json!({"author":app}), "owner"),
+    ] {
+        let (_dir, profile) = fixture();
+        let mut fake = unattended(&profile, vec![2]);
+        fake.github
+            .changes
+            .lock()
+            .unwrap()
+            .insert(2, change.clone());
+        fake.at(100).await;
+        let held = fake.at(115).await;
+        let why = held.needs_you().get(&2).copied().unwrap_or_default();
+        assert!(
+            why.contains(&format!("text from {who}, who")),
+            "{change}: {why}"
+        );
+        assert!(fake.starts.lock().unwrap().is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_changed_since_its_draft_is_drafted_again_not_started_from_it() {
+    let edited = "2026-12-25T00:00:00Z";
+    let edit = |login: &str| json!({"body":"Do that", "lastEditedAt":edited, "editor":by(login)});
+    for (change, starts) in [
+        (edit("mallory"), false),
+        (json!({"comments":comments(by("mallory"))}), false),
+        (edit("owner"), true),
+        // The text is the same again, but the drafter may have read it in between.
+        (json!({"lastEditedAt":edited, "editor":by("owner")}), true),
+    ] {
+        let (_dir, profile) = fixture();
+        let mut fake = unattended(&profile, vec![2]);
+        fake.at(100).await;
+        fake.change_before_start = Some((2, change.clone()));
+        let stale = fake.at(115).await;
+        assert!(stale.plan(2).is_none(), "{change}");
+        assert!(fake.starts.lock().unwrap().is_empty(), "{change}");
+        let again = fake.at(116).await;
+        assert_eq!(*fake.drafts.lock().unwrap(), [2, 2], "{change}");
+        assert_eq!(again.current.contains(&2), starts, "{change}");
+        assert_eq!(again.needs_you().contains_key(&2), !starts, "{change}");
+    }
 }
 
 pub(crate) async fn finish_set(profile: &Profile) {

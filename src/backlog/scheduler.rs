@@ -4,12 +4,15 @@ use super::*;
 use crate::github::Repo;
 use crate::plan::NamedIssue;
 use crate::plan_draft::{Ask, Subject};
+use crate::pulls::reviews::Author;
 
 #[async_trait::async_trait]
 pub(crate) trait Boss: Sync {
     fn now(&self) -> u64;
     fn running(&self, host: &str) -> Vec<Running>;
     async fn board(&self, repo: &str) -> Result<Tracker>;
+    /// The login of the first of `authors` who can't write to the tracker's repository.
+    async fn outsider(&self, config: &TrackerConfig, authors: &[Author]) -> Result<Option<String>>;
     /// None while the boss isn't admitting new work.
     async fn draft(&self, ask: Ask) -> Result<Option<ReadyPlan>>;
     async fn prepare(&self, text: &str);
@@ -33,6 +36,19 @@ impl Run {
 
 fn reason(error: anyhow::Error) -> String {
     crate::redact::redact(&format!("{error:#}")).0
+}
+
+async fn read_source(boss: &dyn Boss, tracker: &Tracker, number: u64) -> Result<Source> {
+    let read = tracker.issue_source(number).await?;
+    let outsider = if read.unknown_author {
+        Some("a deleted account".to_owned())
+    } else {
+        boss.outsider(&tracker.config, &read.authors).await?
+    };
+    Ok(Source {
+        sha256: read.sha256,
+        outsider,
+    })
 }
 
 pub(crate) async fn tick(profile: &Profile, key: &str, boss: &dyn Boss) -> Result<()> {
@@ -93,7 +109,13 @@ pub(crate) async fn tick(profile: &Profile, key: &str, boss: &dyn Boss) -> Resul
                 })),
                 ..Default::default()
             };
-            let draft = boss.draft(ask).await;
+            // Read before the drafter reads the issue, so that a change made while it drafts
+            // shows as one at the start.
+            let draft = async {
+                let source = read_source(boss, &tracker, number).await?;
+                Ok(boss.draft(ask).await?.map(|plan| (plan, source)))
+            }
+            .await;
             let saved = Backlogs::update(profile, &tracker.config, |run| {
                 // A model reply never replaces an edit or approval made while it ran.
                 if run.drafting != Some(number) {
@@ -108,8 +130,8 @@ pub(crate) async fn tick(profile: &Profile, key: &str, boss: &dyn Boss) -> Resul
                         boss.now() >= start.saturating_add(run.settings.grace_secs)
                     });
                 match draft {
-                    Ok(Some(plan)) if due => run.save_plan(number, plan, true),
-                    Ok(Some(plan)) => {
+                    Ok(Some((plan, source))) if due => run.save_draft(number, plan, source),
+                    Ok(Some((plan, _))) => {
                         run.save_plan(number, plan, false);
                         run.refuse_draft(
                             number,
@@ -133,6 +155,14 @@ pub(crate) async fn tick(profile: &Profile, key: &str, boss: &dyn Boss) -> Resul
     // plans, order, approval and the owner's latest settings again at the start.
     boss.prepare(&text).await;
     let items = tracker.backlog_items().await?;
+    let automatic = Backlogs::load(profile)?
+        .get(&tracker.config)
+        .is_some_and(|run| run.sources.contains_key(&number));
+    let source = if automatic {
+        Some(read_source(boss, &tracker, number).await?)
+    } else {
+        None
+    };
     let now = boss.now();
     let id = crate::runs::new_run_id();
     let running = boss.running(host);
@@ -153,8 +183,13 @@ pub(crate) async fn tick(profile: &Profile, key: &str, boss: &dyn Boss) -> Resul
             {
                 return Ok(None);
             }
+            if run.outdated(number, source.as_ref()) {
+                // Its grace period is over, so the next pass drafts it from what it says now.
+                run.discard_draft(number);
+                return Ok(None);
+            }
             let previous_start = run.last_start_unix;
-            let text = run.reserve(next, now)?;
+            let text = run.reserve(next, now, source.as_ref())?;
             for n in std::iter::once(number).chain(next.folded.iter().copied()) {
                 run.runs.insert(n, id.clone());
             }

@@ -215,7 +215,7 @@ Status gives each waiting item one reason:
 | `person` | *Waiting for a person to plan* | a plan is saved, or the grace period ends with drafting on. |
 | `approval` | *Waiting for approval of the saved plan* | a person approves the checked text. |
 | `drafting` | *Drafting a plan now* | the drafter answers or a person saves a plan. |
-| `draft_refused` | *Draft refused: …* with the reason | a person saves a replacement, which needs approval. |
+| `draft_refused` | *Draft refused: …* with the reason | a person approves the draft, if its check allows it, or saves and approves a replacement. |
 | `set` | *Waiting for a place in the set* | a place opens for planning or starting. |
 | `combined` | *Combined plan needs 3 places in the set* | enough places are free together; increase the set size or split a plan that's too large. |
 | `release` | *Waiting for the release of the last set* | the release is deployed. |
@@ -256,6 +256,19 @@ passes. **A draft whose check says a claim will end unverified is refused:** it 
 the check's reason for you to read, never started, and shown in **Needs you**. The run is not
 asked to draft it again at each look, and goes on with the next item. Edit and approve a plan
 to start it.
+
+**A draft starts without you only if you or people who can write to the repository wrote the
+whole issue.** Anyone can open or comment on an issue in a public repository, so Proofkin checks
+who opened it, who last edited its body, who last renamed it, and who wrote and last edited each
+comment. Apps and deleted accounts don't count as people who can write. The rule is the same
+with a board, even for an item someone moved to Ready, and without one. Otherwise the draft is
+saved **unapproved**, and **Needs you** says *the drafted plan for #7 waits for your approval:
+it read text from mallory, who can't write to the repository*. Nothing starts until you approve
+it. Comments count although the drafter reads only the title and body.
+
+Right before such a draft starts, Proofkin reads the issue again. If it was edited, renamed or
+commented on since, the draft is discarded and a new one is written under the same rule. A plan
+you approved yourself starts as you approved it.
 
 With drafting **off**, an item without an approved plan waits for a person for as long as it
 takes. The run starts nothing by itself from it and goes on with the others.

@@ -21,6 +21,7 @@ use crate::plan::NamedIssue;
 use crate::plan::waits::Running;
 use crate::plan_draft::Ask;
 use crate::profile::Profile;
+use crate::pulls::reviews::Author;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig};
 
 struct Hands(AppState);
@@ -54,6 +55,19 @@ impl Boss for Hands {
 
     async fn board(&self, repo: &str) -> Result<Tracker> {
         tracker::open_repo(&self.0.profile_now(), repo, Slot::Main).await
+    }
+
+    async fn outsider(&self, config: &TrackerConfig, authors: &[Author]) -> Result<Option<String>> {
+        let creds = config
+            .credentials(&self.0.profile_now(), &crate::repo_account::Cli::gh())
+            .await?;
+        let mut checked = HashMap::new();
+        for author in authors {
+            if !author.can_write(&config.repo, &creds, &mut checked).await? {
+                return Ok(Some(author.login.clone()));
+            }
+        }
+        Ok(None)
     }
 
     async fn draft(&self, ask: Ask) -> Result<Option<ReadyPlan>> {

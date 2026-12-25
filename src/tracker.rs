@@ -143,6 +143,7 @@ mod record;
 mod run;
 mod settings;
 mod settling;
+mod source;
 mod suggest;
 mod superseding;
 #[cfg(test)]
