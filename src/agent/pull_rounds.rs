@@ -1972,7 +1972,7 @@ impl Inner {
                     drop(_slot);
                     let mut note = redact(&format!("{}: waiting for main's fix", retry.main.reason()));
                     note += &retry.comments.followed();
-                    retry.main.wait_for(failures);
+                    retry.main.wait_for(failed);
                     if let Err(error) = retry_transient(Repeat::IfUnsent, || {
                         pulls.comment(&share.name, &tip.id, &note)
                     })

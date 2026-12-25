@@ -747,8 +747,11 @@ ship after ok pr @alice:shop
   the update uses a round, even if the step has already spent both CI fixes or all its
   review rounds. With no CI fix left, the step remembers the comparison until the failed
   checks or their attempts change. If any failure is its own or it can't read a failed
-  check's log, it asks a person instead. If GitHub can't answer the comparison with
-  main, the step waits for GitHub and tries again.
+  check's log yet, it asks a person instead of waiting for the log, and tries the log again
+  on its next few looks. While a run on main's latest push goes on, main may yet fail the
+  same way, so it asks a person but compares again when main's CI changes. If GitHub's
+  connection fails during the comparison, the step waits for GitHub and tries again; on an
+  error that waiting doesn't fix, such as lost access, it asks a person.
   With a CI fix left, the model is told what to leave to main and to fix only the other
   failures. The round's `failing-tests` check leaves out main's tests too.
   The task is to fix the cause and change nothing else, never skipping or deleting a

@@ -15,9 +15,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::maintenance::KeptRound;
+use super::maintenance::{KeptRound, Stop};
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
+use crate::fix_main::MainCi;
 use crate::github::jobs::{HeadJobs, Job};
 use crate::github::{
     GithubCredentials, RAW_API, RawApi, Repeat, Repo, gh_program, retry_transient,
@@ -2280,12 +2281,55 @@ fn actions_logs(failures: &[(FailedCheck, CiLog)]) -> impl Iterator<Item = Optio
         .map(|(check, log)| check.on_actions().then_some(log.failure_log()))
 }
 
+/// What a failed job's log says went wrong, to compare with the same job on main.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CheckErrors {
+    /// The log's diagnostics, sorted.
+    own: Vec<String>,
+    /// The other jobs of its run it blames. Their logs say why they failed, not this one.
+    elsewhere: BTreeSet<String>,
+}
+
+impl CheckErrors {
+    fn is_empty(&self) -> bool {
+        self.own.is_empty() && self.elsewhere.is_empty()
+    }
+}
+
+/// The other job a line of a job's log is about, with how it ended, as an evidence gate that
+/// ran elsewhere or a workflow's `::error::a part of the tests (test-part) ended: failure`.
+fn other_job(text: &str) -> Option<(&str, &str)> {
+    if let Some(gate) = text.strip_prefix("GATE FAILED ") {
+        let (name, result) = gate.split_once("(it ran elsewhere: ")?;
+        return Some((name.trim(), result.trim_end_matches(')')));
+    }
+    let (what, result) = text.strip_prefix("##[error]")?.rsplit_once(" ended: ")?;
+    let name = what
+        .strip_suffix(')')
+        .and_then(|what| what.rsplit_once('('))
+        .map_or(what, |(_, name)| name);
+    Some((name.trim(), result.trim()))
+}
+
+/// Whether job `job` is the one a gate or an `ended:` line calls `name`: `fmt-clippy` runs the
+/// gate `clippy`, and `test (part 1)` is a part of `test-part`.
+fn runs_gate(job: &str, name: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let (job, name) = (words(job), words(name));
+    !name.is_empty() && job.windows(name.len()).any(|part| part == name)
+}
+
 /// The whole diagnostics in `log`, sorted, since cargo's targets finish in any order. Leaves out
 /// the runner's timestamps, cargo's progress, warnings and what rustc names anew in each build.
 /// An unknown line stays with the diagnostic before it: a difference must never look like main's.
-/// Empty when only an exit status or a summary says what failed, or when the log names a test,
-/// which must go through the test comparison, never this fallback.
-fn check_errors(log: &str) -> Vec<String> {
+/// Empty when only an exit status, a summary or unproven claims say what failed, or when the log
+/// names a test, which must go through the test comparison, never this fallback.
+fn check_errors(log: &str) -> CheckErrors {
     static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?:(?:Compiling|Checking|Downloaded|Fresh|Dirty) \S+ v\d",
@@ -2300,6 +2344,7 @@ fn check_errors(log: &str) -> Vec<String> {
         LazyLock::new(|| Regex::new(r"([-.])[0-9a-f]{16}\b").expect("valid regex"));
 
     let mut errors: Vec<String> = Vec::new();
+    let mut elsewhere = BTreeSet::new();
     // The indent of the open diagnostic's first line; its own lines can be indented further.
     let mut open = None;
     let mut diff = false;
@@ -2307,7 +2352,7 @@ fn check_errors(log: &str) -> Vec<String> {
     for line in log.lines() {
         let text = excerpt::own_text(line);
         if failed_test(&text).is_some() || tap_failure(&text) {
-            return Vec::new();
+            return CheckErrors::default();
         }
         if text.is_empty() {
             continue;
@@ -2321,15 +2366,21 @@ fn check_errors(log: &str) -> Vec<String> {
             || text.starts_with("Error:")
             || text.starts_with("##[error]");
         let starts_diff = !inside && text.starts_with("Diff in ");
+        let other = other_job(&text).filter(|_| !inside);
+        if let Some((name, "failure" | "cancelled")) = other {
+            elsewhere.insert(name.to_owned());
+        }
         specific |= starts_diff
-            || (gate && text.contains("(it ran elsewhere: failure)"))
             || (diagnostic
+                && other.is_none()
                 && !exit
                 && !text.starts_with("error: could not compile")
                 && !text.starts_with("error: aborting due to"));
 
         let heading = starts_diff || (diagnostic && !inside);
-        let alone = !diagnostic && !(diff && inside) && (gate || separate_failure(&text));
+        let unproven = !inside && text.starts_with("unproven ");
+        let alone =
+            !diagnostic && !(diff && inside) && (gate || unproven || separate_failure(&text));
         if !heading && !alone {
             if !inside && !diff && text.starts_with("warning") {
                 open = None;
@@ -2349,11 +2400,104 @@ fn check_errors(log: &str) -> Vec<String> {
             error.push_str(&text);
         }
     }
-    if !specific {
+    if !specific && elsewhere.is_empty() {
         errors.clear();
     }
     errors.sort_unstable();
-    errors
+    CheckErrors {
+        own: errors,
+        elsewhere,
+    }
+}
+
+/// Failed job `id`'s log, tried once, or none if GitHub has none now: its failed steps', which
+/// gh gives only once its run completed, else its own whole log. Fails only for what passes in
+/// a moment, for a later look to try again.
+async fn job_log_now(creds: &GithubCredentials, slug: &str, id: u64) -> Result<Option<CiLog>> {
+    let target = format!("{}/{slug}", creds.host);
+    match failed_job_log(creds, &target, id).await {
+        Ok(log) => return Ok(Some(log)),
+        Err(error) if Stop::of(&error).is_some() => return Err(error),
+        Err(_) => {}
+    }
+    Ok(match own_job_log(creds, slug, &id.to_string()).await {
+        JobLog::Read(log) => Some(CiLog::read(&log, "the failed job's own log", 1)),
+        JobLog::Missing | JobLog::Unavailable => None,
+    })
+}
+
+/// A failed job of the pull request's, to compare with the same job on main.
+struct ComparedJob {
+    /// Its place in the compared failures.
+    index: usize,
+    job: Job,
+    errors: CheckErrors,
+    /// The jobs it blames, each with its own errors: main must fail for those too.
+    blamed: Vec<(Job, Vec<String>)>,
+}
+
+impl ComparedJob {
+    /// Whether `main`, the failed jobs of one run on main, explains it.
+    fn matches(&self, main: &HashMap<Job, CheckErrors>) -> bool {
+        main.get(&self.job) == Some(&self.errors)
+            && self.blamed.iter().all(|(job, own)| {
+                main.get(job)
+                    .is_some_and(|errors| errors.elsewhere.is_empty() && errors.own == *own)
+            })
+    }
+}
+
+/// A check run's name in two: what its job was called through, if anything, and its job.
+fn called_through(name: &str) -> (Option<&str>, &str) {
+    name.rsplit_once(" / ")
+        .map_or((None, name), |(caller, job)| (Some(caller), job))
+}
+
+/// The jobs of failed `check`'s run that `names`, from its log, blame, each with its errors:
+/// none if one can't be told or read, or doesn't itself say why it failed.
+async fn blamed_jobs(
+    repo: &Repo,
+    creds: &GithubCredentials,
+    check: &FailedCheck,
+    names: &BTreeSet<String>,
+    failures: &[(FailedCheck, CiLog)],
+    job_of: impl Fn(&str) -> Job,
+) -> Result<Option<Vec<(Job, Vec<String>)>>> {
+    let mut blamed = Vec::new();
+    if names.is_empty() {
+        return Ok(Some(blamed));
+    }
+    let Some((run, own_id)) = check.job else {
+        return Ok(None);
+    };
+    let (caller, _) = called_through(&check.name);
+    let mut siblings = crate::fix_main::failed_run_jobs(creds, &repo.slug, run.get()).await?;
+    siblings.retain(|(id, name)| *id != own_id.get() && called_through(name).0 == caller);
+    let runs = |name: &str, gate: &String| runs_gate(called_through(name).1, gate);
+    if !names
+        .iter()
+        .all(|gate| siblings.iter().any(|(_, name)| runs(name, gate)))
+    {
+        return Ok(None);
+    }
+    siblings.retain(|(_, name)| names.iter().any(|gate| runs(name, gate)));
+    for (id, name) in &siblings {
+        let read = failures
+            .iter()
+            .find(|(check, _)| check.job.is_some_and(|(_, job)| job.get() == *id));
+        let errors = match read {
+            Some((_, log)) => check_errors(log.failure_log()),
+            None => match job_log_now(creds, &repo.slug, *id).await? {
+                Some(log) => check_errors(log.failure_log()),
+                None => return Ok(None),
+            },
+        };
+        if errors.own.is_empty() || !errors.elsewhere.is_empty() {
+            return Ok(None);
+        }
+        blamed.push((job_of(name), errors.own));
+    }
+    Ok(Some(blamed))
 }
 
 async fn run_workflow(creds: &GithubCredentials, slug: &str, run: u64) -> Result<String> {
@@ -2449,6 +2593,82 @@ pub(crate) struct MainFailures {
     other: BTreeSet<String>,
     unknown: bool,
     waiting: Vec<FailedCheck>,
+    /// Main's CI as compared, while a run on its latest push went on: main may yet fail the
+    /// same way.
+    pending: Option<MainCi>,
+}
+
+/// What a step whose CI fixes are spent keeps between its looks to compare its failed checks
+/// with main: their logs, until the comparison is settled.
+#[derive(Default)]
+pub(crate) struct StalledCi {
+    failures: Vec<(FailedCheck, CiLog)>,
+    /// The looks that found no log of a failed check.
+    looks: u32,
+    /// Main's CI as last compared with `failures`, while it was pending.
+    seen: Option<MainCi>,
+}
+
+/// What a look of a step whose CI fixes are spent found ([`StalledCi::compare`]).
+pub(crate) enum StalledLook {
+    Compared(MainFailures),
+    /// Nothing new to tell: a log is missing for now, or main's CI is as it was.
+    NotYet,
+    /// GitHub never gave the log of this check.
+    NoLog(String),
+}
+
+impl StalledCi {
+    /// Compares failed `checks` with main without waiting for a log: a later look tries again.
+    pub(crate) async fn compare(
+        &mut self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        checks: &[FailedCheck],
+    ) -> Result<StalledLook> {
+        let before = self.failures.len();
+        self.failures
+            .retain(|(read, _)| checks.iter().any(|check| read.same_attempt(check)));
+        if self.failures.len() != before {
+            self.seen = None;
+        }
+        for check in checks {
+            if self
+                .failures
+                .iter()
+                .any(|(read, _)| read.same_attempt(check))
+            {
+                continue;
+            }
+            let (run, job) = check.job.context("this check has no GitHub Actions run")?;
+            let mut log = job_log_now(creds, &repo.slug, job.get()).await?;
+            if log.is_none() {
+                self.looks += 1;
+                if self.looks < LOG_TRIES {
+                    return Ok(StalledLook::NotYet);
+                }
+                self.looks = 0;
+                let target = format!("{}/{}", creds.host, repo.slug);
+                let run = run.to_string();
+                let report = check.evidence_report(creds, &target, &run).await;
+                log = report.map(|text| CiLog::from_report(&text));
+            }
+            let Some(log) = log else {
+                return Ok(StalledLook::NoLog(check.name.clone()));
+            };
+            self.failures.push((check.clone(), log));
+            self.seen = None;
+        }
+        self.looks = 0;
+        let seen = self.seen.as_ref();
+        let read = MainFailures::read_since(repo, creds, closes, &self.failures, seen).await?;
+        let Some(main) = read else {
+            return Ok(StalledLook::NotYet);
+        };
+        self.seen.clone_from(&main.pending);
+        Ok(StalledLook::Compared(main))
+    }
 }
 
 impl MainFailures {
@@ -2464,6 +2684,19 @@ impl MainFailures {
         closes: &[String],
         failures: &[(FailedCheck, CiLog)],
     ) -> Result<Self> {
+        let main = Self::read_since(repo, creds, closes, failures, None).await?;
+        Ok(main.unwrap_or_default())
+    }
+
+    /// [`Self::read`], or none when main's CI is still as `seen`, which `failures` were compared
+    /// with before.
+    async fn read_since(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        failures: &[(FailedCheck, CiLog)],
+        seen: Option<&MainCi>,
+    ) -> Result<Option<Self>> {
         let named = actions_logs(failures).flatten().any(|log| {
             log.lines()
                 .any(|line| failed_test(&excerpt::own_text(line)).is_some())
@@ -2478,12 +2711,16 @@ impl MainFailures {
             }
         }
         if !named && errors.is_empty() {
-            return Ok(Self::default());
+            return Ok(Some(Self::default()));
         }
         let ci = retry_transient(Repeat::Safe, || {
             crate::fix_main::main_ci(creds, repo, closes)
         })
         .await?;
+        if seen == Some(&ci) {
+            return Ok(None);
+        }
+        let pending = ci.pending.then(|| ci.clone());
         let mut runs: BTreeMap<_, _> = ci
             .failed_runs
             .iter()
@@ -2504,7 +2741,7 @@ impl MainFailures {
             .collect();
         let known = Self::compare(actions_logs(failures), &open);
         if runs.is_empty() || known.all() {
-            return Ok(known);
+            return Ok(Some(Self { pending, ..known }));
         }
         let calls = if errors
             .iter()
@@ -2515,34 +2752,55 @@ impl MainFailures {
             Vec::new()
         };
         let mut paths = BTreeMap::new();
-        let mut jobs = HashMap::<Job, Vec<_>>::new();
-        for (index, run, reason) in errors {
+        let mut jobs = Vec::new();
+        for (index, run, errors) in errors {
             let path = match paths.entry(run) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(run_workflow(creds, &repo.slug, run).await?)
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             };
-            let job = Job::resolve(path, &failures[index].0.name, &calls);
-            jobs.entry(job).or_default().push((index, reason));
+            let job_of = |name: &str| Job::resolve(path, name, &calls);
+            let check = &failures[index].0;
+            let names = &errors.elsewhere;
+            if let Some(blamed) = blamed_jobs(repo, creds, check, names, failures, job_of).await? {
+                jobs.push(ComparedJob {
+                    index,
+                    job: job_of(&check.name),
+                    errors,
+                    blamed,
+                });
+            }
         }
-        let target = format!("{}/{}", creds.host, repo.slug);
         let mut matched = BTreeMap::new();
         for (run, source) in runs {
             let tests = named && ci.failed_runs.contains(&run);
+            if !tests && jobs.is_empty() {
+                continue;
+            }
             let path = if jobs.is_empty() {
                 None
             } else {
                 Some(run_workflow(creds, &repo.slug, run).await?)
             };
+            let mut main = HashMap::new();
             for (id, name) in crate::fix_main::failed_run_jobs(creds, &repo.slug, run).await? {
                 let same = path
                     .as_ref()
-                    .and_then(|path| jobs.get(&Job::resolve(path, &name, &calls)));
+                    .map(|path| Job::resolve(path, &name, &calls))
+                    .filter(|job| {
+                        jobs.iter().any(|compared| {
+                            let mut blamed = compared.blamed.iter();
+                            compared.job == *job || blamed.any(|(blamed, _)| blamed == job)
+                        })
+                    });
                 if !tests && same.is_none() {
                     continue;
                 }
-                let log = failed_job_log(creds, &target, id).await?;
+                // Main's job without a log explains nothing, but its other jobs still can.
+                let Some(log) = job_log_now(creds, &repo.slug, id).await? else {
+                    continue;
+                };
                 if tests {
                     let failed = log
                         .failure_log()
@@ -2552,14 +2810,12 @@ impl MainFailures {
                         .or_default()
                         .extend(failed);
                 }
-                if let Some(same) = same {
-                    let reason = check_errors(log.failure_log());
-                    for (index, pull) in same {
-                        if *pull == reason {
-                            matched.insert(*index, source);
-                        }
-                    }
+                if let Some(job) = same {
+                    main.insert(job, check_errors(log.failure_log()));
                 }
+            }
+            for compared in jobs.iter().filter(|compared| compared.matches(&main)) {
+                matched.insert(compared.index, source);
             }
         }
         let remaining = actions_logs(failures)
@@ -2570,7 +2826,8 @@ impl MainFailures {
             result.sources.insert(source);
             result.checks.insert(failures[i].0.name.clone());
         }
-        Ok(result)
+        result.pending = pending;
+        Ok(Some(result))
     }
 
     fn compare<'a>(
@@ -2608,8 +2865,13 @@ impl MainFailures {
         !self.is_empty() && self.other.is_empty() && !self.unknown
     }
 
-    pub(crate) fn wait_for(&mut self, failures: Vec<(FailedCheck, CiLog)>) {
-        self.waiting = failures.into_iter().map(|(check, _)| check).collect();
+    /// Whether a run on main's latest push went on as this was compared.
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn wait_for(&mut self, checks: Vec<FailedCheck>) {
+        self.waiting = checks;
     }
 
     pub(crate) fn waited_for(&self, checks: &[FailedCheck]) -> bool {
@@ -3091,7 +3353,7 @@ mod tests {
         let warning = "warning: unused import\n  --> src/a.rs:1:1\n\n";
         let explain = "For more information about this error, try `rustc --explain E0308`.\n";
         let main = check_errors(&format!("{closure}{progress}{borrow}{explain}"));
-        assert_eq!(main.len(), 2);
+        assert_eq!(main.own.len(), 2);
         assert_eq!(
             main,
             check_errors(&format!("{borrow}{explain}{warning}{closure}{progress}"))
@@ -3099,6 +3361,45 @@ mod tests {
         assert_ne!(main, check_errors(&format!("{closure}{borrow}{closure}")));
         let swapped = [error("redundant closure", 9), error("needless borrow", 7)].concat();
         assert_ne!(main, check_errors(&swapped));
+    }
+
+    #[test]
+    fn a_line_about_another_job_or_an_unproven_claim_never_says_why_a_check_failed() {
+        let exit = "##[error]Process completed with exit code 1.";
+        let gate = "  GATE FAILED            clippy (it ran elsewhere: failure)";
+        let ended = "##[error]a part of the tests (test-windows-part) ended: failure";
+        let read = check_errors(&format!("{gate}\n{ended}\n{exit}"));
+        let elsewhere: Vec<_> = read.elsewhere.iter().map(String::as_str).collect();
+        assert_eq!(elsewhere, ["clippy", "test-windows-part"]);
+        assert!(runs_gate("fmt-clippy", "clippy") && !runs_gate("test", "clippy"));
+        assert!(runs_gate("test-windows (part 2)", "test-windows-part"));
+        assert!(!runs_gate("test-windows", "test-windows-part"));
+
+        // Main fails the gate too, but with another error or none that its log tells.
+        let job = |name: &str| Job::resolve(".github/workflows/ci.yml", name, &[]);
+        let closure = "error: redundant closure";
+        let compared = ComparedJob {
+            index: 0,
+            job: job("test"),
+            errors: check_errors(gate),
+            blamed: vec![(job("fmt-clippy"), check_errors(closure).own)],
+        };
+        let main = |lint: &str| {
+            HashMap::from([
+                (job("test"), check_errors(gate)),
+                (job("fmt-clippy"), check_errors(lint)),
+            ])
+        };
+        assert!(compared.matches(&main(closure)));
+        assert!(!compared.matches(&main("error: needless borrow")));
+        assert!(!compared.matches(&main(exit)));
+
+        let unproven = "  unproven               PR-OWN  The claim";
+        assert!(check_errors(&format!("{unproven}\n{exit}")).is_empty());
+        assert_ne!(
+            check_errors(&format!("{closure}\n{unproven}")),
+            check_errors(&format!("{closure}\n"))
+        );
     }
 
     #[test]

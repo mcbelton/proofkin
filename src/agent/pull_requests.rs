@@ -22,13 +22,15 @@ use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, Waiting};
-use crate::pulls::ci::{CiRerun, FlakeRerun, MainFailures, SavedFlakes, same_attempts};
+use crate::pulls::ci::{
+    CiRerun, FlakeRerun, MainFailures, SavedFlakes, StalledCi, StalledLook, same_attempts,
+};
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewThread};
 use crate::pulls::{
-    CheckedWork, CiLog, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
+    CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
     PullRequestAsk, PullRequests, ReviewThreads,
 };
 use crate::shares::Share;
@@ -87,20 +89,24 @@ impl CiRetry {
 }
 
 /// A new attempt can wait for main even if the previous one needed a person. Don't
-/// carry over a completed fix's work or its permission to run a model.
+/// carry over a completed fix's work or its permission to run a model. While main's own CI
+/// goes on, a no isn't final: main may yet fail the same way, so a later look compares again.
 fn stalled_ci_wait(
     retry: &mut RetryRound,
     mut main: MainFailures,
-    failures: Vec<(FailedCheck, CiLog)>,
+    checks: &[FailedCheck],
 ) -> Option<String> {
     *retry = RetryRound::default();
-    retry.compared = failures.iter().map(|(check, _)| check.clone()).collect();
     if !main.all() {
         retry.end_main_wait(false);
+        if !main.pending() {
+            retry.compared = checks.to_vec();
+        }
         return None;
     }
+    retry.compared = checks.to_vec();
     let note = format!("{}: waiting for main's fix", main.reason());
-    main.wait_for(failures);
+    main.wait_for(checks.to_vec());
     retry.main = main;
     Some(crate::redact::redact(&note).0)
 }
@@ -1170,8 +1176,8 @@ impl Inner {
         let mut round_watch: Option<std::sync::Arc<tokio::sync::Mutex<MaintenanceRounds>>> = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
-        // Keep this head's logs only until GitHub answers the comparison with main.
-        let mut comparing = Vec::new();
+        // This head's logs, kept only until its comparison with main is settled.
+        let mut comparing = StalledCi::default();
         let mut last_wait = String::new();
         let mut ready_sent = None;
         // What it still needs approved (#1126), and what its card was last sent of it.
@@ -1411,7 +1417,7 @@ impl Inner {
                 .is_none_or(|(seen, _)| *seen != tip.commit)
             {
                 head_seen = Some((tip.commit.clone(), tokio::time::Instant::now()));
-                comparing.clear();
+                comparing = StalledCi::default();
                 if let Some(events) = &events {
                     events.set_head(Some(&tip.commit));
                 }
@@ -1904,7 +1910,7 @@ impl Inner {
                                 tip,
                                 now.base.as_deref(),
                                 closes,
-                                queued,
+                                &queued,
                                 &mut comparing,
                                 rounds.ci_retries.entry(head.clone()),
                                 &progress,
@@ -1915,7 +1921,7 @@ impl Inner {
                                     continue;
                                 }
                                 Ok(Ok(None)) => {}
-                                Ok(Err(error)) => {
+                                Ok(Err(error)) if Stop::of(&error).is_some() => {
                                     let note = crate::redact::redact(&format!(
                                         "waiting for GitHub: couldn't compare failed checks \
                                          with main: {error:#}"
@@ -1923,6 +1929,21 @@ impl Inner {
                                     .0;
                                     report(&mut last_wait, &note, Waiting::Github);
                                     continue;
+                                }
+                                // Waiting doesn't mend it, so these attempts need a person.
+                                Ok(Err(error)) => {
+                                    comparing = StalledCi::default();
+                                    let retry = rounds.ci_retries.entry(head.clone()).or_default();
+                                    retry.end_main_wait(false);
+                                    retry.compared = queued;
+                                    let note = crate::redact::redact(&format!(
+                                        "couldn't compare failed checks with main: {error:#}"
+                                    ))
+                                    .0;
+                                    if ci_note != note {
+                                        last_wait.clear();
+                                    }
+                                    report(&mut ci_note, &note, Waiting::Github);
                                 }
                                 Err(began) => {
                                     if began {
@@ -3004,7 +3025,8 @@ impl Inner {
         Ok((repo, creds))
     }
 
-    /// Start the same wait as a CI fix, but without taking a slot or asking for a round.
+    /// Start the same wait as a CI fix, but without taking a slot or asking for a round, or
+    /// waiting for a log: the step's look goes on, for pushes, merges and new threads.
     #[allow(clippy::too_many_arguments)]
     async fn compare_stalled_ci(
         &self,
@@ -3014,37 +3036,33 @@ impl Inner {
         tip: &PullHead,
         base: Option<&str>,
         closes: &[String],
-        checks: Vec<FailedCheck>,
-        failures: &mut Vec<(FailedCheck, CiLog)>,
+        checks: &[FailedCheck],
+        stalled: &mut StalledCi,
         entry: Entry<'_, String, RetryRound>,
         progress: &(dyn Fn(&str) + Sync),
     ) -> Result<Option<String>> {
         let (repo, creds) = self.ci_repository(pulls, id, share).await?;
         if base != Some(repo.branch.as_str()) {
-            failures.clear();
+            *stalled = StalledCi::default();
             return Ok(None);
         }
-        failures.retain(|(read, _)| checks.iter().any(|check| read.same_attempt(check)));
-        for check in &checks {
-            if failures.iter().any(|(read, _)| read.same_attempt(check)) {
-                continue;
+        let main = match stalled.compare(&repo, &creds, closes, checks).await? {
+            StalledLook::Compared(main) => main,
+            StalledLook::NotYet => return Ok(None),
+            StalledLook::NoLog(name) => {
+                *stalled = StalledCi::default();
+                let retry = entry.or_default();
+                retry.end_main_wait(false);
+                retry.compared = checks.to_vec();
+                let note = format!("couldn't read the log of `{name}`: GitHub didn't give it");
+                progress(&crate::redact::redact(&note).0);
+                return Ok(None);
             }
-            match pulls.ci_log(&share.name, check, progress).await {
-                Ok(log) => failures.push((check.clone(), log)),
-                Err(error) => {
-                    failures.clear();
-                    let retry = entry.or_default();
-                    retry.end_main_wait(false);
-                    retry.compared.clone_from(&checks);
-                    let note = format!("couldn't read the log of `{}`: {error:#}", check.name);
-                    progress(&crate::redact::redact(&note).0);
-                    return Ok(None);
-                }
-            }
+        };
+        if !main.pending() || main.all() {
+            *stalled = StalledCi::default();
         }
-        let main = MainFailures::read(&repo, &creds, closes, failures).await?;
-        let retry = entry.or_default();
-        let Some(mut note) = stalled_ci_wait(retry, main, std::mem::take(failures)) else {
+        let Some(mut note) = stalled_ci_wait(entry.or_default(), main, checks) else {
             return Ok(None);
         };
         if let Err(error) = retry_transient(Repeat::IfUnsent, || {
@@ -3739,12 +3757,12 @@ mod tests {
         let log = "TEST FAILED agents::shared";
         let main = MainFailures::from_issue(3604, "agents::shared", log);
         let retry = rounds.ci_retries.entry("head".into()).or_default();
-        let failures = vec![(check.clone(), CiLog::read(log, "job", 1))];
+        let checks = [check];
         assert_eq!(
-            stalled_ci_wait(retry, main, failures).as_deref(),
+            stalled_ci_wait(retry, main, &checks).as_deref(),
             Some("`agents::shared` fails on main too (#3604): waiting for main's fix")
         );
-        assert!(retry.main.waited_for(&[check]));
+        assert!(retry.main.waited_for(&checks));
         assert!(!retry.requested);
         assert!(rounds.can_fix_ci("head") && !rounds.has_ci_round("head"));
         assert!(!rounds.ci_needs_person("head"));
@@ -3760,8 +3778,7 @@ mod tests {
         let log = "TEST FAILED agents::shared\nTEST FAILED agents::own";
         let main = MainFailures::from_issue(3604, "agents::shared", log);
         let retry = rounds.ci_retries.entry("head".into()).or_default();
-        let failures = vec![(FailedCheck::named("test"), CiLog::read(log, "job", 1))];
-        assert!(stalled_ci_wait(retry, main, failures).is_none());
+        assert!(stalled_ci_wait(retry, main, &[FailedCheck::named("test")]).is_none());
         assert!(!rounds.can_fix_ci("head"));
         assert!(rounds.ci_needs_person("head") && rounds.can_ask_ci("head"));
     }

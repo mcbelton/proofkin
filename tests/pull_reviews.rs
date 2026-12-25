@@ -10639,6 +10639,169 @@ fn a_new_attempt_after_both_ci_fixes_waits_only_when_every_error_matches_mains_p
     );
 }
 
+/// CI's required check often only says which other job failed. That job's log tells whether
+/// main fails the same way.
+#[test]
+fn after_both_ci_fixes_a_check_that_blames_another_job_waits_only_if_main_fails_it_the_same() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_check_that_blames_another_job_waits_only_if_main_fails_it_the_same",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("test");
+            f.state["runs"] = json!([{
+                "id": 123, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "path": ".github/workflows/ci.yml", "head_sha": git(&f.clone, &["rev-parse", "main"]),
+                "status": "completed", "conclusion": "failure"
+            }]);
+            f.state["pushJobs"] = json!([
+                {"id": 812, "name": "fmt-clippy", "conclusion": "failure"},
+                {"id": 813, "name": "test", "conclusion": "failure"}
+            ]);
+            f.state["pullJobs"] = json!([
+                {"id": 713, "name": "test", "conclusion": "failure"},
+                {"id": 720, "name": "fmt-clippy", "conclusion": "failure"}
+            ]);
+            let gate = "  GATE FAILED            clippy (it ran elsewhere: failure)\n  \
+                        GATE FAILED            fmt-clippy (it ran elsewhere: failure)\n\
+                        ##[error]Process completed with exit code 1.";
+            let main = "error: redundant closure\n  --> src/lib.rs:7:3";
+            f.state["pushJobLogs"] = json!({ "812": main, "813": gate });
+            f.state["checkLogs"] = json!({
+                "713": gate, "720": "error: needless borrow\n  --> src/own.rs:2:1"
+            });
+            let run = f.start();
+            let (seen, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+
+            f.state["checks"] = json!([actions_check("test", 42, 715, true, Some("FAILURE"))]);
+            f.state["failedJob"] = json!("715");
+            f.state["pullJobs"] = json!([
+                {"id": 715, "name": "test", "conclusion": "failure"},
+                {"id": 721, "name": "fmt-clippy", "conclusion": "failure"}
+            ]);
+            f.state["checkLogs"] = json!({ "715": gate, "721": main });
+            f.save();
+            let (_, card) = f
+                .says_after(seen, "`test` fails on main too (push run 123)")
+                .await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            let progress = f.finish(run, false).await;
+            assert!(
+                !progress[..seen]
+                    .iter()
+                    .any(|p| p.text.contains("waiting for main's fix"))
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_both_ci_fixes_a_failure_main_shows_only_once_its_run_ends_waits_for_main_then() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_failure_main_shows_only_once_its_run_ends_waits_for_main_then",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("test");
+            f.state["jobLog"] = json!("TEST FAILED agents::shared");
+            f.state["pushJobLog"] = f.state["jobLog"].clone();
+            f.state["runs"] = json!([{
+                "id": 123, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "head_sha": git(&f.clone, &["rev-parse", "main"]), "status": "in_progress"
+            }]);
+            let run = f.start();
+            let (seen, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+            f.state["runs"][0]["status"] = json!("completed");
+            f.state["runs"][0]["conclusion"] = json!("failure");
+            f.save();
+            let why = "`agents::shared` fails on main too (push run 123): waiting for main's fix";
+            let (_, card) = f.says_after(seen, why).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.finish(run, false).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_both_ci_fixes_a_comparison_github_never_answers_asks_a_person() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_comparison_github_never_answers_asks_a_person",
+        async |gh| {
+            for lost_log in [true, false] {
+                let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+                spent_ci_fixes(&mut f);
+                f.fail_ci_named("fmt-clippy");
+                f.state["jobLog"] = json!("error: redundant closure");
+                f.state["runs"] = json!([{
+                    "id": 123, "workflow_id": 1, "event": "push", "head_branch": "main",
+                    "path": ".github/workflows/ci.yml",
+                    "head_sha": git(&f.clone, &["rev-parse", "main"]),
+                    "status": "completed", "conclusion": "failure"
+                }]);
+                f.state["pushJobs"] = json!([
+                    {"id": 812, "name": "fmt-clippy", "conclusion": "failure"}
+                ]);
+                if lost_log {
+                    f.state["pushJobLogs"] = json!({ "812": null });
+                } else {
+                    f.state["p0Refusal"] = json!("gh: Resource not accessible (HTTP 403)");
+                }
+                let run = f.start();
+                let (_, card) = f.says_after(0, "a person to fix CI").await;
+                assert_eq!(card.waiting, Some(Waiting::Person));
+                let op = if lost_log { "PushJobLog" } else { "OpenP0" };
+                assert_eq!(f.calls(op).len(), 1);
+                f.wait_polls(3).await;
+                assert_eq!(f.calls(op).len(), 1, "the verdict is kept");
+                let progress = f.finish(run, false).await;
+                assert!(
+                    !progress
+                        .iter()
+                        .any(|p| p.text.contains("waiting for GitHub: couldn't compare"))
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_step() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_step",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("test");
+            f.state["p0"] = json!([main_test_issue("agents::shared")]);
+            f.state["runs"] = json!([{"id": 123, "head_branch": "main", "status": "in_progress"}]);
+            f.state["runStatus"] = json!("in_progress");
+            f.state["jobLogs"] = json!([]);
+            let run = f.start();
+            let (seen, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            let shared = "TEST FAILED agents::shared";
+            // Each look's flake check and comparison read it in turn, until there is one.
+            f.state["ownJobLogs"] = json!(vec![shared; 40]);
+            f.save();
+            let why = "`agents::shared` fails on main too (#3604): waiting for main's fix";
+            f.says_after(seen, why).await;
+            f.finish(run, false).await;
+            assert!(f.calls("RunStatus").is_empty(), "it waited for the run");
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A step that waits for main's fix of its only failed test, whose third and last round, a
 /// review round, then declined its thread and pushed nothing.
 async fn waiting_for_main_with_its_rounds_used_up(gh: &Path) -> (Fixture, Run) {

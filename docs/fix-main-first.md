@@ -318,6 +318,9 @@ For a failed job that names no test, such as a lint or build check, the agent co
 the errors with the same job of the same workflow on that push or in a run linked by
 an open issue ([#3852](https://github.com/mcbelton/proofkin/issues/3852)). The whole
 messages must match, in any order. A matching job name or exit code alone doesn't count.
+If the log only says another job failed, as a job that sums up others does, that job must
+fail with the same errors in the same run on main too. A claim left unproven here but not
+on main is the pull request's own failure.
 
 If every failure matches, the card and a pull request comment name the
 issue or push run and say the step is waiting for main's fix. This works even after

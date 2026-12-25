@@ -651,7 +651,7 @@ pub(crate) async fn flaky_tests(
     Ok(tests)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MainCi {
     /// Issue number to the reported run and its list of failing tests, if any.
     pub(crate) issues: BTreeMap<u64, (u64, Vec<String>)>,
