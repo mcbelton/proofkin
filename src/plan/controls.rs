@@ -252,6 +252,10 @@ pub struct Paused {
     /// Manual releases, even if the same wait is added again later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_waits: Vec<crate::runs::ReleasedWait>,
+    /// Changes to its waits made by hand that aren't known to be in the audit log yet, in
+    /// order: kept in the same write as the change, so a restart records those left.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unaudited_waits: Vec<crate::audit::PlanWaitRecord>,
     /// The running plans and open pull requests that touch the files its steps name (#1094):
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -332,6 +336,7 @@ impl Paused {
             && self.met.is_empty()
             && self.not_overlaps.is_empty()
             && self.released_waits.is_empty()
+            && self.unaudited_waits.is_empty()
     }
 
     /// Whether its owner cleared a wait for what `on` waits for as not a real overlap
@@ -627,7 +632,17 @@ impl RunPauses {
     /// that make it wait (#2034) and what made the guesses that the plans change them (#2346);
     /// one that names no files takes those of the overlaps it settles, with their guesses.
     /// Waited for again, it is no longer one its owner cleared.
-    pub fn wait_for(&self, mut on: WaitOn) -> bool {
+    pub fn wait_for(&self, on: WaitOn) -> bool {
+        self.wait_for_audited(on, None)
+    }
+
+    /// [`Self::wait_for`], asked by hand: keeps `record` with the wait until it is audited (see
+    /// [`Self::wait_audited`]).
+    pub(crate) fn wait_for_audited(
+        &self,
+        mut on: WaitOn,
+        record: Option<&crate::audit::PlanWaitRecord>,
+    ) -> bool {
         self.change(|p| {
             let at = p.waits.iter().position(|w| w.wait == on.wait);
             if at.is_some() && !p.cleared(&on.wait) {
@@ -654,8 +669,17 @@ impl RunPauses {
                 Some(at) => p.waits[at] = on,
                 None => p.waits.push(on),
             }
+            p.unaudited_waits.extend(record.cloned());
             true
         })
+    }
+
+    /// Notes that `record`, kept with the change to the waits it is of, was audited.
+    pub(crate) fn wait_audited(&self, record: &crate::audit::PlanWaitRecord) {
+        self.change(|p| {
+            let at = p.unaudited_waits.iter().position(|kept| kept == record);
+            at.map(|at| p.unaudited_waits.remove(at)).is_some()
+        });
     }
 
     /// Lets the plan start without waiting any more; false if it didn't wait.
@@ -715,6 +739,7 @@ impl RunPauses {
                         ts_ms: record.ts_ms,
                     });
                 }
+                p.unaudited_waits.push(record.clone());
             }
             true
         })
@@ -1619,6 +1644,54 @@ mod tests {
         assert_eq!(releases[2].wait, pull);
         assert_eq!(releases[2].by, "you");
         assert_eq!(releases[2].ts_ms, 5678);
+    }
+
+    /// Each wait added or released by hand is kept in one write with its audit entry, which
+    /// stays until it is noted as audited: a restart in between can still record it.
+    #[test]
+    fn a_wait_change_is_kept_with_its_audit_entry_until_that_is_written() {
+        use crate::audit::{PlanActionFrom, PlanWaitAction, PlanWaitRecord};
+
+        let pauses = RunPauses::default();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let kept = writes.clone();
+        pauses.set_keep(move |paused| kept.lock().unwrap().push(paused.clone()));
+        let wait = Wait::parse("plan 3").unwrap();
+        let added = PlanWaitRecord {
+            ts_ms: 1,
+            plan_wait: PlanWaitAction::RunAfter,
+            plan: 7,
+            run: "run-1".into(),
+            by: "you".into(),
+            from: PlanActionFrom::WebUi,
+            waits: vec![wait.clone()],
+        };
+        let mut released = PlanWaitRecord {
+            ts_ms: 2,
+            plan_wait: PlanWaitAction::StartNow,
+            waits: Vec::new(),
+            ..added.clone()
+        };
+        assert!(pauses.wait_for_audited(WaitOn::new(wait.clone()), Some(&added)));
+        assert!(pauses.release_waits(None, Some(&mut released)));
+        assert_eq!(released.waits, [wait]);
+        pauses.wait_audited(&added);
+        pauses.wait_audited(&released);
+
+        let writes = writes.lock().unwrap();
+        let left: Vec<_> = writes.iter().map(|p| p.unaudited_waits.clone()).collect();
+        assert_eq!(
+            left,
+            [
+                vec![],
+                vec![added.clone()],
+                vec![added, released.clone()],
+                vec![released],
+                vec![],
+            ]
+        );
+        assert_eq!(writes[1].waits.len(), 1);
+        assert!(writes[2].waits.is_empty());
     }
 
     /// Issue #2346: Not a real overlap on a plan's wait for plan 7, which named src/x.rs, keeps

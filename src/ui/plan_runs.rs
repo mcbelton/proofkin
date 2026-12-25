@@ -352,6 +352,20 @@ pub(super) fn spawn_plan(
     let (saved, wait_for_save) = watch::channel(None);
     // It stays paused as it was before a restart (#1035).
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
+    // Its waits can be changed as soon as it is registered below, while its issues are still
+    // set up: a run already kept for a restart keeps those changes too, until run_plan_here
+    // takes over. One not kept yet doesn't go on after a restart, so it has none to keep.
+    {
+        let dir = shared.info.profile.runs_in_progress_dir();
+        let kept = Mutex::new(progress.clone());
+        pauses.set_keep(move |paused| {
+            let mut kept = kept.lock().unwrap();
+            if kept.paused != *paused && PlanProgress::path(&dir, kept.plan).is_file() {
+                kept.paused = paused.clone();
+                kept.save(&dir);
+            }
+        });
+    }
     // And its steps stay where they were moved (#1050).
     let moves = crate::plan::RunMoves::new(progress.moves.clone());
     // And its priority and order as its owner set them, and its steps' places in line (#1839).
@@ -1140,24 +1154,9 @@ async fn run_plan_here(
         running: Default::default(),
         ..progress
     }));
-    progress.lock().unwrap().save(&dir);
-    // A run that goes on after a restart shows again what happens next to its failed steps.
-    queued_resume::show_retries(&shared, &run_id);
-    // The step issues its tracking makes after the run started (GitHub's limit held them
-    // back) are kept for a restart as they are made, with those still to make (#1695): the
-    // run that goes on takes them up, and makes the others.
-    if let Some(t) = &tracking {
-        let (kept, dir) = (progress.clone(), dir.clone());
-        t.set_keep(move |tracked: &crate::tracker::TrackedRun| {
-            let mut kept = kept.lock().unwrap();
-            if kept.tracked.as_ref() != Some(tracked) {
-                kept.tracked = Some(tracked.clone());
-                kept.save(&dir);
-            }
-        });
-    }
     // Each pause and resume is kept with the run, shown on its steps' cards and told to
-    // its plan record (#1035), and to the session keeping watch (#1814).
+    // its plan record (#1035), and to the session keeping watch (#1814). This first keeps the
+    // run as it is now, with the changes made to its waits while its issues were set up.
     {
         let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
         let notice = tracking.as_ref().map(crate::tracker::Tracking::pauses);
@@ -1179,6 +1178,21 @@ async fn run_plan_here(
             }
         };
         pauses.set_keep(keep);
+    }
+    // A run that goes on after a restart shows again what happens next to its failed steps.
+    queued_resume::show_retries(&shared, &run_id);
+    // The step issues its tracking makes after the run started (GitHub's limit held them
+    // back) are kept for a restart as they are made, with those still to make (#1695): the
+    // run that goes on takes them up, and makes the others.
+    if let Some(t) = &tracking {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        t.set_keep(move |tracked: &crate::tracker::TrackedRun| {
+            let mut kept = kept.lock().unwrap();
+            if kept.tracked.as_ref() != Some(tracked) {
+                kept.tracked = Some(tracked.clone());
+                kept.save(&dir);
+            }
+        });
     }
     // Each move is kept with the run, and shown on its step's card (#1050).
     {
@@ -1774,7 +1788,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
     {
-        let Some(progress) = std::fs::read(&path)
+        let Some(mut progress) = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
         else {
@@ -1787,6 +1801,8 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
             );
             continue;
         };
+        // First, as a run that can't go on isn't kept any longer.
+        audit_waits_left(shared, &mut progress, &dir);
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());
         let schedule = progress.schedule.clone();

@@ -630,7 +630,9 @@ fix @alice:app verify=test Build the settings form on the new page
   for it as for a running plan, until that record says how plan N finished.
 - Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`, those
   cleared as not a real overlap in `paused.not_overlaps`, and all manual releases in
-  `paused.released_waits`). After a restart the plan still waits for its remaining waits.
+  `paused.released_waits`). A change made by hand is also kept in `paused.unaudited_waits`
+  until it is in the audit log: if the agent stops in between, its next start writes the entry.
+  After a restart the plan still waits for its remaining waits.
   **Start now** and **Start without waiting** still count as starting the plan, even if a
   pause kept its first step from starting. A run that resumes a stopped one doesn't wait again.
 
