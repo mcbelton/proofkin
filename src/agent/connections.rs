@@ -1410,6 +1410,26 @@ impl Inner {
         self.resend_with(peer, task_id, None);
     }
 
+    /// Says task `task_id`'s pull request step, whose asks are `asks`, read that its CI ran
+    /// rustc `version` with no CI fix left to say so (#3935): sent at once as
+    /// [`Self::report_head`] sends a head, as the step may have nothing else new to report.
+    pub(super) fn report_ci_rustc(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        asks: &PullAsks,
+        version: &str,
+    ) {
+        {
+            let mut kept = asks.ci_rustc.lock().unwrap();
+            if kept.as_deref() == Some(version) {
+                return;
+            }
+            *kept = Some(version.into());
+        }
+        self.resend_with(peer, task_id, None);
+    }
+
     /// Reports task `task_id`'s current attempt's activity log once more if it logged anything
     /// since its last progress (#2783), such as its model's last edits, which its live report
     /// holds back for a while: before its task ends, stopped or not.
@@ -1479,6 +1499,10 @@ impl Inner {
                 // And its pull request's head, as of its last poll, never an older one's.
                 if let Some(head) = asks.head.lock().unwrap().clone() {
                     progress.head = Some(head);
+                }
+                // Its log is still its latest round's, which can name an older release.
+                if let Some(version) = asks.ci_rustc.lock().unwrap().clone() {
+                    progress.ci_rustc = Some(version);
                 }
                 // A round merging its base branch in says so all along (#1943).
                 progress.merging |= asks.merging.load(Ordering::SeqCst);

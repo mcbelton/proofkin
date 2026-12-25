@@ -395,11 +395,8 @@ impl Delegation {
         let mut repo = run.as_ref().and_then(|(_, _, _, work)| work.repo.clone());
         let mut last_rustc = None;
         let mut observe_ci = |progress: &Progress| {
-            let Some(rustc) = progress
-                .log
-                .as_ref()
-                .and_then(|log| log.ci_rustc.as_deref())
-            else {
+            let logged = || progress.log.as_ref()?.ci_rustc.as_deref();
+            let Some(rustc) = progress.ci_rustc.as_deref().or_else(logged) else {
                 return;
             };
             if last_rustc.as_deref() == Some(rustc) || !crate::toolchain::release(rustc) {

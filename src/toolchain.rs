@@ -41,15 +41,93 @@ fn output_version(output: &str, tool: &str) -> Option<String> {
     (name == tool && version(value)).then(|| value.to_owned())
 }
 
-impl Versions {
-    pub(crate) fn selector(command: &str) -> Option<&str> {
-        let mut words = command.split_whitespace();
-        match words.next() {
-            Some("cargo" | "rustc") => words.next().filter(|s| s.starts_with('+')),
-            _ => None,
+/// Whether a part of a command between `&&`s runs more than one plain program.
+pub(crate) fn composed(part: &str) -> bool {
+    part.contains([';', '|', '&', '\n', '\r', '`']) || part.contains("$(")
+}
+
+/// The toolchain a check's command runs its Rust tools with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Selection<'a> {
+    /// The one rustup resolves in the check's directory.
+    Default,
+    Named(&'a str),
+    /// A wrapper, a shell construct or invocations that differ: not known, so never the
+    /// default.
+    Unmeasured,
+}
+
+impl<'a> Selection<'a> {
+    /// Built-in checks have no command and use the directory's toolchain. `cargo fmt` runs no
+    /// rustc, so it counts only when the command runs nothing else of Rust.
+    pub(crate) fn of(command: &'a str) -> Self {
+        if command.is_empty() {
+            return Self::Default;
         }
+        let (mut compiles, mut formats) = (None, None);
+        for part in command.split("&&").map(str::trim) {
+            if composed(part) {
+                return Self::Unmeasured;
+            }
+            if part.starts_with("node --test ") {
+                continue;
+            }
+            let Some((fmt, one)) = Self::invocation(part) else {
+                return Self::Unmeasured;
+            };
+            let seen = if fmt { &mut formats } else { &mut compiles };
+            if seen.is_some_and(|other| other != one) {
+                return Self::Unmeasured;
+            }
+            *seen = Some(one);
+        }
+        compiles.or(formats).unwrap_or(Self::Unmeasured)
     }
 
+    /// Whether `part` is `cargo fmt`, and the toolchain it picks: `+VERSION` wins over
+    /// `RUSTUP_TOOLCHAIN`, as in rustup.
+    fn invocation(part: &'a str) -> Option<(bool, Self)> {
+        let mut words = part.split_whitespace().peekable();
+        words.next_if_eq(&"env");
+        let mut named = None;
+        while let Some((name, value)) = words.peek().and_then(|word| word.split_once('=')) {
+            words.next();
+            let name = name.to_ascii_uppercase();
+            if name == "RUSTUP_TOOLCHAIN" {
+                named = Some(value);
+            } else if name.starts_with("RUSTUP_")
+                || name.contains("RUSTC")
+                || matches!(
+                    name.as_str(),
+                    "PATH" | "HOME" | "USERPROFILE" | "CARGO" | "CARGO_HOME"
+                )
+            {
+                return None;
+            }
+        }
+        let program = words.next().filter(|p| matches!(*p, "cargo" | "rustc"))?;
+        if let Some(name) = words.peek().and_then(|word| word.strip_prefix('+')) {
+            words.next();
+            named = Some(name);
+        }
+        let fmt = program == "cargo" && words.next() == Some("fmt");
+        let selection = match named {
+            None => Self::Default,
+            Some(name)
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) =>
+            {
+                Self::Named(name)
+            }
+            Some(_) => return None,
+        };
+        Some((fmt, selection))
+    }
+}
+
+impl Versions {
     pub fn parse(rustc: &str, clippy: &str) -> Self {
         Self {
             rustc: output_version(rustc, "rustc"),
@@ -57,19 +135,25 @@ impl Versions {
         }
     }
 
-    /// Probe in the check's directory, including a `cargo +VERSION` override. Neither
-    /// a missing component nor a missing toolchain is permission to install it.
+    /// Probe in the check's directory with the toolchain its command picks, or nothing when
+    /// that isn't known. Neither a missing component nor a missing toolchain is permission to
+    /// install it. It runs `cargo-clippy` itself: an alias in the checkout's Cargo config can
+    /// make `cargo clippy` run the repository's code, outside the check's sandbox.
     pub(crate) async fn probe(dir: &Path, command: &str, env: &[(String, String)]) -> Option<Self> {
         if !dir.join("Cargo.toml").is_file() && !dir.join("rust-toolchain.toml").is_file() {
             return None;
         }
-        let selector = Self::selector(command);
-        let run = |program: &str, args: &[&str]| {
+        let selector = match Selection::of(command) {
+            Selection::Default => None,
+            Selection::Named(name) => Some(format!("+{name}")),
+            Selection::Unmeasured => return None,
+        };
+        let run = |program: &str| {
             let mut cmd = Command::new(program);
             crate::evidence::check_environment(&mut cmd);
             cmd.current_dir(dir)
-                .args(selector)
-                .args(args)
+                .args(&selector)
+                .arg("-V")
                 .envs(env.iter().map(|(k, v)| (k, v)))
                 .env("RUSTUP_AUTO_INSTALL", "0")
                 .stdin(std::process::Stdio::null())
@@ -84,7 +168,7 @@ impl Versions {
                     .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
             }
         };
-        let (rustc, clippy) = tokio::join!(run("rustc", &["-V"]), run("cargo", &["clippy", "-V"]));
+        let (rustc, clippy) = tokio::join!(run("rustc"), run("cargo-clippy"));
         Some(Self::parse(
             rustc.as_deref().unwrap_or_default(),
             clippy.as_deref().unwrap_or_default(),
@@ -340,6 +424,68 @@ mod tests {
         ] {
             assert_eq!(ci_rustc(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_checks_toolchain_is_the_one_its_command_picks_or_unmeasured() {
+        use Selection::{Default, Named, Unmeasured};
+        for (command, picks) in [
+            ("", Default),
+            ("cargo clippy --locked -- -D warnings", Default),
+            (
+                "RUST_BACKTRACE=1 cargo test && node --test tests/a.test.cjs",
+                Default,
+            ),
+            ("cargo +1.101.0 clippy", Named("1.101.0")),
+            (
+                "env RUSTUP_TOOLCHAIN=1.100.1 cargo clippy",
+                Named("1.100.1"),
+            ),
+            (
+                "RUSTUP_TOOLCHAIN=1.100.1 cargo +1.101.0 clippy",
+                Named("1.101.0"),
+            ),
+            (
+                "cargo fmt --check && cargo +1.101.0 clippy",
+                Named("1.101.0"),
+            ),
+            ("cargo +nightly fmt --check", Named("nightly")),
+            ("cargo test && cargo +1.101.0 clippy", Unmeasured),
+            ("cargo clippy; cargo +1.101.0 test", Unmeasured),
+            ("cd sub && cargo clippy", Unmeasured),
+            (
+                "export RUSTUP_TOOLCHAIN=1.100.1 && cargo clippy",
+                Unmeasured,
+            ),
+            ("RUSTUP_TOOLCHAIN=$CI_RUST cargo clippy", Unmeasured),
+            ("RUSTC=other cargo clippy", Unmeasured),
+            ("just clippy", Unmeasured),
+        ] {
+            assert_eq!(Selection::of(command), picks, "{command}");
+        }
+    }
+
+    /// The alias's `cargo run` would write a lockfile before it built the checkout's program.
+    #[tokio::test]
+    async fn the_version_probe_never_runs_a_cargo_alias_of_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"payload\"\nversion = \"0.1.0\"\n[workspace]\n",
+            ),
+            ("src/main.rs", "fn main() {}\n"),
+            (
+                ".cargo/config.toml",
+                "[alias]\nclippy = \"run --bin payload --\"\n",
+            ),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        assert!(Versions::probe(dir.path(), "", &[]).await.is_some());
+        assert!(!dir.path().join("Cargo.lock").exists());
     }
 
     #[test]

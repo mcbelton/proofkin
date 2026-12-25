@@ -1941,7 +1941,11 @@ impl Inner {
                                 let (repo, creds) = self.ci_repository(pulls, id, share).await?;
                                 flakes.rerun_unasked(&repo, &creds, closes, &queued).await
                             };
-                            match unless_paused(&mut paused, work).await {
+                            let looked = unless_paused(&mut paused, work).await;
+                            if let Some(version) = flakes.ci_rustc.as_deref() {
+                                self.report_ci_rustc(id, task_id, &asks, version);
+                            }
+                            match looked {
                                 Ok(Ok(found)) => {
                                     ci_note.clear();
                                     rerun = found;

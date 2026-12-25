@@ -352,8 +352,9 @@ folder compares the two toolchains and says so:
   toolchain step such as `dtolnay/rust-toolchain`. Only text shaped like a release (`1.101.0`)
   counts: the log's other text never stands in for the version, and a log that names no release
   leaves the round without one. The boss keeps the last release it read for each repository,
+  also when the pull request has no CI fix left,
   to compare the Peers list and `proofkin doctor` with ([below](#a-worker-behind-ci)).
-- **It compares it with the worker's** `rustc -V` and `cargo clippy -V` in the round's
+- **It compares it with the worker's** `rustc -V` and `cargo-clippy -V` in the round's
     checkout, which each Rust check records in its signed result
     ([evidence](evidence-driven-development.md)).
 - **When they differ, the round's progress and its prompt say so**, for example: *CI ran rustc
@@ -364,14 +365,19 @@ What the round does next depends on a setting of the worker's owner, **off by de
 ([install CI's Rust](#letting-a-ci-fix-install-cis-rust)):
 
 - **Setting on:** the round installs CI's release on that worker (for Clippy, `rustup
-  toolchain install 1.101.0 --component clippy`) and runs the failing Rust check with it
-  (`cargo +1.101.0 clippy …`). The check
+  toolchain install 1.101.0 --component clippy`, and `--component rustfmt` when the check also
+  runs `cargo fmt`) and runs the failing Rust check with it
+  (`cargo +1.101.0 clippy …`). For a Clippy job, that is the folder's check named `clippy`, or
+  one whose command runs Clippy. The check
   passes or fails with CI's lints.
 - **Setting off:** the round doesn't run rustup. It leaves that check to CI and never
-  claims it passed. The same applies when it can't verify the worker's version (including
-  a check's `cargo +…` override), or when an allowed install fails.
+  claims it passed. The same applies when an allowed install fails, or when it can't verify
+  the worker's version: a `cargo +…` or `RUSTUP_TOOLCHAIN=…` toolchain that isn't installed, or
+  a command whose toolchain Proofkin can't tell, such as a wrapper script, a pipeline or
+  invocations that pick different ones.
 
-The comparison reads only `rustc -V`, `cargo clippy -V` and the log. A worker without Rust,
+The comparison reads only `rustc -V`, `cargo-clippy -V` and the log. It never runs `cargo
+clippy -V`, which a Cargo alias in the checkout could replace. A worker without Rust,
 or a folder that isn't a Rust folder, gets none of this.
 
 ### Letting a CI fix install CI's Rust

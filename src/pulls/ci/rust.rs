@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use super::{CiLog, FailedCheck};
 use crate::evidence::{CheckOptions, Evidence, run_check_live};
+use crate::setup::command_cargo_use;
 use crate::shares::Share;
-use crate::toolchain::{Versions, behind, release, version};
+use crate::toolchain::{Selection, Versions, behind, composed, release, version};
 use crate::worktree::conflicts_named;
 
 #[derive(Default)]
@@ -36,12 +37,15 @@ pub(crate) fn clippy_job(check: &FailedCheck, log: &CiLog) -> bool {
         || log.text.contains("clippy::")
 }
 
+/// Whether the folder's check `name` runs Clippy, whatever it is called.
+pub(crate) fn runs_clippy(name: &str, command: &str) -> bool {
+    name == "clippy" || command.split_whitespace().any(|word| word == "clippy")
+}
+
 fn matches_job(name: &str, command: &str, check: &FailedCheck, log: &CiLog) -> bool {
     let job = check.name.rsplit(" / ").next().unwrap_or_default();
     let cargo = command.split_whitespace().any(|word| word == "cargo");
-    if (name == "clippy" || command.split_whitespace().any(|word| word == "clippy"))
-        && clippy_job(check, log)
-    {
+    if runs_clippy(name, command) && clippy_job(check, log) {
         return true;
     }
     cargo && (name == job || name == check.name)
@@ -54,7 +58,7 @@ fn selected(command: &str, ci: &str) -> Option<String> {
     }
     let mut parts = Vec::new();
     for part in command.split("&&").map(str::trim) {
-        if part.contains([';', '|', '&', '\n', '\r', '`']) || part.contains("$(") {
+        if composed(part) {
             return None;
         }
         if part.starts_with("node --test ") {
@@ -74,10 +78,14 @@ fn selected(command: &str, ci: &str) -> Option<String> {
     Some(parts.join(" && "))
 }
 
-async fn install(dir: &Path, ci: &str, clippy: bool, timeout: Duration) -> bool {
-    // A worker's minimal rustup profile doesn't include Clippy.
-    let component = if clippy { " --component clippy" } else { "" };
-    let command = format!("rustup toolchain install {ci}{component}");
+async fn install(dir: &Path, ci: &str, clippy: bool, rustfmt: bool, timeout: Duration) -> bool {
+    // A worker's minimal rustup profile includes neither component.
+    let mut command = format!("rustup toolchain install {ci}");
+    for (needed, component) in [(clippy, "clippy"), (rustfmt, "rustfmt")] {
+        if needed {
+            command += &format!(" --component {component}");
+        }
+    }
     let options = CheckOptions {
         program: Some(command.split_whitespace().map(str::to_owned).collect()),
         ..CheckOptions::default()
@@ -109,24 +117,26 @@ impl RustChecks {
         let mut installed = BTreeMap::new();
         let mut notes = Vec::new();
         let mut compared = BTreeSet::new();
-        for &(name, command) in checks {
-            let Some(command) = command else { continue };
-            let targets: BTreeSet<_> = jobs
-                .iter()
+        let targeted = |name: &str, command: &str| -> BTreeSet<&str> {
+            jobs.iter()
                 .filter(|(check, log, _)| {
                     matches_job(name, command, check, log)
                         || (command.starts_with("cargo test ") && named_tests(name, log))
                 })
                 .map(|&(_, _, ci)| ci)
-                .collect();
+                .collect()
+        };
+        for &(name, command) in checks {
+            let Some(command) = command else { continue };
+            let targets = targeted(name, command);
             let Some(&ci) = targets.first() else { continue };
             // A folder check can already select a different release from the worktree.
-            let local = if Versions::selector(command).is_some() {
-                Box::pin(Versions::probe(dir, command, &[]))
+            let local = match Selection::of(command) {
+                Selection::Default => worker.map(str::to_owned),
+                Selection::Named(_) => Box::pin(Versions::probe(dir, command, &[]))
                     .await
-                    .and_then(|tools| tools.rustc)
-            } else {
-                worker.map(str::to_owned)
+                    .and_then(|tools| tools.rustc),
+                Selection::Unmeasured => None,
             };
             for target in &targets {
                 compared.insert(*target);
@@ -153,10 +163,21 @@ impl RustChecks {
                 let ok = match installed.get(ci) {
                     Some(ok) => *ok,
                     None => {
-                        let clippy = jobs
+                        // Installed once, with what every check that runs with it needs.
+                        let mut clippy = jobs
                             .iter()
                             .any(|(check, log, target)| *target == ci && clippy_job(check, log));
-                        let ok = install(dir, ci, clippy, timeout).await;
+                        let mut rustfmt = false;
+                        for &(name, command) in checks {
+                            if let Some(command) = command
+                                && targeted(name, command).contains(ci)
+                            {
+                                let uses = command_cargo_use(command);
+                                clippy |= uses.clippy;
+                                rustfmt |= uses.rustfmt;
+                            }
+                        }
+                        let ok = install(dir, ci, clippy, rustfmt, timeout).await;
                         installed.insert(ci, ok);
                         if !ok {
                             notes.push(format!("couldn't install rustc {ci}"));

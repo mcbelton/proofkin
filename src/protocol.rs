@@ -2018,6 +2018,11 @@ pub struct Progress {
     /// whose text a requester that doesn't keep logs shows or counts once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_only: bool,
+    /// For a pull request step: the rustc release its CI last reported (#3935), also when no
+    /// CI fix was left to read it in a round. Older agents say it in `log` only. Boxed, as
+    /// `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rustc: Option<Box<str>>,
 }
 
 /// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner

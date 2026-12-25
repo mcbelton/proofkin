@@ -17,7 +17,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
-use crate::pulls::ci::rust::{RustChecks, clippy_job};
+use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
     CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, NoCiChange, Rerun,
     nextest_failed,
@@ -34,6 +34,7 @@ use crate::pulls::{
 };
 use crate::shares::{Share, effective_access};
 use crate::step_activity::EventKind;
+use crate::toolchain::Selection;
 use crate::worktree::{BaseMerge, PendingMerge, Worktree, conflicts_named, markers_named};
 
 #[derive(Clone, Copy)]
@@ -3874,6 +3875,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }),
             _ => None,
         };
+        if let Some(version) = ci_rustc
+            && let Some(asks) = self.pull_asks(id, task_id)
+        {
+            *asks.ci_rustc.lock().unwrap() = Some(version.into());
+        }
         let worker_rustc = if ci_rustc.is_some() {
             let probe = crate::toolchain::Versions::probe(&wt.path, "cargo", &[]);
             match Box::pin(probe).await {
@@ -3914,20 +3920,28 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             _ => (share.ci_checks.clone(), None),
         };
         let (mut names, left_to_ci) = pull_round_checks(signed, share, access, &failed_names, &ci);
-        // A combined job like `CI / fmt-clippy` needn't have a namesake folder check.
+        // A combined job like `CI / fmt-clippy` needn't have a namesake folder check, and the
+        // folder's own can have another name than `clippy`.
+        let lint = share.checks.get_key_value("clippy").or_else(|| {
+            let lints = || share.checks.iter().filter(|(n, c)| runs_clippy(n, c));
+            if lints().any(|(name, _)| names.contains(name)) {
+                return None;
+            }
+            lints().find(|(name, _)| !ci.contains(name))
+        });
         if let PullTask::Ci(failures, ..) = work
             && access >= Access::Full
-            && let Some(command) = share.checks.get("clippy")
-            && !names.iter().chain(&ci).any(|n| n == "clippy")
+            && let Some((name, command)) = lint
+            && !names.iter().chain(&ci).any(|n| n == name)
             && failures.iter().any(|(check, log)| {
                 log.rustc.as_deref().is_some_and(|ci| {
                     crate::toolchain::release(ci)
                         && (worker_rustc.as_deref() != Some(ci)
-                            || crate::toolchain::Versions::selector(command).is_some())
+                            || Selection::of(command) != Selection::Default)
                 }) && clippy_job(check, log)
             })
         {
-            names.push("clippy".to_owned());
+            names.push(name.clone());
         }
         // A fix of the claims runs check changed and the claims gate, and leaves the rest to CI.
         let (names, left_to_ci, why_left) = match &claims_fix {
@@ -7603,22 +7617,77 @@ mod tests {
             CiLog::read("rustc 1.101.0", "job", 1),
         )];
         let name = "clippy".to_owned();
-        let command = "cargo +other clippy".to_owned();
         // No Rust checkout or tools: the override can't be measured, even though
         // the worker's default happens to match CI.
-        let (rust, commands) = RustChecks::prepare(
-            &failures,
-            &[(&name, Some(&command))],
-            dir.path(),
-            Some("1.101.0"),
-            || false,
-            CHECK_TIMEOUT,
-            |_, _| false,
-        )
-        .await;
-        assert_eq!(rust.left, ["clippy"]);
-        assert!(rust.note.contains("couldn't verify"), "{}", rust.note);
-        assert!(commands.is_empty());
+        for command in [
+            "cargo +other clippy",
+            "env RUSTUP_TOOLCHAIN=other cargo clippy",
+            "cargo fmt --check && cargo +other clippy",
+            "cd sub && cargo clippy",
+        ] {
+            let (rust, commands) = RustChecks::prepare(
+                &failures,
+                &[(&name, Some(&command.to_owned()))],
+                dir.path(),
+                Some("1.101.0"),
+                || false,
+                CHECK_TIMEOUT,
+                |_, _| false,
+            )
+            .await;
+            assert_eq!(rust.left, ["clippy"], "{command}");
+            assert!(rust.note.contains("couldn't verify"), "{}", rust.note);
+            assert!(commands.is_empty());
+        }
+    }
+
+    /// No check is called `clippy`, and the step's signed work didn't run the one that is it.
+    #[tokio::test]
+    async fn an_opted_in_ci_fix_finds_the_folders_clippy_by_command_and_installs_what_it_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(home.path(), "w1").unwrap();
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        profile.set_install_ci_rust(true).unwrap();
+        let model = Staller::new(0, true, None);
+        let mut fx = TimingOut::with_settings(model, None, Some(profile)).await;
+        let lint = "cargo fmt --check && cargo clippy --locked";
+        fx.share.checks.insert("lint".to_owned(), lint.to_owned());
+        fx.signed.signer_id = fx.agent.id().to_string();
+        fx.signed.checks[0].toolchain = Some(crate::toolchain::Versions::parse(
+            "rustc 1.100.1 (abc)",
+            "clippy 0.1.100 (abc)",
+        ));
+        fx.failures = [(
+            FailedCheck::named("CI / fmt-clippy"),
+            CiLog::read("rustc 1.101.0\nerror: new lint", "the failed job's log", 1),
+        )];
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let fake = move |name: &str, command: &str, _: &crate::evidence::CheckOptions| {
+            log.lock().unwrap().push(command.to_owned());
+            passed_check(name, command)
+        };
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        crate::evidence::FAKE_CHECK
+            .scope(Box::new(fake), fx.run(&wt, &mut retry, carried))
+            .await
+            .unwrap();
+        let rust: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| !command.starts_with("git "))
+            .cloned()
+            .collect();
+        assert_eq!(
+            rust,
+            [
+                "rustup toolchain install 1.101.0 --component clippy --component rustfmt",
+                "cargo +1.101.0 fmt --check && cargo +1.101.0 clippy --locked",
+            ]
+        );
+        fx.agent.shutdown().await;
     }
 
     #[tokio::test]

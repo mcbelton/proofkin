@@ -956,7 +956,7 @@ ship after ok pr @alice:shop
   By default the round leaves that check to CI, not marked as passed. The worker's owner
   can allow `proofkin machine install-ci-rust on --profile P`: the round then runs
   `rustup toolchain install 1.101.0 --component clippy` for a Clippy job that reported
-  rustc 1.101.0 and runs the
+  rustc 1.101.0 (with `--component rustfmt` too when the check runs `cargo fmt`) and runs the
   folder's check as `cargo +1.101.0 clippy` with its usual flags. If installation fails,
   CI verifies the check instead. Use `off` to revoke permission.
 - **CI fixes that CI checks faster** (issue #1188): when the pull request's CI ran the

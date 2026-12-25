@@ -820,10 +820,10 @@ pub(crate) fn version_parts(version: &str) -> Option<[u64; 3]> {
 
 /// What a folder's checks run of the Rust toolchain.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct CargoUse {
+pub(crate) struct CargoUse {
     cargo: bool,
-    clippy: bool,
-    rustfmt: bool,
+    pub(crate) clippy: bool,
+    pub(crate) rustfmt: bool,
 }
 
 /// Reads each check's command word by word (`cargo fmt --check && cargo clippy` runs both).
@@ -840,7 +840,7 @@ fn cargo_use(checks: &BTreeMap<String, String>) -> CargoUse {
 }
 
 /// What one check's command runs of the Rust toolchain.
-fn command_cargo_use(command: &str) -> CargoUse {
+pub(crate) fn command_cargo_use(command: &str) -> CargoUse {
     let mut uses = CargoUse::default();
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))

@@ -11985,6 +11985,49 @@ fn a_ci_fix_reports_the_setup_steps_rustc_and_the_boss_keeps_it_for_that_repo() 
 }
 
 #[test]
+fn a_head_with_no_ci_fix_left_still_tells_the_boss_the_rustc_its_ci_ran() {
+    with_fake_gh(
+        "a_head_with_no_ci_fix_left_still_tells_the_boss_the_rustc_its_ci_ran",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            let boss = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            let kept = || {
+                let history = proofkin::toolchain::CiHistory::load(&boss).unwrap();
+                history.get("github.com", "acme/app").map(str::to_owned)
+            };
+            proofkin::toolchain::CiHistory::remember(&boss, "github.com", "acme/app", "1.100.1")
+                .unwrap();
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("test");
+            f.state["runStatus"] = json!("in_progress");
+            f.state["jobLogs"] = json!([]);
+            f.save();
+            let origin = proofkin::protocol::Origin {
+                run: Some("run".into()),
+                step: Some("ship".into()),
+                ..Default::default()
+            };
+            let run = f.send_from(f.pull_task(), Some(origin));
+            f.says_after(0, "a person to fix CI").await;
+            assert_eq!(kept().as_deref(), Some("1.100.1"));
+            // The step already waits for a person, so what it says doesn't change.
+            let log = "rustc 1.101.0\nTEST FAILED agents::other";
+            f.state["ownJobLogs"] = json!(vec![log; 40]);
+            f.save();
+            wait_for("the boss to keep CI's release", || {
+                kept().as_deref() == Some("1.101.0")
+            })
+            .await;
+            f.finish(run, false).await;
+            assert_eq!(kept().as_deref(), Some("1.101.0"));
+            assert!(f.reviewer.ci_prompts.lock().unwrap().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes() {
     with_fake_gh(
         "a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes",
