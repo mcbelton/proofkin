@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-AUDIT-RESTART-3610",
+      "area": "plans",
+      "claim": "A wait added or released by hand is kept with its audit entry in one write, so a restart audits a change the agent stopped before auditing, in order and once. A release made while a run kept for a restart is still being set up is kept too, and is in the saved run. Run after it checks the plan it names without holding the lock that plans' starts need.",
+      "tests": [
+        "lib::plan::controls::a_wait_change_is_kept_with_its_audit_entry_until_that_is_written",
+        "lib::ui::plan_controls::wait_changes_around_a_restart_are_kept_and_audited_once_in_order"
+      ]
+    }
+  ]
+}

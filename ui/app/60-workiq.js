@@ -1891,7 +1891,12 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.conversation_text ?? `Chat conversation ${e.id} ${e.conversation}` }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
-  // Not a task: its owner changed a plan's priority (#1839).
+  // Not a task: a manual change to a plan's waits or priority.
+  if (e.plan_wait) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.plan_wait_text }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   if (e.plan_priority) {
     return el("li", { class: "audit-item" },
       el("span", { class: "task-title", text: e.plan_priority_text ?? `Plan ${e.plan}'s priority set to ${e.plan_priority}` }),

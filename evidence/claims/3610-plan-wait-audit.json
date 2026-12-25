@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-AUDIT-3610",
+      "area": "plans",
+      "claim": "Run after it, Not a real overlap, Start without waiting and Start now record the plan, actor, client and affected waits in the feed and the searchable plan_wait audit log. A refused change makes no entry. The saved evidence run, runs show and the run detail API show each manual release with its action, actor, client and audit timestamp, even when one action released several waits. The evidence run dialog lists each release in local time and clears the list when switching runs. Checkpointing and releasing the same wait again keeps both decisions.",
+      "tests": [
+        "lib::audit::search::plan_wait_search_finds_named_leads_peers_and_released_issue_and_pull_numbers",
+        "lib::plan::controls::releasing_a_wait_again_after_restart_keeps_both_decisions",
+        "lib::plan::controls::a_wait_cleared_as_not_a_real_overlap_drops_alone_and_waits_again_only_for_another_file",
+        "ui::an_unmarked_release_of_an_overlap_survives_a_restart_before_the_first_step",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges",
+        "ui::manual_plan_wait_changes_name_the_actor_source_and_waits_in_audit_feed_and_run",
+        "ui::not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_plan",
+        "ui::an_evidence_run_shows_loading_at_once_and_shares_a_pending_read",
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it",
+        "ui::not_a_real_overlap_on_the_plan_card_clears_only_that_wait_and_start_without_waiting_stays",
+        "ui::start_now_on_a_plans_card_asks_naming_its_waits_then_drops_them"
+      ]
+    }
+  ]
+}

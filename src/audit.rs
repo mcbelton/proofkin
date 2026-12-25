@@ -434,19 +434,19 @@ pub enum MergeHoldEvent {
     StepHold,
 }
 
-/// Where a merge hold or release came from (#1198): a step card or the Merging card of the
-/// web UI, `proofkin pr`/`proofkin plans merge`, another client of the web UI's API, or a lead
-/// session's tools (#2339).
+/// Where a merge hold, release or change to a plan's waits came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MergeHoldFrom {
+pub enum PlanActionFrom {
     WebUi,
     CommandLine,
     Api,
     Lead,
 }
 
-impl MergeHoldFrom {
+pub use PlanActionFrom as MergeHoldFrom;
+
+impl PlanActionFrom {
     /// In words: "the web UI", "the command line", "the API" or "the lead tools".
     pub fn words(self) -> &'static str {
         match self {
@@ -594,6 +594,7 @@ pub enum AuditRecord {
     Conversation(ConversationRecord),
     ChatAction(Box<ChatActionRecord>),
     PlanPriority(PlanPriorityRecord),
+    PlanWait(PlanWaitRecord),
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
@@ -1343,6 +1344,65 @@ impl PlanPriorityRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanWaitAction {
+    StartWithoutWaiting,
+    StartNow,
+    NotOverlap,
+    RunAfter,
+}
+
+/// A manual change to a plan's waits, not a dependency finishing on its own (#3610).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanWaitRecord {
+    pub ts_ms: u64,
+    pub plan_wait: PlanWaitAction,
+    pub plan: u64,
+    pub run: String,
+    pub by: String,
+    pub from: PlanActionFrom,
+    /// The waits released, or the one added by Run after it.
+    pub waits: Vec<crate::plan::Wait>,
+}
+
+impl PlanWaitRecord {
+    pub fn describe(&self) -> String {
+        let waits = self
+            .waits
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        self.plan_wait
+            .describe(self.plan, &self.by, self.from, &waits)
+    }
+}
+
+impl PlanWaitAction {
+    pub(crate) fn describe(self, plan: u64, by: &str, from: PlanActionFrom, waits: &str) -> String {
+        let from = match from {
+            PlanActionFrom::WebUi => "web UI",
+            PlanActionFrom::CommandLine => "CLI",
+            PlanActionFrom::Lead => "lead",
+            PlanActionFrom::Api => "API",
+        };
+        let who = format!("(by {by}, {from})");
+        match self {
+            PlanWaitAction::StartWithoutWaiting => {
+                format!("Plan {plan} starts without waiting {who}: it waited for {waits}")
+            }
+            PlanWaitAction::StartNow => {
+                format!("Plan {plan} starts now {who}: it waited for {waits}")
+            }
+            PlanWaitAction::NotOverlap => {
+                format!("Plan {plan} no longer waits for {waits} {who}: not a real overlap")
+            }
+            PlanWaitAction::RunAfter => format!("Plan {plan} waits for {waits} {who}"),
+        }
+    }
+}
+
 /// A topic or profile skill of the owner's that a plan step's prompt took to a peer (#1551):
 /// within its sharing scope, or approved beyond it, and by whom. Named by its name, size and
 /// hash, never its text.
@@ -1717,6 +1777,11 @@ impl AuditLog {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         self.append(&record);
+    }
+
+    /// The run keeps the same timestamp and released waits as the log.
+    pub fn record_plan_wait(&self, record: &PlanWaitRecord) {
+        self.append(record);
     }
 
     /// Notes how an action the owner made from Chat through their other tools ended, without

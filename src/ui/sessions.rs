@@ -460,7 +460,10 @@ pub(super) struct TokenQuery {
 /// The hash of the session a request signed in with, which [`require_token`] adds to it; a
 /// request with the agent's link has none.
 #[derive(Clone)]
-pub(super) struct Caller(String);
+pub(super) struct Caller {
+    hash: String,
+    pub(super) local: bool,
+}
 
 /// The GitHub account a request signed in with, through a GitHub sign-in's session at an
 /// allowed host, by the `caller` it carries (see [`Caller`]): none for the agent's link, or a
@@ -469,7 +472,7 @@ pub(super) async fn github_login_of(
     s: &Shared,
     caller: Option<Caller>,
 ) -> Result<Option<String>, ApiError> {
-    let Some(Caller(hash)) = caller else {
+    let Some(Caller { hash, .. }) = caller else {
         return Ok(None);
     };
     let auth = s.auth.clone();
@@ -507,7 +510,11 @@ pub(super) async fn require_token(
     {
         let hash = digest(token);
         if check(s.auth.clone(), hash.clone(), true, kind.clone()).await? {
-            req.extensions_mut().insert(Caller(hash.clone()));
+            let local = super::is_local_request(&s, &req);
+            req.extensions_mut().insert(Caller {
+                hash: hash.clone(),
+                local,
+            });
             return Ok(guard_stream(next.run(req).await, s, host, hash));
         }
     }
@@ -594,7 +601,7 @@ pub(super) async fn devices(
     caller: Option<Extension<Caller>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = s.auth.clone();
-    let caller = caller.map(|Extension(Caller(hash))| hash);
+    let caller = caller.map(|Extension(caller)| caller.hash);
     let devices = tokio::task::spawn_blocking(move || auth.devices(caller.as_deref()))
         .await
         .map_err(internal)?
@@ -633,7 +640,7 @@ pub(super) async fn revoke_others(
     caller: Option<Extension<Caller>>,
 ) -> Result<Json<Value>, ApiError> {
     let auth = s.auth.clone();
-    let keep = caller.map(|Extension(Caller(hash))| hash);
+    let keep = caller.map(|Extension(caller)| caller.hash);
     let ended = tokio::task::spawn_blocking(move || auth.revoke_others(keep.as_deref()))
         .await
         .map_err(internal)?

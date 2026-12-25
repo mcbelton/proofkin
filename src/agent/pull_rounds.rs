@@ -1658,6 +1658,22 @@ impl Inner {
             // round had its slot, with the attempts they are of: read without the slot, since
             // reading one can wait for its job's run to go on (#2968).
             let mut waited: Vec<(FailedCheck, CiLog)> = Vec::new();
+            let current_checks = || {
+                ci_at_slot(pulls, &share.name, opened.number, tip, labels, reruns, round)
+            };
+            let passed = async |check: &FailedCheck| {
+                let why = format!(
+                    "{round} didn't run: `{}` passed on a newer attempt while waiting for its log",
+                    check.name
+                );
+                // Clear our pending status only if no other check fails on this head.
+                match current_checks().await {
+                    Ok(AtSlot::Dropped(_, true)) => CiWork::Dropped(pushed_wait(&tip.commit, &why), true),
+                    Ok(AtSlot::Dropped(note, false)) => CiWork::Dropped(note, false),
+                    Ok(AtSlot::Failing(_)) => CiWork::Waiting(why),
+                    Err(error) => CiWork::Waiting(format!("{why}; couldn't recheck CI: {error:#}")),
+                }
+            };
             report(&format!("{round}: {}", fixing_words(&fixing)));
             statuses
                 .set(
@@ -1680,12 +1696,14 @@ impl Inner {
                 // Read the log before taking a model slot: it can wait for the failed job's run
                 // to go on (#2968).
                 let waits = |note: &str| report(&format!("{round}: {note}"));
-                let mut log = pulls.ci_log(&share.name, check, &waits).await?;
+                let Some(mut log) = pulls.ci_log(&share.name, check, &waits).await? else {
+                    return Ok(passed(check).await);
+                };
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
                 // No change fixes a failure of GitHub's: its jobs run again once instead.
                 if rerun_of(job).is_none()
                     && check.on_actions()
-                    && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+                    && let Some(why) = &log.github_failure
                 {
                     match check.rerun(&repo, &creds).await? {
                         Rerun::Started => {
@@ -1719,7 +1737,9 @@ impl Inner {
                     };
                     let others = if jobs.is_empty() { &[] } else { &queued[1..] };
                     for failed in others {
-                        let other = pulls.ci_log(&share.name, failed, &waits).await?;
+                        let Some(other) = pulls.ci_log(&share.name, failed, &waits).await? else {
+                            return Ok(passed(failed).await);
+                        };
                         report(&format!(
                             "{round}: {} for failed check `{}`",
                             other.source, failed.name
@@ -1742,16 +1762,7 @@ impl Inner {
                         }
                     } else {
                         // CI may have changed while the logs were read.
-                        let now = ci_at_slot(
-                            pulls,
-                            &share.name,
-                            opened.number,
-                            tip,
-                            labels,
-                            reruns,
-                            round,
-                        );
-                        match now.await? {
+                        match current_checks().await? {
                             AtSlot::Dropped(note, same_head) => {
                                 return Ok(CiWork::Dropped(note, same_head));
                             }
@@ -1780,16 +1791,7 @@ impl Inner {
             let (_slot, failing) = loop {
                 let slot = self.take_round_slot(id, task_id, &share.name, round).await;
                 // CI may have changed while the round waited for its slot (#2086).
-                let at_slot = ci_at_slot(
-                    pulls,
-                    &share.name,
-                    opened.number,
-                    tip,
-                    labels,
-                    reruns,
-                    round,
-                );
-                let failing = match at_slot.await? {
+                let failing = match current_checks().await? {
                     AtSlot::Failing(failing) => failing,
                     AtSlot::Dropped(note, same_head) => {
                         return Ok(CiWork::Dropped(note, same_head));
@@ -1834,7 +1836,9 @@ impl Inner {
                 let unread: Vec<FailedCheck> = failing.into_iter().filter(unread).collect();
                 for failed in unread {
                     let waits = |note: &str| report(&format!("{round}: {note}"));
-                    let log = pulls.ci_log(&share.name, &failed, &waits).await?;
+                    let Some(log) = pulls.ci_log(&share.name, &failed, &waits).await? else {
+                        return Ok(passed(&failed).await);
+                    };
                     report(&format!(
                         "{round}: {} for failed check `{}`",
                         log.source, failed.name
@@ -1918,7 +1922,7 @@ impl Inner {
                             && failed.on_actions()
                             && rerun_of(&failed.name).is_none()
                     })
-                    .filter_map(|(_, (_, log))| crate::pulls::ci::github_failure(&log.text))
+                    .filter_map(|(_, (_, log))| log.github_failure.clone())
                     .collect();
                 if github.len() == failures.len() {
                     let (first, _) = &failures[0];
