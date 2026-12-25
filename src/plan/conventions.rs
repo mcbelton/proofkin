@@ -14,6 +14,7 @@
 //! pr_labels: windows
 //! flaky: agents::a_peer_reconnects, ui::docs_links
 //! models: docs claude-sonnet-5.5 high, design max
+//! fan_in_timeout: 45m
 //! ---
 //! - Each step runs only the tests it adds or changes.
 //! - A change gets steps that each change one area, then an independent review, then its
@@ -35,8 +36,11 @@
 //! request CI, and `models:` the model and reasoning effort
 //! the owner gives kinds of work there (#2269, see [`crate::models::policy::Work`]), which
 //! hold over the model policy's picks: a plan's `model:` and `effort:`, and a step's own
-//! `model=` and `effort=`, hold over them in turn. The text after the front matter is the
-//! rest, in the repository's words.
+//! `model=` and `effort=`, hold over them in turn. `fan_in_timeout:` is the shortest timeout
+//! of a fan-in there, a model step that applies the work of several (`apply=a,b`), for up to
+//! three branches; each one past three adds 5 minutes (#3827, see
+//! [`Conventions::fan_in_minimum`]). The text after the front matter is the rest, in the
+//! repository's words.
 //!
 //! An overlap only in shared docs holds no plan: every plan's docs change README.md, and
 //! updating a pull request's branch resolves conflicts there. Nor does a plan that hasn't
@@ -55,7 +59,8 @@
 //! suite to the pull request's CI (`checks: ci`, and a `verify:` without `test` or `claims`,
 //! [`Conventions::leaves_suite_to_ci`], #2835), drafts give their model steps neither `test`
 //! nor `claims`, unless a `// decision:` line says why, and the plan check warns of a step
-//! that runs them ([`Linked::suite_runs`]). The model writes each
+//! that runs them ([`Linked::suite_runs`]). It also warns of a fan-in whose timeout is under
+//! their minimum ([`Linked::short_fan_ins`]). The model writes each
 //! step's `model=` and `effort=` from its `models:`, as it is told them. The plan check warns
 //! where a plan written by hand departs from them ([`Linked::departures`],
 //! [`Linked::overlap_problems`]), or has a step change a shared doc its repository's branch
@@ -73,7 +78,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::parsing::{check_labels, continuation_after, with_agent};
+use super::fan_in::{default_timeout, joins};
+use super::parsing::{
+    MAX_TIMEOUT, check_labels, continuation_after, parse_timeout, timeout_text, with_agent,
+};
 use super::waits::{self, OpenPull, Overlap, Running, Wait, WaitOn};
 use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
@@ -93,6 +101,10 @@ const MAX_BYTES: u64 = 16 * 1024;
 const PULLS_WAIT: Duration = Duration::from_secs(20);
 /// The plan check's code for its warnings about plan conventions.
 const CODE: &str = "plan_conventions";
+/// How many branches a fan-in joins within `fan_in_timeout:` itself, and the seconds each one
+/// past them adds ([`Conventions::fan_in_minimum`]).
+const FAN_IN_BRANCHES: usize = 3;
+const FAN_IN_BRANCH_SECS: u64 = 5 * 60;
 
 /// How many steps a change gets (`steps:`): `N` for at most N, `M-N` for M to N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +247,9 @@ pub struct Conventions {
     /// The model and reasoning effort it gives kinds of work (`models:`), over the model
     /// policy's picks (see [`crate::models::policy`]).
     pub models: BTreeMap<Work, WorkModel>,
+    /// The shortest timeout of a fan-in of up to three branches, in seconds
+    /// (`fan_in_timeout:`, #3827): see [`Self::fan_in_minimum`].
+    pub fan_in_timeout: Option<u64>,
     /// The rest, after the front matter.
     pub text: String,
 }
@@ -320,9 +335,19 @@ impl Conventions {
                     conventions.flaky = values;
                 }
                 "models" => conventions.models = parse_models(&values)?,
+                "fan_in_timeout" => {
+                    let value = one(&key, &values)?;
+                    let secs = parse_timeout(value).map_err(|_| {
+                        anyhow!(
+                            "fan_in_timeout: takes a time of at most 7 days, e.g. 45m or 1h, \
+                             got {value:?}"
+                        )
+                    })?;
+                    conventions.fan_in_timeout = Some(secs);
+                }
                 other => bail!(
                     "{other}: isn't a plan convention (squad, checks, verify, force, wait, shared, \
-                     steps, pr_labels, flaky, models)"
+                     steps, pr_labels, flaky, models, fan_in_timeout)"
                 ),
             }
         }
@@ -350,6 +375,16 @@ impl Conventions {
             })
             .collect();
         each.join(", ")
+    }
+
+    /// The shortest timeout, in seconds, they give a fan-in that applies the work of `branches`
+    /// steps (#3827): their `fan_in_timeout:`, and 5 minutes for each branch past three. It can be
+    /// longer than any `timeout=` a step may have ([`MAX_TIMEOUT`]). None where they have no
+    /// `fan_in_timeout:`.
+    pub fn fan_in_minimum(&self, branches: usize) -> Option<u64> {
+        let past = branches.saturating_sub(FAN_IN_BRANCHES) as u64;
+        self.fan_in_timeout
+            .map(|base| base.saturating_add(past.saturating_mul(FAN_IN_BRANCH_SECS)))
     }
 
     /// Whether they leave the whole test suite to the pull request's CI (#2835): checks run
@@ -1129,6 +1164,13 @@ impl Linked {
                     c.models_line()
                 );
             }
+            if let Some(secs) = c.fan_in_timeout {
+                let least = timeout_text(secs);
+                text += &format!(
+                    "- A fan-in step (`apply=a,b`) gets at least `timeout={least}`, plus 5 \
+                     minutes for each branch past three it joins (`fan_in_timeout: {least}`).\n"
+                );
+            }
             if !c.text.is_empty() {
                 text += &format!("\n{}\n", crate::redact::redact(&c.text).0);
             }
@@ -1317,9 +1359,11 @@ impl Linked {
     /// that parses, it goes after the folder's last model step only, and without the title if
     /// that's what it takes. Work on separate branches (no `apply=` joins it) is joined first
     /// by a step on the same target with the conventions' `verify=` (`join after a,b #devs:app
-    /// apply=a,b verify=fmt Join the work of a and b`), and the one pull request goes after
-    /// the plan's last steps and that join, so it still waits for their sign-offs. None that
-    /// parses and ships all the folder's work: no lines.
+    /// apply=a,b verify=fmt Join the work of a and b`) and the timeout they give a fan-in
+    /// ([`Conventions::fan_in_minimum`], or the longest a step may have where that is longer,
+    /// which [`Self::short_fan_ins`] then warns of), and the one pull request goes after the
+    /// plan's last steps and that join, so it still waits for their sign-offs. None that parses
+    /// and ships all the folder's work: no lines.
     fn missing_pulls(
         &self,
         plan: &Plan,
@@ -1385,8 +1429,11 @@ impl Linked {
                 if !repo.conventions.verify.is_empty() {
                     verify = format!(" verify={}", repo.conventions.verify.join(","));
                 }
+                let timeout = (repo.conventions.fan_in_minimum(tail.len()))
+                    .map(|secs| format!(" timeout={}", timeout_text(secs.min(MAX_TIMEOUT))))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "{join} after {ids} {target} apply={ids}{verify} Join the work of {}",
+                    "{join} after {ids} {target} apply={ids}{verify}{timeout} Join the work of {}",
                     tail.join(" and ")
                 ));
                 gated.retain(|id| !tail.contains(id));
@@ -1492,8 +1539,9 @@ impl Linked {
 
     /// The plan check's warnings about the plan conventions of plan `text`'s folders (#2890):
     /// where it departs from them ([`Self::departures`]), the pull requests it doesn't open
-    /// where they ship through pull requests ([`Self::missing_pull_problems`]), and its steps
-    /// that run the whole suite they leave to CI ([`Self::suite_runs`]). Each one that applying
+    /// where they ship through pull requests ([`Self::missing_pull_problems`]), its steps
+    /// that run the whole suite they leave to CI ([`Self::suite_runs`]), and its fan-ins whose
+    /// timeout is under their minimum ([`Self::short_fan_ins`]). Each one that applying
     /// the conventions resolves also offers **Apply the conventions**, which replaces the plan
     /// with the one [`Self::apply_all`] makes of it, as drafting does: the squad, `verify=`,
     /// `checks:`, and the pull request steps with their `pr_labels:`. A plan that doesn't parse
@@ -1527,6 +1575,11 @@ impl Linked {
                     let applies = !decided && !p.fixes.is_empty();
                     (p, applies)
                 }),
+        );
+        found.extend(
+            self.short_fan_ins(&plan, peers, squads)
+                .into_iter()
+                .map(|p| (p, false)),
         );
         let applied = self.apply_all(text, "", peers, squads, tracker).text;
         let all = (applied != text && Plan::parse(&applied).is_ok()).then(|| Fix {
@@ -1776,6 +1829,84 @@ impl Linked {
                 info: false,
                 details: Vec::new(),
                 message,
+                fixes,
+            });
+        }
+        found
+    }
+
+    /// The plan check's warnings (it runs anyway) for `plan`'s fan-ins, model steps that apply
+    /// the work of several, whose timeout is under the minimum their folder's plan conventions
+    /// give them ([`Conventions::fan_in_minimum`], #3827), each with a fix that sets it, unless
+    /// it is longer than a `timeout=` may be: the warning says so instead. A fan-in without a
+    /// `timeout=` has the runtime's default ([`default_timeout`]); one that has no limit then
+    /// isn't warned of.
+    pub fn short_fan_ins(
+        &self,
+        plan: &Plan,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Vec<Problem> {
+        let mut found = Vec::new();
+        for step in plan.steps.iter().filter(|s| joins(s)) {
+            let Some(repo) = self.of_step(step, peers, squads) else {
+                continue;
+            };
+            let conventions = &repo.conventions;
+            let (Some(base), Some(minimum), Some(timeout)) = (
+                conventions.fan_in_timeout,
+                conventions.fan_in_minimum(step.apply.len()),
+                step.timeout.or_else(|| default_timeout(step)),
+            ) else {
+                continue;
+            };
+            if timeout >= minimum {
+                continue;
+            }
+            let has = timeout_text(timeout);
+            let has = match step.timeout {
+                Some(_) => format!("`timeout={has}`"),
+                None => format!("default timeout of {has} (it sets no `timeout=`)"),
+            };
+            let base = timeout_text(base);
+            let past = if step.apply.len() > FAN_IN_BRANCHES {
+                let each = timeout_text(FAN_IN_BRANCH_SECS);
+                format!(", {base} plus {each} for each past three")
+            } else {
+                String::new()
+            };
+            let (over, fixes) = if minimum > MAX_TIMEOUT {
+                let most = timeout_text(MAX_TIMEOUT);
+                let over = format!(
+                    "; `timeout=` takes at most {most}, so join fewer branches or shorten the \
+                     conventions' minimum"
+                );
+                (over, Vec::new())
+            } else {
+                let option = format!("timeout={}", timeout_text(minimum));
+                let fix = Fix {
+                    label: format!("Set {option}"),
+                    edits: vec![Edit::Add {
+                        step: step.id.clone(),
+                        option,
+                    }],
+                };
+                (String::new(), vec![fix])
+            };
+            found.push(Problem {
+                step: Some(step.id.clone()),
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                details: Vec::new(),
+                message: format!(
+                    "step {}'s {has} is shorter than the plan conventions' fan-in minimum of {} \
+                     for {} branches{past}{over} (fan_in_timeout: {base})",
+                    step.id,
+                    timeout_text(minimum),
+                    step.apply.len()
+                ),
                 fixes,
             });
         }
@@ -2561,7 +2692,8 @@ mod tests {
     fn plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use() {
         let read = Conventions::parse(
             "---\nsquad: '#devboxes'\nchecks: CI\nverify: fmt, clippy\nwait: overlapping\n\
-             steps: 2-5\npr_labels: windows, ci: slow\nflaky: agents::one, ui::two\n---\n\
+             steps: 2-5\npr_labels: windows, ci: slow\nflaky: agents::one, ui::two\n\
+             fan_in_timeout: 45m\n---\n\
              - Each step runs only the tests it adds or changes.\n",
         )
         .unwrap();
@@ -2578,6 +2710,7 @@ mod tests {
                 pr_labels: vec!["windows".into(), "ci: slow".into()],
                 flaky: vec!["agents::one".into(), "ui::two".into()],
                 models: BTreeMap::new(),
+                fan_in_timeout: Some(45 * 60),
                 text: "- Each step runs only the tests it adds or changes.".into(),
             }
         );
@@ -2605,6 +2738,10 @@ mod tests {
             ("---\nsteps: 5-2\n---\n", "steps: takes N or M-N"),
             ("---\npr_labels:\n---\n", "pr_labels: needs label names"),
             ("---\nflaky: `all`\n---\n", "isn't a test id"),
+            (
+                "---\nfan_in_timeout: 45\n---\n",
+                "fan_in_timeout: takes a time of at most 7 days, e.g. 45m or 1h, got \"45\"",
+            ),
             (
                 "---\npr_labels: a, b, c, d, e, f, g, h, i, j, k\n---\n",
                 "pr_labels: names at most 10 labels",
@@ -2969,6 +3106,148 @@ mod tests {
                 .all(|s| !s.checks.contains(&"test".to_owned())),
             "{applied}"
         );
+    }
+
+    /// Plan conventions that give fan-ins at least 45 minutes (#3827).
+    const FAN_IN_45M: &str = "---\nfan_in_timeout: 45m\n---\n";
+
+    /// What the plan check says of a plan in folder app, whose conventions are `text`, where
+    /// step join applies the work of `branches` steps, with `options` on its line.
+    fn join_warnings(text: &str, branches: usize, options: &str) -> Vec<Problem> {
+        let ids: Vec<String> = (1..=branches).map(|n| format!("s{n}")).collect();
+        let steps: String = ids
+            .iter()
+            .map(|id| format!("{id} @w1:app Change src/{id}.rs\n"))
+            .collect();
+        let ids = ids.join(",");
+        let plan = format!("{steps}join after {ids} @w1:app {options} apply={ids} Join the work");
+        Plan::parse(&plan).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        app_with(text).check(
+            &plan,
+            &[],
+            &SquadStore::default(),
+            &Skills::new(dir.path().join("skills")),
+            &|_| PlanChecks::Local,
+            None,
+        )
+    }
+
+    /// Issue #3827: where a folder's conventions say `fan_in_timeout: 45m`, the plan check warns
+    /// of a fan-in there with a shorter `timeout=`, naming its minimum, 5 minutes longer for
+    /// each branch past three, with a fix that sets it. One that meets it isn't warned of, nor
+    /// a step that applies one step's work, nor a fan-in where the conventions have no such line.
+    #[test]
+    fn the_plan_check_warns_of_a_fan_in_with_a_shorter_timeout_than_its_conventions_give_it() {
+        let warned = join_warnings(FAN_IN_45M, 3, "timeout=15m");
+        assert_eq!(
+            warned,
+            [Problem {
+                step: Some("join".into()),
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                details: Vec::new(),
+                message: "step join's `timeout=15m` is shorter than the plan conventions' fan-in \
+                          minimum of 45m for 3 branches (fan_in_timeout: 45m)"
+                    .into(),
+                fixes: vec![Fix {
+                    label: "Set timeout=45m".into(),
+                    edits: vec![Edit::Add {
+                        step: "join".into(),
+                        option: "timeout=45m".into(),
+                    }],
+                }],
+            }]
+        );
+        let seven = join_warnings(FAN_IN_45M, 7, "timeout=60m");
+        assert_eq!(seven.len(), 1, "{seven:#?}");
+        assert!(
+            seven[0].message.contains("fan-in minimum of 65m"),
+            "{seven:#?}"
+        );
+        for (text, branches, options) in [
+            (FAN_IN_45M, 3, "timeout=45m"),
+            (FAN_IN_45M, 5, "timeout=55m"),
+            (FAN_IN_45M, 1, "timeout=15m"),
+            ("---\nsteps: 1-9\n---\n", 3, "timeout=15m"),
+        ] {
+            assert_eq!(
+                join_warnings(text, branches, options),
+                [],
+                "{text} {branches} {options}"
+            );
+        }
+    }
+
+    /// Issue #3827: a fan-in without a `timeout=` has the runtime's default, the hour one
+    /// Copilot run may take. The plan check warns of it, saying it is the default, only where
+    /// its minimum is longer. Claude's runs have no such limit, so its fan-in isn't warned of.
+    #[test]
+    fn a_fan_in_without_a_timeout_is_warned_of_only_when_the_default_is_under_its_minimum() {
+        let warned = join_warnings(FAN_IN_45M, 7, "");
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(
+            warned[0].message,
+            "step join's default timeout of 1h (it sets no `timeout=`) is shorter than the plan \
+             conventions' fan-in minimum of 65m for 7 branches, 45m plus 5m for each past three \
+             (fan_in_timeout: 45m)"
+        );
+        assert_eq!(join_warnings(FAN_IN_45M, 3, ""), []);
+        assert_eq!(join_warnings(FAN_IN_45M, 7, "using claude"), []);
+    }
+
+    /// Issue #3827: the fan-in that drafting and the plan check's fixes add, to ship work on
+    /// separate branches in one pull request, gets the timeout its conventions give a fan-in of
+    /// that many branches, so the plan they make isn't warned of.
+    #[test]
+    fn a_fan_in_the_conventions_add_gets_their_timeout() {
+        let linked = app_with("---\nchecks: ci\nfan_in_timeout: 45m\n---\n");
+        let squads = SquadStore::default();
+        let steps: String = (1..=7)
+            .map(|n| format!("s{n} @w1:app Change src/s{n}.rs\n"))
+            .collect();
+        let text = format!("checks: ci\n{steps}");
+        let applied = linked.apply_all(&text, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        let join = plan.steps.iter().find(|s| joins(s)).unwrap();
+        assert_eq!(
+            (join.apply.len(), join.timeout),
+            (7, Some(65 * 60)),
+            "{applied}"
+        );
+        assert_eq!(linked.short_fan_ins(&plan, &[], &squads), [], "{applied}");
+    }
+
+    /// Issue #3827: where the minimum for a fan-in's branches is longer than any `timeout=`, the
+    /// plan check says so, with no fix, as none would parse. A fan-in the conventions add then
+    /// gets the longest `timeout=`, and is warned of too.
+    #[test]
+    fn a_fan_in_minimum_longer_than_any_timeout_is_reported_without_a_fix() {
+        let week = "---\nfan_in_timeout: 7d\n---\n";
+        assert_eq!(join_warnings(week, 3, "timeout=7d"), []);
+        let warned = join_warnings(week, 4, "timeout=7d");
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(
+            warned[0].message,
+            "step join's `timeout=7d` is shorter than the plan conventions' fan-in minimum of \
+             10085m for 4 branches, 7d plus 5m for each past three; `timeout=` takes at most 7d, \
+             so join fewer branches or shorten the conventions' minimum (fan_in_timeout: 7d)"
+        );
+        assert_eq!(warned[0].fixes, []);
+
+        let linked = app_with("---\nchecks: ci\nfan_in_timeout: 7d\n---\n");
+        let squads = SquadStore::default();
+        let steps: String = (1..=4)
+            .map(|n| format!("s{n} @w1:app Change src/s{n}.rs\n"))
+            .collect();
+        let text = format!("checks: ci\n{steps}");
+        let applied = linked.apply_all(&text, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        let join = plan.steps.iter().find(|s| joins(s)).unwrap();
+        assert_eq!(join.timeout, Some(MAX_TIMEOUT), "{applied}");
+        assert_eq!(linked.short_fan_ins(&plan, &[], &squads), warned);
     }
 
     /// Issue #2835: a `// decision:` line that says not to run the whole suite, or leaves it to

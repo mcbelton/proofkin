@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CONVENTIONS-FAN-IN-TIMEOUT-1",
+      "area": "plans",
+      "claim": "A repository's plan conventions give its fan-ins (model steps whose apply= names two or more steps) their shortest timeout with a fan_in_timeout: line, such as 45m; each branch past three adds 5 minutes. The plan check warns, without refusing the plan, of a fan-in in the repository's folders whose timeout= is shorter, naming the step, its timeout and its minimum, with a fix that sets the minimum. A Copilot fan-in without a timeout= is held to the runtime's default, the hour one run may take, and the warning says it is the default. A fan-in that meets its minimum gets no such warning, nor does a step that applies one step's work, a fan-in without a timeout= on a provider whose runs have no limit, or one in a folder whose conventions have no fan_in_timeout: line. A fan-in that the conventions add, to ship work on separate branches in one pull request, gets the minimum for its branches as its timeout= (#3827). Where that minimum is longer than the 7 days a timeout= may be, the warning says so and offers no fix, and a fan-in that the conventions add gets the 7 days and the same warning.",
+      "tests": [
+        "lib::plan::conventions::plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use",
+        "lib::plan::conventions::the_plan_check_warns_of_a_fan_in_with_a_shorter_timeout_than_its_conventions_give_it",
+        "lib::plan::conventions::a_fan_in_without_a_timeout_is_warned_of_only_when_the_default_is_under_its_minimum",
+        "lib::plan::conventions::a_fan_in_the_conventions_add_gets_their_timeout",
+        "lib::plan::conventions::a_fan_in_minimum_longer_than_any_timeout_is_reported_without_a_fix"
+      ]
+    }
+  ]
+}
