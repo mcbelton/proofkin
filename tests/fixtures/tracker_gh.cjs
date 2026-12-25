@@ -63,6 +63,35 @@ switch (name) {
       fields: { nodes: [{ id: "A1", name: "Agent", dataType: "TEXT" }] },
     } } };
     break;
+  case "OpenIssues": {
+    const links = fs.existsSync(file("blocked.json")) ? JSON.parse(fs.readFileSync(file("blocked.json"), "utf8")) : {};
+    const issue = (id) => {
+      const [slug, n] = id.split("#");
+      return {
+        id, number: Number(n), title: `${slug} issue ${n}`, state: "OPEN",
+        repository: { nameWithOwner: slug }, url: `https://github.com/${slug}/issues/${n}`,
+      };
+    };
+    const nodes = (repo === "acme/backlog" ? [7, 8] : []).map((n) => {
+      const item = issue(`${repo}#${n}`);
+      item.blockedBy = { nodes: (links[item.id] || []).map(issue) };
+      return item;
+    });
+    data = { repository: { issues: { nodes, pageInfo: { hasNextPage: false } } } };
+    break;
+  }
+  case "SetBlockedBy": {
+    const links = fs.existsSync(file("blocked.json")) ? JSON.parse(fs.readFileSync(file("blocked.json"), "utf8")) : {};
+    const { issueId, blockingIssueId } = variables.m0;
+    const blockers = new Set(links[issueId]);
+    if (query.includes("addBlockedBy(input: $m0)")) blockers.add(blockingIssueId);
+    else if (query.includes("removeBlockedBy(input: $m0)")) blockers.delete(blockingIssueId);
+    else throw new Error(`Unexpected mutation: ${query}`);
+    links[issueId] = [...blockers];
+    fs.writeFileSync(file("blocked.json"), JSON.stringify(links));
+    data = { m0: { clientMutationId: null } };
+    break;
+  }
   case "Issues":
   case "Waiting": {
     const issues = {};

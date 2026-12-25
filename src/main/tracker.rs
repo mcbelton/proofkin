@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "backlog.rs"]
+mod backlog;
+
 #[derive(Clone, Copy, ValueEnum)]
 enum TrackerFor {
     Tasks,
@@ -103,6 +106,9 @@ A repository on another host than the profile's tracker, with no mapping, isn't 
         #[command(flatten)]
         tracker: TrackerArgs,
     },
+    /// Run Board items in sets, manage prerequisites and prepare checked plans.
+    #[command(subcommand)]
+    Backlog(backlog::Command),
     /// Put the repository's issues and pull requests on the board, with a status from
     /// their state (open issues to do, open pull requests in review, closed and merged
     /// ones done); statuses already set stay.
@@ -431,6 +437,7 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                 );
             }
         }
+        TrackerCommand::Backlog(command) => backlog::run(command).await?,
         TrackerCommand::Items { tracker } => {
             let (profile, slot) = tracker.open()?;
             github_only(&profile, slot)?;

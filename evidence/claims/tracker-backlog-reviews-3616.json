@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-BACKLOG-PLACES-3616",
+      "area": "tracker",
+      "claim": "A combined backlog plan needs a place for each item it names, including one whose last run failed; that failure comes back if the plan can't start. An outside plan on an item the plan names, or on one in the Next list, takes its place even if the item was never Ready. Bare issue numbers in a plan are of the tracker its run uses: a plan whose bare tracking number would mean another repository is refused with the reason. Issues filed only to track a run are not taken as backlog items.",
+      "tests": [
+        "lib::backlog::scheduler::a_retried_failure_takes_a_place_and_comes_back_if_its_new_plan_cannot_start",
+        "lib::backlog::scheduler::an_outside_plan_on_a_folded_or_next_issue_that_was_never_ready_takes_its_place",
+        "lib::backlog::scheduler::bare_numbers_are_of_the_tracker_the_plans_run_uses",
+        "lib::backlog::scheduler::issues_filed_to_track_a_run_are_not_the_backlog_items_it_works_on"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-LOOKS-3616",
+      "area": "tracker",
+      "claim": "A backlog with nothing to start reads its whole board again only when its items, plans or settings change, a wait ends or five minutes pass, and refuses a board longer than it reads instead of reading part of it. A plan the boss isn't admitting yet stays approved and starts later; one that can't start needs approval again.",
+      "tests": [
+        "lib::backlog::scheduler::an_idle_backlog_reads_the_board_only_after_a_change_or_a_deadline",
+        "lib::backlog::scheduler::a_plan_the_boss_is_not_admitting_stays_approved_and_starts_later",
+        "lib::backlog::scheduler::a_rejected_launch_does_not_create_a_release_wait_or_consume_the_gap",
+        "lib::tracker::items::a_backlog_longer_than_it_reads_is_refused_not_read_in_part"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-RELEASED-SET-3616",
+      "area": "tracker",
+      "claim": "A release ends the wait of exactly the set it holds: a set that finished during the release counts only if its runs ended before the version bump merged, and a set with an item resumed since the release began keeps waiting.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_set_that_finishes_during_a_release_is_in_it_only_if_the_bump_merged_later",
+        "lib::backlog::scheduler::a_release_does_not_end_the_wait_of_a_set_resumed_since_it_began"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-NAMES-3616",
+      "area": "tracker",
+      "claim": "The web UI and the CLI save and approve backlog plans with a peer's real name when the owner wrote its shown-as name. Backlog status leaves out running plans tracked in a repository of the same name on another host.",
+      "tests": [
+        "ui::backlog_plans_are_saved_and_approved_by_a_peers_real_name_when_shown_by_another",
+        "ui::backlog_status_leaves_out_plans_that_run_for_another_hosts_repository_of_that_name"
+      ]
+    }
+  ]
+}

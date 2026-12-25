@@ -19,6 +19,7 @@ const PLAN: &str = "bump @w:app Bump Cargo.toml and Cargo.lock to 1.2.4\n\
 struct Fake {
     calls: Mutex<Vec<String>>,
     merged: bool,
+    merged_at: Option<&'static str>,
     conclusion: Option<&'static str>,
     protected: bool,
     failed_job: bool,
@@ -112,7 +113,7 @@ impl Hub for Fake {
             "in_progress"
         };
         Ok(match path {
-            "pulls/17" => json!({"merged":self.merged,
+            "pulls/17" => json!({"merged":self.merged, "merged_at":self.merged_at,
                 "state":if self.closed {"closed"} else {"open"},
                 "base":{"ref":"main","repo":{"full_name":"example/app","default_branch":"main"}},
                 "merge_commit_sha":SHA}),
@@ -530,7 +531,8 @@ async fn protected_repositories_cannot_be_enabled_or_resume_release_writes() {
     assert!(change.save(&p, &repo, &by, "test").is_err());
     assert!(!Settings::read(&p, &repo).unwrap().enabled);
     fake.calls.lock().unwrap().clear();
-    for stage in [Stage::Ready, Stage::Publish, Stage::Deploy] {
+    state.backlog_set = scheduler::Set::from([(1, "one".into()), (2, "two".into())]);
+    for stage in [Stage::Trigger, Stage::Ready, Stage::Publish, Stage::Deploy] {
         state.stage = stage;
         Store::update(&p.dir, &repo, |store| {
             store.release_auto.enabled = true;
@@ -656,6 +658,71 @@ fn ready() -> Fake {
         merged: true,
         conclusion: Some("success"),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_completed_backlog_set_waits_through_publication_until_the_boss_runs_its_release() {
+    let (_root, profile, repo) = fixture(false);
+    Change {
+        trigger: Some(Trigger::AfterSet),
+        ..Default::default()
+    }
+    .save(
+        &profile,
+        &repo,
+        &By {
+            name: "owner".into(),
+            id: "id".into(),
+        },
+        "test",
+    )
+    .unwrap();
+    let mut fake = Fake {
+        ordinary: true,
+        ..ready()
+    };
+    tick(&profile, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(
+        read(&profile, &repo).unwrap().unwrap().stage,
+        Stage::Trigger
+    );
+    scheduler::tests::finish_set(&profile).await;
+    let set = scheduler::pending_set(&profile, &repo).unwrap();
+    assert!(set.keys().eq(&[1, 2]));
+    let other = scheduler::Set::from([(4, "other".into())]);
+    scheduler::deployed(&profile, &repo, &other).unwrap();
+    assert_eq!(scheduler::pending_set(&profile, &repo).unwrap(), set);
+    reach(&profile, &repo, &fake, Stage::Publish).await;
+    let profile = profile.reload().unwrap();
+    reach(&profile, &repo, &fake, Stage::Restart).await;
+    assert_eq!(fake.called("PATCH releases/71"), 1);
+    assert_eq!(scheduler::pending_set(&profile, &repo).unwrap(), set);
+    fake.running = Some("1.2.4");
+    reach(&profile, &repo, &fake, Stage::Deployed).await;
+    assert!(scheduler::pending_set(&profile, &repo).unwrap().is_empty());
+    scheduler::tests::start_next_set(&profile).await;
+}
+
+#[tokio::test]
+async fn a_set_that_finishes_during_a_release_is_in_it_only_if_the_bump_merged_later() {
+    for (merged_at, included) in [
+        ("2026-01-04T00:00:00Z", true),
+        ("1970-01-01T00:01:00Z", false),
+    ] {
+        let (_root, profile, repo) = fixture(false);
+        let mut fake = Fake::default();
+        reach(&profile, &repo, &fake, Stage::Merge).await;
+        scheduler::tests::finish_set(&profile).await;
+        fake = Fake {
+            merged_at: Some(merged_at),
+            running: Some("1.2.4"),
+            calls: fake.calls,
+            ..ready()
+        };
+        reach(&profile, &repo, &fake, Stage::Deployed).await;
+        let pending = scheduler::pending_set(&profile, &repo).unwrap();
+        assert_eq!(pending.is_empty(), included, "{merged_at}: {pending:?}");
     }
 }
 

@@ -1,0 +1,64 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-BACKLOG-3616",
+      "area": "tracker",
+      "claim": "The backlog core orders a repository's Ready board items by priority, severity, kind, age or hand order and promotes Next once per issue. Sets default to five and accept only 1 to 10. GitHub blocked-by links can be added and removed, and open blockers are reported even past the board display limit. The boss persists per-repository settings, planning deadlines, refused drafts, checked plans and approvals, start gaps, set membership and outcomes. A failed item frees its slot unless the set awaits release.",
+      "tests": [
+        "lib::tracker::items::backlog_orders_ready_items_across_pages_and_promotes_next_once",
+        "lib::tracker::items::backlog_refuses_invalid_set_sizes_and_keeps_repositories_separate",
+        "lib::tracker::items::backlog_waits_only_for_github_blockers_and_changes_them_by_issue_id",
+        "lib::tracker::items::a_combined_backlog_plan_waits_for_a_folded_issues_blocker_to_close",
+        "lib::tracker::items::backlog_does_not_miss_a_blocker_past_the_board_display_limit",
+        "lib::tracker::items::backlog_grace_survives_restart_and_a_refused_draft_is_flagged_not_retried",
+        "lib::tracker::items::backlog_reuses_a_failed_items_slot_without_starting_it_again",
+        "lib::tracker::items::backlog_reserves_saved_text_and_keeps_the_gap_set_and_release_across_restarts"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-SCHEDULER-3616",
+      "area": "tracker",
+      "claim": "The boss skips waiting items and paused backlogs, starts saved plans unchanged in order with a minimum gap and a bounded set, and flags failures. After the planning grace period it checks automatic drafts only if drafting is on, flags unverified claims instead of starting them and rechecks owner edits and prerequisites before launch. A completed set can trigger an automatic after-set release and is held through publication until deployment.",
+      "tests": [
+        "lib::backlog::scheduler::ordered_starts_skip_waits_keep_saved_bytes_and_reuse_only_finished_slots",
+        "lib::backlog::scheduler::drafting_off_waits_past_grace_and_a_saved_edit_waits_for_approval",
+        "lib::backlog::scheduler::grace_drafts_once_rejects_an_unverified_claim_and_runs_the_next_checked_draft",
+        "lib::backlog::scheduler::an_owner_edit_during_drafting_and_a_late_blocker_both_win_before_launch",
+        "lib::backlog::scheduler::a_rejected_launch_does_not_create_a_release_wait_or_consume_the_gap",
+        "lib::ui::live::a_refused_backlog_draft_returns_in_needs_you_when_the_boss_restarts",
+        "lib::repo_lessons::release_flow::a_completed_backlog_set_waits_through_publication_until_the_boss_runs_its_release"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-FOLLOW-3616",
+      "area": "tracker",
+      "claim": "The backlog follows pending and chained resumes and other plans for the same issue, including combined plans that finish between checks. Each folded item shares the result. A failure goes to Needs you and frees a normal slot; a later resume clears the stale failure. Restart preserves the planning deadline and does not repeat an interrupted draft or reserved start.",
+      "tests": [
+        "lib::backlog::scheduler::a_checkpoint_and_chained_resumes_keep_one_slot_until_the_last_run_ends",
+        "lib::backlog::scheduler::a_failure_flags_the_item_and_moves_on_then_a_late_resume_clears_the_flag",
+        "lib::backlog::scheduler::an_outside_plan_takes_over_the_same_issue_but_not_its_number_in_another_repo",
+        "lib::backlog::scheduler::a_combined_ready_plan_reserves_and_finishes_every_folded_item_once",
+        "lib::backlog::scheduler::a_combined_outside_plan_between_passes_finishes_waiting_items_not_old_or_unrelated_work",
+        "lib::backlog::scheduler::restart_keeps_the_grace_deadline_and_never_repeats_an_interrupted_draft_or_start"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-CONTROLS-3616",
+      "area": "tracker",
+      "claim": "The Board API and tracker backlog CLI share per-repository settings, pause and resume, status and GitHub prerequisite changes. Both check saved plans, clear approval on edit and refuse approval of changed or unverified plans. The CLI also works without a running UI and says when no items are available.",
+      "tests": [
+        "ui::backlog_routes_keep_repository_settings_and_report_github_blockers_to_the_cli",
+        "ui::backlog_plan_routes_check_edits_and_only_approve_the_reviewed_text",
+        "ui::backlog_cli_controls_and_checks_plans_without_a_running_ui_and_reports_empty_status"
+      ]
+    },
+    {
+      "id": "TRACKER-BACKLOG-BOARD-3616",
+      "area": "tracker",
+      "claim": "Board items lets the owner configure, pause and resume a repository's backlog, see the set, next actions, remaining waits and refused drafts, confirm GitHub blocker changes and check and approve a saved plan. Needs you shows failed runs and refused drafts and clears them on live updates.",
+      "tests": [
+        "ui::board_backlog_controls_show_waits_change_blockers_and_approve_checked_plans"
+      ]
+    }
+  ]
+}

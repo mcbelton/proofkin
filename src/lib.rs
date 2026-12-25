@@ -15,6 +15,7 @@ pub mod auth;
 pub mod authorship;
 pub mod awake;
 pub mod azure_repos;
+pub mod backlog;
 pub mod boundary;
 pub mod capacity;
 mod cargo_deps;

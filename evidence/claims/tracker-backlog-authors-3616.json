@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-BACKLOG-AUTHORS-3616",
+      "area": "tracker",
+      "claim": "The backlog approves its own draft only when the owner or accounts with write access wrote the issue's title, body and every comment, as last edited. Otherwise the draft is saved unapproved, Needs you names someone who wrote the text without write access, and nothing starts until the owner approves. An issue changed since its automatic draft is drafted again under the same rule, never started from the older draft.",
+      "tests": [
+        "lib::backlog::scheduler::a_draft_with_an_outsiders_comment_waits_for_the_owner_and_an_owners_issue_starts",
+        "lib::backlog::scheduler::a_draft_names_whoever_wrote_part_of_its_issue_without_write_access",
+        "lib::backlog::scheduler::an_issue_changed_since_its_draft_is_drafted_again_not_started_from_it"
+      ]
+    }
+  ]
+}

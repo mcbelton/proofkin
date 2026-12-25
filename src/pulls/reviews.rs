@@ -365,8 +365,8 @@ fn new_since_resolved(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct Author {
-    login: String,
+pub(crate) struct Author {
+    pub(crate) login: String,
     #[serde(rename = "__typename")]
     kind: String,
 }
@@ -380,6 +380,11 @@ impl Author {
             )
     }
 
+    /// Whether this is the user account `login`, not an app whose slug is the same.
+    pub(crate) fn is_user(&self, login: &str) -> bool {
+        self.kind == "User" && self.login.eq_ignore_ascii_case(login)
+    }
+
     async fn counts(
         &self,
         slug: &str,
@@ -390,7 +395,7 @@ impl Author {
     }
 
     /// A bot's login can be its app's slug. Never look it up as a user's login.
-    pub(super) async fn can_write(
+    pub(crate) async fn can_write(
         &self,
         slug: &str,
         creds: &GithubCredentials,

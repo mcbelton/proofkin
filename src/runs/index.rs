@@ -92,6 +92,8 @@ pub struct IndexedRun {
     /// What the tracker needs of it to find the runs later plans superseded (see
     /// [`crate::tracker::superseded_in`]).
     pub superseding: RunFacts,
+    /// Issues a backlog can follow even if the entire plan ran between two passes.
+    pub(crate) backlog: crate::backlog::follow::Saved,
     /// The merged pull of a version bump, for the next release's redraft.
     pub(crate) bump: Option<crate::pulls::retry::PullRef>,
 }
@@ -103,6 +105,7 @@ impl IndexedRun {
             automatic_try: run.automatic_resume.as_ref().map(|a| a.try_number),
             auto_resume: crate::resume::automatic::pending_of(run),
             superseding: RunFacts::of(run),
+            backlog: crate::backlog::follow::Saved::of(run),
             bump: crate::repo_lessons::release_flow::merged_bump(run),
         }
     }
