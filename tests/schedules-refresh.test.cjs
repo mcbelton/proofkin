@@ -1,0 +1,360 @@
+// Live schedule reads and actions on the whole page (#4019).
+"use strict";
+const assert = require("node:assert/strict");
+const { before, beforeEach, afterEach, test } = require("node:test");
+const vm = require("node:vm");
+const { $, Event, EventSource, answer, context, load, navigate, pageErrors, requests, settle, toasts,
+  useVirtualClock, version } = require("./whole-page.cjs");
+
+useVirtualClock(Date.UTC(2025, 0, 1));
+answer("GET /api/state", {
+  me: { name: "boss", short: "abc123", id: "abc123def456", profile: "boss", version,
+    providers: ["copilot"], accounts: [], models: {}, shares: [], ui_hosts: [], ui_hosts_link_only: [] },
+  peers: [], trusted: [], squads: [], tasks: [], feed: [], ignored: [], approvals: [], seq: 1,
+});
+const path = "/api/schedules";
+const get = `GET ${path}`;
+const list = (changes, name = "Europe/Paris") => ({
+  schedules: [{ name: "daily", enabled: true, running: false, when: "daily 09:00",
+    when_parts: { days: [], time: "09:00" }, steps: 1, plan: "note @worker Read README.md", ...changes }],
+  time_zone: { name, offset_seconds: name === "UTC" ? 0 : 3600 },
+});
+const active = list({}, "UTC");
+const paused = list({ enabled: false });
+const running = list({ running: true, last_status: "running" }, "UTC");
+const finished = list({ last_status: "passed", last_run_id: "run-42" });
+const reads = () => requests.filter((r) => r.method === "GET" && r.path === path).length;
+const card = () => $("#schedule-list [data-schedule=daily]");
+const button = (label) => card().querySelectorAll("button").find((b) => b.textContent === label);
+const state = () => vm.runInContext("state", context);
+const visible = (shown) => {
+  $("#schedules-h").closest("section").listInView = shown;
+  context.readsShown();
+};
+function events(count = 1) {
+  for (let i = 0; i < count; i++) EventSource.last.send({ type: "schedules" });
+}
+
+// Queue each reply separately, including any read that tries to get ahead of the held one.
+function hold(key = get) {
+  const pending = [];
+  answer(key, () => new Promise((resolve) => pending.push(resolve)));
+  return async (value) => {
+    assert.equal(pending.length, 1, `one ${key} in flight`);
+    pending.shift()(value);
+    await settle();
+  };
+}
+
+function checkPaused() {
+  assert.equal(card().querySelector(".task-top .tag").textContent, "Paused");
+  assert.ok(button("Resume") && !button("Resume").disabled);
+  assert.notEqual(button("Resume").getAttribute("aria-disabled"), "true");
+  assert.equal(button("Pause"), undefined);
+  assert.equal(state().schedules[0].enabled, false);
+  assert.equal(state().scheduleZone.name, "Europe/Paris");
+}
+
+function checkFinished() {
+  assert.equal(card().querySelector(".task-top .tag").textContent, "Active");
+  assert.equal(card().querySelector(".last-run .tag")?.textContent, "Passed");
+  assert.ok(button("Open run"));
+  assert.equal(button("Run now").disabled, false);
+  assert.ok(!context.buttonBusy(button("Run now")));
+  assert.equal(state().schedules[0].running, false);
+  assert.equal(state().schedules[0].last_status, "passed");
+  assert.equal(state().schedules[0].last_run_id, "run-42");
+  assert.equal(state().scheduleZone.name, "Europe/Paris");
+}
+
+async function checkOpenRun() {
+  const from = requests.length;
+  answer("GET /api/runs/run-42", { verdict: "Passed", summary: { passed: true }, signatures: [], report: "Evidence" });
+  button("Open run").click();
+  await settle();
+  assert.equal($("#run-h").textContent, "Evidence run run-42");
+  assert.equal($("#run-verdict").textContent, "Passed");
+  assert.deepEqual(requests.slice(from).filter((r) => r.path.startsWith("/api/runs/"))
+    .map((r) => `${r.method} ${r.path}`), ["GET /api/runs/run-42"]);
+  $("#run-dialog").close();
+}
+
+before(async () => {
+  await load();
+  EventSource.last.open();
+  EventSource.last.send({ type: "opened", seq: 1 }, "opened");
+  await settle();
+  assert.equal(reads(), 0);
+  answer(get, active);
+  visible(true);
+  await settle();
+  assert.equal(reads(), 1);
+});
+beforeEach(async () => {
+  answer(get, active);
+  events();
+  await settle();
+  assert.ok(button("Pause"));
+});
+afterEach(() => {
+  assert.deepEqual(pageErrors.map(String), []);
+  assert.deepEqual(requests.filter((r) => r.path.startsWith(path) && r.status === null), []);
+});
+
+test("an old Active read cannot undo Pause, even before reconciliation", async () => {
+  const reply = hold();
+  events();
+  await settle();
+  answer(`PATCH ${path}/daily`, paused);
+  button("Pause").click();
+  await settle();
+  checkPaused();
+  await reply(active);
+  checkPaused();
+  await reply(paused);
+  checkPaused();
+});
+
+test("a Running read arriving after Resume cannot hide a finished run", async () => {
+  answer(`PATCH ${path}/daily`, paused);
+  button("Pause").click();
+  await settle();
+  checkPaused();
+  const reply = hold();
+  events();
+  await settle();
+  answer(`PATCH ${path}/daily`, finished);
+  button("Resume").click();
+  await settle();
+  checkFinished();
+  await reply(running);
+  checkFinished();
+  await checkOpenRun();
+  await reply(finished);
+});
+
+test("a late Run now reply cannot hide the verdict or redirect Open run", async (t) => {
+  const started = hold(`POST ${path}/daily/run`);
+  const reply = hold();
+  const load = context.beginLoad();
+  t.after(() => context.endLoad(load));
+  button("Run now").click();
+  await settle();
+  events();
+  await settle();
+  // The finish arrives during the first read, with the action reply still on its way.
+  events();
+  await reply(running);
+  await reply(finished);
+  checkFinished();
+  await started(running);
+  checkFinished();
+  assert.ok(toasts().some((t) => t.includes("Started 'daily'")));
+  await checkOpenRun();
+  await reply(finished);
+  checkFinished();
+});
+
+test("a late Delete cannot remove a replacement with the same name", async () => {
+  const deleted = hold(`DELETE ${path}/daily`);
+  const reply = hold();
+  button("Delete").click();
+  $("#confirm-ok").click();
+  await settle();
+  assert.ok(context.buttonBusy(button("Delete")));
+  events();
+  await settle();
+  await reply(paused);
+  await deleted({ schedules: [], time_zone: active.time_zone });
+  checkPaused();
+  assert.ok(!context.buttonBusy(button("Delete")));
+  await reply(paused);
+});
+
+test("a page read after invalidation cannot share the pending pre-change answer", async (t) => {
+  const load = context.beginLoad();
+  t.after(() => context.endLoad(load));
+  const from = reads();
+  const reply = hold();
+  context.loadSchedules();
+  await settle();
+  context.loadChanged();
+  context.loadSchedules();
+  context.loadSchedules();
+  await settle();
+  assert.equal(reads(), from + 1);
+  await reply(running);
+  assert.equal(reads(), from + 2);
+  assert.equal(card().querySelector(".task-top .tag").textContent, "Active");
+  await reply(paused);
+  checkPaused();
+  await context.loadSchedules();
+  assert.equal(reads(), from + 2);
+  checkPaused();
+});
+
+test("50 events during a read need only one fresh follow-up", async () => {
+  const from = reads();
+  const reply = hold();
+  context.loadSchedules();
+  await settle();
+  events(50);
+  await settle();
+  assert.equal(reads() - from, 1);
+  await reply(running);
+  assert.equal(reads() - from, 2);
+  await reply(finished);
+  assert.equal(reads() - from, 2);
+  checkFinished();
+});
+
+test("hidden changes wait for either view, including changes during a follow-up", async () => {
+  const from = reads();
+  const reply = hold();
+  visible(false);
+  events(50);
+  await settle();
+  assert.equal(reads(), from);
+  navigate("#start");
+  await settle();
+  await reply(paused);
+  checkPaused();
+  assert.equal(reads(), from + 1);
+  events();
+  await settle();
+  events();
+  await reply(active);
+  assert.equal(reads(), from + 3);
+  events(50);
+  navigate("#");
+  await settle();
+  await reply(running);
+  assert.equal(reads(), from + 3);
+  visible(true);
+  await settle();
+  await reply(finished);
+  checkFinished();
+  navigate("#start");
+  await settle();
+  navigate("#");
+  await settle();
+  assert.equal(reads(), from + 4, "the other gate has no second read waiting");
+});
+
+test("showing Get started before the first read settles keeps exactly one follow-up", async () => {
+  const from = reads();
+  const reply = hold();
+  events();
+  await settle();
+  visible(false);
+  events(50);
+  await settle();
+  assert.equal(reads(), from + 1);
+  navigate("#start");
+  await settle();
+  assert.equal(reads(), from + 1);
+  await reply(running);
+  assert.equal(reads(), from + 2);
+  await reply(finished);
+  checkFinished();
+  navigate("#");
+  visible(true);
+  await settle();
+  assert.equal(reads(), from + 2);
+});
+
+test("a failed read reports once, retains later changes and does not retry on its own", async (t) => {
+  const load = context.beginLoad();
+  t.after(() => context.endLoad(load));
+  const from = reads();
+  const reply = hold();
+  events();
+  await settle();
+  events(50);
+  await reply({ status: 503, body: { error: "Schedules busy" } });
+  await reply({ status: 503, body: { error: "Schedules unavailable" } });
+  assert.equal(reads() - from, 2);
+  for (const message of ["Schedules busy", "Schedules unavailable"]) {
+    assert.equal(toasts().filter((t) => t.includes(message)).length, 1);
+  }
+  answer(get, finished);
+  await Promise.all([context.loadSchedules(), context.loadSchedules()]);
+  await context.loadSchedules();
+  assert.equal(reads() - from, 3, "normal reads share the new answer, not the failed one");
+  checkFinished();
+});
+
+test("overlapping actions reconcile in server order after both settle", async () => {
+  const from = reads();
+  const save = hold(`PUT ${path}/daily`);
+  const pause = hold(`PATCH ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  answer("POST /api/schedule-check", {});
+  button("Edit").click();
+  await settle();
+  $("#when-time").value = "11:00";
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+  const edited = { when: "daily 11:00", when_parts: { days: [], time: "11:00" } };
+  await save({ ...list(edited), warnings: ["Worker offline"] });
+  assert.equal($("#schedule-warning").textContent, "Worker offline");
+  assert.equal($("#schedule-cancel").textContent, "Done");
+  assert.ok(!context.buttonBusy($("#schedule-submit")));
+  $("#schedule-cancel").click();
+  assert.equal(reads(), from);
+  await pause(paused);
+  assert.equal(state().schedules[0].when, "daily 11:00");
+  assert.ok(button("Pause"));
+  await reply(list({ ...edited, enabled: false }));
+  checkPaused();
+  assert.equal(state().schedules[0].when, "daily 11:00");
+});
+
+test("a refused edit releases both buttons and still reconciles an earlier Pause", async () => {
+  const pause = hold(`PATCH ${path}/daily`);
+  const save = hold(`PUT ${path}/daily`);
+  const reply = hold();
+  const from = reads();
+  button("Pause").click();
+  answer("POST /api/schedule-check", {});
+  button("Edit").click();
+  await settle();
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+  await pause(paused);
+  assert.ok(!context.buttonBusy(button("Pause")));
+  assert.equal(reads(), from);
+  await save({ status: 400, body: { error: "Invalid schedule", warnings: ["Worker offline"] } });
+  assert.ok($("#schedule-dialog").open);
+  assert.equal($("#schedule-error").textContent, "Invalid schedule");
+  assert.equal($("#schedule-warning").textContent, "Worker offline");
+  assert.ok(!context.buttonBusy($("#schedule-submit")));
+  await reply(paused);
+  checkPaused();
+  assert.equal(reads(), from + 1);
+  $("#schedule-cancel").click();
+});
+
+test("a superseded save still finishes the dialog and shows its warning", async () => {
+  const save = hold(`PUT ${path}/daily`);
+  const reply = hold();
+  answer("POST /api/schedule-check", {});
+  button("Edit").click();
+  await settle();
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+  events();
+  await settle();
+  await reply(finished);
+  const saved = list({ next_unix: 1735722000 }, "UTC");
+  await save({ ...saved, warnings: ["Check this schedule"] });
+  checkFinished();
+  assert.equal($("#schedule-warning").textContent, "Check this schedule");
+  assert.equal($("#schedule-h").textContent, `Saved 'daily'; next run ${context.when(1735722000, saved.time_zone)}`);
+  assert.equal($("#schedule-cancel").textContent, "Done");
+  assert.ok(!context.buttonBusy($("#schedule-submit")));
+  $("#schedule-cancel").click();
+  await reply(finished);
+  checkFinished();
+});

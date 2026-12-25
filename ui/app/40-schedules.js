@@ -94,9 +94,50 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
   return `${andList.format(days.map((d) => dayName(d, "long")))} at ${at}`;
 }
 
-async function loadSchedules() {
-  const res = await api("/api/schedules");
-  renderSchedules(res.schedules, res.time_zone);
+function scheduleRefresh() {
+  return scheduleRefresh.state ??= {
+    latest: 0, pending: null, reads: null, deferred: null, changes: 0, again: false, reconcile: false,
+  };
+}
+
+/** loadChanged replaces the reads within a load. Only callers on the same side of that
+ * change can share a pending read without asking for another. */
+function loadSchedules() {
+  const refresh = scheduleRefresh();
+  if (refresh.pending && refresh.reads === currentLoad()?.reads) return refresh.pending;
+  return liveSchedules(false);
+}
+
+/** Reads and changes both return the whole list. Only the latest request may draw it, but
+ * overlapping requests need a final read: the agent can apply changes in either order. */
+async function scheduleRequest(path, init) {
+  const refresh = scheduleRefresh();
+  const request = ++refresh.latest;
+  if (refresh.changes || refresh.pending) refresh.reconcile = true;
+  if (init) refresh.changes++;
+  try {
+    const res = await api(path, init);
+    if (!res.error && request === refresh.latest && (init || !refresh.again)) {
+      renderSchedules(res.schedules, res.time_zone);
+    }
+    return res;
+  } catch (err) {
+    // loadRead also shares failures. Let the next refresh try this endpoint again.
+    if (!init) currentLoad()?.reads.delete(path);
+    throw err;
+  } finally {
+    if (init) refresh.changes--;
+    else {
+      refresh.pending = null;
+      refresh.reads = null;
+    }
+    // Events needn't wait for a slow action reply. Reconcile once all changes settle.
+    if (!refresh.pending && (refresh.again || (refresh.reconcile && !refresh.changes))) {
+      refresh.again = false;
+      refresh.reconcile = false;
+      Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
+    }
+  }
 }
 
 function renderSchedules(schedules, zone = state.scheduleZone) {
@@ -118,12 +159,12 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
     if (buttonBusy(button)) return;
     const restore = markBusy(button);
     try {
-      const res = await api(path, init);
-      renderSchedules(res.schedules, res.time_zone);
+      await scheduleRequest(path, init);
       if (done) toast(done);
     } catch (err) {
-      restore();
       toast(err.message, "error");
+    } finally {
+      restore();
     }
   };
   for (const s of shown) {
@@ -383,10 +424,10 @@ async function submitSchedule(e) {
     if (editing) {
       const body = { when: at };
       if ($("#schedule-replan").checked) body.plan = plan;
-      res = await api(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
+      res = await scheduleRequest(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
     } else {
       const book = state.playbook;
-      res = await api("/api/schedules", {
+      res = await scheduleRequest("/api/schedules", {
         method: "POST",
         body: JSON.stringify({ name, when: at, plan, source: book ? `playbook ${book}` : "" }),
       });
@@ -401,11 +442,11 @@ async function submitSchedule(e) {
       error.textContent = res.error;
       return;
     }
-    renderSchedules(res.schedules, res.time_zone);
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
     if (!editing) planDraftDone(plan);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
-    const message = `${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`;
+    const next = saved?.next_unix ? `; next run ${when(saved.next_unix, res.time_zone)}` : "";
+    const message = `${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${next}`;
     // A late answer must not close a newly opened dialog or replace its check.
     if (!current()) {
       toast([message, warnings].filter(Boolean).join("\n"));
