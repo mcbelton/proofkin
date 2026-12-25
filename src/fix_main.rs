@@ -51,6 +51,9 @@
 //!   A person's issue that names no failed run on the default branch skips the triage: it is
 //!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
 //!   or the boss is blocked.
+//! - **Where its steps run.** While work is kept off the boss's machine, the plan's steps go to
+//!   their folder's squad, not to that machine's agents by name; only those no other member can
+//!   run stay there, and the plan's description says why (see [`placing`]).
 //! - **One plan per break.** Each plan works on its issue (`issue=` on the step that fixes it),
 //!   so its card links the issue and its pull request closes it. A new failure of a workflow
 //!   comments on its open issue, which is taken once; the plan's steps read the issue's comments
@@ -103,6 +106,7 @@ pub(crate) mod evidence;
 mod github;
 pub mod hold;
 mod merged_fix;
+mod placing;
 mod recovered;
 mod resolved;
 pub mod revert;
@@ -113,6 +117,7 @@ pub(crate) use github::already_running;
 use github::{Github, OpenIssue, Rerun, Run};
 use merged_fix::Awaited;
 pub use merged_fix::MergedFix;
+pub use placing::Members;
 use recovered::{MainNow, recovered_answer};
 use takers::Claim;
 pub use takers::TakenByOther;
@@ -188,6 +193,11 @@ pub trait Boss: Send + Sync {
     async fn draft(&self, ask: crate::plan_draft::Ask) -> Result<String>;
     /// Starts plan `text`: its id and its run's.
     async fn start(&self, text: String) -> Result<(u64, String)>;
+    /// Who may run the plans' steps now, and whether work is kept off this machine (see
+    /// [`Members`]). None: the plans start as drafted.
+    fn members(&self) -> Option<Members> {
+        None
+    }
     /// The plans that wait or run.
     fn plans(&self) -> Vec<LivePlan>;
     /// Sets plan `plan`'s priority to `to` for `by`, which the audit log keeps: what it was,
@@ -1843,7 +1853,10 @@ impl Intake<'_> {
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {
-            Ok(text) => crate::plan::with_priority(&diagnosis_unapplied(&text), priority),
+            Ok(text) => {
+                let text = self.placed(repo, number, diagnosis_unapplied(&text));
+                crate::plan::with_priority(&text, priority)
+            }
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
         };
         let text = match (taken.verdict, taken.facts.as_ref().and_then(|f| f.run)) {
@@ -1935,6 +1948,25 @@ impl Intake<'_> {
                 ),
             )
             .await
+    }
+
+    /// Drafted plan `text` for issue `number` with its steps placed off this machine while work
+    /// is kept off it (see [`placing`]), or as drafted, which the feed says, when it can't be.
+    fn placed(&self, repo: &str, number: u64, text: String) -> String {
+        let Some(members) = self.boss.members() else {
+            return text;
+        };
+        placing::place(&text, &members, self.profile).unwrap_or_else(|| {
+            self.boss.tell(
+                "warn",
+                &format!(
+                    "Fix main first: the plan for {repo}#{number} starts with its steps where \
+                     the draft puts them, though work is kept off this machine: the boss \
+                     couldn't place them elsewhere"
+                ),
+            );
+            text
+        })
     }
 
     /// Keeps why the boss couldn't `what` for issue `number`, and says it in the feed unless it

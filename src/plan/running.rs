@@ -28,8 +28,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    FolderWait, FullMachine, IndependentWait, ModelWait, folder_queue_card, pause_wait,
-    queued_folder, waits_for_member,
+    FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card, pause_wait,
+    queued_folder, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -3017,7 +3017,10 @@ pub(crate) async fn run_plan_reporting(
                                     );
                                 }
                                 if let Some(takeover) = &ask.takeover {
-                                    note = Some(takeover.assignment_note(&peer.name));
+                                    note = Some(still_branch_here(
+                                        note.as_deref(),
+                                        takeover.assignment_note(&peer.name),
+                                    ));
                                     task.prompt = format!(
                                         "Follow open pull request #{} from {}",
                                         takeover.pull.number, ask.branch
@@ -4596,13 +4599,10 @@ pub(crate) async fn run_plan_reporting(
                         if let Some(pull) = taken.or_else(|| ctx.resume.pulls.get(&id)) {
                             let adopted = pull.request.note(peer);
                             if progress.text.contains(&adopted) {
-                                *note = adopted;
+                                *note = still_branch_here(Some(note), adopted);
                             }
                         }
-                        if !progress.text.contains(note.as_str()) {
-                            progress.text.push_str("; ");
-                            progress.text.push_str(note);
-                        }
+                        add_note(&mut progress.text, note);
                     }
                     merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);
@@ -4634,6 +4634,12 @@ pub(crate) async fn run_plan_reporting(
                             }) => Some(before),
                             _ => None,
                         };
+                        // What this agent says of the step itself, such as that its peer
+                        // reconnects, keeps the checks its pull request left to CI (#3833).
+                        if progress.opening_warning.is_none() {
+                            progress.opening_warning =
+                                before.and_then(|before| before.opening_warning.clone());
+                        }
                         history.time(&mut progress, before, peer, step, merge_queue::now_ms());
                     }
                     // How much of its timeout it has used, once its task runs (#1629).

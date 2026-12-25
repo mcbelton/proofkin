@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "KEPT-OFF-BRANCH-HOLDER-3938-1",
+      "area": "plans",
+      "claim": "With work kept off the boss's machine, a pull request step whose branch a peer on that machine holds goes to that peer when no member of its squad elsewhere can run it, with its CI fix rounds. Its card says it \"runs here though work is kept off this machine: its branch is here\", also once it follows its open pull request again. Placement never picks another agent on that machine for the step, and squad, #any and fallback steps still wait (issue #3938).",
+      "tests": [
+        "lib::plan::placement::with_work_off_only_the_pull_request_step_of_a_branch_held_here_runs_here",
+        "lib::plan::placement::a_step_kept_with_its_branch_still_says_so_when_it_follows_its_pull_request_again",
+        "agents::with_work_off_a_pull_request_opens_on_the_boss_machine_where_its_branch_is",
+        "pull_reviews::with_work_off_a_ci_fix_round_runs_on_the_boss_machine_where_its_branch_is",
+        "pull_reviews::with_work_off_an_open_pull_request_is_followed_again_on_the_boss_machine"
+      ]
+    }
+  ]
+}

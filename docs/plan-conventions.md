@@ -50,6 +50,7 @@ models: docs claude-sonnet-5.5 high, design max
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
+| `fan_in_timeout: 45m` | The least time a [fan-in (join) step](evidence-driven-development.md#fan-in-steps) in the folder needs for up to three branches, as a `timeout=` writes it: each branch past three adds 5 minutes ([A fan-in's timeout](#a-fan-ins-timeout)) | `timeout=` on a join that the conventions add before a pull request step. For other fan-ins, the model is told it and writes their `timeout=`, and the plan check warns of a shorter one |
 | `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
 | `flaky: a, b` | Extra [known flaky tests](#known-flaky-tests) by test ID, such as `pull_reviews::a_test` | None: the folder's agent reads them when a pull request's check fails |
 | `models: kind model effort, ...` | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
@@ -82,6 +83,42 @@ checks as they are.
 A key the drafter doesn't know, or a value it can't use, leaves the whole file out. The
 draft's problems then show a warning that says why. The file is at most 16 KB, and a link
 (for `.proofkin` or for the file) isn't followed.
+
+### A fan-in's timeout
+
+Issue [#3827](https://github.com/mcbelton/proofkin/issues/3827). A fan-in (join) step
+resolves conflicts between its branches and runs its checks on a busy worker, so it often
+runs longer than a 15 or 20 minute `timeout=`, and each timeout costs a rerun of the whole
+join. A repository's conventions can state the timeout its fan-ins need in a settings line of
+`.proofkin/plan-conventions.md`:
+
+```markdown
+---
+fan_in_timeout: 45m
+---
+```
+
+A fan-in of N branches then needs at least `fan_in_timeout` plus 5 minutes for each branch
+past three: 45 minutes for up to three branches, 55 for five, 65 for seven. The branches are
+the steps it names in `apply=`; one that it only runs `after` doesn't count. The drafter tells
+the model this rule, and a join that the conventions add before a pull request step gets that
+`timeout=`.
+
+The plan check warns when a fan-in step's effective timeout is shorter than that. The
+effective timeout is the step's own `timeout=`, or the default step timeout when it sets none:
+an hour for Copilot, the longest one of its runs may take. So with `fan_in_timeout: 45m`, a
+Copilot fan-in with no `timeout=` is warned of only from seven branches. Claude and Codex runs
+have no default limit, so their fan-ins with no `timeout=` aren't warned of. The warning names
+the step and the minimum, ends with `(fan_in_timeout: 45m)`, as
+[How the plan check warns](#how-the-plan-check-warns) describes, and offers to set the
+minimum. It warns only about steps in folders whose repository's conventions have the
+`fan_in_timeout:` line: a repository without it gets no such warning, and its fan-ins keep the
+timeouts their plans give them.
+
+A `timeout=` is at most 7 days. Where the minimum for a fan-in's branches is longer, such as
+four branches with `fan_in_timeout: 7d`, no `timeout=` meets it: the warning says so and offers
+no fix, and a join that the conventions add gets `timeout=7d` and the same warning. Join fewer
+branches, or shorten `fan_in_timeout:`.
 
 ## Where the drafter finds them
 
@@ -527,7 +564,8 @@ editor), and in the console's `/plan`.
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | With `checks: ci` and a `verify:` without `test` or `claims`, a model step runs the whole suite (`verify=test` or `verify=claims`). The warning names the step, and the plan's `// decision:` line that says why, if it has one ([The whole suite in CI](#the-whole-suite-in-ci)) | `(checks: ci)` | **Remove verify=...**, when the step keeps other checks |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
-| In a folder whose conventions ship through pull requests (`checks: ci` or `pr_labels:`), no step opens a pull request: the warning says the work stays on the workers' branches | `(checks: ci)`, else `(pr_labels: windows)` | **Open a pull request on #devboxes:folder**, which adds `ship after <its last steps> pr #devboxes:folder labels=windows <title>`; work on separate branches is joined first (`join after a,b #devboxes:folder apply=a,b verify=... Join the work of a and b`), and the pull request comes after the join and the last steps. None when no such plan parses |
+| In a folder whose conventions ship through pull requests (`checks: ci` or `pr_labels:`), no step opens a pull request: the warning says the work stays on the workers' branches | `(checks: ci)`, else `(pr_labels: windows)` | **Open a pull request on #devboxes:folder**, which adds `ship after <its last steps> pr #devboxes:folder labels=windows <title>`; work on separate branches is joined first (`join after a,b #devboxes:folder apply=a,b verify=... Join the work of a and b`, with the `timeout=` that `fan_in_timeout:` gives it), and the pull request comes after the join and the last steps. None when no such plan parses |
+| A fan-in step in the folder has an effective timeout (its `timeout=`, or the default step timeout when it sets none: an hour for Copilot, no limit for Claude and Codex) shorter than the minimum for its branches. The warning names the minimum. None when the folder's conventions have no `fan_in_timeout:` line, or when the default already meets the minimum ([A fan-in's timeout](#a-fan-ins-timeout)) | `(fan_in_timeout: 45m)` | **Set timeout=...**, the minimum for its branches. None when that is longer than the 7 days a `timeout=` may be: the warning says so |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
 | A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
 | With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which counts the files it shares and lists them under it, those that make the plan wait first and the shared docs apart, then says that the conventions add this wait when the plan starts, even without a `wait:` line, so deleting its `wait:` lines doesn't stop it | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N**; and **Run without waiting**, which replaces the plan's `wait:` lines with `wait: off` ([A plan that waits for nothing](#a-plan-that-waits-for-nothing)) |
