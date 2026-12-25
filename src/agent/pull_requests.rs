@@ -93,6 +93,8 @@ struct RequestedReview {
     head: String,
     comments: Vec<String>,
     allow: Vec<String>,
+    /// A round began with `allow`: only its own retries may use it again.
+    started: bool,
 }
 
 /// A new attempt can wait for main even if the previous one needed a person. Don't
@@ -335,7 +337,9 @@ pub(super) async fn kept_review(
     for (thread, answer) in threads.iter().zip(&result.answers) {
         shown.push(match answer.answer {
             Decision::AlreadyFixed => {
-                Some(shown_fixed(wt, thread, answer.named_commit(), &tip.commit).await?)
+                let shown = shown_fixed(wt, thread, answer.named_commit(), &tip.commit).await?;
+                // An edit the policy refused waits for a person, whatever the commit shows.
+                Some(shown).filter(|shown| shown.is_err() || answer.refusal.is_none())
             }
             Decision::Fixed | Decision::Declined => None,
         });
@@ -899,10 +903,11 @@ impl Inner {
                 crate::pulls::reviews_text(&reviews)
             );
             output += &crate::pulls::labels_text(&labeled, &unlabeled);
-            if let Some(asks) = self.pull_asks(id, task_id) {
-                for grant in asks.round_grants.lock().unwrap().iter() {
-                    output += &format!("\n\n{grant}");
-                }
+            for grant in self
+                .granted_rounds(pulls.as_ref(), id, task_id, &share, &opened, ask)
+                .await
+            {
+                output += &format!("\n\n{grant}");
             }
             if let Some(warning) = warning {
                 output += &format!("\n\n⚠️ {warning}");
@@ -1196,6 +1201,7 @@ impl Inner {
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
         // and by Run CI again (#1367).
         let asks = Arc::new(PullAsks::default());
+        let workers = ask.workers(self.endpoint.id());
         // The boss's lessons pull request it repairs (#2816), whose rounds are checked first.
         *asks.lessons.lock().unwrap() = ask.lessons.as_deref().cloned();
         // The round in progress where the step moved from, which goes on here (#1600).
@@ -1297,7 +1303,7 @@ impl Inner {
             .iter()
             .map(|name| crate::pulls::reviewer_name(name).to_owned())
             .collect();
-        let mut retrying_reviews = None;
+        let mut retrying_reviews: Option<RequestedReview> = None;
         // The last head a maintenance round here pushed, and what that round was: the wait
         // for its checks names it.
         let mut pushed_round: Option<(String, String)> = None;
@@ -1566,7 +1572,8 @@ impl Inner {
                     Ok(Some(author)) => {
                         head.clone_from(&tip.commit);
                         unasked_push = false;
-                        retrying_reviews = None;
+                        // An ask no round took up yet still stands on the new head.
+                        retrying_reviews = retrying_reviews.filter(|request| !request.started);
                         let short: String = head.chars().take(7).collect();
                         let note = format!("adopted head {short} pushed by {author}");
                         self.pull_wait(
@@ -1658,6 +1665,7 @@ impl Inner {
             };
             if let Some(snapshot) = &mut snapshot {
                 rounds.sync(snapshot);
+                asks.restore_grants(|| rounds.grants(&opened.url, &workers));
                 if ask.lessons.is_some() {
                     *asks.lessons_read.lock().unwrap() = rounds.refused().map(str::to_owned);
                 }
@@ -2266,7 +2274,7 @@ impl Inner {
                     unasked_push = true;
                 }
                 last_wait.clear();
-                retrying_reviews = None;
+                retrying_reviews = retrying_reviews.filter(|request| !request.started);
                 continue; // Never report readiness from the snapshot before a push.
             }
 
@@ -2860,7 +2868,7 @@ impl Inner {
                     declines = reviews
                         .replied
                         .iter()
-                        .filter_map(|t| t.worker_decline(&opened.url, &self.endpoint.id()))
+                        .filter_map(|t| t.worker_decline(&opened.url, &workers))
                         .collect();
                     let can_grant = address
                         && declines.iter().any(|d| d.refusal.is_some())
@@ -3133,6 +3141,46 @@ impl Inner {
         );
     }
 
+    /// What the owner let the step's review rounds change beyond their pull request's files,
+    /// for its signed output. A step that took the pull request over, or found it open, reads
+    /// what earlier rounds recorded when it ended before its first look at the comments.
+    async fn granted_rounds(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        ask: &PullRequestAsk,
+    ) -> Vec<String> {
+        let asks = self.pull_asks(id, task_id).unwrap_or_default();
+        let earlier = ask.takeover.is_some() || opened.existed;
+        if earlier && !asks.grants_restored.load(Ordering::SeqCst) {
+            let read = async {
+                let now = pulls.status(&share.name, opened.number).await?;
+                let tip = now.head.context("GitHub didn't report its head")?;
+                pulls.review_threads(&share.name, &tip.id, true).await
+            };
+            match read.await {
+                Ok(reviews) => asks.restore_grants(|| {
+                    reviews.map_or_else(Vec::new, |reviews| {
+                        reviews.grants(&opened.url, &ask.workers(self.endpoint.id()))
+                    })
+                }),
+                Err(error) => {
+                    let note = format!(
+                        "Couldn't read which files the owner let earlier review rounds change: \
+                         {error:#}"
+                    );
+                    let mut grants = asks.round_grants.lock().unwrap();
+                    grants.push(crate::redact::redact(&note).0);
+                }
+            }
+        }
+        let grants = asks.round_grants.lock().unwrap();
+        grants.clone()
+    }
+
     /// The linked repository for a free flake re-run or a comparison with main.
     async fn ci_repository(
         &self,
@@ -3365,10 +3413,19 @@ impl Inner {
             !no_model && (!reviews.candidates.is_empty() || !reviews.replied.is_empty());
         // Address review comments (#1388): a round on every open thread its rounds act on,
         // the declined ones included, even after the automatic rounds stopped.
-        if let Some(request) = retrying
-            && (request.head != tip.commit || request.comments != reviews::review_key(&pending))
-        {
-            *retrying = None;
+        let mut moved_on = false;
+        if let Some(request) = retrying {
+            let comments = reviews::review_key(&pending);
+            if request.head != tip.commit || request.comments != comments {
+                // The ask still stands, but files granted to a round that began don't pass to
+                // one on another head or other comments.
+                if std::mem::take(&mut request.started) {
+                    request.allow.clear();
+                }
+                request.head.clone_from(&tip.commit);
+                request.comments = comments;
+                moved_on = true;
+            }
         }
         let mut addressing = address.take();
         let manual = retrying.is_some()
@@ -3451,8 +3508,11 @@ impl Inner {
                 head: tip.commit.clone(),
                 comments: reviews::review_key(&pending),
                 allow: addressing.unwrap_or_default(),
+                started: false,
             });
             *retry_requested = false;
+        } else if moved_on {
+            retry.restart();
         }
         if let Some(wait) = retry.waiting() {
             return Err(wait.clone());
@@ -3483,7 +3543,13 @@ impl Inner {
             &format!("{round}: addressing {} review comments", pending.len()),
             None,
         );
-        let allow = retrying.as_ref().map_or(&[][..], |r| r.allow.as_slice());
+        let allow = match retrying {
+            Some(request) => {
+                request.started = true;
+                request.allow.as_slice()
+            }
+            None => &[],
+        };
         let result = self
             .address_pull_reviews(
                 pulls,
@@ -3553,14 +3619,21 @@ impl Inner {
         let basis = pull_work_basis(original, &based_on, pushed.as_deref(), merger);
         let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
-        let body = if count {
-            format!(
-                "{summary}\n\n{}",
-                rounds.start(&pending, pushed.clone()).marker()
+        let mut body = summary.clone();
+        // The files the owner granted its rounds so far, for the step's output wherever it ends.
+        if let Some(asks) = self.pull_asks(id, task_id)
+            && let Some(marker) = reviews::grants_marker(
+                &opened.url,
+                &asks.round_grants.lock().unwrap(),
+                self.endpoint.secret_key(),
             )
-        } else {
-            summary.clone()
-        };
+        {
+            body += &format!("\n\n{marker}");
+        }
+        if count {
+            // Its marker is the comment's last line.
+            body += &format!("\n\n{}", rounds.start(&pending, pushed.clone()).marker());
+        }
         let posted = match retry_transient(Repeat::IfUnsent, || {
             pulls.comment(&share.name, &tip.id, &body)
         })
@@ -3675,6 +3748,7 @@ impl Inner {
                     &tip.commit,
                     None,
                     threads_key,
+                    (&retry.pull_changes, allow),
                 )
                 .await;
             // A lessons repair pushes only what its rules allow, and replies to nothing when

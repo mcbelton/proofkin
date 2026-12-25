@@ -2730,6 +2730,7 @@ async fn try_review(
         .as_deref()
         .context("no worker for this review")?
         .parse::<iroh::EndpointId>()?;
+    let workers = ask.workers(worker);
     let pr = &batch.pull;
     ensure!(
         pr.in_repo(&host, &slug),
@@ -2759,7 +2760,7 @@ async fn try_review(
             let snapshot = creds.decline_threads(&slug, &initial).await?;
             let threads: Vec<_> = snapshot.replied.iter().filter_map(|thread| {
                 crate::signoff::Decline::confirmed(
-                    thread, batch.declines.get(&thread.id)?, &pr.url, &worker,
+                    thread, batch.declines.get(&thread.id)?, &pr.url, &workers,
                 )
             }).collect();
             ensure!(!threads.is_empty(), "the declined threads changed before the boss could review them");
@@ -4633,6 +4634,7 @@ pub(super) async fn watch_without_peer(
                 branch: git.branch.clone(),
                 commit: commit.to_owned(),
                 repo: Some(repo.clone()),
+                workers: pull.request.workers.clone(),
             },
         );
         match receipt {

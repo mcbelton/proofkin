@@ -2095,6 +2095,7 @@ mod tests {
                     host: "github.com".into(),
                     slug: "acme/app".into(),
                 }),
+                workers: Vec::new(),
             },
         )
         .unwrap();

@@ -695,10 +695,15 @@ ship after ok pr @alice:shop
   - **A decline the sandbox forced.** When the workspace policy refused a round's change to a
     file, the round's reply to the thread is marked **refused by policy**, naming the file and
     the rule. The worker signs that record for the pull request, thread and comment it
-    answered. A reviewer or model saying the same thing doesn't count. The boss neither
-    resolves the thread nor asks for a redo, even with delegated sign-offs on. Other
-    declines are judged as usual. If the round can't tell which thread needed a refused
-    edit, it reports the file and rule and leaves the threads open rather than guessing.
+    answered, and it still counts after the step moves to another worker. A reviewer or model
+    saying the same thing doesn't count. The boss neither resolves the thread nor asks for a
+    redo, even with delegated sign-offs on, and runs no model when policy holds every thread.
+    Other declines are judged as usual. Shell commands count too, for the files they plainly
+    write, such as `echo x > .proofkin/.env`. A refused thread isn't resolved as already
+    fixed. If no thread in the round was fixed, the round drops its partial edits. If the
+    round can't tell which thread needed a refused edit, it reports every such file and rule
+    and leaves the threads open rather than guessing. A Claude worker needs a bridge that
+    reports refused edits; with an older one the round fails and names `proofkin setup`.
     The step waits for a person. Its card says what you can do:
     - for a file the owner can grant, let a round change it once with `allow` (below);
     - or fix the file by hand, push, then use **Address review comments** on the step's card.
@@ -712,9 +717,13 @@ ship after ok pr @alice:shop
     request's HTTPS URL instead of its number if several repositories have that number. The
     boss and worker must run v0.56.39 or later. An older boss gets only ordinary declines
     to judge. The grant covers just that round, including retries
-    on the same head and comments. It doesn't approve the merge. Once pushed, later rounds can
+    on the same head and comments. If they change before the round starts, the grant stays
+    for it; if they change between its tries, the round you asked for still runs, without the
+    grant. Work kept from a stopped try is applied only if the next try may change every file
+    in it. The grant doesn't approve the merge. Once pushed, later rounds can
     edit that file because it's in the pull request's diff. The round's report and the run
     record name it, for example *the owner let this round change `.proofkin/plan-conventions.md`*.
+    The step's final output names it too, even after the step moved or its worker restarted.
 - A failed round says why a person is needed and the pull request stays open. The step tries
   a thread automatically only once per new reviewer comment, with at most three automatic
   review rounds per pull request. CI fixes don't use any of them. It counts earlier rounds from its own summary

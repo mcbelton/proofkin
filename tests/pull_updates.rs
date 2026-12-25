@@ -2172,6 +2172,7 @@ impl StoppedPull<'_> {
                 from: "worker".into(),
                 why: "moved by you".into(),
                 round: None,
+                workers: Vec::new(),
             })),
             boss_merges: true,
             people: Default::default(),

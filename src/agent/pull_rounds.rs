@@ -199,26 +199,35 @@ impl PullTask<'_> {
         for (answer, thread) in answers.iter_mut().zip(threads) {
             answer.refusal = refused.iter().find(|r| r.matches(&thread.path)).cloned();
         }
-        // A comment on one file can require editing another. Attribute an unanchored
-        // refusal only when there is one possible answer, never by reading the prose.
-        if let Some(other) = refused
+        // A comment on one file can require editing another. Attribute an unanchored refusal
+        // only when it is the only one and one answer is left, never by reading the prose. A
+        // fixed answer counts: its thread may have needed the refused edit too.
+        let other: Vec<_> = refused
             .into_iter()
-            .find(|r| !threads.iter().any(|t| r.matches(&t.path)))
-        {
-            let mut possible = answers.iter_mut().filter(|answer| {
-                answer.refusal.is_none() && (!changed || answer.answer != Decision::Fixed)
-            });
-            if let Some(answer) = possible.next() {
-                if possible.next().is_some() {
-                    // An unmarked decline could let the boss resolve the blocked thread.
-                    let file = conflicts_named(std::slice::from_ref(&other.file));
-                    bail!(
-                        "Refused by policy: {file} {}. The round can't tell which review thread \
-                         needed this edit. Fix it by hand, then use Address review comments.",
-                        other.rule.round_reason()
-                    );
-                }
-                answer.refusal = Some(other);
+            .filter(|r| !threads.iter().any(|t| r.matches(&t.path)))
+            .collect();
+        let mut unmarked = answers.iter_mut().filter(|a| a.refusal.is_none());
+        match (other.as_slice(), unmarked.next(), unmarked.next()) {
+            ([], ..) => {}
+            ([refusal], Some(answer), None) => answer.refusal = Some(refusal.clone()),
+            // An unmarked decline could let the boss resolve the blocked thread.
+            _ => {
+                let files: Vec<_> = other
+                    .iter()
+                    .map(|r| {
+                        let file = conflicts_named(std::slice::from_ref(&r.file));
+                        format!("{file} {}", r.rule.round_reason())
+                    })
+                    .collect();
+                let (needed, fix) = match other.len() {
+                    1 => ("this edit", "it"),
+                    _ => ("each edit", "them"),
+                };
+                bail!(
+                    "Refused by policy: {}. The round can't tell which review thread needed \
+                     {needed}. Fix {fix} by hand, then use Address review comments.",
+                    files.join("; ")
+                );
             }
         }
         for answer in &mut answers {
@@ -230,7 +239,10 @@ impl PullTask<'_> {
         let fixed = answers.iter().any(|a| a.answer == Decision::Fixed);
         match (fixed, changed) {
             (true, false) => bail!("the model said it fixed review comments but changed no files"),
-            (false, true) => bail!("the model changed files but fixed no review comment"),
+            // A policy decline is kept: the round discards the partial edits made beside it.
+            (false, true) if answers.iter().all(|a| a.refusal.is_none()) => {
+                bail!("the model changed files but fixed no review comment")
+            }
             _ => Ok(answers),
         }
     }
@@ -2096,6 +2108,7 @@ impl Inner {
                         &tip.commit,
                         Some(checks.as_str()),
                         Vec::new(),
+                        (&retry.pull_changes, &[]),
                     )
                     .await;
                 // A lessons repair pushes only what its rules allow (#2816): its model runs
@@ -3847,6 +3860,45 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         MachineStop(why).into()
     }
 
+    /// The `.proofkin/` files a round may change in `workspace`, which its model and the work an
+    /// earlier try or peer kept for it both keep to: those its pull request changes
+    /// (`pull_changes`), a lessons repair's file, and those the owner granted this round
+    /// (`allow`), which are also listed apart.
+    pub(super) fn round_files(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        workspace: &Workspace,
+        pull_changes: &[String],
+        allow: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let mut changes: Vec<String> = pull_changes
+            .iter()
+            .filter_map(|path| {
+                // Git paths are literal: never grant a different, normalized name.
+                let file = workspace.round_grant(path).ok()?;
+                (file == *path && !file.contains('\u{fffd}')).then_some(file)
+            })
+            .collect();
+        if let Some(lessons) = self.lessons_repair(id, task_id) {
+            changes.push(lessons.file);
+        }
+        if !allow.is_empty() && !self.owns_peer(id) {
+            bail!("only the folder owner's own agent may grant files to a review round");
+        }
+        let mut granted = Vec::new();
+        for path in allow {
+            let file = workspace
+                .round_grant(path)
+                .map_err(|why| anyhow!("{why}"))?;
+            if !changes.contains(&file) {
+                changes.push(file.clone());
+            }
+            granted.push(file);
+        }
+        Ok((changes, granted))
+    }
+
     /// Runs a pull request round's model and checks in `wt` (see [`PullTask`]): its checked
     /// work, or why it has none. A review or CI-fix round goes on with what `handed` says the
     /// peer its step moved from handed on for it (#1600), applied in `wt` already: its checks
@@ -3882,35 +3934,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .or_else(|| providers.first().copied())
             .context("this agent serves no model provider")?;
         let workspace = Workspace::new(&wt.path)?;
-        let mut changes: Vec<String> = retry
-            .pull_changes
+        let allow = match work {
+            PullTask::Reviews(_, allow) => allow,
+            _ => &[],
+        };
+        let (changes, granted) =
+            self.round_files(id, task_id, &workspace, &retry.pull_changes, allow)?;
+        let grants: Vec<String> = granted
             .iter()
-            .filter_map(|path| {
-                // Git paths are literal: never grant a different, normalized name.
-                let file = workspace.round_grant(path).ok()?;
-                (file == *path && !file.contains('\u{fffd}')).then_some(file)
+            .map(|file| {
+                let named = conflicts_named(std::slice::from_ref(file));
+                format!("the owner let this round change {named}")
             })
             .collect();
-        if let Some(lessons) = self.lessons_repair(id, task_id) {
-            changes.push(lessons.file);
-        }
-        let mut grants = Vec::new();
-        if let PullTask::Reviews(_, allow) = work {
-            if !allow.is_empty() && !self.owns_peer(id) {
-                bail!("only the folder owner's own agent may grant files to a review round");
-            }
-            for path in allow {
-                let file = workspace
-                    .round_grant(path)
-                    .map_err(|why| anyhow!("{why}"))?;
-                let named = conflicts_named(std::slice::from_ref(&file));
-                grants.push(format!("the owner let this round change {named}"));
-                if !changes.contains(&file) {
-                    changes.push(file);
-                }
-            }
-        }
-        let refusals = WriteRefusals::default();
+        // Only a review round's answers need the record: other rounds run on older bridges too.
+        let refusals = WriteRefusals::new(matches!(work, PullTask::Reviews(..)));
         let workspace = workspace.with_changes(&changes).recording(&refusals);
         if let PullTask::Conflicts(merge) = work {
             for path in &merge.conflicts {
@@ -4531,6 +4569,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(error);
                     }
                 };
+                // A refused edit left every thread open: none of the round's edits is kept.
+                if changed
+                    && matches!(work, PullTask::Reviews(..))
+                    && answers.iter().all(|a| a.answer != Decision::Fixed)
+                {
+                    wt.stage_pull_changes(&workspace, |_| true).await?;
+                }
                 // A move can hand on the model's answer (#1600), but not this worker's
                 // policy records. In that case hand on just the work for another look.
                 if let Some(here) = &here
@@ -5688,7 +5733,17 @@ mod tests {
         let mut wt = worktree().await.unwrap();
         let lint = Some("CI / lint");
         let carried = inner
-            .carry_round(&requester, 7, &opened, round, &mut wt, &head, lint, vec![])
+            .carry_round(
+                &requester,
+                7,
+                &opened,
+                round,
+                &mut wt,
+                &head,
+                lint,
+                vec![],
+                (&[], &[]),
+            )
             .await;
         assert!(carried.is_none());
         assert!(asks.handed.lock().unwrap().is_some(), "left for its round");
@@ -5697,7 +5752,17 @@ mod tests {
         // With its model's answer: its checks run on the work handed on, without the model.
         let mut wt = worktree().await.unwrap();
         let carried = inner
-            .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
+            .carry_round(
+                &requester,
+                7,
+                &opened,
+                round,
+                &mut wt,
+                &head,
+                build,
+                vec![],
+                (&[], &[]),
+            )
             .await;
         let work = PullTask::Ci(&failures, None, &head);
         let mut retry = RetryRound::default();
@@ -5755,7 +5820,17 @@ mod tests {
         *asks.handed.lock().unwrap() = Some(("w1".to_owned(), moved("CI / build", None)));
         let mut wt = worktree().await.unwrap();
         let carried = inner
-            .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
+            .carry_round(
+                &requester,
+                7,
+                &opened,
+                round,
+                &mut wt,
+                &head,
+                build,
+                vec![],
+                (&[], &[]),
+            )
             .await;
         let work = PullTask::Ci(&failures, None, &head);
         let mut retry = RetryRound::default();
@@ -6091,7 +6166,11 @@ mod tests {
                         body: body.clone(),
                     });
                     let copy = ReviewThreads::from_host("worker", vec![forged], None);
-                    assert!(copy.replied[0].worker_decline("pr", &agent.id()).is_none());
+                    assert!(
+                        copy.replied[0]
+                            .worker_decline("pr", &[agent.id()])
+                            .is_none()
+                    );
                 }
                 original.comments.push(HostComment {
                     id: "worker-reply".into(),
@@ -6102,8 +6181,10 @@ mod tests {
             }
             let read_back = ReviewThreads::from_host("worker", posted, None);
             let refusal = |i: usize| {
+                // The step moved since: the worker that signed it is one that followed it
+                // before.
                 read_back.replied[i]
-                    .worker_decline("pr", &agent.id())
+                    .worker_decline("pr", &[key, agent.id()])
                     .and_then(|d| d.refusal)
             };
             assert!(refusal(0).is_none());
@@ -6116,7 +6197,9 @@ mod tests {
                 // Even under the worker's host account the marker must match the worker
                 // endpoint and pull request. A copied one is just an ordinary decline.
                 for (pull, worker) in [("different PR", agent.id()), ("pr", key)] {
-                    let decline = read_back.replied[1].worker_decline(pull, &worker).unwrap();
+                    let decline = read_back.replied[1]
+                        .worker_decline(pull, &[worker])
+                        .unwrap();
                     assert!(decline.refusal.is_none());
                 }
             }
@@ -6139,6 +6222,208 @@ mod tests {
     #[tokio::test]
     async fn an_owner_grant_allows_one_extra_proofkin_file_only_for_that_review_round() {
         protected_rounds(&[true, false]).await;
+    }
+
+    /// A review thread on each of `paths`, from a person.
+    fn threads_on(paths: &[&str]) -> reviews::ReviewThreads {
+        let open = paths.iter().map(|path| reviews::HostThread {
+            id: (*path).to_owned(),
+            path: (*path).to_owned(),
+            line: Some(1),
+            comments: vec![reviews::HostComment {
+                id: format!("comment-{path}"),
+                author: Some("reviewer".into()),
+                body: "Please change this.".into(),
+            }],
+            url: None,
+        });
+        reviews::ReviewThreads::from_host("worker", open.collect(), None)
+    }
+
+    fn fixed_answers(paths: &[&str]) -> String {
+        let answers: Vec<_> = paths
+            .iter()
+            .map(|path| serde_json::json!({"thread_id": path, "answer": "fixed", "reply": "Done."}))
+            .collect();
+        serde_json::to_string(&answers).unwrap()
+    }
+
+    /// #3975: refused edits to files no thread is on count against answers of `fixed` too, and
+    /// each of them is named when the round can't tell which thread needed it.
+    #[tokio::test]
+    async fn every_refused_edit_and_every_answer_counts_when_a_round_tells_which_thread_it_blocks()
+    {
+        let repo = crate::worktree::tests::repo().await;
+        let judged = |paths: &[&str], refused: &[&str]| {
+            let refusals = WriteRefusals::new(true);
+            let workspace = Workspace::new(repo.path()).unwrap().recording(&refusals);
+            for file in refused {
+                assert!(workspace.check_write(file).is_some());
+            }
+            let found = threads_on(paths);
+            let threads: Vec<_> = found.candidates.iter().collect();
+            PullTask::Reviews(&threads, &[]).answers(&fixed_answers(paths), true, &refusals)
+        };
+        for (paths, refused) in [
+            (&["a.txt", "b.txt"][..], &[SKILL][..]),
+            (&["a.txt"], &[SKILL, SECRET]),
+        ] {
+            let error = judged(paths, refused).err().unwrap().to_string();
+            assert!(error.starts_with("Refused by policy: "), "{error}");
+            for file in refused {
+                assert!(error.contains(file), "{file}: {error}");
+            }
+        }
+        let answers = judged(&["a.txt"], &[SKILL]).unwrap();
+        assert!(answers[0].answer == Decision::Declined);
+        assert_eq!(answers[0].refusal.as_ref().unwrap().file, SKILL);
+    }
+
+    /// Changes `a.txt`, is refused [`SKILL`], and says it fixed the thread on `a.txt`.
+    struct PartialEditor;
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for PartialEditor {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let policy = Workspace::new(&ctx.workspace)?.for_task(task);
+            assert!(policy.check_write(SKILL).is_some());
+            std::fs::write(ctx.workspace.join("a.txt"), "half a fix\n")?;
+            Ok(Ran::new(fixed_answers(&["a.txt"]), None))
+        }
+    }
+
+    /// #3975: a round whose every thread is declined, one for a refused edit, keeps none of the
+    /// edits made beside it, and its answer still says which file was refused.
+    #[tokio::test]
+    async fn a_policy_decline_is_kept_without_the_partial_edits_made_beside_it() {
+        let repo = crate::worktree::tests::repo().await;
+        let head = git_in(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let worktrees = tempfile::tempdir().unwrap();
+        let wt = Worktree::for_pull_request(repo.path(), worktrees.path(), "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        let mut config = crate::agent::tests::local_peer("worker");
+        config.executor = Some(Arc::new(PartialEditor));
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        let key = SecretKey::generate().public();
+        let signed = Evidence::new(EvidenceKind::Task, "worker", key, key, 7);
+        let found = threads_on(&["a.txt"]);
+        let threads: Vec<_> = found.candidates.iter().collect();
+        let verified = Box::pin(agent.inner.run_pull_task(
+            &key,
+            7,
+            Access::Full,
+            &share,
+            &wt,
+            PullTask::Reviews(&threads, &[]),
+            "review round",
+            &signed,
+            &mut RetryRound::default(),
+            CHECK_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        let unchanged = git_in(repo.path(), &["rev-parse", &format!("{head}^{{tree}}")]);
+        assert_eq!(verified.tree, unchanged.trim());
+        assert!(verified.answers[0].answer == Decision::Declined);
+        assert_eq!(verified.answers[0].refusal.as_ref().unwrap().file, SKILL);
+        drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// #3975: what a stopped or moved round changed in `.proofkin/` goes on only in a round that
+    /// may change those files itself, from its pull request's files or its own grant.
+    #[tokio::test]
+    async fn work_kept_for_a_round_applies_only_the_proofkin_files_that_round_may_change() {
+        let repo = crate::worktree::tests::repo().await;
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".proofkin/skills")).unwrap();
+        std::fs::write(root.join(SKILL), "original\n").unwrap();
+        git_in(root, &["add", "-Af"]);
+        let commit = "-c user.name=t -c user.email=t@t commit -qm skill";
+        git_in(root, &commit.split(' ').collect::<Vec<_>>());
+        let head = git_in(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let worktrees = tempfile::tempdir().unwrap();
+        let worktree = || Worktree::for_pull_request(root, worktrees.path(), "p2p/boss/1", &head);
+        let left = Arc::new(crate::worktree::Handover::default());
+        let mut there = worktree().await.unwrap();
+        there.hand_on(Arc::clone(&left));
+        std::fs::write(there.path.join(SKILL), "edited\n").unwrap();
+        left.ask();
+        drop(there);
+        let patch = left.take().expect("what the round changed");
+
+        let key = SecretKey::generate().public();
+        let mut config = crate::agent::tests::local_peer("worker");
+        config.own.peers.push(key);
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let asks = Arc::new(PullAsks::default());
+        let url = "https://github.com/acme/app/pull/7";
+        let pull = crate::pulls::retry::PullRef {
+            number: 7,
+            url: url.to_owned(),
+        };
+        let notify = Arc::new(tokio::sync::Notify::new());
+        agent
+            .inner
+            .served
+            .lock()
+            .unwrap()
+            .pulls
+            .insert((key, 7), (pull, notify, asks.clone()));
+        let opened = Opened {
+            number: 7,
+            url: url.to_owned(),
+            state: "OPEN".to_owned(),
+            existed: true,
+            proof: false,
+        };
+        let skill = [SKILL.to_owned()];
+        for (pull_changes, allow, applies) in [
+            (&skill[..], &[][..], true),
+            (&[], &skill, true),
+            // The grant of the round that made it is over.
+            (&[], &[], false),
+        ] {
+            let moved = crate::pulls::MovedRound {
+                head: head.clone(),
+                check: None,
+                threads: Vec::new(),
+                patch: patch.clone(),
+                answer: None,
+                model: None,
+                provider: None,
+            };
+            *asks.handed.lock().unwrap() = Some(("w1".to_owned(), moved));
+            let mut wt = worktree().await.unwrap();
+            let carried = agent
+                .inner
+                .carry_round(
+                    &key,
+                    7,
+                    &opened,
+                    "review round",
+                    &mut wt,
+                    &head,
+                    None,
+                    Vec::new(),
+                    (pull_changes, allow),
+                )
+                .await;
+            assert_eq!(carried.is_some(), applies);
+            let held = std::fs::read_to_string(wt.path.join(SKILL)).unwrap();
+            assert_eq!(held.trim(), if applies { "edited" } else { "original" });
+        }
+        agent.shutdown().await;
     }
 
     #[tokio::test]
@@ -7317,6 +7602,7 @@ mod tests {
                 &head,
                 None,
                 key.clone(),
+                (&[], &[]),
             )
             .await;
         assert!(carried.is_none(), "nothing was handed on to w1");
@@ -7386,6 +7672,7 @@ mod tests {
                 &head,
                 None,
                 key.clone(),
+                (&[], &[]),
             )
             .await;
         assert!(carried.is_some(), "w2's round goes on with w1's work");
@@ -7626,6 +7913,7 @@ mod tests {
                     &self.head,
                     Some("CI / build"),
                     Vec::new(),
+                    (&[], &[]),
                 )
                 .await;
             (wt, carried)

@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "refused-writes-are-all-recorded",
+      "area": "pull-requests",
+      "claim": "A review round records every file a refused edit or shell command would plainly have written, also when its Claude run then fails, and doesn't start on a Claude bridge that can't report them (#3975).",
+      "tests": [
+        "lib::llm::policy::shell_writes::only_files_a_command_plainly_writes_are_its_targets",
+        "lib::llm::copilot::permissions::a_refused_edit_or_command_records_every_file_it_would_have_written",
+        "lib::llm::bridge::a_failed_claude_run_still_records_the_writes_it_was_denied",
+        "lib::llm::bridge::a_review_round_needs_a_bridge_that_reports_refused_writes"
+      ]
+    },
+    {
+      "id": "refused-edits-never-resolve-a-thread",
+      "area": "pull-requests",
+      "claim": "A round leaves a thread open when policy refused an edit it may need, names every refused file and rule when it can't tell which thread needed them, and drops partial edits when it fixed no thread (#3975).",
+      "tests": [
+        "lib::agent::pull_rounds::every_refused_edit_and_every_answer_counts_when_a_round_tells_which_thread_it_blocks",
+        "lib::agent::pull_rounds::a_policy_decline_is_kept_without_the_partial_edits_made_beside_it"
+      ]
+    },
+    {
+      "id": "kept-round-work-follows-current-permissions",
+      "area": "pull-requests",
+      "claim": "Work kept from a stopped round is applied only when the round that takes it on may change every .proofkin/ file in it (#3975).",
+      "tests": [
+        "lib::agent::pull_rounds::work_kept_for_a_round_applies_only_the_proofkin_files_that_round_may_change"
+      ]
+    },
+    {
+      "id": "asked-review-round-survives-new-comments",
+      "area": "pull-requests",
+      "claim": "An asked-for review round that waits for its next try still runs when comments change, even after the automatic rounds are used up (#3975).",
+      "tests": [
+        "pull_reviews::an_asked_review_round_still_runs_when_comments_change_after_the_automatic_rounds_ended"
+      ]
+    },
+    {
+      "id": "used-grants-stay-on-record",
+      "area": "pull-requests",
+      "claim": "A step reads the grants its earlier rounds used only from records a worker of that step signed for the pull request (#3975).",
+      "tests": [
+        "lib::pulls::reviews::recorded_grants_count_only_as_a_worker_of_the_step_signed_them_for_the_pull_request"
+      ]
+    }
+  ]
+}

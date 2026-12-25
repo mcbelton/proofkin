@@ -423,7 +423,12 @@ impl Executor for Reviewer {
                     answer["check"] = json!(CHECK);
                 }
                 "stale" | "credentials" => {
-                    answer["commit"] = json!(NOT_ON_BRANCH);
+                    let body = thread["comments"][0]["body"].as_str().unwrap();
+                    answer["commit"] = if body.contains(FIXED_ON_BRANCH) {
+                        json!(git(&ctx.workspace, &["rev-parse", "--short=7", "HEAD"]))
+                    } else {
+                        json!(NOT_ON_BRANCH)
+                    };
                     answer["check"] = json!(CHECK);
                 }
                 // The commit the person commented on, as the prompt shows it.
@@ -2891,6 +2896,11 @@ fn a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo() {
                 let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
                 f.state["threads"][1]["comments"][0]["author"] =
                     json!({"login":COPILOT,"__typename":"Bot"});
+                // A commit that does show a thread fixed doesn't outweigh its refused edit.
+                let shown = !delegated;
+                if shown {
+                    f.state["threads"][1]["comments"][0]["body"] = json!(FIXED_ON_BRANCH);
+                }
                 f.save();
                 let profile = f.decline_profile(delegated);
                 let run = f.decline_plan(&profile, "", "", RunContext::default());
@@ -2921,9 +2931,11 @@ fn a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo() {
                         note.contains(&format!("policy: waiting for a person: {POLICY_REASON}"))
                     );
                     assert!(!note.contains(REDO_REASON));
+                    assert!(note.contains("No model ran"), "{note}");
+                    assert_eq!(audit[0].model, None);
                 }
                 f.waits_for_owner(run, POLICY_REASON).await;
-                assert_eq!(model.calls(), usize::from(delegated));
+                assert_eq!(model.calls(), 0, "no answer could lift a policy refusal");
                 assert!(f.calls("BossReplyToReviewThread").is_empty());
                 assert!(f.calls("BossResolveReviewThread").is_empty());
                 assert!(f.calls("BossCommitStatus").is_empty());
@@ -2932,7 +2944,8 @@ fn a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo() {
                 let replies = f.calls("ReplyToReviewThread");
                 assert_eq!(replies.len(), 2);
                 let body = replies[1]["body"].as_str().unwrap();
-                assert!(body.contains("isn't on this branch"), "{body}");
+                assert!(body.starts_with("Not changed: "), "{body}");
+                assert_eq!(body.contains("isn't on this branch"), !shown, "{body}");
                 assert!(
                     body.contains("Refused by policy: `.proofkin/.env`"),
                     "{body}"
@@ -15518,6 +15531,8 @@ fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
 
 /// A commit id that names no commit in the test's repositories.
 const NOT_ON_BRANCH: &str = "0123456789abcdef0123456789abcdef01234567";
+/// A comment whose `credentials` answer names the branch's own commit instead.
+const FIXED_ON_BRANCH: &str = "The branch fixes this line already.";
 
 /// Issue #1388: a round resolves a person's thread only when it pushed a fix for it, or when
 /// the commit its answer names (with the check that proves it) is on the pull request's
@@ -15732,6 +15747,16 @@ fn declined_thread(id: &str, login: &str) -> Value {
 }
 
 async fn grant_fixture(gh: &Path, mode: Mode, own: bool) -> (Fixture, MergePlan, UiApi) {
+    grant_fixture_after(gh, mode, own, Vec::new()).await
+}
+
+/// [`grant_fixture`] on a pull request that already has the comments `conversation`.
+async fn grant_fixture_after(
+    gh: &Path,
+    mode: Mode,
+    own: bool,
+    conversation: Vec<Value>,
+) -> (Fixture, MergePlan, UiApi) {
     let mut f = Fixture::build(
         gh,
         mode,
@@ -15745,6 +15770,10 @@ async fn grant_fixture(gh: &Path, mode: Mode, own: bool) -> (Fixture, MergePlan,
     )
     .await;
     f.rebind_boss_keeping_steps().await;
+    if !conversation.is_empty() {
+        f.state["conversation"] = json!(conversation);
+        f.save();
+    }
     let profile = f.decline_profile(false);
     let run = f.decline_plan(&profile, "", "", RunContext::default());
     run.says("1 unresolved review thread").await;
@@ -15820,6 +15849,43 @@ fn a_granted_review_retry_does_not_pass_its_files_to_a_new_comment() {
     );
 }
 
+/// #3975: an asked-for round that waits for its next try still runs when a comment comes
+/// meanwhile, even where the automatic rounds are used up and none would take the comment.
+#[test]
+fn an_asked_review_round_still_runs_when_comments_change_after_the_automatic_rounds_ended() {
+    with_fake_gh(
+        "an_asked_review_round_still_runs_when_comments_change_after_the_automatic_rounds_ended",
+        async |gh| {
+            let used_up = (1..=3)
+                .map(|n| {
+                    recorded_round(
+                        &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                        &format!("earlier-{n}"),
+                    )
+                })
+                .collect();
+            let (mut f, run, api) =
+                grant_fixture_after(gh, Mode::ModelTimeout, true, used_up).await;
+            let (status, body) = api
+                .post("/api/pr/address-reviews", json!({"pr": "7"}))
+                .await;
+            assert_eq!(status, 200, "{body}");
+            run.says("the last try stopped for the machine: the model timed out")
+                .await;
+            f.state["threads"][0]["comments"]
+                .as_array_mut()
+                .unwrap()
+                .push(comment("new-comment", "writer", "User", "And this line."));
+            f.save();
+            wait_for("the asked round", || !f.summaries().is_empty()).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            f.waits_for_owner(run, "1 unresolved review thread").await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// The same declined thread runs twice without changing the PR diff. Only the first
 /// round has the extra file in its model's workspace (#3975).
 #[test]
@@ -15871,6 +15937,23 @@ fn address_reviews_grants_only_the_next_round_a_normalized_proofkin_file() {
             };
             assert_eq!(output.matches(&note).count(), 1, "{output}");
             drop(api);
+
+            // The worker restarts and follows the pull request again: only the granted round's
+            // comment still says what it let the round change, and that lets nothing more.
+            f.worker.shutdown().await;
+            f.restart_worker().await;
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": summaries[0]["body"],
+            }]);
+            let run = f.start();
+            f.wait_polls(3).await;
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let (done, _) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(done.output.matches(&note).count(), 1, "{}", done.output);
+            assert_eq!(f.reviewer.review_changes.lock().unwrap().len(), 2);
             f.shutdown().await;
         },
     );

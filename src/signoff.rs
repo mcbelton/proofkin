@@ -461,9 +461,9 @@ impl<'a> Decline<'a> {
         thread: &'a ReviewThread,
         report: &DeclinedReview,
         pull: &str,
-        worker: &iroh::EndpointId,
+        workers: &[iroh::EndpointId],
     ) -> Option<Self> {
-        thread.matches_report(report, pull, worker).then(|| Self {
+        thread.matches_report(report, pull, workers).then(|| Self {
             thread,
             policy: report.refusal.as_ref().map(policy_reason),
         })
@@ -474,7 +474,8 @@ pub(crate) struct DeclineVerdict {
     pub(crate) answers: Result<Vec<DeclineAnswer>>,
     held: BTreeMap<String, String>,
     task: LlmTask,
-    model: String,
+    /// None when no model ran: the policy held every decline.
+    model: Option<String>,
     started: SystemTime,
     usage: Option<Usage>,
 }
@@ -499,19 +500,22 @@ impl DeclineVerdict {
         );
         entry.share.clear();
         entry.origin = Some(origin);
-        entry.model = Some(self.model.clone());
+        entry.model = self.model.clone();
         entry.usage = self.usage.clone();
         entry.approval_note = self.answers.as_ref().ok().map(|answers| {
-            answers
-                .iter()
-                .map(|answer| {
+            let no_model = self.model.is_none().then(|| {
+                "No model ran: the policy refused the edit each decline is about.".to_owned()
+            });
+            no_model
+                .into_iter()
+                .chain(answers.iter().map(|answer| {
                     format!(
                         "{}: {}: {}",
                         answer.thread_id,
                         answer.decision.label(),
                         answer.reason
                     )
-                })
+                }))
                 .chain(
                     self.held
                         .iter()
@@ -536,9 +540,24 @@ pub(crate) async fn review_declines(
     scope: &str,
     threads: &[Decline<'_>],
 ) -> Result<DeclineVerdict> {
+    let held: BTreeMap<_, _> = threads
+        .iter()
+        .filter_map(|d| Some((d.thread.id.clone(), d.policy.clone()?)))
+        .collect();
+    let started = SystemTime::now();
+    if threads.iter().all(|decline| decline.policy.is_some()) {
+        // No decision could change the outcome, so no model runs.
+        return Ok(DeclineVerdict {
+            answers: Ok(Vec::new()),
+            held,
+            task: LlmTask::new(Provider::Copilot, String::new()),
+            model: None,
+            started,
+            usage: None,
+        });
+    }
     let prompt = decline_prompt(&profile.knowledge(), host, title, diff, scope, threads)?;
     let folder = EmptyFolder::new()?;
-    let started = SystemTime::now();
     let reviewed: Vec<_> = threads.iter().map(|decline| decline.thread).collect();
     let mut run = DeclineRun {
         task: review_task(&profile, prompt)?,
@@ -557,20 +576,17 @@ pub(crate) async fn review_declines(
     )
     .await;
     // Neither a redo nor an uphold (which resolves the thread) can lift a policy refusal.
-    let held: BTreeMap<_, _> = threads
-        .iter()
-        .filter_map(|d| Some((d.thread.id.clone(), d.policy.clone()?)))
-        .collect();
     if let Ok(answers) = &mut answers {
         answers.retain(|answer| !held.contains_key(&answer.thread_id));
     }
     Ok(DeclineVerdict {
         answers,
         held,
-        model: run
-            .model
-            .or_else(|| run.task.model.clone())
-            .unwrap_or_else(|| "default model".to_owned()),
+        model: Some(
+            run.model
+                .or_else(|| run.task.model.clone())
+                .unwrap_or_else(|| "default model".to_owned()),
+        ),
         task: run.task,
         started,
         usage: run.usage,

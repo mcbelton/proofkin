@@ -3,6 +3,7 @@
 //! run code later (git hooks/config, editor tasks, agent settings).
 
 mod patterns;
+mod shell_writes;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -1107,19 +1108,30 @@ impl WriteRule {
 
 /// Shared only by a round's staging and file-tool policies, including their clones.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct WriteRefusals(Arc<Mutex<Vec<WriteRefusal>>>);
+pub(crate) struct WriteRefusals {
+    records: Arc<Mutex<Vec<WriteRefusal>>>,
+    /// Whether the task may run only where every denied write is reported.
+    pub(crate) required: bool,
+}
 
 impl PartialEq for WriteRefusals {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.records, &other.records)
     }
 }
 
 impl Eq for WriteRefusals {}
 
 impl WriteRefusals {
+    pub(crate) fn new(required: bool) -> Self {
+        Self {
+            required,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn records(&self) -> Vec<WriteRefusal> {
-        self.0.lock().unwrap().clone()
+        self.records.lock().unwrap().clone()
     }
 }
 
@@ -1314,7 +1326,7 @@ impl Workspace {
                 file: slash_path(&rel),
                 rule,
             };
-            let mut records = refusals.0.lock().unwrap();
+            let mut records = refusals.records.lock().unwrap();
             if !records.contains(&refused) {
                 records.push(refused);
             }
@@ -1356,15 +1368,28 @@ impl Workspace {
     /// file it adds, changes or deletes, and both paths of a move, are checked as
     /// [`Self::check_write`] checks a file, as written and without quotes around them. One
     /// refused path refuses the whole patch, and so does a patch whose paths can't be read
-    /// ([`patch_paths`]).
+    /// ([`patch_paths`]). Every path is checked, so that each refused one is recorded.
     pub fn check_patch(&self, patch: &str) -> Option<String> {
         let quote = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
         match patch_paths(patch) {
-            Ok(paths) => paths.iter().find_map(|path| {
-                self.check_write(path)
-                    .or_else(|| self.check_write(path.trim_matches(quote)))
-            }),
+            Ok(paths) => paths
+                .iter()
+                .filter_map(|path| {
+                    self.check_write(path)
+                        .or_else(|| self.check_write(path.trim_matches(quote)))
+                })
+                .fold(None, |first, reason| first.or(Some(reason))),
             Err(reason) => Some(reason),
+        }
+    }
+
+    /// Records the files the denied shell command `text` plainly writes, where the policy
+    /// refuses the write itself: a file the command only reads is never recorded.
+    pub(crate) fn denied_command(&self, text: &str) {
+        if self.refusals.is_some() {
+            for file in shell_writes::targets(text) {
+                self.check_write(&file);
+            }
         }
     }
 

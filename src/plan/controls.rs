@@ -1414,6 +1414,9 @@ pub(super) fn moved_takeover(
         step,
         states,
         from,
+        crate::runs::peer_ids(agent)
+            .get(from)
+            .and_then(|id| id.parse().ok()),
         pull.clone(),
         repo,
         asked,

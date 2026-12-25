@@ -24,6 +24,7 @@ struct Replied {
     result: Result<Ran, String>,
     timing: Option<serde_json::Value>,
     refused_writes: Vec<String>,
+    refused_commands: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +92,9 @@ struct Response {
     /// File tools Claude's permission hook denied, not text from the model.
     #[serde(default)]
     refused_writes: Vec<String>,
+    /// Shell commands it denied: our own policy finds which files they write.
+    #[serde(default)]
+    refused_commands: Vec<String>,
 }
 
 /// The feature of a bridge that checks MCP servers' argument rules before each call.
@@ -102,6 +106,10 @@ pub const ARG_DENY_FEATURE: &str = "mcp-arg-deny";
 /// The feature of a bridge that gives Claude and Codex a task's images (see
 /// [`super::images`]); an older bridge would leave them out.
 pub const IMAGES_FEATURE: &str = "images";
+
+/// The feature of a bridge that reports the writes and commands it denied Claude. With an
+/// older bridge, a denied edit would read as the model's own choice (#3975).
+pub const WRITE_REFUSALS_FEATURE: &str = "write-refusals";
 
 /// Client for `bridge/index.mjs`, a long-lived Node process that runs tasks
 /// with the official Claude Agent SDK and OpenAI Codex SDK. Requests are
@@ -181,6 +189,7 @@ impl Bridge {
                         result,
                         timing: resp.timing,
                         refused_writes: resp.refused_writes,
+                        refused_commands: resp.refused_commands,
                     });
                 }
             }
@@ -245,6 +254,19 @@ impl Bridge {
         if !task.images.is_empty() {
             self.check_images(task.provider).await?;
         }
+        if task.provider == Provider::Claude
+            && task.write_refusals.as_ref().is_some_and(|r| r.required)
+            && !self
+                .features()
+                .await?
+                .iter()
+                .any(|f| f == WRITE_REFUSALS_FEATURE)
+        {
+            bail!(
+                "this agent's Claude bridge can't report the edits its policy denies, which a \
+                 review round needs; run `proofkin setup` to update the bridge"
+            );
+        }
         // Its images, in its temp folder until its run ends. Claude reads them by the paths
         // its prompt names; Codex attaches them.
         let images = ImageFiles::write(cwd, &task.images)?;
@@ -276,11 +298,15 @@ impl Bridge {
         };
         let started = std::time::Instant::now();
         let replied = self.send(id, &request).await?;
-        if task.write_refusals.is_some() && !replied.refused_writes.is_empty() {
+        let denied = !replied.refused_writes.is_empty() || !replied.refused_commands.is_empty();
+        if task.write_refusals.is_some() && denied {
             let policy = super::policy::Workspace::new(cwd)?.for_task(task);
+            // Record only a write our own policy also refuses, with its rule.
             for path in replied.refused_writes {
-                // Record only a write our own policy also refuses, with its rule.
                 policy.check_write(&path);
+            }
+            for command in replied.refused_commands {
+                policy.denied_command(&command);
             }
         }
         if let (Some(timing), Some(report)) = (timing, &replied.timing) {
@@ -420,5 +446,85 @@ impl Drop for CancelOnDrop<'_> {
         if self.armed {
             self.bridge.cancel(self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::policy::{WriteRefusals, WriteRule};
+
+    /// A Claude Agent SDK whose model is denied a read, a write and two commands, then fails.
+    const DENIED_SDK: &str = r#"export async function* query({ options }) {
+  const guard = options.hooks.PreToolUse[0].hooks[0];
+  for (const [tool_name, tool_input] of [
+    ["Read", { file_path: ".proofkin/.env" }],
+    ["Bash", { command: "cat .proofkin/.env" }],
+    ["Write", { file_path: ".proofkin/skills/x.md" }],
+    ["Bash", { command: "echo x > .proofkin/.env" }],
+  ]) {
+    const { hookSpecificOutput } = await guard({ tool_name, tool_input });
+    if (hookSpecificOutput?.permissionDecision !== "deny") throw new Error(`allowed ${tool_name}`);
+  }
+  throw new Error("boom");
+}
+"#;
+
+    fn claude_task(required: bool) -> (LlmTask, WriteRefusals) {
+        let refusals = WriteRefusals::new(required);
+        let mut task = LlmTask::new(Provider::Claude, "review");
+        task.write_refusals = Some(refusals.clone());
+        (task, refusals)
+    }
+
+    /// #3975: the writes the bridge's hook denied Claude, by a file tool or a command, are
+    /// recorded even when its run then fails; what it was denied reading isn't.
+    #[tokio::test]
+    async fn a_failed_claude_run_still_records_the_writes_it_was_denied() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("index.mjs");
+        std::fs::copy(root.join("bridge/index.mjs"), &script).unwrap();
+        let sdk = dir
+            .path()
+            .join("node_modules/@anthropic-ai/claude-agent-sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(sdk.join("package.json"), r#"{"exports":"./index.mjs"}"#).unwrap();
+        std::fs::write(sdk.join("index.mjs"), DENIED_SDK).unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+
+        let (task, refusals) = claude_task(true);
+        let error = bridge.run(&task, &ws, Access::Full).await.err().unwrap();
+        assert!(error.to_string().contains("boom"), "{error:#}");
+        let records: Vec<_> = refusals
+            .records()
+            .into_iter()
+            .map(|refused| (refused.file, refused.rule))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                (".proofkin/skills/x.md".to_owned(), WriteRule::Unnamed),
+                (".proofkin/.env".to_owned(), WriteRule::Credentials),
+            ]
+        );
+    }
+
+    /// #3975: a review round needs the edits its policy denied, so Claude doesn't run for one
+    /// on a bridge that can't report them. Other tasks still do.
+    #[tokio::test]
+    async fn a_review_round_needs_a_bridge_that_reports_refused_writes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = root.join("tests/fixtures/fake_bridge.mjs");
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+        let ws = tempfile::tempdir().unwrap();
+        let (round, _) = claude_task(true);
+        let error = bridge.run(&round, ws.path(), Access::Full).await;
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("run `proofkin setup`"), "{error}");
+        let (other, _) = claude_task(false);
+        assert!(bridge.run(&other, ws.path(), Access::Full).await.is_ok());
     }
 }

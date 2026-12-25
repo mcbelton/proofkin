@@ -114,6 +114,10 @@ pub(crate) struct PullWork {
     /// The step folder's link, as advertised to the boss independently of the PR URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<PullRepo>,
+    /// The endpoint ids of `peer` and the agents that followed the pull request before it
+    /// (see [`crate::pulls::PullTakeover::workers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
 }
 
 /// Stopped-run receipts, including ones written before we kept the signed branch and commit.

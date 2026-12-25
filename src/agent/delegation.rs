@@ -58,6 +58,7 @@ impl CancelOnDrop {
             let folder = task.share.clone();
             let branch = ask.branch.clone();
             let commit = ask.commit.clone();
+            let workers = ask.workers(self.peer);
             drop(pending);
             let repo = self
                 .inner
@@ -80,6 +81,7 @@ impl CancelOnDrop {
                     branch,
                     commit,
                     repo,
+                    workers: workers.iter().map(ToString::to_string).collect(),
                 },
             ));
         }

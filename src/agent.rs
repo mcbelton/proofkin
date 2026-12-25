@@ -1209,6 +1209,9 @@ struct PullAsks {
     address_reviews: Mutex<Option<Vec<String>>>,
     /// Report only, never permissions: the grants to include in the step's signed output.
     round_grants: Mutex<Vec<String>>,
+    /// Whether `round_grants` has those of the rounds before this step moved here or its agent
+    /// restarted, as their signed records on the pull request say.
+    grants_restored: AtomicBool,
     /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
     ci: Mutex<Option<crate::protocol::Ci>>,
     /// Its pull request's head as of its last poll: each progress it reports says so, for the
@@ -1246,6 +1249,23 @@ struct PullAsks {
     acted: AtomicBool,
     /// The events its requester's forward hears for it (#2803).
     relay: pull_requests::Relay,
+}
+
+impl PullAsks {
+    /// Adds what `earlier` says of the grants of the rounds before this step, once.
+    fn restore_grants(&self, earlier: impl FnOnce() -> Vec<String>) {
+        if self.grants_restored.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut grants = self.round_grants.lock().unwrap();
+        let mut all = earlier();
+        for grant in grants.drain(..) {
+            if !all.contains(&grant) {
+                all.push(grant);
+            }
+        }
+        *grants = all;
+    }
 }
 
 struct TaskRun {
