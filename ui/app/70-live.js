@@ -1224,6 +1224,7 @@ function init() {
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
     "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
   initDevelop();
+  wireComposerFrame();
   initPlanEditorPage();
   initPlanDraftKeep();
   initChatList();

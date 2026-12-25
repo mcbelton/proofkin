@@ -924,6 +924,10 @@ async function mainCases() {
   const main = $(".layout");
   // The peers, the conversation and the tasks stay; no configuration card does.
   assert.ok($("#peers-pane") && $("#main") && $("#tasks-pane") && $("#composer") && $("#feed"));
+  const help = $("#chat-help");
+  assert.ok($("#chat-card").contains(help) && help.hasAttribute("popover"));
+  assert.equal(help.getAttribute("role"), "region", "message help opens on the main page, not as a settings dialog");
+  assert.equal($("#chat-card .composer-help").getAttribute("popovertarget"), help.id);
   const cards = main.querySelectorAll("section.card");
   assert.deepEqual(cards.map((c) => c.getAttribute("aria-labelledby")), ["peers-h"], "the peers card is the main page's only card");
   assert.equal(main.querySelectorAll("[data-setting]").length, 0);

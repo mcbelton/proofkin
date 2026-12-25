@@ -92,10 +92,8 @@ known("What it remembers: each item's actions and quoted question are 18.8 px ta
   /^button\.btn\.link "[^"]*" in #chat-memory-(items|corrections|forgotten-list)$/, { ...at([MEMORY[0], ...MEMORY.slice(2)]), [MEMORY[1]]: [390, 1024, 1440] });
 known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 1, "axe",
   /^button\[data-focus="i\d+:(edit|keep|pin|cite-\d+)"\]$/, { ...at([MEMORY[0], MEMORY[1], MEMORY[2], MEMORY[4]], [1024, 1440]), [MEMORY[3]]: null });
-known("Show forgotten items is a text link under 24 px tall", 2, "target-size",
-  "button#chat-memory-forgotten-toggle.btn.link ", at([MEMORY[4]], PHONE));
-known("An answer's links and results are under 24 px tall", 2, "target-size",
-  /^(a|div\.result) "[^"]*" in #ask-turn-\d+$/, { "Next steps in Microsoft 365": PHONE, [MEMORY[0]]: [1024, 1440], ...at(MEMORY.slice(1), PHONE) });
+known("An answer's links are under 24 px tall", 2, "target-size",
+  /^a "[^"]*" in #ask-turn-\d+$/, at(["Next steps in Microsoft 365"], PHONE));
 known("The panes' resizers are 16 px wide", 2, "target-size",
   /^div#(peers|tasks)-pane-resizer\.pane-resizer /, at(["Conversation"], [1440, 1920]));
 known("The develop pane's About is under 24 px tall", 2, "target-size",

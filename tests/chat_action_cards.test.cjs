@@ -282,7 +282,7 @@ function layoutCases() {
   assert.match(css, /\.chat-action\[data-state="done"\] \{ border-inline-start-color: var\(--success\); \}/);
   assert.match(css, /\.chat-action-make \{ margin-inline-start: auto; \}/);
   assert.match(css, /\.chat-action-form-buttons \{[^}]*justify-content: flex-end;/);
-  const rules = css.slice(css.indexOf("/* The next steps in Microsoft 365"), css.indexOf(".chat-options > label"));
+  const rules = css.match(/\.chat-action[^{]*\{[^}]*\}/g).join("\n");
   for (const size of rules.matchAll(/font-size: ([\d.]+)px/g)) assert.ok(Number(size[1]) >= 12, `font-size ${size[1]}px`);
   assert.ok(!/style=/.test(fs.readFileSync(path.join(ui, "app", "22-chat-actions.js"), "utf8")), "no style attributes");
 }

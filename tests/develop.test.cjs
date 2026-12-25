@@ -349,6 +349,11 @@ async function newSessionCases() {
   assert.equal($("#develop-turn-activity").textContent, "2 tool calls · active 3\u00a0s ago");
   assert.match(D.developComposer(true), /The lead is answering/);
   assert.match($("#develop-why").textContent, /The lead is answering/);
+  const status = $(".develop-status");
+  assert.ok(status.contains($("#develop-why")) && status.contains($("#develop-usage")));
+  assert.equal($("#develop-why").getAttribute("aria-live"), "polite");
+  assert.equal($("#develop-error").getAttribute("role"), "alert");
+  assert.ok(!status.contains($("#develop-error")), "errors aren't clipped to the status line");
   const first = feed.children[0];
   requests.length = 0;
   D.onDevelopEvent({ type: "develop", session: "s1", turn: { ...turn, status: "Reading issue #811" } });

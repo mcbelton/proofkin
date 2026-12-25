@@ -611,10 +611,53 @@ textarea { resize: vertical; }
    so they scroll and clip with it. Otherwise, where the conversation stays in view (sticky, at
    1180 px and less), they would reach past the conversation once the box scrolls, as it does
    with Lead's About open. */
-.composer { position: relative; padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; }
-.composer-top { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.chat-options { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
-.chat-options[hidden], #chat-error:empty { display: none; }
+.composer { position: relative; container-type: inline-size; padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 6px; flex: none; max-height: 40%; overflow-y: auto; overscroll-behavior: contain; }
+/* More room for what must be read or acted on whole: an error with its buttons, a plan's check
+   under its six rows, the form that picks an attachment. :where() keeps a dragged height's limit. */
+.composer:where(:has(> .form-error:not(:empty, [hidden]), .develop-pane:not([hidden]) > #develop-error:not(:empty))) { max-height: 56%; }
+.composer:where([data-mode="plan"], :has(.image-attach:not([hidden]) > .attach-pick:not([hidden]))) { max-height: 72%; }
+.composer-top { display: flex; flex: none; flex-wrap: wrap; gap: 6px; align-items: center; }
+.composer .segmented { flex: none; padding: 2px; }
+.composer .segmented button { min-height: 24px; padding: 3px 6px; font-size: 12.5px; }
+#chat-error:empty { display: none; }
+.composer > .form-error, #develop-error { flex: none; overflow-wrap: anywhere; }
+.chat-options { display: contents; }
+.chat-options select, #task-opts :is(select, input.model-name) {
+  min-width: 0; width: 100%; height: 30px; padding: 3px 4px; font-size: 12.5px; text-overflow: ellipsis;
+}
+#chat-conversation { width: 132px; }
+.chat-options fieldset {
+  display: flex; align-items: center; flex: 1 1 272px; min-width: 0; gap: 6px; margin: 0; padding: 0; border: 0;
+}
+#chat-responder { flex: 1.5 1 0; }
+.chat-ask-field { flex: 1 1 0; min-width: 0; }
+#chat-select-all { flex: none; align-self: center; }
+#chat-recipient-options { min-width: 0; flex-wrap: nowrap; overflow-x: auto; padding: 3px; }
+#chat-recipient-options p { margin: 0; }
+#chat-recipient-options .mcp-chip { flex: none; max-width: none; white-space: nowrap; }
+.chat-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; flex: none; }
+.composer:has(#chat-options[hidden]) :is(.chat-status, #chat-help-audience, #chat-help-lookup),
+.composer:not([data-mode="chat"]) :is(.chat-markdown, #chat-input-md-hint),
+.composer:not([data-mode="develop"]) :is(.develop-markdown, #develop-input-md-hint),
+.composer:not([data-mode="plan"]) [popovertarget="plan-options"],
+.composer:not([data-mode="task"]) [popovertarget="task-tools"],
+.composer:has(#mcp-field[hidden]):has(#checks-field[hidden]) [popovertarget="task-tools"],
+.chat-status:not(:has(.chat-audience:not([hidden]):not(:empty))),
+.chat-audience:empty, .chat-lookup-status { display: none; }
+.chat-audience { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Who reads the message is never cut off: it wraps on lines of its own, above the look-up's. */
+#chat-audience { flex: 1 0 100%; max-height: 4.5rem; white-space: normal; overflow: hidden auto; overflow-wrap: anywhere; }
+#chat-lookup-preview { flex: 1 1 0; min-width: 0; }
+#chat-lookup-preview[aria-busy="true"] + .chat-lookup-status { display: inline; }
+.composer-help-text {
+  width: min(420px, 100vw - 32px); max-height: calc(100vh - 64px); padding: 12px 16px;
+  border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-lg);
+  background: var(--surface); color: var(--text); overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.composer-help-text p { margin: 0; }
+.composer-help-text:popover-open { display: grid; gap: 8px; }
+.composer-help-text p:empty, .composer:has(#chat-ask[hidden]) #chat-workiq-hint,
+.composer-card:has(#composer-images[hidden]) .image-attach-bar { display: none; }
 .chat-context { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
 .chat-context h3 { margin: 0; font-size: 13px; }
 .chat-context ul { margin-block: 4px; padding-inline-start: 1.5rem; }
@@ -623,6 +666,8 @@ textarea { resize: vertical; }
 .ask-turn { padding: 12px 0; overflow-wrap: anywhere; }
 .ask-turn + .ask-turn { border-top: 1px solid var(--border); }
 .ask-question { white-space: pre-wrap; margin: 4px 0 12px; }
+/* An answer takes the focus: a one-line one is still 24 px tall (WCAG 2.5.8). */
+.ask-turn .result { min-height: 24px; }
 .ask-status { margin: 4px 0; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 /* A tool summary's counts and the elapsed time each keep to one line (#2757): a narrow window
@@ -725,23 +770,21 @@ textarea { resize: vertical; }
 }
 .chat-action-result h5 { margin: 0; font-size: 13px; font-weight: 600; }
 .chat-action-result .chat-action-text { padding: 6px 8px; background: var(--surface-2); border-radius: var(--radius-sm); font-size: 13px; }
-.chat-options > label { font-size: 13px; font-weight: 600; }
-.chat-options > select { max-width: 100%; text-overflow: ellipsis; }
-.chat-options fieldset {
-  width: 100%; min-width: 0; margin: 0; padding: 6px 8px;
-  border: 1px solid var(--border); border-radius: var(--radius-sm);
-}
-.chat-options legend { font-size: 13px; font-weight: 600; }
-#chat-recipient-options { display: flex; max-height: 6rem; overflow-y: auto; padding: 3px; }
-#chat-recipient-options .mcp-chip { overflow-wrap: anywhere; }
-.chat-audience { max-height: 4.5rem; overflow-y: auto; overflow-wrap: anywhere; }
-.chat-lookup-status { visibility: hidden; }
-#chat-lookup-options:has(#chat-lookup-preview[aria-busy="true"]) .chat-lookup-status { visibility: visible; }
-.chat-ask-options { padding: 2px 0; }
-.chat-ask-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
-.chat-ask-field select { max-width: 100%; text-overflow: ellipsis; }
-.task-opts { display: flex; flex-wrap: wrap; gap: 10px; min-width: 0; max-width: 100%; }
+.task-opts { display: flex; gap: 6px; min-width: 0; max-width: 100%; }
 .task-opts[hidden] { display: none; }
+#task-opts { flex: 1 1 370px; }
+#task-opts > label { flex: 1 1 0; }
+#task-tools > .field-inline { flex-wrap: wrap; }
+#playbook-opts .btn { white-space: nowrap; min-height: 30px; padding: 3px 6px; }
+@container (max-width: 990px) {
+  #playbook-opts span span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #playbook-opts .btn > span::first-letter { text-transform: uppercase; }
+}
+@container (max-width: 680px) {
+  #playbook-opts .btn::before { display: none; }
+  #playbook-opts .btn { padding-inline: 4px; font-size: 12px; }
+  .task-opts { gap: 4px; }
+}
 .field-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); min-width: 0; max-width: 100%; }
 .field-inline select { min-width: 0; max-width: 100%; text-overflow: ellipsis; }
 .field-inline .model-name { width: 18ch; min-width: 0; max-width: 100%; font-size: 13px; padding: 4px 6px; }
@@ -771,19 +814,77 @@ textarea { resize: vertical; }
 .effort-checks { margin-top: 4px; }
 .input-row { display: flex; gap: 10px; align-items: flex-end; }
 .input-row textarea { flex: 1; min-height: 44px; max-height: 220px; }
-#chat-input { max-height: calc(12lh + 16px); }
-/* A plan needs the width: the text box spans the composer, its check results and
-   Run plan go underneath. So does a message box with Write | Preview over it and its hint
-   under it (Chat, Develop): Send goes under them on the right, as on GitHub's comment boxes,
-   never beside the box where it lined up with neither the switch nor the text (#1395). */
-.composer[data-mode="plan"] .input-row, .input-row:has(> .md-box:not([hidden])) { flex-direction: column; align-items: stretch; gap: 8px; }
-.composer[data-mode="plan"] .input-row textarea { max-height: 340px; }
-.composer[data-mode="plan"] .input-row > .btn, .input-row:has(> .md-box:not([hidden])) > .btn { align-self: flex-end; }
-.input-row .plan-problems { margin: 0; }
+/* Only the writing area gives up space when the composer reaches its limit. */
+.composer-card {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-height: 80px;
+  padding: 4px 6px 6px; border: 1px solid var(--border); border-radius: var(--radius);
+}
+.composer-card:focus-within { border-color: var(--accent); }
+.composer-card > .md-box { flex: 1 1 auto; min-height: calc(1lh + 12px); }
+.composer-card .md-box > :is(textarea, .md-preview), .composer-card > textarea {
+  flex: 1 1 auto; min-height: calc(1lh + 12px); border: 0; padding: 6px;
+  overflow-y: auto; overscroll-behavior: contain; resize: none; field-sizing: content;
+}
+.composer-card .md-box:has(> .md-preview:not([hidden])) { min-height: 3lh; }
+.composer[data-mode="plan"] .composer-card { flex-shrink: 0; }
+.composer[data-mode="plan"] #composer-input { field-sizing: fixed; flex-shrink: 0; line-height: 1.4; }
+/* The suggestion list opens into the feed, not in the one line left above the footer. */
+.composer:not([data-mode="plan"]):has(.ps-list:not([hidden])) { overflow: visible; }
+#chat-input-suggestions, #develop-input-suggestions { top: auto !important; bottom: 100%; }
+.composer-footer { display: flex; flex: none; align-items: center; gap: 6px; margin-top: 4px; }
+.composer-footer .md-switch-option { padding: 1px 6px; min-height: 24px; }
+.composer-footer .btn { align-self: center; padding: 4px 8px; min-height: 30px; }
+.composer-footer .composer-help { min-width: 28px; border-radius: 50%; color: var(--muted); }
+.composer-footer #send-btn { margin-inline-start: auto; font-size: 13px; white-space: nowrap; }
+.composer-footer .mcp-chip { white-space: nowrap; }
+.composer-card .image-attach { margin: 0; max-height: 8rem; overflow-y: auto; }
+.composer-card:has(.image-attach:not([hidden]) > :not([hidden], :empty)) { min-height: 124px; }
+.composer-card .image-attach:has(> :not([hidden], :empty)) { min-height: 44px; }
+/* The form that picks a topic, a link or a file shows whole, its buttons too: the draft gives
+   up the space, down to two lines. */
+.composer-card:has(> .image-attach:not([hidden]) > .attach-pick:not([hidden])) { flex-shrink: 0; }
+.composer-card:has(> .image-attach:not([hidden]) > .attach-pick:not([hidden])) > :is(.md-box, textarea) { flex-basis: calc(2lh + 12px); }
+.composer-card > .image-attach:has(> .attach-pick:not([hidden])) { flex: none; max-height: none; overflow: visible; }
+.composer-card :is(.image-thumbs, .attach-list) { flex-flow: row wrap; margin: 0; gap: 4px; padding: 4px; }
+.composer-card :is(.image-thumb, .attach-item) {
+  flex-direction: row; max-width: 100%; padding: 2px 6px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface-2);
+}
+.composer-card .image-thumb img { width: 28px; height: 28px; }
+@container (max-width: 580px) {
+  .composer-footer .lookup-detail { display: none; }
+}
+@container (max-width: 460px) {
+  #chat-conversation { flex: 1 1 0; }
+  .chat-options fieldset { flex-basis: 100%; }
+  .composer-card { padding-inline: 4px; }
+  .composer-footer { gap: 2px; }
+  .composer-footer .md-switch-option { padding-inline: 2px; }
+  .composer-footer .btn { padding-inline: 4px; }
+  .composer-footer .attach-plus { min-width: 26px; }
+  .composer-footer .mcp-chip { gap: 4px; padding-inline: 4px; }
+  .composer-footer .lookup-verb, .composer-footer #send-btn svg { display: none; }
+  .composer-footer .mcp-chip > span::first-letter { text-transform: uppercase; }
+}
+@container (max-width: 319px) {
+  .composer-footer #send-btn svg { display: block; }
+  .composer-footer #send-btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+.input-row:has(> .md-box:not([hidden])) { flex-direction: column; align-items: stretch; gap: 8px; }
+.input-row:has(> .md-box:not([hidden])) > .btn { align-self: flex-end; }
+.composer > .plan-problems { margin: 0; flex: none; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
 /* The Develop tab (ui/develop.js): the lead's settings above (once a session has started,
    folded into a line with Change), the help under About, the conversation in the feed. */
-.develop-pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+/* Only the settings scroll away. The reason, usage and any error keep their own
+   space even when a long message and the settings both need to shrink. */
+.develop-pane { display: contents; }
+.develop-controls { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 38px; padding: 2px; }
+.develop-controls > * { flex: none; }
+.develop-status { flex: none; line-height: 20px; overflow-wrap: anywhere; }
+#develop-setup a { display: inline-block; line-height: 24px; }
+.develop-status:has(#develop-why:empty):has(#develop-usage:empty) { display: none; }
+#develop-why:not(:empty) ~ #develop-usage:not(:empty)::before { content: " · "; }
 .develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
 #develop-drafting:empty, #plan-editor-develop-error:empty { display: none; }
 .develop-pane p { margin: 0; }
@@ -878,12 +979,6 @@ textarea { resize: vertical; }
 .chat-columns { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .chat-feeds { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .chat-feeds > .feed { min-height: 0; }
-/* In Chat, the message box leaves the list and the feeds 250 px of the conversation's height
-   with the bars above and under them (about 180 px of their own), keeping at least half of it
-   for itself: at 72%, Ask an agent's tall message box left them a strip of 121 px at
-   1024 × 768. Past that it scrolls in itself; resized by its border, it keeps the height it
-   was given. */
-.composer[data-mode="chat"] { max-height: clamp(50%, calc(100% - 250px), 72%); }
 .chat-list {
   position: relative; flex: none; width: clamp(180px, 24%, 280px); display: flex; flex-direction: column; gap: 8px; padding: 12px 10px 12px 18px;
   border-inline-end: 1px solid var(--border); overflow-y: auto; overscroll-behavior: contain;
@@ -941,6 +1036,7 @@ textarea { resize: vertical; }
 .chat-memory h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
 #chat-memory-status:empty, .chat-memory .form-error:empty { display: none; }
 #chat-memory-choose, #chat-memory-panel-off { flex: none; align-self: flex-start; }
+#chat-memory-forgotten-toggle { min-height: 24px; }
 #chat-memory-labels .check { min-height: 24px; font-weight: 400; overflow-wrap: anywhere; }
 #settings-chat .form-error:empty { display: none; }
 .chat-memory-toggle[aria-expanded="true"] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
@@ -2587,10 +2683,7 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
   textarea.pc-input { color: CanvasText; background: Canvas; }
   .ps-option.active { outline: 2px solid Highlight; outline-offset: -2px; }
 }
-/* What a plan (or its playbook) is keeps its height in the composer's column: open, up to
-   280 px (beyond that it scrolls in itself), closed, its summary line. A box that scrolls in
-   itself would be the first to shrink, to a sliver, in a short window; the composer scrolls
-   instead. */
+/* The plan or playbook explanation scrolls inside the composer's help. */
 .plan-explain { flex: none; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); max-height: 280px; overflow: auto; }
 .plan-explain summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: 12.5px; }
 .plan-explain .md { font-size: 12.5px; }
@@ -3014,14 +3107,12 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .chat-list { max-height: 30vh; }
   .chat-memory { max-height: 40vh; }
   .msg { max-width: 92%; }
-  .composer-top, .task-opts { gap: 8px; }
-  /* A shorter composer, so the conversation keeps the room: the conversation picker on one
-     line with its label, tighter spacing, and no keyboard hint (phones send on Enter). */
-  .composer { padding: 10px 12px 8px; gap: 6px; }
-  .chat-options { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; }
-  .chat-options > :not([for="chat-conversation"], #chat-conversation) { grid-column: 1 / -1; }
-  .chat-options > #chat-conversation { justify-self: start; max-width: 100%; }
-  #composer-hint.keys-only { display: none; }
+  /* The phone's main pane has only a minimum height (75vh), not a definite percentage base. */
+  .composer { padding: 4px 8px 8px; gap: 6px; max-height: 30vh; }
+  /* Lead's reason and usage wrap to several lines here. */
+  .composer:where(:has(.develop-pane:not([hidden]) #develop-why:not(:empty))) { max-height: 36vh; }
+  .composer:where(:has(> .form-error:not(:empty, [hidden]), .develop-pane:not([hidden]) > #develop-error:not(:empty))) { max-height: 50vh; }
+  .composer:where([data-mode="plan"], :has(.image-attach:not([hidden]) > .attach-pick:not([hidden]))) { max-height: 60vh; }
 }
 
 /* No transitions at all, rather than very short ones: transition-property is all by default, so
@@ -4571,9 +4662,7 @@ details.form-section { display: block; }
    Microsoft 365 file, what a sent message carried, and a draft's offers to save one as a topic. */
 .attach-plus { min-width: 32px; min-height: 24px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
 .attach-plus.menu-btn::after { content: none; }
-.input-row > .menu-wrap { flex: none; display: flex; align-self: flex-end; }
-.input-row > .menu-wrap[hidden] { display: none; }
-.composer[data-mode="plan"] .input-row > .menu-wrap, .input-row:has(> .md-box:not([hidden])) > .menu-wrap { align-self: flex-start; }
+.composer-footer > .menu-wrap { flex: none; display: flex; }
 .attach-list, .attach-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .attach-list[hidden], .attach-results[hidden] { display: none; }
 .attach-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }

@@ -214,6 +214,14 @@ The receipt names each part as **What it remembers** does, from `shown`, and nev
 A link shows its turn in the conversation, reading the older pages first when it, or the question
 of the answer an item cites, is among them, and focuses it. The turn stays framed while a receipt or What it remembers is open.
 
+You write a question in the composer's auto-growing box under **Ask an agent**; **Quote in
+question** adds the quote to it. Choose a **Responder** in the toolbar above the box.
+For model responders, **Model** and **Reasoning** follow it in that row,
+**Look up context** is a toggle chip in the card's footer, and the
+lookup preview shows as one muted line under the card, with the audience line and the
+follow-up note in its **?** popover ([the composer](web-ui.md)). The lookup is
+separate from the context described here: it sends hashed topic words to peers' shared notes.
+
 The page gives each question its id, a ULID, when you send it, and sends the same id when you
 send the same question to the same responder again after a send failed, which may have reached
 the agent: the agent answers that it was sent already, and the question shows once, where it was

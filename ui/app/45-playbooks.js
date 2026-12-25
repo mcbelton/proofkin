@@ -41,7 +41,7 @@ function playbookText(p) {
   ].join("\n");
 }
 
-/// Explains the playbook the plan came from (or what a plan is) above the plan box.
+/// Explains the playbook the plan came from (or what a plan is) in the composer's help.
 function renderPlanExplain() {
   syncPlanModels();
   syncPlanKind();
@@ -753,6 +753,9 @@ function trackChoice(box, input, changed, shown) {
     if (box.hidden || !(picking && track.kind === "new" || track.kind === "issue" && !destination?.repo)) return true;
     asked = true;
     sync();
+    // An incomplete tracking choice can block Run or Schedule after its popover closed.
+    const options = box.closest("[popover]");
+    if (options && !options.matches(":popover-open")) options.showPopover();
     (repo.value ? number : repo).focus();
     return false;
   };
