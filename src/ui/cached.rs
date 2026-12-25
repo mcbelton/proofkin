@@ -436,7 +436,8 @@ mod tests {
         cached.get();
         tx.send(1).unwrap();
         let first = until(&cached, |s| !s.refreshing);
-        assert_eq!(changes.load(Ordering::SeqCst), 1);
+        // The refresh tells of its change just after it ends, outside the slot's lock.
+        until(&cached, |_| changes.load(Ordering::SeqCst) == 1);
         std::thread::sleep(Duration::from_millis(60));
         let stale = cached.get();
         assert_eq!(
@@ -454,7 +455,7 @@ mod tests {
         let last = until(&cached, |s| !s.refreshing);
         assert_eq!(last.value, Some(3));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
-        assert_eq!(changes.load(Ordering::SeqCst), 3);
+        until(&cached, |_| changes.load(Ordering::SeqCst) == 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
