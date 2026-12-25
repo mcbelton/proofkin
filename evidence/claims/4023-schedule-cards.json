@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "SCH-LIVE-CARD-4023",
+      "area": "web UI",
+      "claim": "A running schedule shows its start time in the agent's zone even when the browser shares it, alongside any skipped slot. Show in Tasks uses only the schedule's live plan number, even for identical plans. It waits for the task event, expands a collapsed group and focuses that plan, or offers Clear when filters hide it. Once the run ends, the verdict and Open run lead to its saved evidence instead, even after a late list reply.",
+      "tests": [
+        "ui::running_schedules_show_agent_start_time_and_link_only_to_their_own_live_plan",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}

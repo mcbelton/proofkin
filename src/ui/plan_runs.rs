@@ -507,6 +507,18 @@ fn plan_waits_for<'a>(waits: impl IntoIterator<Item = &'a crate::plan::Wait>) ->
         .collect()
 }
 
+/// Both launch and restart register the plan and run together in `spawn_plan`.
+/// Snapshot them once for the schedule list, excluding plans already saving evidence.
+pub(super) fn live_plan_ids(shared: &Shared) -> HashMap<String, u64> {
+    shared
+        .plans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&plan, control)| (control.run.clone(), plan))
+        .collect()
+}
+
 /// The plans running here as other plans' waits and overlap warnings see them (#1094).
 pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
     let plans: Vec<(u64, PlanControl)> = shared
@@ -1888,6 +1900,37 @@ fn restart_line(run_id: &str, step: &str, restart: &crate::plan::StepRestart) ->
     format!("Plan run {run_id}: step {step} {}", restart.text)
 }
 
+/// A scheduled launch checkpoints its IDs before publishing tasks. A stop before the
+/// next tasks.json save must not leave Show in Tasks pointing at a missing card.
+fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan, ready: &Plan) {
+    let kept: HashSet<_> = shared.tasks.lock().unwrap().iter().map(|t| t.id).collect();
+    if progress.steps.values().all(|id| kept.contains(id)) {
+        return;
+    }
+    let started = u128::from(progress.started) * 1000;
+    let plan_run = PlanRunView::of(plan, started);
+    let repos = project_repos(shared, plan);
+    for step in &plan.steps {
+        let Some(&id) = progress
+            .steps
+            .get(&step.id)
+            .filter(|id| !kept.contains(*id))
+        else {
+            continue;
+        };
+        let mut view = step_view_at(id, progress.plan, step, Some(SCHEDULE_VIA), started);
+        view.plan_run = plan_run.clone();
+        view.shape = StepShape::in_plan(step, plan, &repos);
+        let prepared = ready.steps.iter().find(|r| r.id == step.id);
+        view.card.choose(step, plan, prepared, None);
+        view.paused = StepPauses::of(&progress.paused, &step.id);
+        if let Some(state) = progress.finished.get(&step.id) {
+            apply_state(shared, &mut view, state);
+        }
+        shared.add_task(&view);
+    }
+}
+
 /// Goes on with one plan run (see [`resume_plans`]); the tasks it took up, and the run if a
 /// schedule started it.
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, String> {
@@ -1908,6 +1951,9 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, Str
         .map_err(|e| format!("{e:#}"))?;
     let work = crate::plan::work_context(profile, &running).map_err(|e| format!("{e:#}"))?;
     let recipients = crate::plan::Recipients::of(&shared.agent, profile);
+    if progress.schedule.is_some() && progress.finished.len() < progress.steps.len() {
+        restore_schedule_tasks(shared, &progress, &plan, &ready);
+    }
     // Its tasks kept when it started, unless they were kept by an older release (#1399), with
     // what it is about, which an older one didn't keep (#1499).
     let started = u128::from(progress.started) * 1000;

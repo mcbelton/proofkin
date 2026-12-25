@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, body, $, fire, mount } = require("./fake-page.cjs");
-const { app, loadApp } = require("./app-loader.cjs");
+const { app, loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
@@ -23,7 +23,7 @@ const DAY = 24 * HOUR;
 const toasts = [];
 const requests = [];
 let answer = () => assert.fail("no request was expected");
-const sandbox = Object.assign(loadApp({}), {
+const sandbox = Object.assign(loadApp({}, statement("const relative")), {
   document, Node, HTMLElement: Element, URLSearchParams,
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
@@ -454,6 +454,51 @@ async function findCases() {
     "No other failed plans or tasks shown to select. 1 more failed is hidden, not selected.");
 }
 
+async function scheduleRevealCases() {
+  const show = async () => {
+    sandbox.renderSchedules([{ name: "daily", when: "every 1h", steps: 1, plan: "b @local Read README.md",
+      enabled: true, running: true, last_status: "running", last_run_unix: NOW / 1000, live_plan_id: 20 }]);
+    const button = $("#schedule-list").querySelectorAll("button").find((b) => b.textContent === "Show in Tasks");
+    assert.ok(button);
+    await fire(button, "click");
+  };
+  open();
+  await fire(toggle("running"), "click");
+  assert.ok($("#task-group-running").hidden);
+  await show();
+  assert.ok(!$("#task-group-running").hidden);
+  assert.equal(document.activeElement, $("#plan-20"), "the live run, not its family's first plan");
+
+  // Run now answered first. Wait for the task event, not a separate plan lookup.
+  sandbox.state.tasks = TASKS().filter((t) => t.plan !== 20);
+  sandbox.renderTasks();
+  sandbox.live().paused = true;
+  toasts.length = 0;
+  await show();
+  assert.deepEqual(toasts, ["Resume live updates to see this plan in Tasks."]);
+  sandbox.live().paused = false;
+  const timer = sandbox.setTimeout;
+  let retry;
+  sandbox.setTimeout = (fn) => { retry = fn; };
+  toasts.length = 0;
+  await show();
+  sandbox.setTimeout = timer;
+  assert.deepEqual(toasts, []);
+  assert.equal(typeof retry, "function");
+  sandbox.state.tasks = TASKS();
+  sandbox.renderTasks();
+  retry();
+  assert.equal(document.activeElement, $("#plan-20"));
+
+  open("#tasks?is=needs");
+  await show();
+  assert.equal($("#task-reveal").hidden, false);
+  assert.equal($("#task-reveal-text").textContent, "Plan 20 is hidden by the filters or the find.");
+  assert.equal(document.activeElement, $("#task-reveal-clear"));
+  await fire($("#task-reveal-clear"), "click");
+  assert.equal(document.activeElement, $("#plan-20"));
+}
+
 async function revealCases() {
   // Where a card is: its group (Ended before today inside Ended), and whether it is hidden.
   const items = G.taskGroupItems(TASKS(), [], NOW);
@@ -534,6 +579,7 @@ async function revealCases() {
   await filterCases();
   await findCases();
   await revealCases();
+  await scheduleRevealCases();
 })().then(() => console.log("ok: task groups"), (err) => {
   console.error(err);
   process.exitCode = 1;

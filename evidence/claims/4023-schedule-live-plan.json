@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "SCH-LIVE-PLAN-4023",
+      "area": "squads",
+      "claim": "The schedules API identifies the running plan by active run ID for automatic starts and Run now, even with identical plans. A replacement never links to its predecessor, and a schedule without an active run ID gets no link. Recovery keeps the plan number and original start time through a skipped slot and restores the card even if the agent stopped before saving Tasks. The live link clears when the verdict and evidence are saved.",
+      "tests": [
+        "ui::identical_schedules_link_only_to_their_own_live_plans_on_a_tick_and_run_now",
+        "ui::a_scheduled_checkpoint_before_the_first_task_save_restores_the_linked_card",
+        "ui::a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules"
+      ]
+    }
+  ]
+}
