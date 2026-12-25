@@ -185,12 +185,39 @@ the lead hears so. It says "Cancelling…" while it runs; an error shows under t
 the agent's words, with focus kept on **Cancel**, and once it is done focus moves to the
 next plan's **Cancel**. Live checks a lead keeps with `upgrade_peers` show there too, as
 "Live checks: run once worker runs v1.3.0", with whom they still wait for as plain text,
-not as a failed check. An approved `run_plan_after` card has **Show in Tasks** (issue
-[#2332](https://github.com/mcbelton/proofkin/issues/2332)): while its plan waits, it goes to
-the plan under **Waiting to start**; once the plan ran, to its plan's card, whether it ran at
-once (its issue had closed as completed already) or later, as the session's **Waiting plan
-started** event says. A plan that won't start has none, nor have two kept in one session for
-the same issue or pull request once they started, since the event doesn't say which is which.
+not as a failed check. An approved `run_plan_after` card has **Show in Tasks** (issues
+[#2332](https://github.com/mcbelton/proofkin/issues/2332) and
+[#4024](https://github.com/mcbelton/proofkin/issues/4024)): while its plan waits, it goes to
+the exact entry under **Waiting to start**; once the plan ran, to its plan's card, whether it
+ran at once (its issue had closed as completed already) or later, as the session's **Waiting
+plan started** event says.
+
+The card needs nothing else opened. In a long conversation, which the page shows a part at a
+time, open just the lead's request with **Show message**: the link is there, even when your
+answer is on another page or the start event is on a later one. The agent works the target
+out from the whole conversation before it cuts the page, and sends it on the request as a
+small `approval.tasks`, with no plan text, tool result or event. The plan, the answer and the
+events are still read only when you open them.
+
+- **Exact waiting entry.** The waiting ID your approval's own successful answer gave, and only
+  while Tasks lists it. The link doesn't come from the order of messages, the **What it
+  made** list or words in an answer.
+- **Started plan.** The plan number from that answer when the plan ran at once, or from the
+  session's later **Waiting plan started** event, whether the page has it yet or not. That
+  event doesn't name the waiting entry, only the issue or pull request, so it counts only if
+  it is the one start after your answer for it, and the session kept no other plan for the
+  same issue or pull request, even one the lead kept on its own. Two plans kept for one
+  issue or pull request still have their exact **Waiting to start** links while they wait,
+  but neither links to a started plan. If the session filled up before it could save another
+  approval's answer, the card won't guess which plan started for that item.
+- **Live changes.** When the plan starts, or the waiting list changes, the link changes to
+  the new target without the card collapsing or any message opening; a page reload gives the
+  same link.
+- **Cancelled.** **Cancel** removes the waiting link, and the card doesn't point at another
+  plan.
+- **No link.** A request you rejected, one that failed, one whose answer isn't a plan kept or
+  run, or whose start can't be told from another's has no **Show in Tasks**.
+
 This list follows [docs/ux-guidelines.md](ux-guidelines.md)
 too: plain JavaScript and CSS, text set as text, buttons reached and used from the
 keyboard, times in your own format, and the theme's colors in both themes.
@@ -199,6 +226,16 @@ keyboard, times in your own format, and the theme's colors in both themes.
 
 The web UI's API has the routes, for the owner only: they need the web UI's token like
 the rest of it, with the same request checks as its other POST routes.
+
+For an approved `run_plan_after` request, `approval.tasks` is the **Show in Tasks**
+target: `{"waiting":"ID"}` while Tasks lists that entry, `{"plan":N}` once the plan is
+known, or `null` when there's no unambiguous target. A session page (`?limit=20`), the
+individual message (`GET /api/develop/sessions/{id}/messages/{at}`) and the whole session
+use the same field. The newest unfiltered page also gives `earlier_tasks` by approval ID
+for requests on earlier pages, so a refresh can update cards still open there.
+The agent checks the whole conversation and pending start events, so
+the page doesn't need the answer's tool result or the start event
+([#4024](https://github.com/mcbelton/proofkin/issues/4024)).
 
 | Route | What it does |
 | --- | --- |

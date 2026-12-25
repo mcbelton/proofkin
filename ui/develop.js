@@ -390,53 +390,68 @@ function developMade(messages) {
   return { issues: [...issues.values()], plans: [...plans.values()] };
 }
 
-/** The result of the change the owner's answer to request `id` made, as `messages` keep it on
- * that answer, and where the answer is among them (-1 when there is none). */
-function developAnswerResult(messages, id) {
-  const at = messages.findIndex((m) => m.role === "owner" && m.answers === id);
-  const made = at < 0 ? null : (messages[at].tools ?? []).find((call) => !call.error);
-  return { at, result: developResult(made?.result) };
-}
-
-/** The issue or pull request a kept plan waits for, as the change's result names it (`after`:
- * its `kind`, `repo` and `number`), in the words the session's events use: "issue
- * acme/app#5", "pull request acme/app#12"; null for none. */
+/** The end of a kept plan's start event, as in start_item in src/ui/develop/routes.rs. */
 function developAfterItem(after) {
-  if (!after || !Number.isInteger(after.number)) return null;
-  return `${after.kind === "pull_request" ? "pull request" : "issue"} ${after.repo ?? ""}#${after.number}`;
+  if (!Number.isInteger(after?.number) || typeof after.repo !== "string" || !after.repo) return null;
+  const item = `${after.repo.toLowerCase()}#${after.number}`;
+  if (after.kind === "issue") return `issue ${item} closed as completed.`;
+  return after.kind === "pull_request" ? `pull request ${item} merged.` : null;
 }
 
-/** Where the plan an approved run_plan_after kept is in Tasks (#2332), by the change's result on
- * the owner's answer: under Waiting to start while it waits ({ waiting: its id }), else its
- * plan's card ({ plan }): the plan it ran at once, its issue or pull request being done
- * already, or the one the session heard it started as, when no other plan the session kept
- * waits for the same one. Null for any other card, and for a plan that won't start. */
+/** Show in Tasks (#2332, #4024). Only the server sees all approvals, results and pending
+ * starts on a paged read. Its null is authoritative too. */
 function developKeptAt(approval, session) {
   if (approval?.tool !== "run_plan_after" || approval.state !== "approved") return null;
+  const target = approval.tasks;
+  if (target !== undefined) {
+    if (Number.isInteger(target?.plan)) return { plan: target.plan };
+    return typeof target?.waiting === "string" && developState.waiting.some((w) => w.id === target.waiting)
+      ? { waiting: target.waiting } : null;
+  }
+  // Only an older agent's whole conversation can use the original answer/event lookup.
   const messages = session?.messages ?? [];
-  const { at, result } = developAnswerResult(messages, approval.id);
+  if (session?.limit != null || session?.total != null || session?.next != null || session?.earlier_tasks
+    || messages.some((m) => m.at != null || m.approval?.tasks !== undefined || developRowLeavesOut(m))) return null;
+  const changes = messages.flatMap((m, at) => (m.tools ?? [])
+    .filter((call) => call.name === "run_plan_after" && !call.error)
+    .map((call) => ({ at, result: developResult(call.result) })));
+  const answers = changes.filter(({ at }) => messages[at].role === "owner" && messages[at].answers === approval.id);
+  if (answers.length !== 1) return null;
+  const [{ at, result }] = answers;
   if (Number.isInteger(result?.plan)) return { plan: result.plan };
   if (typeof result?.waiting !== "string") return null;
   if (developState.waiting.some((w) => w.id === result.waiting)) return { waiting: result.waiting };
   const item = developAfterItem(result.after);
-  const same = messages.filter((m) => m.approval?.tool === "run_plan_after" && m.approval.state === "approved"
-    && developAfterItem(developAnswerResult(messages, m.approval.id).result?.after) === item);
-  const plan = item && same.length === 1 ? developStartedAs(messages.slice(at + 1), item) : null;
+  if (!item) return null;
+  const answered = new Set(messages.filter((m) => m.role === "owner").map((m) => m.answers));
+  for (const { approval: other } of messages) {
+    if (other?.tool !== "run_plan_after" || other.state !== "approved" || answered.has(other.id)) continue;
+    const args = other.arguments;
+    const number = String(args?.[result.after.kind] ?? "").trim().replace(/^#+/, "");
+    const repo = args?.repo?.trim().toLowerCase();
+    if (Number(number) === result.after.number && (!repo || repo === result.after.repo.toLowerCase())) return null;
+  }
+  const same = changes.filter((c) => c.result?.waiting && developAfterItem(c.result.after) === item);
+  const plan = same.length === 1 ? developStartedAs(messages, at, item) : null;
   return plan === null ? null : { plan };
 }
 
 /** The plan a kept plan waiting for `item` (developAfterItem) started as, as `messages` told the
  * session: its Waiting plan started event says "The plan you kept with run_plan_after started
  * as plan 9 (run r9): issue acme/app#5 closed as completed."; null when none did. */
-function developStartedAs(messages, item) {
-  const said = /^The plan you kept with run_plan_after started as plan (\d+) \(run [^)]*\): (.+) (?:closed as completed|merged)\.$/;
-  for (const m of messages) {
+function developStartedAs(messages, answer, item) {
+  const said = /^The plan you kept with run_plan_after started as plan (\d+) \(run [^)]+\): (.+)$/;
+  let plan = null;
+  for (const m of messages.slice(answer + 1)) {
     for (const e of m.events ?? []) {
-      const found = e.kind === "plan_started" ? said.exec(e.text ?? "") : null;
-      if (found && found[2].toLowerCase() === item.toLowerCase()) return Number(found[1]);
+      if (e.kind !== "plan_started" || e.at_ms < messages[answer].at_ms) continue;
+      const found = said.exec(e.text ?? "");
+      if (!found || found[2].toLowerCase() !== item) continue;
+      if (plan !== null) return null;
+      plan = Number(found[1]);
     }
   }
-  return null;
+  return plan;
 }
 
 /** How plan `plan` stands, from its steps in Tasks: the worst of their statuses (the closed set,
@@ -700,6 +715,15 @@ function developSummary(session) {
 
 const DEVELOP_PAGE = 20;
 
+/** Keep previously drawn summaries, but take their Tasks destinations from this read. */
+function developRefreshTargets(rows, targets) {
+  return rows.map((row) => {
+    const approval = row.approval;
+    if (!approval || !Object.hasOwn(targets, approval.id)) return row;
+    return { ...row, approval: { ...approval, tasks: targets[approval.id] } };
+  });
+}
+
 /** Keep the chronology used by approval results and the list's last activity. The feed
  * draws it in reverse. */
 async function developPage(id, cursor = null) {
@@ -710,12 +734,19 @@ async function developPage(id, cursor = null) {
   if (page.limit != null || page.messages[0]?.at != null) page.messages = [...page.messages].reverse();
   // The server caps a refresh at 100. Keep earlier pages only where they still join
   // the refreshed one: dropping old messages from a session changes their indices.
-  if (held > DEVELOP_PAGE && page.next && page.messages.length) {
+  if (held && page.next && page.messages.length) {
     const first = page.messages[0];
     const overlap = current.messages.findIndex((m) => m.at === first.at && m.at_ms === first.at_ms && m.role === first.role);
     if (overlap > 0) {
-      page.messages = [...current.messages.slice(0, overlap), ...page.messages];
-      page.next = current.next;
+      const earlier = current.messages.slice(0, overlap);
+      const opening = earlier.some((m) => {
+        const detail = developState.messageDetails.get(m.at);
+        return m.approval && (detail?.open || detail?.loading);
+      });
+      if (held > DEVELOP_PAGE || opening) {
+        page.messages = [...developRefreshTargets(earlier, page.earlier_tasks ?? {}), ...page.messages];
+        page.next = current.next;
+      }
     }
   }
   return page;
@@ -839,9 +870,14 @@ function developShow(session) {
   developState.chosen = true;
   const shown = developState.open;
   const paged = session.limit == null && shown?.id === session.id && shown.limit != null;
-  developState.open = paged
-    ? { ...session, messages: shown.messages, total: shown.total, next: shown.next, limit: shown.limit }
-    : session;
+  if (paged) {
+    const targets = Object.fromEntries(session.messages.filter((m) => m.approval?.tasks !== undefined)
+      .map((m) => [m.approval.id, m.approval.tasks]));
+    const messages = developRefreshTargets(shown.messages, targets);
+    developState.open = { ...session, messages, total: shown.total, next: shown.next, limit: shown.limit };
+  } else {
+    developState.open = session;
+  }
   developRemember(session);
   renderDevelop();
   if (!paged) return null;
@@ -1551,14 +1587,26 @@ function renderDevelopUsage() {
   developSetText($("#develop-usage"), [used ? `This session used ${used}` : "", budget].filter(Boolean).join(" · "));
 }
 
-function developFullMessage(row) {
-  const detail = developState.messageDetails.get(row.at);
-  return detail?.message && detail.summary === JSON.stringify(row) ? detail.message : row;
+/** The Tasks destination, pull request labels and current pricing are view data, not edits. */
+function developDetailKey(row) {
+  if (row.approval?.tool !== "run_plan_after") return JSON.stringify(row);
+  return JSON.stringify({ ...row, pull_requests: undefined, cost: undefined, approval: { ...row.approval, tasks: undefined } });
 }
 
-async function developToggleMessage(session, row, button) {
+function developFullMessage(row) {
+  const detail = developState.messageDetails.get(row.at);
+  if (!detail?.message || detail.summary !== developDetailKey(row)) return row;
+  const message = detail.message;
+  if (row.approval?.tool !== "run_plan_after") return message;
+  return { ...message, pull_requests: row.pull_requests, cost: row.cost,
+    approval: { ...message.approval, tasks: row.approval.tasks } };
+}
+
+async function developToggleMessage(at, button) {
+  const session = developState.open;
+  const row = session.messages.find((m) => m.at === at);
   const details = developState.messageDetails;
-  const summary = JSON.stringify(row);
+  const summary = developDetailKey(row);
   let detail = details.get(row.at);
   if (detail?.summary !== summary) {
     detail = { summary };
@@ -1571,8 +1619,15 @@ async function developToggleMessage(session, row, button) {
     $("#develop-error").textContent = "";
     try {
       const message = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages/${row.at}`);
-      if (message.at_ms !== row.at_ms || message.role !== row.role || !message.text?.startsWith(row.text ?? "")) {
+      if (message.at !== row.at || message.at_ms !== row.at_ms || message.role !== row.role
+        || message.approval?.id !== row.approval?.id || message.approval?.tool !== row.approval?.tool
+        || message.approval?.state !== row.approval?.state || message.answers !== row.answers
+        || !message.text?.startsWith(row.text ?? "")) {
         throw new Error("The conversation changed. Open the session again.");
+      }
+      // A newer page replaces the row while this read is in flight. Never overwrite it.
+      if (message.approval?.tasks !== undefined && developState.open?.messages.includes(row)) {
+        row.approval.tasks = message.approval.tasks;
       }
       detail.message = message;
     } catch (err) {
@@ -1690,7 +1745,7 @@ function developMessageDrawn(session, full, i, key, old) {
       type: "button", class: "btn small", id: `develop-message-${row.at}`, "aria-expanded": String(Boolean(expanded)),
       text: expanded ? "Show summary" : `Show message${files}`,
     });
-    toggle.addEventListener("click", () => developToggleMessage(session, row, toggle));
+    toggle.addEventListener("click", () => developToggleMessage(row.at, toggle));
     fresh.querySelector(".msg-body").append(toggle);
   }
   developState.drawn.set(key, drawnFrom);

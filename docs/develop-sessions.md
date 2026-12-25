@@ -189,13 +189,24 @@ issue to close while GitHub is slow) is never cut short by the page's wait:
 - **Rejected.** Rejecting needs no change, so it answers with its outcome.
 
 A request to run a plan after an issue or pull request is done, once approved, says "You
-approved it" with when, and **Show in Tasks** (issue
-[#2332](https://github.com/mcbelton/proofkin/issues/2332)): while the plan waits, it goes to
-the plan under **Waiting to start**; once the plan ran, to the plan's card, whether it ran at
-once (its issue had closed already) or later, as the session's **Waiting plan started** event
-says. A plan that won't start has none, nor have two plans kept in one session for the same
-issue once they started, since the event doesn't say which is which. The card is drawn again
-when the waiting list changes.
+approved it" with when, and **Show in Tasks** (issues
+[#2332](https://github.com/mcbelton/proofkin/issues/2332) and
+[#4024](https://github.com/mcbelton/proofkin/issues/4024)): while the plan waits, it goes to
+its exact entry under **Waiting to start**; once the plan ran, to the plan's card, whether it
+ran at once (its issue had closed already) or later, as the session's **Waiting plan started**
+event says.
+
+In a long conversation, open just the lead's request with **Show message**: the agent sends
+the link's target with it, worked out from the whole conversation, so your answer and the
+start event needn't be open or on the same page, and no other request is made for them. The
+target is small (the waiting ID or the plan's number, never the plan, tool results or
+events); those are read when you open them. The card is drawn again when the plan starts or
+the waiting list changes, without collapsing, and a reload shows the same link. **Cancel**
+removes the waiting link.
+
+A waiting ID is exact. A start isn't: its event names the issue or pull request, not the
+entry. If the session kept two plans for the same issue or pull request, even one the lead
+kept on its own, neither links to a started plan. Rejected and failed requests have no link.
 
 Answering a request from the page has the 10-minute limit of requests known to be slow, not
 the 15 seconds of an ordinary one: the page still waits a minute on without cancelling it, and

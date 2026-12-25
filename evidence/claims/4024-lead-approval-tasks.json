@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "UI-LEAD-PAGED-APPROVAL-TASKS",
+      "area": "web ui",
+      "claim": "On a 20-message Lead page, opening just an approved run_plan_after request makes Show in Tasks focus its exact waiting entry or started plan, even across pages (#4024). The summary and individual request give the same target. A live start updates the expanded card and survives reload without fetching the answer, event or whole conversation. An immediate start uses the owner's successful result; a later start needs one matching event, pending or delivered, with no other wait for the same issue or pull request, even one the lead kept on its own. Rejected, failed and cancelled requests have no target.",
+      "tests": [
+        "lib::ui::develop::pages::a_paged_approval_follows_its_waiting_id_to_a_pending_then_delivered_start",
+        "lib::ui::develop::pages::a_cancelled_pull_request_wait_does_not_link_to_a_later_immediate_start",
+        "lib::ui::develop::pages::only_the_approved_requests_own_successful_result_links_an_immediate_start",
+        "lib::ui::develop::pages::shared_issue_and_pull_triggers_keep_exact_waits_but_never_guess_a_start",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

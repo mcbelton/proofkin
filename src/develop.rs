@@ -203,9 +203,7 @@ impl Made {
         }
         // Approvals keep the result itself; a lead acting on its own wraps it in {done, result}.
         // A request for approval has only text, and a waiting plan has no number yet.
-        let answer: Value = serde_json::from_str(&call.result)
-            .ok()
-            .or_else(|| Self::cut_result(&call.result))?;
+        let answer = call.change_result()?;
         let result = answer.get("result").unwrap_or(&answer);
         if call.name == "file_issue" {
             Some(Self::Issue(FollowedIssue {
@@ -217,19 +215,6 @@ impl Made {
                 plan: result["plan"].as_u64()?,
             })
         }
-    }
-
-    /// Older calls can end midway through a large steps map or list of filing problems.
-    /// Read only the complete leading fields of the result, never the prose in `done`.
-    fn cut_result(text: &str) -> Option<Value> {
-        let (text, _) = text.split_once("\n[... cut: ")?;
-        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
-        // Filed starts with repo and number, a started plan with plan and run.
-        let (fields, _) = result
-            .split_once("\"url\":")
-            .or_else(|| result.split_once("\"steps\":"))?;
-        let fields = fields.trim_end().strip_suffix(',')?;
-        serde_json::from_str(&format!("{fields}}}")).ok()
     }
 
     fn record(self, made: &mut Vec<Self>) {
@@ -998,6 +983,24 @@ pub struct ToolCall {
     pub result: String,
     #[serde(default)]
     pub error: bool,
+}
+
+impl ToolCall {
+    /// A change can end midway through a large steps map or list of filing problems.
+    /// Read only the complete leading fields of a cut result, never the prose in `done`.
+    pub(crate) fn change_result(&self) -> Option<Value> {
+        if let Ok(answer) = serde_json::from_str(&self.result) {
+            return Some(answer);
+        }
+        let (text, _) = self.result.split_once("\n[... cut: ")?;
+        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
+        // Filed starts with repo and number, a started plan with plan and run.
+        let (fields, _) = result
+            .split_once("\"url\":")
+            .or_else(|| result.split_once("\"steps\":"))?;
+        let fields = fields.trim_end().strip_suffix(',')?;
+        serde_json::from_str(&format!("{fields}}}")).ok()
+    }
 }
 
 fn keep_calls(mut tools: Vec<ToolCall>) -> Vec<ToolCall> {

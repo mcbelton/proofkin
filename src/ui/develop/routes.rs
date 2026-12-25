@@ -160,6 +160,154 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .ok_or_else(not_found)
 }
 
+/// The end of the start event `after::start` sends for a kept plan. The delivery key
+/// contains the waiting id, but isn't part of the event the session keeps.
+fn start_item(result: &Value, unanswered: &[&Value]) -> Option<String> {
+    let trigger: after::Trigger = serde_json::from_value(result.get("after")?.clone()).ok()?;
+    let repo = trigger.repo.filter(|r| !r.is_empty())?.to_ascii_lowercase();
+    let number = trigger.number;
+    let (key, item) = match trigger.kind {
+        after::ItemKind::Issue => (
+            "issue",
+            format!("issue {repo}#{number} closed as completed."),
+        ),
+        after::ItemKind::PullRequest => (
+            "pull_request",
+            format!("pull request {repo}#{number} merged."),
+        ),
+    };
+    // At the message limit, Session::decide can save approval without its answer.
+    // Its start would be indistinguishable from this one, even after a cancellation.
+    if unanswered.iter().any(|args| {
+        changes::number_value(&args[key]) == Some(number)
+            && changes::repo_arg(args)
+                .ok()
+                .flatten()
+                .is_none_or(|r| r.eq_ignore_ascii_case(&repo))
+    }) {
+        return None;
+    }
+    Some(item)
+}
+
+/// Only a single subsequent start identifies a plan. A wake delivered after the answer
+/// can include an event gathered before it.
+fn started_after(session: &Session, answer: usize, item: &str) -> Option<u64> {
+    let events = session.messages[answer + 1..]
+        .iter()
+        .flat_map(|message| &message.events)
+        .chain(&session.follow.pending);
+    let mut plans = events.filter_map(|event| {
+        if event.kind != develop::EventKind::PlanStarted
+            || event.at_ms < session.messages[answer].at_ms
+        {
+            return None;
+        }
+        let text = event
+            .text
+            .strip_prefix("The plan you kept with run_plan_after started as plan ")?;
+        let (plan, rest) = text.split_once(" (run ")?;
+        let (run, started) = rest.split_once("): ")?;
+        if run.is_empty() || !started.eq_ignore_ascii_case(item) {
+            return None;
+        }
+        plan.parse::<u64>().ok()
+    });
+    let plan = plans.next()?;
+    plans.next().is_none().then_some(plan)
+}
+
+/// Resolve Show in Tasks before a page or a single-message read drops the other messages.
+/// A null target is authoritative too: a partial conversation can't resolve an ambiguity.
+fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
+    let mut requests = HashMap::new();
+    let mut answered = HashSet::new();
+    let mut unanswered = Vec::new();
+    for (at, message) in session.messages.iter().enumerate().rev() {
+        if message.role == Role::Owner
+            && let Some(id) = message.answers.as_deref()
+        {
+            answered.insert(id);
+        }
+        if let Some(approval) = &message.approval
+            && approval.tool == "run_plan_after"
+            && approval.state == Decision::Approved
+        {
+            messages[at]["approval"]["tasks"] = Value::Null;
+            requests.insert(approval.id.as_str(), (at, Vec::new()));
+            if !answered.contains(approval.id.as_str()) {
+                unanswered.push(&approval.arguments);
+            }
+        }
+    }
+    if requests.is_empty() {
+        return;
+    }
+
+    let mut kept = HashMap::new();
+    for (at, message) in session.messages.iter().enumerate() {
+        for call in &message.tools {
+            if call.name != "run_plan_after" || call.error {
+                continue;
+            }
+            let Some(result) = call.change_result() else {
+                continue;
+            };
+            // A lead acting on its own can keep another plan for the same item.
+            let result = match message.role {
+                Role::Lead => &result["result"],
+                Role::Owner => &result,
+                Role::Event => continue,
+            };
+            let waiting = result["waiting"].as_str().filter(|id| !id.is_empty());
+            let item = waiting.and_then(|_| start_item(result, &unanswered));
+            if let Some(item) = &item {
+                *kept.entry(item.clone()).or_insert(0) += 1;
+            }
+            if message.role == Role::Owner
+                && let Some(id) = message.answers.as_deref()
+                && let Some((_, answers)) = requests.get_mut(id)
+            {
+                answers.push((
+                    at,
+                    result["plan"].as_u64(),
+                    waiting.map(str::to_owned),
+                    item,
+                ));
+            }
+        }
+    }
+
+    let mut listed = None;
+    for (request, results) in requests.into_values() {
+        let target = &mut messages[request]["approval"]["tasks"];
+        match results.as_slice() {
+            [(_, Some(plan), None, _)] => *target = json!({ "plan": plan }),
+            [(answer, None, Some(id), item)] => {
+                let Ok(waiting) = listed.get_or_insert_with(|| after::waiting_ids(s, &session.id))
+                else {
+                    continue;
+                };
+                if waiting.contains(id) {
+                    *target = json!({ "waiting": id });
+                } else if let Some(item) = item
+                    && kept.get(item) == Some(&1)
+                    && let Some(plan) = started_after(session, *answer, item)
+                {
+                    *target = json!({ "plan": plan });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Err(e)) = listed {
+        s.system(
+            "warn",
+            format!("{LEAD}: couldn't read the waiting plans: {e:#}"),
+        );
+    }
+}
+
 /// A session as the page shows it, with its running turn's live status, the plans its lead is
 /// drafting (`drafting`, see [`drafts`]), what its turns used (and each turn's cost: see
 /// [`cost::costs`]), the change its lead waits for the owner to approve (`approving` while the
@@ -191,6 +339,7 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
     view["watch"] = watch::view(s, session);
     let costs = cost::costs(session, &cost::offered(s, session));
     if let Some(messages) = view["messages"].as_array_mut() {
+        approval_tasks(s, session, messages);
         for (message, cost) in messages.iter_mut().zip(costs) {
             if let Some(cost) = cost {
                 message["cost"] = cost;

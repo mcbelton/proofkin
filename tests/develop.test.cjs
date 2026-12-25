@@ -1125,6 +1125,14 @@ async function waitingCases() {
   assert.equal(document.activeElement, $("#develop-after-w2-cancel"));
 }
 
+function tasksCard(id) {
+  const card = new Element("li");
+  card.id = id;
+  card.setAttribute("tabindex", "-1");
+  document.body.append(card);
+  return card;
+}
+
 async function keptCases() {
   // An approved run_plan_after card has Show in Tasks (#2332), by the change's result: while its
   // plan waits, it goes to the plan under Waiting to start; once the plan started, to the plan the
@@ -1139,13 +1147,6 @@ async function keptCases() {
     };
     const made = { name: "run_plan_after", arguments: approval.arguments, result: JSON.stringify(result, null, 2) };
     return [lead("Keeping it.", at, { approval }), owner("I approved your request.", at + 5, { answers: id, tools: [made] })];
-  };
-  const tasksCard = (id) => {
-    const card = new Element("li");
-    card.id = id;
-    card.setAttribute("tabindex", "-1");
-    document.body.append(card);
-    return card;
   };
   const show = () => button(cards().at(-1), "Show in Tasks");
   routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [{
@@ -1176,17 +1177,260 @@ async function keptCases() {
   const plan41 = tasksCard("plan-41");
   await fire(show(), "click");
   assert.equal(document.activeElement, plan41);
-  D.developShow(view({ id: "k1", messages: [...kept, ...keep("k2", 620, { waiting: "w8", after }), started] }));
+  const other = { waiting: "w8", after: { ...after, repo: "ACME/api" } };
+  D.developShow(view({ id: "k1", messages: [...kept, ...keep("k2", 620, other), started] }));
   assert.deepEqual(cards().map((c) => button(c, "Show in Tasks")), [undefined, undefined], "which plan started isn't said");
+  const own = lead("Kept another.", 620, { tools: [
+    { name: "run_plan_after", result: JSON.stringify({ done: "kept", result: other }) },
+  ] });
+  D.developShow(view({ id: "k1", messages: [...kept, own, started] }));
+  assert.equal(show(), undefined, "a plan the lead kept on its own can have the same trigger");
+  D.developShow(view({ id: "k1", messages: [...kept, keep("missing", 620, other)[0], started] }));
+  assert.equal(button(cards()[0], "Show in Tasks"), undefined, "another approval could have lost its answer at the message limit");
+  D.developShow(view({ id: "k1", messages: [...kept, started, { ...started, at_ms: 710 }] }));
+  assert.equal(show(), undefined, "a single wait with multiple start events is ambiguous");
 
   // Its issue had closed already: it ran at once, as plan 42.
   D.developShow(view({ id: "k3", messages: keep("k3", 800, { plan: 42, run: "r42", steps: {} }) }));
   const plan42 = tasksCard("plan-42");
   await fire(show(), "click");
   assert.equal(document.activeElement, plan42);
+  const [request, answer] = keep("k3", 800, { plan: 42 });
+  D.developShow(view({ id: "k3", messages: [{ ...request, approval: { ...request.approval, tasks: null } }, answer] }));
+  assert.equal(show(), undefined, "even on a whole read, null rules out the legacy answer lookup");
   D.developShow(view({ id: "k4", messages: keep("k4", 900, { waiting: "w9", after }, "rejected") }));
   assert.equal(cards().at(-1).querySelector("h3").textContent, "Rejected: Run a plan after an issue or pull request");
   assert.equal(show(), undefined);
+}
+
+async function pagedKeptCases() {
+  // #4024: the same request as a full message and as pages.rs summarizes it. The
+  // answer and event keep only counts on a page; neither is needed to follow a link.
+  const path = "/api/develop/sessions/kept";
+  const newest = `${path}?limit=20`;
+  const detail = (at) => `${path}/messages/${at}`;
+  const waiting = "/api/develop/waiting";
+  const plan = "work @api Add X\n";
+  const ask = (at, id, tasks, kind = "issue", state = "approved") => lead("Keeping it for #5.", 600 + at, {
+    tools: [{ name: "run_plan_after", arguments: { plan, [kind]: 5 }, result: "The owner is asked to approve this." }],
+    at, approval: { id, tool: "run_plan_after", summary: "keep a plan", state, decided_ms: 601 + at,
+      arguments: { plan, [kind]: 5, repo: "acme/api" }, ...(state === "approved" ? { tasks } : {}) },
+  });
+  const answer = (at, answers, result) => owner("I approved your request.", 600 + at, {
+    at, answers, tools: [{ name: "run_plan_after", arguments: { plan }, result: JSON.stringify(result), error: false }],
+  });
+  const start = (at, item) => {
+    const text = `The plan you kept with run_plan_after started as plan 51 (run r51): ${item}.`;
+    return { at, role: "event", at_ms: 600 + at, text: `- ${text}`, events: [{ kind: "plan_started", text, at_ms: 600 + at }] };
+  };
+  const summary = ({ approval, tools, events, ...row }) => {
+    if (approval) {
+      const { arguments: args, ...kept } = approval;
+      row.approval = { ...kept, arguments_left_out: true };
+    }
+    if (tools) Object.assign(row, { tool_calls: tools.length, failed_tool_calls: 0 });
+    if (events) row.event_count = events.length;
+    return row;
+  };
+  let messages = [
+    ask(0, "first", { waiting: "w7" }),
+    answer(1, "first", { waiting: "w7", after: { kind: "issue", repo: "acme/api", number: 5 } }),
+    ...Array.from({ length: 19 }, (_, i) => lead("Working.", 602 + i, { at: 2 + i })),
+  ];
+  let made = [{ kind: "plan", plan: 99 }];
+  const page = (limit, end = messages.length) => {
+    const first = Math.max(0, end - limit);
+    const next = first ? Buffer.from(String(first)).toString("base64url") : null;
+    const earlier_tasks = end === messages.length && first ? Object.fromEntries(messages.slice(0, first)
+      .filter((m) => m.approval?.tasks !== undefined).map((m) => [m.approval.id, m.approval.tasks])) : undefined;
+    return view({ id: "kept", limit, next, total: messages.length, made, earlier_tasks,
+      messages: messages.slice(first, end).reverse().map(summary) });
+  };
+  const earlier = (at) => `${newest}&cursor=${Buffer.from(String(at)).toString("base64url")}`;
+  const entry = (id) => ({ id, session: "kept", session_title: "Kept", folder: "api", plan,
+    summary: "keep a plan", waits_for: "issue acme/api#5 closes as completed", created_ms: 601 });
+  let listed = [entry("w70"), entry("w7")];
+  routes = {
+    [`GET ${waiting}`]: () => ({ body: { waiting: listed } }),
+    "GET /api/develop/sessions": () => ({ body: { sessions: [{ id: "kept", title: "Kept", folder: "api" }], limits: {} } }),
+    "GET /api/develop/settings": () => ({ body: settings }),
+    [`GET ${newest}`]: () => ({ body: page(20) }),
+    [`GET ${earlier(1)}`]: () => ({ body: page(20, 1) }),
+    [`GET ${earlier(2)}`]: () => ({ body: page(20, 2) }),
+    [`GET ${path}?limit=21`]: () => ({ body: page(21) }),
+    [`GET ${detail(0)}`]: () => ({ body: messages[0] }),
+  };
+  let from = requests.length;
+  const reads = (...paths) => {
+    assert.deepEqual(requests.slice(from).map((r) => `${r.method} ${r.path}`), paths.map((p) => `GET ${p}`));
+    from = requests.length;
+  };
+  const live = async (change) => {
+    D.onDevelopEvent({ type: "develop", ...change });
+    await tick();
+  };
+  const toggle = (at) => fire($(`#develop-message-${at}`), "click");
+  const link = (at = 0) => {
+    assert.equal($(`#develop-message-${at}`).getAttribute("aria-expanded"), "true");
+    const card = $(`#develop-message-${at}`).parentNode.querySelector(".develop-approval");
+    assert.equal(card.querySelector(".develop-plan").textContent, plan);
+    return button(card, "Show in Tasks");
+  };
+  const follow = async (target, at = 0) => {
+    const show = link(at);
+    show.focus();
+    await fire(show, "click");
+    assert.equal(document.activeElement, target);
+  };
+  const openFirst = async () => {
+    await D.developOpen("kept");
+    assert.ok(!$("#develop-message-0"));
+    await fire(button(feed, "Show earlier"), "click");
+    assert.equal(cards().length, 0);
+    await toggle(0);
+  };
+  await live({ waiting: true });
+  await openFirst();
+  await follow($("#develop-after-w7"));
+  reads(waiting, newest, earlier(1), detail(0));
+
+  // Tasks updates first. The start then pushes the expanded request past the
+  // refresh's limit, so only its ID and target come back alongside the new page.
+  listed = [entry("w70")];
+  await live({ waiting: true });
+  assert.equal(link(), undefined);
+  const plan51 = tasksCard("plan-51");
+  messages[0] = ask(0, "first", { plan: 51 });
+  messages.push(start(21, "issue acme/api#5 closed as completed"));
+  made = [{ kind: "plan", plan: 51 }, ...made];
+  await live({ session: "kept" });
+  await follow(plan51);
+  await toggle(0);
+  await toggle(0);
+  await follow(plan51);
+  reads(waiting, "/api/develop/sessions", "/api/develop/settings", `${path}?limit=21`);
+  D.developShow(view({ id: "elsewhere" }));
+  await openFirst();
+  await follow(plan51);
+  reads(newest, earlier(2), detail(0));
+
+  // A start can push the request off the first 20 while Show message is still
+  // loading. Then the agent learns that #5 is a pull request and updates its cost.
+  D.developShow(view({ id: "elsewhere" }));
+  const pull = ask(0, "pull", { waiting: "w7" }, "pull_request");
+  messages = [pull, answer(1, "pull", { waiting: "w7", after: { kind: "pull_request", repo: "acme/api", number: 5 } }),
+    ...messages.slice(2, 20)];
+  made = [];
+  await D.developOpen("kept");
+  routes[`GET ${detail(0)}`] = () => ({ body: pull });
+  let finish;
+  gate = new Promise((resolve) => { finish = resolve; });
+  const expanding = toggle(0);
+  await tick();
+  messages[0] = ask(0, "pull", { plan: 51 }, "pull_request");
+  messages.push(start(20, "pull request acme/api#5 merged"));
+  made = [{ kind: "plan", plan: 51 }];
+  gate = Promise.resolve();
+  await live({ session: "kept" });
+  finish();
+  await expanding;
+  await follow(plan51);
+  messages[0] = { ...messages[0], pull_requests: [5], cost: { premium: { multiplier: 1 } } };
+  await live({ session: "kept" });
+  await follow(plan51);
+  reads(newest, detail(0), "/api/develop/sessions", "/api/develop/settings", newest,
+    "/api/develop/sessions", "/api/develop/settings", `${path}?limit=21`);
+  routes[`GET ${detail(0)}`] = () => ({ body: messages[0] });
+
+  // The session updates first on cancellation. Its null must win over both
+  // the still-listed wait and the full message cached before the refresh.
+  D.developShow(view({ id: "elsewhere" }));
+  listed = [entry("w7")];
+  messages = [ask(0, "cancel", { waiting: "w7" }), answer(1, "cancel", { waiting: "w7" }),
+    ask(2, "immediate", { plan: 52 }), answer(3, "immediate", { plan: 52 }),
+    ask(4, "no", null, "issue", "rejected"), owner("Rejected.", 605, { at: 5, answers: "no" })];
+  made = [{ kind: "plan", plan: 52 }, { kind: "plan", plan: 99 }];
+  routes[`GET ${detail(2)}`] = () => ({ body: messages[2] });
+  routes[`GET ${detail(4)}`] = () => ({ body: messages[4] });
+  await D.developOpen("kept");
+  await toggle(0);
+  assert.equal(link(), undefined);
+  await live({ waiting: true });
+  await follow($("#develop-after-w7"));
+  await toggle(2);
+  await follow(tasksCard("plan-52"), 2);
+  await toggle(4);
+  assert.equal(link(4), undefined);
+  reads(newest, detail(0), waiting, detail(2), detail(4));
+  messages[0] = ask(0, "cancel", null);
+  await live({ session: "kept" });
+  assert.equal(link(), undefined);
+  await toggle(0);
+  await toggle(0);
+  assert.equal(link(), undefined);
+  listed = [];
+  await live({ waiting: true });
+  assert.equal(link(), undefined);
+  reads("/api/develop/sessions", "/api/develop/settings", newest, waiting);
+
+  // A different request at the same index, time and text cannot inherit the
+  // open details, nor can a stale detail response be paired with its target.
+  const old = messages[0];
+  messages[0] = ask(0, "replacement", { plan: 52 });
+  await D.developOpen("kept");
+  assert.equal($("#develop-message-0").getAttribute("aria-expanded"), "false");
+  routes[`GET ${detail(0)}`] = () => ({ body: old });
+  await toggle(0);
+  assert.match($("#develop-error").textContent, /conversation changed/);
+  assert.equal($("#develop-message-0").getAttribute("aria-expanded"), "false");
+  reads(newest, detail(0));
+
+  // The retry is still reading the old destination when a fresh summary arrives.
+  // Keep its plan text, but not its stale link, even on closing and reopening.
+  const before = messages[0];
+  routes[`GET ${detail(0)}`] = () => ({ body: before });
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  const opening = toggle(0);
+  await tick();
+  messages[0] = ask(0, "replacement", null);
+  gate = Promise.resolve();
+  await D.developOpen("kept");
+  release();
+  await opening;
+  assert.equal(link(), undefined);
+  await toggle(0);
+  await toggle(0);
+  assert.equal(link(), undefined);
+  reads(detail(0), newest);
+
+  // Even showing one successful answer and the matching event can't disambiguate
+  // two waits. A page from an older server without targets can't do so either.
+  for (const kind of ["issue", "pull_request"]) {
+    const after = { kind, repo: "acme/api", number: 5 };
+    listed = [entry("w2")];
+    await live({ waiting: true });
+    messages = [ask(0, `${kind}1`, null, kind), answer(1, `${kind}1`, { waiting: "w1", after }),
+      ask(2, `${kind}2`, { waiting: "w2" }, kind), answer(3, `${kind}2`, { waiting: "w2", after }),
+      start(4, kind === "issue" ? "issue acme/api#5 closed as completed" : "pull request acme/api#5 merged")];
+    made = [{ kind: "plan", plan: 51 }];
+    for (const at of [0, 1, 2, 4]) routes[`GET ${detail(at)}`] = () => ({ body: messages[at] });
+    await D.developOpen("kept");
+    for (const at of [0, 2, 1]) await toggle(at);
+    assert.equal(link(), undefined);
+    await follow($("#develop-after-w2"), 2);
+    listed = [];
+    await live({ waiting: true });
+    messages[2] = ask(2, `${kind}2`, null, kind);
+    await D.developOpen("kept");
+    assert.deepEqual([link(), link(2)], [undefined, undefined]);
+    await toggle(4);
+    assert.deepEqual([link(), link(2)], [undefined, undefined]);
+    for (const at of [0, 2]) delete messages[at].approval.tasks;
+    await D.developOpen("kept");
+    assert.deepEqual([link(), link(2)], [undefined, undefined]);
+    reads(waiting, newest, detail(0), detail(2), detail(1), waiting, newest, detail(4), newest);
+  }
 }
 
 async function mentionCases() {
@@ -1514,6 +1758,7 @@ async function peerCases() {
   await draftCases();
   await waitingCases();
   await keptCases();
+  await pagedKeptCases();
   await mentionCases();
   wiringCases();
   await modeSwitchCases();

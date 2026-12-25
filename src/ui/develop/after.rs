@@ -267,6 +267,15 @@ fn load(s: &Shared) -> Result<Vec<WaitingPlan>> {
     read(&path(s))
 }
 
+/// The session's entries still listed under Waiting to start in Tasks.
+pub(super) fn waiting_ids(s: &Shared, session: &str) -> Result<std::collections::HashSet<String>> {
+    Ok(load(s)?
+        .into_iter()
+        .filter(|plan| plan.origin.session == session)
+        .map(|plan| plan.id)
+        .collect())
+}
+
 /// Changes the waiting plans under their lock.
 fn update<T>(s: &Shared, change: impl FnOnce(&mut Vec<WaitingPlan>) -> T) -> Result<T> {
     let path = path(s);

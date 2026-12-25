@@ -28,6 +28,23 @@ pub(in crate::ui) async fn read(
     };
     let session = find(&s, &id)?;
     let mut view = view(&s, &session);
+    // A refresh can push an open request past the newest page, even at the
+    // maximum limit. Update retained rows by approval ID without their messages.
+    if !query.contains_key("cursor")
+        && asked.words.is_empty()
+        && let Some(messages) = view["messages"].as_array()
+    {
+        let mut earlier = serde_json::Map::new();
+        for message in messages.iter().rev().skip(asked.limit) {
+            let approval = &message["approval"];
+            if let (Some(id), Some(target)) = (approval["id"].as_str(), approval.get("tasks")) {
+                earlier.insert(id.to_owned(), target.clone());
+            }
+        }
+        if !earlier.is_empty() {
+            view["earlier_tasks"] = Value::Object(earlier);
+        }
+    }
     page(&mut view, &asked);
     Ok(Json(view))
 }
@@ -78,7 +95,8 @@ pub(super) fn page(view: &mut Value, asked: &Page) {
 /// cut at [`PREVIEW_CHARS`] (`cut` when it was), its tool calls and events counted
 /// (`tool_calls`, `failed_tool_calls` and `event_count`), its images and attachments counted
 /// (`image_count` and `attachment_count`), and its request for approval without its arguments
-/// unless it waits for the owner; the rest as it is.
+/// unless it waits for the owner. Keep the approval's compact `tasks` target from the
+/// whole session even when the answer or the start event isn't on this page.
 pub(super) fn summary(mut message: Value, at: usize) -> Value {
     message["at"] = json!(at);
     if let Some(text) = message["text"].as_str()
@@ -113,6 +131,7 @@ pub(super) fn summary(mut message: Value, at: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::pages::http_get;
 
     /// A session view of `n` messages, `text i` each, every third a lead's answer with two
     /// tool calls (one failed) and an answered request for approval.
@@ -247,10 +266,339 @@ mod tests {
         assert_eq!(shown["approval"]["arguments"], json!({ "plan": "y" }));
     }
 
+    /// The request alone must give the same target as its summary, with no read of
+    /// the answer or event needed to expand it.
+    async fn check_target(s: &AppState, path: &str, row: &Value, target: Value) {
+        let approval = &row["approval"];
+        if approval["state"] == "approved" {
+            assert!(approval.get("tasks").is_some(), "{row}");
+        }
+        assert_eq!(approval["tasks"], target, "{row}");
+        assert_eq!(approval["arguments_left_out"], true);
+        assert!(approval.get("arguments").is_none());
+        assert!(row.get("tools").is_none());
+        assert!(row.get("events").is_none());
+        let at = row["at"].as_u64().unwrap();
+        let (status, _, full) = http_get(s, &format!("{path}/messages/{at}"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(full["approval"]["id"], approval["id"]);
+        assert_eq!(full["approval"]["tasks"], target);
+        assert!(full["approval"]["arguments"]["plan"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_paged_approval_follows_its_waiting_id_to_a_pending_then_delivered_start() {
+        use super::super::tests::{approve_asked, fixture, tools_of, use_tool};
+
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        let plan = "ok approve @me Approve the release";
+        let args = json!({ "issue": 5, "plan": plan });
+        let (failed, text) = use_tool(&f, &tools, "run_plan_after", args).await;
+        assert!(!failed, "{text}");
+        let reply = approve_asked(&f, &tools).await;
+        let waiting = &reply["result"]["waiting"];
+        assert!(waiting.is_string());
+        store
+            .update(&id, |session| {
+                for _ in 0..9 {
+                    session.ask("How is it going?", now())?;
+                    session.answer(Message::answer("Waiting.", None, vec![], now()));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let path = format!("/api/develop/sessions/{id}");
+        let newest = format!("{path}?limit=20");
+        let (_, _, first) = http_get(&s, &newest, None).await;
+        assert_eq!(ats(&first), (1..=20).rev().collect::<Vec<_>>());
+        let answer = &first["messages"][19];
+        assert_eq!(answer["tool_calls"], 1);
+        assert!(answer.get("tools").is_none());
+        let older = format!("{newest}&cursor={}", first["next"].as_str().unwrap());
+        let (_, tag, page) = http_get(&s, &older, None).await;
+        assert_eq!(ats(&page), [0]);
+        let row = &page["messages"][0];
+        assert_eq!(row["approval"]["id"], answer["answers"]);
+        let approval = answer["answers"].as_str().unwrap();
+        assert_eq!(
+            first["earlier_tasks"][approval],
+            json!({ "waiting": waiting })
+        );
+        assert!(!page.to_string().contains(plan));
+        check_target(&s, &path, row, json!({ "waiting": waiting })).await;
+
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::Issue, 5), after::ItemState::Completed);
+        after::check(&s).await;
+        s.develop.follow.stop();
+        let plan = s.tasks.lock().unwrap().iter().find_map(|t| t.plan).unwrap();
+        let target = json!({ "plan": plan });
+        let (status, _, refreshed) = http_get(&s, &older, Some(&tag)).await;
+        assert_eq!(status, 200);
+        assert!(refreshed["follow"]["pending"].as_u64().unwrap() > 0);
+        check_target(&s, &path, &refreshed["messages"][0], target.clone()).await;
+
+        store
+            .update(&id, |session| {
+                assert!(session.wake(now()));
+                Ok(())
+            })
+            .unwrap();
+        let (_, _, reload) = http_get(&s, &newest, None).await;
+        assert_eq!(reload["earlier_tasks"][approval], target);
+        let event = &reload["messages"][0];
+        assert!(event["event_count"].as_u64().unwrap() > 0);
+        assert!(event.get("events").is_none());
+        let (_, _, page) = http_get(&s, &older, None).await;
+        check_target(&s, &path, &page["messages"][0], target.clone()).await;
+        let (_, _, full) = http_get(&s, &path, None).await;
+        assert_eq!(full["messages"][0]["approval"]["tasks"], target);
+        assert_eq!(full["messages"][1]["tools"][0]["name"], "run_plan_after");
+        assert!(full["messages"][21]["events"].is_array());
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pull_request_wait_does_not_link_to_a_later_immediate_start() {
+        use super::super::tests::{approve_asked, fixture, tools_of, use_tool};
+
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let path = format!("/api/develop/sessions/{id}");
+        let newest = format!("{path}?limit=20");
+        let args = json!({ "pull_request": 12, "plan": "ok approve @me Approve the release" });
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        let (failed, text) = use_tool(&f, &tools, "run_plan_after", args.clone()).await;
+        assert!(!failed, "{text}");
+        let reply = approve_asked(&f, &tools).await;
+        let waiting = reply["result"]["waiting"].as_str().unwrap();
+        let (_, tag, page) = http_get(&s, &newest, None).await;
+        let row = page["messages"].as_array().unwrap().last().unwrap();
+        check_target(&s, &path, row, json!({ "waiting": waiting })).await;
+        let _ = after::cancel(State(s.clone()), Path(waiting.to_owned()))
+            .await
+            .unwrap();
+        s.develop.follow.stop();
+        let (status, _, cancelled) = http_get(&s, &newest, Some(&tag)).await;
+        assert_eq!(status, 200);
+        let row = cancelled["messages"].as_array().unwrap().last().unwrap();
+        check_target(&s, &path, row, Value::Null).await;
+
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::PullRequest, 12), after::ItemState::Merged);
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        let (failed, text) = use_tool(&f, &tools, "run_plan_after", args).await;
+        assert!(!failed, "{text}");
+        let reply = approve_asked(&f, &tools).await;
+        let plan = reply["result"]["plan"].as_u64().unwrap();
+        let (_, _, reload) = http_get(&s, &newest, None).await;
+        let requests: Vec<_> = reload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["approval"].is_object())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        check_target(&s, &path, requests[0], json!({ "plan": plan })).await;
+        check_target(&s, &path, requests[1], Value::Null).await;
+        f.agent.shutdown().await;
+    }
+
+    fn request(id: &str, state: Decision) -> Message {
+        let approval = Approval {
+            id: id.to_owned(),
+            tool: "run_plan_after".to_owned(),
+            arguments: json!({ "plan": "work @app Add X", "issue": 5 }),
+            summary: format!("keep request {id}"),
+            state,
+            why: None,
+            note: None,
+            outcome: None,
+            decided_ms: Some(10),
+            error: None,
+        };
+        Message::asking(approval, vec![], 1)
+    }
+
+    fn answered(id: &str, result: Value) -> Message {
+        let call = ToolCall {
+            name: "run_plan_after".to_owned(),
+            arguments: json!({}),
+            result: result.to_string(),
+            error: false,
+        };
+        Message::decided(id, "Ran plan 999.", Some(call), 10)
+    }
+
+    #[tokio::test]
+    async fn only_the_approved_requests_own_successful_result_links_an_immediate_start() {
+        let f = super::super::tests::fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        Sessions::of(&s.info.profile)
+            .update(&id, |session| {
+                let mut failed = answered("failed", json!({ "plan": 44 }));
+                failed.tools[0].error = true;
+                let mut other = answered("other", json!({ "plan": 45 }));
+                other.tools[0].name = "run_plan".to_owned();
+                let mut lead = answered("lead", json!({ "plan": 46 }));
+                lead.role = Role::Lead;
+                let large = "x".repeat(develop::MAX_TOOL_RESULT);
+                session.messages = vec![
+                    request("direct", Decision::Approved),
+                    request("second", Decision::Approved),
+                    request("rejected", Decision::Rejected),
+                    request("failed", Decision::Approved),
+                    request("other", Decision::Approved),
+                    request("lead", Decision::Approved),
+                    request("missing", Decision::Approved),
+                    answered("second", json!({ "plan": 42 })),
+                    answered(
+                        "direct",
+                        json!({ "plan": 41, "run": "r41", "steps": [large] }),
+                    ),
+                    answered("rejected", json!({ "plan": 43 })),
+                    failed,
+                    other,
+                    lead,
+                ];
+                Ok(())
+            })
+            .unwrap();
+        let path = format!("/api/develop/sessions/{id}");
+        let (_, _, page) = http_get(&s, &format!("{path}?limit=20&q=request"), None).await;
+        assert_eq!(ats(&page), [6, 5, 4, 3, 2, 1, 0]);
+        for row in page["messages"].as_array().unwrap() {
+            let target = match row["approval"]["id"].as_str().unwrap() {
+                "direct" => json!({ "plan": 41 }),
+                "second" => json!({ "plan": 42 }),
+                _ => Value::Null,
+            };
+            check_target(&s, &path, row, target).await;
+        }
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_issue_and_pull_triggers_keep_exact_waits_but_never_guess_a_start() {
+        use after::ItemKind::{Issue, PullRequest};
+        use develop::{Event, EventKind};
+
+        let f = super::super::tests::fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let origin = Origin::of(&store.get(&id).unwrap().unwrap());
+        let trigger = after::Trigger {
+            kind: Issue,
+            repo: Some("ACME/app".to_owned()),
+            number: 5,
+        };
+        let (_, kept) = after::keep(&s, &origin, "work @app Add X", &trigger)
+            .await
+            .unwrap();
+        let waiting = kept.result["waiting"].as_str().unwrap();
+        let result = |kind, repo: &str, number| {
+            let after = json!({ "kind": kind, "repo": repo, "number": number });
+            json!({ "waiting": develop::new_id(), "after": after })
+        };
+        let start = |plan, item: &str, at| {
+            let text = format!(
+                "The plan you kept with run_plan_after started as plan {plan} (run r{plan}): {item}."
+            );
+            Event::new(EventKind::PlanStarted, &text, at)
+        };
+        store
+            .update(&id, |session| {
+                let mut missing = request("missing", Decision::Approved);
+                missing.approval.as_mut().unwrap().arguments["issue"] = json!("#9");
+                session.messages = vec![
+                    request("listed", Decision::Approved),
+                    answered("listed", kept.result.clone()),
+                    request("issue", Decision::Approved),
+                    answered("issue", result(Issue, "acme/app", 5)),
+                    request("pull", Decision::Approved),
+                    answered("pull", result(PullRequest, "Acme/app", 5)),
+                    request("another", Decision::Approved),
+                    answered("another", result(PullRequest, "acme/App", 5)),
+                    request("unique", Decision::Approved),
+                    answered("unique", result(PullRequest, "acme/lib", 5)),
+                    request("old", Decision::Approved),
+                    answered("old", result(Issue, "acme/app", 6)),
+                    request("multiple", Decision::Approved),
+                    answered("multiple", result(Issue, "acme/app", 7)),
+                    request("kind", Decision::Approved),
+                    answered("kind", result(Issue, "acme/lib", 5)),
+                    request("shared", Decision::Approved),
+                    answered("shared", result(Issue, "acme/app", 8)),
+                    Message::answer(
+                        "Kept another.",
+                        None,
+                        vec![ToolCall {
+                            name: "run_plan_after".to_owned(),
+                            arguments: json!({ "issue": 8 }),
+                            result: json!({
+                                "done": "kept",
+                                "result": result(Issue, "ACME/app", 8),
+                            })
+                            .to_string(),
+                            error: false,
+                        }],
+                        11,
+                    ),
+                    request("earlier", Decision::Approved),
+                    answered("earlier", result(Issue, "acme/app", 9)),
+                    missing,
+                ];
+                session.follow.pending = vec![
+                    start(1, "issue acme/app#5 closed as completed", 20),
+                    start(2, "pull request acme/app#5 merged", 21),
+                    start(3, "pull request ACME/LIB#5 merged", 22),
+                    start(4, "issue acme/app#6 closed as completed", 9),
+                    start(5, "issue acme/app#7 closed as completed", 23),
+                    start(6, "issue acme/app#7 closed as completed", 24),
+                    start(7, "issue acme/app#8 closed as completed", 25),
+                    start(8, "issue acme/app#9 closed as completed", 26),
+                ];
+                assert!(session.wake(30));
+                Ok(())
+            })
+            .unwrap();
+        let path = format!("/api/develop/sessions/{id}");
+        let query = format!("{path}?limit=20&q=keep+request");
+        let (_, _, page) = http_get(&s, &query, None).await;
+        assert_eq!(ats(&page), [21, 19, 16, 14, 12, 10, 8, 6, 4, 2, 0]);
+        for row in page["messages"].as_array().unwrap() {
+            let target = match row["approval"]["id"].as_str().unwrap() {
+                "listed" => json!({ "waiting": waiting }),
+                "unique" => json!({ "plan": 3 }),
+                _ => Value::Null,
+            };
+            check_target(&s, &path, row, target).await;
+        }
+        let _ = after::cancel(State(s.clone()), Path(waiting.to_owned()))
+            .await
+            .unwrap();
+        let (_, _, cancelled) = http_get(&s, &format!("{query}+listed"), None).await;
+        assert_eq!(ats(&cancelled), [0]);
+        check_target(&s, &path, &cancelled["messages"][0], Value::Null).await;
+        f.agent.shutdown().await;
+    }
+
     #[tokio::test]
     async fn every_page_has_what_the_session_made_even_before_a_message_is_opened() {
-        use crate::ui::pages::http_get;
-
         let f = super::super::tests::fixture(false).await;
         let s = f.shared();
         let id = f.session().await;
@@ -375,7 +723,6 @@ mod tests {
     async fn a_session_is_read_whole_by_pages_and_a_message_whole_by_itself() {
         use crate::attachments::{AttachedText, Source};
         use crate::images::{NewImage, tests::png};
-        use crate::ui::pages::http_get;
 
         let f = super::super::tests::fixture(false).await;
         let s = f.shared();
