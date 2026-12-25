@@ -657,6 +657,67 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn the_pull_request_card_keeps_its_opening_warning_while_waiting_and_after_merge() {
+        use crate::evidence::{CheckResult, Evidence, EvidenceKind};
+        use crate::protocol::{Phase, Progress, Waiting};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let plan = Plan::parse("make @w:app Make it\nship after make pr @w:app").unwrap();
+        let mut task = step_view(2, 1, &plan.steps[1], None);
+        let warning = "`changed` timed out on this worker; CI decides.";
+        let running = |progress| StepState::Running {
+            peer: "w".into(),
+            progress: Some(progress),
+        };
+        for progress in [
+            Progress {
+                opening_warning: Some(warning.into()),
+                ..Progress::new(Phase::PullRequest, "pull request #7 is open")
+            },
+            Progress {
+                waiting: Some(Waiting::Github),
+                ..Progress::new(Phase::PullRequest, "waiting for CI")
+            },
+        ] {
+            apply_state(&server.shared, &mut task, &running(progress));
+            assert_eq!(task.summary()["note"], warning);
+        }
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w", agent.id(), agent.id(), 2);
+        evidence.checks.push(CheckResult {
+            name: "changed".into(),
+            command: "built-in changed".into(),
+            exit_code: None,
+            passed: false,
+            fails_without_change: false,
+            timed_out_to_ci: true,
+            millis: 1_800_000,
+            output: "timed out after 1800s building the tests".into(),
+            cost: None,
+        });
+        let merged = StepState::Done {
+            peer: "w".into(),
+            output: "Pull request #7 was merged".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        // Restoring a finished task has only its signed result, not its live progress.
+        let mut restored = step_view(2, 1, &plan.steps[1], None);
+        apply_state(&server.shared, &mut restored, &merged);
+        let row = restored.summary();
+        assert_eq!(row["note"], warning);
+        assert_eq!(row["card"]["checks"][0]["timed_out_to_ci"], true);
+        assert!(row.get("output").is_none());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// A failed or cancelled step's summary in `GET /api/state` says why it stopped (`reason`):
     /// its output's first line, cut at 200 characters, without its output (#3505). From those
     /// summaries alone the plan graph's card draws why a step failed, its model and its waits,

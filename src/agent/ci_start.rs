@@ -193,12 +193,19 @@ impl Inner {
                  `{short}`, so that GitHub starts the pull request's CI again: {why}."
             );
             let pushed = async {
+                let (repo, creds) = pulls.merge_repository(&share.name).await?;
                 let record = serde_json::to_string(&Updated {
                     branch: ask.branch.clone(),
                     signed: ask.commit.clone(),
                     number: opened.number,
+                    opening_timeouts: Updated::opening_timeouts(
+                        &repo.path,
+                        &ask.branch,
+                        &ask.commit,
+                        &tip.commit,
+                    )
+                    .await?,
                 })?;
-                let (repo, creds) = pulls.merge_repository(&share.name).await?;
                 creds
                     .push_empty_commit(
                         &repo,

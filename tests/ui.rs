@@ -20702,6 +20702,13 @@ fn a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed
     plan_graph_cases("unaffected");
 }
 
+/// Issue #3833: a pull request that opened with a check left to CI warns of it on its plan graph
+/// card while it waits, in its accessible name too; once it ended, its checks say so instead.
+#[test]
+fn a_waiting_pull_requests_plan_graph_card_warns_of_the_check_it_left_to_ci() {
+    plan_graph_cases("opening");
+}
+
 /// A waiting step's card on the plan graph says what it waits for (#1399), for each kind of
 /// wait: the plan's wait: issues and whether each is open, and the plans it waits for (or that
 /// it waits for you); the steps before it that haven't ended; its owner's pause of the step or

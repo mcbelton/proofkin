@@ -70,13 +70,15 @@ CI runs the whole suite on the pull request. So, where that CI runs the tests:
   doesn't run tests, `changed` runs them as before.
 - **A `changed` that times out after the model finished is a warning**, not a failure. The
   step ends done with the warning on its card and in the pull request's description, and CI
-  decides. A test that fails, or a build error, still fails the check. A pull request's
-  review round does the same (#3365): it pushes its work, and its comment, card and replies
-  say "`changed` timed out on this worker; CI decides." A CI fix's `changed` that times out
-  still stops its try
-  ([details](pull-request-steps.md#a-review-round-whose-changed-timed-out)). On a loaded
-  worker, a review round's or CI fix's check that times out waits for the machine without
-  spending a try ([more](pull-request-steps.md)).
+  decides. A test that fails, or a build error, still fails the check. This includes the
+  **first push** (#3833): if `changed` times out checking the merge with the latest base,
+  the step opens the pull request. Its card and the description say "`changed` timed out
+  on this worker; CI decides." The merged head's CI decides the affected claims. A review
+  round does the same (#3365), with the warning in its comment, card and replies. A CI fix's
+  `changed` timeout still stops its try. On the first push as in review rounds and CI fixes,
+  a timeout that stops checks on a loaded worker waits 10, 30 and 30 minutes without
+  spending a try. Further stops count toward the usual three tries
+  ([details](pull-request-steps.md#the-first-push-follows-the-rounds-rules)).
 - **Its tests get their own time** (issue
   [#3365](https://github.com/mcbelton/proofkin/issues/3365)): building the test binaries
   doesn't count against them ([more](#the-tests-own-time)).
