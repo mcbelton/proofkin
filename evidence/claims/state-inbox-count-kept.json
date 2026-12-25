@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-STATE-INBOX-COUNT-KEPT",
+      "area": "ui",
+      "claim": "A refresh of the page state, which a read of GET /api/state may wait for, doesn't read the Inbox's requests again while their file is unchanged. counts.needs_you still shows each change to the Inbox's requests and its handlers' runs, whichever process saved them and also within a modified time's resolution, and a snooze that ended. A file that can't be parsed leaves the count null with inbox_error, until it is fixed.",
+      "tests": [
+        "lib::ui::live::the_state_reads_the_inbox_again_only_once_its_files_changed"
+      ]
+    }
+  ]
+}

@@ -80,6 +80,7 @@ mod images;
 mod inbox;
 mod inbox_changes;
 mod inbox_pages;
+mod inbox_waiting;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
@@ -1016,6 +1017,8 @@ struct Shared {
     /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
     /// whose changes go to the open pages (#3181, see [`inbox_changes`]).
     inbox_changes: inbox_changes::InboxChanges,
+    /// The Inbox requests that wait for the owner, as the page state counts them.
+    inbox_waiting: inbox_waiting::Waiting,
 }
 
 #[derive(Clone)]
@@ -2297,6 +2300,7 @@ async fn start_inner(
         release_cards: Mutex::default(),
         backlog_needs_you: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
+        inbox_waiting: Default::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);

@@ -3034,7 +3034,8 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 - **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
   head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
   so the page doesn't have to read the list. A request waiting for both an answer and an
-  action's sign-off counts once.
+  action's sign-off counts once. The page snapshot reads the Inbox's files for the count only
+  once they changed, by any process.
 - **The stand-in's digest comes as a summary.** `GET /api/standin/digest?summary=1` answers
   the digest's summary, and `GET /api/standin/digest` without it answers its details as
   before. The two have their own `ETag`s, and both keep the digest's versions and deltas.

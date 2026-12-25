@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 
 use super::inbox_changes::Listing;
 use super::inbox_pages;
+use super::inbox_waiting;
 use super::pages::Page;
 use super::standin::{list, object, only, refused, text};
 use super::versioned::Since;
@@ -80,15 +81,6 @@ fn no_request(id: &str) -> ApiError {
     )
 }
 
-/// One entry per visible request needing an answer, sign-off or practice grade,
-/// even when several proposals wait on the same request (ui/app/27-needs-you.js).
-pub(super) fn needs_you(profile: &Profile, now: u64) -> anyhow::Result<usize> {
-    if profile.config.owner.is_some() {
-        return Ok(0);
-    }
-    count_waiting(profile, &Requests::load(profile)?, now)
-}
-
 /// The Inbox's counts without its list (#3523): whether it is reading, how many requests need the owner
 /// (`needs_you`), as the Tasks pane counts them; how many are in each state, as the panel's
 /// head counts them (`counts`, see [`view::counts`]); how many each of its views lists
@@ -98,29 +90,13 @@ pub(super) async fn counts(State(s): State<AppState>) -> Result<Json<Value>, Api
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
     let now = s.clock.secs();
-    let needs_you = count_waiting(&profile, &requests, now).map_err(failed)?;
+    let needs_you = inbox_waiting::count(&profile, &requests, now).map_err(failed)?;
     let mut answer = reading_status(&profile, now);
     answer["needs_you"] = json!(needs_you);
     answer["counts"] = json!(view::counts(&requests.requests, now));
     answer["views"] = json!(view::views(&requests.requests, now));
     answer["undo_ms"] = json!(inbox::UNDO_MS);
     Ok(Json(answer))
-}
-
-fn count_waiting(profile: &Profile, requests: &Requests, now: u64) -> anyhow::Result<usize> {
-    let runs = Runs::load(profile)?;
-    let pending: std::collections::HashSet<_> = runs
-        .runs
-        .iter()
-        .filter(|run| waits_for_owner(run))
-        .map(|run| &run.request)
-        .collect();
-    Ok(requests
-        .requests
-        .iter()
-        .filter(|r| !r.put_away() && r.snoozed_at(now).is_none())
-        .filter(|r| r.state == inbox::State::Waiting || pending.contains(&r.id))
-        .count())
 }
 
 /// Whether `profile`'s Inbox is on: a connected repository is on for it.
@@ -247,7 +223,7 @@ fn listing(profile: &Profile, now: u64) -> Result<Listing, ApiError> {
         off_status(&sources)
     };
     attention["views"] = json!(views);
-    match count_waiting(profile, &requests, now) {
+    match inbox_waiting::count(profile, &requests, now) {
         Ok(n) => attention["needs_you"] = json!(n),
         Err(e) => attention["inbox_error"] = json!(crate::redact::redact(&format!("{e:#}")).0),
     }
@@ -939,7 +915,7 @@ pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, 
     Ok(Json(json!({ "runs": listed })))
 }
 
-fn waits_for_owner(run: &Run) -> bool {
+pub(super) fn waits_for_owner(run: &Run) -> bool {
     run.proposals.iter().any(|p| {
         p.acted.as_ref().is_some_and(|acted| {
             acted.status == actions::Status::Asking
@@ -2075,8 +2051,9 @@ mod tests {
         })
         .unwrap();
         let now = crate::runs::unix_now();
+        let kept = inbox_waiting::Waiting::default();
         assert_eq!(
-            needs_you(&profile, now).unwrap(),
+            kept.count(&profile, now).unwrap(),
             2,
             "one sign-off, one draft"
         );
@@ -2089,7 +2066,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            needs_you(&profile, now).unwrap(),
+            kept.count(&profile, now).unwrap(),
             2,
             "each request counts once"
         );
