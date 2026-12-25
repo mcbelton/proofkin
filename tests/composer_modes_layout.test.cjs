@@ -156,14 +156,18 @@ async function checkMode(page, mode, testInfo, expect) {
     const [left, upper, end, lower] = reason.within;
     assert.ok(linkRight > linkLeft && linkLeft >= left - 1 && linkRight <= end + 1
       && linkTop >= upper - 1 && linkBottom <= lower + 1, `${where}: Set up GitHub is in view: ${JSON.stringify(reason)}`);
-    // A long draft and a server error mustn't push the alert behind the writing area.
+    // A long draft and a server error mustn't push the alert behind the writing area. Set and
+    // measured at once too: a live update of the lead's turn moves the card between two measures.
     await input.fill("Check the board.\n".repeat(20));
-    const error = form.locator('#develop-error[role="alert"]');
-    await error.evaluate((node) => { node.textContent = "The lead couldn't answer. ".repeat(6); });
-    const alert = await error.boundingBox();
-    const card = await form.locator(".composer-card").boundingBox();
-    assert.ok(alert && alert.height > 0 && alert.y + alert.height <= card.y, "Lead error is above the draft");
-    assert.ok(await error.evaluate((node) => node.scrollHeight <= node.clientHeight), "the whole Lead error shows");
+    const error = await form.locator('#develop-error[role="alert"]').evaluate((node) => {
+      node.textContent = "The lead couldn't answer. ".repeat(6);
+      const alert = node.getBoundingClientRect();
+      const card = node.closest("#composer").querySelector(".composer-card").getBoundingClientRect();
+      return { height: alert.height, bottom: alert.bottom, card: card.top, content: node.scrollHeight, box: node.clientHeight };
+    });
+    const measured = `${where}: ${JSON.stringify(error)}`;
+    assert.ok(error.height > 0 && error.bottom <= error.card, `Lead error is above the draft: ${measured}`);
+    assert.ok(error.content <= error.box, `the whole Lead error shows: ${measured}`);
   }
 }
 
