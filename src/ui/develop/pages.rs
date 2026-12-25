@@ -597,6 +597,88 @@ mod tests {
         f.agent.shutdown().await;
     }
 
+    /// A long `about:` cuts the result of the lead's own wait before its trigger, and the words
+    /// that ask the owner too. Only the first is another wait.
+    #[tokio::test]
+    async fn a_wait_whose_result_was_cut_before_its_trigger_still_rules_out_a_guessed_start() {
+        use super::super::tests::{approve_asked, fixture, tools_of, use_tool};
+        use after::{ItemKind::PullRequest, ItemState::Merged};
+
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let path = format!("/api/develop/sessions/{id}");
+        let about = "x".repeat(develop::MAX_TOOL_RESULT + 500);
+        let plan = format!("about: {about}\nok approve @me Approve the release");
+        let keep = |number: u64| json!({ "pull_request": number, "plan": plan });
+        let mut waits = Vec::new();
+        for number in [12, 13] {
+            let tools = tools_of(&f, &id, Mode::AskFirst);
+            let (failed, text) = use_tool(&f, &tools, "run_plan_after", keep(number)).await;
+            assert!(!failed, "{text}");
+            let reply = approve_asked(&f, &tools).await;
+            waits.push(reply["result"]["waiting"].as_str().unwrap().to_owned());
+        }
+        let own = tools_of(&f, &id, Mode::OnItsOwn);
+        let (failed, text) = use_tool(&f, &own, "run_plan_after", keep(12)).await;
+        assert!(!failed, "{text}");
+        let calls = own.calls().close();
+        assert!(calls[0].result.contains("\n[... cut: "));
+        assert_eq!(calls[0].change_result(), None);
+        store
+            .update(&id, |session| {
+                session.answer(Message::answer("Kept another.", None, calls, now()));
+                Ok(())
+            })
+            .unwrap();
+        let requests = async || {
+            let (_, _, page) = http_get(&s, &format!("{path}?limit=20"), None).await;
+            let mut rows = page["messages"].as_array().unwrap().clone();
+            rows.retain(|row| row["approval"].is_object());
+            rows.reverse();
+            assert_eq!(rows.len(), 2);
+            rows
+        };
+        for (row, waiting) in requests().await.iter().zip(&waits) {
+            check_target(&s, &path, row, json!({ "waiting": waiting })).await;
+        }
+
+        let _ = after::cancel(State(s.clone()), Path(waits[0].clone()))
+            .await
+            .unwrap();
+        for number in [12, 13] {
+            let mut items = f.github.items.lock().unwrap();
+            items.insert((PullRequest, number), Merged);
+        }
+        after::check(&s).await;
+        s.develop.follow.stop();
+        let session = store.get(&id).unwrap().unwrap();
+        let started = |number: u64| {
+            let end = format!("#{number} merged.");
+            let plans: Vec<u64> = session
+                .messages
+                .iter()
+                .flat_map(|message| &message.events)
+                .chain(&session.follow.pending)
+                .filter(|event| {
+                    event.kind == develop::EventKind::PlanStarted && event.text.ends_with(&end)
+                })
+                .map(|event| {
+                    let (_, plan) = event.text.split_once("started as plan ").unwrap();
+                    plan.split_once(' ').unwrap().0.parse().unwrap()
+                })
+                .collect();
+            assert_eq!(plans.len(), 1, "one start for #{number}");
+            plans[0]
+        };
+        started(12);
+        let rows = requests().await;
+        check_target(&s, &path, &rows[0], Value::Null).await;
+        check_target(&s, &path, &rows[1], json!({ "plan": started(13) })).await;
+        f.agent.shutdown().await;
+    }
+
     #[tokio::test]
     async fn every_page_has_what_the_session_made_even_before_a_message_is_opened() {
         let f = super::super::tests::fixture(false).await;

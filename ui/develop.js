@@ -414,7 +414,7 @@ function developKeptAt(approval, session) {
     || messages.some((m) => m.at != null || m.approval?.tasks !== undefined || developRowLeavesOut(m))) return null;
   const changes = messages.flatMap((m, at) => (m.tools ?? [])
     .filter((call) => call.name === "run_plan_after" && !call.error)
-    .map((call) => ({ at, result: developResult(call.result) })));
+    .map((call) => ({ at, arguments: call.arguments, result: developResult(call.result) })));
   const answers = changes.filter(({ at }) => messages[at].role === "owner" && messages[at].answers === approval.id);
   if (answers.length !== 1) return null;
   const [{ at, result }] = answers;
@@ -424,9 +424,13 @@ function developKeptAt(approval, session) {
   const item = developAfterItem(result.after);
   if (!item) return null;
   const answered = new Set(messages.filter((m) => m.role === "owner").map((m) => m.answers));
-  for (const { approval: other } of messages) {
-    if (other?.tool !== "run_plan_after" || other.state !== "approved" || answered.has(other.id)) continue;
-    const args = other.arguments;
+  // An approval without its answer, or a result cut before its trigger, can be another wait for it.
+  const unresolved = [
+    ...messages.map((m) => m.approval)
+      .filter((other) => other?.tool === "run_plan_after" && other.state === "approved" && !answered.has(other.id)),
+    ...changes.filter((c) => c.result && !c.result.waiting && !Number.isInteger(c.result.plan)),
+  ];
+  for (const { arguments: args } of unresolved) {
     const number = String(args?.[result.after.kind] ?? "").trim().replace(/^#+/, "");
     const repo = args?.repo?.trim().toLowerCase();
     if (Number(number) === result.after.number && (!repo || repo === result.after.repo.toLowerCase())) return null;

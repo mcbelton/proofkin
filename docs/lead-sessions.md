@@ -209,7 +209,8 @@ events are still read only when you open them.
   same issue or pull request, even one the lead kept on its own. Two plans kept for one
   issue or pull request still have their exact **Waiting to start** links while they wait,
   but neither links to a started plan. If the session filled up before it could save another
-  approval's answer, the card won't guess which plan started for that item.
+  approval's answer, or a long `about:` cut the saved result of a plan the lead kept on its
+  own, the card won't guess which plan started for that item.
 - **Live changes.** When the plan starts, or the waiting list changes, the link changes to
   the new target without the card collapsing or any message opening; a page reload gives the
   same link.

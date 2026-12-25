@@ -1185,6 +1185,23 @@ async function keptCases() {
   ] });
   D.developShow(view({ id: "k1", messages: [...kept, own, started] }));
   assert.equal(show(), undefined, "a plan the lead kept on its own can have the same trigger");
+  // A long about: line cuts the result inside `done`, before its trigger; the arguments still have it.
+  const cutAt = (text) => `${text.slice(0, 4000)}\n[... cut: ${text.length - 4000} more characters]`;
+  const long = "x".repeat(5000);
+  const cutWait = (args, result = cutAt(JSON.stringify({ done: `will run a plan (${long})`, result: other }, null, 2))) =>
+    lead("Kept another.", 620, { tools: [{ name: "run_plan_after", arguments: args, result }] });
+  for (const args of [{ issue: "#5" }, { issue: 5, repo: "ACME/api" }]) {
+    D.developShow(view({ id: "k1", messages: [...kept, cutWait(args), started] }));
+    assert.equal(show(), undefined, "a cut result can be another wait for the same issue");
+  }
+  const ranAtOnce = cutAt(JSON.stringify({ done: "ran plan 43", result: { plan: 43, run: "r43", steps: [long] } }));
+  const asked = cutAt(`The owner is asked to approve this: run a plan (${long})`);
+  for (const ruledIn of [cutWait({ issue: 6 }), cutWait({ pull_request: 5 }), cutWait({ issue: 5, repo: "acme/lib" }),
+    cutWait({ issue: 5 }, ranAtOnce), cutWait({ issue: 5 }, asked)]) {
+    D.developShow(view({ id: "k1", messages: [...kept, ruledIn, started] }));
+    await fire(show(), "click");
+    assert.equal(document.activeElement, plan41, "a cut result that isn't another wait for the issue rules nothing out");
+  }
   D.developShow(view({ id: "k1", messages: [...kept, keep("missing", 620, other)[0], started] }));
   assert.equal(button(cards()[0], "Show in Tasks"), undefined, "another approval could have lost its answer at the message limit");
   D.developShow(view({ id: "k1", messages: [...kept, started, { ...started, at_ms: 710 }] }));

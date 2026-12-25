@@ -162,7 +162,7 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
 
 /// The end of the start event `after::start` sends for a kept plan. The delivery key
 /// contains the waiting id, but isn't part of the event the session keeps.
-fn start_item(result: &Value, unanswered: &[&Value]) -> Option<String> {
+fn start_item(result: &Value, unresolved: &[&Value]) -> Option<String> {
     let trigger: after::Trigger = serde_json::from_value(result.get("after")?.clone()).ok()?;
     let repo = trigger.repo.filter(|r| !r.is_empty())?.to_ascii_lowercase();
     let number = trigger.number;
@@ -177,8 +177,9 @@ fn start_item(result: &Value, unanswered: &[&Value]) -> Option<String> {
         ),
     };
     // At the message limit, Session::decide can save approval without its answer.
-    // Its start would be indistinguishable from this one, even after a cancellation.
-    if unanswered.iter().any(|args| {
+    // A long `about:` can cut the result of a lead's own wait before its trigger. Either's
+    // start would be indistinguishable from this one, even after a cancellation.
+    if unresolved.iter().any(|args| {
         changes::number_value(&args[key]) == Some(number)
             && changes::repo_arg(args)
                 .ok()
@@ -222,7 +223,7 @@ fn started_after(session: &Session, answer: usize, item: &str) -> Option<u64> {
 fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
     let mut requests = HashMap::new();
     let mut answered = HashSet::new();
-    let mut unanswered = Vec::new();
+    let mut unresolved = Vec::new();
     for (at, message) in session.messages.iter().enumerate().rev() {
         if message.role == Role::Owner
             && let Some(id) = message.answers.as_deref()
@@ -236,9 +237,22 @@ fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
             messages[at]["approval"]["tasks"] = Value::Null;
             requests.insert(approval.id.as_str(), (at, Vec::new()));
             if !answered.contains(approval.id.as_str()) {
-                unanswered.push(&approval.arguments);
+                unresolved.push(&approval.arguments);
             }
         }
+        // A request for approval answers in words, not JSON: it keeps no plan by itself.
+        unresolved.extend(
+            message
+                .tools
+                .iter()
+                .filter(|call| {
+                    call.name == "run_plan_after"
+                        && !call.error
+                        && call.result.starts_with('{')
+                        && call.change_result().is_none()
+                })
+                .map(|call| &call.arguments),
+        );
     }
     if requests.is_empty() {
         return;
@@ -260,7 +274,7 @@ fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
                 Role::Event => continue,
             };
             let waiting = result["waiting"].as_str().filter(|id| !id.is_empty());
-            let item = waiting.and_then(|_| start_item(result, &unanswered));
+            let item = waiting.and_then(|_| start_item(result, &unresolved));
             if let Some(item) = &item {
                 *kept.entry(item.clone()).or_insert(0) += 1;
             }
