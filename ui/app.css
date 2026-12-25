@@ -631,7 +631,7 @@ textarea { resize: vertical; }
 #chat-recipient-options { min-width: 0; flex-wrap: nowrap; overflow-x: auto; padding: 3px; }
 #chat-recipient-options p { margin: 0; }
 #chat-recipient-options .mcp-chip { flex: none; max-width: none; white-space: nowrap; }
-.chat-status { display: flex; align-items: center; gap: 6px; flex: none; }
+.chat-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; flex: none; }
 .composer:has(#chat-options[hidden]) :is(.chat-status, #chat-help-audience, #chat-help-lookup),
 .composer:not([data-mode="chat"]) :is(.chat-markdown, #chat-input-md-hint),
 .composer:not([data-mode="develop"]) :is(.develop-markdown, #develop-input-md-hint),
@@ -641,6 +641,9 @@ textarea { resize: vertical; }
 .chat-status:not(:has(.chat-audience:not([hidden]):not(:empty))),
 .chat-audience:empty, .chat-lookup-status { display: none; }
 .chat-audience { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Who reads the message is never cut off: it wraps on lines of its own, above the look-up's. */
+#chat-audience { flex: 1 0 100%; max-height: 4.5rem; white-space: normal; overflow: hidden auto; overflow-wrap: anywhere; }
+#chat-lookup-preview { flex: 1 1 0; min-width: 0; }
 #chat-lookup-preview[aria-busy="true"] + .chat-lookup-status { display: inline; }
 .composer-help-text {
   width: min(420px, 100vw - 32px); max-height: calc(100vh - 64px); padding: 12px 16px;
@@ -659,6 +662,8 @@ textarea { resize: vertical; }
 .ask-turn { padding: 12px 0; overflow-wrap: anywhere; }
 .ask-turn + .ask-turn { border-top: 1px solid var(--border); }
 .ask-question { white-space: pre-wrap; margin: 4px 0 12px; }
+/* An answer takes the focus: a one-line one is still 24 px tall (WCAG 2.5.8). */
+.ask-turn .result { min-height: 24px; }
 .ask-status { margin: 4px 0; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 /* A tool summary's counts and the elapsed time each keep to one line (#2757): a narrow window
@@ -843,7 +848,8 @@ textarea { resize: vertical; }
 @container (max-width: 460px) {
   #chat-conversation { flex: 1 1 0; }
   .chat-options fieldset { flex-basis: 100%; }
-  .composer-footer { gap: 4px; }
+  .composer-card { padding-inline: 4px; }
+  .composer-footer { gap: 2px; }
   .composer-footer .md-switch-option { padding-inline: 2px; }
   .composer-footer .btn { padding-inline: 4px; }
   .composer-footer .attach-plus { min-width: 26px; }
@@ -866,7 +872,7 @@ textarea { resize: vertical; }
 .develop-pane { display: contents; }
 .develop-controls { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 38px; padding: 2px; }
 .develop-controls > * { flex: none; }
-.develop-status { flex: none; white-space: nowrap; overflow-x: auto; }
+.develop-status { flex: none; line-height: 24px; white-space: nowrap; overflow-x: auto; }
 .develop-status:has(#develop-why:empty):has(#develop-usage:empty) { display: none; }
 #develop-why:not(:empty) ~ #develop-usage:not(:empty)::before { content: " · "; }
 .develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
@@ -1020,6 +1026,7 @@ textarea { resize: vertical; }
 .chat-memory h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
 #chat-memory-status:empty, .chat-memory .form-error:empty { display: none; }
 #chat-memory-choose, #chat-memory-panel-off { flex: none; align-self: flex-start; }
+#chat-memory-forgotten-toggle { min-height: 24px; }
 #chat-memory-labels .check { min-height: 24px; font-weight: 400; overflow-wrap: anywhere; }
 #settings-chat .form-error:empty { display: none; }
 .chat-memory-toggle[aria-expanded="true"] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
