@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PR-FIRST-PUSH-CHECKS-3833",
+      "area": "pull-requests",
+      "claim": "When checking the merge before opening a pull request, a changed build timeout where CI runs the tests leaves the affected claims to the merged head's CI, with a warning on the card and in the description. A failing test or build error still stops the step. A check timeout that stops the first push on a loaded worker waits for the machine without spending a try, then checks again.",
+      "tests": [
+        "pull_updates::a_first_push_whose_changed_build_times_out_opens_with_a_warning_and_ci_decides",
+        "lib::ui::live::the_pull_request_card_keeps_its_opening_warning_while_waiting_and_after_merge",
+        "ui::a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed",
+        "pull_updates::a_first_push_waits_for_a_loaded_worker_and_rechecks_without_spending_a_try",
+        "pull_updates::a_first_push_whose_changed_test_fails_does_not_open_the_pull_request",
+        "pull_updates::a_first_push_whose_changed_tests_do_not_build_does_not_open_the_pull_request"
+      ]
+    }
+  ]
+}

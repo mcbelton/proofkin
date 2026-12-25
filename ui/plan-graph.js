@@ -379,6 +379,8 @@ const planGraph = (() => {
         waited: card.waits ?? [],
         placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),
         restart: restartOf(t),
+        // What its pull request left to CI as it opened (#3833); once it ends, its checks say so.
+        openingWarning: ["running", "waiting"].includes(t.status) ? progress.opening_warning || null : null,
       };
     }));
     const run = steps.find((s) => s.t.plan_run)?.t.plan_run ?? {};
@@ -551,7 +553,10 @@ const planGraph = (() => {
   /// ones it asks for.
   function checksWords(n) {
     if (n.checkResults.length) {
-      return n.checkResults.map((c) => `${c.name} ${c.passed ? "passed" : "failed"}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`).join(", ");
+      return n.checkResults.map((c) => {
+        const result = c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed";
+        return `${c.name} ${result}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`;
+      }).join(", ");
     }
     if (n.notAffected.length) return "";
     if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");
@@ -670,7 +675,8 @@ const planGraph = (() => {
 
   /// What node `n`'s card says under its name, title, kind and status: what it is doing now
   /// (under its status's words), why the boss sent it there and what became of it when the boss
-  /// restarted, the change a model suggests (`mark`), the plan check's
+  /// restarted, what its pull request left to CI as it opened (while it is under way), the
+  /// change a model suggests (`mark`), the plan check's
   /// `problems` with it, the steps it joins as a fan-in (`fan.joins`) and those it runs in
   /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, those
   /// its change didn't affect on a line of their own, its model and effort, and its issue and
@@ -683,6 +689,7 @@ const planGraph = (() => {
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
       n.status && n.status !== "resumed" && n.placed ? { role: "placed", text: n.placed, indent: true } : null,
       n.status && n.status !== "resumed" && n.restart ? { role: "restart", text: n.restart, indent: true } : null,
+      n.status && n.status !== "resumed" && n.openingWarning ? { role: "warning", text: `Warning: ${n.openingWarning}` } : null,
       mark ? { role: "mark", text: MARKS[mark].line } : null,
       ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
       fan.joins?.length ? { role: "fan-in", text: `Fan-in: joins the work of ${andList(fan.joins)}` } : null,
