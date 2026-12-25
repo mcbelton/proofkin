@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SCH-RESTORED-STEPS-4023",
+      "area": "squads",
+      "claim": "A scheduled plan whose cards are rebuilt from its checkpoint keeps every step, including those that had ended, even when Tasks is already full of live work. Each card links to its step's issue and the plan's issue.",
+      "tests": [
+        "lib::ui::plan_runs::a_restored_schedule_plan_keeps_its_ended_steps_and_issues_among_many_live_tasks"
+      ]
+    }
+  ]
+}

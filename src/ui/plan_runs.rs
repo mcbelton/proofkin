@@ -1910,6 +1910,8 @@ fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan,
     let started = u128::from(progress.started) * 1000;
     let plan_run = PlanRunView::of(plan, started);
     let repos = project_repos(shared, plan);
+    let tracked = progress.tracked.as_ref();
+    let mut ended = Vec::new();
     for step in &plan.steps {
         let Some(&id) = progress
             .steps
@@ -1924,10 +1926,14 @@ fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan,
         let prepared = ready.steps.iter().find(|r| r.id == step.id);
         view.card.choose(step, plan, prepared, None);
         view.paused = StepPauses::of(&progress.paused, &step.id);
-        if let Some(state) = progress.finished.get(&step.id) {
-            apply_state(shared, &mut view, state);
-        }
+        view.issue = tracked.and_then(|t| t.steps.get(&step.id).cloned());
+        view.plan_issue = tracked.and_then(|t| t.issue.clone());
         shared.add_task(&view);
+        ended.extend(progress.finished.get(&step.id).map(|state| (id, state)));
+    }
+    // Only once every step is there: adding a task prunes plans whose steps have all finished.
+    for (id, state) in ended {
+        shared.update_task(id, |t| apply_state(shared, t, state));
     }
 }
 
@@ -2563,6 +2569,70 @@ mod tests {
         );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restored_schedule_plan_keeps_its_ended_steps_and_issues_among_many_live_tasks() {
+        let boss = super::super::images::tests::boss_with(None).await;
+        let s = boss.server.shared.clone();
+        let text = "build @worker Build\ncheck after build @worker Check";
+        let plan = Plan::parse(text).unwrap();
+        let live = step_view(0, 0, &plan.steps[0], None);
+        s.tasks
+            .lock()
+            .unwrap()
+            .extend((0..TASK_LIMIT as u64).map(|n| {
+                let mut task = live.clone();
+                (task.id, task.plan) = (1000 + n, None);
+                task
+            }));
+        let issue = |number: u64| crate::tracker::IssueRef {
+            number,
+            url: format!("https://github.com/acme/app/issues/{number}"),
+        };
+        let progress = PlanProgress {
+            run_id: "run-daily".into(),
+            text: text.into(),
+            started: 1,
+            plan: 41,
+            steps: HashMap::from([("build".to_owned(), 42), ("check".to_owned(), 43)]),
+            finished: [(
+                "build".to_owned(),
+                StepState::Skipped {
+                    reason: "not needed".into(),
+                },
+            )]
+            .into(),
+            tracked: Some(crate::tracker::TrackedRun {
+                issue: Some(issue(10)),
+                steps: [
+                    ("build".to_owned(), issue(11)),
+                    ("check".to_owned(), issue(12)),
+                ]
+                .into(),
+                ..Default::default()
+            }),
+            ..PlanProgress::default()
+        };
+
+        restore_schedule_tasks(&s, &progress, &plan, &plan);
+
+        let restored: Vec<_> = s
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.plan == Some(41))
+            .map(|t| (t.id, t.status, t.issue.clone(), t.plan_issue.clone()))
+            .collect();
+        assert_eq!(
+            restored,
+            [
+                (42, "skipped", Some(issue(11)), Some(issue(10))),
+                (43, "waiting", Some(issue(12)), Some(issue(10))),
+            ]
+        );
+        boss.agent.shutdown().await;
     }
 
     #[tokio::test]
