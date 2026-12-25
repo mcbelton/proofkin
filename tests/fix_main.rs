@@ -13,14 +13,16 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use proofkin::agent::PeerLoad;
 use proofkin::audit::{AuditLog, AuditRecord, FixMainEvent};
 use proofkin::fix_main::hold::{health, holding};
-use proofkin::fix_main::{self, Boss, LivePlan, State, Verdict};
+use proofkin::fix_main::{self, Boss, LivePlan, Members, State, Verdict};
 use proofkin::plan::{Plan, Priority, SquadStore, StepState};
 use proofkin::plan_draft::Subject;
 use proofkin::runs::RunRecord;
+use proofkin::shares::ShareInfo;
 use proofkin::tracker::{IssueRef, TrackedRun};
-use proofkin::{Access, Profile, TrustedPeer};
+use proofkin::{Access, PeerInfo, Profile, Provider, TrustedPeer};
 use serde_json::{Value, json};
 
 const DIR: &str = "PROOFKIN_TEST_FIX_MAIN_GH_DIR";
@@ -331,6 +333,10 @@ struct FakeBoss {
     answer: Mutex<Option<bool>>,
     /// Runs once, as the next draft is written.
     on_draft: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The plan its drafter writes, if not the usual one.
+    draft: Option<String>,
+    /// Who may run the plans' steps, and whether work is kept off its machine.
+    members: Option<Members>,
 }
 
 impl FakeBoss {
@@ -366,6 +372,9 @@ impl Boss for FakeBoss {
         if let Some(drafted) = self.on_draft.lock().unwrap().take() {
             drafted();
         }
+        if let Some(draft) = &self.draft {
+            return Ok(draft.clone());
+        }
         Ok(format!(
             "// Drafted by copilot (planner-1): issue {issue}\n\
              fix @alice:app issue={issue} Fix it\nship after fix pr @alice:app\n"
@@ -385,6 +394,10 @@ impl Boss for FakeBoss {
             issues: fix_main::plan_issues(&plan, None),
         });
         Ok((id, run))
+    }
+
+    fn members(&self) -> Option<Members> {
+        self.members.clone()
     }
 
     fn plans(&self) -> Vec<LivePlan> {
@@ -670,6 +683,402 @@ fn a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_me
                     (FixMainEvent::Planned, 7)
                 ]
             );
+        },
+    );
+}
+
+/// A drafted plan that runs its steps on alice, an agent on the boss's own machine, but find,
+/// which is on squad devs.
+const ON_ALICE: &str = "// Drafted by copilot (planner-1): issue acme/app#7
+about: Fix main.
+find #devs:app Find which merge broke main. Change no files.
+fix after find @alice:app apply=find issue=acme/app#7 Fix it
+  as @alice:app says in the issue
+review after fix @alice:app or #devs apply=fix Review the fix
+ship after fix,review pr @alice:app
+";
+
+/// Connected peer `name` on machine `machine`, sharing `folder` for edits and pull requests.
+fn member(name: &str, machine: &str, folder: &str) -> PeerInfo {
+    PeerInfo {
+        name: name.into(),
+        version: None,
+        id: proofkin::SecretKey::generate().public(),
+        capabilities: vec![Provider::Copilot],
+        shares: vec![ShareInfo {
+            name: folder.into(),
+            access: Access::Full,
+            worktrees: true,
+            pull_requests: true,
+            ..Default::default()
+        }],
+        owner: None,
+        role: None,
+        agent: None,
+        load: None,
+        paused: false,
+        can_control: false,
+        control_scope: Default::default(),
+        availability: Default::default(),
+        machine: Some(
+            serde_json::from_value(json!({
+                "id": machine, "tasks_running": 0, "checks_running": 0, "checks_waiting": 0,
+            }))
+            .unwrap(),
+        ),
+        models: Default::default(),
+        offers: Default::default(),
+        refusals: Vec::new(),
+    }
+}
+
+/// A boss whose drafter writes `draft`, with alice on its own machine and `others` connected,
+/// while work is kept off that machine (`work_off`) or not.
+fn drafting(draft: &str, work_off: bool, others: Vec<PeerInfo>) -> FakeBoss {
+    let mut peers = vec![member("alice", "boss-machine", "app")];
+    peers.extend(others);
+    let mut squads = SquadStore::default();
+    squads
+        .set("devs", ["alice", "bob", "worker"].map(String::from).into())
+        .unwrap();
+    FakeBoss {
+        draft: Some(draft.into()),
+        members: Some(Members {
+            work_off,
+            machine: Some("boss-machine".into()),
+            peers,
+            squads,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The plan the boss starts for a real break, set up as [`drafting`] does.
+async fn started_with(gh: &Path, draft: &str, work_off: bool, others: Vec<PeerInfo>) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let profile = boss(home.path());
+    seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+    let fake = drafting(draft, work_off, others);
+    fix_main::look(&profile, &fake).await.unwrap();
+    fix_main::look(&profile, &fake).await.unwrap();
+    let started = fake.started();
+    assert_eq!(started.len(), 1, "{:?}", fake.feed());
+    started[0].clone()
+}
+
+/// Who runs each step of plan `text`, as `step target`.
+fn targets(text: &str) -> Vec<String> {
+    let plan = Plan::parse(text).unwrap();
+    plan.steps
+        .iter()
+        .map(|step| format!("{} {}", step.id, step.target))
+        .collect()
+}
+
+/// While work is kept off the boss's machine and a member elsewhere can run the steps, no step
+/// of the plan names the boss's machine's agent, though the draft did: they go to the squad the
+/// plan uses, and their text stays as drafted.
+#[test]
+fn with_work_kept_off_the_plans_steps_go_to_members_on_other_machines() {
+    with_fake_gh(
+        "with_work_kept_off_the_plans_steps_go_to_members_on_other_machines",
+        async |gh| {
+            let worker = member("worker", "worker-machine", "app");
+            let text = started_with(gh, ON_ALICE, true, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["find #devs", "fix #devs", "review #devs", "ship #devs"],
+                "{text}"
+            );
+            assert!(
+                text.contains("\n  as @alice:app says in the issue\n"),
+                "{text}"
+            );
+            let about = Plan::parse(&text).unwrap().about.unwrap();
+            assert_eq!(about, "Fix main.");
+        },
+    );
+}
+
+/// While work is kept off the boss's machine but no other member can run the steps (none is
+/// connected, or the one that is lacks the folder or is paused), they run on the boss's
+/// machine's agent, and the plan's description, which its card shows, says why.
+#[test]
+fn with_work_kept_off_steps_no_other_member_can_run_stay_and_the_card_says_why() {
+    with_fake_gh(
+        "with_work_kept_off_steps_no_other_member_can_run_stay_and_the_card_says_why",
+        async |gh| {
+            let paused = PeerInfo {
+                paused: true,
+                ..member("worker", "worker-machine", "app")
+            };
+            for (others, why) in [
+                (vec![], "no member of #devs on another machine is connected"),
+                (
+                    vec![member("worker", "worker-machine", "web")],
+                    "worker doesn't share folder app",
+                ),
+                (vec![paused], "worker is paused or on standby"),
+            ] {
+                let text = started_with(gh, ON_ALICE, true, others).await;
+                assert_eq!(
+                    targets(&text),
+                    ["find @alice", "fix @alice", "review @alice", "ship @alice"],
+                    "{text}"
+                );
+                let about = Plan::parse(&text).unwrap().about.unwrap();
+                assert!(about.starts_with("Fix main."), "{about}");
+                let note = format!(
+                    "Work is kept off this machine, but find, fix and review run on it (alice), \
+                     because no other member can run them: {why}."
+                );
+                assert!(about.contains(&note), "{note:?} in {about}");
+            }
+        },
+    );
+}
+
+/// Issue #3938's own plan: the draft names the boss's machine's agent for the fix and its review
+/// only, and its pull request step is on a squad already. While work is kept off that machine,
+/// they go to that squad, so the branch is made where its pull request can be opened.
+#[test]
+fn with_work_kept_off_a_fix_goes_to_the_squad_of_its_pull_request_step() {
+    with_fake_gh(
+        "with_work_kept_off_a_fix_goes_to_the_squad_of_its_pull_request_step",
+        async |gh| {
+            let draft = "about: Fix main.
+fix @alice:app issue=acme/app#7 Fix it
+review after fix @alice:app apply=fix Review the fix
+ship after fix,review pr #devs:app
+";
+            let worker = member("worker", "worker-machine", "app");
+            let text = started_with(gh, draft, true, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["fix #devs", "review #devs", "ship #devs"],
+                "{text}"
+            );
+            let about = Plan::parse(&text).unwrap().about.unwrap();
+            assert_eq!(about, "Fix main.");
+        },
+    );
+}
+
+/// A step the draft keeps on the boss's machine's agent with `pin=own` stays there while work is
+/// kept off that machine, though a member elsewhere could run it, and its pull request step goes
+/// with it. The plan's description says why, also when the draft gave it none.
+#[test]
+fn with_work_kept_off_a_pin_own_step_stays_with_its_pull_request_step_and_the_card_says_why() {
+    with_fake_gh(
+        "with_work_kept_off_a_pin_own_step_stays_with_its_pull_request_step_and_the_card_says_why",
+        async |gh| {
+            let draft = "// Drafted by copilot (planner-1): issue acme/app#7
+find #devs:app Find which merge broke main. Change no files.
+fix after find @alice:app pin=own issue=acme/app#7 Fix it
+ship after fix pr #devs:app
+";
+            let worker = member("worker", "worker-machine", "app");
+            let text = started_with(gh, draft, true, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["find #devs", "fix @alice", "ship @alice"],
+                "{text}"
+            );
+            let about = Plan::parse(&text).unwrap().about.unwrap();
+            assert_eq!(
+                about,
+                "Work is kept off this machine, but fix runs on it (alice), because no other \
+                 member can run it: pin=own keeps fix on its peer. The branch is made here, so \
+                 ship runs here too."
+            );
+        },
+    );
+}
+
+/// While work is kept off the boss's machine, who can run a step is told by the model it runs
+/// on, the plan's here: a member elsewhere that offers it runs the steps, though its own default
+/// isn't offered, and with none elsewhere they go to the agent on that machine that allows it.
+#[test]
+fn with_work_kept_off_steps_are_placed_by_the_model_the_plan_gives_them() {
+    with_fake_gh(
+        "with_work_kept_off_steps_are_placed_by_the_model_the_plan_gives_them",
+        async |gh| {
+            let on = |name: &str, machine: &str, choice: Value| PeerInfo {
+                models: serde_json::from_value(json!({ "copilot": choice })).unwrap(),
+                offers: serde_json::from_value(json!({ "copilot": [{ "id": "gpt-5" }] })).unwrap(),
+                ..member(name, machine, "app")
+            };
+            let draft = format!("model: gpt-5\n{ON_ALICE}");
+            let worker = on("worker", "worker-machine", json!({ "default": "retired" }));
+            let text = started_with(gh, &draft, true, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["find #devs", "fix #devs", "review #devs", "ship #devs"],
+                "{text}"
+            );
+
+            let draft = "model: gpt-5
+find #devs:app Find which merge broke main. Change no files.
+fix after find #devs:app apply=find issue=acme/app#7 Fix it
+";
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let bob = on("bob", "boss-machine", json!({ "allowed": ["gpt-5"] }));
+            let mut fake = drafting(draft, true, vec![bob]);
+            let alice = on("alice", "boss-machine", json!({ "allowed": ["other"] }));
+            fake.members.as_mut().unwrap().peers[0] = alice;
+            fix_main::look(&profile, &fake).await.unwrap();
+            fix_main::look(&profile, &fake).await.unwrap();
+            let started = fake.started();
+            assert_eq!(targets(&started[0]), ["find @bob", "fix @bob"]);
+        },
+    );
+}
+
+/// While work is kept off the boss's machine and only its agents can run the steps, a review
+/// goes to the one that didn't do the work, also when its line is before the work's. The pull
+/// request step goes with the review, whose branch it opens.
+#[test]
+fn with_work_kept_off_a_review_written_before_its_fix_goes_to_the_other_agent() {
+    with_fake_gh(
+        "with_work_kept_off_a_review_written_before_its_fix_goes_to_the_other_agent",
+        async |gh| {
+            let draft = "about: Fix main.
+review after fix #devs:app apply=fix Review the fix
+fix @alice:app issue=acme/app#7 Fix it
+ship after fix,review pr #devs:app
+";
+            let bob = member("bob", "boss-machine", "app");
+            let text = started_with(gh, draft, true, vec![bob]).await;
+            assert_eq!(
+                targets(&text),
+                ["review @bob", "fix @alice", "ship @bob"],
+                "{text}"
+            );
+        },
+    );
+}
+
+/// While work is kept off the boss's machine and only its agents can run a squad step, it goes
+/// to one with room; when each has a full queue it still goes to one, where it waits its turn,
+/// as on the squad it would wait for good.
+#[test]
+fn with_work_kept_off_a_step_waits_for_a_full_agent_here_when_no_other_can_run_it() {
+    with_fake_gh(
+        "with_work_kept_off_a_step_waits_for_a_full_agent_here_when_no_other_can_run_it",
+        async |gh| {
+            let bob = member("bob", "boss-machine", "app");
+            for (others, runs_on) in [(vec![], "@alice"), (vec![bob], "@bob")] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+                let mut fake = drafting(ON_ALICE, true, others);
+                fake.members.as_mut().unwrap().peers[0].load = Some(PeerLoad {
+                    running: 1,
+                    queued: 2,
+                    slots: 1,
+                    queue_limit: Some(2),
+                    ..Default::default()
+                });
+                fix_main::look(&profile, &fake).await.unwrap();
+                fix_main::look(&profile, &fake).await.unwrap();
+                let text = fake.started()[0].clone();
+                assert_eq!(targets(&text)[0], format!("find {runs_on}"), "{text}");
+            }
+        },
+    );
+}
+
+/// A step kept on the boss's machine because no other member can run it loses its `or #squad`,
+/// where it would wait for good, and keeps its other options and its text. One that runs on
+/// another machine keeps its own.
+#[test]
+fn with_work_kept_off_a_step_kept_here_has_no_fallback_squad() {
+    with_fake_gh(
+        "with_work_kept_off_a_step_kept_here_has_no_fallback_squad",
+        async |gh| {
+            let draft = "about: Fix main.
+find @worker:web or #devs move-after=5 Find which merge broke main. Change no files.
+fix after find @alice:app issue=acme/app#7 Fix it
+review after fix @alice:app or #devs move-after=5 apply=fix Review it or #devs will
+";
+            let worker = member("worker", "worker-machine", "web");
+            let text = started_with(gh, draft, true, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["find @worker", "fix @alice", "review @alice"],
+                "{text}"
+            );
+            let steps = Plan::parse(&text).unwrap().steps;
+            assert_eq!(steps[0].fallback.as_ref().unwrap().squad, "devs");
+            let review =
+                "review after fix @alice:app move-after=5 apply=fix Review it or #devs will";
+            assert!(text.lines().any(|line| line == review), "{text}");
+        },
+    );
+}
+
+/// The plan of a revert its owner approved is placed as a fix's is: while work is kept off the
+/// boss's machine, no step of it names that machine's agent.
+#[test]
+fn with_work_kept_off_an_approved_reverts_steps_go_to_members_on_other_machines() {
+    with_fake_gh(
+        "with_work_kept_off_an_approved_reverts_steps_go_to_members_on_other_machines",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            profile.set_fix_main_revert_after(1).unwrap();
+            let profile = profile.reload().unwrap();
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let worker = member("worker", "worker-machine", "app");
+            let fake = drafting(ON_ALICE, true, vec![worker]);
+            fix_main::look(&profile, &fake).await.unwrap();
+            let found = (41, "`Broke main: #42`".into());
+            fake.results.lock().unwrap().push(found);
+            // Found real two minutes ago.
+            let mut kept = State::load(&profile).unwrap();
+            let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
+            let taken = issues.get_mut(&7).unwrap();
+            taken.real_ms = taken.real_ms.map(|ms| ms - 2 * 60 * 1000);
+            fs::write(State::path(&profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+            *fake.answer.lock().unwrap() = Some(true);
+            for _ in 0..3 {
+                fix_main::look(&profile, &fake).await.unwrap();
+            }
+            assert!(
+                fake.said("started plan 42 at priority urgent to revert #42"),
+                "{:?}",
+                fake.feed()
+            );
+            let text = fake.started()[1].clone();
+            assert_eq!(
+                targets(&text),
+                ["find #devs", "fix #devs", "review #devs", "ship #devs"],
+                "{text}"
+            );
+        },
+    );
+}
+
+/// While work is on, the plan starts with its steps where the draft put them, on the boss's
+/// machine's agent too, though a member elsewhere could run them, and its card says nothing.
+#[test]
+fn with_work_on_the_plans_steps_stay_where_the_draft_put_them() {
+    with_fake_gh(
+        "with_work_on_the_plans_steps_stay_where_the_draft_put_them",
+        async |gh| {
+            let worker = member("worker", "worker-machine", "app");
+            let text = started_with(gh, ON_ALICE, false, vec![worker]).await;
+            assert_eq!(
+                targets(&text),
+                ["find #devs", "fix @alice", "review @alice", "ship @alice"],
+                "{text}"
+            );
+            let about = Plan::parse(&text).unwrap().about.unwrap();
+            assert_eq!(about, "Fix main.");
         },
     );
 }

@@ -17607,6 +17607,135 @@ async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
     );
 }
 
+/// Issue #3938: with work kept off the boss's machine, a plan whose review ran on here, an
+/// agent there, opens the review's pull request from here with no person involved: its step
+/// never waits for work to run there again, and its card and its result say why it runs there.
+/// Meanwhile the plan's squad, `#any` and fallback steps wait for that.
+#[tokio::test]
+async fn with_work_off_a_pull_request_opens_on_the_boss_machine_where_its_branch_is() {
+    const WHY: &str = "runs here though work is kept off this machine: its branch is here";
+    const OTHERS: [&str; 3] = ["on-squad", "on-any", "on-fallback"];
+    let own = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let mut boss = Node::new("boss");
+    boss.machine_home = Some(own.path().to_path_buf());
+    boss.trusts(&Node::new("gone"), None);
+    let mut here = Node::new("here").serving(vec![Provider::Copilot]);
+    here.machine_home = Some(own.path().to_path_buf());
+    mutual(&mut here, &mut boss);
+    here.shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    here.shares.set_pull_requests("app", true, false).unwrap();
+    here.grant("boss", Access::WorkspaceWrite, &["app"]);
+    here.pulls = Some(pulls.clone());
+    let (boss, _be) = boss.start().await;
+    let (here, _he) = here.start().await;
+    boss.connect(here.addr()).await.unwrap();
+    wait_until(|| {
+        boss.machine_id().is_some()
+            && boss.peers().first().is_some_and(|peer| {
+                peer.machine.as_ref().map(|m| m.id.clone()) == boss.machine_id()
+            })
+    })
+    .await;
+    boss.set_work_off(true);
+    let mut squads = SquadStore::default();
+    squads.set("devboxes", vec!["here".into()]).unwrap();
+    let plan = Plan::parse(
+        "review @here:app create feature.txt\n\
+         ship after review pr #devboxes:app\n\
+         on-squad #devboxes:app do it\n\
+         on-any #any:app do it\n\
+         on-fallback @gone:app or #devboxes do it",
+    )
+    .unwrap();
+
+    let (said, mut updates) = mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let (boss, pulls) = (boss.clone(), pulls.clone());
+        async move {
+            run_plan(&boss, &squads, &plan, |id, state| {
+                if id == "ship"
+                    && let StepState::Running {
+                        progress: Some(progress),
+                        ..
+                    } = state
+                    && progress.text.contains(" is open")
+                {
+                    for state in pulls.states.lock().unwrap().values_mut() {
+                        *state = "MERGED".into();
+                    }
+                }
+                let _ = said.send((id.to_owned(), state.clone()));
+            })
+            .await
+        }
+    });
+    let mut cards = Vec::new();
+    let mut waiting = std::collections::BTreeSet::new();
+    let mut shipped = None;
+    timeout(wait(), async {
+        while shipped.is_none() || waiting.len() < OTHERS.len() {
+            let (id, state) = updates.recv().await.expect("the run ended early");
+            match state {
+                StepState::Done { peer, note, .. } if id == "ship" => shipped = Some((peer, note)),
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } if id == "ship" => cards.push(progress.text),
+                // It may wait its turn in line for a moment, never for work to run here again.
+                StepState::WaitingForPeer { progress } if id == "ship" => assert!(
+                    !progress.text.contains("work is kept off"),
+                    "the pull request step waited: {}",
+                    progress.text
+                ),
+                StepState::WaitingForPeer { progress }
+                    if progress
+                        .text
+                        .contains("work is kept off this machine (here is on it)") =>
+                {
+                    waiting.insert(id);
+                }
+                StepState::Running { .. } | StepState::Done { .. } | StepState::Failed { .. }
+                    if OTHERS.contains(&id.as_str()) =>
+                {
+                    panic!("{id} left the wait with work kept off: {state:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (peer, note) = shipped.unwrap();
+    assert_eq!(peer, "here");
+    assert!(note.is_some_and(|note| note.contains(WHY)));
+    assert_eq!(pulls.calls.lock().unwrap().len(), 1);
+    assert!(
+        cards.iter().any(|text| text.contains(" is open")),
+        "{cards:?}"
+    );
+    assert!(cards.iter().all(|text| text.contains(WHY)), "{cards:?}");
+
+    assert!(!run.is_finished());
+    boss.set_work_off(false);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    for id in OTHERS {
+        assert!(
+            matches!(&states[id], StepState::Done { peer, .. } if peer == "here"),
+            "{id}: {states:?}"
+        );
+    }
+}
+
 /// Issue #1714, through a run: every slot of far and of here, on the boss's machine, is taken,
 /// so a squad step goes off the boss's machine, to far, and waits there. Once here frees up while
 /// far is still full, the step moves before its model starts on far, runs on here, and its card
