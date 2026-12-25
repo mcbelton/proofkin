@@ -110,6 +110,7 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   const adding = runAfter.on.click();
   assert.equal(calls.at(-1).url, "/api/plans/9/waits");
   assert.equal(calls.at(-1).options.method, "POST");
+  assert.equal(calls.at(-1).options.headers["X-Proofkin-From"], "web_ui");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { wait: "plan 175" });
   const busy = find(drawn[0], (n) => n.tag === "button" && n.attrs["data-wait-for"] === "9:plan 175");
   assert.equal(busy.textContent, "Adding…");

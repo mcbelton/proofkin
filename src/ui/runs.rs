@@ -458,6 +458,7 @@ fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
         "summary": summary,
         "verdict": run.verdict_line(),
         "report": run.render_markdown(),
+        "released_waits": run.released_waits,
         "graph": run.graph(),
         "signatures": checks,
         "previews": previews,
@@ -906,6 +907,9 @@ pub(super) async fn audit(
                 }
                 crate::audit::AuditRecord::PlanPriority(priority) => {
                     Some(("plan_priority_text", priority.describe()))
+                }
+                crate::audit::AuditRecord::PlanWait(wait) => {
+                    Some(("plan_wait_text", wait.describe()))
                 }
                 crate::audit::AuditRecord::ChatToolAction(action) => {
                     Some(("chat_action_text", action.describe()))

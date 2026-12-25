@@ -139,6 +139,7 @@ const cases = {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "/api/plans/9/waits/not-overlap");
     assert.equal(calls[0].options.method, "POST");
+    assert.equal(calls[0].options.headers["X-Proofkin-From"], "web_ui");
     assert.deepEqual(JSON.parse(calls[0].options.body), { wait: "plan 1824" });
     const busy = find(drawn[2], (n) => n.tag === "button" && n.attrs["data-wait-for"] === "9:not-overlap:plan 1824");
     assert.equal(busy.textContent, "Clearing…");

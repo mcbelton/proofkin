@@ -2252,21 +2252,22 @@ function waitButton(planId, wait, { label, busy, title, icon: iconName = null, n
 
 /** Has a running plan wait for `wait` as well (Run after it), or stop waiting; with
  * `notOverlap`, stop waiting for `wait` alone, as not a real overlap, while its other waits
- * still hold it (#2346). With `keepFocus`, the focus stays where the caller's view keeps it as
- * it is drawn again (the Plans view's, #1499), rather than going to this button in Tasks. */
-async function setWait(planId, wait, busy, { keepFocus = false, notOverlap = false } = {}) {
+ * still hold it (#2346). Start now keeps focus in the Plans view rather than Tasks. */
+async function setWait(planId, wait, busy, { startNow = false, notOverlap = false } = {}) {
   const key = waitKey(planId, wait, notOverlap);
   if (waitRequests.has(key)) return;
   const refocus = () => {
-    if (!keepFocus) document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+    if (!startNow) document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
   };
   waitRequests.set(key, busy);
   renderTasks();
   refocus();
   try {
+    const headers = { "X-Proofkin-From": "web_ui" };
+    if (startNow) headers["X-Proofkin-Action"] = "start_now";
     const result = await api(`/api/plans/${planId}/waits${notOverlap ? "/not-overlap" : ""}`, wait
-      ? { method: "POST", body: JSON.stringify({ wait }) }
-      : { method: "DELETE" });
+      ? { method: "POST", headers, body: JSON.stringify({ wait }) }
+      : { method: "DELETE", headers });
     if (result.message) toast(result.message);
   } catch (err) {
     toast(err.message, "error");
@@ -3082,7 +3083,7 @@ async function plansAction(n, action, { step = null, element = null } = {}) {
     // The button is in the drawing (not an HTML element), and may have been drawn again.
     focusFallback: () => plansView.elementOf(box, n.key, "start"),
   });
-  if (ok) await setWait(n.id, null, "Starting…", { keepFocus: true });
+  if (ok) await setWait(n.id, null, "Starting…", { startNow: true });
 }
 
 /// The Priority menu of plan node `n`'s card in the Plans view (#1839), under its button

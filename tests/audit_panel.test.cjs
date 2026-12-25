@@ -138,6 +138,10 @@ async function check() {
     "Step held by you, carried over from run run-1",
     "at 11 · step ok of run run-2",
   ]);
+  const line = "Plan 3497 starts without waiting (by you, web UI): it waited for plan 3480";
+  entries = [{ ts_ms: 12, plan_wait: "start_without_waiting", plan: 3497, plan_wait_text: line }];
+  await page.loadAudit();
+  assert.deepEqual(items()[0].children.map((n) => n.textContent), [line, "at 12"]);
   console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, chat conversations and chat actions in words, and carried holds with the run they came from");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

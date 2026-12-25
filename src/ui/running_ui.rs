@@ -240,6 +240,7 @@ async fn ask_running_ui_json(
     let reply = client
         .request(method, format!("{base}{path}"))
         .bearer_auth(token)
+        .header("X-Proofkin-From", "cli")
         .header(header::CONTENT_TYPE, "application/json")
         .body(serde_json::to_string(body)?)
         .send()

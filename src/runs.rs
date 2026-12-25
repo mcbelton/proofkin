@@ -63,6 +63,16 @@ pub struct StepRecord {
     pub state: StepState,
 }
 
+/// One wait released by hand. A single audit entry can release several waits (#3610).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedWait {
+    pub wait: crate::plan::Wait,
+    pub action: crate::audit::PlanWaitAction,
+    pub by: String,
+    pub from: crate::audit::PlanActionFrom,
+    pub ts_ms: u64,
+}
+
 /// A step of a run as the page's graph draws it (see [`RunRecord::graph`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphStep {
@@ -163,6 +173,9 @@ pub struct RunRecord {
     /// [`crate::plan::RunHolds::audited`]) and a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds: Option<crate::plan::RunHolds>,
+    /// Which waits were released by hand during this run, and by whom (#3610).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_waits: Vec<ReleasedWait>,
     /// Where the run was started, when not by its owner in the web UI (#2435): over MCP or A2A,
     /// by a chat, a lead session or the inbox, or by Fix main first ([`crate::fix_main::VIA`]),
     /// whose runs don't make the agent one that runs plans for its owner (see
@@ -470,6 +483,7 @@ impl RunRecord {
             resumes_plan: None,
             by_watch: false,
             holds: None,
+            released_waits: Vec::new(),
             via: None,
             steps: plan
                 .steps
@@ -1166,6 +1180,19 @@ impl RunRecord {
         );
         if let Some(plan) = self.plan {
             md += &format!("- Plan {plan}\n");
+            for release in &self.released_waits {
+                let text = release.action.describe(
+                    plan,
+                    &release.by,
+                    release.from,
+                    &release.wait.to_string(),
+                );
+                md += &format!(
+                    "- {}.{:03} UTC: {text}\n",
+                    utc(release.ts_ms / 1000),
+                    release.ts_ms % 1000
+                );
+            }
         }
         md += "\n";
         if let Some(earlier) = &self.resumes {
