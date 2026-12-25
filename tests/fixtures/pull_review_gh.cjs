@@ -375,13 +375,19 @@ if (args[0] === "run") {
     process.exit(0);
   }
   // The failed job is 713, or the one `state.failedJob` names (as its re-run does).
-  if (args.includes("812")) {
-    assert.deepEqual(args, ["run", "view", ...repo, "--job", "812", "--log-failed"]);
-    record({ op: "PushJobLog", variables: { job: 812 } });
-    console.log(state.pushJobLog);
+  const requested = args[args.indexOf("--job") + 1];
+  if (requested === "812" || requested in (state.pushJobLogs ?? {})) {
+    assert.deepEqual(args, ["run", "view", ...repo, "--job", requested, "--log-failed"]);
+    record({ op: "PushJobLog", variables: { job: Number(requested) } });
+    // A null log in `pushJobLogs` is one GitHub no longer has.
+    if (state.pushJobLogs?.[requested] === null) {
+      fs.writeSync(2, "failed to get log: BlobNotFound (HTTP 404)");
+      process.exit(1);
+    }
+    console.log(state.pushJobLogs?.[requested] ?? state.pushJobLog);
     process.exit(0);
   }
-  const job = state.failedJob ?? "713";
+  const job = state.checkLogs?.[requested] ? requested : state.failedJob ?? "713";
   assert.deepEqual(args, ["run", "view", ...repo, "--job", job, "--log-failed"]);
   assert.equal(head(), state.checkHead);
   const n = prior.filter((call) => call.op === "FailedJobLog").length;
@@ -391,7 +397,7 @@ if (args[0] === "run") {
     process.exit(1);
   }
   // `jobLogs` gives each try's answer: a log, "" for an empty one, or null for a refusal.
-  const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.jobLog;
+  const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.checkLogs?.[job] ?? state.jobLog;
   if (answer === null) {
     fs.writeSync(2, "job is still in progress; logs will be available when it is complete");
     process.exit(1);
@@ -464,6 +470,10 @@ if (flakyIssues || args.includes("repos/acme/app/issues?labels=P0&state=open&per
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(process.env.GH_TOKEN, "fake-token");
   record({ op: flakyIssues ? "OpenFlaky" : "OpenP0", variables: {} });
+  if (!flakyIssues && state.p0Refusal) {
+    fs.writeSync(2, state.p0Refusal);
+    process.exit(1);
+  }
   console.log(JSON.stringify((flakyIssues ? state.flaky : state.p0) ?? []));
   process.exit(0);
 }
@@ -608,6 +618,11 @@ const ownLogEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[
 if (ownLogEndpoint) {
   assert.ok(!boss, "the step's agent reads its failed job's own log");
   assert.ok(args.includes("--allow-escape-sequences"));
+  // One of main's jobs whose failed steps' log is gone has no log of its own either.
+  if (state.pushJobLogs?.[ownLogEndpoint.split("/").at(-2)] === null) {
+    fs.writeSync(2, "gh: Not Found (HTTP 404)");
+    process.exit(1);
+  }
   assert.equal(ownLogEndpoint, `repos/acme/app/actions/jobs/${state.failedJob ?? "713"}/logs`);
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   assert.equal(process.env.GH_TOKEN, "fake-token");
@@ -719,10 +734,22 @@ if (runsEndpoint === "repos/acme/app/actions/runs?branch=main&event=push&per_pag
 }
 if (runsEndpoint === "repos/acme/app/actions/runs/123/jobs?filter=latest&per_page=100") {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
-  console.log(JSON.stringify({ total_count: 2, jobs: [
+  const jobs = state.pushJobs ?? [
     { id: 811, name: "fmt", conclusion: "success" },
     { id: 812, name: "test", conclusion: "failure" },
-  ] }));
+  ];
+  console.log(JSON.stringify({ total_count: jobs.length, jobs }));
+  process.exit(0);
+}
+// The jobs of the failed checks' run 42: `state.pullJobs`, or those the checks name.
+if (runsEndpoint === "repos/acme/app/actions/runs/42/jobs?filter=latest&per_page=100") {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  const jobs = state.pullJobs ?? (state.checks ?? []).flatMap((check) => {
+    const id = check.detailsUrl?.match(/\/actions\/runs\/42\/job\/(\d+)$/)?.[1];
+    return id ? [{ id: Number(id), name: check.name,
+      conclusion: check.conclusion?.toLowerCase() ?? null }] : [];
+  });
+  console.log(JSON.stringify({ total_count: jobs.length, jobs }));
   process.exit(0);
 }
 const runsMatch = runsEndpoint.match(

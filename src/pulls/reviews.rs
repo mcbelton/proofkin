@@ -1235,6 +1235,22 @@ impl MaintenanceRounds {
         )
     }
 
+    /// Whether the failed attempts `checks` on `head` were already compared with main. A CI fix
+    /// compares them before its model runs, so after a restart a head whose fix ended, as its
+    /// comment says, keeps that verdict for the attempts first seen: only later ones are new.
+    pub(crate) fn ci_compared(&mut self, head: &str, checks: &[super::FailedCheck]) -> bool {
+        if let Some(retry) = self.ci_retries.get(head) {
+            return super::ci::same_attempts(&retry.compared, checks);
+        }
+        if !self.ci_heads.contains(head) {
+            return false;
+        }
+        let retry = self.ci_retries.entry(head.to_owned()).or_default();
+        retry.end_main_wait(false);
+        retry.compared = checks.to_vec();
+        true
+    }
+
     /// Whether a person's Retry can start a CI fix on `head`: once the rounds are used up, a
     /// head gets one (#1680).
     pub(crate) fn can_ask_ci(&self, head: &str) -> bool {
