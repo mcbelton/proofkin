@@ -203,9 +203,7 @@ impl Made {
         }
         // Approvals keep the result itself; a lead acting on its own wraps it in {done, result}.
         // A request for approval has only text, and a waiting plan has no number yet.
-        let answer: Value = serde_json::from_str(&call.result)
-            .ok()
-            .or_else(|| Self::cut_result(&call.result))?;
+        let answer = call.change_result()?;
         let result = answer.get("result").unwrap_or(&answer);
         if call.name == "file_issue" {
             Some(Self::Issue(FollowedIssue {
@@ -217,19 +215,6 @@ impl Made {
                 plan: result["plan"].as_u64()?,
             })
         }
-    }
-
-    /// Older calls can end midway through a large steps map or list of filing problems.
-    /// Read only the complete leading fields of the result, never the prose in `done`.
-    fn cut_result(text: &str) -> Option<Value> {
-        let (text, _) = text.split_once("\n[... cut: ")?;
-        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
-        // Filed starts with repo and number, a started plan with plan and run.
-        let (fields, _) = result
-            .split_once("\"url\":")
-            .or_else(|| result.split_once("\"steps\":"))?;
-        let fields = fields.trim_end().strip_suffix(',')?;
-        serde_json::from_str(&format!("{fields}}}")).ok()
     }
 
     fn record(self, made: &mut Vec<Self>) {
@@ -608,6 +593,10 @@ pub struct Event {
     pub kind: EventKind,
     pub text: String,
     pub at_ms: u64,
+    /// The id of the waiting plan it is about (none: it isn't about one, or an older version
+    /// saved it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 impl Event {
@@ -622,12 +611,13 @@ impl Event {
             kind,
             text: cut(text.trim(), most),
             at_ms,
+            waiting: None,
         }
     }
 
     /// The plan and run a [`EventKind::PlanStarted`] event says started: "... started as plan
     /// 9 (run r9): ...".
-    fn started_plan(&self) -> Option<(u64, &str)> {
+    pub(crate) fn started_plan(&self) -> Option<(u64, &str)> {
         if self.kind != EventKind::PlanStarted {
             return None;
         }
@@ -998,6 +988,24 @@ pub struct ToolCall {
     pub result: String,
     #[serde(default)]
     pub error: bool,
+}
+
+impl ToolCall {
+    /// A change can end midway through a large steps map or list of filing problems.
+    /// Read only the complete leading fields of a cut result, never the prose in `done`.
+    pub(crate) fn change_result(&self) -> Option<Value> {
+        if let Ok(answer) = serde_json::from_str(&self.result) {
+            return Some(answer);
+        }
+        let (text, _) = self.result.split_once("\n[... cut: ")?;
+        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
+        // Filed starts with repo and number, a started plan with plan and run.
+        let (fields, _) = result
+            .split_once("\"url\":")
+            .or_else(|| result.split_once("\"steps\":"))?;
+        let fields = fields.trim_end().strip_suffix(',')?;
+        serde_json::from_str(&format!("{fields}}}")).ok()
+    }
 }
 
 fn keep_calls(mut tools: Vec<ToolCall>) -> Vec<ToolCall> {
