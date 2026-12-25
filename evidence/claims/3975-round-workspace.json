@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "PULL-ROUND-PROOFKIN-FILES",
+      "area": "pull-requests",
+      "claim": "Review and CI-fix rounds may edit .proofkin/ files their pull request changes but not files changed only on the base or named in a log. Actual file-tool and staging refusals follow their threads with the file and rule, not a model's or reviewer's imitation. Credential and tool-configuration files stay refused even in the diff (#3975).",
+      "tests": [
+        "lib::agent::pull_rounds::a_review_edits_its_prs_proofkin_file_and_marks_real_refusals_on_their_threads",
+        "pull_reviews::a_ci_fix_may_edit_only_the_proofkin_file_in_its_pull_request_diff",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "PULL-ROUND-ONE-TIME-GRANT",
+      "area": "pull-requests",
+      "claim": "Only the plan's owner may grant additional .proofkin/ files via address-reviews, not a peer, link session or stand-in. The worker accepts grants only from its owner's own boss, for the next review round, not a new set of comments. The report and step output name the files. Neither off-limits files nor paths outside the repository's .proofkin/ can be granted (#3975).",
+      "tests": [
+        "pull_reviews::address_reviews_grants_only_the_next_round_a_normalized_proofkin_file",
+        "pull_reviews::a_worker_takes_plain_review_asks_but_not_grants_from_another_persons_boss",
+        "pull_reviews::a_granted_review_retry_does_not_pass_its_files_to_a_new_comment",
+        "lib::ui::plan_runs::review_grants_from_peers_link_sessions_or_the_stand_in_leave_the_pending_ask_alone",
+        "lib::agent::pull_rounds::an_owner_grant_allows_one_extra_proofkin_file_only_for_that_review_round",
+        "lib::agent::pull_rounds::a_round_grant_cannot_open_off_limits_files_or_leave_the_proofkin_folder"
+      ]
+    }
+  ]
+}

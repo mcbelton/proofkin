@@ -749,10 +749,20 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   change takes it without naming the file, but changing that file further still needs its
   own words to name it, as do putting it back as it was and resolving a merge conflict in it:
   earlier work that conflicts there fails the step before its model starts, saying to name
-  the file ([#2795](https://github.com/mcbelton/proofkin/issues/2795)). Other
-  tasks, such as a pull request step's review and CI-fix rounds, change nothing there, and a
-  credential file there stays refused even when named
+  the file ([#2795](https://github.com/mcbelton/proofkin/issues/2795)). Other tasks change
+  nothing there, except pull request rounds (below). Credentials and tool configuration
+  stay refused even when named
   ([What tasks may do](security-model.md#what-tasks-may-do)).
+- **A pull request's rounds change what its pull request changes**
+  ([#3975](https://github.com/mcbelton/proofkin/issues/3975)). A pull request step's review
+  round or CI fix may change the `.proofkin/` files its pull request already changes against
+  its base when the round starts. A review comment or a CI log never widens that list.
+  The owner can grant an extra file for one review round with `POST /api/pr/address-reviews`
+  and `{"pr":"7","allow":[".proofkin/plan-conventions.md"]}`. When the sandbox forces a
+  decline, the reply names the file and rule. The boss leaves the thread open for a person
+  instead of asking for a redo. You can also fix the file by hand and use
+  **Address review comments**
+  ([what a round may change](pull-request-steps.md#rounds-and-proofkin-files)).
 - **The plan check and the drafter know it.** The plan check refuses a model step that asks
   to change a path no task may change, with the reason its task would be given, with or
   without an extension (`.env`, `.git/hooks/pre-commit`), and passes one that names the

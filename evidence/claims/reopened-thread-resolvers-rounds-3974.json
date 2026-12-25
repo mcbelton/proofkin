@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-THREAD-RESOLVER-ROUNDS-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: a resolution by the account that posted the last marked reply, the step's or a boss that upheld a decline, may be Proofkin's, so a later comment is new. Any other account's resolution is a person's, so a later comment stays for a person, and a resolution with no account counts as the step's.",
+      "tests": [
+        "lib::pulls::reviews::only_a_resolution_by_an_account_proofkin_replied_with_leaves_a_later_comment_new"
+      ]
+    },
+    {
+      "id": "PR-REOPENED-THREAD-RESOLVER-SHARED-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: when another account resolves a thread after a later comment, neither the step nor the boss reopens it, no reply is posted, and the boss merges.",
+      "tests": [
+        "pull_reviews::a_thread_another_account_resolved_after_a_later_comment_stays_resolved_and_merges"
+      ]
+    },
+    {
+      "id": "PR-REOPENED-THREAD-RESOLVER-OWN-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: when the step's own account resolved a challenged decline's thread, the step reopens it, saying why once even when GitHub refuses the first tries, and its card says the same. Resolved again, the thread stays resolved (#3386).",
+      "tests": [
+        "pull_reviews::a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it"
+      ]
+    },
+    {
+      "id": "PR-REOPENED-THREAD-NOTICE-NEXT-ROUND-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: the step's notice on a thread it reopens answers nothing: a challenge to a thread a round resolved still goes to the next round as the thread's latest comment (#3386).",
+      "tests": [
+        "pull_reviews::a_reopened_threads_notice_leaves_its_challenge_to_the_next_round"
+      ]
+    },
+    {
+      "id": "PR-REOPENED-REDO-CARD-ROUNDS-USED-UP-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: when the boss's reply asks for a declined change to be redone and the review rounds are used up, the card says the boss asked for it to be redone, not that someone disputed a round's resolution.",
+      "tests": [
+        "pull_reviews::a_card_names_the_bosss_redo_of_a_decline_once_the_rounds_are_used_up"
+      ]
+    }
+  ]
+}

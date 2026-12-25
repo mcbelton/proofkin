@@ -1167,7 +1167,7 @@ switch (op) {
     break;
   case "ReviewThreads":
   case "ReopenedReviewThreads":
-    assert.ok(query.includes("id isResolved isOutdated path line"));
+    assert.ok(query.includes("id isResolved isOutdated path line resolvedBy { login }"));
     if (variables.id !== "PR_7") {
       assert.ok(other(Number(variables.id.replace("PR_", ""))), variables.id);
       data({ node: { reviewThreads: page([], 4) } });

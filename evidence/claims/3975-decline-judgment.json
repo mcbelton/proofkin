@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PULL-POLICY-DECLINES",
+      "area": "pull-requests",
+      "claim": "A worker's signed policy refusal waits for a person with the actual file, rule and available actions, even when the comment is on another file, the worker's claimed fix isn't on the branch or the boss's model says redo or uphold. An ambiguous refusal leaves the threads open. Older bosses get only ordinary declines for judgment, including on reconnect. A reviewer's imitation does not prevent a normal redo in the same batch (#3975).",
+      "tests": [
+        "lib::agent::connections::an_older_boss_gets_only_ordinary_declines_even_on_replay",
+        "pull_reviews::an_ambiguous_policy_refusal_leaves_the_threads_open_instead_of_guessing",
+        "pull_reviews::a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo",
+        "pull_reviews::a_reviewers_imitation_of_a_refusal_still_gets_a_redo_beside_a_real_refusal"
+      ]
+    }
+  ]
+}

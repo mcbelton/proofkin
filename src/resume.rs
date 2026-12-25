@@ -457,13 +457,13 @@ impl ContinuedPull {
             _ => return None,
         };
         receipt.pull.repository()?;
-        let (from, branch, commit, repo) = if let Some(work) = receipt.work {
-            (work.peer, work.branch, work.commit, work.repo)
+        let (from, branch, commit, repo, workers) = if let Some(work) = receipt.work {
+            (work.peer, work.branch, work.commit, work.repo, work.workers)
         } else {
             // Older receipts kept only the URL. Only the original signer could open it.
             let from = peer.as_ref()?;
             let ask = plan::pr_ask(plan, step, states, from).ok()?;
-            (from.clone(), ask.branch, ask.commit, None)
+            (from.clone(), ask.branch, ask.commit, None, Vec::new())
         };
         let signed = signed_work(plan, step, states, &branch, &commit)?;
         Some(Self {
@@ -473,6 +473,7 @@ impl ContinuedPull {
                 from,
                 why,
                 round: None,
+                workers,
             },
             repo,
             on_boss: false,
@@ -491,6 +492,7 @@ impl ContinuedPull {
         step: &Step,
         states: &BTreeMap<String, StepState>,
         from: &str,
+        from_id: Option<iroh::EndpointId>,
         pull: retry::PullRef,
         repo: Option<(String, String)>,
         asked: &PullRequestAsk,
@@ -541,6 +543,11 @@ impl ContinuedPull {
                 from: from.to_owned(),
                 why,
                 round: None,
+                workers: from_id
+                    .map_or_else(Vec::new, |id| asked.workers(id))
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
             },
             repo: Some(repo),
             on_boss: false,
@@ -2208,6 +2215,7 @@ mod tests {
                 from: "worker".into(),
                 why: "worker stopped".into(),
                 round: None,
+                workers: Vec::new(),
             },
             repo: Some(PullRepo {
                 host: "github.com".into(),
@@ -2298,6 +2306,11 @@ mod tests {
             url: "https://github.com/acme/app/pull/7".into(),
         };
         let linked = || Some(("github.com".to_owned(), "acme/app".to_owned()));
+        let ids =
+            BTreeMap::from(["worker", "w2"].map(|w| (w, iroh::SecretKey::generate().public())));
+        let followed = |by: &[&str]| -> Vec<String> {
+            by.iter().map(|worker| ids[worker].to_string()).collect()
+        };
         let moved = |from: &str,
                      repo: Option<(String, String)>,
                      asked: &PullRequestAsk,
@@ -2307,6 +2320,7 @@ mod tests {
                 ship,
                 &states,
                 from,
+                ids.get(from).copied(),
                 pull.clone(),
                 repo,
                 asked,
@@ -2320,6 +2334,7 @@ mod tests {
         let first = moved("worker", linked(), &opened, None).unwrap();
         assert_eq!(first.request.signed, record);
         assert_eq!(first.request.from, "worker");
+        assert_eq!(first.request.workers, followed(&["worker"]));
         // Its task on w2 took that pull request over, and w2 committed none of its work: the
         // takeover's work goes on with it.
         assert!(plan::pr_ask(&plan, ship, &states, "w2").is_err());
@@ -2328,6 +2343,8 @@ mod tests {
         let second = moved("w2", linked(), &taken, None).unwrap();
         assert_eq!(second.request.signed, record);
         assert_eq!(second.request.from, "w2");
+        // What each of them signed on it still counts where it goes next.
+        assert_eq!(second.request.workers, followed(&["w2", "worker"]));
         assert!(second.repository().is_ok());
         // Without the repository w2 links the step's folder to, the one known before holds.
         let known = moved("w2", None, &taken, Some(&first)).unwrap();
@@ -2386,6 +2403,7 @@ mod tests {
                 from: "worker".into(),
                 why: "worker stopped".into(),
                 round: None,
+                workers: Vec::new(),
             },
             repo: Some(PullRepo {
                 host: "github.com".into(),

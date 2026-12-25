@@ -28,7 +28,7 @@ use crate::github::{
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
-use crate::protocol::{Ci, OwnerMerge, Phase, Progress, ReadyPullRequest, Waiting};
+use crate::protocol::{Ci, DeclinedReview, OwnerMerge, Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
@@ -786,7 +786,7 @@ impl Revision {
 
 struct ReviewBatch {
     pull: PullRef,
-    declines: BTreeMap<String, String>,
+    declines: BTreeMap<String, DeclinedReview>,
     scope: String,
 }
 
@@ -1174,7 +1174,12 @@ impl Merges {
                     .reviewed_declines
                     .entry(pull_key(&batch.pull))
                     .or_default()
-                    .extend(batch.declines.clone());
+                    .extend(
+                        batch
+                            .declines
+                            .values()
+                            .map(|decline| (decline.thread_id.clone(), decline.comment_id.clone())),
+                    );
                 keep(ctx, &step.id, &pull.sent);
                 pull.checking = true;
                 let (agent, run, step, sent) = (
@@ -2140,7 +2145,7 @@ fn review_batch(
         .declined_reviews
         .iter()
         .filter(|decline| !seen.is_some_and(|seen| seen.contains_key(&decline.thread_id)))
-        .map(|decline| (decline.thread_id.clone(), decline.comment_id.clone()))
+        .map(|decline| (decline.thread_id.clone(), decline.clone()))
         .collect();
     if declines.is_empty() {
         return None;
@@ -2720,6 +2725,12 @@ async fn try_review(
         .as_deref()
         .context("the step didn't ask for a pull request")?;
     let (host, slug) = repository(agent, sent, task)?;
+    let worker = sent
+        .peer_id
+        .as_deref()
+        .context("no worker for this review")?
+        .parse::<iroh::EndpointId>()?;
+    let workers = ask.workers(worker);
     let pr = &batch.pull;
     ensure!(
         pr.in_repo(&host, &slug),
@@ -2747,8 +2758,10 @@ async fn try_review(
         result = async {
             let initial = read().await?;
             let snapshot = creds.decline_threads(&slug, &initial).await?;
-            let threads: Vec<_> = snapshot.replied.iter().filter(|thread| {
-                batch.declines.get(&thread.id).is_some_and(|id| thread.matches_decline(id))
+            let threads: Vec<_> = snapshot.replied.iter().filter_map(|thread| {
+                crate::signoff::Decline::confirmed(
+                    thread, batch.declines.get(&thread.id)?, &pr.url, &workers,
+                )
             }).collect();
             ensure!(!threads.is_empty(), "the declined threads changed before the boss could review them");
             creds.may_resolve(&slug).await?;
@@ -2767,7 +2780,7 @@ async fn try_review(
             let answers = verdict.answers?;
             let current = creds.decline_threads(&slug, &initial).await?;
             ensure!(
-                threads.iter().all(|thread| current.replied.contains(thread)),
+                threads.iter().all(|decline| current.replied.contains(decline.thread)),
                 "the declined threads changed while the boss was reviewing them"
             );
             ensure!(initial.same_revision(&read().await?),
@@ -2775,6 +2788,10 @@ async fn try_review(
             Ok::<_, anyhow::Error>((initial, current.unresolved == answers.len(), answers))
         } => result?,
     };
+    if answers.is_empty() {
+        // Every decline was refused by policy. The worker already says what it needs.
+        return Ok(String::new());
+    }
     let fresh = profile.reload()?;
     ensure!(
         fresh.config.delegate_signoffs,
@@ -4617,6 +4634,7 @@ pub(super) async fn watch_without_peer(
                 branch: git.branch.clone(),
                 commit: commit.to_owned(),
                 repo: Some(repo.clone()),
+                workers: pull.request.workers.clone(),
             },
         );
         match receipt {

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-THREAD-RESOLVER-3974",
+      "area": "pull-requests",
+      "claim": "Issue #3974: when the step's account resolves a review thread after a challenge to a decline the boss upheld, the boss's check before merging reopens it and holds the merge, as the step would. When the boss's own account resolved it, a later comment still reopens it, but neither the thread nor the card says the rounds' account did. Proofkin's notice that it reopened a thread counts only from an account that can write to the repository, and the card keeps its explanation, whoever comments after it, until another of Proofkin's replies answers the thread.",
+      "tests": [
+        "lib::pulls::reviews::a_comment_after_a_resolving_reply_is_new_by_its_marker_not_its_author",
+        "lib::pulls::reviews::a_reopened_threads_notice_stands_until_a_marked_reply_answers_it",
+        "pull_reviews::an_upheld_decline_the_steps_account_resolved_after_a_challenge_holds_the_boss_merge",
+        "pull_reviews::an_upheld_decline_the_boss_resolved_reopens_without_blaming_the_rounds_account"
+      ]
+    }
+  ]
+}

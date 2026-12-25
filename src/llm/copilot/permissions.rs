@@ -344,32 +344,40 @@ pub(crate) fn refusal(
             if paths.is_empty() {
                 return Some("write request without a path".into());
             }
-            paths.iter().find_map(|p| workspace.check_write(p))
+            // Every path, so that each refused one is recorded.
+            paths
+                .iter()
+                .filter_map(|p| workspace.check_write(p))
+                .fold(None, |first, reason| first.or(Some(reason)))
         }
         // Best effort only: a shell command can do anything the OS user can.
         Some(Shell) if access >= Access::Full => {
-            if req["possibleUrls"]
-                .as_array()
-                .is_some_and(|urls| !urls.is_empty())
-            {
-                return Some("shell commands may not access URLs".into());
-            }
             let text = strings(req, "fullCommandText");
-            if text.is_empty() {
-                return Some("shell request without a command".into());
+            let urls = req["possibleUrls"]
+                .as_array()
+                .is_some_and(|urls| !urls.is_empty());
+            let reason = if urls {
+                Some("shell commands may not access URLs".into())
+            } else if text.is_empty() {
+                Some("shell request without a command".into())
+            } else {
+                text.iter()
+                    .find_map(|t| workspace.check_command(t))
+                    .or_else(|| {
+                        [
+                            strings(req, "possiblePaths"),
+                            strings(req, "resolvedPaths"),
+                            strings(req, "resolvedWorkingDirectory"),
+                        ]
+                        .concat()
+                        .iter()
+                        .find_map(|p| workspace.check_shell_path(p))
+                    })
+            };
+            if reason.is_some() {
+                text.iter().for_each(|t| workspace.denied_command(t));
             }
-            text.iter()
-                .find_map(|t| workspace.check_command(t))
-                .or_else(|| {
-                    [
-                        strings(req, "possiblePaths"),
-                        strings(req, "resolvedPaths"),
-                        strings(req, "resolvedWorkingDirectory"),
-                    ]
-                    .concat()
-                    .iter()
-                    .find_map(|p| workspace.check_shell_path(p))
-                })
+            reason
         }
         Some(Write) => Some(format!("{access} access does not allow editing files")),
         Some(Shell) => Some(format!("{access} access does not allow shell commands")),
@@ -644,6 +652,7 @@ fn short(req: &Value) -> String {
 mod tests {
     use super::super::tests::{patch_args, workspace};
     use super::*;
+    use crate::llm::policy::WriteRefusals;
     use crate::mcp::ArgRule;
     use PermissionRequestKind::*;
     use serde_json::json;
@@ -817,6 +826,47 @@ mod tests {
         let home = std::env::temp_dir().to_string_lossy().into_owned();
         let outside = cmd(vec![home], json!([]));
         assert!(refusal(Access::Full, &ws, Some(&Shell), &outside).is_some());
+    }
+
+    /// #3975: a review round's record has every file a refused edit or command would have
+    /// written, not only the first, and none a command would only have read.
+    #[test]
+    fn a_refused_edit_or_command_records_every_file_it_would_have_written() {
+        let (_dir, ws) = workspace();
+        let (skill, secret) = (".proofkin/skills/x.md", ".proofkin/.env");
+        let recorded = |ask: &dyn Fn(&Workspace) -> Option<String>| {
+            let refusals = WriteRefusals::default();
+            assert!(ask(&ws.clone().recording(&refusals)).is_some());
+            let records = refusals.records().into_iter();
+            records.map(|refused| refused.file).collect::<Vec<_>>()
+        };
+        let patch = patch_args(&format!(
+            "*** Update File: {skill}\n@@\n-a\n+b\n*** Delete File: {secret}"
+        ));
+        assert_eq!(
+            recorded(&|ws| patch_refusal(Access::Full, ws, &patch)),
+            [skill, secret]
+        );
+        let write = json!({
+            "kind": "write",
+            "fileName": file(&ws, skill),
+            "fileEdits": [{ "after": { "path": file(&ws, secret), "content": "" } }],
+        });
+        assert_eq!(
+            recorded(&|ws| refusal(Access::Full, ws, Some(&Write), &write)),
+            [skill, secret]
+        );
+        for (command, files) in [
+            (format!("echo x > {secret}"), &[secret][..]),
+            (format!("cat {secret}"), &[]),
+        ] {
+            let shell = json!({ "kind": "shell", "fullCommandText": command });
+            assert_eq!(
+                recorded(&|ws| refusal(Access::Full, ws, Some(&Shell), &shell)),
+                files,
+                "{command}"
+            );
+        }
     }
 
     /// The variables of the environment the Copilot CLI runs with, as these tests have it: the

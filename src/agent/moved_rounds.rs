@@ -11,6 +11,7 @@ use iroh::EndpointId;
 
 use super::{Inner, PullAsks};
 use crate::llm::Provider;
+use crate::llm::policy::Workspace;
 use crate::pulls::{MovedRound, Opened};
 use crate::worktree::{Handover, Worktree};
 
@@ -148,7 +149,9 @@ impl Inner {
     /// the same threads. Without that, it goes on with what this peer's last try of the round
     /// on `head` kept when the machine stopped it, as its model timed out (#1677), applied the
     /// same way. None when nothing was handed on or kept for it, or it doesn't apply: the
-    /// round starts over, and its card says why.
+    /// round starts over, and its card says why. The work may hold only the `.proofkin/` files
+    /// this round may change now: those of its `pull_changes` and the owner's grants (`allow`,
+    /// see [`Inner::round_files`]), never one only the stopped round was granted.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn carry_round(
         &self,
@@ -160,6 +163,7 @@ impl Inner {
         head: &str,
         check: Option<&str>,
         threads: Vec<String>,
+        (pull_changes, allow): (&[String], &[String]),
     ) -> Option<Handed> {
         let asks = self.pull_asks(id, task_id)?;
         // Taken before this round begins, as that replaces the last try's round.
@@ -177,7 +181,12 @@ impl Inner {
             Some(_) => "its last try".to_owned(),
             None => format!("{from}'s round"),
         };
-        let applied = match wt.apply(&moved.patch).await {
+        let files = Workspace::new(&wt.path)
+            .map_err(anyhow::Error::from)
+            .and_then(|workspace| self.round_files(id, task_id, &workspace, pull_changes, allow))
+            .map(|(files, _)| files)
+            .unwrap_or_default();
+        let applied = match wt.apply_for_step(&moved.patch, &files).await {
             Ok(applied) => applied,
             Err(error) => {
                 let why = crate::redact::redact(&format!("{error:#}")).0;
