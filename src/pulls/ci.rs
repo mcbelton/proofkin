@@ -118,17 +118,15 @@ pub struct FailedCheck {
     pub(crate) build: Option<NonZeroU64>,
     /// How long CI took to run it, when GitHub says when it started and completed.
     pub(crate) millis: Option<u64>,
-    /// Without a job: the check run or commit status whose results GitHub keeps (#1892).
+    /// The check run or commit status whose results GitHub keeps (#1892, #3674).
     kept: Option<KeptCheck>,
 }
 
-/// A failed check of a CI app other than GitHub Actions (or an Actions check run without a
-/// job of the pull request's repository), of which a CI-fix round reads what GitHub keeps
-/// (#1892).
+/// What GitHub keeps of a failed check, including annotations even without a job log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeptCheck {
-    /// A check run, by its ID: GitHub keeps its output and annotations.
-    CheckRun(NonZeroU64),
+    /// Compare attempts by the exact name, not the redacted name shown on the card.
+    CheckRun { id: NonZeroU64, name_hash: String },
     /// A commit status, as the rollup gave it.
     Status {
         state: String,
@@ -138,8 +136,8 @@ enum KeptCheck {
 }
 
 impl KeptCheck {
-    /// Failed check run or status `check` of the rollup, when it has no job to read.
-    fn of(check: &Value) -> Option<Self> {
+    /// The Actions job ID also identifies the check run if the rollup omits its ID.
+    fn of(check: &Value, job: Option<NonZeroU64>) -> Option<Self> {
         if check["state"].is_string() {
             let text = |field: &str| check[field].as_str().unwrap_or_default().trim().to_owned();
             return Some(Self::Status {
@@ -148,10 +146,14 @@ impl KeptCheck {
                 target: text("targetUrl"),
             });
         }
-        check["databaseId"]
+        let id = check["databaseId"]
             .as_u64()
             .and_then(NonZeroU64::new)
-            .map(Self::CheckRun)
+            .or(job)?;
+        Some(Self::CheckRun {
+            id,
+            name_hash: crate::evidence::sha256_hex(check["name"].as_str()?.as_bytes()),
+        })
     }
 }
 
@@ -259,7 +261,7 @@ pub(super) async fn failed_checks(
             job,
             build: None,
             millis: run_millis(&check),
-            kept: job.is_none().then(|| KeptCheck::of(&check)).flatten(),
+            kept: KeptCheck::of(&check, job.map(|(_, id)| id)),
         };
         match (required, job.is_some()) {
             (true, true) => with_log.push(failed),
@@ -612,7 +614,8 @@ pub(crate) async fn lead_checks(
     let failed = match failed_check(repo, creds.clone(), number, head, &[]).await? {
         Some(failed) => {
             let log = match failed.log(repo, creds, None).await {
-                Ok(log) => format!("{}:\n{}", log.holds, log.text),
+                Ok(Some(log)) => format!("{}:\n{}", log.holds, log.text),
+                Ok(None) => return Ok((found.checks, None)),
                 Err(e) => format!("(no log: {e:#})"),
             };
             Some((failed.name, log))
@@ -784,16 +787,20 @@ pub(crate) fn log_retry_wait() -> Duration {
         .map_or(LOG_RETRY_WAIT, Duration::from_millis)
 }
 
-/// Signs, in the first error GitHub Actions marked in a failed job's log, that the job failed
-/// for GitHub's reasons: a GitHub server error, a runner that lost contact or shut down, or an
-/// action or tool download that failed.
-const GITHUB_FAILURES: [&str; 10] = [
+/// What GitHub says of a job that ran past its `timeout-minutes`. A slow runner can cause it,
+/// but so can a test that hangs, so it counts as GitHub's failure only until the job's re-run
+/// ([`timed_out`]).
+const TIMED_OUT: &str = "exceeded the maximum execution time";
+
+/// Signs in the first marked error, or a check annotation when the job has no log.
+const GITHUB_FAILURES: &[&str] = &[
     "server error",
     "bad gateway",
     "service unavailable",
     "gateway timeout",
     "lost communication with the server",
     "received a shutdown signal",
+    TIMED_OUT,
     "not acquired by runner",
     "failed to download",
     "unable to download",
@@ -804,12 +811,28 @@ const GITHUB_FAILURES: [&str; 10] = [
 /// first error GitHub Actions marked in it (`##[error]`), when that is one of
 /// [`GITHUB_FAILURES`] or an HTTP 5xx status. A failed build or test step's first marked error
 /// is its exit code, so its output (even one naming a server error) doesn't count.
-pub(crate) fn github_failure(log: &str) -> Option<String> {
-    let error = log
-        .lines()
-        .find_map(|line| line.split_once("##[error]"))?
-        .1
-        .trim();
+fn github_failure(log: &str) -> Option<String> {
+    github_reason(first_marked_error(log)?)
+}
+
+fn first_marked_error(log: &str) -> Option<&str> {
+    let (_, error) = log.lines().find_map(|line| line.split_once("##[error]"))?;
+    Some(error.trim())
+}
+
+/// Whether `error` says the job ran past its time limit. Ask it of the whole message, since
+/// [`github_reason`] cuts a long one, which can name the runner before the limit.
+fn timed_out(error: &str) -> bool {
+    error.to_ascii_lowercase().contains(TIMED_OUT)
+}
+
+/// [`github_failure`], where `rerun` says the job is a re-run: one that timed out isn't
+/// GitHub's failure then.
+fn github_failure_of(log: &str, rerun: bool) -> Option<String> {
+    github_failure(log).filter(|_| !(rerun && first_marked_error(log).is_some_and(timed_out)))
+}
+
+fn github_reason(error: &str) -> Option<String> {
     let lower = error.to_ascii_lowercase();
     let server_status = ["http", "status code", "response"]
         .iter()
@@ -873,6 +896,8 @@ pub struct CiLog {
     pub(crate) holds: String,
     /// Says which source was read, e.g. "read the failed job's log on the 2nd try".
     pub(crate) source: String,
+    /// The first marked error in the full log, or a check annotation if there was no log.
+    pub(crate) github_failure: Option<String>,
     /// The whole log, redacted as `text` is, which the round saves for its model to search
     /// ([`save_logs`]); none when the job's log wasn't available.
     whole: Option<String>,
@@ -933,6 +958,7 @@ impl CiLog {
             text,
             holds,
             source,
+            github_failure: github_failure(&log),
             whole: Some(log),
             report: None,
             artifacts: artifacts::Artifacts::default(),
@@ -952,12 +978,35 @@ impl CiLog {
             holds: "The job's log wasn't available; the failed tests of CI's evidence report"
                 .to_owned(),
             source: "used the evidence report: the job's log wasn't available".to_owned(),
+            github_failure: None,
             whole: None,
             report: Some(report),
             artifacts: artifacts::Artifacts::default(),
             kept: None,
             claims: None,
         }
+    }
+
+    fn from_annotation(why: String) -> Self {
+        Self {
+            text: why.clone(),
+            holds: "The check run's annotation (no job log)".to_owned(),
+            source: "read the check run's annotation".to_owned(),
+            github_failure: Some(why),
+            whole: None,
+            report: None,
+            artifacts: artifacts::Artifacts::default(),
+            kept: None,
+            claims: None,
+        }
+    }
+
+    /// This log, read of a job that is a re-run if `rerun` (see [`github_failure_of`]).
+    fn of_attempt(mut self, rerun: bool) -> Self {
+        if let Some(log) = &self.whole {
+            self.github_failure = github_failure_of(log, rerun);
+        }
+        self
     }
 
     fn failure_log(&self) -> &str {
@@ -990,6 +1039,7 @@ impl CiLog {
             text,
             holds,
             source: source.to_owned(),
+            github_failure: None,
             whole: Some(log),
             report: None,
             artifacts: artifacts::Artifacts::default(),
@@ -1201,29 +1251,57 @@ async fn gh_output(
         .with_context(|| format!("running gh for {what}"))
 }
 
-/// The status of workflow run `run` of repository `target` (`host/owner/name`), as GitHub
-/// Actions says it (`completed`, `in_progress`, `queued`, `waiting`…), read with `creds`; none
-/// when GitHub didn't say.
-async fn run_status(creds: &GithubCredentials, target: &str, run: &str) -> Option<String> {
-    let args = ["run", "view", run, "--repo", target, "--json", "status"];
+#[derive(Deserialize)]
+struct RunStatus {
+    status: String,
+    attempt: u64,
+    #[serde(default)]
+    jobs: Vec<Value>,
+}
+
+/// Only fetch the job list to check for a passing re-run, not on every poll of attempt one.
+async fn run_status(
+    creds: &GithubCredentials,
+    target: &str,
+    run: &str,
+    with_jobs: bool,
+) -> Option<RunStatus> {
+    let fields = if with_jobs {
+        "status,attempt,jobs"
+    } else {
+        "status,attempt"
+    };
+    let args = ["run", "view", run, "--repo", target, "--json", fields];
     let out = gh_output(creds, &args, "the failed job's run status request")
         .await
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let answer: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let status = answer["status"]
-        .as_str()
-        .filter(|status| !status.is_empty())?;
-    Some(status.to_owned())
+    let view: RunStatus = serde_json::from_slice(&out.stdout).ok()?;
+    (!view.status.is_empty()).then_some(view)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum JobLog {
+    Read(String),
+    Missing,
+    Unavailable,
+}
+
+fn missing_log(out: &std::process::Output) -> bool {
+    let error = String::from_utf8_lossy(&out.stderr);
+    !out.status.success()
+        && (error.contains("HTTP 404")
+            || error.contains("HTTP 410")
+            || error.contains("BlobNotFound")
+            || String::from_utf8_lossy(&out.stdout).contains("BlobNotFound"))
 }
 
 /// The whole log of job `job` of `slug`, read with `creds`
 /// (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs`), which GitHub gives as soon as the
-/// job ended, even while its run goes on (#2968), redacted ([`own_log_text`]); none when GitHub
-/// doesn't give it yet, or gives it empty.
-async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> Option<String> {
+/// job ended, even while its run goes on (#2968), redacted ([`own_log_text`]).
+async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> JobLog {
     let endpoint = format!("repos/{slug}/actions/jobs/{job}/logs");
     own_job_log_with(&RAW_API, &creds.host, &endpoint, |args| async move {
         gh_output(creds, &args, "the failed job's own log request").await
@@ -1236,16 +1314,18 @@ async fn own_job_log_with<'a, Fut>(
     host: &'a str,
     endpoint: &'a str,
     run: impl FnMut(Vec<&'a str>) -> Fut,
-) -> Option<String>
+) -> JobLog
 where
     Fut: Future<Output = Result<std::process::Output>>,
 {
     let args = ["api", endpoint, "--hostname", host];
-    let out = api.read(&args, run).await.ok()?;
-    out.status
-        .success()
-        .then(|| own_log_text(&out.stdout))
-        .flatten()
+    match api.read(&args, run).await {
+        Ok(out) if out.status.success() => {
+            own_log_text(&out.stdout).map_or(JobLog::Missing, JobLog::Read)
+        }
+        Ok(out) if missing_log(&out) => JobLog::Missing,
+        _ => JobLog::Unavailable,
+    }
 }
 
 /// A job's own log as GitHub gave it (`stdout`), redacted before anything reads it, such as the
@@ -1328,8 +1408,20 @@ fn evidence_failed_tests(report: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// At most this many of a check run's annotations are read: GitHub lists up to 100 at once.
+/// GitHub lists up to 100 annotations per page.
 const ANNOTATIONS: usize = 100;
+
+async fn check_annotations(api: &GhApi, path: &str, page: usize) -> Result<Vec<Value>> {
+    let listing = format!("{path}/annotations?per_page={ANNOTATIONS}&page={page}");
+    let answer = retry_transient(Repeat::Safe, || api.rest("GET", &listing, None))
+        .await
+        .context("reading the failed check run's annotations")?;
+    match answer {
+        Value::Array(annotations) => Ok(annotations),
+        Value::Null => Ok(Vec::new()),
+        _ => bail!("GitHub didn't list the failed check run's annotations"),
+    }
+}
 
 /// `value` as text, trimmed, unless it is empty or isn't text.
 fn text_of(value: &Value) -> Option<&str> {
@@ -1480,27 +1572,46 @@ impl FailedCheck {
     /// the job's own log as soon as there is one, whatever failed, and counts its looks at a run
     /// that goes on as tries. Once the run has completed, it reads the failed steps' log, tried
     /// again on a refused or empty answer ([`LOG_TRIES`] times over 10 minutes), else the job's
-    /// own log read before (#1096).
+    /// own log read before (#1096). None if a later attempt passed while we waited (#3674).
+    ///
+    /// A re-run that ran past its time limit again is read as a failure of the code. Without a
+    /// log or a failed test to show for it, the round gets its check run's annotation.
     pub(crate) async fn log(
         &self,
         repo: &Repo,
         creds: &GithubCredentials,
         report: Option<&(dyn for<'n> Fn(&'n str) + Sync)>,
-    ) -> Result<CiLog> {
-        let Some((run, job)) = self.job else {
-            return self.kept_log(repo, creds).await;
+    ) -> Result<Option<CiLog>> {
+        let Some((run, job_id)) = self.job else {
+            return self.kept_log(repo, creds).await.map(Some);
         };
         let target = format!("{}/{}", repo.host, repo.slug);
-        let (run, job) = (run.to_string(), job.to_string());
+        let (run, job) = (run.to_string(), job_id.to_string());
         let wait = log_retry_wait();
         let api = GhApi::new(creds.clone());
+        let passed = async || {
+            let Some(KeptCheck::CheckRun { name_hash, .. }) = &self.kept else {
+                return false;
+            };
+            report.is_some()
+                && run_status(creds, &target, &run, true)
+                    .await
+                    .is_some_and(|view| {
+                        view.attempt > 1
+                            && waiting::passed_since(&view.jobs, name_hash, job_id.get())
+                    })
+        };
         // The job's own log, read while its run went on, and when the round stops waiting for
         // the run, with the workflow's timeout.
         let mut own: Option<String> = None;
+        let mut annotation = None;
         let mut until: Option<(tokio::time::Instant, Duration)> = None;
         let mut said = String::new();
         let mut gave_up = None;
         let mut completed = false;
+        // Whether the failed job is a re-run, by the run's attempt on the first look: someone
+        // may re-run the run while the round waits, which leaves this job's attempt as it was.
+        let mut is_rerun: Option<bool> = None;
         // The tries in a row for the failed steps' log, or for the run's status, which count
         // toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and starts them
         // again, so GitHub's refusals now and then over a long wait don't end it.
@@ -1511,22 +1622,38 @@ impl FailedCheck {
             if attempt > 1 {
                 tokio::time::sleep(wait).await;
             }
-            let Some(status) = run_status(creds, &target, &run).await else {
+            let Some(view) = run_status(creds, &target, &run, false).await else {
                 completed = false;
                 tries += 1;
                 continue;
             };
-            completed = status == "completed";
+            let first = view.attempt == 1;
+            let rerun = *is_rerun.get_or_insert(!first);
+            if !first {
+                annotation = None;
+                if passed().await {
+                    return Ok(None);
+                }
+            }
+            completed = view.status == "completed";
             if !completed {
-                if own.is_none() {
-                    own = own_job_log(creds, &repo.slug, &job).await;
+                if own.is_none() && annotation.is_none() {
+                    match own_job_log(creds, &repo.slug, &job).await {
+                        JobLog::Read(log) => own = Some(log),
+                        JobLog::Missing if first && report.is_some() => {
+                            annotation = self
+                                .github_annotation(&api, &repo.slug, github_reason)
+                                .await;
+                        }
+                        _ => {}
+                    }
                 }
                 // A look, not a round (a lead's), takes the job's own log as it is, and counts
                 // its looks at a run that goes on.
                 let Some(report) = report else {
                     if let Some(log) = &own {
                         let read = CiLog::read(log, "the failed job's own log", attempt);
-                        return Ok(self.with_claims(read, creds, &target, &run).await);
+                        return Ok(Some(self.with_claims(read, creds, &target, &run).await));
                     }
                     tries += 1;
                     continue;
@@ -1540,11 +1667,20 @@ impl FailedCheck {
                     }
                 };
                 let past = tokio::time::Instant::now() >= deadline;
-                match waiting::while_running(&self.name, &status, own.as_deref(), past, timeout) {
+                match waiting::while_running(
+                    &self.name,
+                    &view.status,
+                    own.as_deref(),
+                    annotation.as_deref(),
+                    rerun,
+                    past,
+                    timeout,
+                ) {
                     waiting::WhileRunning::ReadNow => {
                         let log = own.as_deref().unwrap_or_default();
-                        let read = CiLog::read(log, "the failed job's own log", attempt);
-                        return Ok(self.with_claims(read, creds, &target, &run).await);
+                        let read =
+                            CiLog::read(log, "the failed job's own log", attempt).of_attempt(rerun);
+                        return Ok(Some(self.with_claims(read, creds, &target, &run).await));
                     }
                     waiting::WhileRunning::Wait(note) => {
                         tries = 0;
@@ -1556,12 +1692,18 @@ impl FailedCheck {
                     }
                     waiting::WhileRunning::GiveUp { why, github } => {
                         if github {
+                            if passed().await {
+                                return Ok(None);
+                            }
                             bail!("{why}");
                         }
                         gave_up = Some(why);
                         break;
                     }
                 }
+            }
+            if let Some(why) = annotation {
+                return Ok(Some(CiLog::from_annotation(why)));
             }
             tries += 1;
             let args = [
@@ -1576,22 +1718,49 @@ impl FailedCheck {
             let Ok(out) = gh_output(creds, &args, "the failed job log request").await else {
                 continue;
             };
-            if !out.status.success() || out.stdout.is_empty() {
+            if !out.status.success() || out.stdout.trim_ascii().is_empty() {
+                // `gh run view --log-failed` can hide a missing log behind an empty
+                // answer. In that case confirm the log is missing at the job's own endpoint.
+                if first
+                    && report.is_some()
+                    && own.is_none()
+                    && (missing_log(&out)
+                        || own_job_log(creds, &repo.slug, &job).await == JobLog::Missing)
+                    && let Some(why) = self
+                        .github_annotation(&api, &repo.slug, github_reason)
+                        .await
+                {
+                    return Ok(Some(CiLog::from_annotation(why)));
+                }
                 continue;
             }
             let read = CiLog::read(
                 &String::from_utf8_lossy(&out.stdout),
                 "the failed job's log",
                 attempt,
-            );
-            return Ok(self.with_claims(read, creds, &target, &run).await);
+            )
+            .of_attempt(rerun);
+            return Ok(Some(self.with_claims(read, creds, &target, &run).await));
+        }
+        // The last log request can itself outlast a re-run. There is no next poll then.
+        if passed().await {
+            return Ok(None);
         }
         if completed && let Some(log) = own {
             let read = CiLog::read(&log, "the failed job's own log", attempt);
-            return Ok(self.with_claims(read, creds, &target, &run).await);
+            return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         if let Some(text) = self.evidence_report(creds, &target, &run).await {
-            return Ok(CiLog::from_report(&text));
+            return Ok(Some(CiLog::from_report(&text)));
+        }
+        if is_rerun == Some(true) && report.is_some() {
+            let timeout = |message: &str| github_reason(message).filter(|_| timed_out(message));
+            if let Some(why) = self.github_annotation(&api, &repo.slug, timeout).await {
+                return Ok(Some(CiLog {
+                    github_failure: None,
+                    ..CiLog::from_annotation(why)
+                }));
+            }
         }
         if let Some(why) = gave_up {
             bail!("{why}, and the run's evidence report named no failed tests");
@@ -1607,6 +1776,32 @@ impl FailedCheck {
              10 minutes, so it didn't provide its log, and the run's evidence report named no \
              failed tests"
         );
+    }
+
+    /// What `reason` gives for the first of the check run's annotations it takes. An
+    /// unavailable annotation list is no reason to stop trying for the job's log.
+    async fn github_annotation(
+        &self,
+        api: &GhApi,
+        slug: &str,
+        reason: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let Some(KeptCheck::CheckRun { id, .. }) = &self.kept else {
+            return None;
+        };
+        let path = format!("repos/{slug}/check-runs/{id}");
+        let mut page = 1;
+        loop {
+            let annotations = check_annotations(api, &path, page).await.ok()?;
+            let found = annotations.iter().find_map(|annotation| {
+                let message = text_of(&annotation["message"])?;
+                reason(&excerpt::redacted_log(message))
+            });
+            if found.is_some() || annotations.len() < ANNOTATIONS {
+                return found;
+            }
+            page += 1;
+        }
     }
 
     /// `read`, the failed job's log of run `run` of repository `target`, with what CI's claims
@@ -1631,7 +1826,7 @@ impl FailedCheck {
     /// them. It never fetches the check's details URL or the status's target URL.
     async fn kept_log(&self, repo: &Repo, creds: &GithubCredentials) -> Result<CiLog> {
         match self.kept.as_ref() {
-            Some(KeptCheck::CheckRun(id)) => {
+            Some(KeptCheck::CheckRun { id, .. }) => {
                 let api = GhApi::new(creds.clone());
                 let path = format!("repos/{}/check-runs/{id}", repo.slug);
                 let run = retry_transient(Repeat::Safe, || api.rest("GET", &path, None))
@@ -1640,15 +1835,7 @@ impl FailedCheck {
                 let annotations = if run["output"]["annotations_count"].as_u64() == Some(0) {
                     Vec::new()
                 } else {
-                    let listing = format!("{path}/annotations?per_page={ANNOTATIONS}");
-                    let answer = retry_transient(Repeat::Safe, || api.rest("GET", &listing, None))
-                        .await
-                        .context("reading the failed check run's annotations")?;
-                    match answer {
-                        Value::Array(annotations) => annotations,
-                        Value::Null => Vec::new(),
-                        _ => bail!("GitHub didn't list the failed check run's annotations"),
-                    }
+                    check_annotations(&api, &path, 1).await?
                 };
                 let (data, failure) = check_run_data(&run, &annotations);
                 Ok(CiLog::read_kept(&data, false, failure))
@@ -1680,7 +1867,9 @@ impl FailedCheck {
     /// The failed job's own log, tried once: a head no CI fix is left for doesn't wait for it.
     async fn own_log(&self, repo: &Repo, creds: &GithubCredentials) -> Option<CiLog> {
         let (_, job) = self.job?;
-        let log = own_job_log(creds, &repo.slug, &job.to_string()).await?;
+        let JobLog::Read(log) = own_job_log(creds, &repo.slug, &job.to_string()).await else {
+            return None;
+        };
         Some(CiLog::read(&log, "the failed job's own log", 1))
     }
 
@@ -2611,9 +2800,20 @@ mod tests {
             gh_answer(0, OWN_LOG, "")
         })
         .await;
-        assert_eq!(log.as_deref(), Some(PLAIN_LOG));
+        let JobLog::Read(log) = log else {
+            panic!("expected the colored job log");
+        };
+        assert_eq!(log, PLAIN_LOG);
         assert_eq!(
-            waiting::while_running("test", "in_progress", log.as_deref(), false, Duration::ZERO),
+            waiting::while_running(
+                "test",
+                "in_progress",
+                Some(&log),
+                None,
+                false,
+                false,
+                Duration::ZERO
+            ),
             waiting::WhileRunning::ReadNow
         );
     }
@@ -2634,7 +2834,7 @@ mod tests {
                 gh_answer(0, OWN_LOG, "")
             })
             .await;
-            assert_eq!(log.as_deref(), Some(PLAIN_LOG));
+            assert_eq!(log, JobLog::Read(PLAIN_LOG.to_owned()));
         }
         assert_eq!(calls, [true, false, false]);
     }
@@ -2643,22 +2843,29 @@ mod tests {
     async fn a_missing_job_log_does_not_retry_or_disable_the_flag() {
         let api = RawApi::default();
         let mut calls = Vec::new();
-        const ERRORS: [(&str, &str); 4] = [
-            ("", "gh: Not Found (HTTP 404)"),
-            ("", "unknown flag: --other"),
+        const ERRORS: [(&str, &str, JobLog); 6] = [
+            ("", "gh: Not Found (HTTP 404)", JobLog::Missing),
+            ("", "gh: Gone (HTTP 410)", JobLog::Missing),
+            ("BlobNotFound", "", JobLog::Missing),
+            ("", "unknown flag: --other", JobLog::Unavailable),
             (
                 "",
                 "gh: Forbidden (HTTP 403)\nunknown flag: --allow-escape-sequences",
+                JobLog::Unavailable,
             ),
-            ("not a log", "unknown flag: --allow-escape-sequences"),
+            (
+                "not a log",
+                "unknown flag: --allow-escape-sequences",
+                JobLog::Unavailable,
+            ),
         ];
-        for (body, error) in ERRORS {
+        for (body, error, expected) in ERRORS {
             let log = own_job_log_with(&api, "github.com", JOB_LOG, |args| {
                 calls.push(args.contains(&ESCAPES));
                 gh_answer(1, body, error)
             })
             .await;
-            assert_eq!(log, None);
+            assert_eq!(log, expected);
         }
         assert_eq!(calls, [true; ERRORS.len()]);
     }
@@ -2911,6 +3118,10 @@ mod tests {
             (
                 line("##[error]The hosted runner lost communication with the server."),
                 "The hosted runner lost communication with the server.",
+            ),
+            (
+                line("##[error]The job exceeded the maximum execution time of 30 minutes."),
+                "The job exceeded the maximum execution time of 30 minutes.",
             ),
             (
                 line("##[error]Failed to download action `actions/checkout@v4`."),

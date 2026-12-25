@@ -774,7 +774,10 @@ ship after ok pr @alice:shop
   why. The progress note and comment say which source it read, e.g. "read the failed job's
   log on the 2nd try" or "used the evidence report: the job's log wasn't available". While it
   waits, the step's progress says what for: the failed job's log, or the run's other jobs to
-  finish before it re-runs a job that failed for GitHub's reasons.
+  finish before it re-runs a job that failed for GitHub's reasons. If someone re-runs the
+  same check and it passes, the step stops waiting for the old job's log without spending
+  a CI fix. This applies both while other jobs are running and during log retries after the
+  run completes ([#3674](https://github.com/mcbelton/proofkin/issues/3674)).
   On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
   way: the logs of its failed tasks, which get the same excerpt and saved log, but no
   artifacts; the model has no `az` and no Azure DevOps credentials
@@ -782,8 +785,12 @@ ship after ok pr @alice:shop
   No change fixes a failure of GitHub's, so before the model sees the log, the step checks
   whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
   marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
-  Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
-  download that failed. A failed build or test step's marked error is its exit code, so such a
+  Server Error"), a runner that lost contact with GitHub or shut down, a job that exceeded
+  its maximum execution time, or an action or tool download that failed. When the job's log
+  is missing (for example, a 404), the step looks for the same signs in its check run's
+  annotations and quotes the matching message on the card. Without a match it keeps trying
+  for the log.
+  A failed build or test step's marked error is its exit code, so such a
   failure goes to the model at once, even if its output names a server error. For GitHub's
   reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
   the run goes on, then re-runs the run's failed jobs once instead (GitHub's "re-run failed
@@ -793,7 +800,11 @@ ship after ok pr @alice:shop
   any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
   once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
   re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
-  say the re-run was tried. A CI fix that waited for a free slot reads the head's checks again
+  say the re-run was tried. A job that exceeded its maximum execution time counts as GitHub's
+  failure only the first time, since a test that hangs times out too: when the re-run times out
+  again, the CI fix gets its log without waiting for the rest of the run. If GitHub has no log
+  of it and the evidence report names no failed test, the model gets the check run's annotation.
+  A CI fix that waited for a free slot reads the head's checks again
   once it has one, by the latest attempt of each check run, and fixes the checks failing then.
   It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
   ([the checks failing once it has its slot](ci-fix-logs.md#the-checks-failing-once-it-has-its-slot)).

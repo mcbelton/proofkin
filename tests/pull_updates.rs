@@ -920,8 +920,8 @@ if "%~1"=="api" if "%~2"=="--hostname" if "%ENDPOINT:~0,23%"=="repos/acme/app/co
   exit /b 0
 )
 if "%~1"=="run" if "%~2"=="view" (
-  if "%~6"=="--json" if "%~7"=="status" (
-    echo {"status":"completed"}
+  if "%~6"=="--json" if "%~7"=="status,attempt" (
+    echo {"status":"completed","attempt":1}
     exit /b 0
   )
   if "%~7"=="--log-failed" (
@@ -1005,8 +1005,8 @@ case "$1" in
   auth) if [ "$4" = boss-gh ]; then echo boss-token; else echo fake-token; fi; exit 0 ;;
   run)
     [ "$2" = view ] || exit 1
-    if [ "$6" = --json ] && [ "$7" = status ]; then
-      echo '{"status":"completed"}'
+    if [ "$6" = --json ] && [ "$7" = status,attempt ]; then
+      echo '{"status":"completed","attempt":1}'
     elif [ "$7" = --log-failed ]; then
       echo 'fake CI failure'
     else
