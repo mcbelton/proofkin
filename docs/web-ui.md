@@ -967,9 +967,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   task if you check it; **Keep nothing** drops it all. Until then this agent keeps none of it.
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
-  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. If a slot was
-  skipped because the previous run was still going, the card shows both. Times are in
-  the agent's zone, named beside the times if yours differs. The dialog checks the plan
+  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. A running
+  schedule's card shows the start time and **Show in Tasks**, which opens that
+  schedule's own plan in Tasks, also after Run now or after the boss restarts and recovers
+  the run. It expands a collapsed group and focuses the plan's card; if the filters or the
+  find hide it, the usual **Clear** prompt appears. The link comes only from the plan the
+  schedule launched or recovered, never from its name or plan text, so without a known
+  active plan there is no button, and a replacement schedule with the same name never links
+  to the old plan. If live updates are paused and the plan hasn't appeared yet, resume
+  them to see it. A skipped slot stays visible beside the running plan. When the run ends,
+  the card replaces **Show in Tasks** with the verdict and **Open run**, which opens that
+  run's saved evidence. Times are in the agent's zone, named beside the times if yours
+  differs. The dialog checks the plan
   before saving it. See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
   While the card is in view or **Get started** is open, the list refreshes when a run
   starts, retries or finishes. Only one read runs at a time. All changes announced during

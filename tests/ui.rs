@@ -6949,6 +6949,132 @@ async fn schedule_add_checks_the_saved_profile_when_the_running_agent_is_older()
     assert!(saved.get("nightly").unwrap().created_unix >= answered);
 }
 
+#[tokio::test]
+async fn identical_schedules_link_only_to_their_own_live_plans_on_a_tick_and_run_now() {
+    use proofkin::schedule::{Schedule, ScheduleStore};
+
+    let rig = PauseRig::new(&["check"]).await;
+    let boss = rig.boss().await;
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let path = profile.schedules_path();
+    let schedule = |name| Schedule::new(name, "every 1h", "check @worker check", "test").unwrap();
+    let mut due = schedule("automatic");
+    due.created_unix -= 3600;
+    ScheduleStore::update(&path, |store| {
+        store.add(due);
+        store.add(schedule("manual"));
+        Ok(())
+    })
+    .unwrap();
+    rig.until_started("check", 1).await;
+    let automatic = rig.kept().pop().unwrap();
+    assert_eq!(automatic["schedule"]["name"], "automatic");
+    let ran = boss.call("POST", "/api/schedules/manual/run").await;
+    assert_eq!(ran.status, 200, "{}", ran.body);
+    let manual = rig
+        .kept()
+        .into_iter()
+        .find(|run| run["schedule"]["name"] == "manual")
+        .unwrap();
+    assert_ne!(automatic["plan"], manual["plan"]);
+    let steps = boss.steps().await;
+    let listed = ran.json();
+    for run in [&automatic, &manual] {
+        let row = listed["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == run["schedule"]["name"])
+            .unwrap();
+        assert_eq!(row["running"], true);
+        assert_eq!(row["live_plan_id"], run["plan"], "{row}");
+        assert!(steps.iter().any(|t| t["plan"] == run["plan"]));
+        assert!(row["last_run_id"].is_null());
+    }
+
+    // The old automatic plan is still live. Neither a replacement nor a running
+    // schedule without its reservation can identify a plan by name, text or time.
+    ScheduleStore::update(&path, |store| {
+        let mut replacement = schedule("automatic");
+        replacement.created_unix = store.get("automatic").unwrap().created_unix;
+        replacement.set_enabled(false);
+        store.add(replacement);
+        store.get_mut("manual").unwrap().active_run_id = None;
+        Ok(())
+    })
+    .unwrap();
+    let listed = boss.call("GET", "/api/schedules").await.json();
+    let rows = listed["schedules"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["running"], row["name"] == "manual", "{row}");
+        assert_eq!(row.get("live_plan_id"), Some(&Value::Null), "{row}");
+    }
+    // Even while the old plan runs, the replacement's Run now has its own link.
+    let ran = boss.call("POST", "/api/schedules/automatic/run").await;
+    assert_eq!(ran.status, 200, "{}", ran.body);
+    let listed = ran.json();
+    let replacement = listed["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "automatic")
+        .unwrap();
+    let plan = replacement["live_plan_id"].as_u64().unwrap();
+    assert_ne!(automatic["plan"], plan);
+    assert_ne!(manual["plan"], plan);
+    assert!(boss.steps().await.iter().any(|t| t["plan"] == plan));
+    rig.open("check", 3);
+    boss.until("all three plans end", |steps| {
+        steps.len() == 3 && steps.iter().all(|t| t["status"] == "done")
+    })
+    .await;
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_checkpoint_before_the_first_task_save_restores_the_linked_card() {
+    use proofkin::schedule::{Schedule, ScheduleLink, ScheduleStore};
+
+    let rig = PauseRig::new(&["check"]).await;
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let mut schedule = Schedule::new("daily", "every 1h", "check @worker check", "test").unwrap();
+    let started = schedule.created_unix;
+    schedule.last_run_unix = Some(started);
+    schedule.active_run_id = Some("run-daily".into());
+    schedule.last_result = Some("running".into());
+    let checkpoint = json!({
+        "plan": 41, "run_id": "run-daily", "started": started, "text": schedule.plan,
+        "via": "Schedule", "schedule": ScheduleLink::of(&schedule), "steps": { "check": 42 }
+    });
+    ScheduleStore::update(&profile.schedules_path(), |store| {
+        store.add(schedule);
+        Ok(())
+    })
+    .unwrap();
+    let dir = profile.runs_in_progress_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("41.json"), checkpoint.to_string()).unwrap();
+    assert!(!profile.tasks_path().exists());
+
+    let boss = rig.boss().await;
+    let listed = boss.call("GET", "/api/schedules").await.json();
+    let row = &listed["schedules"][0];
+    assert_eq!(row["live_plan_id"], 41);
+    assert_eq!(row["last_run_unix"], started);
+    let steps = boss.steps().await;
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["plan"], row["live_plan_id"]);
+    assert_eq!(steps[0]["id"], 42);
+    assert_eq!(steps[0]["via"], "Schedule");
+    rig.open("check", 1);
+    boss.until("the recovered step ends", |steps| {
+        steps[0]["status"] == "done"
+    })
+    .await;
+    boss.agent.shutdown().await;
+}
+
 /// A scheduled plan run that goes on after its boss restarts stays its schedule's: Tasks and
 /// Schedules show the same run going on, Run now says it is already running, and a tick that
 /// finds the schedule due again starts nothing (its worker runs the step once, and the plan and
@@ -7115,6 +7241,9 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     let plan = file["plan"].as_u64().unwrap();
     assert_eq!(file["via"], "Schedule", "{file}");
     assert_eq!(file["schedule"]["name"], "nightly", "{file}");
+    let row = listed(port, token.clone(), "nightly").await;
+    assert_eq!(row["live_plan_id"], plan);
+    assert_eq!(row["last_run_unix"], file["schedule"]["run_unix"]);
     let store = ScheduleStore::load(&schedules).unwrap();
     let nightly = store.get("nightly").unwrap();
     assert_eq!(nightly.active_run_id.as_deref(), Some(run_id.as_str()));
@@ -7189,6 +7318,8 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     );
     assert_ne!(task["status"], "cancelled", "{task}");
     let nightly = listed(port, token.clone(), "nightly").await;
+    assert_eq!(nightly["live_plan_id"], plan);
+    assert_eq!(nightly["last_run_unix"], last_run_unix);
     assert_eq!(
         (&nightly["running"], &nightly["last_status"]),
         (&json!(true), &json!("running")),
@@ -7234,6 +7365,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(nightly["last_run_unix"], last_run_unix, "not started again");
     let skipped = nightly["last_skip"].clone();
     assert_eq!(skipped["reason"], "the run before was still going");
+    assert_eq!(nightly["live_plan_id"], plan, "a skip keeps the live plan");
     assert_eq!(
         skipped["due_unix"],
         nightly["next_unix"].as_i64().unwrap() - 3600
@@ -7273,6 +7405,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     .expect("the scheduled run ended");
     let verdict = nightly["last_result"].as_str().unwrap();
     assert!(verdict.contains("1/1 steps done"), "{nightly}");
+    assert_eq!(nightly.get("live_plan_id"), Some(&Value::Null));
     assert_eq!(nightly["last_run_id"], run_id.as_str(), "{nightly}");
     let store = ScheduleStore::load(&schedules).unwrap();
     assert_eq!(store.get("nightly").unwrap().active_run_id, None);
@@ -10770,6 +10903,11 @@ fn plan_editor_case(file: &str, section: &str) {
 #[test]
 fn schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run() {
     plan_editor_case("tests/schedules.test.cjs", "times");
+}
+
+#[test]
+fn running_schedules_show_agent_start_time_and_link_only_to_their_own_live_plan() {
+    plan_editor_case("tests/schedules.test.cjs", "live");
 }
 
 #[test]

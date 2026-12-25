@@ -111,6 +111,7 @@ impl ScheduleListing {
 fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError> {
     let store = crate::schedule::ScheduleStore::load(&s.info.profile.schedules_path())
         .map_err(|e| bad_request(format!("{e:#}")))?;
+    let live_plans = plan_runs::live_plan_ids(s);
     let running = |sch: &crate::schedule::Schedule| {
         s.scheduler
             .get()
@@ -123,6 +124,11 @@ fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError
             .iter()
             .map(|sch| {
                 let running = running(sch);
+                let live_plan_id = sch
+                    .active_run_id
+                    .as_ref()
+                    .filter(|_| running)
+                    .and_then(|run| live_plans.get(run));
                 for unix in [
                     sch.last_run_unix,
                     sch.retry_unix,
@@ -149,6 +155,7 @@ fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError
                     "source": sch.source,
                     "enabled": sch.enabled,
                     "running": running,
+                    "live_plan_id": live_plan_id,
                     "steps": crate::plan::Plan::parse(&sch.plan).map(|p| p.steps.len()).unwrap_or(0),
                     "plan": sch.plan,
                     "next_unix": sch.next_run().map(|t| zone.record(&t)),

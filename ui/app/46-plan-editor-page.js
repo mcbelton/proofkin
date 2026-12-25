@@ -176,17 +176,17 @@ function planEditorShowTasks() {
 function planEditorToTasks(plan, tries = 40) {
   planEditorLeave(false);
   planEditorShowTasks();
-  planEditorReveal(plan, tries);
+  revealStartedPlan(plan, tries, (key) => taskGroupsReveal(key, () => {}));
 }
 
-/// Shows plan `plan`'s card in Tasks once its steps have come, looking again `tries` more times.
-function planEditorReveal(plan, tries) {
+/// The editor and Run now can both answer before the live stream brings the plan's steps.
+function revealStartedPlan(plan, tries, reveal) {
   const came = state.tasks.some((t) => t.plan === plan) || document.getElementById(`plan-${plan}`);
   if (came || tries <= 0) {
-    taskGroupsReveal(`plan:${plan}`, () => {});
+    reveal(`plan:${plan}`);
     return;
   }
-  setTimeout(() => planEditorReveal(plan, tries - 1), 250);
+  setTimeout(() => revealStartedPlan(plan, tries - 1, reveal), 250);
 }
 
 /// Wires the page: its Back, and the address (the browser's Back and Forward, a link, a reload).

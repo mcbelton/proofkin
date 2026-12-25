@@ -63,7 +63,7 @@ function fromNow(unix) {
 function timeEl(unix, mode) {
   const title = when(unix);
   const absolute = mode === "next" || scheduleSuffix(state.scheduleZone, unix);
-  const text = mode === "skip" ? title : fromNow(unix) + (absolute ? ` · ${title}` : "");
+  const text = mode === "absolute" ? title : fromNow(unix) + (absolute ? ` · ${title}` : "");
   return el("time", { datetime: new Date(unix * 1000).toISOString(), title, text });
 }
 
@@ -100,11 +100,11 @@ function scheduleRefresh() {
   };
 }
 
-/** loadChanged replaces the reads within a load. Only callers on the same side of that
- * change can share a pending read without asking for another. */
-function loadSchedules() {
+/** Only share a pending read within the same load. loadChanged replaces its reads,
+ * and a standalone refresh also needs a fresh list. */
+async function loadSchedules() {
   const refresh = scheduleRefresh();
-  if (refresh.pending && refresh.reads === currentLoad()?.reads) return refresh.pending;
+  if (refresh.pending && refresh.reads && refresh.reads === currentLoad()?.reads) return refresh.pending;
   return liveSchedules(false);
 }
 
@@ -138,6 +138,18 @@ async function scheduleRequest(path, init) {
       Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
     }
   }
+}
+
+function showSchedulePlan(plan) {
+  needsYouOpenCard("tasks");
+  // Run now can answer before its first task arrives. Don't take focus back
+  // if the owner has moved on, or follow a link that has since disappeared.
+  const focus = document.activeElement;
+  revealStartedPlan(plan, live().paused ? 0 : 40, (key) => {
+    if (document.activeElement !== focus && document.activeElement !== document.body) return;
+    if (!state.schedules.some((s) => s.live_plan_id === plan)) return;
+    taskGroupsReveal(key, live().paused ? () => toast("Resume live updates to see this plan in Tasks.") : null);
+  });
 }
 
 function renderSchedules(schedules, zone = state.scheduleZone) {
@@ -179,10 +191,18 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
     const skipped = skip ? el("div", { class: "last-run" },
       el("span", { class: "muted small", text: "Last run" }),
       el("span", { class: "tag skipped", text: "Skipped" }),
-      el("span", { class: "small" }, timeEl(skip.due_unix, "skip"), `: ${skip.reason}`)) : null;
+      el("span", { class: "small" }, timeEl(skip.due_unix, "absolute"), `: ${skip.reason}`)) : null;
     let last = null;
     let why = null;
-    if (s.last_status && s.last_status !== "running") {
+    if (s.running) {
+      const started = s.last_run_unix != null
+        ? el("span", { class: "muted small" }, "Started ", timeEl(s.last_run_unix, "absolute")) : null;
+      const show = s.live_plan_id != null ? el("button", {
+        type: "button", class: "btn link small",
+        onclick: () => showSchedulePlan(s.live_plan_id),
+      }, "Show in Tasks") : null;
+      if (started || show) last = el("div", { class: "last-run" }, started, show);
+    } else if (s.last_status && s.last_status !== "running") {
       const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
       last = el("div", { class: "last-run" },
         el("span", { class: "muted small", text: skip ? "Previous run" : "Last run" }),
