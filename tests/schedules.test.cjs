@@ -138,6 +138,35 @@ async function live() {
   await fire(button(list, "Open run"), "click");
   assert.deepEqual(opened, [["saved72", "daily", "Passed"]]);
 
+  // A list read while a change is still being checked can finish first, without the change.
+  // The change's own late reply isn't shown; the list is read again.
+  const idle = { ...schedule, plan: "note @worker Old" };
+  const overtaken = async (change) => {
+    let stored = [idle];
+    let finish;
+    app.api = async (url, init) => {
+      if (url === "/api/schedule-check") return {};
+      if (!init) return { time_zone: zone, schedules: stored };
+      await new Promise((resolve) => { finish = resolve; });
+      stored = [{ ...schedule, plan: "note @worker New" }];
+      return { time_zone: zone, schedules: [{ ...schedule, plan: "note @worker Late reply" }] };
+    };
+    app.renderSchedules([idle]);
+    const changing = change();
+    await app.loadSchedules();
+    assert.match(list.textContent, /note @worker Old/);
+    finish();
+    await changing;
+    await new Promise(setImmediate);
+    assert.match(list.textContent, /note @worker New/);
+  };
+  await overtaken(() => {
+    app.openScheduleDialog(schedule);
+    return submit();
+  });
+  assert.equal(dialog.open, false);
+  await overtaken(() => fire(button(list, "Run now"), "click"));
+
   // Same name, plan and start second, but no known live plan for this schedule.
   app.renderSchedules([{ ...running, live_plan_id: null }]);
   assert.match(list.textContent, /Started .*Mar 5.*09:00.*America\/New_York/);

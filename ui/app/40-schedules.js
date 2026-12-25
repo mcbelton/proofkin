@@ -96,14 +96,22 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
 
 // A slow list or Run now reply must not put a live link back after a newer
 // schedules event has already shown the verdict or a replacement schedule.
+// Returns whether the reply was shown.
 function scheduleSnapshot() {
   const request = (state.scheduleRequest ?? 0) + 1;
   state.scheduleRequest = request;
   return (res) => {
-    if (request < (state.scheduleShown ?? 0)) return;
+    if (request < (state.scheduleShown ?? 0)) return false;
     state.scheduleShown = request;
     renderSchedules(res.schedules, res.time_zone);
+    return true;
   };
+}
+
+// The newer list on show may have been read before this change was saved.
+function showScheduleChange(show, res) {
+  if (show(res)) return;
+  loadSchedules().catch((err) => toast(`Couldn't refresh the schedules: ${err.message}`, "error"));
 }
 
 async function loadSchedules() {
@@ -144,7 +152,7 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
     const show = scheduleSnapshot();
     try {
       const res = await api(path, init);
-      show(res);
+      showScheduleChange(show, res);
       if (done) toast(done);
     } catch (err) {
       restore();
@@ -435,7 +443,7 @@ async function submitSchedule(e) {
       error.textContent = res.error;
       return;
     }
-    show(res);
+    showScheduleChange(show, res);
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
     if (!editing) planDraftDone(plan);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
