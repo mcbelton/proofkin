@@ -834,6 +834,7 @@ function peerCard(p, boss) {
         }) : null,
         // When it is usually away, learned from when it connected and went away (#1943).
         away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
+      peerRustWarnings(p),
       el("div", { class: "peer-details", id: detailsId, hidden: !open },
         el("span", { class: "peer-id" }, "Endpoint id ",
           el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
@@ -1488,6 +1489,20 @@ function peerToolchainWarnings(p) {
       warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
     el("span", { class: "muted small",
       text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
+}
+
+/** Different folders on the same worker can have different Rust overrides. */
+function peerRustWarnings(p) {
+  const warnings = [];
+  for (const folder of p.rust_toolchains ?? []) {
+    const targets = [];
+    if (folder.behind_ci) targets.push(`CI's last rustc ${folder.ci_rustc}`);
+    if (folder.behind_pin) targets.push(`rust-toolchain.toml's pin ${folder.pinned}`);
+    if (targets.length) warnings.push(`${folder.share}: rustc ${folder.rustc} is behind ${targets.join(" and ")}`);
+  }
+  if (!warnings.length && p.rustc_behind) warnings.push(`rustc${p.rustc ? ` ${p.rustc}` : ""} is behind CI or a repository pin`);
+  return warnings.length ? el("span", { class: "machine-warnings" },
+    warnings.map((text) => el("span", { class: "badge warn", text }))) : null;
 }
 
 /** A warning chip for each of a peer's folders whose GitHub repository refuses its account,

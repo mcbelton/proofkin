@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "RUST-VERSIONS-MEASURED-3935",
+      "area": "checks",
+      "claim": "Proofkin reads a check's Rust versions with the toolchain its command picks, records none when it can't tell which, and never runs a Cargo alias of the checkout to read them.",
+      "tests": [
+        "lib::toolchain::a_checks_toolchain_is_the_one_its_command_picks_or_unmeasured",
+        "lib::toolchain::the_version_probe_never_runs_a_cargo_alias_of_the_checkout"
+      ]
+    },
+    {
+      "id": "CI-FIX-RUST-COMPONENTS-3935",
+      "area": "checks",
+      "claim": "An opted-in CI fix of a Clippy job finds the folder's Clippy check by its command, whatever its name, and installs CI's release with the components that check runs.",
+      "tests": [
+        "lib::agent::pull_rounds::an_opted_in_ci_fix_finds_the_folders_clippy_by_command_and_installs_what_it_runs"
+      ]
+    },
+    {
+      "id": "CI-RUST-STALLED-HEAD-3935",
+      "area": "pull-requests",
+      "claim": "The boss keeps the Rust release a failed job's log names even when the pull request has no CI fix left.",
+      "tests": [
+        "pull_reviews::a_head_with_no_ci_fix_left_still_tells_the_boss_the_rustc_its_ci_ran"
+      ]
+    }
+  ]
+}

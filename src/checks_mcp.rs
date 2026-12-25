@@ -2082,6 +2082,7 @@ impl Checks {
                         passed: false,
                         fails_without_change: false,
                         timed_out_to_ci: false,
+                        toolchain: None,
                         millis: 0,
                         output: format!("couldn't read the tests CI ran: {error:#}"),
                         cost: None,

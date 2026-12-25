@@ -1533,6 +1533,7 @@ mod tests {
             passed: false,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             exit_code: Some(1),
             millis: 987,
             cost: None,

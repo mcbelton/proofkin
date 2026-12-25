@@ -1467,6 +1467,9 @@ pub struct ShareToolchain {
     /// `rustc --version`'s version, e.g. `1.93.1`. None: Rust didn't answer there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rustc: Option<String>,
+    /// The repository's rust-toolchain.toml channel or release, when it pins one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
     /// Where rustup took the toolchain from.
     pub source: ToolchainOrigin,
     /// The repository's `rust-version` (the package's, else the workspace's), if it has one.
@@ -2018,6 +2021,11 @@ pub struct Progress {
     /// whose text a requester that doesn't keep logs shows or counts once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_only: bool,
+    /// For a pull request step: the rustc release its CI last reported (#3935), also when no
+    /// CI fix was left to read it in a round. Older agents say it in `log` only. Boxed, as
+    /// `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rustc: Option<Box<str>>,
 }
 
 /// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner
@@ -2642,6 +2650,7 @@ mod tests {
 
         let toolchain = ShareToolchain {
             rustc: Some("1.93.1".into()),
+            pinned: None,
             source: ToolchainOrigin::DirectoryOverride,
             rust_version: Some("1.94".into()),
             meets: Some(false),

@@ -1217,6 +1217,9 @@ struct PullAsks {
     /// Its pull request's head as of its last poll: each progress it reports says so, for the
     /// boss that relays its events (#2803).
     head: Mutex<Option<Box<str>>>,
+    /// The rustc release its CI last reported, in a CI fix or on a head with none left: each
+    /// progress it reports says so, for the boss's CI history (#3935).
+    ci_rustc: Mutex<Option<Box<str>>>,
     /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
     /// the retry signal is.
     wake: Notify,
@@ -2090,6 +2093,12 @@ impl Agent {
     /// from the profile's runs).
     pub fn machines_report(&self) -> crate::telemetry::MachinesReport {
         let peers = self.peers();
+        let ci = self
+            .inner
+            .pull_retries
+            .as_ref()
+            .map(crate::toolchain::CiHistory::for_display)
+            .unwrap_or_default();
         let mut history = self.machine_history();
         let ids: HashSet<&str> = peers
             .iter()
@@ -2101,6 +2110,7 @@ impl Agent {
                 .into_iter()
                 .map(|peer| crate::telemetry::MachinePeer {
                     name: peer.name,
+                    rust: ci.peer(&peer.shares),
                     version: peer.version,
                     machine: peer.machine,
                     running: peer.load.map_or(0, |load| load.running),

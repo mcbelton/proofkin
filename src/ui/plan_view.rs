@@ -54,6 +54,9 @@ pub(super) struct StepCard {
     /// Its checks as its signed record has them, once it ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) checks: Vec<CheckSeen>,
+    /// Checks left for CI to decide, not local passes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) left_to_ci: Vec<String>,
     /// Its checks its signed record has as not affected by its change, unrun, each with why
     /// (#2884), once it ended: never among `checks`, never as passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,6 +224,8 @@ pub(super) struct CheckSeen {
     pub(super) passed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) timed_out_to_ci: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) toolchain: Option<crate::toolchain::Versions>,
     pub(super) millis: u64,
 }
 
@@ -490,9 +495,11 @@ impl StepCard {
                 name: check.name.clone(),
                 passed: check.passed,
                 timed_out_to_ci: check.timed_out_for_ci(),
+                toolchain: check.toolchain.clone(),
                 millis: check.millis,
             })
             .collect();
+        self.left_to_ci.clone_from(&evidence.left_to_ci);
         self.not_affected = evidence.not_affected.clone();
     }
 }
@@ -959,6 +966,7 @@ mod tests {
             passed,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis,
             output: String::new(),
             cost: None,
@@ -1055,6 +1063,41 @@ mod tests {
         assert_eq!(moved.kind, "squad");
         assert_eq!(moved.who, "#qa:app");
         assert_eq!(shown(&moved), (Value::Null, Value::Null));
+    }
+
+    #[test]
+    fn the_card_keeps_the_workers_versions_and_the_ci_rounds_release() {
+        let key = iroh::SecretKey::generate();
+        let id = key.public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "worker", id, id, 1);
+        let mut result = check("clippy", true, 4_000);
+        result.toolchain = Some(crate::toolchain::Versions::parse(
+            "rustc 1.100.1 (abc 2026-11-20)\n",
+            "clippy 0.1.100 (abc 2026-11-20)\n",
+        ));
+        let log = crate::step_activity::AttemptLog::new(Some("CI fix 1 of 2".into()), Some(1));
+        let note = crate::pulls::ci::rust::difference("1.101.0", "1.100.1").unwrap();
+        log.set_ci_rustc("1.101.0", &note);
+        log.check(&result, "passed");
+        let dir = tempfile::tempdir().unwrap();
+        let activity = crate::step_activity::RunActivity::open(dir.path(), "run", None);
+        activity.saw("ship", Some("worker"), log.snapshot());
+        evidence.checks.push(result);
+        evidence.left_to_ci.push("test".into());
+        let signed = evidence.sign("ok", &key);
+        signed.verify_record().unwrap();
+        assert!(signed.summary().contains("rustc 1.100.1, clippy 0.1.100"));
+        let mut card = StepCard::default();
+        card.ended(Some(&signed));
+        card.activity =
+            crate::step_activity::RunActivity::open(dir.path(), "run", None).view("ship");
+        let card = json!(card);
+        let versions = json!({ "rustc": "1.100.1", "clippy": "0.1.100" });
+        assert_eq!(card["checks"][0]["toolchain"], versions);
+        assert_eq!(card["left_to_ci"], json!(["test"]));
+        assert_eq!(card["activity"]["latest"][0]["toolchain"], versions);
+        assert_eq!(card["activity"]["rounds"][0]["ci_rustc"], "1.101.0");
+        assert_eq!(card["activity"]["rounds"][0]["rust_note"], note);
     }
 
     /// Issue #2884: a step's card keeps the checks its signed record has as not affected by its

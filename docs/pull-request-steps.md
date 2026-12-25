@@ -991,6 +991,15 @@ ship after ok pr @alice:shop
   test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
   names and relative file paths are taken from the log, at most 30 of each. This needs
   `full` access in the folder.
+- **When CI uses a different Rust release** (#3935), the round shows both versions in
+  its progress, prompt and report, and explains the difference if the step needs you.
+  For example, the worker's older Clippy may not know the lint that failed `fmt-clippy`.
+  By default the round leaves that check to CI, not marked as passed. The worker's owner
+  can allow `proofkin machine install-ci-rust on --profile P`: the round then runs
+  `rustup toolchain install 1.101.0 --component clippy` for a Clippy job that reported
+  rustc 1.101.0 (with `--component rustfmt` too when the check runs `cargo fmt`) and runs the
+  folder's check as `cargo +1.101.0 clippy` with its usual flags. If installation fails,
+  CI verifies the check instead. Use `off` to revoke permission.
 - **CI fixes that CI checks faster** (issue #1188): when the pull request's CI ran the
   failed check in less time than this worker usually takes for the folder's check named
   like it (its recorded times in `check-slots/durations.json`; the median of its last

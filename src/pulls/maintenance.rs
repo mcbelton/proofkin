@@ -122,6 +122,8 @@ pub(crate) struct RetryRound {
     pub(crate) flakes: super::ci::KnownFlakes,
     /// Limits on this head's CI fix, including a checked fix kept for another push.
     pub(crate) comments: super::ci::CiComments,
+    /// Keep the same check choices if the fix has to merge the base just before pushing.
+    pub(crate) rust: super::ci::rust::RustChecks,
     /// The folder's checks that run its whole test suite and timed out on this machine in a try
     /// of this CI fix: its later tries leave them to the pull request's CI, and run the failing
     /// tests CI named (#2246).
