@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-WORK-OFF-PLACING-3938-1",
+      "area": "fix main first",
+      "claim": "With work kept off the boss's machine, Fix main first tells who can run a step by the model the plan gives it, not by the peer's own default. When only agents on that machine can run the steps, a review goes to one that didn't do the work whatever the order of the plan's lines, a squad step goes to one with room, or waits on one whose queue is full, and a step kept there loses its 'or #squad', where it would wait for good (issue #3938).",
+      "tests": [
+        "fix_main::with_work_kept_off_steps_are_placed_by_the_model_the_plan_gives_them",
+        "fix_main::with_work_kept_off_a_review_written_before_its_fix_goes_to_the_other_agent",
+        "fix_main::with_work_kept_off_a_step_waits_for_a_full_agent_here_when_no_other_can_run_it",
+        "fix_main::with_work_kept_off_a_step_kept_here_has_no_fallback_squad"
+      ]
+    },
+    {
+      "id": "KEPT-OFF-DRAINING-HOLDER-3938-1",
+      "area": "plans",
+      "claim": "With work kept off the boss's machine, a pull request step goes to the peer there that holds its branch while that peer drains to upgrade, when the only other member that can run it is an agent work is kept off (issue #3938).",
+      "tests": [
+        "lib::plan::placement::with_work_off_a_draining_branch_holder_isnt_passed_over_for_a_peer_kept_off"
+      ]
+    }
+  ]
+}

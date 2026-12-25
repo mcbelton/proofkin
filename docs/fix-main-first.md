@@ -231,9 +231,10 @@ A step runs on that machine only when no other member of its squad can run it: n
 connected, or each is paused, on standby, or lacks the folder, a check, the access or the model
 the step needs. The plan then names the agent there that runs it, and its description, on the
 plan's card, says why: *Work is kept off this machine, but find, fix and review run on it (w1),
-because no other member can run them: w2 doesn't share folder app.* A step marked `pin=own`
-stays on its peer, and the description says that too. While work is on, the plan starts with its
-steps where the draft put them.
+because no other member can run them: w2 doesn't share folder app.* It waits there while that
+agent's queue is full, and loses its `or #squad`, where it would wait for good. A step marked
+`pin=own` stays on its peer, and the description says that too. While work is on, the plan
+starts with its steps where the draft put them.
 
 ## One plan per break
 

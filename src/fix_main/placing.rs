@@ -12,10 +12,12 @@ use crate::agent::PeerInfo;
 use crate::check_history::CheckHistory;
 use crate::plan::conventions::Linked;
 use crate::plan::{
-    Pin, Plan, Recipients, SquadStore, Step, Target, choose_peer, continuation_after, off_machine,
-    pr_branch_sources, preflight, pull_request_refusal, squad_of, step_text_at,
+    Pin, Plan, Recipients, SquadStore, Step, Target, ancestors, choose_peer, continuation_after,
+    off_machine, pr_branch_sources, preflight, pull_request_refusal, squad_of, step_text_at,
+    with_agent,
 };
 use crate::profile::Profile;
+use crate::skills::Skills;
 use crate::trust::TrustStore;
 
 /// The most reasons the plan's description gives for the steps that run on this machine.
@@ -60,13 +62,20 @@ pub(super) fn place(text: &str, members: &Members, profile: &Profile) -> Option<
     let is_here = |target: &Target| matches!(target, Target::Peer(name) if here.iter().any(|p| &p.name == name));
     let moved = moved(&drafted, &pulls, members, profile, is_here);
 
-    let unable = unable_elsewhere(&moved, &elsewhere, &pulls, members, profile);
+    let skills = profile.skills();
+    let unable = unable_elsewhere(&moved, &elsewhere, &pulls, members, profile, &skills);
     let mut kept: BTreeMap<&str, String> = BTreeMap::new();
     let mut reasons: Vec<String> = Vec::new();
-    for (was, now) in drafted.steps.iter().zip(&moved.steps) {
-        if !was.runs_model() {
-            continue;
-        }
+    let mut steps: Vec<(&Step, &Step)> = drafted
+        .steps
+        .iter()
+        .zip(&moved.steps)
+        .filter(|(was, _)| was.runs_model())
+        .collect();
+    // Each after the steps it runs after, wherever its line is, as who did the work decides who
+    // reviews it: a step has more steps before it than any of those has.
+    steps.sort_by_cached_key(|(was, _)| ancestors(&drafted, &was.id).len());
+    for (was, now) in steps {
         let pull = pulls.iter().find(|(_, source)| source.id == was.id);
         let pull = pull.map(|(pr, _)| *pr);
         let why = match &now.target {
@@ -82,7 +91,8 @@ pub(super) fn place(text: &str, members: &Members, profile: &Profile) -> Option<
             Target::Peer(name) => Some(name.clone()),
             _ => {
                 let maker = was.apply.first().and_then(|id| kept.get(id.as_str()));
-                on_this_machine(was, pull, &here, maker, &members.squads)
+                let step = as_run(was, &drafted, &skills);
+                on_this_machine(&step, pull, &here, maker, &members.squads)
             }
         };
         // With no agent here that can run it either, it waits for a member of its squad.
@@ -109,7 +119,7 @@ pub(super) fn place(text: &str, members: &Members, profile: &Profile) -> Option<
             (was.id.as_str(), target)
         })
         .collect();
-    let mut placed = retargeted(text, &drafted, &targets);
+    let mut placed = retargeted(text, &drafted, &targets, &kept);
     if !kept.is_empty() {
         let with_them: Vec<&str> = pulls
             .iter()
@@ -171,6 +181,12 @@ fn moved(
     moved
 }
 
+/// `step` as `plan` runs it: with the plan's model, effort and context window, and its agent's
+/// model, skills and MCP servers. As it is if its agent doesn't exist: the plan can't start then.
+fn as_run(step: &Step, plan: &Plan, skills: &Skills) -> Step {
+    with_agent(step, plan, skills).unwrap_or_else(|_| step.clone())
+}
+
 /// The squad steps of `plan` that no member `elsewhere` can run, as the plan check and placement
 /// tell with those members only. One paused or on standby can't; one that is only busy can,
 /// later. A step whose branch no member there can open as a pull request is one of them.
@@ -180,6 +196,7 @@ fn unable_elsewhere(
     pulls: &[(&Step, &Step)],
     members: &Members,
     profile: &Profile,
+    skills: &Skills,
 ) -> BTreeSet<String> {
     let free: Vec<PeerInfo> = elsewhere
         .iter()
@@ -195,7 +212,7 @@ fn unable_elsewhere(
         &free,
         &members.squads,
         &profile.knowledge(),
-        &profile.skills(),
+        skills,
         &recipients,
     )
     .into_iter()
@@ -208,8 +225,9 @@ fn unable_elsewhere(
         .filter(|step| matches!(step.target, Target::Squad(_)))
         .filter(|step| {
             let none = CheckHistory::default();
+            let step = as_run(step, plan, skills);
             refused.contains(&step.id)
-                || choose_peer(step, &free, &members.squads, &HashMap::new(), None, &none).is_err()
+                || choose_peer(&step, &free, &members.squads, &HashMap::new(), None, &none).is_err()
         })
         .map(|step| step.id.clone())
         .collect();
@@ -223,7 +241,8 @@ fn unable_elsewhere(
 
 /// The agent of this machine (`here`) that runs squad step `step` when no member elsewhere can:
 /// one of its squad, which can open its branch as `pull` too, and for a review not the one that
-/// did the work (`maker`) when another can.
+/// did the work (`maker`) when another can. While none has room for it (a full queue, an hourly
+/// limit), one that can run it later: it waits there.
 fn on_this_machine(
     step: &Step,
     pull: Option<&Step>,
@@ -238,9 +257,18 @@ fn on_this_machine(
         .collect();
     let maker = maker.filter(|_| step.is_review()).map(String::as_str);
     let none = CheckHistory::default();
-    choose_peer(step, &able, squads, &HashMap::new(), maker, &none)
-        .ok()
-        .map(|choice| choice.peer.name)
+    let choose = |peers: &[PeerInfo]| {
+        choose_peer(step, peers, squads, &HashMap::new(), maker, &none)
+            .ok()
+            .map(|choice| choice.peer.name)
+    };
+    choose(&able).or_else(|| {
+        let mut free = able.clone();
+        for peer in &mut free {
+            peer.load = None;
+        }
+        choose(&free)
+    })
 }
 
 fn opens(peer: &PeerInfo, pr: &Step) -> bool {
@@ -347,8 +375,15 @@ fn listed(names: &[&str]) -> String {
 }
 
 /// Plan `text`, which parses as `drafted`, with each step whose target `targets` changes on its
-/// new one.
-fn retargeted(text: &str, drafted: &Plan, targets: &BTreeMap<&str, Target>) -> String {
+/// new one. A step `kept` on its own agent loses its `or #squad`, where it would wait for good,
+/// as its squad's other members can't run it. It then moves only as any pinned step does: when
+/// its agent stays away, to a member that can run it (#1943).
+fn retargeted(
+    text: &str,
+    drafted: &Plan,
+    targets: &BTreeMap<&str, Target>,
+    kept: &BTreeMap<&str, String>,
+) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
     let mut n = 0;
@@ -362,9 +397,9 @@ fn retargeted(text: &str, drafted: &Plan, targets: &BTreeMap<&str, Target>) -> S
         let step = drafted.steps.iter().find(|step| step.id == id);
         if let Some(step) = step
             && let Some(target) = targets.get(id)
-            && *target != step.target
+            && (*target != step.target || (step.fallback.is_some() && kept.contains_key(id)))
         {
-            out[n] = on(lines[n], target);
+            out[n] = on(lines[n], target, *target == step.target);
         }
         n = continuation_after(&lines, n).1;
     }
@@ -372,8 +407,9 @@ fn retargeted(text: &str, drafted: &Plan, targets: &BTreeMap<&str, Target>) -> S
 }
 
 /// Step line `line` with who runs it changed to `target`, in the same folder, without the
-/// options that only a step pinned to a peer takes: `or #squad`, `pin=` and `move-after=`.
-fn on(line: &str, target: &Target) -> String {
+/// options that only a step pinned to a peer takes: `or #squad` and, unless it `stays` on its
+/// peer, `pin=` and `move-after=`.
+fn on(line: &str, target: &Target, stays: bool) -> String {
     let (options, prompt) = line.split_at(step_text_at(line).unwrap_or(line.len()));
     let mut words = options.split_whitespace().peekable();
     let mut written: Vec<String> = Vec::new();
@@ -387,7 +423,7 @@ fn on(line: &str, target: &Target) -> String {
             if next.next() == Some("or") && next.next().is_some_and(|w| w.starts_with('#')) {
                 words = next;
             }
-        } else if !word.starts_with("pin=") && !word.starts_with("move-after=") {
+        } else if stays || !(word.starts_with("pin=") || word.starts_with("move-after=")) {
             written.push(word.to_owned());
         }
     }

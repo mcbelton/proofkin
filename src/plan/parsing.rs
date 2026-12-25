@@ -1953,7 +1953,7 @@ pub(super) fn union(first: &[String], then: &[String]) -> Vec<String> {
 
 /// The step as it runs as its agent: the agent's skills and MCP servers come first, and
 /// its model is the step's unless the step or plan names one.
-pub(super) fn with_agent(step: &Step, plan: &Plan, skills: &Skills) -> Result<Step> {
+pub(crate) fn with_agent(step: &Step, plan: &Plan, skills: &Skills) -> Result<Step> {
     let mut step = step.clone();
     plan.apply_model_defaults(&mut step);
     if step.is_workiq() {

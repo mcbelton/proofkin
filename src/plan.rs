@@ -141,7 +141,7 @@ pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
-pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
+pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at, with_agent};
 pub use placement::{Choice, choose_peer, model_wait};
 pub(crate) use placement::{off_machine, pause_wait};
 pub use priority::{

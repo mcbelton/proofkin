@@ -672,14 +672,16 @@ pub(super) fn choose_peer_with(
             skipped.extend(model_skipped.iter().cloned());
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
             // A pull request step for the branch it holds (`holder`) follows that work: it still
-            // takes it when no other member can (#1249).
+            // takes it when no other member can (#1249), as one that work is kept off can't.
             let follows = step.pr
                 && holder.is_some_and(|holder| {
                     draining.contains_key(holder)
                         && pool.iter().any(|p| p.name == holder)
-                        && pool
-                            .iter()
-                            .all(|p| p.name == holder || draining.contains_key(&p.name))
+                        && pool.iter().all(|p| {
+                            p.name == holder
+                                || draining.contains_key(&p.name)
+                                || (work_off && !off_machine(p, own_machine))
+                        })
                 });
             let mut drained: Vec<String> = Vec::new();
             pool.retain(|p| match draining.get(&p.name) {
@@ -2112,6 +2114,42 @@ mod tests {
                 step.target
             );
         }
+    }
+
+    /// Issue #3938: a pull request step goes to the peer that holds its branch while that peer
+    /// drains (#1249), when the only other member that can run it is one work is kept off. With
+    /// work on, or another member elsewhere, it goes to that one instead.
+    #[test]
+    fn with_work_off_a_draining_branch_holder_isnt_passed_over_for_a_peer_kept_off() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for (peer, machine) in peers.iter_mut().zip(["boss", "boss", "elsewhere"]) {
+            peer.machine = Some(machine_with(machine, (12, 16), (400, 500), 10));
+            peer.shares[0].pull_requests = true;
+        }
+        let plan = "build #any:app Build it\nship after build pr #any:app";
+        let ship = Plan::parse(plan).unwrap().steps.remove(1);
+        let place = |able: &[&str], work_off: bool| {
+            choose_peer_with(
+                &ship,
+                &peers,
+                &SquadStore::default(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &CheckHistory::default(),
+                Some("boss"),
+                work_off,
+                &HashMap::from([("w1".to_owned(), "it is upgrading".to_owned())]),
+                Some("w1"),
+                None,
+                |p: &PeerInfo| (!able.contains(&p.name.as_str())).then(|| "it can't".to_owned()),
+            )
+            .map(|choice| choice.peer.name)
+        };
+        assert_eq!(place(&["w1", "w2"], true).unwrap(), "w1");
+        assert_eq!(place(&["w1", "w2"], false).unwrap(), "w2");
+        assert_eq!(place(&["w1", "w2", "w3"], true).unwrap(), "w3");
     }
 
     /// Issue #3938: a pull request step that follows its open pull request again on this machine
