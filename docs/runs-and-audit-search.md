@@ -74,6 +74,15 @@ another agent's; otherwise it is null. Opening **Resume…** reads
 resumed this one, even if another process saved or removed it. The report, the uncached
 preview and the actual resume each check the run's signatures afresh.
 
+`proofkin runs show <id> --profile <name>` and the API's `report` list each wait released
+by hand, with the time in UTC, who released it and where from. `GET /api/runs/{id}` also
+returns `released_waits`, one entry per wait even when one click released several. Each
+entry has `wait` (such as `plan 3480` or `owner/repo#123`), `action` (`start_without_waiting`,
+`start_now` or `not_overlap`), `by`, `from` and `ts_ms` (Unix milliseconds), from the same
+`plan_wait` audit entry. The `from` field is `web_ui`, `command_line` (filter with `--from cli`)
+or `api`. **Run after it** adds a wait, and a dependency finishing meets one;
+neither is a manual release. Runs without recorded releases return an empty list.
+
 The run links, pending automatic resumes and superseded runs that `GET /api/runs` and
 `GET /api/state` answer (`run_links`, `auto_resumes`, `run_superseded`) come from the same
 index (#3364): beside each run's summary it keeps the run it resumes, its automatic try, the
@@ -94,9 +103,9 @@ Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d&before
 | Parameter | What it keeps |
 | --- | --- |
 | `q` | Entries with each word in their text, step, pull request, plan, run or peer. |
-| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `owner_merge`, `inbox_call`, `inbox_run`, `inbox_act`, `inbox_delete`, `inbox_done`. |
-| `by` | Who did it, one or more of `you`, `lead` (a lead session), `boss` (the agent on its own, such as an automatic merge or a schedule) and `peer` (a peer's task or request). |
-| `from` | Where it was asked, one or more of `web_ui`, `cli`, `lead` and `schedule`. An entry that doesn't say where it came from matches none of them. |
+| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `plan_wait` (a wait added or released by hand), `peer_name`, `fix_main`, `owner_merge`, `inbox_call`, `inbox_run`, `inbox_act`, `inbox_delete`, `inbox_done`. |
+| `by` | Who did it, one or more of `you`, `lead` (a lead session), `boss` (the agent on its own, such as an automatic merge or a schedule), `peer` (a peer's task or request) and `token` (a wait changed with no known user). |
+| `from` | Where it was asked, one or more of `web_ui`, `cli`, `lead`, `schedule` and `api` (a wait changed by an unmarked or unknown client). An entry that doesn't say where it came from matches none of them. |
 | `since`, `until` | Entries written with a time in that span. |
 | `before` | Entries written before this cursor, the `next` of the page before. |
 | `limit` | At most this many entries: 50 if not given, at most 1000. |
@@ -154,4 +163,16 @@ stdout stays one JSON record a line. A value it can't read is refused, naming th
 ```powershell
 proofkin audit --kind task --by peer --since 7d --profile alice
 proofkin audit --kind task --by peer --since 7d --before 81234 --profile alice
+proofkin audit --kind plan_wait --search 3497 --profile alice
 ```
+
+`plan_wait` entries are written by **Start without waiting**, **Start now**, **Not a real
+overlap** and **Run after it** (see [a plan's waits](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)).
+The `plan_wait` field names the action. The feed and `proofkin audit` use the same wording:
+
+| `plan_wait` | Example |
+| --- | --- |
+| `start_without_waiting` | Plan 3497 starts without waiting (by you, web UI): it waited for plan 3480 |
+| `start_now` | Plan 3497 starts now (by you, web UI): it waited for plan 3480 and #123 |
+| `not_overlap` | Plan 3497 no longer waits for plan 3480 (by a token, API): not a real overlap |
+| `run_after` | Plan 3497 waits for plan 3480 (by a token, CLI) |

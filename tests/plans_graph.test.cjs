@@ -1588,7 +1588,11 @@ async function startCases() {
   page();
   stateIs(evening());
   const box = await openPlans();
-  answer = (url) => ({ message: `Plan ${url.split("/")[3]} starts without waiting.` });
+  const markers = [];
+  answer = (url, options) => {
+    markers.push({ ...options.headers });
+    return { message: `Plan ${url.split("/")[3]} starts without waiting.` };
+  };
   const confirm = $("#confirm-dialog");
 
   // Plan 668 waits for #1402 and #1397: Start now asks first, naming them, over the Plans view.
@@ -1631,6 +1635,7 @@ async function startCases() {
   gate = null;
   await settle();
   assert.deepEqual(toasts.splice(0), ["Plan 668 starts without waiting."]);
+  assert.deepEqual(markers, [{ "X-Proofkin-From": "web_ui", "X-Proofkin-Action": "start_now" }]);
   // The plan starts: its waits dropped, Start now is gone, and the focus is on its card.
   const s = evening();
   for (const t of s.tasks.filter((t) => t.plan === 668)) {
@@ -1656,6 +1661,7 @@ async function startCases() {
   await fire(tasksCard(668).querySelector('[data-wait-for="668:"]'), "click");
   await settle();
   assert.deepEqual(requests, sent);
+  assert.deepEqual(markers[1], { "X-Proofkin-From": "web_ui" });
   requests.length = 0;
 }
 

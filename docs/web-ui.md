@@ -965,6 +965,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   steps again. If the read fails, the dialog says why and offers **Try again**.
   Opening a run doesn't look through the profile's pull request receipts or check where
   to run steps again.
+  Below the verdict, each [wait released by hand](runs-and-audit-search.md#get-apiruns)
+  shows what the plan waited for, the action, who took it, where from and when in local time.
   Read its report (claims, checks, commits, signatures)
   or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there

@@ -352,6 +352,20 @@ pub(super) fn spawn_plan(
     let (saved, wait_for_save) = watch::channel(None);
     // It stays paused as it was before a restart (#1035).
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
+    // Its waits can be changed as soon as it is registered below, while its issues are still
+    // set up: a run already kept for a restart keeps those changes too, until run_plan_here
+    // takes over. One not kept yet doesn't go on after a restart, so it has none to keep.
+    {
+        let dir = shared.info.profile.runs_in_progress_dir();
+        let kept = Mutex::new(progress.clone());
+        pauses.set_keep(move |paused| {
+            let mut kept = kept.lock().unwrap();
+            if kept.paused != *paused && PlanProgress::path(&dir, kept.plan).is_file() {
+                kept.paused = paused.clone();
+                kept.save(&dir);
+            }
+        });
+    }
     // And its steps stay where they were moved (#1050).
     let moves = crate::plan::RunMoves::new(progress.moves.clone());
     // And its priority and order as its owner set them, and its steps' places in line (#1839).
@@ -369,11 +383,28 @@ pub(super) fn spawn_plan(
     let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
         .ok()
         .flatten();
-    // A plan none of whose steps was sent hasn't started: it holds no other until it passes
-    // the check at its start (#1593). A run that resumes another started with it.
-    if progress.resumes.is_none() && progress.finished.is_empty() && progress.sent.is_empty() {
+    // Start now and Start without waiting pass the start check even if another pause keeps
+    // the first step from being sent before a restart. Clearing one overlap doesn't.
+    let started_by_hand = progress.paused.released_waits.iter().any(|release| {
+        use crate::audit::PlanWaitAction;
+        matches!(
+            release.action,
+            PlanWaitAction::StartNow | PlanWaitAction::StartWithoutWaiting
+        )
+    });
+    if progress.resumes.is_none()
+        && progress.finished.is_empty()
+        && progress.sent.is_empty()
+        && !started_by_hand
+    {
         shared.starting.lock().unwrap().insert(progress.plan);
     }
+    let waiting = progress
+        .paused
+        .waits
+        .iter()
+        .map(|on| &on.wait)
+        .filter(|wait| !progress.paused.cleared(wait));
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
@@ -395,7 +426,7 @@ pub(super) fn spawn_plan(
                     .collect(),
             )),
             written: Arc::new(plan.clone()),
-            waits_for: plan_waits_for(&plan.waits),
+            waits_for: plan_waits_for(waiting),
             wait_repo,
             order: order.clone(),
         },
@@ -433,9 +464,9 @@ pub(super) fn spawn_plan(
 }
 
 /// The plans `waits` waits for (its `wait: plan N` lines).
-fn plan_waits_for(waits: &[crate::plan::Wait]) -> Vec<u64> {
+fn plan_waits_for<'a>(waits: impl IntoIterator<Item = &'a crate::plan::Wait>) -> Vec<u64> {
     waits
-        .iter()
+        .into_iter()
         .filter_map(|w| match w {
             crate::plan::Wait::Plan(n) => Some(*n),
             crate::plan::Wait::Issue(_) => None,
@@ -635,7 +666,8 @@ async fn watch_waits(
         // restart (#1800).
         let section = Box::pin(shared.agent.run_section()).await;
         let (met, blocked) = pauses.saw(seen);
-        let dropped = pauses.drop_cleared();
+        // Not a real overlap already announced the release with its actor and source.
+        pauses.drop_cleared();
         drop(section);
         for text in blocked {
             shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
@@ -645,11 +677,6 @@ async fn watch_waits(
             shared.system(
                 "info",
                 format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
-            );
-        } else if !dropped.is_empty() && pauses.waits().is_empty() {
-            shared.system(
-                "info",
-                format!("Plan {plan_id} starts: it waits for nothing else"),
             );
         }
         let going = pauses.waits();
@@ -1127,24 +1154,9 @@ async fn run_plan_here(
         running: Default::default(),
         ..progress
     }));
-    progress.lock().unwrap().save(&dir);
-    // A run that goes on after a restart shows again what happens next to its failed steps.
-    queued_resume::show_retries(&shared, &run_id);
-    // The step issues its tracking makes after the run started (GitHub's limit held them
-    // back) are kept for a restart as they are made, with those still to make (#1695): the
-    // run that goes on takes them up, and makes the others.
-    if let Some(t) = &tracking {
-        let (kept, dir) = (progress.clone(), dir.clone());
-        t.set_keep(move |tracked: &crate::tracker::TrackedRun| {
-            let mut kept = kept.lock().unwrap();
-            if kept.tracked.as_ref() != Some(tracked) {
-                kept.tracked = Some(tracked.clone());
-                kept.save(&dir);
-            }
-        });
-    }
     // Each pause and resume is kept with the run, shown on its steps' cards and told to
-    // its plan record (#1035), and to the session keeping watch (#1814).
+    // its plan record (#1035), and to the session keeping watch (#1814). This first keeps the
+    // run as it is now, with the changes made to its waits while its issues were set up.
     {
         let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
         let notice = tracking.as_ref().map(crate::tracker::Tracking::pauses);
@@ -1166,6 +1178,21 @@ async fn run_plan_here(
             }
         };
         pauses.set_keep(keep);
+    }
+    // A run that goes on after a restart shows again what happens next to its failed steps.
+    queued_resume::show_retries(&shared, &run_id);
+    // The step issues its tracking makes after the run started (GitHub's limit held them
+    // back) are kept for a restart as they are made, with those still to make (#1695): the
+    // run that goes on takes them up, and makes the others.
+    if let Some(t) = &tracking {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        t.set_keep(move |tracked: &crate::tracker::TrackedRun| {
+            let mut kept = kept.lock().unwrap();
+            if kept.tracked.as_ref() != Some(tracked) {
+                kept.tracked = Some(tracked.clone());
+                kept.save(&dir);
+            }
+        });
     }
     // Each move is kept with the run, and shown on its step's card (#1050).
     {
@@ -1565,7 +1592,9 @@ async fn run_plan_here(
     run.workiq = ctx.work_log.records();
     run.by_watch = by_watch;
     // The run that resumes it holds what it held (#2454); kept even when that is nothing.
-    run.holds = Some(crate::plan::RunHolds::of(&pauses.now()));
+    let paused = pauses.now();
+    run.holds = Some(crate::plan::RunHolds::of(&paused));
+    run.released_waits = paused.released_waits;
     run.via = via;
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
@@ -1759,7 +1788,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
     {
-        let Some(progress) = std::fs::read(&path)
+        let Some(mut progress) = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
         else {
@@ -1772,6 +1801,8 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
             );
             continue;
         };
+        // First, as a run that can't go on isn't kept any longer.
+        audit_waits_left(shared, &mut progress, &dir);
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());
         let schedule = progress.schedule.clone();

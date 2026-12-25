@@ -12,7 +12,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use super::{AuditRecord, ConversationEvent, ConversationWhy, MergeHoldFrom, PauseEvent};
+use super::{AuditRecord, ConversationEvent, ConversationWhy, PauseEvent, PlanActionFrom};
 use crate::list_query;
 
 /// The kinds of entries the log has, as `kind` names them. `merge` is the boss merging a plan's
@@ -34,6 +34,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("chat_action", Kind::ChatAction),
     ("chat_tool_action", Kind::ChatToolAction),
     ("plan_priority", Kind::PlanPriority),
+    ("plan_wait", Kind::PlanWait),
     ("peer_name", Kind::PeerName),
     ("fix_main", Kind::FixMain),
     ("owner_merge", Kind::OwnerMerge),
@@ -63,6 +64,7 @@ pub enum Kind {
     ChatAction,
     ChatToolAction,
     PlanPriority,
+    PlanWait,
     PeerName,
     FixMain,
     OwnerMerge,
@@ -89,6 +91,7 @@ pub const BY: &[(&str, By)] = &[
     ("lead", By::Lead),
     ("boss", By::Boss),
     ("peer", By::Peer),
+    ("token", By::Token),
 ];
 
 /// Who did what an entry says: the owner, a lead session, the boss on its own (this agent: its
@@ -100,6 +103,8 @@ pub enum By {
     Lead,
     Boss,
     Peer,
+    /// A link token without a known user.
+    Token,
 }
 
 /// Where what an entry says came from, as `from` names them.
@@ -108,6 +113,7 @@ pub const FROM: &[(&str, Source)] = &[
     ("cli", Source::Cli),
     ("lead", Source::Lead),
     ("schedule", Source::Schedule),
+    ("api", Source::Api),
 ];
 
 /// Where what an entry says came from, when the log knows: the web UI (its Chat, Inbox and
@@ -120,6 +126,7 @@ pub enum Source {
     Cli,
     Lead,
     Schedule,
+    Api,
 }
 
 impl From<super::InboxFrom> for Source {
@@ -127,6 +134,17 @@ impl From<super::InboxFrom> for Source {
         match from {
             super::InboxFrom::WebUi => Self::WebUi,
             super::InboxFrom::CommandLine => Self::Cli,
+        }
+    }
+}
+
+impl From<PlanActionFrom> for Source {
+    fn from(from: PlanActionFrom) -> Self {
+        match from {
+            PlanActionFrom::WebUi => Self::WebUi,
+            PlanActionFrom::CommandLine => Self::Cli,
+            PlanActionFrom::Lead => Self::Lead,
+            PlanActionFrom::Api => Self::Api,
         }
     }
 }
@@ -148,6 +166,7 @@ impl AuditRecord {
             Self::Conversation(r) => r.ts_ms,
             Self::ChatAction(r) => r.ts_ms,
             Self::PlanPriority(r) => r.ts_ms,
+            Self::PlanWait(r) => r.ts_ms,
             Self::ChatToolAction(r) => r.ts_ms,
             Self::PeerName(r) => r.ts_ms,
             Self::FixMain(r) => r.ts_ms,
@@ -178,6 +197,7 @@ impl AuditRecord {
             Self::Conversation(_) => Kind::Conversation,
             Self::ChatAction(_) => Kind::ChatAction,
             Self::PlanPriority(_) => Kind::PlanPriority,
+            Self::PlanWait(_) => Kind::PlanWait,
             Self::ChatToolAction(_) => Kind::ChatToolAction,
             Self::PeerName(_) => Kind::PeerName,
             Self::FixMain(_) => Kind::FixMain,
@@ -205,7 +225,7 @@ impl AuditRecord {
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::MergeHold(r) => match r.from {
-                Some(MergeHoldFrom::Lead) => By::Lead,
+                Some(PlanActionFrom::Lead) => By::Lead,
                 // The plan's own merge=hold.
                 None => By::Boss,
                 Some(_) if r.by == "boss" => By::Boss,
@@ -219,6 +239,12 @@ impl AuditRecord {
             },
             Self::PlanPriority(r) if r.by == "you" => By::You,
             Self::PlanPriority(_) => By::Boss,
+            Self::PlanWait(r) => match r.by.as_str() {
+                "you" => By::You,
+                "a token" => By::Token,
+                _ if r.from == PlanActionFrom::Lead => By::Lead,
+                _ => By::Peer,
+            },
             Self::FixMain(r) => match r.fix_main {
                 FixMainEvent::RevertApproved
                 | FixMainEvent::RevertDeclined
@@ -239,11 +265,10 @@ impl AuditRecord {
     pub fn source(&self) -> Option<Source> {
         match self {
             Self::MergeHold(r) => match r.from? {
-                MergeHoldFrom::WebUi => Some(Source::WebUi),
-                MergeHoldFrom::CommandLine => Some(Source::Cli),
-                MergeHoldFrom::Lead => Some(Source::Lead),
-                MergeHoldFrom::Api => None,
+                PlanActionFrom::Api => None,
+                from => Some(from.into()),
             },
+            Self::PlanWait(r) => Some(r.from.into()),
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => {
                 Some(Source::WebUi)
             }
@@ -300,6 +325,7 @@ impl AuditRecord {
             Self::Conversation(r) => r.describe(),
             Self::ChatAction(r) => r.describe(),
             Self::PlanPriority(r) => r.describe(),
+            Self::PlanWait(r) => r.describe(),
             Self::ChatToolAction(r) => r.describe(),
             Self::PeerName(r) => r.describe(),
             Self::FixMain(r) => r.describe(),
@@ -576,6 +602,40 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn plan_wait_search_finds_named_leads_peers_and_released_issue_and_pull_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let mut record = PlanWaitRecord {
+            ts_ms: 1_000,
+            plan_wait: PlanWaitAction::StartNow,
+            plan: 3497,
+            run: "run-1".into(),
+            by: "lead session \"release\"".into(),
+            from: PlanActionFrom::Lead,
+            waits: vec![
+                crate::plan::Wait::parse("#123").unwrap(),
+                crate::plan::Wait::parse("acme/app#456").unwrap(),
+            ],
+        };
+        log.record_plan_wait(&record);
+        record.by = "peer alice".into();
+        record.from = PlanActionFrom::WebUi;
+        log.record_plan_wait(&record);
+        for (by, from, actor) in [
+            ("lead", "lead", "lead session \"release\", lead"),
+            ("peer", "web_ui", "peer alice, web UI"),
+        ] {
+            let filter = query("3497 #123 acme/app#456", "plan_wait", by, from, "", "");
+            let page = read_page(log.path(), &filter, None, 10).unwrap();
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(
+                page.records[0].words(),
+                format!("Plan 3497 starts now (by {actor}): it waited for #123 and acme/app#456")
+            );
+        }
+    }
+
     /// #2499: the audit API's search keeps the entries with each of its words (in the entry's
     /// text, step, pull request, plan or peer), of its kinds, by whom and from where it names,
     /// and in its time; and refuses a kind, by or from it doesn't know.
@@ -653,13 +713,13 @@ mod tests {
                 "",
                 "someone",
                 "",
-                "by is one of you, lead, boss, peer, not \"someone\"",
+                "by is one of you, lead, boss, peer, token, not \"someone\"",
             ),
             (
                 "",
                 "",
                 "mail",
-                "from is one of web_ui, cli, lead, schedule, not \"mail\"",
+                "from is one of web_ui, cli, lead, schedule, api, not \"mail\"",
             ),
         ] {
             let error = Filter::of_query(None, Some(kind), Some(by), Some(from), None, None, now)
