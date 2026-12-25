@@ -357,7 +357,7 @@
             <button type="button" class="btn small" id="plan-expand"
                     title="Edit the plan in a large editor, with peers, folders, skills and checks to insert" data-icon="edit">Open editor</button>
             <button type="button" class="btn small" id="schedule-open"
-                    title="Run this plan on its own at set times (e.g. weekdays 09:00)" data-icon="schedule">Schedule…</button>
+                    title="Run this plan on its own at set times on this agent" data-icon="schedule">Schedule…</button>
           </div>
         </div>
         <section id="develop-pane" class="develop-pane" aria-labelledby="develop-h" hidden>
@@ -795,7 +795,7 @@
           <h2 id="schedules-h">Schedules</h2>
           <span class="count" id="schedules-count"></span>
         </div>
-        <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one. How plans resume after failures and who answers their sign-offs: <a href="#settings/agent">plan settings</a>.</p>
+        <p class="muted small">Plans this agent runs on its own at set times. Each run is an evidence run. If the previous run is still going, the agent skips the next one. How plans resume after failures and who answers their sign-offs: <a href="#settings/agent">plan settings</a>.</p>
         <div class="task-filter-host" id="schedules-filter-host" hidden></div>
         <ol class="task-list" id="schedule-list"></ol>
       </section>
@@ -2060,13 +2060,14 @@
   <template>
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
-      <p class="muted small" id="schedule-desc">This agent runs the plan on its own while it runs, in its local time. Each run is saved under Evidence runs, and a run never overlaps the previous one.</p>
+      <p class="muted small" id="schedule-desc">This agent saves each run under Evidence runs. It skips a run if the previous one is still going.</p>
       <label class="field">
         <span>Name</span>
         <input id="schedule-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. nightly-learn…">
       </label>
       <fieldset class="field when-picker">
-        <legend>When</legend>
+        <legend>When (agent time)</legend>
+        <span id="when-zone" class="muted small"></span>
         <div class="when-row">
           <label class="field-inline">
             <span>Repeat</span>
@@ -2081,7 +2082,7 @@
           </label>
           <label class="field-inline" id="when-time-field">
             <span>at</span>
-            <input id="when-time" type="time" value="09:00">
+            <input id="when-time" type="time" value="09:00" aria-describedby="when-zone">
           </label>
           <span class="field-inline" id="when-interval-field" hidden>
             <span>every</span>
@@ -2096,7 +2097,7 @@
         <div class="day-toggles" id="when-days" role="group" aria-label="Days" hidden></div>
         <div class="field" id="when-custom-field" hidden>
           <label for="when-custom">When, as text</label>
-          <input id="when-custom" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. mon,wed,fri 17:00…" aria-describedby="when-custom-hint">
+          <input id="when-custom" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. mon,wed,fri 17:00…" aria-describedby="when-zone when-custom-hint">
           <span class="muted small" id="when-custom-hint">every 30m · every 2h · daily 09:00 · weekdays 08:30 · mon,fri 17:00</span>
         </div>
         <p class="when-preview" id="when-preview" role="status" aria-live="polite"></p>
@@ -2105,6 +2106,7 @@
         <input id="schedule-replan" type="checkbox">
         <span>Also replace its plan with the one in the editor</span>
       </label>
+      <div class="warn-text small" id="schedule-warning" role="status"></div>
       <p class="form-error" id="schedule-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="schedule-cancel">Cancel</button>

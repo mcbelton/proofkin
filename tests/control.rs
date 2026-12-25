@@ -1286,6 +1286,183 @@ async fn a_due_schedule_runs_an_offline_plan() {
     mesh.stop().await;
 }
 
+fn test_scheduler(
+    home: &std::path::Path,
+    when: &str,
+    created: chrono::DateTime<chrono::Local>,
+) -> Scheduler {
+    let profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    let mut schedule = Schedule::new("smoke", when, "check @worker Check", "").unwrap();
+    schedule.created_unix = created.timestamp();
+    let mut store = ScheduleStore::default();
+    store.add(schedule);
+    store.save(&profile.schedules_path()).unwrap();
+    Scheduler::new(
+        profile.schedules_path(),
+        Arc::new(|_| {
+            Ok(Box::pin(async {
+                Outcome {
+                    verdict: "PASS: checked".into(),
+                    run_id: Some("run-1".into()),
+                }
+            }))
+        }),
+    )
+}
+
+async fn finished_schedule(scheduler: &Scheduler) -> Schedule {
+    until("the run to finish", || !scheduler.is_running("smoke")).await;
+    ScheduleStore::load(scheduler.path())
+        .unwrap()
+        .schedules
+        .remove(0)
+}
+
+#[tokio::test]
+async fn a_ninety_minute_run_skips_the_hour_even_if_no_tick_saw_it_due() {
+    let home = tempfile::tempdir().unwrap();
+    let end = chrono::Local::now();
+    let start = end - chrono::Duration::minutes(90);
+    let slot = start - chrono::Duration::seconds(20);
+    let hour = chrono::Duration::hours(1);
+    let scheduler = test_scheduler(home.path(), "every 1h", slot - hour);
+    assert_eq!(scheduler.run_due(&start), ["smoke"]);
+    // The next tick isn't until after the run has ended.
+    let saved = finished_schedule(&scheduler).await;
+    assert_eq!(saved.last_skip.unwrap().due_unix, (slot + hour).timestamp());
+    assert_eq!(saved.last_run_id.as_deref(), Some("run-1"));
+    assert!(scheduler.run_due(&end).is_empty());
+    let next = slot + hour * 2;
+    assert!(
+        scheduler
+            .run_due(&(next - chrono::Duration::seconds(1)))
+            .is_empty()
+    );
+    assert_eq!(scheduler.run_due(&next), ["smoke"]);
+    assert!(finished_schedule(&scheduler).await.last_skip.is_none());
+}
+
+#[tokio::test]
+async fn a_daily_run_past_the_next_noon_waits_until_the_following_day() {
+    let home = tempfile::tempdir().unwrap();
+    let noon = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap();
+    let day = chrono::Days::new(1);
+    let scheduler = test_scheduler(
+        home.path(),
+        "daily 12:00",
+        noon - chrono::Duration::hours(1),
+    );
+    assert_eq!(scheduler.run_due(&noon), ["smoke"]);
+    // Before yielding to the run, tick a few minutes after tomorrow's slot.
+    let due = noon + day;
+    let late = due + chrono::Duration::minutes(5);
+    assert!(scheduler.run_due(&late).is_empty());
+    let held = ScheduleStore::load(scheduler.path()).unwrap();
+    let held = held.get("smoke").unwrap();
+    assert_eq!(held.next_run(), Some(due + day));
+    assert_eq!(held.last_status(), Some("running"));
+    let saved = finished_schedule(&scheduler).await;
+    assert_eq!(saved.last_skip.unwrap().due_unix, due.timestamp());
+    assert!(scheduler.run_due(&late).is_empty());
+    assert_eq!(scheduler.run_due(&(due + day)), ["smoke"]);
+    finished_schedule(&scheduler).await;
+}
+
+#[tokio::test]
+async fn slots_missed_while_off_run_once_at_start_without_shifting_the_next_slot() {
+    let home = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now();
+    let created = now - chrono::Duration::minutes(210);
+    let scheduler = test_scheduler(home.path(), "every 1h", created);
+    assert_eq!(scheduler.run_due(&now), ["smoke"]);
+    let saved = finished_schedule(&scheduler).await;
+    assert!(saved.last_skip.is_none());
+    assert!(!saved.due(&now));
+    assert!(
+        scheduler
+            .run_due(&(now + chrono::Duration::seconds(30)))
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler.run_due(&(now + chrono::Duration::minutes(30))),
+        ["smoke"]
+    );
+    finished_schedule(&scheduler).await;
+}
+
+#[test]
+fn schedule_add_help_distinguishes_an_overlap_from_agent_downtime() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["schedule", "add", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "agent's local time",
+        "checked before saving",
+        "first valid minute after the gap",
+        "only at its first occurrence",
+        "Slots due while the previous run is still going are skipped",
+        "first scheduled slot after it ends",
+        "once at startup",
+    ] {
+        assert!(help.contains(rule), "missing {rule}: {help}");
+    }
+}
+
+#[tokio::test]
+async fn schedule_list_shows_the_latest_skipped_slot_and_why() {
+    let home = tempfile::tempdir().unwrap();
+    let start = chrono::Local::now();
+    let hour = chrono::Duration::hours(1);
+    let scheduler = test_scheduler(home.path(), "every 1h", start - hour);
+    assert_eq!(scheduler.run_due(&start), ["smoke"]);
+    let due = start + hour * 2;
+    assert!(
+        scheduler
+            .run_due(&(due + chrono::Duration::minutes(7)))
+            .is_empty()
+    );
+    finished_schedule(&scheduler).await;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["schedule", "list", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = String::from_utf8(out.stdout).unwrap();
+    let zone = proofkin::schedule::local_zone_name().unwrap_or_else(|| "local".into());
+    assert!(
+        list.contains(&format!("Agent time: {zone} (now UTC")),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "next: {}",
+            (due + hour).format("%a %Y-%m-%d %H:%M UTC%:z")
+        )),
+        "{list}"
+    );
+    let expected = format!(
+        "Skipped {}: the run before was still going",
+        due.format("%a %Y-%m-%d %H:%M UTC%:z")
+    );
+    assert!(list.contains(&expected), "{list}");
+    assert!(list.contains("run: PASS: checked"), "{list}");
+}
+
 #[tokio::test]
 async fn standby_survives_restart_until_the_owner_brings_it_online() {
     let mut mesh = Mesh::new().await;

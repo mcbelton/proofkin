@@ -3073,17 +3073,36 @@ proofkin schedule add night --when "weekdays 22:00" --plan night.plan --profile 
 proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --profile boss
 ```
 
-| `--when` (local time) | Runs |
+| `--when` (agent's time zone) | Runs |
 | --- | --- |
-| `every 30m`, `every 2h`, `every 1d` | that long after the last run (at most every 5 minutes) |
+| `every 30m`, `every 2h`, `every 1d` | fixed intervals from when you set or resume the schedule (at most every 5 minutes) |
 | `daily 09:00` or `every day at 09:00` | every day at that time |
 | `weekdays 08:30`, `weekends 10:00` | Monday to Friday, or Saturday and Sunday |
 | `mon,wed,fri 17:00` | on those days |
 
 - Schedules run while the profile's agent runs, with or without the web UI. Changes made
   with the CLI are picked up within 30 seconds, without a restart.
-- A schedule never overlaps itself: if a run is still going when the next one is due, the
-  next one is skipped. A run missed while the agent was off runs **once** when it starts.
+- **Time zone.** The **Schedule this plan** dialog names the agent's time zone and
+  current UTC offset, for example `America/New_York (now UTC−05:00)`. If your browser is
+  in the same zone, that's the only label you need. In another zone, the preview, card
+  and toast show the agent's time with its zone, for example `09:00 AM America/New_York`,
+  not the browser's time. `proofkin schedule list` names the zone and shows the UTC
+  offset at each next or skipped run. `GET /api/schedules` and `POST /api/schedule-preview`
+  return `time_zone` with the IANA name when available, the current `offset_seconds` and
+  `offsets` for any listed times with a different offset. If the system has no name for
+  the zone, the UTC offsets still identify the times.
+- **Clock changes.** When the spring change skips a schedule's time (`daily 02:30` when the
+  clocks go from 02:00 to 03:00), the run still happens that day, at the first valid time
+  after the gap: 03:00. A time in the hour the autumn change repeats runs **once**, at its
+  first occurrence.
+- A schedule never overlaps itself: if a run is still going when the next one is due, that
+  run is **skipped**, not started when the earlier one ends. The next run is the first
+  slot after the earlier run ends: an `every 1h` run due at 09:00 that ends at 10:30 is
+  followed by the 11:00 slot, and a `daily 02:00` run that lasts past the next 02:00
+  is followed by the 02:00 of the day after. The schedule's card and
+  `proofkin schedule list` show the last skipped run and why ("Skipped 21:41: the run before
+  was still going"). If the agent missed one or more slots while off, it runs the plan
+  **once** at startup. A late start doesn't shift later slots.
 - A scheduled run that goes on after the agent restarts is still its schedule's: the
   schedule shows it running, Run now and its next due time wait for it, and its result is
   recorded when it ends, cancelled or failed too. Its result never goes on a schedule that
@@ -3092,7 +3111,16 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   A run whose schedule was removed or replaced goes on as a plain plan too: the feed says
   it isn't recorded on the schedule, and a schedule that replaced it keeps its own last
   result.
-- The plan is checked like any other before it runs. If it can't start (say a peer it
+- **The plan is checked when you schedule it.** **Schedule…** and **Save changes** run the
+  plan check, as **Run plan** does, and show its result in the dialog. An error no run could
+  get past (an unknown peer, folder, skill or check, or a peer that isn't on the allowlist)
+  refuses the schedule and says why, in the check's words. An allowlisted peer that's
+  offline doesn't prevent saving: the dialog warns you, for example "alice isn't connected
+  now: each run waits up to an hour for it." `POST /api/schedules`,
+  `PUT /api/schedules/{name}` and `proofkin schedule add` use the same check. Without a
+  running web UI, the CLI uses the saved profile and allowlist. A peer's folders and
+  checks can only be verified when the peer is connected.
+- The plan is checked again before each run. If it can't start (say a peer it
   needs is still reconnecting after a restart), it is tried again every 2 minutes for an
   hour, then recorded as **missed** with the reason, and the schedule counts on from then.
   **Run now** says at once why a run can't start.
@@ -3100,7 +3128,8 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   caught up.
 - In the web UI, **Plan** mode has **Schedule…** to schedule the plan in the editor: pick
   how often (every day, weekdays, weekends, days you pick, every few minutes, hours or
-  days, or the text form) and see the next three runs before you save. The
+  days, or the text form) and see the plan check and the next three runs, with the
+  agent's time zone, before you save. The
   **Schedules** panel shows each schedule in plain words ("Weekdays at 08:30"), when it
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs

@@ -9,12 +9,19 @@
 //! - `weekdays 08:30` (Monday to Friday), `weekends 10:00`;
 //! - `mon,wed,fri 17:00`.
 //!
-//! A schedule never overlaps itself: a run that is due while the previous one is
-//! still going is skipped. A due run that can't start (e.g. its peer is offline) is
-//! tried again every two minutes for an hour, then recorded as missed; runs missed
-//! while the agent was off run once when it starts again, within that hour.
+//! If the clock skips a scheduled time, the slot moves to the first valid minute
+//! after the gap that day. If the clock repeats a time, only the first occurrence counts.
+//! The UI and CLI check plans before saving. An unknown peer is an error; an
+//! allowlisted peer being offline is a warning. Each run checks the plan again.
+//!
+//! A schedule skips each slot that falls due while its previous run is still going.
+//! It runs next at the first scheduled slot after that run ends. A late start doesn't
+//! shift the slots. If the agent missed one or more slots while off, it runs the
+//! schedule once at startup.
+//! A due run that can't start (e.g. its peer is offline) is tried again every two
+//! minutes for an hour, then recorded as missed.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -30,13 +37,58 @@ use crate::profile::validate_name;
 /// The shortest interval between runs.
 pub const MIN_INTERVAL_MINUTES: u64 = 5;
 
+/// Local slot and its offset on that date, for the CLI and activity feed.
+pub const DISPLAY_TIME: &str = "%a %Y-%m-%d %H:%M UTC%:z";
+
+/// The agent's IANA zone, when the system names it. A copied zone file or a
+/// custom POSIX rule may have no name; the offsets still come from `Local`.
+#[cfg(unix)]
+pub fn local_zone_name() -> Option<String> {
+    let zone = std::env::var("TZ").ok().or_else(|| {
+        std::fs::read_link("/etc/localtime")
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .or_else(|| std::fs::read_to_string("/etc/timezone").ok())
+    })?;
+    let zone = zone.trim().trim_start_matches(':');
+    let name = zone.rsplit("zoneinfo/").next()?;
+    (!name.is_empty()
+        && !name.starts_with('/')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b)))
+    .then(|| name.to_owned())
+}
+
+/// Windows' ICU maps its time zone ID to an IANA name.
+#[cfg(windows)]
+pub fn local_zone_name() -> Option<String> {
+    #[link(name = "icu")]
+    unsafe extern "C" {
+        fn ucal_getHostTimeZone(result: *mut u16, capacity: i32, status: *mut i32) -> i32;
+    }
+    let mut name = [0; 128];
+    let mut status = 0;
+    // ICU's host-zone detection is not thread safe.
+    static DETECT: Mutex<()> = Mutex::new(());
+    let _guard = DETECT.lock().unwrap();
+    // SAFETY: ICU writes at most capacity UTF-16 units and sets the error code.
+    let len = unsafe { ucal_getHostTimeZone(name.as_mut_ptr(), name.len() as i32, &mut status) };
+    if status > 0 || len <= 0 {
+        return None;
+    }
+    String::from_utf16(name.get(..len as usize)?)
+        .ok()
+        .filter(|name| name != "Etc/Unknown")
+}
+
 const HELP: &str =
     "use e.g. 'every 30m', 'every 2h', 'daily 09:00', 'weekdays 08:30' or 'mon,fri 17:00'";
 
 /// When a schedule runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum When {
-    /// Every so many minutes after the last run.
+    /// Slots spaced this many minutes apart.
     Every(u64),
     /// At a time of day, on some weekdays (none listed: every day).
     At { days: Vec<Weekday>, time: NaiveTime },
@@ -129,8 +181,13 @@ impl When {
                     if !days.is_empty() && !days.contains(&date.weekday()) {
                         continue;
                     }
-                    // A time skipped by a clock change has no run that day.
-                    if let Some(at) = tz.from_local_datetime(&date.and_time(*time)).earliest()
+                    // Resolve the day's one slot before testing whether it has passed.
+                    let local = date.and_time(*time);
+                    let slot = (0..)
+                        .map(|m| local + chrono::Duration::minutes(m))
+                        .take_while(|t| t.date() == date)
+                        .find_map(|t| tz.from_local_datetime(&t).earliest());
+                    if let Some(at) = slot
                         && at > *after
                     {
                         return at;
@@ -151,6 +208,18 @@ pub const RETRY_SECS: i64 = 120;
 /// How long a due run that can't start is retried before it is counted as missed.
 pub const GRACE_SECS: i64 = 3600;
 
+/// The latest slot skipped while the preceding run still held the schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedRun {
+    pub due_unix: i64,
+    pub reason: String,
+}
+
+/// The last interval slot through `at`, even after many slots away.
+fn interval_slot(anchor: i64, minutes: u64, at: i64) -> i64 {
+    at - (at - anchor) % (minutes as i64 * 60)
+}
+
 /// A plan the agent runs on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
@@ -169,8 +238,7 @@ pub struct Schedule {
     #[serde(default = "yes")]
     pub enabled: bool,
     pub created_unix: i64,
-    /// When its time counts from, if later than its last run: when it was resumed,
-    /// changed, or a run was missed.
+    /// When its slots count from: a resume, a change, a miss or the last skipped slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +249,9 @@ pub struct Schedule {
     /// The last run's evidence run id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
+    /// Kept separately so the actual run retains its restart link, verdict and evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skip: Option<SkippedRun>,
     /// A due run couldn't start: try again at this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_unix: Option<i64>,
@@ -204,6 +275,7 @@ impl Schedule {
             last_run_unix: None,
             last_result: None,
             last_run_id: None,
+            last_skip: None,
             retry_unix: None,
         })
     }
@@ -212,25 +284,61 @@ impl Schedule {
         (self.name.clone(), self.created_unix, self.id.clone())
     }
 
-    /// The time its next run counts from.
-    fn since(&self) -> i64 {
-        self.created_unix
-            .max(self.last_run_unix.unwrap_or(i64::MIN))
-            .max(self.anchor_unix.unwrap_or(i64::MIN))
+    fn next_slot<Tz: TimeZone>(&self, when: &When, zone: &Tz) -> Option<DateTime<Tz>> {
+        if !self.enabled {
+            return None;
+        }
+        let anchor = self.anchor_unix.unwrap_or(self.created_unix);
+        let started = self.last_run_unix.unwrap_or(anchor).max(anchor);
+        // A late tick or a catch-up run consumes all slots through its start, without
+        // moving the interval to the time the agent happened to start the run.
+        let since = match when {
+            When::Every(minutes) => interval_slot(anchor, *minutes, started),
+            When::At { .. } => started,
+        };
+        Some(when.next_after(&zone.timestamp_opt(since, 0).single()?))
     }
 
     /// When it runs next (`None` when disabled or `when` is invalid).
     pub fn next_run(&self) -> Option<DateTime<Local>> {
-        if !self.enabled {
-            return None;
-        }
-        let since = Local.timestamp_opt(self.since(), 0).single()?;
-        Some(When::parse(&self.when).ok()?.next_after(&since))
+        self.next_slot(&When::parse(&self.when).ok()?, &Local)
+    }
+
+    /// Consume every slot through `now` that this run held, remembering the latest.
+    fn skip_due<Tz: TimeZone>(&mut self, now: &DateTime<Tz>) -> bool {
+        let Ok(when) = When::parse(&self.when) else {
+            return false;
+        };
+        let Some(mut due) = self
+            .next_slot(&when, &now.timezone())
+            .filter(|due| due <= now)
+        else {
+            return false;
+        };
+        let due_unix = match when {
+            When::Every(minutes) => interval_slot(due.timestamp(), minutes, now.timestamp()),
+            When::At { .. } => loop {
+                let next = when.next_after(&due);
+                if next > *now {
+                    break due.timestamp();
+                }
+                due = next;
+            },
+        };
+        self.anchor_unix = Some(due_unix);
+        self.last_skip = Some(SkippedRun {
+            due_unix,
+            reason: "the run before was still going".into(),
+        });
+        true
     }
 
     /// Its next `n` run times.
     pub fn next_runs(&self, n: usize) -> Vec<DateTime<Local>> {
-        let (Some(mut at), Ok(when)) = (self.next_run(), When::parse(&self.when)) else {
+        let Ok(when) = When::parse(&self.when) else {
+            return Vec::new();
+        };
+        let Some(mut at) = self.next_slot(&when, &Local) else {
             return Vec::new();
         };
         let mut runs = vec![at];
@@ -410,12 +518,15 @@ impl ScheduleLink {
     /// Records how this run ended on its schedule in the store at `path`, if that still records
     /// it as running, or as ended in the same evidence run: never on one that replaced it.
     pub fn record(&self, path: &Path, outcome: &Outcome) -> Result<()> {
+        let ended = Local::now();
         ScheduleStore::update(path, |store| {
             let schedule = store.get_mut(&self.name).filter(|s| {
                 let recorded = s.last_run_id.is_some() && s.last_run_id == outcome.run_id;
                 self.runs_in(s) || (self.is_of(s) && recorded)
             });
             if let Some(s) = schedule {
+                // A slot can fall due between the last tick and the run's end.
+                s.skip_due(&ended);
                 s.last_result = Some(outcome.verdict.clone());
                 s.last_run_id = outcome.run_id.clone();
             }
@@ -449,8 +560,9 @@ pub type Launch = Arc<dyn Fn(Schedule) -> Result<Run> + Send + Sync>;
 /// One schedule, not another of its name: its name, `created_unix` and `id`.
 type Key = (String, i64, String);
 
-/// The schedules running now.
-type RunningSet = Arc<Mutex<HashSet<Key>>>;
+/// A reservation blocks other starts, but only a launched run (with its start time)
+/// can skip slots. A failed launch must leave them available for retry.
+type RunningSet = Arc<Mutex<HashMap<Key, Option<i64>>>>;
 
 /// Removes a schedule from the running set however its run ends (even a panic).
 struct Running {
@@ -461,7 +573,12 @@ struct Running {
 impl Running {
     /// Holds schedule `key` as running, unless it runs already.
     fn hold(set: &RunningSet, key: Key) -> Option<Self> {
-        set.lock().unwrap().insert(key.clone()).then(|| Self {
+        let mut running = set.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = running.entry(key.clone()) else {
+            return None;
+        };
+        slot.insert(None);
+        Some(Self {
             set: set.clone(),
             key,
         })
@@ -498,7 +615,7 @@ impl Scheduler {
         }
     }
 
-    /// Calls `changed` whenever the scheduler records a start, a verdict, a retry or a miss.
+    /// Calls `changed` whenever the scheduler records a start, verdict, skip, retry or miss.
     pub fn on_change(mut self, changed: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.changed = Some(changed);
         self
@@ -510,12 +627,12 @@ impl Scheduler {
 
     /// A run of a schedule named `name` is going, the one of that name now or one it replaced.
     pub fn is_running(&self, name: &str) -> bool {
-        self.running.lock().unwrap().iter().any(|(n, ..)| n == name)
+        self.running.lock().unwrap().keys().any(|(n, ..)| n == name)
     }
 
     /// A run of `schedule` itself is going (not of one it replaced under its name).
     pub fn is_running_schedule(&self, schedule: &Schedule) -> bool {
-        self.running.lock().unwrap().contains(&schedule.key())
+        self.running.lock().unwrap().contains_key(&schedule.key())
     }
 
     /// Checks for due schedules every `tick`, the first time after one `tick` (so
@@ -532,8 +649,8 @@ impl Scheduler {
         })
     }
 
-    /// Starts every enabled schedule due at `now` that isn't running; returns the
-    /// names of those that started. A due run that can't start (e.g. its peer is
+    /// Skips slots held by a running schedule and starts every other enabled schedule
+    /// due at `now`, returning the names started. A run that can't start (e.g. its peer is
     /// offline) is tried again every [`RETRY_SECS`] for [`GRACE_SECS`], then
     /// counted as missed.
     pub fn run_due(&self, now: &DateTime<Local>) -> Vec<String> {
@@ -542,12 +659,32 @@ impl Scheduler {
         };
         let mut started = Vec::new();
         for s in store.schedules.into_iter().filter(|s| s.due(now)) {
+            if self.is_running_schedule(&s) {
+                let key = s.key();
+                let skipped = ScheduleStore::update(&self.path, |store| {
+                    let Some(Some(start)) = self.running.lock().unwrap().get(&key).copied() else {
+                        return Ok(false);
+                    };
+                    Ok(store.get_mut(&s.name).is_some_and(|current| {
+                        current.key() == key
+                            && current.last_run_unix == Some(start)
+                            && current.skip_due(now)
+                    }))
+                });
+                match skipped {
+                    Ok(true) => self.notify(),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("could not record skipped run of '{}': {e:#}", s.name),
+                }
+                continue;
+            }
             let at = now.timestamp();
             let due_unix = s
                 .next_run()
                 .map_or(at, |t| t.timestamp())
                 .max(self.started_unix);
             let could_not_start = |s: &mut Schedule, e: &anyhow::Error| {
+                s.last_skip = None;
                 if at - due_unix > GRACE_SECS {
                     s.last_result = Some(format!("missed: {e:#}"));
                     s.anchor_unix = Some(at);
@@ -656,6 +793,7 @@ impl Scheduler {
                 s.last_run_unix = Some(now.timestamp());
                 s.last_result = Some("running".into());
                 s.last_run_id = None;
+                s.last_skip = None;
                 s.retry_unix = None;
                 (before, s.clone())
             }))
@@ -674,6 +812,7 @@ impl Scheduler {
                         s.last_run_unix = before.last_run_unix;
                         s.last_result = before.last_result;
                         s.last_run_id = before.last_run_id;
+                        s.last_skip = before.last_skip;
                         s.retry_unix = before.retry_unix;
                         failed(s, &e);
                     }
@@ -696,6 +835,10 @@ impl Scheduler {
     /// evidence run id on the schedule `link` names if that still records this run as running
     /// (never on one that replaced it), then frees the schedule and says it changed.
     fn finish(&self, guard: Running, link: ScheduleLink, run: Run) {
+        self.running
+            .lock()
+            .unwrap()
+            .insert(link.key(), Some(link.run_unix));
         let this = self.clone();
         tokio::spawn(async move {
             use futures_util::FutureExt;
@@ -724,7 +867,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Timelike, Utc};
+    use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Timelike, Utc};
 
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text)
@@ -797,6 +940,101 @@ mod tests {
             When::parse("sun 18:30").unwrap().next_after(&friday_noon),
             at("2026-11-22T18:30:00Z")
         );
+    }
+
+    // Berlin's 2026 transitions, independent of the test machine's local zone.
+    #[derive(Clone, Copy)]
+    struct Berlin2026;
+
+    impl TimeZone for Berlin2026 {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(&self, date: &NaiveDate) -> LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_date(&self, date: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let winter = FixedOffset::east_opt(3600).unwrap();
+            let summer = FixedOffset::east_opt(7200).unwrap();
+            match (local.month(), local.day(), local.hour()) {
+                (3, 29, 2) => LocalResult::None,
+                (10, 25, 2) => LocalResult::Ambiguous(summer, winter),
+                t if ((3, 29, 3)..(10, 25, 2)).contains(&t) => LocalResult::Single(summer),
+                _ => LocalResult::Single(winter),
+            }
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            let summer = ((3, 29, 1)..(10, 25, 1)).contains(&(utc.month(), utc.day(), utc.hour()));
+            FixedOffset::east_opt(if summer { 7200 } else { 3600 }).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_time_in_the_spring_gap_runs_once_at_the_first_valid_minute() {
+        let daily = When::parse("daily 02:30").unwrap();
+        let before = Berlin2026.with_ymd_and_hms(2026, 3, 28, 2, 30, 0).unwrap();
+        let run = daily.next_after(&before);
+        assert_eq!(run.to_rfc3339(), "2026-03-29T03:00:00+02:00");
+        assert_eq!(
+            daily.next_after(&run).to_rfc3339(),
+            "2026-03-30T02:30:00+02:00"
+        );
+        assert_eq!(When::parse("sun 02:30").unwrap().next_after(&before), run);
+    }
+
+    #[test]
+    fn a_repeated_autumn_time_runs_only_at_its_first_occurrence() {
+        let daily = When::parse("daily 02:30").unwrap();
+        let before = Berlin2026.with_ymd_and_hms(2026, 10, 24, 2, 30, 0).unwrap();
+        let run = daily.next_after(&before);
+        assert_eq!(run.to_rfc3339(), "2026-10-25T02:30:00+02:00");
+        assert_eq!(
+            daily.next_after(&run).to_rfc3339(),
+            "2026-10-26T02:30:00+01:00"
+        );
+    }
+
+    #[test]
+    fn an_overlapping_run_skips_the_adjusted_clock_change_slot_only_once() {
+        for (month, day, slot, offset) in [(3, 29, "03:00", "+02:00"), (10, 25, "02:30", "+01:00")]
+        {
+            let mut schedule =
+                Schedule::new("nightly", "daily 02:30", "check @worker Check", "").unwrap();
+            let when = When::parse(&schedule.when).unwrap();
+            let start = Berlin2026
+                .with_ymd_and_hms(2026, month, day - 1, 2, 30, 0)
+                .unwrap();
+            schedule.created_unix = start.timestamp() - 3600;
+            schedule.last_run_unix = Some(start.timestamp());
+            let due = schedule.next_slot(&when, &Berlin2026).unwrap();
+            assert_eq!(
+                due.to_rfc3339(),
+                format!("2026-{month:02}-{day}T{slot}:00+02:00")
+            );
+            assert!(!schedule.skip_due(&(due - chrono::Duration::seconds(1))));
+            assert!(schedule.skip_due(&due));
+            let end = Berlin2026
+                .with_ymd_and_hms(2026, month, day, 4, 0, 0)
+                .unwrap();
+            assert!(!schedule.skip_due(&end));
+            assert_eq!(
+                schedule.last_skip.as_ref().unwrap().due_unix,
+                due.timestamp()
+            );
+            assert_eq!(
+                schedule.next_slot(&when, &Berlin2026).unwrap().to_rfc3339(),
+                format!("2026-{month:02}-{}T02:30:00{offset}", day + 1)
+            );
+        }
     }
 
     #[tokio::test]
@@ -1052,6 +1290,9 @@ mod tests {
                 if !*online.lock().unwrap() {
                     let run_now = me.get().unwrap().trigger("hourly").unwrap_err();
                     assert!(run_now.to_string().contains("already running"));
+                    // A tick during a slow launch must not consume a slot if the launch fails.
+                    let later = s.next_run().unwrap();
+                    assert!(me.get().unwrap().run_due(&later).is_empty());
                     bail!("worker is not connected");
                 }
                 let mut wait = wait.clone();
@@ -1072,6 +1313,7 @@ mod tests {
         assert_eq!(failed.last_status(), Some("not-run"), "{failed:?}");
         assert_eq!(failed.last_run_unix, None, "it didn't run");
         assert_eq!(failed.retry_unix, Some(now.timestamp() + RETRY_SECS));
+        assert_eq!(failed.next_run(), due.next_run(), "still due for retry");
 
         *online.lock().unwrap() = true;
         scheduler.trigger("hourly").unwrap();

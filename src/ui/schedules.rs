@@ -1,6 +1,104 @@
 use super::*;
 
-fn schedules_json(s: &Shared) -> Result<Value, ApiError> {
+/// Keep the agent's offsets even when the browser has different zone data.
+/// Only instants on a different offset (e.g. across a DST change) need entries.
+#[derive(Serialize, Deserialize)]
+struct ScheduleZone {
+    name: Option<String>,
+    offset_seconds: i32,
+    offsets: std::collections::BTreeMap<i64, i32>,
+}
+
+impl ScheduleZone {
+    fn now() -> Self {
+        Self {
+            name: crate::schedule::local_zone_name(),
+            offset_seconds: chrono::Local::now().offset().local_minus_utc(),
+            offsets: Default::default(),
+        }
+    }
+
+    fn record(&mut self, time: &chrono::DateTime<chrono::Local>) -> i64 {
+        let offset = time.offset().local_minus_utc();
+        if offset != self.offset_seconds {
+            self.offsets.insert(time.timestamp(), offset);
+        }
+        time.timestamp()
+    }
+
+    fn at(&self, unix: i64) -> Result<chrono::DateTime<chrono::FixedOffset>> {
+        let seconds = self
+            .offsets
+            .get(&unix)
+            .copied()
+            .unwrap_or(self.offset_seconds);
+        let offset = chrono::FixedOffset::east_opt(seconds).context("invalid schedule offset")?;
+        let time = chrono::DateTime::from_timestamp(unix, 0).context("invalid schedule time")?;
+        Ok(time.with_timezone(&offset))
+    }
+}
+
+/// The fields of GET /api/schedules used by `schedule list`. The CLI's TZ may
+/// differ from the running agent's, even on the same machine.
+#[derive(Deserialize)]
+pub struct ScheduleListing {
+    time_zone: ScheduleZone,
+    pub schedules: Vec<ScheduleLine>,
+}
+
+#[derive(Deserialize)]
+pub struct ScheduleLine {
+    pub name: String,
+    pub when: String,
+    pub source: String,
+    pub next_unix: Option<i64>,
+    pub last_skip: Option<crate::schedule::SkippedRun>,
+    pub last_result: Option<String>,
+}
+
+impl ScheduleListing {
+    pub(super) fn local(profile: &Profile) -> Result<Self> {
+        let store = crate::schedule::ScheduleStore::load(&profile.schedules_path())?;
+        let mut time_zone = ScheduleZone::now();
+        let mut schedules = Vec::new();
+        for s in store.schedules {
+            if let Some(skip) = &s.last_skip {
+                let due = chrono::DateTime::from_timestamp(skip.due_unix, 0)
+                    .context("invalid skipped run time")?;
+                time_zone.record(&due.with_timezone(&chrono::Local));
+            }
+            schedules.push(ScheduleLine {
+                next_unix: s.next_run().map(|t| time_zone.record(&t)),
+                name: s.name,
+                when: s.when,
+                source: s.source,
+                last_skip: s.last_skip,
+                last_result: s.last_result,
+            });
+        }
+        Ok(Self {
+            time_zone,
+            schedules,
+        })
+    }
+
+    pub fn zone(&self) -> Result<String> {
+        let name = self.time_zone.name.as_deref().unwrap_or("local");
+        let offset = chrono::FixedOffset::east_opt(self.time_zone.offset_seconds)
+            .context("invalid schedule offset")?;
+        Ok(format!("{name} (now UTC{offset})"))
+    }
+
+    pub fn time(&self, unix: i64) -> Result<String> {
+        Ok(self
+            .time_zone
+            .at(unix)?
+            .format(crate::schedule::DISPLAY_TIME)
+            .to_string())
+    }
+}
+
+fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError> {
     let store = crate::schedule::ScheduleStore::load(&s.info.profile.schedules_path())
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let running = |sch: &crate::schedule::Schedule| {
@@ -8,12 +106,25 @@ fn schedules_json(s: &Shared) -> Result<Value, ApiError> {
             .get()
             .is_some_and(|x| x.is_running_schedule(sch))
     };
-    Ok(json!(
+    let mut zone = ScheduleZone::now();
+    answer["schedules"] = json!(
         store
             .schedules
             .iter()
             .map(|sch| {
                 let running = running(sch);
+                for unix in [
+                    sch.last_run_unix,
+                    sch.retry_unix,
+                    sch.last_skip.as_ref().map(|skip| skip.due_unix),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(time) = chrono::DateTime::from_timestamp(unix, 0) {
+                        zone.record(&time.with_timezone(&chrono::Local));
+                    }
+                }
                 // A run recorded as running that isn't (the agent stopped mid-run and the run
                 // didn't go on as this schedule's), or a run of one it replaced: not this one's.
                 let status = match sch.last_status() {
@@ -30,21 +141,24 @@ fn schedules_json(s: &Shared) -> Result<Value, ApiError> {
                     "running": running,
                     "steps": crate::plan::Plan::parse(&sch.plan).map(|p| p.steps.len()).unwrap_or(0),
                     "plan": sch.plan,
-                    "next_unix": sch.next_run().map(|t| t.timestamp()),
-                    "next_runs": sch.next_runs(3).iter().map(|t| t.timestamp()).collect::<Vec<_>>(),
+                    "next_unix": sch.next_run().map(|t| zone.record(&t)),
+                    "next_runs": sch.next_runs(3).iter().map(|t| zone.record(t)).collect::<Vec<_>>(),
                     "retry_unix": sch.retry_unix,
                     "last_run_unix": sch.last_run_unix,
                     "last_result": sch.last_result,
                     "last_status": status,
                     "last_run_id": sch.last_run_id,
+                    "last_skip": sch.last_skip,
                 })
             })
             .collect::<Vec<_>>()
-    ))
+    );
+    answer["time_zone"] = json!(zone);
+    Ok(Json(answer))
 }
 
 pub(super) async fn list_schedules(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, json!({}))
 }
 
 /// Changes the profile's schedules under their lock, then tells the page.
@@ -56,6 +170,114 @@ fn change_schedules<T>(
         .map_err(|e| bad_request(format!("{e:#}")))?;
     s.send(json!({ "type": "schedules" }));
     Ok(out)
+}
+
+/// Plain lines for the CLI and the schedule dialog, with the same step names as Run plan.
+#[derive(Serialize, Deserialize)]
+pub struct ScheduleMessages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<ScheduleStart>,
+}
+
+/// `schedule add` saves the same anchor the agent used for the first slot.
+#[derive(Serialize, Deserialize)]
+pub struct ScheduleStart {
+    pub created_unix: i64,
+    pub next: String,
+}
+
+impl ScheduleMessages {
+    fn of(problems: &[crate::plan::Problem]) -> Self {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        let mut notes = Vec::new();
+        for p in problems {
+            let line = match &p.step {
+                Some(step) => format!("step {step}: {}", p.message),
+                None => p.message.clone(),
+            };
+            if p.error {
+                errors.push(line);
+            } else if p.info {
+                notes.push(line);
+            } else {
+                warnings.push(line);
+            }
+        }
+        Self {
+            error: (!errors.is_empty()).then(|| errors.join("\n")),
+            warnings,
+            notes,
+            start: None,
+        }
+    }
+}
+
+async fn check_live(s: &Shared, text: &str) -> Result<Vec<crate::plan::Problem>, ApiError> {
+    let plan = Plan::parse(text)
+        .map_err(|e| bad_request(format!("the scheduled plan is invalid: {e:#}")))?;
+    s.agent.settle_peers().await;
+    Ok(ops::PlanCheck::live(s).problems(text, &plan, true).await)
+}
+
+/// Check the exact text to be saved, before taking the schedules lock.
+async fn checked_plan(s: &Shared, text: &str) -> Result<Value, ApiError> {
+    let problems = check_live(s, text).await?;
+    let messages = ScheduleMessages::of(&problems);
+    let mut answer = json!(messages);
+    answer["problems"] = json!(problems);
+    if messages.error.is_some() {
+        return Err((StatusCode::BAD_REQUEST, Json(answer)));
+    }
+    Ok(answer)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ScheduleCheck {
+    text: String,
+    when: Option<String>,
+    /// Only plans from the editor may use the owner's display names. The CLI
+    /// and an existing schedule use real peer names.
+    #[serde(default)]
+    shown_names: bool,
+}
+
+pub(super) async fn check_schedule(
+    State(s): State<AppState>,
+    Json(body): Json<ScheduleCheck>,
+) -> Result<Json<ScheduleMessages>, ApiError> {
+    let text = if body.shown_names {
+        s.shown_names().real_targets(&body.text)
+    } else {
+        body.text
+    };
+    let problems = check_live(&s, &text).await?;
+    let mut messages = ScheduleMessages::of(&problems);
+    if let Some(when) = body.when {
+        let when =
+            crate::schedule::When::parse(&when).map_err(|e| bad_request(format!("{e:#}")))?;
+        let now = chrono::Local::now();
+        messages.start = Some(ScheduleStart {
+            created_unix: now.timestamp(),
+            next: when
+                .next_after(&now)
+                .format(crate::schedule::DISPLAY_TIME)
+                .to_string(),
+        });
+    }
+    Ok(Json(messages))
+}
+
+pub(super) async fn check_offline(profile: &Profile, text: &str) -> Result<ScheduleMessages> {
+    let plan = Plan::parse(text).context("the scheduled plan is invalid")?;
+    let check = ops::PlanCheck::offline(profile)?;
+    Ok(ScheduleMessages::of(
+        &check.problems(text, &plan, true).await,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -80,6 +302,7 @@ pub(super) async fn add_schedule(
     let plan = s.shown_names().real_targets(&body.plan);
     let schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
         .map_err(|e| bad_request(format!("{e:#}")))?;
+    let answer = checked_plan(&s, &schedule.plan).await?;
     let next = schedule.next_run();
     change_schedules(&s, |store| {
         if store.get(&schedule.name).is_some() {
@@ -97,11 +320,11 @@ pub(super) async fn add_schedule(
             "Scheduled plan '{}' ({}); next run {}",
             body.name,
             body.when.trim(),
-            next.map(|t| t.format("%a %Y-%m-%d %H:%M").to_string())
+            next.map(|t| t.format(crate::schedule::DISPLAY_TIME).to_string())
                 .unwrap_or_default()
         ),
     );
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, answer)
 }
 
 #[derive(Deserialize)]
@@ -112,6 +335,12 @@ pub(super) struct ScheduleEdit {
     plan: Option<String>,
 }
 
+// The picker can spell the same interval differently (e.g. every 60m as every
+// 1h). Saving just the plan must keep the slots the preview showed.
+fn same_when(schedule: &crate::schedule::Schedule, when: &crate::schedule::When) -> bool {
+    crate::schedule::When::parse(&schedule.when).is_ok_and(|saved| saved == *when)
+}
+
 /// Changes when a schedule runs (counting from now) and/or the plan it runs.
 pub(super) async fn edit_schedule(
     State(s): State<AppState>,
@@ -119,39 +348,71 @@ pub(super) async fn edit_schedule(
     Json(body): Json<ScheduleEdit>,
 ) -> Result<Json<Value>, ApiError> {
     // Its steps' peers by their real names (#1890).
+    let store = crate::schedule::ScheduleStore::load(&s.info.profile.schedules_path())
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let current = store
+        .get(&name)
+        .ok_or_else(|| bad_request(format!("no schedule named '{name}'")))?;
     let plan = body.plan.map(|plan| s.shown_names().real_targets(&plan));
+    let answer = checked_plan(&s, plan.as_deref().unwrap_or(&current.plan)).await?;
     change_schedules(&s, |store| {
         let schedule = store
             .get_mut(&name)
             .with_context(|| format!("no schedule named '{name}'"))?;
+        if schedule.id != current.id
+            || schedule.plan != current.plan
+            || schedule.when != current.when
+        {
+            bail!("schedule '{name}' changed while its plan was checked: reopen it and try again");
+        }
         if let Some(plan) = &plan {
             schedule.set_plan(plan)?;
         }
-        if let Some(when) = body.when.as_deref().filter(|w| w.trim() != schedule.when) {
+        if let Some(when) = body.when.as_deref()
+            && !same_when(schedule, &crate::schedule::When::parse(when)?)
+        {
             schedule.set_when(when)?;
         }
         Ok(())
     })?;
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, answer)
 }
 
 #[derive(Deserialize)]
 pub(super) struct WhenBody {
     when: String,
+    editing: Option<String>,
 }
 
 /// What `when` means: its parts and its next three run times, or why it's invalid.
-pub(super) async fn preview_when(Json(body): Json<WhenBody>) -> Json<Value> {
-    Json(
-        match crate::schedule::upcoming(&body.when, &chrono::Local::now(), 3) {
-            Ok(next) => json!({
-                "ok": true,
-                "parts": crate::schedule::when_parts(&body.when),
-                "next": next.iter().map(|t| t.timestamp()).collect::<Vec<_>>(),
-            }),
-            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
-        },
-    )
+pub(super) async fn preview_when(
+    State(s): State<AppState>,
+    Json(body): Json<WhenBody>,
+) -> Json<Value> {
+    let preview = || {
+        if let Some(name) = &body.editing {
+            let when = crate::schedule::When::parse(&body.when)?;
+            let store = crate::schedule::ScheduleStore::load(&s.info.profile.schedules_path())?;
+            if let Some(saved) = store.get(name)
+                && saved.enabled
+                && same_when(saved, &when)
+            {
+                return Ok(saved.next_runs(3));
+            }
+        }
+        crate::schedule::upcoming(&body.when, &chrono::Local::now(), 3)
+    };
+    let mut zone = ScheduleZone::now();
+    let mut answer = match preview() {
+        Ok(next) => json!({
+            "ok": true,
+            "parts": crate::schedule::when_parts(&body.when),
+            "next": next.iter().map(|t| zone.record(t)).collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+    };
+    answer["time_zone"] = json!(zone);
+    Json(answer)
 }
 
 #[derive(Deserialize)]
@@ -172,7 +433,7 @@ pub(super) async fn toggle_schedule(
             .set_enabled(body.enabled);
         Ok(())
     })?;
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, json!({}))
 }
 
 pub(super) async fn run_schedule(
@@ -186,7 +447,7 @@ pub(super) async fn run_schedule(
     scheduler
         .trigger(&name)
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, json!({}))
 }
 
 pub(super) async fn remove_schedule(
@@ -199,7 +460,7 @@ pub(super) async fn remove_schedule(
         }
         Ok(())
     })?;
-    Ok(Json(json!({ "schedules": schedules_json(&s)? })))
+    schedules_json(&s, json!({}))
 }
 
 #[derive(Deserialize)]

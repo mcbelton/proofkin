@@ -864,6 +864,20 @@ pub fn preflight(
     skills: &Skills,
     recipients: &Recipients,
 ) -> Vec<Problem> {
+    preflight_for(plan, peers, squads, kb, skills, recipients, false)
+}
+
+/// A schedule can wait for an allowlisted peer even when the step is strictly pinned.
+/// Decide that here, not by matching the words of a problem after the check.
+pub(crate) fn preflight_for(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+    scheduling: bool,
+) -> Vec<Problem> {
     let marked = plan.marked(kb);
     let routes = PullRequestRoutes::new(&marked, squads);
     // What the steps with `workiq=` bring: the labels a granted peer's grant allows are
@@ -987,6 +1001,9 @@ pub fn preflight(
             "context: has no model step without its own context=max or context=default".into(),
         );
     }
+    let unknown_peer = |name: &str| scheduling && recipients.trust.get_by_name(name).is_none();
+    let offline =
+        |name: &str| format!("{name} isn't connected now: each run waits up to an hour for it.");
     for own in &marked.steps {
         if own.availability.is_some()
             && let Target::Peer(name) = &own.target
@@ -1002,6 +1019,10 @@ pub fn preflight(
                         ),
                     );
                 }
+                None if unknown_peer(name) => {
+                    report(Some(own), true, format!("{name} is not connected"));
+                }
+                None if scheduling => report(Some(own), false, offline(name)),
                 None => {
                     report(Some(own), false, format!("{name} is not connected"));
                 }
@@ -1142,6 +1163,11 @@ pub fn preflight(
                 continue;
             }
             Target::Peer(name) => {
+                // Even a step with a fallback must name a known peer when scheduled.
+                if unknown_peer(name) {
+                    report(Some(step), true, format!("{name} is not connected"));
+                    continue;
+                }
                 let found: Vec<&PeerInfo> = peers.iter().filter(|p| &p.name == name).collect();
                 if let Some(fallback) = &step.fallback
                     && squads.online(&fallback.squad, peers).is_none()
@@ -1175,7 +1201,10 @@ pub fn preflight(
                     continue;
                 }
                 if found.is_empty() {
-                    if !step.approve && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
+                    if scheduling {
+                        report(Some(step), false, offline(name));
+                    } else if !step.approve
+                        && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
                     {
                         let pause = PeerPaused {
                             name: name.clone(),
@@ -1234,7 +1263,17 @@ pub fn preflight(
                         } else {
                             format!("no member of #{name} is online")
                         };
-                        report(Some(step), true, message);
+                        if scheduling
+                            && !squad_receivers(name, peers, squads, recipients).is_empty()
+                        {
+                            report(
+                                Some(step),
+                                false,
+                                format!("{message}: each run waits up to an hour for a member."),
+                            );
+                        } else {
+                            report(Some(step), true, message);
+                        }
                         continue;
                     }
                     online

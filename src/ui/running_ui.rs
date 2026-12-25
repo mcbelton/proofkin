@@ -142,6 +142,45 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+/// Check a CLI schedule against the running agent's peers and their offers when possible.
+/// Without a UI, check against the saved profile; no peer's offers are known then.
+pub async fn check_schedule_plan(
+    profile: &Profile,
+    schedule: &crate::schedule::Schedule,
+) -> Result<ScheduleMessages> {
+    let answer = ask_running_ui_json(
+        profile,
+        reqwest::Method::POST,
+        "/api/schedule-check",
+        &json!({ "text": schedule.plan, "when": schedule.when }),
+        Duration::from_secs(60),
+    )
+    .await?;
+    match answer {
+        Some(answer) => serde_json::from_value(answer).context("reading the schedule check"),
+        None => schedules::check_offline(profile, &schedule.plan).await,
+    }
+}
+
+/// Prefer the agent's own calculation of local slots and their UTC offsets.
+pub async fn schedule_listing(profile: &Profile) -> Result<ScheduleListing> {
+    let answer = ask_running_ui_json(
+        profile,
+        reqwest::Method::GET,
+        "/api/schedules",
+        &Value::Null,
+        Duration::from_secs(30),
+    )
+    .await?;
+    match answer {
+        Some(answer) if answer.get("time_zone").is_some() => {
+            serde_json::from_value(answer).context("reading the agent's schedules")
+        }
+        // No UI or a release from before the agent reported its zone.
+        _ => ScheduleListing::local(profile),
+    }
+}
+
 /// Sends `body` to `path` (an `/api/ideas` route, #1047) of the profile's running web UI with
 /// `method`: what it says, or `None` if no web UI is running.
 pub async fn idea_in_running_ui(
@@ -237,13 +276,18 @@ async fn ask_running_ui_json(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let reply = client
+    let read = method == reqwest::Method::GET;
+    let request = client
         .request(method, format!("{base}{path}"))
-        .bearer_auth(token)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(body)?)
-        .send()
-        .await?;
+        .bearer_auth(token);
+    let request = if read {
+        request
+    } else {
+        request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_string(body)?)
+    };
+    let reply = request.send().await?;
     let status = reply.status();
     let result: Value =
         serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;

@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "SCH-SKIP-3607",
+      "area": "squads",
+      "claim": "An hourly or daily schedule skips slots due while its previous run is still going, even between ticks, and runs next at the first slot after it ends. The schedules API and schedule list report the latest skipped time and why, without losing the actual run's result. Slots missed while the agent was off run once at startup without shifting later slots.",
+      "tests": [
+        "control::a_ninety_minute_run_skips_the_hour_even_if_no_tick_saw_it_due",
+        "control::a_daily_run_past_the_next_noon_waits_until_the_following_day",
+        "control::slots_missed_while_off_run_once_at_start_without_shifting_the_next_slot",
+        "ui::preview_and_save_keep_an_hourly_schedules_slots_after_a_skip",
+        "control::schedule_list_shows_the_latest_skipped_slot_and_why",
+        "control::schedule_add_help_distinguishes_an_overlap_from_agent_downtime",
+        "ui::a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules"
+      ]
+    },
+    {
+      "id": "SCH-UI-3608",
+      "area": "squads",
+      "claim": "The schedules API and preview give the agent's zone and offsets. Schedule list names the zone. The dialog names it once for a local reader; for a reader in another zone the preview, card and toast show the agent's times with their zone, even across daylight saving. The card shows the skipped slot and reason alongside the actual run and evidence. Schedule and Edit show the check's refusal without losing input, and a saved warning stays visible.",
+      "tests": [
+        "control::schedule_list_shows_the_latest_skipped_slot_and_why",
+        "ui::schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer",
+        "ui::schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders",
+        "ui::preview_and_save_keep_an_hourly_schedules_slots_after_a_skip",
+        "ui::schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run",
+        "ui::the_schedule_dialog_keeps_refused_edits_and_shows_warnings_on_save"
+      ]
+    }
+  ]
+}

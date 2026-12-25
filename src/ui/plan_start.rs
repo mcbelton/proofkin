@@ -462,7 +462,7 @@ pub(super) async fn start_plan(
 /// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`] and
 /// [`crate::plan::waits::check_superseded`]): each as an error.
 pub(super) fn wait_problems(
-    s: &Shared,
+    s: Option<&Shared>,
     profile: &crate::profile::Profile,
     plan: &Plan,
 ) -> Vec<String> {
@@ -473,14 +473,17 @@ pub(super) fn wait_problems(
         Ok(repo) => repo,
         Err(e) => return vec![format!("{e:#}")],
     };
-    let running = running_plans(s);
-    let runs_dir = s.info.profile.runs_dir();
+    let running = s.map(running_plans).unwrap_or_default();
+    let ending = s.map(|s| s.ending.clone()).unwrap_or_default();
+    let runs_dir = profile.runs_dir();
     let mut errors = crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
-        crate::plan::waits::known_plan(&runs_dir, &running, &s.ending, n)
+        crate::plan::waits::known_plan(&runs_dir, &running, &ending, n)
     });
     if !plan.supersedes.is_empty() {
-        let squads = s.squads.lock().unwrap().clone();
-        let peers = s.agent.peers();
+        let squads = s
+            .map(|s| s.squads.lock().unwrap().clone())
+            .unwrap_or_default();
+        let peers = s.map(|s| s.agent.peers()).unwrap_or_default();
         let work = crate::plan::work_repo(plan, &peers, &squads).map(|(_, slug)| slug);
         errors.extend(crate::plan::waits::check_superseded(
             &plan.waits,
@@ -598,7 +601,7 @@ fn start_plan_now_with(
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
-    let wait_errors = wait_problems(s, &profile, &plan);
+    let wait_errors = wait_problems(Some(s), &profile, &plan);
     if !wait_errors.is_empty() {
         return Err(format!(
             "the plan was not started:\n{}",
