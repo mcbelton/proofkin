@@ -6,9 +6,11 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -2023,10 +2025,7 @@ impl TapFailures {
         if text.is_empty() {
             return;
         }
-        let indent = line
-            .trim_end()
-            .strip_suffix(text)
-            .map_or(0, |before| before.len() - before.trim_end().len());
+        let indent = indent(line, text);
         let ended = match self.output {
             Some(RustOutput::Cargo) => text == "failures:",
             Some(RustOutput::Under(heading)) => indent <= heading,
@@ -2051,6 +2050,13 @@ impl TapFailures {
             }
         }
     }
+}
+
+/// How far log line `line` indents its own text, `text`.
+fn indent(line: &str, text: &str) -> usize {
+    line.trim_end()
+        .strip_suffix(text)
+        .map_or(0, |before| before.len() - before.trim_end().len())
 }
 
 pub(crate) fn nextest_failed(status: &str) -> bool {
@@ -2085,10 +2091,28 @@ fn actions_logs(failures: &[(FailedCheck, CiLog)]) -> impl Iterator<Item = Optio
         .map(|(check, log)| check.on_actions().then_some(log.failure_log()))
 }
 
-/// Compare the diagnostics, not the runner's timestamps, progress or generic exit status.
-/// A log naming a test must go through the test comparison, never this fallback.
+/// The whole diagnostics in `log`, sorted, since cargo's targets finish in any order. Leaves out
+/// the runner's timestamps, cargo's progress, warnings and what rustc names anew in each build.
+/// An unknown line stays with the diagnostic before it: a difference must never look like main's.
+/// Empty when only an exit status or a summary says what failed, or when the log names a test,
+/// which must go through the test comparison, never this fallback.
 fn check_errors(log: &str) -> Vec<String> {
-    let mut errors = Vec::new();
+    static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:Compiling|Checking|Downloaded|Fresh|Dirty) \S+ v\d",
+            r"|Downloading crates|Blocking waiting for file lock",
+            r"|For more information about this error, try `rustc|Some errors have detailed)",
+        ))
+        .expect("valid regex")
+    });
+    static TEMP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\brustc[A-Za-z0-9]{6}([/\\])").expect("valid regex"));
+    static HASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([-.])[0-9a-f]{16}\b").expect("valid regex"));
+
+    let mut errors: Vec<String> = Vec::new();
+    // The indent of the open diagnostic's first line; its own lines can be indented further.
+    let mut open = None;
     let mut diff = false;
     let mut specific = false;
     for line in log.lines() {
@@ -2096,29 +2120,50 @@ fn check_errors(log: &str) -> Vec<String> {
         if failed_test(&text).is_some() || tap_failure(&text) {
             return Vec::new();
         }
-        if text.starts_with("Diff in ") {
-            diff = true;
+        if text.is_empty() {
+            continue;
         }
-        let gate = text.strip_prefix("GATE FAILED ").map(str::trim);
+        let indent = indent(line, &text);
+        let inside = open.is_some_and(|heading| indent > heading);
+        let exit = text.contains("Process completed with exit code");
+        let gate = text.starts_with("GATE FAILED ");
         let diagnostic = text.starts_with("error[")
             || text.starts_with("error:")
             || text.starts_with("Error:")
             || text.starts_with("##[error]");
-        if diagnostic || gate.is_some() || diff {
-            specific |= diff
-                || gate.is_some_and(|g| g.contains("(it ran elsewhere: failure)"))
-                || (diagnostic
-                    && !text.contains("Process completed with exit code")
-                    && !text.starts_with("error: could not compile")
-                    && !text.starts_with("error: aborting due to"));
-            errors.push(text);
-        } else if text.starts_with("--> ") || separate_failure(&text) {
-            errors.push(text);
+        let starts_diff = !inside && text.starts_with("Diff in ");
+        specific |= starts_diff
+            || (gate && text.contains("(it ran elsewhere: failure)"))
+            || (diagnostic
+                && !exit
+                && !text.starts_with("error: could not compile")
+                && !text.starts_with("error: aborting due to"));
+
+        let heading = starts_diff || (diagnostic && !inside);
+        let alone = !diagnostic && !(diff && inside) && (gate || separate_failure(&text));
+        if !heading && !alone {
+            if !inside && !diff && text.starts_with("warning") {
+                open = None;
+            }
+            if open.is_none() || (!diff && PROGRESS.is_match(&text)) {
+                continue;
+            }
+        }
+        let text = TEMP.replace_all(&text, "rustc*$1");
+        let text = HASH.replace_all(&text, "$1*");
+        if heading || alone {
+            errors.push(text.into_owned());
+            open = (heading && !exit).then_some(indent);
+            diff = starts_diff;
+        } else if let Some(error) = errors.last_mut() {
+            error.push('\n');
+            error.push_str(&text);
         }
     }
     if !specific {
         errors.clear();
     }
+    errors.sort_unstable();
     errors
 }
 
@@ -2797,6 +2842,56 @@ mod tests {
         );
         assert!(check_errors(&format!("TEST FAILED agents::own\n{error}")).is_empty());
         assert!(check_errors(&format!("not ok 1 - this failed\n{error}")).is_empty());
+    }
+
+    #[test]
+    fn a_build_failure_with_other_details_is_never_taken_for_mains() {
+        let types = |found: &str| {
+            check_errors(&format!(
+                "error[E0308]: mismatched types\n --> src/lib.rs:1:2\n  |\n  = note: expected \
+                 reference `&str`\n                 found {found}\n\nerror: could not compile `app`"
+            ))
+        };
+        assert_eq!(types("type `u8`"), types("type `u8`"));
+        assert_ne!(types("type `u8`"), types("type `u16`"));
+
+        let link = |build: &str, hash: &str, symbol: &str| {
+            check_errors(&format!(
+                "error: linking with `cc` failed: exit status: 1\n  |\n  = note: \"cc\" \
+                 \"/tmp/rustc{build}/symbols.o\" \"/app/deps/app-{hash}.rcgu.o\"\n  = note: ld:\n\n\
+                 undefined reference to `{symbol}`\n          error: ld returned 1 exit status"
+            ))
+        };
+        let main = link("a1B2c3", "0123456789abcdef", "open");
+        assert_eq!(main, link("Zz9Yy8", "fedcba9876543210", "open"));
+        assert_ne!(main, link("a1B2c3", "0123456789abcdef", "close"));
+
+        let format = |line: &str| {
+            check_errors(&format!(
+                "Diff in src/lib.rs:1:\n     error: kept,\n     warning: kept,\n-{line}\n+    c();"
+            ))
+        };
+        assert_ne!(format("  a();"), format("  b();"));
+    }
+
+    #[test]
+    fn the_same_build_failures_match_main_in_any_order_but_not_in_another_number() {
+        let error = |title: &str, line: u32| {
+            format!("error: {title}\n  --> src/lib.rs:{line}:3\n   |\n   = help: change it\n\n")
+        };
+        let (closure, borrow) = (error("redundant closure", 7), error("needless borrow", 9));
+        let progress = "    Checking app v0.1.0 (/app)\n";
+        let warning = "warning: unused import\n  --> src/a.rs:1:1\n\n";
+        let explain = "For more information about this error, try `rustc --explain E0308`.\n";
+        let main = check_errors(&format!("{closure}{progress}{borrow}{explain}"));
+        assert_eq!(main.len(), 2);
+        assert_eq!(
+            main,
+            check_errors(&format!("{borrow}{explain}{warning}{closure}{progress}"))
+        );
+        assert_ne!(main, check_errors(&format!("{closure}{borrow}{closure}")));
+        let swapped = [error("redundant closure", 9), error("needless borrow", 7)].concat();
+        assert_ne!(main, check_errors(&swapped));
     }
 
     #[test]

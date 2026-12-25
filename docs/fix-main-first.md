@@ -316,8 +316,8 @@ request that closes the break's issue can fix it itself.
 
 For a failed job that names no test, such as a lint or build check, the agent compares
 the errors with the same job of the same workflow on that push or in a run linked by
-an open issue ([#3852](https://github.com/mcbelton/proofkin/issues/3852)). A matching
-job name or exit code alone doesn't count.
+an open issue ([#3852](https://github.com/mcbelton/proofkin/issues/3852)). The whole
+messages must match, in any order. A matching job name or exit code alone doesn't count.
 
 If every failure matches, the card and a pull request comment name the
 issue or push run and say the step is waiting for main's fix. This works even after
