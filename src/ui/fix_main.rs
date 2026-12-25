@@ -8,6 +8,7 @@
 //! says nothing in the feed, which a repository without such issues never hears of.
 
 use super::*;
+use crate::fix_main::revert::{Finding, Progress};
 use crate::fix_main::{self, Boss, LivePlan};
 use crate::plan::Priority;
 
@@ -19,6 +20,43 @@ type Asks = Arc<Mutex<HashMap<String, Option<bool>>>>;
 struct Hands {
     s: AppState,
     asks: Asks,
+}
+
+fn fix_progress(plan: &Plan, ids: &HashMap<String, u64>, tasks: &[TaskView]) -> Progress {
+    use plan_view::PullState;
+
+    let task = |step: &str| {
+        let id = ids.get(step)?;
+        tasks.iter().find(|t| t.id == *id)
+    };
+    let find = match task("find") {
+        Some(t) if t.status == "done" => Finding::read(t.output.as_deref().unwrap_or_default()),
+        Some(t) if t.finished() => Finding::NoPull,
+        _ => Finding::Pending,
+    };
+    let shipping = plan.steps.iter().any(|step| {
+        if !(step.pr || step.id == "ship" || step.approve || step.is_review()) {
+            return false;
+        }
+        let Some(t) = task(&step.id) else {
+            return false;
+        };
+        // A step whose turn has come still shows "waiting" while it is queued, its peer is
+        // paused or a restarted boss hasn't sent it again; so does one in a review round.
+        let ready = || {
+            step.after
+                .iter()
+                .all(|before| task(before).is_some_and(TaskView::finished))
+        };
+        t.status == "running"
+            || t.status == "waiting" && (t.approval_wait.is_some() || t.redo.is_some() || ready())
+            || match t.card.pull.as_ref().map(|p| p.state) {
+                Some(PullState::Open | PullState::Merged) => true,
+                Some(PullState::Closed) => false,
+                _ => t.pull.is_some(),
+            }
+    });
+    Progress { find, shipping }
 }
 
 #[async_trait::async_trait]
@@ -120,19 +158,18 @@ impl Boss for Hands {
         self.s.system(level, text);
     }
 
-    fn results(&self, plan: u64) -> Vec<String> {
-        let mut ended: Vec<(u64, String)> = self
+    fn fix_progress(&self, run: &str) -> Option<Progress> {
+        // Step tasks get their run id only when the run ends. Match the live plan by run.
+        let (plan, ids) = self
             .s
-            .tasks
+            .plans
             .lock()
             .unwrap()
-            .iter()
-            .filter(|t| t.plan == Some(plan) && t.finished_ms.is_some())
-            .filter_map(|t| Some((t.id, t.output.clone()?)))
-            .collect();
-        // Its steps' tasks have ids in the plan's order.
-        ended.sort_by_key(|(id, _)| *id);
-        ended.into_iter().map(|(_, output)| output).collect()
+            .values()
+            .find(|control| control.run == run)
+            .map(|control| (control.written.clone(), control.steps.clone()))?;
+        let tasks = self.s.tasks.lock().unwrap();
+        Some(fix_progress(&plan, &ids, &tasks))
     }
 
     fn approval(&self, key: &str, title: &str, text: &str) -> Option<bool> {
@@ -206,6 +243,77 @@ pub(super) fn start(s: &AppState) {
 mod tests {
     use super::*;
     use crate::agent::AgentConfig;
+
+    #[test]
+    fn a_live_fix_in_review_or_shipping_blocks_a_revert_before_the_pull_request_opens() {
+        let plan = Plan::parse(
+            "find @alice:app Diagnose the failure and change no files.\n\
+             fix after find @alice:app Fix it\n\
+             review after fix @bob:app apply=fix Review the fix\n\
+             ship after fix,review pr @alice:app",
+        )
+        .unwrap();
+        let mut ids = HashMap::new();
+        let mut tasks = Vec::new();
+        for (id, step) in (1..).zip(&plan.steps) {
+            ids.insert(step.id.clone(), id);
+            tasks.push(step_view(id, 41, step, None));
+        }
+        let read = |tasks: &[TaskView]| fix_progress(&plan, &ids, tasks);
+        tasks[0].status = "running";
+        assert_eq!(read(&tasks).find, Finding::Pending);
+        tasks[0].status = "done";
+        tasks[0].output = Some("Broke main: #41".into());
+        assert_eq!(read(&tasks).find, Finding::read("Broke main: #41"));
+        assert!(!read(&tasks).shipping);
+        tasks[2].status = "running";
+        assert!(read(&tasks).shipping);
+        tasks[2].status = "done";
+        tasks[3].status = "running";
+        assert!(read(&tasks).shipping);
+        tasks[3].status = "failed";
+        tasks[3].card.pull = Some(plan_view::PullSeen {
+            state: plan_view::PullState::Open,
+            ci: None,
+        });
+        assert!(read(&tasks).shipping);
+    }
+
+    #[test]
+    fn a_fix_in_a_review_round_ready_to_ship_or_waiting_for_approval_blocks_a_revert() {
+        let plan = Plan::parse(
+            "find @alice:app Diagnose the failure and change no files.\n\
+             fix after find @alice:app Fix it\n\
+             review after fix @bob:app apply=fix Review the fix\n\
+             ok after review approve @me Ship the fix?\n\
+             ship after fix,ok pr @alice:app",
+        )
+        .unwrap();
+        let mut ids = HashMap::new();
+        let mut tasks = Vec::new();
+        for (id, step) in (1..).zip(&plan.steps) {
+            ids.insert(step.id.clone(), id);
+            tasks.push(step_view(id, 41, step, None));
+        }
+        let shipping = |tasks: &[TaskView]| fix_progress(&plan, &ids, tasks).shipping;
+        tasks[0].status = "done";
+        tasks[1].status = "running";
+        assert!(!shipping(&tasks), "the first fix isn't in review yet");
+
+        tasks[2].approval_wait = Some(ApprovalWait::Redo {
+            text: "reviews again once fix is fixed".into(),
+        });
+        assert!(shipping(&tasks), "the review is in a fix round");
+        tasks[2].approval_wait = None;
+
+        // Each is next in turn, but not sent yet.
+        for next in 2..5 {
+            tasks[next - 1].status = "done";
+            assert!(shipping(&tasks), "step {} is ready", plan.steps[next].id);
+        }
+        tasks[4].status = "failed";
+        assert!(!shipping(&tasks), "no pull request came of it");
+    }
 
     /// Peer `name` of the owner on the allowlist, which may delegate to this agent, as a
     /// worker's boss may, or not.

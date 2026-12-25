@@ -294,6 +294,19 @@ impl Github {
         crate::pulls::merge_commit(&self.api, repo, number).await
     }
 
+    /// A stopped fix can leave its pull request open for review.
+    pub(super) async fn open_or_merged(
+        &self,
+        repo: &str,
+        pull: &crate::pulls::retry::PullRef,
+    ) -> Result<bool> {
+        Ok(pull.in_repo(&self.creds.host, repo)
+            && !matches!(
+                crate::pulls::pull_outcome(&self.api, repo, pull.number).await?,
+                crate::pulls::PullOutcome::Closed(_)
+            ))
+    }
+
     /// Closes issue `number` of `repo` as completed.
     pub(super) async fn close_issue(&self, repo: &str, number: u64) -> Result<()> {
         self.api

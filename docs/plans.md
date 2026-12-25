@@ -1756,7 +1756,8 @@ the plan that fixes it, and holds other merges until main passes. The details:
   - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts
     and starts a plan at priority **urgent**. The plan's first step, `find`, finds the merge
     that broke main by testing the merges since main last passed, and ends with `Broke main:
-    #N`; then the plan fixes the break forward, in a pull request that closes the issue.
+    #N` or `No merge broke main` and why. The plan fixes the break forward in a pull request
+    that closes the issue.
     - **The evidence is in the `find` step's text.** Steps can't run `gh` in their sandbox, so
       the boss reads with its own GitHub account, and puts in that step's text, what the step
       can't fetch: the names of the failing jobs, the tail of each failing job's log (as a
@@ -1779,8 +1780,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
   the issue and closes it, so the earlier tries' run issues can close too (#2813).
   [More](fix-main-first.md#when-main-is-green-again).
 - **The revert asks you first.** If no fix has merged within 2 hours of the boss finding main
-  really broken, it proposes reverting the pull request that broke main (the one the plan's
-  first step named, or else the only one merged since main last passed). It comments the
+  really broken, it [proposes a revert](fix-main-first.md#the-revert) only for the pull
+  request `find` named, quoting the verdict. It waits while the fix is in review or shipping,
+  and never guesses from the number of merges. It comments the
   proposal on the issue, says it in the feed and the audit log, and sends you an approval
   request (**Approvals**). Approved, it starts an urgent plan that reverts that pull request;
   rejected, it leaves main to the fix and doesn't ask again for that issue. The boss never
