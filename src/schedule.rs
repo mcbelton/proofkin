@@ -291,6 +291,9 @@ pub struct Schedule {
     pub anchor_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_unix: Option<i64>,
+    /// Reserved before launch. Older running schedules have only the start second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
     /// The last run's verdict, or why it didn't run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_result: Option<String>,
@@ -321,6 +324,7 @@ impl Schedule {
             created_unix: Local::now().timestamp(),
             anchor_unix: None,
             last_run_unix: None,
+            active_run_id: None,
             last_result: None,
             last_run_id: None,
             last_skip: None,
@@ -534,8 +538,8 @@ pub struct Outcome {
     pub run_id: Option<String>,
 }
 
-/// Which schedule started a plan run, and which of its runs it is: kept with the run, so a run
-/// that goes on after the agent restarts is still that schedule's (see [`Scheduler::adopt`]).
+/// Kept alongside the plan run's id so a run that goes on after the agent restarts is
+/// still that schedule's (see [`Scheduler::adopt`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleLink {
     pub name: String,
@@ -566,15 +570,22 @@ impl ScheduleLink {
     /// Records how this run ended on its schedule in the store at `path`, if that still records
     /// it as running, or as ended in the same evidence run: never on one that replaced it.
     pub fn record(&self, path: &Path, outcome: &Outcome) -> Result<()> {
+        self.record_for(path, outcome.run_id.as_deref(), outcome)
+    }
+
+    // The scheduler also knows the launch id when no evidence was saved (e.g. a panic)
+    // or the launcher saves its evidence under a separate id.
+    fn record_for(&self, path: &Path, run_id: Option<&str>, outcome: &Outcome) -> Result<()> {
         let ended = Local::now();
         ScheduleStore::update(path, |store| {
             let schedule = store.get_mut(&self.name).filter(|s| {
                 let recorded = s.last_run_id.is_some() && s.last_run_id == outcome.run_id;
-                self.runs_in(s) || (self.is_of(s) && recorded)
+                self.is_of(s, run_id) && (s.last_result.as_deref() == Some("running") || recorded)
             });
             if let Some(s) = schedule {
                 // A slot can fall due between the last tick and the run's end.
                 s.skip_due(&ended);
+                s.active_run_id = None;
                 s.last_result = Some(outcome.verdict.clone());
                 s.last_run_id = outcome.run_id.clone();
             }
@@ -583,13 +594,16 @@ impl ScheduleLink {
     }
 
     /// `schedule` is the one that started this run, and still records it as running.
-    fn runs_in(&self, schedule: &Schedule) -> bool {
-        self.is_of(schedule) && schedule.last_result.as_deref() == Some("running")
+    fn runs_in(&self, schedule: &Schedule, run_id: &str) -> bool {
+        self.is_of(schedule, Some(run_id)) && schedule.last_result.as_deref() == Some("running")
     }
 
-    /// `schedule` is the one that started this run, and this run is its last.
-    fn is_of(&self, schedule: &Schedule) -> bool {
-        schedule.key() == self.key() && schedule.last_run_unix == Some(self.run_unix)
+    /// The launch matches. Only older running schedules lack the id; after completion
+    /// `record_for` checks the saved evidence id instead.
+    fn is_of(&self, schedule: &Schedule, run_id: Option<&str>) -> bool {
+        schedule.key() == self.key()
+            && schedule.last_run_unix == Some(self.run_unix)
+            && (schedule.active_run_id.is_none() || schedule.active_run_id.as_deref() == run_id)
     }
 }
 
@@ -602,7 +616,7 @@ pub type Run = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 
 /// Starts one schedule's plan: checks it (peers, folders, checks...) and returns
 /// the run to await, or why it can't start now. The schedule is given as of this run: its
-/// `last_run_unix` is when it starts (see [`ScheduleLink::of`]).
+/// `active_run_id` and `last_run_unix` identify the start (see [`ScheduleLink::of`]).
 pub type Launch = Arc<dyn Fn(Schedule) -> Result<Run> + Send + Sync>;
 
 /// One schedule, not another of its name: its name, `created_unix` and `id`.
@@ -765,15 +779,18 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Takes up `run`, the run `link` names that went on after the agent restarted, before
+    /// Takes up `run`, identified by the checkpoint's `link` and `run_id`, before
     /// ticks or Run now can start the schedule again: the schedule is held as running until
     /// the run ends, and its verdict is recorded as any run's. Refused, leaving the schedule
     /// free and the run unrecorded, when the store can't be read or its schedule of that name
     /// isn't `link`'s or no longer records that run as running (it was removed, replaced or
     /// its run ended).
-    pub fn adopt(&self, link: &ScheduleLink, run: Run) -> Result<()> {
+    pub fn adopt(&self, link: &ScheduleLink, run_id: &str, run: Run) -> Result<()> {
         let store = ScheduleStore::load(&self.path)?;
-        if !store.get(&link.name).is_some_and(|s| link.runs_in(s)) {
+        if !store
+            .get(&link.name)
+            .is_some_and(|s| link.runs_in(s, run_id))
+        {
             bail!(
                 "schedule '{}' doesn't wait for this run any more",
                 link.name
@@ -781,7 +798,7 @@ impl Scheduler {
         }
         let guard = Running::hold(&self.running, link.key())
             .with_context(|| format!("schedule '{}' is already running", link.name))?;
-        self.finish(guard, link.clone(), run);
+        self.finish(guard, link.clone(), run_id.to_owned(), run);
         self.notify();
         Ok(())
     }
@@ -790,19 +807,20 @@ impl Scheduler {
     /// start after [`Self::adopt`] took up the runs that went on: its run didn't go on after the
     /// restart as this schedule's (an older release kept it without its link, its record
     /// couldn't be read or it couldn't go on), so it says so, with why when `lost` has its run.
-    /// It has no evidence run.
-    pub fn release_unheld(&self, lost: &[(ScheduleLink, String)]) {
+    /// `lost` gives the link, run id and reason. A released schedule has no evidence run.
+    pub fn release_unheld(&self, lost: &[(ScheduleLink, String, String)]) {
         let mut released = false;
         let result = ScheduleStore::update(&self.path, |store| {
             for s in &mut store.schedules {
                 if s.last_result.as_deref() != Some("running") || self.is_running_schedule(s) {
                     continue;
                 }
-                let why = lost.iter().find(|(link, _)| link.is_of(s));
+                let why = lost.iter().find(|(link, id, _)| link.runs_in(s, id));
                 s.last_result = Some(match why {
-                    Some((_, why)) => format!("{NOT_RESUMED}: {why}"),
+                    Some((_, _, why)) => format!("{NOT_RESUMED}: {why}"),
                     None => NOT_RESUMED.to_owned(),
                 });
+                s.active_run_id = None;
                 s.last_run_id = None;
                 released = true;
             }
@@ -832,6 +850,7 @@ impl Scheduler {
         let Some(guard) = Running::hold(&self.running, schedule.key()) else {
             return Ok(false);
         };
+        let run_id = crate::runs::new_run_id();
         let marked = ScheduleStore::update(&self.path, |store| {
             let current = store
                 .get_mut(name)
@@ -839,6 +858,7 @@ impl Scheduler {
             Ok(current.map(|s| {
                 let before = s.clone();
                 s.last_run_unix = Some(now.timestamp());
+                s.active_run_id = Some(run_id.clone());
                 s.last_result = Some("running".into());
                 s.last_run_id = None;
                 s.last_skip = None;
@@ -856,8 +876,9 @@ impl Scheduler {
             Ok(run) => run,
             Err(e) => {
                 let put_back = ScheduleStore::update(&self.path, |store| {
-                    if let Some(s) = store.get_mut(name).filter(|s| link.runs_in(s)) {
+                    if let Some(s) = store.get_mut(name).filter(|s| link.runs_in(s, &run_id)) {
                         s.last_run_unix = before.last_run_unix;
+                        s.active_run_id = before.active_run_id;
                         s.last_result = before.last_result;
                         s.last_run_id = before.last_run_id;
                         s.last_skip = before.last_skip;
@@ -875,14 +896,14 @@ impl Scheduler {
             }
         };
         self.notify();
-        self.finish(guard, link, run);
+        self.finish(guard, link, run_id, run);
         Ok(true)
     }
 
     /// Awaits `run` (one it started, or one [`Self::adopt`] took up), records its verdict and
     /// evidence run id on the schedule `link` names if that still records this run as running
     /// (never on one that replaced it), then frees the schedule and says it changed.
-    fn finish(&self, guard: Running, link: ScheduleLink, run: Run) {
+    fn finish(&self, guard: Running, link: ScheduleLink, run_id: String, run: Run) {
         self.running
             .lock()
             .unwrap()
@@ -897,7 +918,7 @@ impl Scheduler {
                     verdict: "cancelled: the run stopped unexpectedly".into(),
                     run_id: None,
                 });
-            if let Err(e) = link.record(&this.path, &outcome) {
+            if let Err(e) = link.record_for(&this.path, Some(&run_id), &outcome) {
                 eprintln!("could not record schedule '{}': {e:#}", link.name);
             }
             drop(guard);
@@ -1270,7 +1291,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("schedules.json");
         let plan = "check @worker Report the health of the service";
-        let old = Schedule::new("nightly", "every 1h", plan, "").unwrap();
+        let mut old = Schedule::new("nightly", "every 1h", plan, "").unwrap();
+        old.created_unix = 1_700_000_000;
         let mut new = Schedule::new("nightly", "every 1h", plan, "").unwrap();
         new.created_unix = old.created_unix;
         let mut legacy = old.clone();
@@ -1300,7 +1322,9 @@ mod tests {
             "name": "legacy", "created_unix": old.created_unix, "run_unix": old.created_unix,
         }))
         .unwrap();
-        scheduler.adopt(&link, ends("legacy".into())).unwrap();
+        scheduler
+            .adopt(&link, "run-legacy", ends("legacy".into()))
+            .unwrap();
 
         scheduler.trigger("nightly").unwrap();
         ScheduleStore::update(&path, |store| {
@@ -1359,7 +1383,10 @@ mod tests {
                 (path.clone(), online.clone(), launches.clone(), me.clone());
             Arc::new(move |s: Schedule| {
                 *launches.lock().unwrap() += 1;
-                assert!(ScheduleLink::of(&s).runs_in(&saved(&path)), "saved first");
+                let id = s.active_run_id.as_deref().expect("reserved before launch");
+                let stored = saved(&path);
+                assert_eq!(stored.active_run_id.as_deref(), Some(id), "saved first");
+                assert!(ScheduleLink::of(&s).runs_in(&stored, id));
                 if !*online.lock().unwrap() {
                     let run_now = me.get().unwrap().trigger("hourly").unwrap_err();
                     assert!(run_now.to_string().contains("already running"));
@@ -1385,6 +1412,7 @@ mod tests {
         let failed = saved(&path);
         assert_eq!(failed.last_status(), Some("not-run"), "{failed:?}");
         assert_eq!(failed.last_run_unix, None, "it didn't run");
+        assert_eq!(failed.active_run_id, None);
         assert_eq!(failed.retry_unix, Some(now.timestamp() + RETRY_SECS));
         assert_eq!(failed.next_run(), due.next_run(), "still due for retry");
 
@@ -1406,6 +1434,7 @@ mod tests {
         .unwrap();
         assert!(!tick().unwrap(), "not due any more");
         assert_eq!(saved(&path).last_run_id.as_deref(), Some("run-1"));
+        assert_eq!(saved(&path).active_run_id, None);
         assert_eq!(*launches.lock().unwrap(), 2);
 
         let unwritable = Scheduler::new(path.join("schedules.json"), launch);
@@ -1470,12 +1499,20 @@ mod tests {
 
         let cancelled = "CANCELLED: 0/1 claims proven, 0/1 steps done".to_owned();
         scheduler
-            .adopt(&link("nightly"), ends(cancelled.clone(), "run-nightly"))
+            .adopt(
+                &link("nightly"),
+                "run-nightly",
+                ends(cancelled.clone(), "run-nightly"),
+            )
             .unwrap();
         assert_eq!(*told.lock().unwrap(), 1, "Schedules are told");
-        let again = scheduler.adopt(&link("nightly"), ends(cancelled.clone(), "run-x"));
+        let again = scheduler.adopt(&link("nightly"), "run-x", ends(cancelled.clone(), "run-x"));
         assert!(again.unwrap_err().to_string().contains("already running"));
-        let ended = scheduler.adopt(&link("ended"), ends("PASS".into(), "run-ended"));
+        let ended = scheduler.adopt(
+            &link("ended"),
+            "run-ended",
+            ends("PASS".into(), "run-ended"),
+        );
         assert!(ended.is_err(), "its run ended before the restart");
         let older = ScheduleLink {
             created_unix: link("replaced").created_unix - 1,
@@ -1483,7 +1520,7 @@ mod tests {
         };
         assert!(
             scheduler
-                .adopt(&older, ends("PASS".into(), "run-old"))
+                .adopt(&older, "run-old", ends("PASS".into(), "run-old"))
                 .is_err(),
             "a run of the schedule it replaced"
         );
@@ -1493,12 +1530,16 @@ mod tests {
         };
         assert!(
             scheduler
-                .adopt(&earlier, ends("PASS".into(), "run-old"))
+                .adopt(&earlier, "run-old", ends("PASS".into(), "run-old"))
                 .is_err(),
             "not its last run"
         );
         scheduler
-            .adopt(&link("swapped"), ends("FAIL: stale".into(), "run-stale"))
+            .adopt(
+                &link("swapped"),
+                "run-stale",
+                ends("FAIL: stale".into(), "run-stale"),
+            )
             .unwrap();
         let held = |name: &str| {
             let store = ScheduleStore::load(&path).unwrap();
@@ -1510,8 +1551,8 @@ mod tests {
         // with why when their run couldn't go on.
         let why = "its plan no longer reads";
         scheduler.release_unheld(&[
-            (link("replaced"), why.into()),
-            (link("nightly"), why.into()),
+            (link("replaced"), "run-replaced".into(), why.into()),
+            (link("nightly"), "run-nightly".into(), why.into()),
         ]);
         let saved = ScheduleStore::load(&path).unwrap();
         let last = |name: &str| saved.get(name).unwrap().last_result.clone();

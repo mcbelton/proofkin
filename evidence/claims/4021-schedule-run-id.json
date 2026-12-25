@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "SCH-ACTIVE-RUN-4021",
+      "area": "squads",
+      "claim": "A schedule saves its active run id before launch, separately from completed evidence. The checkpoint keeps that id. Even when two runs start in the same second, only the live run holds the schedule after restart in either recovery order. Run now is refused and a due tick starts nothing. Only the live run's verdict and evidence are recorded, then the schedule can start again. Older schedules and checkpoints without the reservation still recover.",
+      "tests": [
+        "lib::schedule::a_start_is_saved_before_it_launches_and_never_overwrites_a_live_run",
+        "lib::ui::plan_runs::only_the_live_checkpoint_holds_a_schedule_started_twice_in_one_second",
+        "ui::a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules",
+        "lib::schedule::a_schedule_replaced_within_a_second_is_another_and_older_links_still_match",
+        "lib::ui::plan_runs::a_scheduled_run_that_goes_on_after_a_restart_stays_its_own_schedules"
+      ]
+    }
+  ]
+}

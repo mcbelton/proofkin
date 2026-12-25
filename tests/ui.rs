@@ -6953,8 +6953,8 @@ async fn schedule_add_checks_the_saved_profile_when_the_running_agent_is_older()
 /// Schedules show the same run going on, Run now says it is already running, and a tick that
 /// finds the schedule due again starts nothing (its worker runs the step once, and the plan and
 /// run stay the same). When the step ends, the schedule records the run's verdict and links to
-/// the one evidence run saved, then starts again as usual. The schedule's times are moved back
-/// in this test's own profile, not on any clock other tests read.
+/// its evidence run, then starts again as usual. A finished run's leftover checkpoint with the
+/// same schedule and start second can neither take over nor record its result on the schedule.
 #[tokio::test]
 async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules() {
     use proofkin::schedule::{Schedule, ScheduleStore};
@@ -7115,6 +7115,10 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     let plan = file["plan"].as_u64().unwrap();
     assert_eq!(file["via"], "Schedule", "{file}");
     assert_eq!(file["schedule"]["name"], "nightly", "{file}");
+    let store = ScheduleStore::load(&schedules).unwrap();
+    let nightly = store.get("nightly").unwrap();
+    assert_eq!(nightly.active_run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(nightly.last_run_id, None);
     let before = call(port, token.clone(), "GET", "/api/state".into())
         .await
         .json();
@@ -7125,12 +7129,11 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     );
     let task_id = task["id"].as_u64().unwrap();
 
-    // The boss stops while the step runs. Its schedule ran two hours ago and runs hourly, so
-    // it is due again when the boss starts: its times move back here, the run's link with them.
+    // The boss stops while the step runs. Give both checkpoints the same fixed start second.
     boss.shutdown().await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let shift = 2 * 3600;
-    let mut last_run_unix = 0;
+    let last_run_unix = 1_700_000_000;
+    let created_unix = last_run_unix - 3600;
     ScheduleStore::update(&schedules, |store| {
         let nightly = store.get_mut("nightly").unwrap();
         assert_eq!(
@@ -7138,25 +7141,32 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
             Some("running"),
             "{nightly:?}"
         );
-        nightly.created_unix -= shift + 3600;
-        nightly.anchor_unix = None;
-        last_run_unix = nightly.last_run_unix.unwrap() - shift;
+        nightly.created_unix = created_unix;
+        // Keep the next hourly boundary well past the tick that skips the overdue slots.
+        nightly.anchor_unix = Some(nightly.last_run_unix.unwrap() - 2 * 3600);
         nightly.last_run_unix = Some(last_run_unix);
         // A schedule that is due too and can't start (no such peer): a tick records it.
         let mut probe = Schedule::new("probe", "every 1h", "probe @nobody probe", "test").unwrap();
-        probe.created_unix -= shift;
+        probe.created_unix = created_unix;
         store.add(probe);
         Ok(())
     })
     .unwrap();
     let (_, mut file) = kept().pop().unwrap();
     assert_eq!(file["run_id"], run_id.as_str(), "the same run is kept");
-    for (at, by) in [("created_unix", shift + 3600), ("run_unix", shift)] {
-        let moved = file["schedule"][at].as_i64().unwrap() - by;
-        file["schedule"][at] = json!(moved);
-    }
-    assert_eq!(file["schedule"]["run_unix"], last_run_unix);
+    file["started"] = json!(last_run_unix);
+    file["schedule"]["created_unix"] = json!(created_unix);
+    file["schedule"]["run_unix"] = json!(last_run_unix);
     std::fs::write(&checkpoint, file.to_string()).unwrap();
+    let stale_plan = task_id + 1;
+    let stale = json!({
+        "plan": stale_plan, "run_id": "run-a", "started": last_run_unix,
+        "text": file["text"], "via": "Schedule", "schedule": file["schedule"],
+        "steps": { "check": stale_plan + 1 },
+        "finished": { "check": { "status": "skipped", "reason": "earlier run stopped" } }
+    });
+    let stale_path = in_progress.join(format!("{stale_plan}.json"));
+    std::fs::write(&stale_path, stale.to_string()).unwrap();
 
     let (boss, port, token) = start_boss().await;
     let now = call(port, token.clone(), "GET", "/api/state".into())
@@ -7165,6 +7175,10 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     let feed = now["feed"].to_string();
     assert!(
         feed.contains(&format!("Plan run {run_id} goes on after the restart")),
+        "{feed}"
+    );
+    assert!(
+        feed.contains("Plan run run-a went on after the restart, but isn't recorded on schedule"),
         "{feed}"
     );
     let task = checks(&now).pop().expect("the step still shows on Tasks");
@@ -7190,19 +7204,19 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(again.status, 400, "{}", again.body);
     assert!(again.body.contains("already running"), "{}", again.body);
 
-    // A tick finds both schedules due: it tries the probe and skips the held slots.
+    // Wait for the stale run to try recording its result as well as the first due tick.
     let (p, t) = (port, token.clone());
     let probe = tokio::time::timeout(wait(), async {
         loop {
             let probe = listed(p, t.clone(), "probe").await;
-            if probe["last_result"].is_string() {
+            if probe["last_result"].is_string() && !stale_path.exists() {
                 return probe;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await
-    .expect("a tick ran the due schedules");
+    .expect("the stale run finished and a tick ran the due schedules");
     assert!(
         probe["last_result"]
             .as_str()
@@ -7213,6 +7227,10 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     let nightly = listed(port, token.clone(), "nightly").await;
     assert_eq!(nightly["running"], true, "{nightly}");
     assert_eq!(nightly["last_result"], "running", "{nightly}");
+    assert!(nightly["last_run_id"].is_null(), "{nightly}");
+    let store = ScheduleStore::load(&schedules).unwrap();
+    let active = store.get("nightly").unwrap().active_run_id.as_deref();
+    assert_eq!(active, Some(run_id.as_str()));
     assert_eq!(nightly["last_run_unix"], last_run_unix, "not started again");
     let skipped = nightly["last_skip"].clone();
     assert_eq!(skipped["reason"], "the run before was still going");
@@ -7256,6 +7274,8 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     let verdict = nightly["last_result"].as_str().unwrap();
     assert!(verdict.contains("1/1 steps done"), "{nightly}");
     assert_eq!(nightly["last_run_id"], run_id.as_str(), "{nightly}");
+    let store = ScheduleStore::load(&schedules).unwrap();
+    assert_eq!(store.get("nightly").unwrap().active_run_id, None);
     assert_eq!(nightly["last_run_unix"], last_run_unix);
     assert_eq!(nightly["last_skip"], skipped, "the verdict keeps the skip");
     let detail = call(port, token.clone(), "GET", format!("/api/runs/{run_id}")).await;
@@ -7265,8 +7285,9 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
         .await
         .json();
     let runs = runs["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1, "saved once: {runs:?}");
-    assert_eq!(runs[0]["id"], run_id.as_str());
+    assert_eq!(runs.len(), 2, "each run saved once: {runs:?}");
+    assert!(runs.iter().any(|run| run["id"] == "run-a"));
+    assert!(runs.iter().any(|run| run["id"] == run_id.as_str()));
     assert_eq!(ran_checks(), 1);
     assert!(kept().is_empty(), "nothing kept once it ended");
 

@@ -1851,7 +1851,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
                 );
                 let_go_of_kept_steps(shared, &run_id, &kept, &steps);
                 let _ = std::fs::remove_file(&path);
-                taken.lost.extend(schedule.map(|link| (link, e)));
+                taken.lost.extend(schedule.map(|link| (link, run_id, e)));
             }
         }
     }
@@ -1987,7 +1987,7 @@ pub(super) struct ScheduledRun {
 pub(super) struct Resumed {
     pub(super) tasks: usize,
     pub(super) scheduled: Vec<ScheduledRun>,
-    pub(super) lost: Vec<(crate::schedule::ScheduleLink, String)>,
+    pub(super) lost: Vec<(crate::schedule::ScheduleLink, String, String)>,
 }
 
 /// The outcome of a scheduled plan run when `done` ends, or a cancellation if its task stopped.
@@ -2013,15 +2013,16 @@ pub(super) const SCHEDULE_VIA: &str = "Schedule";
 pub(super) fn start_scheduler(
     shared: &AppState,
     resumed: Vec<ScheduledRun>,
-    lost: Vec<(crate::schedule::ScheduleLink, String)>,
+    lost: Vec<(crate::schedule::ScheduleLink, String, String)>,
 ) {
     use crate::schedule::{Launch, Schedule, ScheduleLink, Scheduler};
     let weak = Arc::downgrade(shared);
     let launch: Launch = Arc::new(move |schedule: Schedule| {
         let s = weak.upgrade().context("the agent stopped")?;
         let link = ScheduleLink::of(&schedule);
+        let run_id = schedule.active_run_id.context("missing scheduled run id")?;
         let started =
-            start_scheduled_plan(&s, schedule.plan.clone(), link).map_err(|e| anyhow!(e))?;
+            start_scheduled_plan(&s, schedule.plan, &run_id, link).map_err(|e| anyhow!(e))?;
         s.system(
             "task",
             format!(
@@ -2041,7 +2042,7 @@ pub(super) fn start_scheduler(
     );
     for run in resumed {
         let name = run.link.name.clone();
-        if let Err(e) = scheduler.adopt(&run.link, scheduled_outcome(run.done)) {
+        if let Err(e) = scheduler.adopt(&run.link, &run.run_id, scheduled_outcome(run.done)) {
             shared.system(
                 "warn",
                 format!(
@@ -2390,6 +2391,10 @@ mod tests {
             s.created_unix -= 3 * 3600;
             s.last_run_unix = Some(ran_unix);
             s.last_result = Some("running".into());
+            // Nightly predates run reservations; weekly has one but can't resume.
+            if name == "weekly" {
+                s.active_run_id = Some("run-weekly".into());
+            }
             store.add(s);
         }
         store.save(&profile.schedules_path()).unwrap();
@@ -2477,7 +2482,9 @@ mod tests {
             (Some(NOT_RESUMED), None),
             "an older release's run is no schedule's"
         );
-        let weekly = saved("weekly").last_result.unwrap();
+        let weekly = saved("weekly");
+        assert_eq!(weekly.active_run_id, None);
+        let weekly = weekly.last_result.unwrap();
         assert!(
             weekly.starts_with(&format!("{NOT_RESUMED}: ")) && weekly.len() > NOT_RESUMED.len() + 2,
             "says why: {weekly}"
@@ -2510,6 +2517,108 @@ mod tests {
         );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_live_checkpoint_holds_a_schedule_started_twice_in_one_second() {
+        use crate::schedule::{Outcome, Schedule, ScheduleLink, ScheduleStore, Scheduler};
+        use chrono::{Local, TimeZone};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let path = profile.schedules_path();
+        let dir = profile.runs_in_progress_dir();
+        let text = "check @worker Check";
+        let start = Local.timestamp_opt(1_700_000_000, 0).unwrap();
+        let mut schedule = Schedule::new("hourly", "every 1h", text, "").unwrap();
+        schedule.created_unix = start.timestamp() - 3600;
+        schedule.last_run_unix = Some(start.timestamp());
+        schedule.last_result = Some("running".into());
+        let stale = Outcome {
+            verdict: "FAIL: earlier run".into(),
+            run_id: Some("run-a".into()),
+        };
+        let live = Outcome {
+            verdict: "PASS: current run".into(),
+            run_id: Some("run-b".into()),
+        };
+        for (plan, run) in [(1, "run-a"), (2, "run-b")] {
+            let mut checkpoint = PlanProgress {
+                run_id: run.into(),
+                text: text.into(),
+                plan,
+                started: start.timestamp() as u64,
+                steps: HashMap::from([("check".to_owned(), plan + 2)]),
+                schedule: Some(ScheduleLink::of(&schedule)),
+                ..PlanProgress::default()
+            };
+            if plan == 1 {
+                checkpoint.finished.insert(
+                    "check".into(),
+                    StepState::Skipped {
+                        reason: "earlier run stopped".into(),
+                    },
+                );
+            }
+            checkpoint.keep(&dir).unwrap();
+        }
+        let saved = || ScheduleStore::load(&path).unwrap().schedules.remove(0);
+        schedule.active_run_id = Some("run-b".into());
+        let mut running = ScheduleStore::default();
+        running.add(schedule.clone());
+        for order in [[1, 2], [2, 1]] {
+            running.save(&path).unwrap();
+            let scheduler = Scheduler::new(
+                path.clone(),
+                Arc::new(|s| {
+                    Ok(Box::pin(std::future::ready(Outcome {
+                        verdict: "PASS: next run".into(),
+                        run_id: s.active_run_id,
+                    })))
+                }),
+            );
+            let (release, wait) = tokio::sync::watch::channel(false);
+            for plan in order {
+                let bytes = std::fs::read(PlanProgress::path(&dir, plan)).unwrap();
+                let checkpoint: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+                let link = checkpoint.schedule.unwrap();
+                if checkpoint.finished.contains_key("check") {
+                    let old = Box::pin(std::future::ready(stale.clone()));
+                    assert!(scheduler.adopt(&link, &checkpoint.run_id, old).is_err());
+                    let before = saved();
+                    link.record(&path, &stale).unwrap();
+                    assert_eq!(saved(), before, "late verdict before or after adoption");
+                } else {
+                    let (mut wait, outcome) = (wait.clone(), live.clone());
+                    let run = Box::pin(async move {
+                        wait.wait_for(|go| *go).await.unwrap();
+                        outcome
+                    });
+                    scheduler.adopt(&link, &checkpoint.run_id, run).unwrap();
+                }
+            }
+            scheduler.release_unheld(&[]);
+            assert!(scheduler.is_running("hourly"));
+            let refused = scheduler.trigger("hourly").unwrap_err();
+            assert!(refused.to_string().contains("already running"));
+            let due = start + chrono::Duration::hours(1);
+            assert!(saved().due(&due));
+            assert!(scheduler.run_due(&due).is_empty());
+            assert_eq!(saved().last_status(), Some("running"));
+            assert_eq!(saved().active_run_id, live.run_id);
+            assert_eq!(saved().last_run_id, None);
+            release.send(true).unwrap();
+            until("the live run ends", || !scheduler.is_running("hourly")).await;
+            let ended = saved();
+            assert_eq!(ended.active_run_id, None);
+            assert_eq!(ended.last_result.as_ref(), Some(&live.verdict));
+            assert_eq!(ended.last_run_id, live.run_id);
+            ScheduleLink::of(&schedule).record(&path, &stale).unwrap();
+            assert_eq!(saved(), ended);
+            scheduler.trigger("hourly").unwrap();
+            until("the next run ends", || !scheduler.is_running("hourly")).await;
+            assert_eq!(saved().last_result.as_deref(), Some("PASS: next run"));
+        }
     }
 
     /// The boss's model, which answers once the test lets it.
@@ -2582,6 +2691,7 @@ mod tests {
         let kept = std::fs::read_dir(profile.runs_in_progress_dir()).unwrap();
         assert_eq!(kept.count(), 0, "nothing goes on after a restart");
         let ended = saved();
+        assert_eq!(ended.active_run_id, None);
         let run = ended.last_run_id.as_deref().expect("its evidence run");
         let run = RunRecord::load(&profile.runs_dir(), run).unwrap();
         assert_eq!(ended.last_result, Some(run.verdict_line()));
