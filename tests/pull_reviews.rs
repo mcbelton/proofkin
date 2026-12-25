@@ -10448,6 +10448,193 @@ fn a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round() {
     );
 }
 
+fn spent_ci_fixes(f: &mut Fixture) {
+    let fixed = [f.reviewer.initial.as_str(), NOT_ON_BRANCH].map(|head| {
+        json!({
+            "author": {"login": "Worker", "__typename": "User"},
+            "body": format!("Fixed CI: `test`.\n\n<!-- proofkin-ci-round: {head} -->"),
+        })
+    });
+    f.state["conversation"] = json!(fixed);
+}
+
+async fn stalled_with_main_failing(gh: &Path, log: &str) -> (Fixture, Run) {
+    let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+    spent_ci_fixes(&mut f);
+    f.fail_ci_named("test");
+    f.state["p0"] = json!([main_test_issue("agents::shared")]);
+    f.state["runs"] = json!([{"id": 123, "head_branch": "main", "status": "in_progress"}]);
+    f.state["jobLog"] = json!(log);
+    let run = f.start();
+    (f, run)
+}
+
+#[test]
+fn after_both_ci_fixes_a_failure_shared_with_main_waits_and_updates_without_a_person() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_failure_shared_with_main_waits_and_updates_without_a_person",
+        async |gh| {
+            let (mut f, run) = stalled_with_main_failing(gh, "TEST FAILED agents::shared").await;
+            let why = "`agents::shared` fails on main too (#3604): waiting for main's fix";
+            let (_, card) = f.says_after(0, why).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["runs"] = json!([{
+                "id": 124, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "head_sha": main, "status": "in_progress"
+            }]);
+            f.save();
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed);
+            f.state["runs"][0]["status"] = json!("completed");
+            f.state["runs"][0]["conclusion"] = json!("success");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
+            );
+            let progress = f.finish(run, true).await;
+            assert!(!progress.iter().any(|p| p.waiting == Some(Waiting::Person)));
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_both_ci_fixes_a_mixed_failure_still_asks_a_person() {
+    with_fake_gh(
+        "after_both_ci_fixes_a_mixed_failure_still_asks_a_person",
+        async |gh| {
+            let log = "TEST FAILED agents::shared\nTEST FAILED agents::own";
+            let (mut f, run) = stalled_with_main_failing(gh, log).await;
+            let (_, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            assert!(card.text.contains("review rounds 0 of 3, CI fixes 2 of 2"));
+            assert!(!card.retry, "review rounds are still available");
+            f.wait_polls(3).await;
+            let progress = f.finish(run, false).await;
+            assert!(
+                !progress
+                    .iter()
+                    .any(|p| p.text.contains("waiting for main's fix"))
+            );
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.head(), f.signed);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_both_ci_fixes_the_same_lints_and_inherited_gate_wait_for_the_issues_run() {
+    with_fake_gh(
+        "after_both_ci_fixes_the_same_lints_and_inherited_gate_wait_for_the_issues_run",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("windows / fmt-clippy");
+            f.state["checks"] = json!([
+                actions_check("windows / fmt-clippy", 42, 713, true, Some("FAILURE")),
+                actions_check("windows / test-windows", 42, 714, true, Some("FAILURE"))
+            ]);
+            f.state["workflows"] = json!({
+                "ci.yml": "jobs:\n  windows:\n    uses: ./.github/workflows/windows.yml\n",
+                "windows.yml": "jobs:\n  fmt-clippy:\n    runs-on: windows-latest\n"
+            });
+            let mut issue = main_test_issue("unused");
+            issue["body"] = json!("https://github.com/acme/app/actions/runs/123");
+            f.state["p0"] = json!([issue]);
+            f.state["runs"] = json!([{
+                "id": 123, "head_branch": "main", "path": ".github/workflows/windows.yml",
+                "status": "completed", "conclusion": "failure"
+            }]);
+            f.state["pushJobs"] = json!([
+                {"id": 812, "name": "fmt-clippy", "conclusion": "failure"},
+                {"id": 813, "name": "test-windows", "conclusion": "failure"}
+            ]);
+            let lint = "error: redundant closure\n  --> src/lib.rs:7:3";
+            let gate = "GATE FAILED  clippy (it ran elsewhere: failure)\n\
+                        ##[error]fmt-clippy ended: failure";
+            f.state["checkLogs"] = json!({
+                "713": format!("windows / fmt-clippy\tclippy\t2026-12-24T15:00:00Z {lint}"),
+                "714": gate
+            });
+            f.state["pushJobLogs"] = json!({
+                "812": format!("fmt-clippy\tclippy\t2026-12-24T14:55:00Z {lint}"),
+                "813": gate
+            });
+            let run = f.start();
+            let (_, card) = f
+                .says_after(0, "fail on main too (#3604): waiting for main's fix")
+                .await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            assert!(card.text.contains("`windows / fmt-clippy`"));
+            assert!(card.text.contains("`windows / test-windows`"));
+            f.wait_polls(2).await;
+            let progress = f.finish(run, false).await;
+            assert!(!progress.iter().any(|p| p.waiting == Some(Waiting::Person)));
+            assert_eq!(f.calls("PushJobLog").len(), 2);
+            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_attempt_after_both_ci_fixes_waits_only_when_every_error_matches_mains_push() {
+    with_fake_gh(
+        "a_new_attempt_after_both_ci_fixes_waits_only_when_every_error_matches_mains_push",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("fmt-clippy");
+            f.state["runs"] = json!([{
+                "id": 123, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "path": ".github/workflows/ci.yml", "head_sha": git(&f.clone, &["rev-parse", "main"]),
+                "status": "completed", "conclusion": "failure"
+            }]);
+            f.state["pushJobs"] = json!([
+                {"id": 812, "name": "fmt-clippy", "conclusion": "failure"}
+            ]);
+            f.state["pushJobLog"] = json!("error: redundant closure");
+            f.state["jobLog"] = json!("error: redundant closure\nerror[E0308]: mismatched types");
+            let run = f.start();
+            let (_, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            assert!(card.text.contains("CI fixes 2 of 2"));
+            f.state["checks"] =
+                json!([actions_check("fmt-clippy", 42, 715, true, Some("FAILURE"))]);
+            f.state["failedJob"] = json!("715");
+            f.state["jobLog"] = f.state["pushJobLog"].clone();
+            f.save();
+            let (_, card) = f
+                .says_after(0, "`fmt-clippy` fails on main too (push run 123)")
+                .await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.wait_polls(2).await;
+            f.finish(run, false).await;
+            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A step that waits for main's fix of its only failed test, whose third and last round, a
 /// review round, then declined its thread and pushed nothing.
 async fn waiting_for_main_with_its_rounds_used_up(gh: &Path) -> (Fixture, Run) {
@@ -12023,13 +12210,7 @@ fn a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up() {
         async |gh| {
             let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
             f.fail_on_a_flake();
-            let fixed = [f.reviewer.initial.as_str(), NOT_ON_BRANCH].map(|head| {
-                json!({
-                    "author": {"login": "Worker", "__typename": "User"},
-                    "body": format!("Fixed CI: `test`.\n\n<!-- proofkin-ci-round: {head} -->"),
-                })
-            });
-            f.state["conversation"] = json!(fixed);
+            spent_ci_fixes(&mut f);
             f.state["ownJobLogs"] = json!([null, "TEST FAILED agents::reconnects"]);
             let run = f.start();
             f.passes_its_free_rerun().await;
@@ -13096,6 +13277,7 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
                 f.calls("FailedJobLog"),
                 [
                     json!({"head": f.signed}),
+                    json!({"head": f.signed}),
                     json!({"head": f.signed, "job": "715"})
                 ]
             );
@@ -13177,7 +13359,11 @@ fn the_third_review_push_gets_its_own_ci_fix_even_after_both_ci_fixes_and_a_rest
             assert!(card.text.contains("review rounds 0 of 3, CI fixes 2 of 2"));
             assert!(!card.retry);
             assert_eq!(f.head(), second_fix, "there is no third CI fix");
-            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert_eq!(
+                f.calls("FailedJobLog").len(),
+                3,
+                "the third head was compared with main"
+            );
 
             for (i, id) in ["fix", "second", "third"].into_iter().enumerate() {
                 let before = f.head();
@@ -14447,7 +14633,7 @@ fn without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why
             f.wait_polls(3).await;
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
             assert!(f.ci_comments().is_empty());
-            assert!(f.calls("FailedJobLog").is_empty());
+            assert_eq!(f.calls("FailedJobLog").len(), 1, "one comparison with main");
             {
                 let updates = run.updates.lock().unwrap();
                 let card = updates.iter().rfind(|p| p.text.contains(&wait)).unwrap();
@@ -14503,7 +14689,11 @@ fn retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up() {
                 comments[0].ends_with(&format!("<!-- proofkin-ci-round: {} -->", f.signed)),
                 "{comments:?}"
             );
-            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(
+                f.calls("FailedJobLog").len(),
+                2,
+                "comparison and requested fix"
+            );
             assert_ne!(f.head(), f.signed, "the CI fix pushed");
             f.state["state"] = json!("MERGED");
             f.save();
@@ -14551,7 +14741,11 @@ fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
             f.wait_polls(3).await;
             assert_eq!(f.ci_comments(), comments, "no other CI fix");
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), model_calls);
-            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(
+                f.calls("FailedJobLog").len(),
+                2,
+                "comparison and requested fix"
+            );
             assert_eq!(f.head(), f.signed);
             {
                 let updates = run.updates.lock().unwrap();

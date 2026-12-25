@@ -363,19 +363,20 @@ if (args[0] === "run") {
     process.exit(0);
   }
   // The failed job is 713, or the one `state.failedJob` names (as its re-run does).
-  if (args.includes("812")) {
-    assert.deepEqual(args, ["run", "view", ...repo, "--job", "812", "--log-failed"]);
-    record({ op: "PushJobLog", variables: { job: 812 } });
-    console.log(state.pushJobLog);
+  const requested = args[args.indexOf("--job") + 1];
+  if (requested === "812" || state.pushJobLogs?.[requested]) {
+    assert.deepEqual(args, ["run", "view", ...repo, "--job", requested, "--log-failed"]);
+    record({ op: "PushJobLog", variables: { job: Number(requested) } });
+    console.log(state.pushJobLogs?.[requested] ?? state.pushJobLog);
     process.exit(0);
   }
-  const job = state.failedJob ?? "713";
+  const job = state.checkLogs?.[requested] ? requested : state.failedJob ?? "713";
   assert.deepEqual(args, ["run", "view", ...repo, "--job", job, "--log-failed"]);
   assert.equal(head(), state.checkHead);
   const n = prior.filter((call) => call.op === "FailedJobLog").length;
   record({ op: "FailedJobLog", variables: { head: head(), ...(state.failedJob ? { job } : {}) } });
   // `jobLogs` gives each try's answer: a log, "" for an empty one, or null for a refusal.
-  const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.jobLog;
+  const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.checkLogs?.[job] ?? state.jobLog;
   if (answer === null) {
     fs.writeSync(2, "job is still in progress; logs will be available when it is complete");
     process.exit(1);
@@ -703,10 +704,11 @@ if (runsEndpoint === "repos/acme/app/actions/runs?branch=main&event=push&per_pag
 }
 if (runsEndpoint === "repos/acme/app/actions/runs/123/jobs?filter=latest&per_page=100") {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
-  console.log(JSON.stringify({ total_count: 2, jobs: [
+  const jobs = state.pushJobs ?? [
     { id: 811, name: "fmt", conclusion: "success" },
     { id: 812, name: "test", conclusion: "failure" },
-  ] }));
+  ];
+  console.log(JSON.stringify({ total_count: jobs.length, jobs }));
   process.exit(0);
 }
 const runsMatch = runsEndpoint.match(

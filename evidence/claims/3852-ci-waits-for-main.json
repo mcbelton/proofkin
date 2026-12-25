@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-MAIN-AFTER-FIXES",
+      "area": "pull-requests",
+      "claim": "After both CI fixes are spent, a pull request step still compares the failed attempts with main (#3852). If an open Fix main first issue explains every failure, the step names it, waits for green main and updates the branch without asking a person or using a round. Jobs naming no test need matching workflow, job and diagnostics from the reported run or latest failed push. A mixed failure still needs a person; a new attempt on the same head gets a fresh comparison.",
+      "tests": [
+        "lib::agent::pull_requests::a_stalled_head_can_take_mains_fix_without_another_ci_round",
+        "lib::agent::pull_requests::a_stalled_head_with_a_failure_besides_mains_still_needs_a_person",
+        "lib::pulls::ci::matching_a_build_failure_needs_more_than_an_exit_code_or_compile_summary",
+        "pull_reviews::after_both_ci_fixes_a_failure_shared_with_main_waits_and_updates_without_a_person",
+        "pull_reviews::after_both_ci_fixes_a_mixed_failure_still_asks_a_person",
+        "pull_reviews::after_both_ci_fixes_the_same_lints_and_inherited_gate_wait_for_the_issues_run",
+        "pull_reviews::a_new_attempt_after_both_ci_fixes_waits_only_when_every_error_matches_mains_push"
+      ]
+    }
+  ]
+}

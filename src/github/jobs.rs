@@ -205,23 +205,40 @@ impl HeadJobs {
     /// job of the workflow that job calls.
     pub(crate) fn job_of(&self, check: &Value) -> Option<Job> {
         let (run, _) = self.job_ids(check)?;
-        let mut workflow = self.runs.get(&run.get())?.as_str();
-        let mut name = check["name"].as_str()?;
-        while let Some((called, rest)) = self.calls.iter().find_map(|call| {
+        Some(Job::resolve(
+            self.runs.get(&run.get())?,
+            check["name"].as_str()?,
+            &self.calls,
+        ))
+    }
+}
+
+impl Job {
+    /// Resolve the job as named by either the check rollup or the run's jobs endpoint.
+    pub(crate) fn resolve<'a>(mut workflow: &'a str, mut name: &str, calls: &'a [Call]) -> Self {
+        while let Some((called, rest)) = calls.iter().find_map(|call| {
             let rest = name.strip_prefix(call.job.as_str())?.strip_prefix(" / ")?;
             (call.caller == workflow).then_some((call.called.as_str(), rest))
         }) {
             workflow = called;
             name = rest;
         }
-        Some(Job {
+        Job {
             workflow: workflow.to_owned(),
             name: name.to_owned(),
-        })
+        }
     }
 }
 
 impl GithubCredentials {
+    pub(crate) async fn workflow_calls(&self, slug: &str) -> Result<Vec<Call>> {
+        let workflows = self
+            .workflow_texts(slug)
+            .await
+            .context("reading the repository's workflows")?;
+        Ok(workflow_calls(&workflows.unwrap_or_default()))
+    }
+
     /// The jobs of check runs `checks` on `head` of `slug` on `host` (see [`HeadJobs`]), by the
     /// workflow runs GitHub Actions lists on the head. The jobs that call other workflows, as
     /// the repository's default branch has them, are read only once a check run's name says it
@@ -245,11 +262,7 @@ impl GithubCredentials {
                 .is_some_and(|name| name.contains(" / "))
         });
         if through && calls.is_none() {
-            let workflows = self
-                .workflow_texts(slug)
-                .await
-                .context("reading the repository's workflows")?;
-            *calls = Some(workflow_calls(&workflows.unwrap_or_default()));
+            *calls = Some(self.workflow_calls(slug).await?);
         }
         let calls = calls.as_ref().filter(|_| through).cloned();
         Ok(HeadJobs::new(&runs, calls.unwrap_or_default(), host, slug))

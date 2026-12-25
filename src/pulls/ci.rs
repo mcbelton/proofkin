@@ -1,7 +1,7 @@
 //! Check results on a pull request's head, and GitHub Actions logs for failures (an Azure
 //! Pipelines build's are read in [`crate::azure_repos`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -16,7 +16,7 @@ use tokio::process::Command;
 use super::maintenance::KeptRound;
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
-use crate::github::jobs::HeadJobs;
+use crate::github::jobs::{HeadJobs, Job};
 use crate::github::{
     GithubCredentials, RAW_API, RawApi, Repeat, Repo, gh_program, retry_transient,
 };
@@ -35,6 +35,7 @@ mod waiting;
 pub(crate) use artifacts::{named_zip, zip_text};
 pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
+pub(crate) use flakes::same_attempts;
 pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
 
 const CHECKS: &str = "(
@@ -2084,11 +2085,52 @@ fn actions_logs(failures: &[(FailedCheck, CiLog)]) -> impl Iterator<Item = Optio
         .map(|(check, log)| check.on_actions().then_some(log.failure_log()))
 }
 
-fn has_failed_test(failures: &[(FailedCheck, CiLog)]) -> bool {
-    actions_logs(failures).flatten().any(|log| {
-        log.lines()
-            .any(|line| failed_test(&excerpt::own_text(line)).is_some())
-    })
+/// Compare the diagnostics, not the runner's timestamps, progress or generic exit status.
+/// A log naming a test must go through the test comparison, never this fallback.
+fn check_errors(log: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut diff = false;
+    let mut specific = false;
+    for line in log.lines() {
+        let text = excerpt::own_text(line);
+        if failed_test(&text).is_some() || tap_failure(&text) {
+            return Vec::new();
+        }
+        if text.starts_with("Diff in ") {
+            diff = true;
+        }
+        let gate = text.strip_prefix("GATE FAILED ").map(str::trim);
+        let diagnostic = text.starts_with("error[")
+            || text.starts_with("error:")
+            || text.starts_with("Error:")
+            || text.starts_with("##[error]");
+        if diagnostic || gate.is_some() || diff {
+            specific |= diff
+                || gate.is_some_and(|g| g.contains("(it ran elsewhere: failure)"))
+                || (diagnostic
+                    && !text.contains("Process completed with exit code")
+                    && !text.starts_with("error: could not compile")
+                    && !text.starts_with("error: aborting due to"));
+            errors.push(text);
+        } else if text.starts_with("--> ") || separate_failure(&text) {
+            errors.push(text);
+        }
+    }
+    if !specific {
+        errors.clear();
+    }
+    errors
+}
+
+async fn run_workflow(creds: &GithubCredentials, slug: &str, run: u64) -> Result<String> {
+    let api = GhApi::new(creds.clone());
+    let path = format!("repos/{slug}/actions/runs/{run}");
+    let found = retry_transient(Repeat::Safe, || api.rest("GET", &path, None)).await?;
+    let workflow = found["path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .context("GitHub didn't name the run's workflow")?;
+    Ok(workflow.split('@').next().unwrap_or_default().to_owned())
 }
 
 /// The target cargo test says it runs next, as evidence ids name it: `Some(None)` for one
@@ -2169,53 +2211,132 @@ enum MainSource {
 pub(crate) struct MainFailures {
     sources: BTreeSet<MainSource>,
     left: BTreeSet<String>,
+    checks: BTreeSet<String>,
     other: BTreeSet<String>,
     unknown: bool,
     waiting: Vec<FailedCheck>,
 }
 
 impl MainFailures {
+    #[cfg(test)]
+    pub(crate) fn from_issue(number: u64, test: &str, log: &str) -> Self {
+        let open = BTreeMap::from([(MainSource::Issue(number), vec![(test.to_owned(), true)])]);
+        Self::compare([Some(log)].into_iter(), &open)
+    }
+
     pub(crate) async fn read(
         repo: &Repo,
         creds: &GithubCredentials,
         closes: &[String],
         failures: &[(FailedCheck, CiLog)],
     ) -> Result<Self> {
-        if !has_failed_test(failures) {
+        let named = actions_logs(failures).flatten().any(|log| {
+            log.lines()
+                .any(|line| failed_test(&excerpt::own_text(line)).is_some())
+        });
+        let mut errors = Vec::new();
+        for (index, (check, log)) in failures.iter().enumerate() {
+            if let Some((run, _)) = check.job {
+                let reason = check_errors(log.failure_log());
+                if !reason.is_empty() {
+                    errors.push((index, run.get(), reason));
+                }
+            }
+        }
+        if !named && errors.is_empty() {
             return Ok(Self::default());
         }
-        let logs = actions_logs(failures);
         let ci = retry_transient(Repeat::Safe, || {
             crate::fix_main::main_ci(creds, repo, closes)
         })
         .await?;
+        let mut runs: BTreeMap<_, _> = ci
+            .failed_runs
+            .iter()
+            .map(|&id| (id, MainSource::Push(id)))
+            .collect();
+        if !errors.is_empty() {
+            for (&issue, &(run, _)) in &ci.issues {
+                runs.insert(run, MainSource::Issue(issue));
+            }
+        }
         let mut open: BTreeMap<_, _> = ci
             .issues
             .into_iter()
-            .map(|(id, tests)| {
+            .map(|(id, (_, tests))| {
                 let tests: Vec<_> = tests.into_iter().map(|test| (test, true)).collect();
                 (MainSource::Issue(id), tests)
             })
             .collect();
-        if !ci.failed_runs.is_empty() {
-            let known = Self::compare(logs.clone(), &open);
-            if known.all() {
-                return Ok(known);
-            }
-            let target = format!("{}/{}", creds.host, repo.slug);
-            for run in ci.failed_runs {
-                let jobs = crate::fix_main::failed_push_jobs(creds, &repo.slug, run).await?;
-                for job in jobs {
-                    let log = failed_job_log(creds, &target, job).await?;
-                    let tests = log
+        let known = Self::compare(actions_logs(failures), &open);
+        if runs.is_empty() || known.all() {
+            return Ok(known);
+        }
+        let calls = if errors
+            .iter()
+            .any(|(i, _, _)| failures[*i].0.name.contains(" / "))
+        {
+            creds.workflow_calls(&repo.slug).await?
+        } else {
+            Vec::new()
+        };
+        let mut paths = BTreeMap::new();
+        let mut jobs = HashMap::<Job, Vec<_>>::new();
+        for (index, run, reason) in errors {
+            let path = match paths.entry(run) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(run_workflow(creds, &repo.slug, run).await?)
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            };
+            let job = Job::resolve(path, &failures[index].0.name, &calls);
+            jobs.entry(job).or_default().push((index, reason));
+        }
+        let target = format!("{}/{}", creds.host, repo.slug);
+        let mut matched = BTreeMap::new();
+        for (run, source) in runs {
+            let tests = named && ci.failed_runs.contains(&run);
+            let path = if jobs.is_empty() {
+                None
+            } else {
+                Some(run_workflow(creds, &repo.slug, run).await?)
+            };
+            for (id, name) in crate::fix_main::failed_run_jobs(creds, &repo.slug, run).await? {
+                let same = path
+                    .as_ref()
+                    .and_then(|path| jobs.get(&Job::resolve(path, &name, &calls)));
+                if !tests && same.is_none() {
+                    continue;
+                }
+                let log = failed_job_log(creds, &target, id).await?;
+                if tests {
+                    let failed = log
                         .failure_log()
                         .lines()
                         .filter_map(|line| failed_test(&excerpt::own_text(line)));
-                    open.entry(MainSource::Push(run)).or_default().extend(tests);
+                    open.entry(MainSource::Push(run))
+                        .or_default()
+                        .extend(failed);
+                }
+                if let Some(same) = same {
+                    let reason = check_errors(log.failure_log());
+                    for (index, pull) in same {
+                        if *pull == reason {
+                            matched.insert(*index, source);
+                        }
+                    }
                 }
             }
         }
-        Ok(Self::compare(logs, &open))
+        let remaining = actions_logs(failures)
+            .enumerate()
+            .filter_map(|(i, log)| (!matched.contains_key(&i)).then_some(log));
+        let mut result = Self::compare(remaining, &open);
+        for (i, source) in matched {
+            result.sources.insert(source);
+            result.checks.insert(failures[i].0.name.clone());
+        }
+        Ok(result)
     }
 
     fn compare<'a>(
@@ -2223,9 +2344,6 @@ impl MainFailures {
         open: &BTreeMap<MainSource, Vec<(String, bool)>>,
     ) -> Self {
         let mut result = Self::default();
-        if open.is_empty() {
-            return result;
-        }
         for log in logs {
             result.unknown |= !named_failures(log.unwrap_or_default(), |name, qualified, _| {
                 let mut matched = false;
@@ -2249,11 +2367,11 @@ impl MainFailures {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.left.is_empty()
+        self.left.is_empty() && self.checks.is_empty()
     }
 
     pub(crate) fn all(&self) -> bool {
-        !self.left.is_empty() && self.other.is_empty() && !self.unknown
+        !self.is_empty() && self.other.is_empty() && !self.unknown
     }
 
     pub(crate) fn wait_for(&mut self, failures: Vec<(FailedCheck, CiLog)>) {
@@ -2261,11 +2379,7 @@ impl MainFailures {
     }
 
     pub(crate) fn waited_for(&self, checks: &[FailedCheck]) -> bool {
-        !self.waiting.is_empty()
-            && self.waiting.len() == checks.len()
-            && checks
-                .iter()
-                .all(|c| self.waiting.iter().any(|w| w.same_attempt(c)))
+        same_attempts(checks, &self.waiting)
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -2295,12 +2409,13 @@ impl MainFailures {
                 MainSource::Push(n) => format!("push run {n}"),
             })
             .collect::<Vec<_>>();
-        let tests = self.left.iter().cloned().collect::<Vec<_>>();
-        let verb = if self.left.len() == 1 {
-            "fails"
-        } else {
-            "fail"
-        };
+        let tests = self
+            .left
+            .iter()
+            .chain(&self.checks)
+            .cloned()
+            .collect::<Vec<_>>();
+        let verb = if tests.len() == 1 { "fails" } else { "fail" };
         format!(
             "{} {verb} on main too ({})",
             crate::worktree::conflicts_named(&tests),
@@ -2315,7 +2430,7 @@ impl MainFailures {
     }
 
     fn guidance(&self) -> String {
-        if self.left.is_empty() {
+        if self.is_empty() {
             return String::new();
         }
         let mut data = self.reason();
@@ -2326,8 +2441,13 @@ impl MainFailures {
                 crate::worktree::conflicts_named(&other)
             );
         }
+        let what = if self.checks.is_empty() {
+            "tests that fail on main"
+        } else {
+            "failures shared with main"
+        };
         format!(
-            "\nLeave the tests that fail on main to main's fix. Do not change them or try to \
+            "\nLeave the {what} to main's fix. Do not change them or try to \
              fix their failures here. Fix only the other failures, even if the logs or local \
              checks also report main's failures.\n{}",
             crate::boundary::wrap("CI failures compared with main", &data)
@@ -2661,6 +2781,22 @@ mod tests {
             assert_eq!(log, None);
         }
         assert_eq!(calls, [true; ERRORS.len()]);
+    }
+
+    #[test]
+    fn matching_a_build_failure_needs_more_than_an_exit_code_or_compile_summary() {
+        let exit = "##[error]Process completed with exit code 101.";
+        let summary = "error: could not compile `app` (lib) due to 1 previous error";
+        assert!(check_errors(&format!("{summary}\n{exit}")).is_empty());
+        let error = "error[E0308]: mismatched types";
+        let first = check_errors(&format!("{error}\n --> src/main.rs:1:2\n{summary}\n{exit}"));
+        assert!(!first.is_empty());
+        assert_ne!(
+            first,
+            check_errors(&format!("{error}\n --> src/lib.rs:1:2\n{summary}\n{exit}"))
+        );
+        assert!(check_errors(&format!("TEST FAILED agents::own\n{error}")).is_empty());
+        assert!(check_errors(&format!("not ok 1 - this failed\n{error}")).is_empty());
     }
 
     #[test]
