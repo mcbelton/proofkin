@@ -5053,6 +5053,7 @@ async fn peers_learn_a_cargo_folders_toolchain_without_its_paths() {
         toolchain,
         proofkin::protocol::ShareToolchain {
             rustc: Some("1.80.0".into()),
+            pinned: None,
             source: proofkin::protocol::ToolchainOrigin::Default,
             rust_version: Some("1.85".into()),
             meets: Some(false),
@@ -19969,6 +19970,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             passed: exit_code == Some(0),
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: secs * 1000,
             output: String::new(),
             cost: None,
@@ -20090,6 +20092,28 @@ async fn a_squad_step_skips_the_member_whose_last_run_of_its_check_timed_out() {
         Some("sent to w1: waiting for it to start"),
         "the least busy, first by name: no reason to give, only that it waits to start (#1286)"
     );
+}
+
+#[test]
+fn only_an_opted_in_worker_allows_ci_rust_installs_and_the_cli_can_revoke_it() {
+    let home = tempfile::tempdir().unwrap();
+    let worker = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    std::fs::create_dir_all(&worker.dir).unwrap();
+    assert!(!worker.config.install_ci_rust);
+    for (setting, allowed) in [("on", true), ("off", false)] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(["machine", "install-ci-rust", setting, "--profile", "worker"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(worker.reload().unwrap().config.install_ci_rust, allowed);
+    }
 }
 
 /// `proofkin squad list` ends with how long each member's checks typically take, by folder,

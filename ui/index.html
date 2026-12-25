@@ -1168,6 +1168,13 @@
             <p class="muted small setting-what" id="plan-work-off-hint">Off by default. When on, no squad, #any or fallback step goes to an agent on this machine, even when no other member can run it: such a step waits and says why. Steps that name a peer here still run here, and so do pull request steps whose branch is here.</p>
             <p class="form-error" id="plan-work-off-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-install-ci-rust-h" data-setting="install-ci-rust">
+            <div class="card-head"><h3 id="setting-install-ci-rust-h">CI's Rust toolchain</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" role="switch" class="merge-switch" id="plan-install-ci-rust" aria-checked="false" aria-describedby="plan-install-ci-rust-hint" disabled>Let CI fixes install CI's Rust toolchain on this worker</button>
+            <p class="muted small setting-what" id="plan-install-ci-rust-hint">Off by default. When Rust versions differ, a CI fix can install CI's Rust toolchain on this worker with rustup and run the check with it. With this off, it leaves that check to CI.</p>
+            <p class="form-error" id="plan-install-ci-rust-error" role="alert"></p>
+          </section>
           <section class="card setting" aria-labelledby="setting-auto-limits-h" data-setting="auto-limits">
             <div class="card-head"><h3 id="setting-auto-limits-h">Automatic limits</h3></div>
             <div class="setting-about"></div>

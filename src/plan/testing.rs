@@ -128,6 +128,7 @@ pub(super) fn rust_toolchain(
 ) -> crate::protocol::ShareToolchain {
     crate::protocol::ShareToolchain {
         rustc: Some("1.93.1".into()),
+        pinned: None,
         source: crate::protocol::ToolchainOrigin::Default,
         rust_version: meets.map(|_| "1.94".into()),
         meets,

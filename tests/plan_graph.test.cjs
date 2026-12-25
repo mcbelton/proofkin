@@ -896,14 +896,18 @@ function unaffectedCases() {
       shape: { checks: ["fmt", "clippy"] }, finished_ms: ago(1),
       card: {
         kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(6), failure: "check clippy failed",
-        checks: [{ name: "fmt", passed: true, millis: 1000 }, { name: "clippy", passed: false, millis: 5000 }],
+        checks: [{ name: "fmt", passed: true, millis: 1000, toolchain: { rustc: "1.100.1" } },
+          { name: "clippy", passed: false, millis: 5000, toolchain: { rustc: "1.100.1", clippy: "0.1.100" } }],
+        left_to_ci: ["test"],
       },
     }),
     task(54, "ship", "done", {
       pull_request: true, finished_ms: ago(1),
       card: {
         kind: "pr", who: "@w1:app", peer: "w1", started_ms: ago(35),
-        checks: [{ name: "changed", passed: false, timed_out_to_ci: true, millis: 1800000 }],
+        checks: [{ name: "changed", passed: false, timed_out_to_ci: true, millis: 1800000 },
+          { name: "claims", passed: false, timed_out_to_ci: true, millis: 1800000, toolchain: { rustc: "1.100.1" } }],
+        left_to_ci: ["claims"],
       },
     }),
   ];
@@ -912,8 +916,8 @@ function unaffectedCases() {
     // None ran: the checks it asked for aren't listed as if still to run.
     ["", "clippy: not affected (Markdown only), changed: not affected (Markdown only)"],
     ["Checks: clippy passed (4.0 s)", "changed: not affected (Markdown only)"],
-    ["Checks: fmt passed (1.0 s), clippy failed (5.0 s)", ""],
-    ["Checks: changed timed out on this worker; CI decides (30 min)", ""],
+    ["Checks: fmt passed (1.0 s) · rustc 1.100.1, clippy failed (5.0 s) · rustc 1.100.1, clippy 0.1.100, test left to CI", ""],
+    ["Checks: changed timed out on this worker; CI decides (30 min), claims timed out on this worker; CI decides (30 min) · rustc 1.100.1", ""],
   ]);
   const line = card("forced").querySelector('text[data-role="unaffected"]');
   assert.equal(line.getAttribute("class"), "pg-line pg-unaffected");

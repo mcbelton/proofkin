@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "RUST-VERSIONS-OLDER-VERIFIER-3935",
+      "area": "checks",
+      "claim": "A check's Rust versions travel with its evidence unsigned, so a requester on an older release, which drops them, still verifies the record.",
+      "tests": [
+        "lib::evidence::an_older_requester_verifies_a_record_whose_check_has_rust_versions"
+      ]
+    },
+    {
+      "id": "RUST-VERSIONS-NO-PATH-TOOLCHAIN-3935",
+      "area": "checks",
+      "claim": "To read a check's Rust versions, Proofkin never runs a toolchain that the checkout's toolchain file gives the path of. It records the versions as unknown.",
+      "tests": [
+        "lib::toolchain::the_version_probe_never_runs_a_toolchain_the_checkout_gives_the_path_of"
+      ]
+    },
+    {
+      "id": "CI-FIX-RUST-KEEPS-FMT-TOOLCHAIN-3935",
+      "area": "checks",
+      "claim": "An opted-in CI fix that runs a check with CI's Rust keeps the toolchain a cargo fmt part names, and leaves a check that runs only such a part to CI.",
+      "tests": [
+        "lib::pulls::ci::rust::ci_rust_replaces_the_toolchain_of_what_compiles_never_a_named_one_of_cargo_fmt"
+      ]
+    }
+  ]
+}

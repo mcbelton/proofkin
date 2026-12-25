@@ -721,6 +721,9 @@ pub struct ProfileConfig {
     /// when no member elsewhere can run it; such a step waits and says why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_off: bool,
+    /// The owner allows CI fixes on this worker to install CI's Rust release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_ci_rust: bool,
     /// Whether this machine is company-managed, as its owner set it (`proofkin agent device
     /// managed|personal`, #2311): it wins over what the agent finds out (see [`crate::device`]).
     /// None: the agent finds it out.
@@ -1885,6 +1888,13 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.work_off = off;
+        profile.write_config()
+    }
+
+    pub fn set_install_ci_rust(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.install_ci_rust = enabled;
         profile.write_config()
     }
 

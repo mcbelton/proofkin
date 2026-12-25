@@ -688,6 +688,7 @@ pub(crate) async fn check(dir: &Path, against: &Against, start: Option<&str>) ->
         passed,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: crate::toolchain::Versions::probe(dir, "", &[]).await,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output: crate::evidence::tail(&crate::redact::redact(&report).0, GATE_KEPT),
         cost: None,

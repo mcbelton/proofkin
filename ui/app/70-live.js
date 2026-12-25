@@ -765,9 +765,11 @@ function applyEvent(msg) {
     redrawChats();
   }
   else if (msg.type === "peers") {
-    // The names you show peers by (#1890): tasks name them too, so they are drawn again when
-    // these change.
+    // Tasks name peers and use their Rust versions when a CI fix hasn't run a check yet.
     const names = JSON.stringify(state.peerNames ?? {});
+    const rust = (peers) => JSON.stringify((peers ?? []).filter((p) => p.rustc || p.rust_toolchains?.length)
+      .map((p) => [p.name, p.rustc, p.rust_toolchains?.map((f) => [f.share, f.rustc])]));
+    const rustChanged = rust(state.peers) !== rust(msg.peers);
     state.peers = msg.peers;
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
@@ -789,7 +791,7 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
-    if (JSON.stringify(state.peerNames) !== names) requestRedraw("tasks");
+    if (JSON.stringify(state.peerNames) !== names || rustChanged) requestRedraw("tasks");
   }
 }
 
@@ -873,6 +875,7 @@ function initSettingsControls() {
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
+  $("#plan-install-ci-rust").addEventListener("click", installCiRustSetting.change);
   $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
   $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
   $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);

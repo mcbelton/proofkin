@@ -846,6 +846,21 @@ impl PeerListing {
     }
 }
 
+/// Keep version warnings with their comparisons: `toolchain_warnings` tells the page
+/// which checks will fail and where placement will prefer another worker.
+fn rust_toolchains_json(worker: &str, rust: &crate::toolchain::PeerRust) -> Vec<Value> {
+    rust.rust_toolchains
+        .iter()
+        .map(|status| {
+            let mut folder = json!(status);
+            if let Some(warning) = status.warning(worker) {
+                folder["warning"] = json!(warning);
+            }
+            folder
+        })
+        .collect()
+}
+
 /// What a peer's tasks used of this agent's accounts today, this month and in the last 7
 /// days, and the caps its owner set on it (#1212).
 fn peer_usage_json(
@@ -1398,9 +1413,11 @@ impl Shared {
         // The plan conventions of the linked repositories, as the plan check reads them: each
         // folder of theirs gets its defaults from them (#2551).
         let conventions = crate::plan::conventions::Linked::of(&self.info.profile);
+        let ci = crate::toolchain::CiHistory::for_display(&self.info.profile);
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                let rust = ci.peer(&p.shares);
                 // The repositories whose pull requests it reviews for this agent (#1127).
                 let reviews: Vec<Value> = reviewing
                     .iter()
@@ -1492,6 +1509,9 @@ impl Shared {
                     "shown_as": names.shown_as(&p.name),
                     "display_name": display_names.get(&p.id),
                     "version": p.version,
+                    "rustc": rust.rustc,
+                    "rustc_behind": rust.rustc_behind,
+                    "rust_toolchains": rust_toolchains_json(&p.name, &rust),
                     "older_than_boss": p.older_than(self.agent.version()),
                     "can_upgrade": self.agent.peer_can_upgrade(p.id),
                     "upgrade_requests": p.takes_upgrade_requests(),
@@ -2783,6 +2803,11 @@ async fn start_inner(
         .route(
             "/api/plans/work-off",
             get_setting(work_off_setting).put(change_work_off_setting),
+        )
+        .route(
+            "/api/plans/install-ci-rust",
+            get_setting(settings::install_ci_rust_setting)
+                .put(settings::change_install_ci_rust_setting),
         )
         .route(
             "/api/plans/auto-limits",
@@ -4348,6 +4373,45 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_data_warns_only_about_newer_rust_versions_in_each_folder() {
+        use crate::protocol::ShareToolchain;
+        use crate::shares::ShareInfo;
+        use crate::toolchain::CiHistory;
+
+        let ci: CiHistory = serde_json::from_str(r#"{"github.com/a/app":"1.101.0"}"#).unwrap();
+        let folder = |name: &str, rustc: &str, pin: &str| ShareInfo {
+            name: name.into(),
+            repo: Some("a/app".into()),
+            toolchain: Some(ShareToolchain {
+                rustc: Some(rustc.into()),
+                pinned: Some(pin.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rust = ci.peer(&[
+            folder("both", "1.100.1", "1.102.0"),
+            folder("pin", "1.101.0", "1.102.0"),
+            folder("current", "1.101.0", "1.101.0"),
+            folder("ahead", "1.103.0", "stable"),
+        ]);
+        let rows = rust_toolchains_json("devbox", &rust);
+        assert_eq!(rows[0]["share"], "both");
+        assert_eq!(rows[0]["behind_ci"], true);
+        assert_eq!(rows[0]["behind_pin"], true);
+        assert_eq!(
+            rows[0]["warning"],
+            "devbox runs rustc 1.100.1, CI last used 1.101.0, rust-toolchain.toml pins 1.102.0"
+        );
+        assert_eq!(
+            rows[1]["warning"],
+            "devbox runs rustc 1.101.0, rust-toolchain.toml pins 1.102.0"
+        );
+        assert!(rows[2].get("warning").is_none());
+        assert!(rows[3].get("warning").is_none());
+    }
 
     const PULL: &str = "https://github.com/acme/app/pull/9";
 

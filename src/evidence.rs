@@ -75,6 +75,10 @@ pub struct CheckResult {
     /// [`CheckResult::leave_timeout_to_ci`]). Absent otherwise, so other records sign as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timed_out_to_ci: bool,
+    /// The Rust folder's versions at check time. Like its cost they aren't signed: a requester
+    /// on an older release drops the field, and must still verify the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<crate::toolchain::Versions>,
     pub millis: u64,
     /// The end of its combined stdout and stderr.
     pub output: String,
@@ -259,15 +263,33 @@ impl CheckResult {
             .then(|| format!("{FAILS_WITHOUT_CHANGE}{ci}"))
     }
 
+    fn toolchain_note(&self) -> String {
+        let Some(tools) = &self.toolchain else {
+            return String::new();
+        };
+        let reported = |v: &Option<String>| {
+            v.as_deref()
+                .filter(|v| crate::toolchain::version(v))
+                .unwrap_or("unknown")
+                .to_owned()
+        };
+        format!(
+            "; rustc {}, clippy {}",
+            reported(&tools.rustc),
+            reported(&tools.clippy)
+        )
+    }
+
     /// "⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker without the change too, so
     /// the pull request's CI decides": the check as the Proof, the run report and the step's
     /// result show it.
     pub fn line(&self, deferred: bool) -> String {
         format!(
-            "{} `{}`: {}{}",
+            "{} `{}`: {}{}{}",
             self.mark(),
             self.name.replace('`', "'"),
             self.outcome(),
+            self.toolchain_note(),
             self.warning(deferred)
                 .map(|why| format!("; {why}"))
                 .unwrap_or_default()
@@ -615,17 +637,18 @@ impl Evidence {
         for report in &mut unsigned.e2e {
             report.drop_data();
         }
-        unsigned.drop_costs();
+        unsigned.drop_measurements();
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(serde_json::to_vec(&unsigned).expect("evidence serializes"));
         bytes
     }
 
-    /// Leaves out what its checks cost, and those of the team run it carries (see
-    /// [`CheckCost`]).
-    fn drop_costs(&mut self) {
+    /// Leaves out what its checks cost and their Rust versions, and those of the team run it
+    /// carries (see [`CheckCost`] and [`CheckResult::toolchain`]).
+    fn drop_measurements(&mut self) {
         for check in &mut self.checks {
             check.cost = None;
+            check.toolchain = None;
         }
         for step in self.team.iter_mut().flat_map(|run| &mut run.steps) {
             if let crate::plan::StepState::Done {
@@ -637,7 +660,7 @@ impl Evidence {
                 ..
             } = &mut step.state
             {
-                evidence.drop_costs();
+                evidence.drop_measurements();
             }
         }
     }
@@ -729,7 +752,7 @@ impl Evidence {
             );
             for c in &self.checks {
                 text += &format!(
-                    "- {} `{}`: {}{} ({}, {:.1}s){}\n",
+                    "- {} `{}`: {}{} ({}, {:.1}s){}{}\n",
                     c.mark(),
                     c.name,
                     if c.passed {
@@ -750,6 +773,7 @@ impl Evidence {
                         .map(|code| format!("exit {code}"))
                         .unwrap_or_else(|| "no exit code".into()),
                     c.millis as f64 / 1000.0,
+                    c.toolchain_note(),
                     c.warning(defer_to_ci)
                         .map(|why| format!("; {why}"))
                         .unwrap_or_default()
@@ -902,6 +926,7 @@ pub(crate) async fn run_built_in_reporting(
     CheckResult {
         name: name.to_owned(),
         command: format!("built-in {name}"),
+        toolchain: crate::toolchain::Versions::probe(dir, "", &[]).await,
         exit_code: Some(if passed { 0 } else { 1 }),
         passed,
         fails_without_change: false,
@@ -980,6 +1005,7 @@ pub(crate) async fn refresh_cargo_lock_in(
             }
         }
         Err(error) if result.passed => {
+            let toolchain = result.toolchain;
             result = check_result(
                 DEPS,
                 COMMAND,
@@ -988,6 +1014,7 @@ pub(crate) async fn refresh_cargo_lock_in(
                 &format!("could not read {LOCK} after running Cargo: {error}"),
                 output_tail,
             );
+            result.toolchain = toolchain;
         }
         _ => {}
     }
@@ -1147,6 +1174,15 @@ pub(crate) async fn run_check_live(
     .0
 }
 
+#[cfg(test)]
+type FakeCheck = dyn Fn(&str, &str, &CheckOptions) -> CheckResult + Send + Sync;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Replace commands and version probes for one test, never the process's PATH.
+    pub(crate) static FAKE_CHECK: Box<FakeCheck>;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_check_with_output(
     slots: Result<&CheckSlots, &anyhow::Error>,
@@ -1158,6 +1194,11 @@ async fn run_check_with_output(
     options: &CheckOptions,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
+    #[cfg(test)]
+    if let Ok(result) = FAKE_CHECK.try_with(|run| run(name, command, options)) {
+        progress(CheckProgress::Starting);
+        return (result, None);
+    }
     let admission: Result<_> = async {
         let slots = slots.map_err(|e| anyhow!("{:#}", e))?;
         let history = slots.history(name, command);
@@ -1181,6 +1222,12 @@ async fn run_check_with_output(
     match admission {
         Ok((history, slot)) => {
             progress(CheckProgress::Starting);
+            // These built-ins record their own versions once. Never probe from a hook's
+            // scratch checkout on the host, even between sandboxed hook invocations.
+            let toolchain = match name {
+                crate::spec::HOOKS | crate::spec::CHANGED => None,
+                _ => crate::toolchain::Versions::probe(dir, command, &options.env).await,
+            };
             let home = slots.ok().map(|slots| slots.home.as_path());
             // What antivirus uses while it runs, for the profile whose folder it runs in.
             let watch = crate::work_folders::antivirus::Watch::begin(home, dir).await;
@@ -1196,11 +1243,12 @@ async fn run_check_with_output(
                     .await
                     .0
             };
-            let (result, overrun) = if slot.is_none() {
+            let (mut result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
                 (check.await, None)
             };
+            result.toolchain = toolchain;
             if let Some(watch) = watch {
                 watch
                     .end(result.cost.as_ref().and_then(|cost| cost.cpu_millis))
@@ -1472,6 +1520,7 @@ fn check_result(
         passed: exit_code == Some(0),
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis,
         output,
         cost: None,
@@ -2425,6 +2474,7 @@ mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 10,
             output: "ok".into(),
             cost: None,
@@ -2848,6 +2898,26 @@ mod tests {
         let mut older = back.clone();
         older.checks[0].cost = None;
         older.verify(&key.public(), "out").unwrap();
+    }
+
+    /// Issue #3935: a requester on a release without the field reads the record without it.
+    #[test]
+    fn an_older_requester_verifies_a_record_whose_check_has_rust_versions() {
+        let key = SecretKey::generate();
+        for versions in [
+            crate::toolchain::Versions::parse("rustc 1.100.1 (abc)", "clippy 0.1.100 (abc)"),
+            crate::toolchain::Versions::default(),
+        ] {
+            let mut e = record(&key);
+            e.checks[0].toolchain = Some(versions.clone());
+            let json = serde_json::to_string(&e.sign("out", &key)).unwrap();
+            let back: Evidence = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.checks[0].toolchain, Some(versions));
+            back.verify(&key.public(), "out").unwrap();
+            let mut older = back;
+            older.checks[0].toolchain = None;
+            older.verify(&key.public(), "out").unwrap();
+        }
     }
 
     /// A timed-out check's processes all die, one it left behind too: on Linux its whole process

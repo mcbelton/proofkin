@@ -191,6 +191,18 @@ impl Drop for ControlReply<'_> {
 }
 
 impl Controls {
+    /// The CLI can revoke permission between two polls of the machine settings.
+    pub(super) fn ci_rust_allowed(&self) -> bool {
+        match self.profile.as_ref().map(Profile::reload) {
+            Some(Ok(profile)) => profile.config.install_ci_rust,
+            Some(Err(error)) => {
+                eprintln!("could not check permission to install CI's Rust: {error:#}");
+                false
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn new(profile: Option<Profile>) -> Self {
         Self {
             transition: Mutex::new(

@@ -1844,6 +1844,7 @@ mod tests {
                 passed: *passed,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 5,
                 output: String::new(),
                 cost: None,

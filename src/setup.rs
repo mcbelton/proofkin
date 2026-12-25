@@ -16,6 +16,7 @@ use crate::mcp_preset::{AzAccount, McpPreset};
 use crate::profile::{Profile, SecretStore, data_root};
 use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
 use crate::shares::Share;
+use crate::toolchain::{CiHistory, Status as RustStatus};
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`.
 const BRIDGE_FILES: &[(&str, &str)] = &[
@@ -808,7 +809,7 @@ pub fn rust_version(manifest: &str) -> Option<String> {
 }
 
 /// `1.85`, `1.85.0` or `1.86.0-nightly` as numbers to compare.
-fn version_parts(version: &str) -> Option<[u64; 3]> {
+pub(crate) fn version_parts(version: &str) -> Option<[u64; 3]> {
     let core = version.split(['-', '+']).next()?;
     let mut parts = core.split('.').map(str::parse::<u64>);
     let major = parts.next()?.ok()?;
@@ -819,10 +820,10 @@ fn version_parts(version: &str) -> Option<[u64; 3]> {
 
 /// What a folder's checks run of the Rust toolchain.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct CargoUse {
+pub(crate) struct CargoUse {
     cargo: bool,
-    clippy: bool,
-    rustfmt: bool,
+    pub(crate) clippy: bool,
+    pub(crate) rustfmt: bool,
 }
 
 /// Reads each check's command word by word (`cargo fmt --check && cargo clippy` runs both).
@@ -839,7 +840,7 @@ fn cargo_use(checks: &BTreeMap<String, String>) -> CargoUse {
 }
 
 /// What one check's command runs of the Rust toolchain.
-fn command_cargo_use(command: &str) -> CargoUse {
+pub(crate) fn command_cargo_use(command: &str) -> CargoUse {
     let mut uses = CargoUse::default();
     let words: Vec<&str> = command
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
@@ -1211,6 +1212,7 @@ fn toolchain_of(share: &Share, found: &[ToolchainCheck]) -> Option<ShareToolchai
         .collect();
     Some(ShareToolchain {
         rustc: place.rustc.clone(),
+        pinned: crate::toolchain::pinned(&share.path),
         source: place
             .source
             .as_ref()
@@ -1283,6 +1285,26 @@ impl Toolchains {
     }
 }
 
+fn rust_warning_line(worker: &str, status: &RustStatus) -> Option<String> {
+    let warning = status.warning(worker)?;
+    let share = crate::workiq::notice::clean_to(&status.share, 100);
+    let warning = crate::workiq::notice::clean_to(&warning, 500);
+    Some(format!("  WARN rust {share:<17} {warning}"))
+}
+
+/// The running agent already compared each connected worker's folders with its CI history.
+fn peer_rust_lines(report: &crate::telemetry::MachinesReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for peer in &report.peers {
+        for status in &peer.rust.rust_toolchains {
+            if let Some(line) = rust_warning_line(&peer.name, status) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
 /// Prints the Rust toolchain checks of `profile`'s shared folders whose checks run Cargo;
 /// returns whether all passed, with what peers learn of each folder's toolchain.
 fn rust_toolchains_ready(
@@ -1290,6 +1312,8 @@ fn rust_toolchains_ready(
     tools: &dyn RustTools,
 ) -> Result<(bool, BTreeMap<String, ShareToolchain>)> {
     let shares = profile.shares()?;
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    let ci = CiHistory::for_display(profile);
     let root = profile.worktrees_dir();
     let (mut ready, mut checked) = (true, false);
     let mut toolchains = BTreeMap::new();
@@ -1307,6 +1331,16 @@ fn rust_toolchains_ready(
             ready &= report(check.ok(), &check.what, check.detail());
         }
         if let Some(toolchain) = toolchain_of(share, &found) {
+            let repo = repos
+                .repos
+                .iter()
+                .find(|r| r.name == share.name && r.path == share.path)
+                .map(|r| (r.host.as_str(), r.slug.as_str()));
+            if let Some(status) = ci.folder(&share.name, &toolchain, repo)
+                && let Some(line) = rust_warning_line(&profile.name, &status)
+            {
+                println!("{line}");
+            }
             toolchains.insert(share.name.clone(), toolchain);
         }
     }
@@ -1767,6 +1801,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         crate::device::detect().await
     };
     for name in profiles {
+        let check_peers = profile.as_ref().is_none_or(|p| p.name == name);
         let profile = Profile::open(&name)?;
         let signed: Vec<String> = [Provider::Copilot, Provider::Claude, Provider::Codex]
             .into_iter()
@@ -1785,6 +1820,16 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         );
         for line in machine_lines(&profile, &detected, probe.as_deref()) {
             println!("{line}");
+        }
+        if check_peers && profile.is_running() {
+            match Agent::request_running_machines(&profile).await {
+                Ok(report) => {
+                    for line in peer_rust_lines(&report) {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => println!("  could not check {name}'s peers' Rust versions: {e:#}"),
+            }
         }
         if every_profile {
             work_folders_of.push(profile);
@@ -2908,6 +2953,58 @@ rustfmt-x86_64-unknown-linux-gnu
     const COMPONENT_LIST: &str = "rustup component list --installed";
 
     const PACKAGE_1_85: &str = "[package]\nname = \"app\"\nrust-version = \"1.85\"\n";
+
+    #[test]
+    fn doctor_names_workers_behind_ci_or_a_pin_and_skips_current_and_unknown_versions() {
+        use crate::shares::ShareInfo;
+        use crate::telemetry::{MachinePeer, MachinesReport};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        CiHistory::remember(&profile, "github.com", "a/app", "1.101.0").unwrap();
+        let ci = CiHistory::load(&profile).unwrap();
+        std::fs::write(
+            home.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = '1.100.1'\n",
+        )
+        .unwrap();
+        let folder = |name: &str, version: &str| ShareInfo {
+            name: name.into(),
+            repo: Some(format!("a/{name}")),
+            toolchain: Some(ShareToolchain {
+                rustc: Some(version.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut pinned = folder("lib", "1.99.0");
+        pinned.toolchain.as_mut().unwrap().pinned = crate::toolchain::pinned(home.path());
+        let peer = MachinePeer {
+            name: "belton-devbox".into(),
+            rust: ci.peer(&[
+                folder("app", "1.100.1"),
+                pinned,
+                folder("unknown", "1.99.0"),
+            ]),
+            ..Default::default()
+        };
+        let current = MachinePeer {
+            name: "current".into(),
+            rust: ci.peer(&[folder("app", "1.101.0")]),
+            ..Default::default()
+        };
+        let report: MachinesReport = serde_json::from_value(serde_json::json!({
+            "peers": [peer, current, {"name": "older-agent", "running": 0, "slots": 0}]
+        }))
+        .unwrap();
+        let lines = peer_rust_lines(&report);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("belton-devbox runs rustc 1.100.1, CI last used 1.101.0"));
+        assert!(
+            lines[1].contains("belton-devbox runs rustc 1.99.0, rust-toolchain.toml pins 1.100.1")
+        );
+    }
 
     #[test]
     fn doctor_says_a_default_toolchain_older_than_rust_version_and_how_to_update_it() {
