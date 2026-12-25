@@ -95,7 +95,9 @@ decide from part of them. Choose one trigger:
 
 - **After N merged items** (`--after N`): at least N distinct pull requests have merged.
 - **After a set** (`--after-set`): a merged pull request or an issue it closed belongs
-  to a closed GitHub milestone.
+  to a closed GitHub milestone, or the repository's active
+  [backlog run](board-items.md#the-backlog-run-3616) (#3616) has finished a set and is
+  waiting for a release, with at least one pull request merged since the last release.
 - **As soon as it sees a P0 or P1 item** (`--urgent`): a merged pull request or an issue
   it closed has the `P0` or `P1` label.
 - **On a schedule** (`--schedule WHEN`): at the next scheduled time in the boss's

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::Store;
 use super::release_auto::{Settings, Trigger};
 use crate::Profile;
+use crate::backlog::scheduler;
 use crate::check_history::now_ms;
 use crate::github::{Repo, RepoStore};
 use crate::plan::{Plan, ReleaseBump, Target};
@@ -47,6 +48,8 @@ pub(crate) enum Stage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct State {
     pub stage: Stage,
+    #[serde(default, skip_serializing_if = "scheduler::Set::is_empty")]
+    backlog_set: scheduler::Set,
     pub entered_ms: u64,
     pub version: Option<String>,
     pub branch: Option<String>,
@@ -210,6 +213,7 @@ impl State {
         let now = now_ms();
         Self {
             stage: Stage::Trigger,
+            backlog_set: scheduler::Set::new(),
             entered_ms: now,
             version: None,
             branch: None,
@@ -300,7 +304,9 @@ impl State {
         let met = match trigger {
             Trigger::After(n) => count >= n.get() as usize,
             Trigger::Urgent => signals.urgent,
-            Trigger::AfterSet => signals.completed_set,
+            Trigger::AfterSet => {
+                signals.completed_set || (!self.backlog_set.is_empty() && count > 0)
+            }
             Trigger::Schedule(_) => {
                 self.scheduled_from_ms = now;
                 count > 0
@@ -430,7 +436,7 @@ impl State {
         Ok(())
     }
 
-    async fn merge(&mut self, hub: &dyn Hub, repo: &Repo) -> Result<()> {
+    async fn merge(&mut self, profile: &Profile, hub: &dyn Hub, repo: &Repo) -> Result<()> {
         let number = self
             .pull_request
             .as_ref()
@@ -456,6 +462,18 @@ impl State {
                 .as_str()
                 .context("missing merge commit")?;
             self.commit = Some(crate::release_publish::commit_id(sha)?);
+            // The release tags this commit, so it also has the work of a set that finished
+            // after the release began but before this merge.
+            if let Some(merged) = pr["merged_at"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| at.timestamp().try_into().ok())
+            {
+                let covered = scheduler::covered_set(profile, repo, merged)?;
+                if !covered.is_empty() {
+                    self.backlog_set = covered;
+                }
+            }
             self.enter(Stage::Checks);
         } else {
             ensure!(
@@ -489,7 +507,15 @@ pub(crate) async fn tick(
         Ok(())
     };
     let result = match state.stage {
-        Stage::Trigger | Stage::Deployed => state.trigger(github, repo, &settings.trigger).await,
+        Stage::Trigger | Stage::Deployed => {
+            if state.stage == Stage::Deployed {
+                // Replay the acknowledgement if the boss stopped between the two saves.
+                scheduler::deployed(profile, repo, &state.backlog_set)?;
+            } else {
+                state.backlog_set = scheduler::pending_set(profile, repo)?;
+            }
+            state.trigger(github, repo, &settings.trigger).await
+        }
         Stage::Bump if state.plan.is_none() => {
             if state.drafting {
                 if state.hold.is_some() {
@@ -510,7 +536,7 @@ pub(crate) async fn tick(
             }
         }
         Stage::Bump => state.bump(repo, boss, reserve).await,
-        Stage::Merge => state.merge(github, repo).await,
+        Stage::Merge => state.merge(profile, github, repo).await,
         Stage::Checks | Stage::Ready => {
             // A restart, a rerun or a settings change can invalidate a saved green result.
             match checks::green(github, repo, &settings, &state).await {
@@ -547,6 +573,9 @@ pub(crate) async fn tick(
     }
     if before.as_ref() != Some(&state) {
         save(profile, repo, &settings, &before, &state)?;
+        if state.stage == Stage::Deployed {
+            scheduler::deployed(profile, repo, &state.backlog_set)?;
+        }
     }
     Ok(())
 }

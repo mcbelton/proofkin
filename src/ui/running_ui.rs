@@ -309,6 +309,39 @@ async fn ask_running_ui_json(
     Ok(Some(result))
 }
 
+/// Use the running boss's view of the plans already working on board items.
+pub async fn backlog_status_in_running_ui(
+    profile: &Profile,
+    repo: &str,
+) -> Result<Option<crate::backlog::Status>> {
+    let path = format!("/api/tracker/backlog?repo={}", urlencoding_path(repo));
+    let timeout = Duration::from_secs(120);
+    ask_running_ui_json(profile, reqwest::Method::GET, &path, &Value::Null, timeout)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .context("reading the web UI's backlog status")
+}
+
+/// Check the CLI's exact plan text with the boss's connected peers, without submitting it.
+pub async fn backlog_plan_in_running_ui(
+    profile: &Profile,
+    text: &str,
+) -> Result<Option<crate::backlog::ReadyPlan>> {
+    let timeout = Duration::from_secs(120);
+    let body = json!({ "text": text });
+    ask_running_ui_json(
+        profile,
+        reqwest::Method::POST,
+        "/api/plans/check",
+        &body,
+        timeout,
+    )
+    .await?
+    .map(|answer| crate::backlog::ReadyPlan::from_plan_check(text.to_owned(), answer))
+    .transpose()
+}
+
 /// Holds (or with `release`, releases) the merge of pull request `pr` (its number or URL)
 /// in the profile's running web UI (#1125): what it says, or `None` if none is running.
 pub async fn hold_pull_in_running_ui(

@@ -2839,6 +2839,18 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 #tracker-items-fresh { margin-top: 0; }
 #tracker-items-fresh:empty, #tracker-items-error:empty { display: none; }
 #tracker-items-error { margin: 0 0 4px; }
+.backlog-body, #backlog-run { display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
+.backlog-body { padding: 20px; }
+.backlog-body p { margin: 0; }
+.backlog-body form:not(.form-section) { padding: 0; }
+.backlog-body .form-error:empty, #backlog-findings:empty, #backlog-blockers:empty { display: none; }
+.backlog-body .dialog-actions, #backlog-run .head-actions { flex-wrap: wrap; }
+#backlog-item-dialog, #backlog-settings-dialog { scroll-padding-bottom: 90px; overflow-wrap: anywhere; }
+#backlog-plan { font-family: var(--mono); resize: vertical; }
+#backlog-findings { margin: 0; padding-left: 18px; }
+.backlog-list { margin: 0; padding: 0; list-style: none; }
+.backlog-list li + li { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.backlog-list .tracker-suggestion-head { align-items: center; font-size: 13px; }
 /* Board items' Suggest next (#2812): the model's suggestions, each marked as its own, its words
    as text that wraps anywhere a long word needs, so nothing overflows at 390 px. */
 .tracker-suggest { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }

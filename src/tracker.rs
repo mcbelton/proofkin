@@ -143,6 +143,7 @@ mod record;
 mod run;
 mod settings;
 mod settling;
+mod source;
 mod suggest;
 mod superseding;
 #[cfg(test)]
@@ -434,7 +435,7 @@ pub struct IssueRef {
 }
 
 impl IssueRef {
-    fn location(&self) -> Option<(&str, &str)> {
+    pub(crate) fn location(&self) -> Option<(&str, &str)> {
         let (scheme, address) = self.url.split_once(':')?;
         if !matches!(scheme, "http" | "https") {
             return None;

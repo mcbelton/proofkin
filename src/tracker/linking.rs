@@ -156,11 +156,9 @@ pub async fn open_for_run(
 
 /// Opens a repository on the profile's GitHub host, with the board a run would use.
 pub async fn open_repo(profile: &Profile, repo: &str, preferred: Slot) -> Result<Tracker> {
-    if !crate::github::valid_repo_slug(repo) {
-        bail!("expected a GitHub repository as owner/repo, got {repo:?}");
-    }
-    let (_, config) = Slot::for_repo(profile, repo, &github_host(profile)?, preferred)?;
-    config.connect(profile).await
+    TrackerConfig::for_board(profile, Some(repo), preferred)?
+        .connect(profile)
+        .await
 }
 
 /// The issue destination and who can see it, without connecting to its board.
@@ -171,6 +169,19 @@ pub struct Destination {
 }
 
 impl TrackerConfig {
+    /// Resolve the same board as `open_repo` or the linked tracker, without needing
+    /// GitHub to be up to pause a backlog or read a saved plan.
+    pub fn for_board(profile: &Profile, repo: Option<&str>, preferred: Slot) -> Result<Self> {
+        let Some(repo) = repo else {
+            return Self::load(&preferred.path(profile))?.context("this agent has no tracker");
+        };
+        if !crate::github::valid_repo_slug(repo) {
+            bail!("expected a GitHub repository as owner/repo, got {repo:?}");
+        }
+        let (_, config) = Slot::for_repo(profile, repo, &github_host(profile)?, preferred)?;
+        Ok(config)
+    }
+
     pub async fn destination(self, profile: &Profile) -> Destination {
         let visibility = match self.api(profile).await {
             Ok(api) => repository(api.as_ref(), &self)
