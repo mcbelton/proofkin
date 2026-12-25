@@ -1794,6 +1794,34 @@ impl Worktree {
         self.commit_pull_tree(tree, None, message).await
     }
 
+    /// The pull request's own protected paths at the start of a round. Neither a provisional
+    /// merge nor uncommitted work handed on by another worker may expand this list.
+    pub(crate) async fn pull_proofkin_files(
+        &self,
+        base: Option<&str>,
+        head: &str,
+    ) -> Result<Vec<String>> {
+        let Some(base) = base else {
+            return Ok(Vec::new());
+        };
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "-z",
+                &format!("{base}...{head}"),
+                "--",
+                ":(top,literal,icase).proofkin",
+            ],
+        )
+        .await?;
+        Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+    }
+
     /// What the pull request changes since it left `base`, the fetched base commit: the files
     /// it adds or changes, and the lines its diff adds (at most 20,000).
     pub(crate) async fn pull_request_change(&self, base: &str) -> Result<(Vec<String>, String)> {

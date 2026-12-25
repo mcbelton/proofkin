@@ -471,9 +471,14 @@ Always enforced, at every level and for local tasks too:
   link, the next attempt is told each such file and why, to put it back and keep the rest of
   its work. When the last attempt leaves one, the task fails, its error naming each such file,
   and none of its work is committed, not even as unfinished work (issue #2426). Credential
-  files there stay refused, named or not. Other
-  tasks (**Run task**, a pull request step's review and CI-fix rounds)
-  and steps sent by a boss from before this rule change nothing there. A worker from before
+  files there stay refused, named or not. [Pull request rounds](pull-request-steps.md#rounds-and-proofkin-files)
+  may change the files there already in the pull request's diff against its base, the skill
+  a lessons repair is fixing, and exact files the owner grants for that round only (#3975).
+  Only the plan owner can send `allow` with `POST /api/pr/address-reviews`, for example
+  `{"pr":"7","allow":[".proofkin/skills/review.md"]}`. The worker accepts this only from
+  its owner's own boss and only for that review round. A grant never overrides the
+  credential or tool-configuration rules. **Run task** and
+  steps sent by a boss from before this rule change nothing there. A worker from before
   this rule, and a Claude bridge from before it (`proofkin setup` installs the current one),
   refuse everything there, reads too. The boss never merges a pull request that changes
   `.proofkin/` on its own

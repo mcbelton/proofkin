@@ -942,10 +942,7 @@ impl Inner {
             running.named = None;
             let last = self.last_progress.lock().unwrap().get(&key).cloned();
             if let Some(progress) = last {
-                let _ = handle.tx.send(Message::TaskProgress {
-                    task_id: key.1,
-                    progress,
-                });
+                handle.send_progress(key.1, progress);
             }
             return Err(None);
         }
@@ -1520,7 +1517,7 @@ impl Inner {
                 .insert((*peer, task_id), kept);
         }
         if let Some(handle) = self.peers.lock().unwrap().get(peer) {
-            let _ = handle.tx.send(Message::TaskProgress { task_id, progress });
+            handle.send_progress(task_id, progress);
         }
     }
 
@@ -2291,11 +2288,13 @@ async fn run_connection(
                         signal.notify_one();
                     }
                 }
-                Message::PullAddressReviews { task_id } => {
-                    if let Some((_, _, asks)) =
+                Message::PullAddressReviews { task_id, grant } => {
+                    if let Some((pull, _, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                        && grant.as_ref().is_none_or(|grant| grant.pull == *pull)
                     {
-                        asks.address_reviews.store(true, Ordering::SeqCst);
+                        *asks.address_reviews.lock().unwrap() =
+                            Some(grant.map(|grant| grant.allow).unwrap_or_default());
                         asks.wake.notify_one();
                     }
                 }
@@ -2701,6 +2700,19 @@ async fn run_connection(
 }
 
 impl PeerHandle {
+    pub(super) fn supports_review_permissions(&self) -> bool {
+        crate::pulls::retry::supports_review_permissions(self.version.as_deref())
+    }
+
+    /// An older boss would judge policy refusals as ordinary declines. Filter at send
+    /// time, including on replay: the new connection can be on a different release.
+    fn send_progress(&self, task_id: u64, mut progress: Progress) {
+        if !progress.declined_reviews.is_empty() && !self.supports_review_permissions() {
+            progress.declined_reviews.retain(|d| d.refusal.is_none());
+        }
+        let _ = self.tx.send(Message::TaskProgress { task_id, progress });
+    }
+
     /// Queues `msg` for this connection, with a wait that ends once it has been written and
     /// flushed, or the connection has closed (#3219); none if the connection is gone.
     pub(super) fn send_written(&self, msg: Message) -> Option<oneshot::Receiver<()>> {
@@ -3877,6 +3889,47 @@ pub(super) mod tests {
         assert_eq!(logs(), [vec!["edited src/lib.rs (+1/−0)".to_owned()]]);
         inner.flush_log(&boss, 9);
         assert!(logs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_older_boss_gets_only_ordinary_declines_even_on_replay() {
+        use crate::llm::policy::{WriteRefusal, WriteRule};
+        use crate::protocol::DeclinedReview;
+
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let (_, mut sent) = register_peer_on(&worker, boss, 1, Some("0.56.39"));
+        let task = LlmTask::new(Provider::Copilot, "ship");
+        let _stop = inner.begin_serving(1, (boss, 9), &task, None).unwrap();
+        let mut progress = Progress::new(Phase::PullRequest, "waiting for a person");
+        let ordinary = DeclinedReview {
+            thread_id: "ordinary".into(),
+            comment_id: "1".into(),
+            refusal: None,
+        };
+        progress.declined_reviews = vec![
+            ordinary.clone(),
+            DeclinedReview {
+                thread_id: "policy".into(),
+                comment_id: "2".into(),
+                refusal: Some(WriteRefusal {
+                    file: ".proofkin/plan-conventions.md".into(),
+                    rule: WriteRule::Unnamed,
+                }),
+            },
+        ];
+        let mut declines = || match sent.try_recv().unwrap() {
+            Message::TaskProgress { progress, .. } => progress.declined_reviews,
+            _ => panic!("expected progress"),
+        };
+        inner.send_progress(&boss, 9, progress.clone());
+        assert_eq!(declines(), progress.declined_reviews);
+        inner.peers.lock().unwrap().get_mut(&boss).unwrap().version = Some("0.56.38".into());
+        assert!(inner.begin_serving(1, (boss, 9), &task, None).is_none());
+        assert_eq!(declines(), std::slice::from_ref(&ordinary));
+        inner.send_progress(&boss, 9, progress);
+        assert_eq!(declines(), [ordinary]);
     }
 
     /// Issue #3833: the warning of the checks a pull request left to CI as it opened stays in

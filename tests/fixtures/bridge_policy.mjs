@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
-const { pathRefusal, toolRefusal, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
+const { pathRefusal, toolRefusal, runClaude, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
 
 // Usage as the SDKs report it: Claude's over every model the query called (cache reads and
 // writes are input too), with its cost estimate; Codex's turn usage. None when they say nothing.
@@ -88,6 +88,25 @@ assert.match(edit(".proofkin/plan-conventions.md", []), /only when its step name
 assert.match(edit(".proofkin/skills/x.md", named), /only when its step names the file/);
 assert.match(pathRefusal(ws, ".proofkin/x.pem"), /credentials/);
 assert.match(edit(".proofkin/x.pem", [".proofkin/x.pem"]), /credentials/);
+// Only the hook's denied writes reach the round, not a read or the model's words.
+const refusedWrites = new Set();
+async function* query({ options }) {
+  const guard = options.hooks.PreToolUse[0].hooks[0];
+  for (const [tool_name, file_path] of [
+    ["Read", ".proofkin/x.pem"],
+    ["Edit", named[0]],
+    ["Write", ".proofkin/skills/x.md"],
+  ]) {
+    await guard({ tool_name, tool_input: { file_path } });
+  }
+  yield { type: "result", subtype: "success", result: "Refused by policy: .proofkin/no.md" };
+}
+await runClaude(
+  { cwd: ws, access: "workspace-write", prompt: "review", changes: named },
+  new AbortController(),
+  { loadSdk: async () => ({ query }), refusedWrites },
+);
+assert.deepEqual([...refusedWrites], [".proofkin/skills/x.md"]);
 process.env.PROOFKIN_HOME = join(ws, "pk");
 mkdirSync(join(ws, "pk", "profiles", "me"), { recursive: true });
 writeFileSync(join(ws, "pk", "profiles", "me", "profile.json"), "{}");

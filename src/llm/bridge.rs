@@ -23,6 +23,7 @@ type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Replied>>>>>;
 struct Replied {
     result: Result<Ran, String>,
     timing: Option<serde_json::Value>,
+    refused_writes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -57,6 +58,8 @@ struct Request<'a> {
     /// read them, refuses `.proofkin/` whole.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     changes: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    record_refusals: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +88,9 @@ struct Response {
     /// The run's tool calls and model turns, timed (older bridges don't say).
     #[serde(default)]
     timing: Option<serde_json::Value>,
+    /// File tools Claude's permission hook denied, not text from the model.
+    #[serde(default)]
+    refused_writes: Vec<String>,
 }
 
 /// The feature of a bridge that checks MCP servers' argument rules before each call.
@@ -174,6 +180,7 @@ impl Bridge {
                     let _ = waiter.send(Replied {
                         result,
                         timing: resp.timing,
+                        refused_writes: resp.refused_writes,
                     });
                 }
             }
@@ -265,9 +272,17 @@ impl Bridge {
                 .collect(),
             images: &paths,
             changes: &task.changes,
+            record_refusals: task.write_refusals.is_some(),
         };
         let started = std::time::Instant::now();
         let replied = self.send(id, &request).await?;
+        if task.write_refusals.is_some() && !replied.refused_writes.is_empty() {
+            let policy = super::policy::Workspace::new(cwd)?.for_task(task);
+            for path in replied.refused_writes {
+                // Record only a write our own policy also refuses, with its rule.
+                policy.check_write(&path);
+            }
+        }
         if let (Some(timing), Some(report)) = (timing, &replied.timing) {
             timing.bridge_report(report, started);
         }

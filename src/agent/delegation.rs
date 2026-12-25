@@ -100,10 +100,21 @@ impl CancelOnDrop {
     }
 
     /// Asks the peer to address this pull request step's review comments now (#1388).
-    fn send_pull_address_reviews(&self) -> bool {
-        self.send_to_peer(Message::PullAddressReviews {
-            task_id: self.task_id,
-        })
+    fn send_pull_address_reviews(&self, grant: Option<crate::pulls::retry::ReviewGrant>) -> bool {
+        let peers = self.inner.peers.lock().unwrap();
+        let Some(peer) = peers.get(&self.peer) else {
+            return false;
+        };
+        // It may have reconnected with a different release since the owner asked.
+        if grant.is_some() && !peer.supports_review_permissions() {
+            return false;
+        }
+        peer.tx
+            .send(Message::PullAddressReviews {
+                task_id: self.task_id,
+                grant,
+            })
+            .is_ok()
     }
 
     /// The relay of this pull request step's GitHub events to its peer (#2803), once its first
@@ -454,10 +465,11 @@ impl Delegation {
                         watch.clear_ci();
                     }
                     if let Some(watch) = &watch
-                        && watch.reviews_asked()
-                        && self.guard.send_pull_address_reviews()
+                        && let Err(error) = watch.send_reviews(|grant| {
+                            self.guard.send_pull_address_reviews(grant)
+                        })
                     {
-                        watch.clear_reviews();
+                        eprintln!("could not send the ask to address review comments: {error:#}");
                     }
                 }
                 changed = async { pause.as_mut().unwrap().changed().await },

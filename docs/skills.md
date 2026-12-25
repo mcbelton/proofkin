@@ -199,7 +199,12 @@ of it:
   A peer never approves a pull request that touches `.proofkin/**` on its own (see the
   never-approve paths in [Pull request steps](pull-request-steps.md)), and a model's file tools may read
   `.proofkin/` but change a file there only when its plan step names that file as one it
-  changes; in a `--worktrees` folder, a task whose work changed any other file there, by any
+  changes. [Pull request rounds](pull-request-steps.md#rounds-and-proofkin-files) may edit
+  files already in the pull request's diff, a lessons repair's skill and files the owner
+  grants for one review round.
+  To grant a skill file, the owner can send `POST /api/pr/address-reviews` with
+  `{"pr":"7","allow":[".proofkin/skills/review.md"]}`.
+  In a `--worktrees` folder, a work step whose work changed any other file there, by any
   means (a shell command, Codex), has its next attempt put it back, and when its last attempt
   leaves one, fails and commits none of its work
   (see [What tasks may do](security-model.md#what-tasks-may-do)): people decide what a

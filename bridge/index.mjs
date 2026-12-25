@@ -974,7 +974,7 @@ function timeCodex(timing, event) {
 export async function runClaude(
   { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [], changes = [] },
   abortController,
-  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk"), timing = new Timing() } = {},
+  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk"), timing = new Timing(), refusedWrites } = {},
 ) {
   const { query } = await loadSdk();
   // `max`: the model's largest window, where the SDK lists a larger one for it.
@@ -988,6 +988,12 @@ export async function runClaude(
   const guard = async (input) => {
     const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images, changes);
     if (!reason) return {};
+    if (refusedWrites && !question_only && CLAUDE_TOOLS[access]?.includes(input.tool_name)
+        && ["Edit", "Write", "NotebookEdit"].includes(input.tool_name)) {
+      const key = input.tool_name === "NotebookEdit" ? "notebook_path" : "file_path";
+      const path = input.tool_input?.[key];
+      if (typeof path === "string") refusedWrites.add(path);
+    }
     if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {
       hookSpecificOutput: {
@@ -1388,6 +1394,7 @@ async function handle(line) {
   const controller = new AbortController();
   running.set(id, controller);
   const timing = new Timing();
+  const refusedWrites = request.record_refusals ? new Set() : undefined;
   try {
     const run = PROVIDERS[provider];
     if (!run) throw new Error(`unknown provider: ${provider}`);
@@ -1395,10 +1402,13 @@ async function handle(line) {
     if (request.review_files && (access !== "read-only" || Object.keys(request.mcp ?? {}).length)) {
       throw new Error("sign-off reviews can only read files in their review folder");
     }
-    const { text, model, effort, usage, context_window, context_tier } = await run(request, controller, { timing });
+    const { text, model, effort, usage, context_window, context_tier } = await run(
+      request, controller, { timing, refusedWrites },
+    );
     reply({
       id, ok: true, text, model: model || undefined, effort: effort || undefined, usage, context_window, context_tier,
       timing: timing.report(),
+      refused_writes: refusedWrites?.size ? [...refusedWrites] : undefined,
     });
   } catch (err) {
     reply({

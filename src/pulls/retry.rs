@@ -14,6 +14,24 @@ use crate::Profile;
 use crate::plan::StepState;
 use crate::repo_account::{AZURE_HOST, AzureRepo, RepoHost};
 use crate::runs::RunRecord;
+use crate::store::FileLock;
+
+/// The first release whose workers take grants and whose bosses honor policy declines (#3975).
+const REVIEW_PERMISSIONS_SINCE: &str = "0.56.39";
+
+pub(crate) fn supports_review_permissions(version: Option<&str>) -> bool {
+    version
+        .and_then(|v| v.parse::<crate::upgrade::Version>().ok())
+        .zip(REVIEW_PERMISSIONS_SINCE.parse().ok())
+        .is_some_and(|(version, since)| version >= since)
+}
+
+/// A grant travels with the ask, pinned to the pull request the owner named.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReviewGrant {
+    pub pull: PullRef,
+    pub allow: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PullRef {
@@ -231,10 +249,28 @@ impl Watching {
         }
     }
 
-    /// Its owner asked the step to address its review comments (#1388; see
-    /// [`request_address_reviews`]).
-    pub(crate) fn reviews_asked(&self) -> bool {
-        self.request.with_extension("reviews").is_file()
+    /// Consume the ask before sending it, so a failed unlink cannot repeat a grant.
+    /// Keep it for a disconnected worker, without overwriting a newer ask.
+    pub(crate) fn send_reviews(
+        &self,
+        send: impl FnOnce(Option<ReviewGrant>) -> bool,
+    ) -> Result<()> {
+        let path = self.request.with_extension("reviews");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let _lock = FileLock::acquire(&path)?;
+        let bytes = std::fs::read(&path)?;
+        let grant = if bytes == b"reviews" {
+            None
+        } else {
+            Some(serde_json::from_slice(&bytes)?)
+        };
+        std::fs::remove_file(&path)?;
+        if !send(grant) {
+            crate::store::write_atomic(&path, &bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn clear_reviews(&self) {
@@ -319,6 +355,22 @@ pub fn request_ci(profile: &Profile, pr: &str) -> Result<PullRef> {
 /// takes) to run a review round now on every open review thread its rounds act on, the
 /// ones it declined included, as when its automatic handling stopped (#1388).
 pub fn request_address_reviews(profile: &Profile, pr: &str) -> Result<PullRef> {
+    request_reviews_with(profile, pr, &[], &[])
+}
+
+/// Only the authenticated owner may supply `allow`. Check every path before changing
+/// the pending request, including when the worker is on another machine.
+pub(crate) fn request_reviews_with(
+    profile: &Profile,
+    pr: &str,
+    allow: &[String],
+    peers: &[crate::agent::PeerInfo],
+) -> Result<PullRef> {
+    let mut files = BTreeSet::new();
+    for path in allow {
+        let named = crate::llm::policy::round_grant_path(path).map_err(anyhow::Error::msg)?;
+        files.insert(named);
+    }
     let (live, receipt) = latest(profile, pr)?;
     let number = receipt.pull.number;
     if !live {
@@ -330,7 +382,27 @@ pub fn request_address_reviews(profile: &Profile, pr: &str) -> Result<PullRef> {
         );
     }
     let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("reviews");
-    crate::store::write_atomic(&path, b"reviews")?;
+    let bytes = if allow.is_empty() {
+        b"reviews".to_vec()
+    } else {
+        let work = receipt.work.context("no worker for this pull request")?;
+        let version = peers
+            .iter()
+            .find(|peer| peer.name == work.peer)
+            .and_then(|peer| peer.version.as_deref());
+        if !supports_review_permissions(version) {
+            bail!(
+                "connect {} at v{REVIEW_PERMISSIONS_SINCE} or later to grant files to a review round",
+                work.peer
+            );
+        }
+        serde_json::to_vec(&ReviewGrant {
+            pull: receipt.pull.clone(),
+            allow: files.into_iter().collect(),
+        })?
+    };
+    let _lock = FileLock::acquire(&path)?;
+    crate::store::write_atomic(&path, &bytes)?;
     Ok(receipt.pull)
 }
 

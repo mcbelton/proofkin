@@ -1205,7 +1205,10 @@ struct PullAsks {
     /// Start CI again now with an empty commit, as its CI didn't start (#1367).
     run_ci: AtomicBool,
     /// Run a review round now on every open thread, the declined ones included (#1388).
-    address_reviews: AtomicBool,
+    /// `Some` holds that round's grants (empty for an ordinary ask).
+    address_reviews: Mutex<Option<Vec<String>>>,
+    /// Report only, never permissions: the grants to include in the step's signed output.
+    round_grants: Mutex<Vec<String>>,
     /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
     ci: Mutex<Option<crate::protocol::Ci>>,
     /// Its pull request's head as of its last poll: each progress it reports says so, for the

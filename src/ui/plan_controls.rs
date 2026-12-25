@@ -268,8 +268,7 @@ pub(super) struct HoldPullRequest {
     pr: String,
 }
 
-/// Who asks to merge a pull request step's `.proofkin/` change as its owner (#3040): only the
-/// owner may, and never by what someone else's request says.
+/// Who asks to grant or merge a pull request step's `.proofkin/` change (#3040, #3975).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OwnerAsker {
     /// The owner: on this computer ("you"), or signed in with their own GitHub account.
@@ -298,6 +297,33 @@ pub(super) fn owner_asker(local: bool, login: Option<&str>, own: Option<&str>) -
     }
 }
 
+impl OwnerAsker {
+    pub(super) async fn identify(
+        s: &Shared,
+        local: bool,
+        caller: Option<sessions::Caller>,
+    ) -> Result<Self, ApiError> {
+        let login = sessions::github_login_of(s, caller).await?;
+        // The profile's account now: its owner may have connected another since the start.
+        let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+        Ok(owner_asker(local, login.as_deref(), own.as_deref()))
+    }
+
+    pub(super) fn require_owner(&self, action: &str) -> Result<&String, ApiError> {
+        let who = match self {
+            Self::Owner { by } => return Ok(by),
+            Self::Peer(login) => format!("{login} isn't its owner"),
+            Self::LinkSession => "a link's session doesn't say who opened it".to_owned(),
+            Self::StandIn => "the stand-in doesn't approve changes to .proofkin/".to_owned(),
+        };
+        let error = format!(
+            "only the plan's owner may {action}, from this computer \
+             or signed in with their own GitHub account: {who}"
+        );
+        Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))))
+    }
+}
+
 /// The `.proofkin/` change its owner approves: as their card showed it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,10 +346,7 @@ pub(super) async fn merge_as_owner_route(
 ) -> Result<Json<Value>, ApiError> {
     let local = super::is_local_request(&s, &req);
     let caller = req.extensions().get::<super::sessions::Caller>().cloned();
-    let login = super::sessions::github_login_of(&s, caller).await?;
-    // The profile's account now: its owner may have connected another since the start.
-    let own = s.info.profile.reload().map_err(internal)?.github_com_user();
-    let asker = owner_asker(local, login.as_deref(), own.as_deref());
+    let asker = OwnerAsker::identify(&s, local, caller).await?;
     let body = axum::body::to_bytes(req.into_body(), MERGE_AS_OWNER_BODY)
         .await
         .map_err(|_| bad_request("the request's body is too large"))?;
@@ -347,18 +370,7 @@ fn merge_as_owner(
 ) -> Result<String, ApiError> {
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
-    let OwnerAsker::Owner { by } = asker else {
-        let who = match asker {
-            OwnerAsker::Peer(login) => format!("{login} isn't its owner"),
-            OwnerAsker::LinkSession => "a link's session doesn't say who opened it".to_owned(),
-            _ => "the stand-in doesn't approve changes to .proofkin/".to_owned(),
-        };
-        let error = format!(
-            "only the plan's owner may merge a .proofkin/ change as owner, from this computer \
-             or signed in with their own GitHub account: {who}"
-        );
-        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))));
-    };
+    let by = asker.require_owner("merge a .proofkin/ change as owner")?;
     let control = shared
         .plans
         .lock()

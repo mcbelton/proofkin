@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use data_encoding::BASE64URL_NOPAD;
+use iroh::{EndpointId, SecretKey, Signature};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::github::GithubCredentials;
+use crate::llm::policy::WriteRefusal;
 use crate::protocol::{DeclinedReview, HeldReview};
 use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
@@ -19,6 +21,7 @@ pub(crate) const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+const REFUSAL_MARKER: &str = "<!-- proofkin-write-refused: ";
 /// What a reply that resolves its review thread carries besides [`REPLY_MARKER`] (#3363): the
 /// record that it resolved the thread. Any later comment on the thread without the reply marker
 /// is new, and the boss opens the thread again before it merges.
@@ -184,16 +187,59 @@ impl ReviewThread {
         })
     }
 
-    pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
-        let last = self.decline()?;
-        self.latest_from_worker.then(|| DeclinedReview {
-            thread_id: self.id.clone(),
-            comment_id: last.id.clone(),
-        })
+    pub(crate) fn worker_decline(&self, pull: &str, worker: &EndpointId) -> Option<DeclinedReview> {
+        if !self.latest_from_worker {
+            return None;
+        }
+        self.decline(pull, worker)
+    }
+
+    /// Bind the worker's record to the PR and the exact comment it answered. Someone using
+    /// the same host account can write a reply too, or copy one from another thread.
+    fn refusal_payload(&self, pull: &str, prior: &str, refusal: &WriteRefusal) -> Vec<u8> {
+        serde_json::to_vec(&("proofkin-write-refused-v1", pull, &self.id, prior, refusal))
+            .expect("a write refusal")
+    }
+
+    fn reply_refusal(&self, pull: &str, worker: &EndpointId) -> Option<WriteRefusal> {
+        let body = &self.comments.last()?.body;
+        let mut lines = body.trim_end().lines().rev();
+        if lines.next()? != REPLY_MARKER || !lines.next()?.is_empty() {
+            return None;
+        }
+        let encoded = lines
+            .next()?
+            .strip_prefix(REFUSAL_MARKER)?
+            .strip_suffix(" -->")?;
+        let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
+        let (signature, record) = bytes.split_first_chunk::<64>()?;
+        let refused = serde_json::from_slice(record).ok()?;
+        let prior = &self.comments.iter().nth_back(1)?.id;
+        worker
+            .verify(
+                &self.refusal_payload(pull, prior, &refused),
+                &Signature::from_bytes(signature),
+            )
+            .ok()?;
+        Some(refused)
     }
 
     pub(crate) fn matches_decline(&self, comment_id: &str) -> bool {
-        self.decline().is_some_and(|last| last.id == comment_id)
+        self.comments.len() >= 2
+            && self.comments.last().is_some_and(|last| {
+                last.id == comment_id
+                    && last.body.starts_with("Not changed: ")
+                    && last.marked_reply()
+            })
+    }
+
+    pub(crate) fn matches_report(
+        &self,
+        report: &DeclinedReview,
+        pull: &str,
+        worker: &EndpointId,
+    ) -> bool {
+        self.decline(pull, worker).as_ref() == Some(report)
     }
 
     /// The thread's latest comment from a person: neither Copilot code review's nor a reply
@@ -204,14 +250,18 @@ impl ReviewThread {
         })
     }
 
-    fn decline(&self) -> Option<&ReviewComment> {
-        if self.comments.len() < 2 {
+    fn decline(&self, pull: &str, worker: &EndpointId) -> Option<DeclinedReview> {
+        let last = self.comments.last()?;
+        if !self.matches_decline(&last.id) {
             return None;
         }
         let first = self.comments.first()?.author.as_ref()?;
-        let last = self.comments.last()?;
-        (first.kind == "User" && last.body.starts_with("Not changed: ") && last.marked_reply())
-            .then_some(last)
+        let refusal = self.reply_refusal(pull, worker);
+        (first.kind == "User" || refusal.is_some()).then(|| DeclinedReview {
+            thread_id: self.id.clone(),
+            comment_id: last.id.clone(),
+            refusal,
+        })
     }
 
     /// What became of this thread, as GitHub reports it now, since a round read it as
@@ -1539,6 +1589,9 @@ pub(crate) enum Decision {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewAnswer {
     thread_id: String,
+    /// Filled by the worker after validating the model's JSON.
+    #[serde(skip)]
+    pub(crate) refusal: Option<WriteRefusal>,
     pub(crate) answer: Decision,
     pub(crate) reply: String,
     /// For [`Decision::AlreadyFixed`]: the commit on the branch that fixed the cause.
@@ -1550,6 +1603,35 @@ pub(crate) struct ReviewAnswer {
 }
 
 impl ReviewAnswer {
+    /// Add the policy's record after filtering the model's words, never as part of them.
+    pub(crate) fn mark_refusal(
+        &self,
+        thread: &ReviewThread,
+        pull: &str,
+        key: &SecretKey,
+        body: &mut String,
+    ) {
+        if let Some(refusal) = &self.refusal {
+            let refusal = WriteRefusal {
+                file: crate::redact::redact(&refusal.file).0,
+                rule: refusal.rule,
+            };
+            let named = crate::worktree::conflicts_named(std::slice::from_ref(&refusal.file));
+            let note = format!(
+                "Refused by policy: {named} {}.",
+                refusal.rule.round_reason()
+            );
+            let payload = thread.refusal_payload(pull, thread.latest(), &refusal);
+            let mut record = key.sign(&payload).to_bytes().to_vec();
+            serde_json::to_writer(&mut record, &refusal).expect("a write refusal");
+            let encoded = BASE64URL_NOPAD.encode(&record);
+            body.push_str(&format!(
+                "\n\n{}\n{REFUSAL_MARKER}{encoded} -->",
+                crate::redact::redact(&note).0
+            ));
+        }
+    }
+
     /// The commit an [`Decision::AlreadyFixed`] answer names, as the model wrote it.
     pub(crate) fn named_commit(&self) -> &str {
         self.commit.as_deref().unwrap_or_default()

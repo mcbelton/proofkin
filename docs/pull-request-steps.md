@@ -618,9 +618,9 @@ ship after ok pr @alice:shop
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
   only if the remote head is unchanged. The step replies with the short commit SHA and resolves
-  fixed threads. It replies to declined threads too. It resolves a decline on a Copilot
-  thread, but leaves a person's thread open for them or the boss to judge. A reply on a
-  resolved thread brings it back for another round
+  fixed threads. It replies to declined threads too. Unless the workspace refused the edit,
+  it resolves a decline on a Copilot thread, but leaves a person's thread open for them or
+  the boss to judge. A reply on a resolved thread brings it back for another round
   ([challenging a declined thread](#challenging-a-declined-thread)). If all threads are
   declined, nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
@@ -683,6 +683,38 @@ ship after ok pr @alice:shop
   reasons and stays open for a person or the boss. Threads with comments from collaborators
   its rounds don't act on stay for a person. Unlike **Try another round**, it starts no
   conflict or CI round. A step with `comments=off` says it did nothing.
+- <a id="rounds-and-proofkin-files"></a>**What a round may change in `.proofkin/`** (#3975,
+  #2300). A review round or CI fix may change the `.proofkin/` files its pull request already
+  changes against its base when the round starts. Changes only on the base, uncommitted
+  work, review comments and CI logs grant nothing. A lessons repair still has its own
+  skill file and its lessons-only checks. Neither the diff nor an owner's grant permits
+  credentials or tool configuration
+  ([What tasks may do](security-model.md#what-tasks-may-do)). A `.proofkin/` change still
+  waits for **Merge as owner…**
+  ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)).
+  - **A decline the sandbox forced.** When the workspace policy refused a round's change to a
+    file, the round's reply to the thread is marked **refused by policy**, naming the file and
+    the rule. The worker signs that record for the pull request, thread and comment it
+    answered. A reviewer or model saying the same thing doesn't count. The boss neither
+    resolves the thread nor asks for a redo, even with delegated sign-offs on. Other
+    declines are judged as usual. If the round can't tell which thread needed a refused
+    edit, it reports the file and rule and leaves the threads open rather than guessing.
+    The step waits for a person. Its card says what you can do:
+    - for a file the owner can grant, let a round change it once with `allow` (below);
+    - or fix the file by hand, push, then use **Address review comments** on the step's card.
+      Its round resolves the thread your fix answered.
+  - **The owner lets one round change a file.** `POST /api/pr/address-reviews` with
+    `{"pr":"7","allow":[".proofkin/plan-conventions.md"]}` lets the next review round
+    change an additional file. Only the plan owner can send `allow`, not a stand-in, a
+    peer or a remote link session. The folder's agent must recognize the boss as its
+    owner's own. Name exact files under the repository's top-level `.proofkin/`, relative
+    to its root. Absolute paths, `..`, directories and links are refused. Use the pull
+    request's HTTPS URL instead of its number if several repositories have that number. The
+    boss and worker must run v0.56.39 or later. An older boss gets only ordinary declines
+    to judge. The grant covers just that round, including retries
+    on the same head and comments. It doesn't approve the merge. Once pushed, later rounds can
+    edit that file because it's in the pull request's diff. The round's report and the run
+    record name it, for example *the owner let this round change `.proofkin/plan-conventions.md`*.
 - A failed round says why a person is needed and the pull request stays open. The step tries
   a thread automatically only once per new reviewer comment, with at most three automatic
   review rounds per pull request. CI fixes don't use any of them. It counts earlier rounds from its own summary
@@ -1233,7 +1265,9 @@ ship after ok pr @alice:shop
   resolves the thread, or asks the worker to address it in the next review round. The
   boss reviews each thread once per run and records the decision and reason in its audit
   log. A redo waits for a person if the worker declines it again or the round limit is
-  reached. If the model's answer is malformed (it can't be read, or doesn't decide each thread
+  reached. The boss leaves a decline the workspace policy forced to a person at once
+  ([refused by policy](#rounds-and-proofkin-files)). If the model's answer is malformed
+  (it can't be read, or doesn't decide each thread
   exactly once), the boss asks it again (#1388), saying what was wrong, before it leaves the
   declines to a person, whose card then offers **Address review comments**; an empty list, which
   the model returns when it has too little to judge, isn't asked
