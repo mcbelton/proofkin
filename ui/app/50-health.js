@@ -406,9 +406,15 @@ async function submitKbImport(e) {
   }
 }
 
+/** The skills and agents as they are now: no-store asks the agent to look again, as one saved
+ * from a terminal sends no event. The Skills list and Plugins & tools share the read. */
+function readSkills() {
+  return api("/api/skills", { cache: "no-store" });
+}
+
 async function loadSkills() {
   const request = loadSkills.request = (loadSkills.request ?? 0) + 1;
-  const res = await api("/api/skills");
+  const res = await readSkills();
   if (request !== loadSkills.request) return null;
   state.skills = res.skills;
   state.agents = res.agents ?? [];

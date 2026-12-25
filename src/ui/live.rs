@@ -107,6 +107,8 @@ pub(super) struct StateChanges {
 pub(super) struct StateSnapshot {
     pub fields: Value,
     tasks: Vec<(String, Value)>,
+    /// The saved peer settings the fields were read from (see [`current`]).
+    trust: crate::trust::TrustStore,
 }
 
 impl PartialEq for StateChanges {
@@ -125,7 +127,7 @@ pub(super) const CATCH_UP: Duration = Duration::from_secs(1);
 /// How long a read of the page state waits for the refresh that shows the changes made before
 /// it. A refresh that hangs, such as on a slow peer's lock, doesn't hold the read longer: it
 /// answers from the last state, with `state_refreshing` true.
-const READ_WAIT: Duration = Duration::from_secs(5);
+pub(super) const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// The least time between the end of one refresh of the page state and the next that live
 /// events start: a busy agent has a steady flow of them, and each refresh reads the whole state.
@@ -253,18 +255,18 @@ pub(super) fn kept(me: Weak<Shared>, dir: &std::path::Path, version: u64) -> Pag
                 }
             }
             changes.extend(before.into_keys().map(|id| (id.clone(), Change::Removed)));
-            let event = if let Some(event) = collection.record(changes) {
-                event
-            } else {
-                if previous.fields == now.fields {
-                    return Ok(last);
-                }
-                collection.fields_changed()
-            };
+            let event = collection
+                .record(changes)
+                .or_else(|| (previous.fields != now.fields).then(|| collection.fields_changed()));
+            // Peer settings that change nothing shown are kept too, at the same version, or
+            // every read would find them changed again and wait.
+            if event.is_none() && previous.trust == now.trust {
+                return Ok(last);
+            }
             // A stale read can discover an edit made outside the UI. Tell the
             // reader once, not on every live update or on our own watermark.
             if previous.fields["seq"] == now.fields["seq"] {
-                notice = Some(event);
+                notice = event;
             }
         }
         Ok(Arc::new(StateChanges {
@@ -326,22 +328,23 @@ impl StateChanges {
     }
 }
 
-/// The page state with every change published before now, and this agent's shared folders as
-/// they are now, or the last one after [`READ_WAIT`]. No event says that a folder's files
-/// changed, such as when its repository gets its first CI workflow, so they are compared.
+/// The page state with every change published before now, and this agent's shared folders and
+/// saved peer settings as they are now, or the last one after [`READ_WAIT`]. No event says that
+/// a folder's files changed, such as when its repository gets its first CI workflow, or that a
+/// command such as `proofkin peers ignore` changed the settings, so they are compared.
 async fn current(
     s: &AppState,
     refresh: &cached::Refresh,
 ) -> cached::Snapshot<Result<Arc<StateChanges>, String>> {
     let until = tokio::time::Instant::now() + READ_WAIT;
     let shared = s.clone();
-    let shares = tokio::task::spawn_blocking(move || shared.shares_json());
+    let saved = tokio::task::spawn_blocking(move || (shared.shares_json(), shared.saved_trust()));
     let kept = s.page_state.read_current(refresh, READ_WAIT).await;
-    let Ok(Ok(shares)) = tokio::time::timeout_at(until, shares).await else {
+    let Ok(Ok((shares, trust))) = tokio::time::timeout_at(until, saved).await else {
         return kept;
     };
     if let Some(Ok(page)) = &kept.value
-        && page.now.fields["me"]["shares"] != shares
+        && (page.now.fields["me"]["shares"] != shares || page.now.trust != trust)
     {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         return s.page_state.refreshed_within(left).await;
@@ -388,7 +391,8 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
             Shared::stopped_task_runs(&tasks),
         )
     };
-    let listing = s.peer_listing();
+    let trust = s.saved_trust();
+    let listing = s.peer_listing(&trust);
     let mut v = s.peers_json(&listing);
     drop(listed);
     v["seq"] = json!(seq);
@@ -438,7 +442,11 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     v["run_superseded"] = superseded;
     v["saved_runs"] = s.saved_runs(&profile, stopped.iter().map(String::as_str));
     v["builtin_checks"] = folder_defaults::builtin_checks_json();
-    Ok(StateSnapshot { fields: v, tasks })
+    Ok(StateSnapshot {
+        fields: v,
+        tasks,
+        trust,
+    })
 }
 
 /// The page's stream. The private chat's messages come on it too (see

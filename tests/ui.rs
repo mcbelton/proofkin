@@ -26918,6 +26918,16 @@ fn events_held_while_a_state_older_than_the_stream_is_read_again_still_show() {
     early_events_case("opened-ahead");
 }
 
+#[test]
+fn a_page_behind_its_events_reads_nothing_while_hidden_and_stops_after_its_retries() {
+    early_events_case("chase");
+}
+
+#[test]
+fn a_state_older_than_the_inbox_counts_shows_and_keeps_them() {
+    early_events_case("inbox-counts");
+}
+
 #[tokio::test]
 async fn the_state_watermark_separates_earlier_and_later_task_events() {
     let home = tempfile::tempdir().unwrap();

@@ -108,7 +108,7 @@ function earlyPage() {
     page.flushRedraws();
   };
   const opened = (seq) => listeners.opened({ data: JSON.stringify({ type: "opened", seq }) });
-  return { nodes, state, seen, send, answer, opened, reload: () => page.loadState() };
+  return { nodes, state, seen, send, answer, opened, page, reload: () => page.loadState() };
 }
 
 async function earlyPeers() {
@@ -205,6 +205,83 @@ async function openedAhead() {
     "events held during the first read show, with those held during the second");
 }
 
+const RETRIES = [1000, 2000, 4000, 8000, 16000, 32000];
+/** The retries that wait, by how long: not the frames that draw, nor the stream's watch. */
+const waitingRetries = (seen) => seen.timers.map((t) => t.ms).filter((ms) => RETRIES.includes(ms));
+
+/** The retries for a state behind the page: none reads while the tab is hidden, the one that came
+ * due then reads once it shows, and after the last one another state behind starts none. */
+async function chase() {
+  const { seen, send, answer, page, reload, state } = earlyPage();
+  const listeners = [];
+  page.document = {
+    hidden: false, visibilityState: "visible",
+    addEventListener: (type, listener) => { if (type === "visibilitychange") listeners.push(listener); },
+  };
+  page.followTabVisibility();
+  const show = (visible) => {
+    Object.assign(page.document, { hidden: !visible, visibilityState: visible ? "visible" : "hidden" });
+    for (const listener of listeners) listener();
+  };
+  const fire = (ms) => {
+    const i = seen.timers.findIndex((t) => t.ms === ms);
+    assert.ok(i >= 0, `a retry after ${ms} ms`);
+    seen.answer = null;
+    seen.timers.splice(i, 1)[0].fn();
+  };
+  const behind = async () => {
+    const read = reload();
+    await answer(2);
+    await read;
+  };
+  await answer(1);
+  send({ type: "task", seq: 5, task: { id: 1, status: "done" } });
+  seen.timers.length = 0;
+
+  await behind();
+  show(false);
+  fire(1000);
+  assert.equal(seen.answer, null, "a retry due while the tab is hidden reads nothing");
+  assert.deepEqual(waitingRetries(seen), [], "and waits on no timer");
+  show(true);
+  assert.equal(typeof seen.answer, "function", "it reads once the tab shows");
+  await answer(2);
+
+    for (const ms of RETRIES.slice(1)) {
+    fire(ms);
+    await answer(2);
+  }
+  await behind();
+  await behind();
+  assert.deepEqual(waitingRetries(seen), [], "the retries ended for good");
+  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done"]);
+
+  // A state as new as the page shows, and the next one behind is retried again.
+  const read = reload();
+  await answer(5, [{ id: 1, status: "done" }, { id: 2, status: "running" }]);
+  await read;
+  assert.equal(state.tasks.length, 2);
+  send({ type: "task", seq: 6, task: { id: 2, status: "running" } });
+  await behind();
+  fire(1000);
+  assert.equal(typeof seen.answer, "function");
+}
+
+/** The Inbox's counts come with its events: a state read before them shows the rest of what it
+ * brings, starts no retry and keeps the newer counts. */
+async function inboxCounts() {
+  const { seen, send, answer, reload, state } = earlyPage();
+  await answer(1);
+  seen.timers.length = 0;
+  send({ type: "collection", collection: "inbox", version: 3, seq: 5, inbox_counts: { needs_you: 4 } });
+  const read = reload();
+  await answer(2, [{ id: 1, status: "done" }]);
+  await read;
+  assert.deepEqual(Array.from(state.tasks, (t) => t.id), [1], "the state shows");
+  assert.equal(state.inboxCounts.needs_you, 4, "with the newer counts");
+  assert.deepEqual(waitingRetries(seen), [], "and isn't read again");
+}
+
 function cardsWithoutMe() {
   const nodes = { "#peer-list": list(), "#peer-count": list(), "#trust-list": list() };
   const state = { peers: [olderPeer], trusted: [] };
@@ -231,7 +308,7 @@ function cardsWithoutMe() {
 
 const run = {
   "early-peers": earlyPeers, "early-tasks": earlyTasks, "opened-ahead": openedAhead,
-  "cards-without-me": cardsWithoutMe,
+  chase, "inbox-counts": inboxCounts, "cards-without-me": cardsWithoutMe,
 }[process.argv[3]];
 assert(run, `unknown case ${process.argv[3]}`);
 Promise.resolve().then(run).then(

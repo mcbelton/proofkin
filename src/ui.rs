@@ -1377,12 +1377,15 @@ impl Shared {
         crate::peer_names::Names::new(real, &self.peer_names.lock().unwrap())
     }
 
-    fn peer_listing(&self) -> PeerListing {
-        // The CLI changes these saved settings without reloading the live allowlist.
-        let saved = self.info.profile.trust().unwrap_or_else(|error| {
+    /// The saved peer settings: the CLI changes them without reloading the live allowlist.
+    fn saved_trust(&self) -> crate::trust::TrustStore {
+        self.info.profile.trust().unwrap_or_else(|error| {
             eprintln!("could not read saved peer settings, using the live allowlist: {error:#}");
             self.agent.trusted()
-        });
+        })
+    }
+
+    fn peer_listing(&self, saved: &crate::trust::TrustStore) -> PeerListing {
         // A peer paused until it proves its GitHub account again shows the grants its owner
         // gave it, which it gets back then.
         let owners: Vec<crate::trust::TrustedPeer> = saved
@@ -1812,7 +1815,7 @@ impl Shared {
 
     fn publish_peers(&self, changed_only: bool) {
         let mut listed = self.listed_peers.lock().unwrap();
-        let listing = self.peer_listing();
+        let listing = self.peer_listing(&self.saved_trust());
         if changed_only && *listed == listing {
             return;
         }
