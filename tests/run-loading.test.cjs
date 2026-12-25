@@ -17,7 +17,7 @@ const pageApi = app.api;
 const calls = [];
 Object.assign(app, {
   api: (url) => new Promise((resolve, reject) => calls.push({ url, resolve, reject })),
-  stamp: () => "Today",
+  stamp: (ms) => `T${ms}`,
   renderMarkdown: (text) => document.createTextNode(text),
   toast: (text) => assert.fail(text),
 });
@@ -82,6 +82,34 @@ async function retry() {
   await trying;
   assert.equal($("#run-report").textContent, details.report);
   assert.doesNotMatch(dialog.textContent, /didn't answer/);
+}
+
+async function releasedWaits() {
+  const opening = app.openRun("r3");
+  const now = { action: "start_now", by: "peer sam", from: "command_line", ts_ms: 300 };
+  calls.at(-1).resolve({ ...details, released_waits: [
+    { wait: "plan 3480", action: "not_overlap", by: "lead session 2", from: "lead", ts_ms: 100 },
+    { wait: "plan 3480", action: "start_without_waiting", by: "you", from: "web_ui", ts_ms: 200 },
+    { ...now, wait: "plan 3490" },
+    { ...now, wait: "owner/repo#123" },
+    { wait: "plan 3500", action: "start_without_waiting", by: "a token", from: "api", ts_ms: 400 },
+  ] });
+  await opening;
+  const list = $("#run-released-waits");
+  assert.deepEqual(list.querySelectorAll("li").map((li) => li.textContent), [
+    "Not a real overlap: stopped waiting for plan 3480 (by lead session 2, lead, T100)",
+    "Started without waiting for plan 3480 (by you, web UI, T200)",
+    "Start now: skipped the wait for plan 3490 (by peer sam, CLI, T300)",
+    "Start now: skipped the wait for owner/repo#123 (by peer sam, CLI, T300)",
+    "Started without waiting for plan 3500 (by a token, API, T400)",
+  ]);
+  assert.equal($("#run-report").textContent, details.report);
+  const next = app.openRun("r4");
+  assert.equal(list.children.length, 0, "the previous run's waits clear before the next read finishes");
+  calls.at(-1).resolve({ ...details, released_waits: [] });
+  await next;
+  assert.equal(list.children.length, 0);
+  assert.equal($("#run-report").textContent, details.report);
 }
 
 async function switchBack() {
@@ -233,7 +261,7 @@ async function reopenDuringRefresh() {
   assert.match($("#run-signatures").textContent, /invalid signature/);
 }
 
-loading().then(retry).then(switchBack).then(resumePreview).then(moveWaitingStep).then(lateReplies).then(reopenDuringRefresh).then(() => {
+loading().then(retry).then(releasedWaits).then(switchBack).then(resumePreview).then(moveWaitingStep).then(lateReplies).then(reopenDuringRefresh).then(() => {
   console.log("ok: the evidence run opens immediately and shares a pending read");
 }).catch((err) => {
   console.error(err);

@@ -244,6 +244,10 @@ impl Executor for Reviewer {
                     let line = format!("  TEST FAILED            {EVIDENCE_TEST}");
                     assert!(log.contains(&line.as_str()), "{log:?}");
                     assert!(log.contains(&"    assertion failed: old end of stream"));
+                } else if holds.starts_with("The check run's annotation") {
+                    // The annotation stands in for the log, and nothing is saved.
+                    assert!(saved.is_empty(), "{saved:?}");
+                    assert_eq!(holds, "The check run's annotation (no job log):");
                 } else {
                     // The job's log is short enough to be shown whole (#1657).
                     assert_eq!(holds, "Log (all 205 lines):");
@@ -11656,10 +11660,10 @@ fn a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes() {
             assert_eq!(f.calls("RunStatus").len(), 3);
             assert_eq!(f.calls("FailedJobLog").len(), 2);
             assert!(f.calls("EvidenceReport").is_empty());
-            // A GitHub Actions job's log is read as before: not what GitHub keeps of its check
-            // run (#1892).
+            // The job's 404 prompted an annotation check, not a switch to the other CI
+            // apps' check-run output (#1892).
             assert!(f.calls("CheckRun").is_empty());
-            assert!(f.calls("CheckRunAnnotations").is_empty());
+            assert!(!f.calls("CheckRunAnnotations").is_empty());
             assert!(f.reviewer.kept_prompts.lock().unwrap().is_empty());
             f.shutdown().await;
         },
@@ -12491,6 +12495,219 @@ fn a_failed_test_goes_to_the_model_at_once_without_a_rerun() {
     );
 }
 
+const LOST_RUNNER: &str = "The hosted runner lost communication with the server.";
+
+fn lost_runner_without_log(f: &mut Fixture) {
+    f.fail_ci_here();
+    f.state["checks"][0]["databaseId"] = json!(901);
+    f.state["jobLog404"] = json!(true);
+    // The runner's annotation comes after a full page of unrelated messages.
+    let mut annotations = vec![json!({"message": "A step ended."}); 100];
+    annotations.push(json!({"message": LOST_RUNNER, "annotation_level": "failure"}));
+    f.state["checkRuns"] = json!({"901": {"annotations": annotations}});
+}
+
+#[test]
+fn a_lost_runner_annotation_without_a_log_reruns_once_and_merges_without_a_round() {
+    with_fake_gh(
+        "a_lost_runner_annotation_without_a_log_reruns_once_and_merges_without_a_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            lost_runner_without_log(&mut f);
+            f.state["runStatuses"] = json!(["in_progress", "completed"]);
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, Some("SUCCESS"))],
+                "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("OwnJobLog"), [json!({"found": false})]);
+            assert_eq!(
+                f.calls("CheckRunAnnotations"),
+                [json!({"id": 901}), json!({"id": 901})]
+            );
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert!(f.ci_comments().is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            let said = format!("re-ran `{JOB}`: it failed for GitHub's reasons ({LOST_RUNNER})");
+            {
+                let updates = updates.lock().unwrap();
+                assert!(updates.iter().all(|p| p.pull_round.is_none()));
+                assert!(
+                    updates.iter().any(|p| p.text.contains(&said)),
+                    "{updates:?}"
+                );
+                assert!(updates.iter().any(|p| p.text.contains(LOST_RUNNER)
+                    && p.text.contains("waiting for its run's other jobs")));
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_second_lost_runner_without_a_log_gets_no_second_rerun() {
+    with_fake_gh(
+        "a_second_lost_runner_without_a_log_gets_no_second_rerun",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            lost_runner_without_log(&mut f);
+            f.state["checkRuns"]["714"] = json!({"annotations": [{"message": LOST_RUNNER}]});
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, Some("FAILURE"))],
+                "failedJob": "714",
+            });
+            let run = f.start();
+            wait_for("the re-run's missing log", || !f.ci_comments().is_empty()).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.calls("FailedJobLog").len(), 6);
+            assert_eq!(f.calls("EvidenceReport").len(), 1);
+            let comment = &f.ci_comments()[0];
+            assert!(
+                comment.contains("GitHub didn't provide the failed job's log"),
+                "{comment}"
+            );
+            assert!(comment.contains(LOST_RUNNER), "{comment}");
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+const JOB_TIMEOUT: &str = "The job has exceeded the maximum execution time of 30m0s";
+
+/// The job timed out, and so does its one re-run, job 714, whose run then waits for a person to
+/// approve a deployment. The CI fix's comment and the log its model got.
+async fn fixes_a_second_timeout(gh: &Path, second_log: Option<&[&str]>) -> (String, String) {
+    let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+    f.fail_ci_here();
+    let second_log = second_log.map(|lines| job_log_with(&f, lines));
+    f.state["jobLog"] = json!(format!("##[error]{JOB_TIMEOUT}"));
+    f.state["checkRuns"] = json!({"714": {"annotations": [{"message": JOB_TIMEOUT}]}});
+    f.state["runStatuses"] = json!(["completed", "waiting", "waiting"]);
+    f.state["ownJobLogs"] = json!([second_log]);
+    f.state["rerun"] = json!({
+        "checks": [actions_check(JOB, 42, 714, true, Some("FAILURE"))],
+        "failedJob": "714", "jobLog404": true,
+    });
+    f.save();
+    let run = f.start();
+    wait_for("the round on the second timeout", || {
+        !f.ci_comments().is_empty()
+    })
+    .await;
+    let comment = f.ci_comments()[0].clone();
+    assert!(
+        comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+        "{comment}"
+    );
+    assert!(comment.contains("its re-run failed too"), "{comment}");
+    assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+    let log = f.reviewer.ci_logs.lock().unwrap()[0].clone();
+    f.finish(run, true).await;
+    f.shutdown().await;
+    (comment, log)
+}
+
+#[test]
+fn a_rerun_that_times_out_again_gets_a_ci_fix_with_its_log() {
+    with_fake_gh(
+        "a_rerun_that_times_out_again_gets_a_ci_fix_with_its_log",
+        async |gh| {
+            let marked = format!("##[error]{JOB_TIMEOUT}");
+            let own = ["test ui::hangs ...", marked.as_str()];
+            let (_, log) = fixes_a_second_timeout(gh, Some(&own)).await;
+            assert!(log.contains("test ui::hangs ..."), "{log}");
+        },
+    );
+}
+
+#[test]
+fn a_rerun_that_times_out_again_without_a_log_gets_a_ci_fix_with_its_annotation() {
+    with_fake_gh(
+        "a_rerun_that_times_out_again_without_a_log_gets_a_ci_fix_with_its_annotation",
+        async |gh| {
+            let (comment, log) = fixes_a_second_timeout(gh, None).await;
+            assert!(comment.contains("the check run's annotation"), "{comment}");
+            assert!(log.contains(JOB_TIMEOUT), "{log}");
+        },
+    );
+}
+
+async fn another_rerun_passes_during_log_wait(gh: &Path, running: bool, count: usize) {
+    let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+    let profile = f.queue_profile(PlanMergeQueue::Off);
+    // The card renders backticks as apostrophes. GitHub still uses the original name.
+    let job = "checks / `formatting`";
+    f.fail_ci_named(job);
+    f.state["jobLog404"] = json!(true);
+    let after = if running {
+        f.state["runStatuses"] = json!(["in_progress", "in_progress", "in_progress"]);
+        "OwnJobLog"
+    } else {
+        "FailedJobLog"
+    };
+    f.state["externalRerun"] = json!({
+        "after": after, "count": count,
+        "checks": [actions_check(job, 42, 714, true, Some("SUCCESS"))],
+        "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+    });
+    f.save();
+    let run = f.queue_plan(&profile, "update=off");
+    let updates = run.updates.clone();
+    assert!(matches!(run.finish().await, StepState::Done { .. }));
+    assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+    assert_eq!(f.calls(after).len(), count);
+    assert!(f.calls("RerunFailedJobs").is_empty());
+    assert!(f.calls("EvidenceReport").is_empty());
+    assert!(f.ci_comments().is_empty());
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+    {
+        let updates = updates.lock().unwrap();
+        assert!(updates.iter().all(|p| p.pull_round.is_none()));
+        assert!(
+            updates
+                .iter()
+                .any(|p| p.text.contains("passed on a newer attempt")),
+            "{updates:?}"
+        );
+    }
+    f.shutdown().await;
+}
+
+#[test]
+fn a_passing_rerun_ends_the_wait_for_the_own_log_while_the_run_continues() {
+    with_fake_gh(
+        "a_passing_rerun_ends_the_wait_for_the_own_log_while_the_run_continues",
+        async |gh| another_rerun_passes_during_log_wait(gh, true, 1).await,
+    );
+}
+
+#[test]
+fn a_passing_rerun_ends_the_completed_runs_log_retries_without_a_round() {
+    with_fake_gh(
+        "a_passing_rerun_ends_the_completed_runs_log_retries_without_a_round",
+        async |gh| another_rerun_passes_during_log_wait(gh, false, 1).await,
+    );
+}
+
+#[test]
+fn a_passing_rerun_during_the_last_log_request_still_merges_without_a_round() {
+    with_fake_gh(
+        "a_passing_rerun_during_the_last_log_request_still_merges_without_a_round",
+        async |gh| another_rerun_passes_during_log_wait(gh, false, 5).await,
+    );
+}
+
 /// How many of the fake GitHub's answers to a CI-fix round's looks at a failed job's run say
 /// it is still in progress, its slow job running on: 16 looks 150 s apart, 40 minutes (#2968).
 const SLOW_RUN_LOOKS: usize = 16;
@@ -12684,6 +12901,9 @@ fn ci_fix_reads_failed_job_log_while_run_continues() {
                 ],
             );
             f.state["ownJobLogs"] = json!([null, null, own]);
+            f.state["checkRuns"] = json!({"713": {"annotations": [
+                {"message": "Process completed with exit code 101."}
+            ]}});
             f.save();
             let run = f.start();
             wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
@@ -12694,6 +12914,7 @@ fn ci_fix_reads_failed_job_log_while_run_continues() {
             );
             assert!(!comments[0].contains("needs a person"), "{comments:?}");
             assert_eq!(f.calls("RunStatus").len(), 3);
+            assert!(!f.calls("CheckRunAnnotations").is_empty());
             assert_eq!(
                 f.calls("OwnJobLog"),
                 [

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CI-SECOND-TIMEOUT-3674",
+      "area": "pull-requests",
+      "claim": "A job that exceeded its maximum execution time gets one free re-run, as other failures for GitHub's reasons do. When the re-run times out again, it no longer counts as GitHub's failure: a CI fix gets the re-run's log at once, even while the run goes on or waits for a deployment approval, and the job isn't re-run again. Without a log or a failed test in the evidence report, the CI fix gets the check run's annotation instead of the step asking for a person.",
+      "tests": [
+        "lib::pulls::ci::waiting::only_a_reruns_timeout_goes_to_the_model_while_its_run_goes_on",
+        "pull_reviews::a_rerun_that_times_out_again_gets_a_ci_fix_with_its_log",
+        "pull_reviews::a_rerun_that_times_out_again_without_a_log_gets_a_ci_fix_with_its_annotation"
+      ]
+    }
+  ]
+}

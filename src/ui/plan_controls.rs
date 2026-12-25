@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::{AuditRecord, PlanActionFrom, PlanWaitAction, PlanWaitRecord};
 
 /// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
 pub(super) fn show_pauses(
@@ -1554,14 +1555,105 @@ pub(super) struct AddWait {
     wait: String,
 }
 
+/// The client can name its surface, never the person who used it. Lead tools have
+/// separate authentication and don't use the UI's bearer.
+pub(super) struct WaitCaller {
+    by: String,
+    from: PlanActionFrom,
+    start_now: bool,
+}
+
+impl axum::extract::FromRequestParts<AppState> for WaitCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> Result<Self, ApiError> {
+        let caller = parts.extensions.get::<sessions::Caller>().cloned();
+        let by = if caller.as_ref().is_some_and(|c| c.local) {
+            "you".to_owned()
+        } else if let Some(login) = sessions::github_login_of(s, caller).await? {
+            let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+            if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
+                "you".to_owned()
+            } else {
+                format!("peer {login}")
+            }
+        } else {
+            "a token".to_owned()
+        };
+        let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        let from = match header("x-proofkin-from") {
+            Some("web_ui") => PlanActionFrom::WebUi,
+            Some("cli") => PlanActionFrom::CommandLine,
+            _ => PlanActionFrom::Api,
+        };
+        Ok(Self {
+            by,
+            from,
+            start_now: header("x-proofkin-action") == Some("start_now"),
+        })
+    }
+}
+
+impl WaitCaller {
+    fn record(self, plan: u64, control: &PlanControl, action: PlanWaitAction) -> PlanWaitRecord {
+        PlanWaitRecord {
+            ts_ms: now_ms() as u64,
+            plan_wait: action,
+            plan,
+            run: control.run.clone(),
+            by: self.by,
+            from: self.from,
+            waits: Vec::new(),
+        }
+    }
+}
+
+/// Audits a change to a plan's waits. Its callers still hold [`Shared::starting`], under which
+/// they made the change, so the log has the changes in the order they were made.
+fn report_wait(s: &Shared, control: &PlanControl, record: &PlanWaitRecord) {
+    publish_wait(s, record);
+    control.pauses.wait_audited(record);
+}
+
+fn publish_wait(s: &Shared, record: &PlanWaitRecord) {
+    AuditLog::new(s.info.profile.audit_path()).record_plan_wait(record);
+    s.send(json!({ "type": "audit" }));
+    s.system("info", record.describe());
+}
+
+/// Audits the changes to the waits of a run kept for a restart that the agent stopped before
+/// auditing, skipping any it had written but not noted as audited.
+pub(super) fn audit_waits_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
+    let left = std::mem::take(&mut progress.paused.unaudited_waits);
+    if left.is_empty() {
+        return;
+    }
+    let audited = AuditLog::read_records(&s.info.profile.audit_path(), usize::MAX)
+        .inspect_err(|e| s.system("warn", format!("Could not read the audit log: {e}")))
+        .unwrap_or_default();
+    for record in &left {
+        let written = audited
+            .iter()
+            .any(|kept| matches!(kept, AuditRecord::PlanWait(kept) if kept == record));
+        if !written {
+            publish_wait(s, record);
+        }
+    }
+    progress.save(dir);
+}
+
 /// **Run after it** on a running plan's card (#1094): holds it until what `wait` names is
 /// done.
 pub(super) async fn add_wait_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
     Json(ask): Json<AddWait>,
 ) -> Result<Json<Value>, ApiError> {
-    let message = add_wait(&s, id, &ask.wait)?;
+    let message = add_wait(&s, id, &ask.wait, caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -1569,28 +1661,31 @@ pub(super) async fn add_wait_route(
 pub(super) async fn stop_waiting_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let control = running_plan_control(&s, id)?;
+    let action = if caller.start_now {
+        PlanWaitAction::StartNow
+    } else {
+        PlanWaitAction::StartWithoutWaiting
+    };
     // It has started, under the lock of the checks at plans' starts: one running now doesn't
     // hold it again (#1593).
-    let stopped = {
+    {
         let mut starting = s.starting.lock().unwrap();
-        let stopped = control.pauses.stop_waiting();
-        if stopped {
-            starting.remove(&id);
+        let control = running_plan_control(&s, id)?;
+        let mut record = caller.record(id, &control, action);
+        if !control.pauses.release_waits(None, Some(&mut record)) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("plan {id} doesn't wait") })),
+            ));
         }
-        stopped
-    };
-    if !stopped {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": format!("plan {id} doesn't wait") })),
-        ));
+        starting.remove(&id);
+        if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
+            control.waits_for.clear();
+        }
+        report_wait(&s, &control, &record);
     }
-    if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
-        control.waits_for.clear();
-    }
-    s.system("info", format!("Plan {id} starts without waiting"));
     Ok(Json(
         json!({ "message": format!("Plan {id} starts without waiting.") }),
     ))
@@ -1606,18 +1701,17 @@ pub(super) async fn stop_waiting_route(
 pub(super) async fn not_overlap_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
     body: Result<Json<AddWait>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let wait = crate::plan::Wait::parse(&ask.wait).map_err(|e| bad_request(format!("{e:#}")))?;
-    let control = running_plan_control(&s, id)?;
     // Under the lock of the checks at plans' starts: one of this plan running now has made it
     // wait already, or sees it cleared.
-    let cleared = {
-        let _starting = s.starting.lock().unwrap();
-        control.pauses.not_overlapping(&wait)
-    };
-    if !cleared {
+    let starting = s.starting.lock().unwrap();
+    let control = running_plan_control(&s, id)?;
+    let mut record = caller.record(id, &control, PlanWaitAction::NotOverlap);
+    if !control.pauses.release_waits(Some(&wait), Some(&mut record)) {
         // A wait it still has names no files: one of its own `wait:` lines, not an overlap.
         let paused = control.pauses.now();
         let error = if paused.waits.iter().any(|on| on.wait == wait) && !paused.cleared(&wait) {
@@ -1632,10 +1726,8 @@ pub(super) async fn not_overlap_route(
     {
         control.waits_for.retain(|waited| *waited != n);
     }
-    s.system(
-        "info",
-        format!("Plan {id} no longer waits for {wait}: not a real overlap"),
-    );
+    report_wait(&s, &control, &record);
+    drop(starting);
     let paused = control.pauses.now();
     let left: Vec<String> = paused
         .waits
@@ -1671,27 +1763,20 @@ fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiErro
 
 /// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
 /// check would check that line; a wait that would never end is refused.
-fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> {
+fn add_wait(
+    shared: &Shared,
+    plan: u64,
+    text: &str,
+    caller: WaitCaller,
+) -> Result<String, ApiError> {
     use crate::plan::{Wait, WaitOn, waits};
     let wait = Wait::parse(text).map_err(|e| bad_request(format!("{e:#}")))?;
     let control = running_plan_control(shared, plan)?;
-    if let Wait::Plan(n) = wait {
-        if n == plan {
-            return Err(bad_request(format!("plan {plan} can't wait for itself")));
-        }
-        let waiting: BTreeMap<u64, Vec<u64>> = shared
-            .plans
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, control)| (*id, control.waits_for.clone()))
-            .collect();
-        if waits::waits_through(&waiting, n, plan) {
-            return Err(bad_request(format!(
-                "plan {n} waits for plan {plan}: waiting for it would never end"
-            )));
-        }
+    if wait == Wait::Plan(plan) {
+        return Err(bad_request(format!("plan {plan} can't wait for itself")));
     }
+    // This may read every saved run, so it is done before taking the lock every plan's start
+    // needs. A plan known now stays known: it is running, then ending, then saved.
     let running = running_plans(shared);
     let runs_dir = shared.info.profile.runs_dir();
     let mut errors = waits::check(
@@ -1708,7 +1793,27 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     if let Some(error) = errors.into_iter().next() {
         return Err(bad_request(error));
     }
-    if !control.pauses.wait_for(WaitOn::new(wait.clone())) {
+    let starting = shared.starting.lock().unwrap();
+    // It may have ended meanwhile.
+    let control = running_plan_control(shared, plan)?;
+    if let Wait::Plan(n) = wait {
+        let waiting: BTreeMap<u64, Vec<u64>> = shared
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, control)| (*id, control.waits_for.clone()))
+            .collect();
+        if waits::waits_through(&waiting, n, plan) {
+            return Err(bad_request(format!(
+                "plan {n} waits for plan {plan}: waiting for it would never end"
+            )));
+        }
+    }
+    let mut record = caller.record(plan, &control, PlanWaitAction::RunAfter);
+    record.waits.push(wait.clone());
+    let on = WaitOn::new(wait.clone());
+    if !control.pauses.wait_for_audited(on, Some(&record)) {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("plan {plan} already waits for {wait}") })),
@@ -1719,6 +1824,8 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     {
         control.waits_for.push(n);
     }
+    report_wait(shared, &control, &record);
+    drop(starting);
     Ok(format!(
         "Plan {plan} waits for {wait}: no step starts until it is done; steps already running \
          finish."
@@ -1888,6 +1995,142 @@ mod tests {
             )
         );
         assert!(pauses.step_paused("ship"));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A run that goes on after a restart first audits, in order, the changes to its waits the
+    /// agent stopped before auditing, but not one it had written already. Start without waiting
+    /// right as it is taken up, before its issues are set up, is kept at once for another
+    /// restart, and is in its record. Run after it checks the plan it names without the lock of
+    /// the checks at plans' starts, which every plan's start needs.
+    #[tokio::test]
+    async fn wait_changes_around_a_restart_are_kept_and_audited_once_in_order() {
+        use crate::agent::AgentConfig;
+        use crate::plan::{Wait, WaitOn};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let caller = || WaitCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            start_now: false,
+        };
+        let audited = || -> Vec<PlanWaitRecord> {
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanWait(record) => Some(record),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let wait = Wait::parse("#3").unwrap();
+        let added = PlanWaitRecord {
+            ts_ms: 1,
+            plan_wait: PlanWaitAction::RunAfter,
+            plan: 4,
+            run: "run-4".to_owned(),
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            waits: vec![wait.clone()],
+        };
+        let released = PlanWaitRecord {
+            ts_ms: 2,
+            plan_wait: PlanWaitAction::StartWithoutWaiting,
+            ..added.clone()
+        };
+        let again = PlanWaitRecord {
+            ts_ms: 3,
+            ..added.clone()
+        };
+        // It stopped once the first was written, before noting so.
+        AuditLog::new(profile.audit_path()).record_plan_wait(&added);
+        let mut check = task(5, "waiting", Some(4));
+        check.step = Some("check".to_owned());
+        s.tasks.lock().unwrap().push(check);
+        let dir = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "run-4".to_owned(),
+            text: "check @worker Report the health of the service".to_owned(),
+            started: crate::runs::unix_now(),
+            plan: 4,
+            steps: HashMap::from([("check".to_owned(), 5)]),
+            paused: crate::plan::Paused {
+                waits: vec![WaitOn::new(wait.clone())],
+                unaudited_waits: vec![added.clone(), released.clone(), again.clone()],
+                ..Default::default()
+            },
+            ..PlanProgress::default()
+        }
+        .keep(&dir)
+        .unwrap();
+        let kept = || -> crate::plan::Paused {
+            let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
+            serde_json::from_slice::<PlanProgress>(&bytes)
+                .unwrap()
+                .paused
+        };
+
+        assert_eq!(resume_plans(&s).tasks, 1);
+        assert_eq!(audited(), [added.clone(), released.clone(), again.clone()]);
+        assert!(kept().unaudited_waits.is_empty());
+
+        // Its runner hasn't had a turn yet on this test's one thread.
+        assert!(!s.run_retries.lock().unwrap().contains_key("run-4"));
+        let _ = stop_waiting_route(State(s.clone()), Path(4), caller())
+            .await
+            .unwrap();
+        assert!(!s.run_retries.lock().unwrap().contains_key("run-4"));
+        let now = kept();
+        assert!(now.waits.is_empty() && now.unaudited_waits.is_empty());
+        assert_eq!(now.released_waits.len(), 1);
+        let log = audited();
+        assert_eq!(log[..3], [added, released, again]);
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[3].waits, [wait]);
+        assert_eq!(log[3].ts_ms, now.released_waits[0].ts_ms);
+
+        let refused = {
+            let _starting = s.starting.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (s, caller) = (s.clone(), caller());
+            std::thread::spawn(move || tx.send(add_wait(&s, 4, "plan 999999", caller)));
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("it waited for the lock")
+        };
+        let (status, Json(error)) = refused.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(audited().len(), 4);
+
+        assert_eq!(cancel_running(&s, 5, "boss", None).await, Ok(true));
+        let run = RunRecord::load(&profile.runs_dir(), "run-4").unwrap();
+        assert_eq!(run.released_waits, now.released_waits);
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

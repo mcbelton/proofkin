@@ -358,6 +358,7 @@ async function fillRunDialog(dialog, load) {
     $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);
     $("#run-verdict").textContent = run.verdict;
     $("#run-verdict").dataset.pass = String(Boolean(run.summary.passed || run.summary.pull_request_checks_passed));
+    $("#run-released-waits").replaceChildren(...(run.released_waits ?? []).map(runReleasedWait));
     const tracked = run.tracked;
     $("#run-tracked").hidden = !tracked?.issue;
     $("#run-tracked").replaceChildren(...(tracked?.issue ? trackedRunParts(tracked) : []));
@@ -395,6 +396,16 @@ async function fillRunDialog(dialog, load) {
   }
   // These separate reads must not hold up the report or write into a later view.
   await Promise.all([renderRunE2e(id, run.e2e ?? 0, current), renderRunPerf(id, run.perf ?? 0, current)]);
+}
+
+function runReleasedWait({ wait, action, by, from, ts_ms }) {
+  const source = { web_ui: "web UI", command_line: "CLI", api: "API", lead: "lead" }[from] ?? from;
+  const what = {
+    start_without_waiting: `Started without waiting for ${wait}`,
+    start_now: `Start now: skipped the wait for ${wait}`,
+    not_overlap: `Not a real overlap: stopped waiting for ${wait}`,
+  }[action] ?? `${action}: ${wait}`;
+  return el("li", { text: `${what} (by ${by}, ${source}, ${stamp(ts_ms)})` });
 }
 
 /// Where an evidence run was tracked (`tracked`, its issues as the agent kept them), for its

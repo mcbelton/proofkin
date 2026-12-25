@@ -212,6 +212,9 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::ChatAction(_) => Asker::Owner,
         // The owner changed their own plan's priority (#1839).
         AuditRecord::PlanPriority(_) => Asker::Owner,
+        AuditRecord::PlanWait(r) if r.by == "you" => Asker::Owner,
+        // A GitHub login or a link token isn't an allowlist identity.
+        AuditRecord::PlanWait(_) => Asker::Nobody,
         // An action the owner signed off and made from Chat through their other tools.
         AuditRecord::ChatToolAction(_) => Asker::Owner,
         // The owner changed the name their web UI shows a peer by (#1890).

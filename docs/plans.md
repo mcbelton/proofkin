@@ -610,14 +610,31 @@ fix @alice:app verify=test Build the settings form on the new page
   other waits still hold it; once none does, it reaches its start, and the check there doesn't
   make it wait for the same again, unless they share another file by then. **Start without
   waiting** still drops every wait.
+- **Start without waiting**, **Start now** (which uses it), **Not a real overlap** and **Run
+  after it** (`POST /api/plans/{id}/waits`) on a running plan are each audited as `plan_wait`,
+  like a plan's priority: who did it (a local tab or the owner's GitHub sign-in is **you**,
+  another allowed GitHub sign-in is a peer, and a link without an identified user is **a
+  token**), where (`X-Proofkin-From: web_ui` or `cli`; a missing or unknown value is **API**),
+  the plan, and what it waited for when released. **Start now** also sends
+  `X-Proofkin-Action: start_now` on the DELETE. The feed's line names who and where too, for
+  example *Plan 3497 starts without waiting (by you, web UI): it waited for plan 3480*, so an
+  early start isn't mistaken for the overlap wait failing. Find them with
+  `proofkin audit --kind plan_wait --search 3497` (use your plan number), see
+  [searching the audit log](runs-and-audit-search.md). The run's record and the evidence run
+  keep the waits released by hand, even after the plan ends, so they say why the plan didn't
+  wait.
 - The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
   running and didn't run here, and an issue outside the plans' tracker repository. A plan
   that has just ended still counts until its record is saved (the boss first waits, up to
   three minutes, for the run's issues on GitHub to catch up): a plan started then waits
   for it as for a running plan, until that record says how plan N finished.
-- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`, and those
-  cleared as not a real overlap in `paused.not_overlaps`), so a plan still waits after the
-  agent restarts. A run that resumes a stopped one doesn't wait again.
+- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`, those
+  cleared as not a real overlap in `paused.not_overlaps`, and all manual releases in
+  `paused.released_waits`). A change made by hand is also kept in `paused.unaudited_waits`
+  until it is in the audit log: if the agent stops in between, its next start writes the entry.
+  After a restart the plan still waits for its remaining waits.
+  **Start now** and **Start without waiting** still count as starting the plan, even if a
+  pause kept its first step from starting. A run that resumes a stopped one doesn't wait again.
 
 **Plans that change the same files are shown before they conflict.** When a plan is
 checked or started, the boss lists the files its steps change (paths such as
