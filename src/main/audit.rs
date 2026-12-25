@@ -18,16 +18,16 @@ pub(super) struct AuditSearch {
     /// Show only entries of these kinds, comma-separated: task, merge (an automatic merge),
     /// pause, control, stand_in, merge_hold, limits, peer_review, peer_approval, peer_account,
     /// knowledge_share, conversation, chat_memory, chat_action, chat_tool_action,
-    /// plan_priority, peer_name, fix_main, owner_merge, inbox_call, inbox_run, inbox_act,
+    /// plan_priority, plan_wait, peer_name, fix_main, owner_merge, inbox_call, inbox_run, inbox_act,
     /// inbox_delete, inbox_done.
     #[arg(long, value_name = "KINDS", conflicts_with = "export")]
     pub kind: Option<String>,
     /// Show only what these did, comma-separated: you, lead (a lead session), boss (this agent
-    /// on its own, such as an automatic merge or a schedule) and peer (a peer's task or
-    /// request).
+    /// on its own, such as an automatic merge or a schedule), peer (a peer's task or
+    /// request) and token (no known user).
     #[arg(long, value_name = "WHO", conflicts_with = "export")]
     pub by: Option<String>,
-    /// Show only what was asked from these, comma-separated: web_ui, cli, lead and schedule.
+    /// Show only what was asked from these, comma-separated: web_ui, cli, lead, schedule and api.
     /// An entry that doesn't say where it came from matches none of them.
     #[arg(long, value_name = "WHERE", conflicts_with = "export")]
     pub from: Option<String>,
@@ -211,6 +211,10 @@ pub(super) fn run_audit(
                 continue;
             }
             AuditRecord::PlanPriority(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::PlanWait(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }

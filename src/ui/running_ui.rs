@@ -284,7 +284,8 @@ async fn ask_running_ui_json(
     let read = method == reqwest::Method::GET;
     let request = client
         .request(method, format!("{base}{path}"))
-        .bearer_auth(token);
+        .bearer_auth(token)
+        .header("X-Proofkin-From", "cli");
     let request = if read {
         request
     } else {

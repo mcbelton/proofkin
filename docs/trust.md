@@ -618,7 +618,9 @@ owner turns the flow on for that repository
 - **The audit log and the audit sink.** An agent records the tasks peers ask it to run, and
   each record can also be sent, as it's written, to a file share, a syslog server or an HTTPS
   endpoint ([audit log](commands.md#audit-log),
-  [sending the audit log to one place](commands.md#sending-the-audit-log-to-one-place)). The
+  [sending the audit log to one place](commands.md#sending-the-audit-log-to-one-place)). It
+  also records who released or added a plan's waits, and from where, as `plan_wait`
+  ([a plan's waits](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)), and the feed's line names them too. The
   Work IQ audit file has one line per call, without the query's text
   ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets),
   [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched

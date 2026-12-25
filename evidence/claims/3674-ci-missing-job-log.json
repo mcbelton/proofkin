@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "CI-MISSING-JOB-LOG-3674",
+      "area": "pull-requests",
+      "claim": "When a failed Actions job has no log (404), the pull request step checks its annotations for the same signs of a GitHub failure as the first marked log error. It quotes a match on the card and re-runs the failed jobs once, without a CI fix. A second failure gets no second re-run. Without a match it waits for the log. A newer green attempt of the same job ends either log wait without spending a round, and the step can merge.",
+      "tests": [
+        "lib::pulls::ci::only_a_first_marked_error_of_github_or_its_runner_is_a_failure_for_githubs_reasons",
+        "lib::pulls::ci::waiting::only_a_newer_success_of_the_same_job_ends_the_log_wait",
+        "pull_reviews::a_lost_runner_annotation_without_a_log_reruns_once_and_merges_without_a_round",
+        "pull_reviews::a_second_lost_runner_without_a_log_gets_no_second_rerun",
+        "pull_reviews::ci_fix_reads_failed_job_log_while_run_continues",
+        "pull_reviews::a_passing_rerun_ends_the_wait_for_the_own_log_while_the_run_continues",
+        "pull_reviews::a_passing_rerun_ends_the_completed_runs_log_retries_without_a_round",
+        "pull_reviews::a_passing_rerun_during_the_last_log_request_still_merges_without_a_round"
+      ]
+    }
+  ]
+}

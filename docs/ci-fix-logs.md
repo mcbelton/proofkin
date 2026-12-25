@@ -60,14 +60,20 @@ time and ask a person (issues #1096, #1267 and #2968):
   [known flake's re-run](pull-request-steps.md#known-flakes) or
   [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
 - **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
-  runner that lost contact with GitHub or shut down, or an action or tool download that failed
-  (the first `##[error]` of the log decides, as in [Pull request steps](pull-request-steps.md)). GitHub can't
+  runner that lost contact with GitHub or shut down, a job that exceeded its maximum execution
+  time, or an action or tool download that failed. The first `##[error]` of the log decides.
+  If the log is missing (404), the step looks for the same signs in the check run's annotations
+  and quotes a match on its card (issue #3674). Otherwise it keeps trying for the log. GitHub can't
   re-run failed jobs while their run goes on, so once it completes, the step re-runs the failed
   jobs once. It uses no model round,
   counts no CI round and asks no person. When the re-run passes, the step goes on to be merged;
-  when the re-run fails too, the model gets the re-run's log.
-- **A failed job someone ran again** (by hand, or by tooling) is a newer attempt, so the round
-  waits for that attempt and goes on when it passes, as in
+  when the re-run fails too, the model gets the re-run's log. A re-run that exceeded its maximum
+  execution time again is no longer GitHub's failure (a test may hang), so its log goes to the
+  model at once, or its annotation when there is no log and no failed test in the
+  `evidence-report` artifact.
+- **A failed job someone ran again** (by hand, or by tooling) is a newer attempt. If it passes,
+  the step stops waiting for the old job's log, even during the retries after the run completes.
+  It uses no CI round, as in
   [the checks failing once it has its slot](#the-checks-failing-once-it-has-its-slot).
 - **Only when the log still can't be read once the run has completed** does the round use the
   failed tests of CI's `evidence-report` artifact, and only if that names none does it ask for a

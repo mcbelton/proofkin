@@ -189,7 +189,7 @@ impl PullRequests for FastPulls {
         share: &str,
         check: &FailedCheck,
         report: &(dyn for<'n> Fn(&'n str) + Sync),
-    ) -> Result<CiLog> {
+    ) -> Result<Option<CiLog>> {
         self.0.ci_log(share, check, report).await
     }
 

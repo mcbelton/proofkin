@@ -192,6 +192,11 @@ const record = (call) => appendShared(log, JSON.stringify(call));
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);
+// A person re-runs the check while the worker waits for the original job's log.
+if (state.externalRerun && prior.filter((call) => call.op === state.externalRerun.after).length
+    >= state.externalRerun.count) {
+  Object.assign(state, state.externalRerun, { runAttempt: 2 });
+}
 // Once the boss re-ran a job whose check was stuck in progress (#1623), `state.jobRerun` does.
 const jobReruns = prior.filter((call) => call.op === "BossRerunJob").length;
 if (jobReruns && state.jobRerun) Object.assign(state, state.jobRerun);
@@ -344,11 +349,18 @@ if (args[0] === "pr") {
 if (args[0] === "run") {
   const repo = ["--repo", "github.com/acme/app"];
   if (args[1] === "view" && args.includes("--json")) {
-    assert.deepEqual(args, ["run", "view", "42", ...repo, "--json", "status"]);
+    const fields = args.at(-1);
+    assert.ok(["status,attempt", "status,attempt,jobs"].includes(fields));
+    assert.deepEqual(args, ["run", "view", "42", ...repo, "--json", fields]);
     const n = prior.filter((call) => call.op === "RunStatus").length;
     const status = state.runStatuses?.[n] ?? "completed";
+    const jobs = fields.includes("jobs") ? (state.checks ?? []).flatMap((check) => {
+      const id = check.detailsUrl?.match(/\/actions\/runs\/42\/job\/(\d+)$/)?.[1];
+      return id ? [{ databaseId: Number(id), name: check.name, status: check.status.toLowerCase(),
+        conclusion: check.conclusion?.toLowerCase() ?? "" }] : [];
+    }) : undefined;
     record({ op: "RunStatus", variables: { status } });
-    console.log(JSON.stringify({ status }));
+    console.log(JSON.stringify({ status, attempt: state.runAttempt ?? reruns + 1, jobs }));
     process.exit(0);
   }
   if (args[1] === "download") {
@@ -374,6 +386,10 @@ if (args[0] === "run") {
   assert.equal(head(), state.checkHead);
   const n = prior.filter((call) => call.op === "FailedJobLog").length;
   record({ op: "FailedJobLog", variables: { head: head(), ...(state.failedJob ? { job } : {}) } });
+  if (state.jobLog404) {
+    fs.writeSync(2, "failed to get log: BlobNotFound (HTTP 404)");
+    process.exit(1);
+  }
   // `jobLogs` gives each try's answer: a log, "" for an empty one, or null for a refusal.
   const answer = state.jobLogs ? state.jobLogs[n] ?? null : state.jobLog;
   if (answer === null) {
@@ -672,21 +688,21 @@ if (artifactsEndpoint) {
   console.log(JSON.stringify({ total_count: artifacts.length, artifacts }));
   process.exit(0);
 }
-// What GitHub keeps of a failed check run of another CI app, which a CI fix reads instead of a
-// job's log (#1892): `state.checkRuns` gives each one's answer (`run`) and its annotations by
-// its ID.
+// What GitHub keeps of a failed check run, including annotations for a missing Actions log.
 const checkRunEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/check-runs/"));
 if (checkRunEndpoint) {
   assert.ok(!boss, "the step's agent reads its failed check run");
   assert.equal(process.env.GH_TOKEN, "fake-token");
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
-  const match = checkRunEndpoint.match(/^repos[/]acme[/]app[/]check-runs[/](\d+)([/]annotations[?]per_page=100)?$/);
+  const match = checkRunEndpoint.match(/^repos[/]acme[/]app[/]check-runs[/](\d+)(?:[/]annotations[?]per_page=100&page=(\d+))?$/);
   assert.ok(match, checkRunEndpoint);
-  const kept = state.checkRuns?.[match[1]];
+  const kept = state.checkRuns?.[match[1]] ??
+    (match[2] && match[1] === (state.failedJob ?? "713") ? { annotations: [] } : null);
   assert.ok(kept, `no check run ${match[1]}`);
   record({ op: match[2] ? "CheckRunAnnotations" : "CheckRun", variables: { id: Number(match[1]) } });
-  console.log(JSON.stringify(match[2] ? kept.annotations : kept.run));
+  const end = Number(match[2]) * 100;
+  console.log(JSON.stringify(match[2] ? kept.annotations.slice(end - 100, end) : kept.run));
   process.exit(0);
 }
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
