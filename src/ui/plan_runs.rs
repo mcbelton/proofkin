@@ -507,6 +507,18 @@ fn plan_waits_for<'a>(waits: impl IntoIterator<Item = &'a crate::plan::Wait>) ->
         .collect()
 }
 
+/// Both launch and restart register the plan and run together in `spawn_plan`.
+/// Snapshot them once for the schedule list, excluding plans already saving evidence.
+pub(super) fn live_plan_ids(shared: &Shared) -> HashMap<String, u64> {
+    shared
+        .plans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&plan, control)| (control.run.clone(), plan))
+        .collect()
+}
+
 /// The plans running here as other plans' waits and overlap warnings see them (#1094).
 pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running> {
     let plans: Vec<(u64, PlanControl)> = shared
@@ -1888,6 +1900,43 @@ fn restart_line(run_id: &str, step: &str, restart: &crate::plan::StepRestart) ->
     format!("Plan run {run_id}: step {step} {}", restart.text)
 }
 
+/// A scheduled launch checkpoints its IDs before publishing tasks. A stop before the
+/// next tasks.json save must not leave Show in Tasks pointing at a missing card.
+fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan, ready: &Plan) {
+    let kept: HashSet<_> = shared.tasks.lock().unwrap().iter().map(|t| t.id).collect();
+    if progress.steps.values().all(|id| kept.contains(id)) {
+        return;
+    }
+    let started = u128::from(progress.started) * 1000;
+    let plan_run = PlanRunView::of(plan, started);
+    let repos = project_repos(shared, plan);
+    let tracked = progress.tracked.as_ref();
+    let mut ended = Vec::new();
+    for step in &plan.steps {
+        let Some(&id) = progress
+            .steps
+            .get(&step.id)
+            .filter(|id| !kept.contains(*id))
+        else {
+            continue;
+        };
+        let mut view = step_view_at(id, progress.plan, step, Some(SCHEDULE_VIA), started);
+        view.plan_run = plan_run.clone();
+        view.shape = StepShape::in_plan(step, plan, &repos);
+        let prepared = ready.steps.iter().find(|r| r.id == step.id);
+        view.card.choose(step, plan, prepared, None);
+        view.paused = StepPauses::of(&progress.paused, &step.id);
+        view.issue = tracked.and_then(|t| t.steps.get(&step.id).cloned());
+        view.plan_issue = tracked.and_then(|t| t.issue.clone());
+        shared.add_task(&view);
+        ended.extend(progress.finished.get(&step.id).map(|state| (id, state)));
+    }
+    // Only once every step is there: adding a task prunes plans whose steps have all finished.
+    for (id, state) in ended {
+        shared.update_task(id, |t| apply_state(shared, t, state));
+    }
+}
+
 /// Goes on with one plan run (see [`resume_plans`]); the tasks it took up, and the run if a
 /// schedule started it.
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, String> {
@@ -1908,6 +1957,9 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, Str
         .map_err(|e| format!("{e:#}"))?;
     let work = crate::plan::work_context(profile, &running).map_err(|e| format!("{e:#}"))?;
     let recipients = crate::plan::Recipients::of(&shared.agent, profile);
+    if progress.schedule.is_some() && progress.finished.len() < progress.steps.len() {
+        restore_schedule_tasks(shared, &progress, &plan, &ready);
+    }
     // Its tasks kept when it started, unless they were kept by an older release (#1399), with
     // what it is about, which an older one didn't keep (#1499).
     let started = u128::from(progress.started) * 1000;
@@ -2517,6 +2569,70 @@ mod tests {
         );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restored_schedule_plan_keeps_its_ended_steps_and_issues_among_many_live_tasks() {
+        let boss = super::super::images::tests::boss_with(None).await;
+        let s = boss.server.shared.clone();
+        let text = "build @worker Build\ncheck after build @worker Check";
+        let plan = Plan::parse(text).unwrap();
+        let live = step_view(0, 0, &plan.steps[0], None);
+        s.tasks
+            .lock()
+            .unwrap()
+            .extend((0..TASK_LIMIT as u64).map(|n| {
+                let mut task = live.clone();
+                (task.id, task.plan) = (1000 + n, None);
+                task
+            }));
+        let issue = |number: u64| crate::tracker::IssueRef {
+            number,
+            url: format!("https://github.com/acme/app/issues/{number}"),
+        };
+        let progress = PlanProgress {
+            run_id: "run-daily".into(),
+            text: text.into(),
+            started: 1,
+            plan: 41,
+            steps: HashMap::from([("build".to_owned(), 42), ("check".to_owned(), 43)]),
+            finished: [(
+                "build".to_owned(),
+                StepState::Skipped {
+                    reason: "not needed".into(),
+                },
+            )]
+            .into(),
+            tracked: Some(crate::tracker::TrackedRun {
+                issue: Some(issue(10)),
+                steps: [
+                    ("build".to_owned(), issue(11)),
+                    ("check".to_owned(), issue(12)),
+                ]
+                .into(),
+                ..Default::default()
+            }),
+            ..PlanProgress::default()
+        };
+
+        restore_schedule_tasks(&s, &progress, &plan, &plan);
+
+        let restored: Vec<_> = s
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.plan == Some(41))
+            .map(|t| (t.id, t.status, t.issue.clone(), t.plan_issue.clone()))
+            .collect();
+        assert_eq!(
+            restored,
+            [
+                (42, "skipped", Some(issue(11)), Some(issue(10))),
+                (43, "waiting", Some(issue(12)), Some(issue(10))),
+            ]
+        );
+        boss.agent.shutdown().await;
     }
 
     #[tokio::test]

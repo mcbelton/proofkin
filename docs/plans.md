@@ -3119,6 +3119,10 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   return `time_zone` with the IANA name when available, the current `offset_seconds` and
   `offsets` for any listed times with a different offset. If the system has no name for
   the zone, the UTC offsets still identify the times.
+- In `GET /api/schedules`, `last_run_unix` keeps the original start time across a restart.
+  `live_plan_id` is the plan number in Tasks while the agent can match the schedule's
+  active run ID to a running plan, otherwise `null`. A skipped slot is separate (`last_skip`).
+  Once evidence is saved, `last_run_id` identifies that evidence run.
 - **Clock changes.** When the spring change skips a schedule's time (`daily 02:30` when the
   clocks go from 02:00 to 03:00), the run still happens that day, at the first valid time
   after the gap: 03:00. A time in the hour the autumn change repeats runs **once**, at its
@@ -3161,6 +3165,20 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs
   appear as tasks, like any plan.
+- **A running schedule.** Its card shows when the run started, in the agent's zone, and
+  **Show in Tasks**, which opens that schedule's own plan in Tasks: the card is focused even
+  in a collapsed group, and if the filters or the find hide it, the usual **Clear** prompt
+  appears. Two schedules running the same plan text each lead to their own plan. It works
+  for a run started on schedule, for **Run now**, and for a run the agent
+  [recovered after a restart](#a-scheduled-run-that-was-going-when-the-agent-restarted).
+  A slot skipped because the run was still going stays on the card beside it. When the run
+  ends, the card replaces **Show in Tasks** with the verdict and **Open run**, which opens
+  that run's saved evidence. **Open run** is never for work still in progress. This
+  changes navigation only, not when schedules run.
+- **Where the link comes from.** Only from the plan the schedule launched or recovered,
+  identified by the run ID above, never from the schedule's name, its plan text or the
+  second the run started. With no known active plan there is no **Show in Tasks**, and a
+  replacement schedule with the same name never links to the old schedule's plan.
 
 ### A scheduled run that was going when the agent restarted
 
@@ -3168,7 +3186,11 @@ Like other plan runs, a scheduled run can continue after a restart.
 
 - **What you see.** **Tasks** shows the run's steps with the `Schedule` label, as before the
   restart: the steps that had ended as they ended, the others waiting and then running
-  again. **Schedules** and `proofkin schedule list` show the schedule as **running**.
+  again. **Schedules** and `proofkin schedule list` show the schedule as **running**. The
+  schedule's card keeps the run's original start time, in the agent's zone, and its
+  **Show in Tasks** opens the same plan as before the restart. If the agent stopped before
+  saving the task list, it rebuilds the card from the run's checkpoint. If the recovered
+  run's plan isn't known, the card shows no button rather than a guess.
 - **Which run holds the schedule.** Before starting work, the agent saves the same unique
   run ID in the schedule and the run's checkpoint, separate from the evidence link. It
   checks that ID both when recovering the run and when recording its result. Even if two
@@ -3177,7 +3199,8 @@ Like other plan runs, a scheduled run can continue after a restart.
 - **No second run.** Recovery happens before the scheduler checks for due runs. **Run now**
   says "already running" and due times are skipped until the recovered run ends.
 - **The verdict and the evidence.** Once the run ends, the row shows its verdict (`PASS`,
-  `FAIL`, `CANCELLED`, …) and a link to its saved evidence. The schedule can run again.
+  `FAIL`, `CANCELLED`, …) and **Open run**, a link to that run's saved evidence; **Show in
+  Tasks** is gone. The schedule can run again.
 - **Older profiles.** If the schedule has no active run ID but the checkpoint names the
   schedule, the agent still matches them by schedule identity and start second. If the
   checkpoint has no schedule link, the run continues as a plain plan instead.

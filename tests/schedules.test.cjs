@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { document, Node, $, mount } = require("./fake-page.cjs");
+const { document, Node, $, fire, mount } = require("./fake-page.cjs");
 const { loadApp, statement } = require("./app-loader.cjs");
 
 process.env.TZ = "America/Los_Angeles";
@@ -94,6 +94,89 @@ async function times() {
   await preview();
   assert.match($("#when-preview").textContent, /^Every hour\. Next runs: today 09:00.*America\/New_York/);
   dialog.close();
+}
+
+async function live() {
+  const running = { ...schedule, running: true, last_status: "running", last_run_unix: unix("2026-03-05T14:00Z"),
+    last_skip: { due_unix: unix("2026-03-06T14:00Z"), reason: "the run before was still going" } };
+  const calls = [];
+  const revealed = [];
+  const opened = [];
+  app.state.tasks = [{ plan: 31 }, { plan: 72 }];
+  app.api = async (url) => {
+    calls.push(url);
+    return { time_zone: zone, schedules: [
+      { ...running, live_plan_id: 72 },
+      { ...running, name: "also-daily", live_plan_id: 31 },
+    ] };
+  };
+  app.taskGroupsReveal = (key) => revealed.push(key);
+  app.openRun = (id, { title, verdict }) => opened.push([id, title, verdict]);
+  await app.loadSchedules();
+  const list = $("#schedule-list");
+  const button = (card, label) => card.querySelectorAll("button").find((b) => b.textContent === label);
+  for (const card of list.children) {
+    assert.match(card.textContent, /Started .*Mar 5.*09:00.*America\/New_York/);
+    assert.match(card.textContent, /Skipped.*Mar 6.*the run before was still going/);
+    assert.ok(!button(card, "Open run"));
+    await fire(button(card, "Show in Tasks"), "click");
+  }
+  assert.deepEqual(revealed, ["plan:72", "plan:31"]);
+  assert.deepEqual(calls, ["/api/schedules"]);
+
+  let reply;
+  app.api = () => new Promise((resolve) => { reply = resolve; });
+  const slow = app.loadSchedules();
+  app.api = async () => ({ time_zone: zone, schedules: [
+    { ...running, running: false, live_plan_id: null, last_status: "passed", last_run_id: "saved72" },
+  ] });
+  await app.loadSchedules();
+  reply({ time_zone: zone, schedules: [{ ...running, live_plan_id: 72 }] });
+  await slow;
+  assert.ok(!button(list, "Show in Tasks"));
+  assert.match(list.textContent, /Passed/);
+  await fire(button(list, "Open run"), "click");
+  assert.deepEqual(opened, [["saved72", "daily", "Passed"]]);
+
+  // A list read while a change is still being checked can finish first, without the change.
+  // The change's own late reply isn't shown; the list is read again.
+  const idle = { ...schedule, plan: "note @worker Old" };
+  const overtaken = async (change) => {
+    let stored = [idle];
+    let finish;
+    app.api = async (url, init) => {
+      if (url === "/api/schedule-check") return {};
+      if (!init) return { time_zone: zone, schedules: stored };
+      await new Promise((resolve) => { finish = resolve; });
+      stored = [{ ...schedule, plan: "note @worker New" }];
+      return { time_zone: zone, schedules: [{ ...schedule, plan: "note @worker Late reply" }] };
+    };
+    app.renderSchedules([idle]);
+    const changing = change();
+    await app.loadSchedules();
+    assert.match(list.textContent, /note @worker Old/);
+    finish();
+    await changing;
+    await new Promise(setImmediate);
+    assert.match(list.textContent, /note @worker New/);
+  };
+  await overtaken(() => {
+    app.openScheduleDialog(schedule);
+    return submit();
+  });
+  assert.equal(dialog.open, false);
+  await overtaken(() => fire(button(list, "Run now"), "click"));
+
+  // Same name, plan and start second, but no known live plan for this schedule.
+  app.renderSchedules([{ ...running, live_plan_id: null }]);
+  assert.match(list.textContent, /Started .*Mar 5.*09:00.*America\/New_York/);
+  assert.ok(!button(list, "Show in Tasks"));
+  assert.ok(!button(list, "Open run"));
+
+  // In the agent's zone, too, show the actual clock time without needing a hover.
+  app.renderSchedules([running], { name: "America/Los_Angeles", offset_seconds: -28800 });
+  assert.match(list.textContent, /Started .*Mar 5.*06:00/);
+  assert.doesNotMatch(list.textContent, /Los_Angeles/);
 }
 
 async function check() {
@@ -194,8 +277,8 @@ async function check() {
 }
 
 (async () => {
-  for (const section of process.argv[2] ? [process.argv[2]] : ["times", "check"]) {
-    await ({ times, check })[section]();
+  for (const section of process.argv[2] ? [process.argv[2]] : ["times", "live", "check"]) {
+    await ({ times, live, check })[section]();
     console.log(`ok: ${section}`);
   }
 })();

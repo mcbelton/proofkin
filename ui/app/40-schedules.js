@@ -63,7 +63,7 @@ function fromNow(unix) {
 function timeEl(unix, mode) {
   const title = when(unix);
   const absolute = mode === "next" || scheduleSuffix(state.scheduleZone, unix);
-  const text = mode === "skip" ? title : fromNow(unix) + (absolute ? ` · ${title}` : "");
+  const text = mode === "absolute" ? title : fromNow(unix) + (absolute ? ` · ${title}` : "");
   return el("time", { datetime: new Date(unix * 1000).toISOString(), title, text });
 }
 
@@ -94,9 +94,41 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
   return `${andList.format(days.map((d) => dayName(d, "long")))} at ${at}`;
 }
 
+// A slow list or Run now reply must not put a live link back after a newer
+// schedules event has already shown the verdict or a replacement schedule.
+// Returns whether the reply was shown.
+function scheduleSnapshot() {
+  const request = (state.scheduleRequest ?? 0) + 1;
+  state.scheduleRequest = request;
+  return (res) => {
+    if (request < (state.scheduleShown ?? 0)) return false;
+    state.scheduleShown = request;
+    renderSchedules(res.schedules, res.time_zone);
+    return true;
+  };
+}
+
+// The newer list on show may have been read before this change was saved.
+function showScheduleChange(show, res) {
+  if (show(res)) return;
+  loadSchedules().catch((err) => toast(`Couldn't refresh the schedules: ${err.message}`, "error"));
+}
+
 async function loadSchedules() {
-  const res = await api("/api/schedules");
-  renderSchedules(res.schedules, res.time_zone);
+  const show = scheduleSnapshot();
+  show(await api("/api/schedules"));
+}
+
+function showSchedulePlan(plan) {
+  needsYouOpenCard("tasks");
+  // Run now can answer before its first task arrives. Don't take focus back
+  // if the owner has moved on, or follow a link that has since disappeared.
+  const focus = document.activeElement;
+  revealStartedPlan(plan, live().paused ? 0 : 40, (key) => {
+    if (document.activeElement !== focus && document.activeElement !== document.body) return;
+    if (!state.schedules.some((s) => s.live_plan_id === plan)) return;
+    taskGroupsReveal(key, live().paused ? () => toast("Resume live updates to see this plan in Tasks.") : null);
+  });
 }
 
 function renderSchedules(schedules, zone = state.scheduleZone) {
@@ -117,9 +149,10 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
   const act = async (button, path, init, done) => {
     if (buttonBusy(button)) return;
     const restore = markBusy(button);
+    const show = scheduleSnapshot();
     try {
       const res = await api(path, init);
-      renderSchedules(res.schedules, res.time_zone);
+      showScheduleChange(show, res);
       if (done) toast(done);
     } catch (err) {
       restore();
@@ -138,10 +171,18 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
     const skipped = skip ? el("div", { class: "last-run" },
       el("span", { class: "muted small", text: "Last run" }),
       el("span", { class: "tag skipped", text: "Skipped" }),
-      el("span", { class: "small" }, timeEl(skip.due_unix, "skip"), `: ${skip.reason}`)) : null;
+      el("span", { class: "small" }, timeEl(skip.due_unix, "absolute"), `: ${skip.reason}`)) : null;
     let last = null;
     let why = null;
-    if (s.last_status && s.last_status !== "running") {
+    if (s.running) {
+      const started = s.last_run_unix != null
+        ? el("span", { class: "muted small" }, "Started ", timeEl(s.last_run_unix, "absolute")) : null;
+      const show = s.live_plan_id != null ? el("button", {
+        type: "button", class: "btn link small",
+        onclick: () => showSchedulePlan(s.live_plan_id),
+      }, "Show in Tasks") : null;
+      if (started || show) last = el("div", { class: "last-run" }, started, show);
+    } else if (s.last_status && s.last_status !== "running") {
       const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
       last = el("div", { class: "last-run" },
         el("span", { class: "muted small", text: skip ? "Previous run" : "Last run" }),
@@ -379,6 +420,7 @@ async function submitSchedule(e) {
   const current = () => dialog.planCheck === saving && dialog.open;
   try {
     const editing = scheduleEditing;
+    const show = scheduleSnapshot();
     let res;
     if (editing) {
       const body = { when: at };
@@ -401,7 +443,7 @@ async function submitSchedule(e) {
       error.textContent = res.error;
       return;
     }
-    renderSchedules(res.schedules, res.time_zone);
+    showScheduleChange(show, res);
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
     if (!editing) planDraftDone(plan);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
