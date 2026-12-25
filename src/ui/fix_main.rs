@@ -35,13 +35,21 @@ fn fix_progress(plan: &Plan, ids: &HashMap<String, u64>, tasks: &[TaskView]) -> 
         _ => Finding::Pending,
     };
     let shipping = plan.steps.iter().any(|step| {
-        if !(step.pr || step.id == "ship" || step.is_review()) {
+        if !(step.pr || step.id == "ship" || step.approve || step.is_review()) {
             return false;
         }
         let Some(t) = task(&step.id) else {
             return false;
         };
+        // A step whose turn has come still shows "waiting" while it is queued, its peer is
+        // paused or a restarted boss hasn't sent it again; so does one in a review round.
+        let ready = || {
+            step.after
+                .iter()
+                .all(|before| task(before).is_some_and(TaskView::finished))
+        };
         t.status == "running"
+            || t.status == "waiting" && (t.approval_wait.is_some() || t.redo.is_some() || ready())
             || match t.card.pull.as_ref().map(|p| p.state) {
                 Some(PullState::Open | PullState::Merged) => true,
                 Some(PullState::Closed) => false,
@@ -269,6 +277,42 @@ mod tests {
             ci: None,
         });
         assert!(read(&tasks).shipping);
+    }
+
+    #[test]
+    fn a_fix_in_a_review_round_ready_to_ship_or_waiting_for_approval_blocks_a_revert() {
+        let plan = Plan::parse(
+            "find @alice:app Diagnose the failure and change no files.\n\
+             fix after find @alice:app Fix it\n\
+             review after fix @bob:app apply=fix Review the fix\n\
+             ok after review approve @me Ship the fix?\n\
+             ship after fix,ok pr @alice:app",
+        )
+        .unwrap();
+        let mut ids = HashMap::new();
+        let mut tasks = Vec::new();
+        for (id, step) in (1..).zip(&plan.steps) {
+            ids.insert(step.id.clone(), id);
+            tasks.push(step_view(id, 41, step, None));
+        }
+        let shipping = |tasks: &[TaskView]| fix_progress(&plan, &ids, tasks).shipping;
+        tasks[0].status = "done";
+        tasks[1].status = "running";
+        assert!(!shipping(&tasks), "the first fix isn't in review yet");
+
+        tasks[2].approval_wait = Some(ApprovalWait::Redo {
+            text: "reviews again once fix is fixed".into(),
+        });
+        assert!(shipping(&tasks), "the review is in a fix round");
+        tasks[2].approval_wait = None;
+
+        // Each is next in turn, but not sent yet.
+        for next in 2..5 {
+            tasks[next - 1].status = "done";
+            assert!(shipping(&tasks), "step {} is ready", plan.steps[next].id);
+        }
+        tasks[4].status = "failed";
+        assert!(!shipping(&tasks), "no pull request came of it");
     }
 
     /// Peer `name` of the owner on the allowlist, which may delegate to this agent, as a

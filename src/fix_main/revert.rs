@@ -17,6 +17,7 @@ use super::{Intake, Members, NamedIssue, PlanRef, Priority, Profile, RETRY_MS, V
 use crate::audit::FixMainEvent;
 use crate::plan::{Plan, StepState};
 use crate::pulls::retry::{self, PullRef};
+use crate::resume::{automatic, queued};
 use crate::runs::RunRecord;
 use crate::tracker::TrackedRun;
 
@@ -119,9 +120,17 @@ fn quote(text: &str) -> String {
     crate::redact::redact(text).0.chars().take(600).collect()
 }
 
+/// Whether the boss is about to resume stopped run `run`: by itself, or as its owner queued.
+fn resume_coming(profile: &Profile, run: &str) -> bool {
+    (!profile.config.auto_resume_off && automatic::pending(profile, run))
+        || matches!(queued::queued(profile, run), Ok(Some(_)))
+}
+
 /// Read the saved run after its checkpoint goes away. A failed PR step can leave a pull
 /// request open: the boss keeps its link in a receipt even after a restart.
 fn saved_run(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
+    // Read before the checkpoints: a resume's is saved before what announced it goes.
+    let resumes = resume_coming(profile, run);
     if crate::resume::still_going(&profile.runs_in_progress_dir(), run).is_some() {
         return Ok((Finding::Pending, Vec::new()));
     }
@@ -135,6 +144,9 @@ fn saved_run(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
         }
         Err(e) => return Err(e),
     };
+    if resumes {
+        return Ok((Finding::Pending, Vec::new()));
+    }
     let find = record.steps.iter().find(|s| s.step.id == "find");
     let Some(StepState::Done { output, .. }) = find.map(|s| &s.state) else {
         return Ok((Finding::NoPull, Vec::new()));
@@ -171,7 +183,7 @@ fn unmerged_pulls(profile: &Profile, record: &RunRecord) -> Result<Option<Vec<Pu
 
 /// What the runs of other plans than `run`'s on issue `number` of `repo` left, of those that
 /// ended since `since` (Unix seconds), as [`unmerged_pulls`] has it; none too while one still
-/// goes on, as between a plan's end and its run being saved.
+/// goes on, as between a plan's end and its run being saved, or is about to be resumed.
 fn replacement_pulls(
     profile: &Profile,
     members: &Members,
@@ -207,6 +219,9 @@ fn replacement_pulls(
         let record = RunRecord::load(&profile.runs_dir(), &id)?;
         if !works_on(&record.plan_text, record.tracked.as_ref()) {
             continue;
+        }
+        if resume_coming(profile, &id) {
+            return Ok(None);
         }
         let Some(left) = unmerged_pulls(profile, &record)? else {
             return Ok(None);

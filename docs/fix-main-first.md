@@ -415,8 +415,10 @@ guesses from the pull requests merged since main last passed, even when there is
   decision is yours: start a plan that names the issue, close the issue if main is fine, or
   release a single pull request with **Merge anyway**.
 
-The boss proposes nothing while a review or shipping step runs, while the fix's pull request
-is open (even if the plan stopped), or once that fix has merged. It also waits while another
+The boss proposes nothing while a review, approval or shipping step runs, is next in turn or
+waits for the work to be fixed after a review, while the fix's pull request is open (even if the
+plan stopped), or once that fix has merged. If the plan's run stopped and its automatic or
+queued resume is still to come, the boss waits for that too. It also waits while another
 plan works on the issue, or if one that stopped since the boss took the issue left its pull
 request open or merged it. If the issue [joined a plan that merged a fix](#a-plans-merge-and-the-run-after-it)
 and got its own plan before GitHub listed the next run, the boss considers a revert only if

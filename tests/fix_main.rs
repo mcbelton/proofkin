@@ -2661,6 +2661,65 @@ fn no_revert_while_a_stopped_replacement_plans_pull_request_is_open() {
 }
 
 #[test]
+fn no_revert_and_no_verdict_notice_while_a_stopped_run_waits_to_be_resumed() {
+    with_fake_gh(
+        "no_revert_and_no_verdict_notice_while_a_stopped_run_waits_to_be_resumed",
+        async |gh| {
+            const TEXT: &str =
+                "fix @alice:app issue=acme/app#7 Fix it\nship after fix pr @alice:app";
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            fake.live.lock().unwrap().clear();
+            let runs = profile.runs_dir();
+            let ticket = |run: &str| runs.join(run).join("auto-resume.pending");
+            let waits = async || {
+                look_again(&profile, &fake).await;
+                no_proposal(&profile, &fake);
+                assert!(!audited(&profile).contains(&(FixMainEvent::NoPullToRevert, 7)));
+            };
+
+            let timed_out = [("find", StepState::failed(None, "timed out".into()))];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &timed_out, 7, &[]);
+            fs::write(ticket("run-41"), "").unwrap();
+            waits().await;
+
+            let refused = || StepState::failed(None, "GitHub refused the push".into());
+            let states = [("find", done("Broke main: #41")), ("ship", refused())];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &states, 7, &[]);
+            waits().await;
+
+            // The first resume stopped too, and waits for the second.
+            fs::remove_file(ticket("run-41")).unwrap();
+            let mut resumed = RunRecord::load(&runs, "run-41").unwrap();
+            resumed.resumes = Some("run-41".into());
+            resumed.id = "run-42".into();
+            resumed.plan = Some(42);
+            resumed.save(&runs).unwrap();
+            fs::write(ticket("run-42"), "").unwrap();
+            waits().await;
+            fs::remove_file(ticket("run-42")).unwrap();
+
+            let queued = runs.join("run-42").join("queued-resume.json");
+            let ask = json!({ "steps": { "ship": { "how": "again" } } });
+            let resume = json!({ "run": "run-42", "ask": ask, "queued_unix": 1 });
+            fs::write(&queued, resume.to_string()).unwrap();
+            waits().await;
+            fs::remove_file(&queued).unwrap();
+
+            let states = [("fix", done("Fixed.")), ("ship", refused())];
+            save_run(&profile, ("run-9", 9), TEXT, &states, 20, &[]);
+            fs::write(ticket("run-9"), "").unwrap();
+            waits().await;
+
+            // With automatic resumes off, the ticket resumes nothing.
+            profile.set_auto_resume(false).unwrap();
+            look_again(&profile.reload().unwrap(), &fake).await;
+            assert!(fake.asked.lock().unwrap()[0].1.starts_with("Revert #41 "));
+        },
+    );
+}
+
+#[test]
 fn a_resumed_find_that_says_no_merge_broke_main_explains_so_after_the_no_verdict_notice() {
     with_fake_gh(
         "a_resumed_find_that_says_no_merge_broke_main_explains_so_after_the_no_verdict_notice",
