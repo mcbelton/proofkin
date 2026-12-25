@@ -201,7 +201,8 @@ impl PullTask<'_> {
         }
         // A comment on one file can require editing another. Attribute an unanchored refusal
         // only when it is the only one and one answer is left, never by reading the prose. A
-        // fixed answer counts: its thread may have needed the refused edit too.
+        // fixed answer counts: its thread may have needed the refused edit too. Beside another
+        // thread it doesn't show that it did, so it is marked only as the round's one thread.
         let other: Vec<_> = refused
             .into_iter()
             .filter(|r| !threads.iter().any(|t| r.matches(&t.path)))
@@ -209,7 +210,11 @@ impl PullTask<'_> {
         let mut unmarked = answers.iter_mut().filter(|a| a.refusal.is_none());
         match (other.as_slice(), unmarked.next(), unmarked.next()) {
             ([], ..) => {}
-            ([refusal], Some(answer), None) => answer.refusal = Some(refusal.clone()),
+            ([refusal], Some(answer), None)
+                if answer.answer != Decision::Fixed || threads.len() == 1 =>
+            {
+                answer.refusal = Some(refusal.clone());
+            }
             // An unmarked decline could let the boss resolve the blocked thread.
             _ => {
                 let files: Vec<_> = other
@@ -3948,6 +3953,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             })
             .collect();
         // Only a review round's answers need the record: other rounds run on older bridges too.
+        // Its attempts share it: a later one goes on from work an earlier one was refused an
+        // edit in, and may say it fixed the thread without trying that edit again.
         let refusals = WriteRefusals::new(matches!(work, PullTask::Reviews(..)));
         let workspace = workspace.with_changes(&changes).recording(&refusals);
         if let PullTask::Conflicts(merge) = work {
@@ -6264,13 +6271,15 @@ mod tests {
             let threads: Vec<_> = found.candidates.iter().collect();
             PullTask::Reviews(&threads, &[]).answers(&fixed_answers(paths), true, &refusals)
         };
-        for (paths, refused) in [
-            (&["a.txt", "b.txt"][..], &[SKILL][..]),
-            (&["a.txt"], &[SKILL, SECRET]),
+        for (paths, refused, unplaced) in [
+            (&["a.txt", "b.txt"][..], &[SKILL][..], &[SKILL][..]),
+            (&["a.txt"], &[SKILL, SECRET], &[SKILL, SECRET]),
+            // The thread on SECRET may have needed SKILL too, not the fixed one.
+            (&[SECRET, "a.txt"], &[SECRET, SKILL], &[SKILL]),
         ] {
             let error = judged(paths, refused).err().unwrap().to_string();
             assert!(error.starts_with("Refused by policy: "), "{error}");
-            for file in refused {
+            for file in unplaced {
                 assert!(error.contains(file), "{file}: {error}");
             }
         }
@@ -6279,8 +6288,12 @@ mod tests {
         assert_eq!(answers[0].refusal.as_ref().unwrap().file, SKILL);
     }
 
-    /// Changes `a.txt`, is refused [`SKILL`], and says it fixed the thread on `a.txt`.
-    struct PartialEditor;
+    /// Changes `a.txt`, is refused [`SKILL`], and says it fixed the thread on `a.txt`: at once,
+    /// or, when `retried`, in a second run that doesn't try [`SKILL`] again.
+    struct PartialEditor {
+        retried: bool,
+        runs: std::sync::atomic::AtomicUsize,
+    }
 
     #[async_trait::async_trait]
     impl crate::llm::Executor for PartialEditor {
@@ -6290,16 +6303,29 @@ mod tests {
 
         async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
             let policy = Workspace::new(&ctx.workspace)?.for_task(task);
-            assert!(policy.check_write(SKILL).is_some());
             std::fs::write(ctx.workspace.join("a.txt"), "half a fix\n")?;
+            let first = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if first {
+                assert!(policy.check_write(SKILL).is_some());
+            }
+            if first && self.retried {
+                return Ok(Ran::new("no answers".to_owned(), None));
+            }
             Ok(Ran::new(fixed_answers(&["a.txt"]), None))
         }
     }
 
     /// #3975: a round whose every thread is declined, one for a refused edit, keeps none of the
-    /// edits made beside it, and its answer still says which file was refused.
+    /// edits made beside it, and its answer still says which file was refused, also when an
+    /// earlier attempt of the round was refused it.
     #[tokio::test]
     async fn a_policy_decline_is_kept_without_the_partial_edits_made_beside_it() {
+        for retried in [false, true] {
+            partial_round(retried).await;
+        }
+    }
+
+    async fn partial_round(retried: bool) {
         let repo = crate::worktree::tests::repo().await;
         let head = git_in(repo.path(), &["rev-parse", "HEAD"])
             .trim()
@@ -6309,7 +6335,11 @@ mod tests {
             .await
             .unwrap();
         let mut config = crate::agent::tests::local_peer("worker");
-        config.executor = Some(Arc::new(PartialEditor));
+        let model = Arc::new(PartialEditor {
+            retried,
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        config.executor = Some(model.clone());
         let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
         let mut share = ci_share(&[]);
         share.path = repo.path().to_owned();
@@ -6333,6 +6363,10 @@ mod tests {
         .await
         .unwrap();
         let unchanged = git_in(repo.path(), &["rev-parse", &format!("{head}^{{tree}}")]);
+        assert_eq!(
+            model.runs.load(std::sync::atomic::Ordering::SeqCst),
+            1 + usize::from(retried)
+        );
         assert_eq!(verified.tree, unchanged.trim());
         assert!(verified.answers[0].answer == Decision::Declined);
         assert_eq!(verified.answers[0].refusal.as_ref().unwrap().file, SKILL);
