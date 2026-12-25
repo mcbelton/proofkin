@@ -174,7 +174,9 @@ passed, main has recovered, whoever re-ran the failed run and whatever attempt i
 
 If main recovers only between the triage and the plan, the issue has a **Real** comment, then a
 **Recovered** one. A newer run on a later commit that failed keeps the failure real, on that
-run's commit; a run still in progress, cancelled or skipped counts for nothing.
+run's commit; a run still in progress, cancelled or skipped counts for nothing, except that an
+issue whose break another issue's plan fixed waits for the run that tries that fix (see [One plan
+per break](#one-plan-per-break)).
 
 The plan's steps can't run `gh`, so the boss fetches the run's evidence with its own GitHub
 account before the plan starts, and puts it in the text of the step that finds the merge (the
@@ -225,10 +227,69 @@ the plan already running takes it into account.
 When another workflow's `P0` issue of the same repository turns out real while a plan already
 fixes main's break, the boss starts no other plan: it notes the new failure on the issue that
 plan works on, and says on the new issue which plan takes it into account. If the new issue is
-still open once that plan has ended, it gets a plan of its own.
+still open once that plan has ended, it gets a plan of its own, unless a run that tries that
+plan's fix hasn't ended (see [A plan's merge, and the run after
+it](#a-plans-merge-and-the-run-after-it)).
+
+### A plan that already works on the issue (#3851)
+
+A plan that waits or runs on the boss may work on the issue already, whoever started it: you, a
+lead or the autopilot. It does when it tracks its run on the issue (`track: #7`), or when one of
+its steps names it (`issue=#7`). The boss looks for one before it drafts, and again right before
+it starts the drafted plan. If there is one, the boss:
+
+- starts no plan of its own, and never changes or cancels the other one (its priority follows no
+  [relabeled issue](#priority-from-labels) either);
+- says so once on the issue (*Plan 9 (run …) works on this already: Fix main first starts no
+  other plan*), in the feed and in the audit log; when GitHub refuses the comment, it follows the
+  plan all the same, and the next look comments again;
+- follows that plan as the issue's plan: for [the merge hold](#the-merge-hold), [the
+  revert](#the-revert), and [when main is green again](#when-main-is-green-again). While it
+  runs, a pass of main doesn't close the issue.
+
+A bare issue number in such a plan (`#7`) is of the repository that tracks its run, which the one
+the plan works in may map to; in a plan with `track: off`, a step's is of the repository that
+step works in.
+
+If that plan ends without a fix, the boss starts no second one, as after a plan of its own: it
+proposes [the revert](#the-revert), or says what you can do when it can't tell what to revert.
+
+### Right before a plan starts
+
+A draft can take minutes, and the issue can change meanwhile. So right before it starts the
+plan, the boss reads the issue again, besides checking that it still holds it (see [One agent
+per issue](#one-agent-per-issue)). If the issue was closed, or lost its `P0` label, the boss
+starts nothing and says why once on the issue, in the feed and in the audit log (*Fix main first:
+acme/app#7 was closed while its plan was drafted: the boss starts no plan for it*). Open and
+labeled `P0` again, the issue gets a plan. A flaky issue, whose `P0` the boss removed itself,
+gets its plan unless it was closed. If another plan started on the issue meanwhile, the boss
+follows that one instead. And for a real break it reads main again: if main has recovered, the
+issue closes, and if a run now tries a [merged fix](#a-plans-merge-and-the-run-after-it), the
+issue waits for it; the drafted plan doesn't start either way.
 
 If a draft or a start fails (no model signed in, a plan that doesn't check out), the feed says
 why once, and the boss tries again 30 minutes later.
+
+### A plan's merge, and the run after it
+
+When the plan an issue joined ends with its pull request merged, main may be fixed already,
+though the issue's own workflow hasn't shown it yet. While a run of that workflow is queued or in
+progress on the merged commit or a later one, the boss drafts no plan for the issue, and says
+once, on the issue and in the feed, which run it waits for:
+
+- if that run passes, main has recovered: the boss comments **Recovered** and closes the issue;
+- if it fails, the issue gets its plan.
+
+With several such runs, the boss waits for the newest one it finds, then for that one only: the
+runs that later pushes to main start don't make the issue wait longer. If GitHub or a person
+cancels the run, or it is skipped or deleted, the boss looks for another in the same way. It
+doesn't wait for a run that needs a person's approval to go on. While it waits, a run older than
+that one that passed doesn't close the issue. All this is the same whether the boss started the
+plan that merged the fix or follows it.
+
+What that plan merged includes what a run that resumed it merged, and the boss waits for such a
+run to end. If the plan merged nothing, a later plan on the issue that did its work counts
+instead; what an earlier one merged doesn't, as main failed with it.
 
 ## Known flakes in pull request steps
 
@@ -273,21 +334,28 @@ run on main.
   merge it. With the strict merge queue it keeps its place in the queue, and the pull requests
   after it that may merge take their turns before it.
 - **Still merges.** A pull request whose `Closes` names the issue (its plan's step has
-  `issue=owner/repo#7`): it fixes main. And one its owner released with **Merge anyway**
+  `issue=owner/repo#7`), or whose plan tracks its run on it (`track: owner/repo#7`): it fixes
+  main. So does any pull request of [the other plan the boss
+  follows](#a-plan-that-already-works-on-the-issue-3851) for the issue, whatever its `Closes`
+  names. And one its owner released with **Merge anyway**
   (`POST /api/pr/merge-anyway` with `{"pr": "12"}`): the feed and the audit log say so, and
   only that pull request goes on. A new break holds it again.
 - **Released.** Once the issue closes (the fix's pull request closes it, or the workflow
   closes it when main passes), the boss's next look sees it, within 5 minutes, and the held
   pull requests go on in their order.
 
-With Fix main first off, nothing is held.
+With Fix main first off, nothing is held. All this is the same for a plan someone else started
+on the issue (see [A plan that already works on the
+issue](#a-plan-that-already-works-on-the-issue-3851)).
 
 ## When main is green again
 
 Each try at a fix is a plan on the issue, and a try that failed or was cancelled leaves its step
 issues open, which keeps its run's issue open (#2813). Once the plan the boss started for the
-issue has ended, a plan on the issue passed with its pull requests merged, and main's latest run
-of the workflow passed, the boss's next look resolves the issue:
+issue, or [the other plan it follows](#a-plan-that-already-works-on-the-issue-3851), has ended,
+a plan on the issue passed with its pull requests merged, and main's latest run of the workflow
+passed, the boss's next look resolves the issue (a plan it follows counts even when nothing
+tracked its run, as with `track: off`):
 
 - it closes as not planned the step issues that earlier plans on the issue left open when they
   didn't pass, each with a comment naming the plan that did the work (as a run that passes
@@ -306,12 +374,18 @@ If no fix merged within a limit after the boss found main really broken (the iss
 open), the boss proposes reverting the pull request that broke main: the one the plan's first
 step named (`Broke main: #N`, among the pull requests merged since the last pass), or else the
 only pull request merged since main last passed. Until it knows which, the feed says so once.
+If the issue's plan has ended and the boss still can't tell which, it has nothing to propose: it
+says so once on the issue and in the feed, with the pull requests merged since the last pass and
+what you can do: start a plan that names the issue, close the issue if main is fine, or release a
+single pull request with **Merge anyway**.
 
 A revert **always asks the owner first**, even with Fix main first on: the boss comments the
 proposal on the issue, says it in the feed and the audit log, and sends you an approval request
 (**Approvals**). Approved, it drafts and starts an urgent plan that reverts that pull request,
 whose pull request closes the issue, so it merges through the hold. Rejected, it leaves main
-to the plan that fixes it forward, and doesn't ask again for that issue.
+to the plan that fixes it forward, and doesn't ask again for that issue. If the issue closes, or
+loses its `P0`, while the revert's plan is drafted, that plan doesn't start either (see [Right
+before a plan starts](#right-before-a-plan-starts)).
 
 The limit is 2 hours by default:
 
@@ -386,6 +460,7 @@ priorities of [plan priority](plans.md#plan-priority):
   steps name with `issue=`). When one changes, it sets the plan's priority to the new label's,
   which the audit log keeps, and the feed says so: *Plan 9's priority is now low (was high):
   issue acme/app#21 is labeled P3 now*. Removing a priority label leaves the plan's priority
-  as it is. This needs no setting.
+  as it is. A plan the boss [follows](#a-plan-that-already-works-on-the-issue-3851) as an issue's
+  plan keeps its own priority. This needs no setting.
 - **The triage's own priorities stand.** A flaky issue's plan stays high, though the boss
   removed its `P0` label.

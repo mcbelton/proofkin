@@ -294,9 +294,22 @@ pub struct Memory {
     /// [`owner::correct`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<Correction>,
+    /// When it was started with no memory to go on from (none yet, or one lost or corrupt): its
+    /// items are numbered from 1 since then, so an id given before names another item. None in
+    /// one saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began_ms: Option<u64>,
 }
 
 impl Memory {
+    /// An empty one, started now (see [`Memory::began_ms`]).
+    fn anew() -> Self {
+        Self {
+            began_ms: Some(update::now_ms()),
+            ..Self::default()
+        }
+    }
+
     /// How many characters its items take, as a question's context shows them (see
     /// [`Item::said`]): what its size limit bounds. A forgotten item takes none.
     pub fn chars(&self) -> usize {
@@ -709,7 +722,7 @@ pub fn commit_with(
 ) -> Result<(Commit, Fitted)> {
     let memory = match read(path) {
         Loaded::Kept(memory) => memory,
-        Loaded::Missing => Memory::default(),
+        Loaded::Missing => Memory::anew(),
         Loaded::Corrupt { why } => bail!("the working memory must be rebuilt first: {why}"),
     };
     if patch.base != memory.revision {
@@ -868,10 +881,13 @@ impl Base {
 
 /// Replaces the working memory at `path` with `memory`, rebuilt from the turn log, kept within
 /// `cap` characters (see [`fit`]), only while it is as the rebuild found it (`base`): else
-/// nothing is saved, and the rebuild is out of date. With what fitting it did. Refused when
-/// `memory` couldn't be read back (see [`read`]). The caller holds the conversations' lock.
+/// nothing is saved, and the rebuild is out of date. With what fitting it did. It began when the
+/// one it replaces did, or now when that was missing or corrupt (see [`Memory::began_ms`]).
+/// Refused when `memory` couldn't be read back (see [`read`]). The caller holds the
+/// conversations' lock.
 pub fn replace(path: &Path, base: Base, memory: Memory, cap: u32) -> Result<(Commit, Fitted)> {
-    let found = Base::of(&read(path));
+    let loaded = read(path);
+    let found = Base::of(&loaded);
     if found != base {
         let stale = Commit::OutOfDate {
             base: base.revision(),
@@ -880,6 +896,10 @@ pub fn replace(path: &Path, base: Base, memory: Memory, cap: u32) -> Result<(Com
         return Ok((stale, Fitted::default()));
     }
     let mut memory = memory;
+    memory.began_ms = match loaded {
+        Loaded::Kept(replaced) => replaced.began_ms,
+        Loaded::Missing | Loaded::Corrupt { .. } => Some(update::now_ms()),
+    };
     let fitted = fit(&mut memory, cap);
     memory
         .check()
@@ -899,7 +919,7 @@ pub fn mark(path: &Path, why: Rebuild, message: &str) -> Result<Vec<String>> {
         let marked = Memory {
             revision: 1,
             due: Some(why),
-            ..Memory::default()
+            ..Memory::anew()
         };
         write(path, &marked)?;
         return Ok(Vec::new());

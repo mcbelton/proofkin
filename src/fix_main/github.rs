@@ -1,9 +1,9 @@
 //! What Fix main first reads and changes on GitHub, through the GitHub CLI's REST API with the
 //! profile's account: a repository's open `P0` issues, an issue's labels and comments, whether
 //! an issue's author can push, a workflow's runs on the default branch and a run's attempts,
-//! whether one commit comes after another, a re-run of a run's failed jobs, comments, labels,
-//! and closing an issue; and, for the plan of a real break, a run's jobs, their logs and its
-//! artifacts (see [`super::evidence`]).
+//! whether one commit comes after another, the commit a pull request merged as, a re-run of a
+//! run's failed jobs, comments, labels, and closing an issue; and, for the plan of a real break,
+//! a run's jobs, their logs and its artifacts (see [`super::evidence`]).
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -57,6 +57,15 @@ pub(super) struct Run {
 impl Run {
     pub(super) fn completed(&self) -> bool {
         self.status == "completed"
+    }
+
+    /// It is queued or in progress, and ends by itself: not one that waits for a person to
+    /// approve it (`waiting`).
+    pub(super) fn unfinished(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "in_progress" | "pending" | "requested"
+        )
     }
 
     pub(super) fn passed(&self) -> bool {
@@ -217,9 +226,18 @@ impl Github {
 
     /// The completed runs of `run`'s workflow on its branch, newest first.
     pub(super) async fn runs_like(&self, repo: &str, run: &Run) -> Result<Vec<Run>> {
+        self.list_runs_like(repo, run, "&status=completed").await
+    }
+
+    /// The runs of `run`'s workflow on its branch, whatever their status, newest first.
+    pub(super) async fn all_runs_like(&self, repo: &str, run: &Run) -> Result<Vec<Run>> {
+        self.list_runs_like(repo, run, "").await
+    }
+
+    async fn list_runs_like(&self, repo: &str, run: &Run, status: &str) -> Result<Vec<Run>> {
         let listed = self
             .get(&format!(
-                "repos/{repo}/actions/workflows/{}/runs?branch={}&status=completed&per_page=50",
+                "repos/{repo}/actions/workflows/{}/runs?branch={}{status}&per_page=50",
                 run.workflow_id, run.branch
             ))
             .await?;
@@ -269,6 +287,11 @@ impl Github {
             Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// The commit pull request `number` of `repo` merged as: none if GitHub says it didn't.
+    pub(super) async fn merged_as(&self, repo: &str, number: u64) -> Result<Option<String>> {
+        crate::pulls::merge_commit(&self.api, repo, number).await
     }
 
     /// Closes issue `number` of `repo` as completed.

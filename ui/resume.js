@@ -103,7 +103,7 @@ function resumeWhy(preview, s, choices, sent, running) {
   return after.length ? `runs again after ${resumeAnd(after)}` : "runs again";
 }
 
-/** What resuming reuses and runs, from `preview` (a run's details' `resume`, see
+/** What resuming reuses and runs, from `preview` (GET /api/runs/ID/resume-preview, see
  * src/resume.rs Resumed::preview) when each failed step goes on as `choices` say: the steps
  * reused and those that run, in plan order, each with why it runs. A step whose work is
  * sent back runs, and so do the steps after it. */
@@ -203,15 +203,15 @@ function resumeOffer(steps, tasks, runs = []) {
  * step is done. A team run this agent led for a peer's team step is that peer's to resume,
  * with the plan the step is in. */
 function resumeRunState(run, tasks = []) {
-  const refused = run.resume?.refused ?? null;
+  const refused = run.resume_refused ?? null;
   const resumedBy = run.summary?.resumed_by ?? [];
   const lead = tasks.find((t) => t.for_peer && t.run && t.run === run.summary?.id)?.for_peer ?? null;
-  const nothing = Boolean(refused?.endsWith("there is nothing to resume"));
   return {
     resumes: run.summary?.resumes ?? null,
     resumedBy,
-    offer: Boolean(run.resume?.runs) && !refused && !resumedBy.length && !lead,
-    why: nothing ? null : lead ? `it ran ${lead}'s team step, so ${lead} resumes the plan that step is in` : refused,
+    offer: Boolean(run.can_resume) && !resumedBy.length && !lead,
+    why: lead && (run.can_resume || refused)
+      ? `it ran ${lead}'s team step, so ${lead} resumes the plan that step is in` : refused,
   };
 }
 
@@ -264,7 +264,7 @@ function resumeQueueAsk(s, choices = {}) {
 /** The Resume… dialog: the run, what resuming it would do (null: it can't be resumed), how
  * each failed step goes on, and what opened it. In queue mode (`queue`, #2961) it queues a
  * resume of a run still going instead: { url, plan, steps }, the failed steps it offers. */
-const resumeDialog = { run: null, preview: null, choices: {}, opener: null, queue: null };
+const resumeDialog = { run: null, preview: null, request: null, choices: {}, opener: null, queue: null };
 
 /** A button opening evidence run `id`, read as its id. */
 function resumeRunLink(id) {
@@ -282,11 +282,11 @@ function resumeCardLine(r) {
   return parts.length ? el("p", { class: "task-meta plan-resume" }, ...parts) : null;
 }
 
-/** The Resume… button of a stopped run (`runId`); `details`, its run's details if known;
+/** The Resume… button of a stopped run (`runId`);
  * `continuedBy`, a plan going on that builds on the run's work (see planContinuedBy), which
  * it names and asks about first. A run a later plan superseded (planSupersededBy, #2785) is no
  * longer needed: it asks first too. */
-function resumeButton(runId, details = null, continuedBy = null) {
+function resumeButton(runId, continuedBy = null) {
   return el("button", {
     "data-icon": "run",
     type: "button", class: "btn small", "aria-label": `Resume evidence run ${runId}`,
@@ -297,7 +297,7 @@ function resumeButton(runId, details = null, continuedBy = null) {
       if (continuedBy != null) {
         if (!await planContinuedConfirm(continuedBy, runId)) return;
       } else if (superseded && !await planSupersededConfirm(superseded, runId)) return;
-      openResumeDialog(runId, opener, details);
+      await openResumeDialog(runId, opener);
     },
   }, "Resume…");
 }
@@ -316,10 +316,12 @@ async function resumeWaitingStep(task, button) {
     const opened = await busyButton(button, "Stopping…", async () => {
       const { run } = await api(`/api/tasks/${task.id}`, { method: "DELETE" });
       if (!run) throw new Error("This plan stopped but has no saved run to resume.");
-      await openResumeDialog(run, button);
-      return true;
+      return openResumeDialog(run, button);
     });
-    if (opened) document.getElementById(`resume-on-${task.step}`)?.focus();
+    // Only from where the dialog put the focus: the user may have moved it while it loaded.
+    if (opened && document.activeElement === $("#resume-cancel")) {
+      document.getElementById(`resume-on-${task.step}`)?.focus();
+    }
   } catch (err) {
     toast(err.message, "error");
   }
@@ -334,54 +336,57 @@ function renderRunResume(id, run) {
   if (st.resumedBy.length) {
     parts.push(el("span", {}, "Resumed by run ", ...st.resumedBy.flatMap((r, i) => [i ? ", " : null, resumeRunLink(r)])));
   }
-  if (st.offer) {
-    const { reused, runs } = run.resume;
-    parts.push(resumeButton(id, run), el("span", {
-      class: "muted small", text: `Resuming it reuses ${resumeCount(reused.length)} and runs ${runs.length}.`,
-    }));
-  }
+  if (st.offer) parts.push(resumeButton(id));
   if (st.why) parts.push(el("span", { class: "muted small", text: `It can't be resumed: ${st.why.replace(/\.$/, "")}.` }));
   $("#run-resume").replaceChildren(...parts);
   $("#run-resume").hidden = !parts.length;
 }
 
-/** Opens the Resume… dialog for run `runId`, from `opener`, with its run's details
- * (`details`, read again if not given). */
-async function openResumeDialog(runId, opener, details = null) {
-  let run = details;
-  if (!run) {
-    try {
-      run = await api(`/api/runs/${encodeURIComponent(runId)}`);
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-  }
-  prepareDialog("#resume-dialog");
-  const refused = run.resume?.refused ?? null;
-  Object.assign(resumeDialog, { run: runId, preview: refused ? null : run.resume, choices: {}, opener, queue: null });
+/** Preview anew each time: which peers can take a step may have changed since the last opening. */
+async function openResumeDialog(runId, opener) {
+  const dialog = prepareDialog("#resume-dialog");
+  const request = new AbortController();
+  Object.assign(resumeDialog, { run: runId, preview: null, request, choices: {}, opener, queue: null });
   $("#resume-form").reset();
   $("#resume-h").textContent = `Resume run ${runId}`;
   resumeDialogMode(false);
-  $("#resume-error").textContent = refused ?? "";
+  $("#resume-error").textContent = "";
   const submit = $("#resume-submit");
-  // Refused, it can't resume: aria-disabled with the reason as its description, so that it
-  // keeps the focus (#2670); pressed, it does nothing.
-  if (refused) {
-    submit.setAttribute("aria-disabled", "true");
-    submit.setAttribute("aria-describedby", "resume-error");
-  } else {
-    submit.removeAttribute("aria-disabled");
-    submit.removeAttribute("aria-describedby");
-  }
+  submit.setAttribute("aria-disabled", "true");
+  submit.setAttribute("aria-describedby", "resume-loading");
   renderResumeSteps();
   renderResumeLists();
-  $("#resume-dialog").showModal();
-  ($("#resume-failed input, #resume-failed select") ?? (refused ? $("#resume-cancel") : submit)).focus();
+  dialog.showModal();
+  $("#resume-cancel").focus();
+
+  let preview;
+  try {
+    // Don't share a page load's read, even if it is still in flight.
+    preview = await api(`/api/runs/${encodeURIComponent(runId)}/resume-preview`, {
+      cache: "no-store", answered: {}, signal: request.signal,
+    });
+  } catch (err) {
+    preview = { refused: err.message };
+  }
+  if (!dialog.open || resumeDialog.request !== request) return false;
+  resumeDialog.request = null;
+  $("#resume-loading").hidden = true;
+  if (preview?.refused || ![preview?.steps, preview?.runs, preview?.failed].every(Array.isArray)) {
+    $("#resume-error").textContent = preview?.refused || "The agent didn't return a resume preview.";
+    submit.setAttribute("aria-describedby", "resume-error");
+    return false;
+  }
+  resumeDialog.preview = preview;
+  submit.removeAttribute("aria-disabled");
+  submit.removeAttribute("aria-describedby");
+  renderResumeSteps();
+  renderResumeLists();
+  return true;
 }
 
 /** The words of the dialog that differ in queue mode (#2961): its intro and its button. */
 function resumeDialogMode(queue) {
+  $("#resume-loading").hidden = queue;
   const intro = $("#resume-intro");
   resumeDialog.intro ??= intro.textContent;
   intro.textContent = queue
@@ -397,7 +402,7 @@ function openQueuedResumeDialog(t, choice, opener) {
   prepareDialog("#resume-dialog");
   const steps = resumeQueueSteps(t, state.tasks ?? []);
   Object.assign(resumeDialog, {
-    run: choice.run ?? t.retry?.run ?? t.run, preview: null, choices: {}, opener,
+    run: choice.run ?? t.retry?.run ?? t.run, preview: null, request: null, choices: {}, opener,
     queue: { url: choice.url, plan: t.plan, step: t.step, steps },
   });
   $("#resume-form").reset();
@@ -670,6 +675,9 @@ function initResumeDialog() {
   $("#resume-failed").addEventListener("input", onResumeTimeout);
   // Back to the button that opened it: rebuilt by then (found by its label), or the tasks.
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    resumeDialog.request?.abort();
+    resumeDialog.request = null;
     const opener = resumeDialog.opener;
     const label = opener?.getAttribute("aria-label");
     const shown = (b) => b?.isConnected && !b.closest("dialog:not([open])");

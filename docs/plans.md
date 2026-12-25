@@ -1110,13 +1110,15 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   the run's plan card or in its evidence run does it. The web UI resumes a run with
   `POST /api/runs/{id}/resume` and `{"steps": {"review": {"how": "send_back"}}, "note": "…"}`
   (or `{"how": "again", "on": "@fast:app"}` for a step, and `{"how": "again", "timeout": "2h"}`
-  to run it with a new timeout), answering as `POST /api/plans` does. A run's details
-  (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse and run, how each step
+  to run it with a new timeout), answering as `POST /api/plans` does.
+  `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
   sent back to, what would run then, the other peers and folders the plan check accepts for
   it, and its timeout as it ran (`timeout_secs`) and, when its timeout cancelled it, how long
   it ran and had waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run
-  didn't say); or why it can't be resumed (`refused`).
+  didn't say); or why it can't be resumed (`refused`). A missing run returns 404. Each
+  preview checks the saved work and current placements anew. Starting the run checks them
+  again, without using the preview.
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.

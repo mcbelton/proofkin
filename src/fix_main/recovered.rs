@@ -8,8 +8,9 @@
 //!
 //! "Newer" is by the branch's history, not by when a run ended: a re-run of a run on an older
 //! commit may end after the runs on the commits that came after it (#2610). Runs still in
-//! progress, or cancelled, say nothing of main. "The last pass" the boss names is the newest
-//! passing run of the workflow on the branch.
+//! progress, or cancelled, say nothing of main; but an issue that joined another's plan waits for
+//! the one that tries that plan's fix (see [`super::merged_fix`]). "The last pass" the boss names
+//! is the newest passing run of the workflow on the branch.
 
 use std::collections::BTreeMap;
 
@@ -157,7 +158,15 @@ impl Intake<'_> {
     /// Reads main again right before the plan of real issue `number` of `repo`: whether main is
     /// still failing. Recovered, the boss stands down (see [`Intake::stand_down`]). Still
     /// failing, the issue's facts name the run it fails on and the last pass, as they are now.
-    pub(super) async fn still_failing(&mut self, repo: &str, number: u64) -> Result<bool> {
+    /// While it waits for run `awaited`, which tries a merged fix (see [`super::merged_fix`]),
+    /// only that run or one GitHub started later shows main recovered: an older pass doesn't say
+    /// how the followed work ends.
+    pub(super) async fn still_failing(
+        &mut self,
+        repo: &str,
+        number: u64,
+        awaited: Option<u64>,
+    ) -> Result<bool> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(false);
         };
@@ -168,6 +177,10 @@ impl Intake<'_> {
         let run = self.gh.run(repo, id).await?;
         let now = self.main_now(repo, &run).await?;
         if let Some(passed) = now.recovered() {
+            // The awaited run itself may have passed since it was read.
+            if awaited.is_some_and(|awaited| passed.id < awaited) {
+                return Ok(true);
+            }
             let answer = recovered_answer(&run, passed);
             self.stand_down(repo, number, answer, passed)?;
             self.tell_verdict(repo, number, Verdict::Recovered).await?;

@@ -961,9 +961,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Evidence runs**: every plan run, and every task kept as evidence, with what it was
   about and its verdict. Open one and the dialog shows **Loading the run…** right away,
   with the title, verdict and step counts it already knows. Opening it again while it loads
-  shares the same request. If the read fails, the dialog says why and offers **Try again**.
+  shares the same request. Once it finishes, reopening reads the run and checks its signed
+  steps again. If the read fails, the dialog says why and offers **Try again**.
+  Opening a run doesn't look through the profile's pull request receipts or check where
+  to run steps again.
   Read its report (claims, checks, commits, signatures)
-  and a fresh signature check, or **Download** its `run.json` for anyone to verify
+  or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there
   ([after the run](pull-request-steps.md)), or a new
   plan can start from it before it is merged (**Build on it…**, `base=RUN:STEP`), even once
@@ -982,9 +985,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   up ([the run performance ledger](evidence-driven-development.md#the-run-performance-ledger)).
 - <a id="web-ui-resume"></a>**Resume…**: a plan whose run stopped (a step failed, was
   cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
-  run ([resuming a run](plans.md#run-resume)). Its dialog lists the steps it reuses and those that
-  run, each with why, and for each failed step how it goes on: **Run it again** (the
-  default), where it ran or on another peer or folder the plan check accepts (`#any:folder`
+  run ([resuming a run](plans.md#run-resume)), which says why instead while the run is being
+  resumed or if it is another agent's. Opening the evidence run doesn't wait for
+  a resume preview. Each time you open **Resume…**, the dialog shows **Loading the resume
+  preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work and available
+  peers and squads afresh; once loaded, the focus stays where it is. It then lists the steps it reuses and those that run, each
+  with why, and for each failed step how it goes on: **Run it again** (the default),
+  where it ran or on another peer or folder the plan check accepts (`#any:folder`
   among them; for a step with `apply=`, the peers other than the one that made the applied
   work first), or **Send its
   work back with its result**, offered only when the step builds on a model step's work.
@@ -998,7 +1005,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   most 7d), filled in with the one it ran with; for a step its timeout cancelled, with twice
   that, beside the one it ran with (*instead of 1h*). Left empty, the step keeps the one it
   ran with. An availability step takes none.
-  **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
+  **Resume run** checks the signed work and placement again, without relying on the
+  preview, and starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, a record it would reuse doesn't check
   out, or a new timeout is over 7 days), the dialog says why in the agent's words,
   naming the step. A run and the runs that
@@ -1544,9 +1552,20 @@ conversation](chat-context.md) has the details). No responder gets a conversatio
   conversation's first question has one too, with nothing used or withheld.
 - **The Context chip** under each answer (and under word of why none came) says how many parts
   its context used and withheld ("Context: 1 used, 2 withheld", or "Context: question only").
-  It is a button: it opens the answer's receipt under it, in words ("Turn · no room was left
-  for it"), naming the question a turn starts with where the page has read it; Escape, or the
-  chip again, closes it. An answer asked before receipts were kept has no chip.
+  It is a button: it opens the answer's receipt under it, "What went with the question", in
+  words; Escape, or the chip again, closes it. An answer asked before receipts were kept has
+  no chip. The receipt names what went as the memory panel does, never by id:
+  - a memory item by its words ("Fact: Alice owns the launch budget."), as a link to the turn it
+    comes from; one the memory no longer holds as "an item the memory no longer holds";
+  - a turn by its question, as a link that shows the turn in the conversation;
+  - a message the conversation no longer holds as "a deleted message".
+
+  A turn that went as part of the memory's sum says so ("as part of the memory's sum") and is
+  listed once, not under both Used and Withheld. So is a turn of which only passages went,
+  under Used, with why the rest stayed out. Each withheld entry says why, in words, as the
+  receipt keeps it: its labels, another responder's Microsoft 365 content, or the budget ("no
+  room was left for it in the budget"). The ids stay in the receipt's JSON and are not shown on
+  the page.
 - **Working memory** ([#2065](https://github.com/mcbelton/proofkin/issues/2065)):
   each conversation can keep typed items (goals, decisions, facts, open questions and more),
   each citing the messages it comes from, in `chats/<conversation>/memory.json`. An item the
@@ -1731,7 +1750,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
 | `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `context_labels` (a question's, of the earlier turns it was asked with), `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
-| `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
+| `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld`, with `shown`, which names what was used and withheld (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
@@ -2849,7 +2868,8 @@ same gets `304 Not Modified`, and another page doesn't.
 - **Evidence runs.** `GET /api/runs?limit=N` answers rows of what a run's card shows, with
   `total`, `next`, `limit` and the runs index's `version`
   (see [`GET /api/runs`](runs-and-audit-search.md#get-apiruns)). `GET /api/runs/{id}` reads
-  a run whole.
+  a run whole, without the resume preview: **Resume…** reads that with
+  `GET /api/runs/{id}/resume-preview` when it opens ([Resume…](#web-ui-resume)).
 - **Activity feed.** `GET /api/feed` answers the feed's newest items, newest first. `q` looks
   in an item's text and sender. The filters are `kind` (`system` or `chat`) and `level`
   (`info`, `warn`, `error`, `task`, `join` or `leave`). Asked for none of the parameters, it

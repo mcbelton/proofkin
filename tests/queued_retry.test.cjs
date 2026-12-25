@@ -151,6 +151,7 @@ async function offerCases() {
   assert.ok($("#resume-lists").hidden);
   assert.ok($("#resume-note-field").hidden);
   assert.equal($("#resume-submit").textContent, "Queue retry");
+  assert.ok($("#resume-loading").hidden);
   assert.equal($("#resume-failed").querySelector("legend").textContent, "Step close failed");
   assert.equal($("#resume-queue-step"), null, "one failed step: no step to pick");
   const radios = $("#resume-failed").querySelectorAll('input[type="radio"]');
@@ -227,8 +228,10 @@ async function offerCases() {
   assert.deepEqual($("#resume-failed").querySelectorAll('input[type="radio"]'), []);
   assert.deepEqual(await queue(), { steps: { lint: { how: "again" } } });
 
-  // The Resume… dialog of a stopped run is as it was.
-  await sandbox.openResumeDialog("r4", null, { resume: { steps: [], reused: [], runs: [], failed: [] } });
+  // Switching back to a stopped run reads its own preview.
+  answer = () => ({ body: { steps: [], reused: [], runs: [], failed: [] } });
+  await sandbox.openResumeDialog("r4", null);
+  assert.deepEqual([requests.at(-1).method, requests.at(-1).path], ["GET", "/api/runs/r4/resume-preview"]);
   assert.equal($("#resume-submit").textContent, "Resume run");
   assert.equal($("#resume-h").textContent, "Resume run r4");
   assert.match($("#resume-intro").textContent, /^A new run of the same plan\./);

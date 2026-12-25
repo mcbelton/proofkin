@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-FOLLOWED-PLAN-KEPT",
+      "area": "fix main first",
+      "claim": "Issue #3851: the plan Fix main first follows as a P0 issue's plan is kept before the issue says so: when GitHub refuses that comment, the boss still starts no other plan, and comments on the next look. While that plan runs, a pass of main doesn't close the issue, and relabeling the plan's first issue doesn't change its priority. An issue that closed while its plan was drafted follows no plan that started meanwhile.",
+      "tests": [
+        "fix_main::another_plan_is_followed_though_github_refuses_the_comment_that_says_so",
+        "fix_main::a_pass_of_main_closes_no_issue_that_a_running_plan_works_on",
+        "fix_main::relabeling_the_first_issue_of_a_followed_plan_leaves_its_priority",
+        "fix_main::an_issue_closed_while_its_plan_is_drafted_follows_no_plan_that_started_meanwhile"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-FOLLOWED-PLAN-ISSUES",
+      "area": "fix main first",
+      "claim": "Issue #3851: a bare issue number in a waiting or running plan is of the repository that tracks its run, which the one it works in may map to, for the plans Fix main first looks for and for the merge hold; in a plan with track: off, a step's is of the repository that step works in.",
+      "tests": [
+        "lib::tracker::mapping::a_live_plans_bare_issues_are_of_its_runs_tracker_or_its_steps_repository"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-FOLLOWED-PLAN-ENDS",
+      "area": "fix main first",
+      "claim": "Issue #3851: every pull request of the plan followed for main's open failing issue merges through the merge hold, whatever its Closes names. Once that plan ended with its pull requests merged and main is green, the issue is resolved even when nothing tracked its run. When it ended without a fix, past the revert's limit and with no way to tell which pull request broke main, the boss says once, on the issue and in the feed, which pull requests merged since main last passed and what the owner can do.",
+      "tests": [
+        "pull_reviews::a_pull_request_of_the_plan_followed_for_mains_failing_issue_merges_through_the_hold",
+        "lib::fix_main::hold::only_the_run_followed_as_an_open_real_issues_plan_is_let_through",
+        "fix_main::an_issue_an_untracked_plan_worked_on_is_resolved_once_main_is_green",
+        "fix_main::a_plan_that_ended_with_no_fix_and_no_culprit_has_the_owner_told_what_to_do_once"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-MERGED-FIX-RECHECKED",
+      "area": "fix main first",
+      "claim": "Issue #3851: while a P0 issue waits for the run that tries a merged fix, a pass older than that run doesn't close it, and it waits for that same run when GitHub refuses the comment that says so. Right before a drafted plan starts, the boss reads main again: a run that tries the merged fix, queued during the draft, or main passing meanwhile keeps the plan from starting. What the joined plan merged includes what a run that resumed it merged, known once that run ended; if it merged nothing, only a later plan's merges on the issue count, never an earlier one's.",
+      "tests": [
+        "fix_main::a_pass_older_than_the_run_that_tries_the_merged_fix_closes_no_joined_issue",
+        "fix_main::a_joined_issue_waits_for_the_same_run_when_github_refuses_the_comment_that_says_so",
+        "fix_main::a_run_that_tries_the_merged_fix_queued_during_the_draft_keeps_the_plan_from_starting",
+        "fix_main::main_recovering_while_the_plan_is_drafted_closes_the_issue_and_starts_no_plan",
+        "lib::fix_main::merged_fix::only_a_resume_or_a_later_replacement_adds_to_what_the_ended_plan_merged"
+      ]
+    }
+  ]
+}

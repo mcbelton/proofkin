@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-OTHER-PLAN",
+      "area": "fix main first",
+      "claim": "Issue #3851: before Fix main first drafts a plan for a P0 issue, and again right before it starts the drafted one, it looks for any plan waiting or running on the agent that works on the issue, whoever started it: one that tracks its run on it (track:), or any step of which names it (issue=). If there is one, the boss starts no plan, says on the issue once which plan works on it, and never changes that plan. It follows that plan as the issue's own: once it ended with its pull requests merged and main is green, the issue is resolved, and a pull request of a plan that tracks its run on main's failing issue merges through the merge hold.",
+      "tests": [
+        "fix_main::a_real_issue_a_running_plan_works_on_gets_no_plan_and_says_which_plan_does",
+        "fix_main::a_plan_that_starts_on_the_issue_while_its_plan_is_drafted_is_followed_instead",
+        "fix_main::an_issue_another_plan_works_on_is_resolved_once_that_plan_ended_and_main_is_green",
+        "pull_reviews::a_pull_request_of_a_plan_that_tracks_mains_failing_issue_merges_through_the_hold"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-GONE-WHILE-DRAFTING",
+      "area": "fix main first",
+      "claim": "Issue #3851: right before it starts the plan it drafted for a P0 issue, the boss reads the issue again. If it was closed meanwhile, or lost its P0 label, the plan doesn't start, the issue says why once, and it holds no merge; open and labeled P0 again, it gets a plan. A flaky issue, whose P0 the boss itself removed, still gets its plan unless it was closed. The same goes for the plan of a revert the owner approved. When GitHub refuses the comment that says why, the feed and the audit log still say it.",
+      "tests": [
+        "fix_main::a_dropped_plan_is_in_the_feed_and_the_audit_log_when_github_refuses_its_comment",
+        "fix_main::an_approved_revert_doesnt_start_once_its_issue_closed_or_lost_p0_while_it_was_drafted",
+        "fix_main::an_issue_closed_or_no_longer_p0_while_its_plan_is_drafted_gets_none_and_says_why",
+        "fix_main::a_flaky_issue_closed_while_its_plan_is_drafted_gets_none_and_says_why"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-WAITS-FOR-MERGED-FIX",
+      "area": "fix main first",
+      "claim": "Issue #3851: when a P0 issue joined another issue's plan (the boss's own or one it follows) and that plan ended with its pull request merged, the boss drafts no plan for it while the newest run of its workflow on the merged commit or a later one is queued or in progress, and says so once on the issue and in the feed. If that run passes, the issue closes as recovered; if it fails, the issue gets its plan, even while a run that a later push started goes on: only a run that was cancelled, skipped or deleted leaves its place to another, which isn't said again. It drafts nothing while the ended plan's run isn't saved yet or when GitHub fails to list the runs. It drafts at once when that plan merged nothing in the repository, when no unfinished run has the fix, or when the newest run that has it failed.",
+      "tests": [
+        "fix_main::a_run_of_a_later_push_keeps_a_joined_issue_waiting_only_if_the_awaited_one_is_cancelled",
+        "fix_main::a_joined_issue_waits_for_the_run_that_tries_the_merged_fix_and_closes_once_it_passes",
+        "fix_main::a_joined_issue_gets_its_plan_once_the_run_that_tries_the_merged_fix_fails",
+        "fix_main::a_joined_issue_with_no_run_left_that_can_show_the_fix_gets_its_plan_at_once",
+        "lib::fix_main::merged_fix::what_an_ended_plan_merged_is_unknown_until_its_run_is_saved",
+        "lib::fix_main::merged_fix::a_pull_request_of_another_repository_is_no_fix_of_this_one"
+      ]
+    }
+  ]
+}

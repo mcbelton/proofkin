@@ -1224,13 +1224,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 let _work = doing_work;
                                 let _awake = agent.plan_in_progress();
                                 let started = proofkin::runs::unix_now();
+                                let works_in = repos.one();
                                 // Terminal plans that don't use repository addressing keep
                                 // running untracked, as before.
                                 let tracking = if track_plan {
                                     let info = proofkin::tracker::PlanInfo {
                                         text: Some(text.clone()),
                                         started: Some(started),
-                                        work: repos.one(),
+                                        work: works_in.clone(),
                                         repos,
                                         ..proofkin::tracker::PlanInfo::default()
                                     };
@@ -1260,6 +1261,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 };
                                 let ctx = proofkin::plan::RunContext {
                                     run_id: Some(run_id.clone()),
+                                    work: works_in,
                                     issues: tracking
                                         .as_ref()
                                         .map(|t| t.refs.clone())
