@@ -4719,7 +4719,10 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="tracker-items-h">Board items</h2>
-        <span class="head-actions"><button type="button" class="btn small" id="tracker-items-close" data-icon="close">Close</button></span>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="tracker-backlog" aria-haspopup="dialog">Backlog…</button>
+          <button type="button" class="btn small" id="tracker-items-close" data-icon="close">Close</button>
+        </span>
       </div>
       <p class="muted small" id="tracker-items-desc"></p>
       <p class="muted small" id="tracker-items-fresh" role="status"></p>
@@ -4747,6 +4750,169 @@
         <ol class="tracker-suggestions" id="tracker-suggestions" aria-label="The model's suggestions, the first one first" hidden></ol>
       </section>
       <ul class="tracker-groups" id="tracker-items"></ul>
+    </div>
+  </template>
+  </dialog>
+
+  <dialog id="backlog-dialog" class="wide" aria-labelledby="backlog-h">
+  <template>
+    <div class="backlog-body">
+      <div class="card-head">
+        <h2 id="backlog-h">Backlog run</h2>
+        <button type="button" class="btn small" id="backlog-close" data-icon="close">Close</button>
+      </div>
+      <form method="dialog" id="backlog-repo-form" novalidate>
+        <div class="field">
+          <label for="backlog-repo">GitHub repository</label>
+          <div class="form-chip-add">
+            <input type="text" id="backlog-repo" spellcheck="false" autocomplete="off" placeholder="owner/repo…" aria-describedby="backlog-repo-hint">
+            <button type="submit" class="btn small" id="backlog-refresh" data-icon="refresh">Refresh</button>
+          </div>
+          <span class="muted small" id="backlog-repo-hint">Enter another owner/repo and refresh to see its backlog.</span>
+        </div>
+      </form>
+      <p class="form-error" role="alert" id="backlog-error"></p>
+      <p class="small" role="status" id="backlog-status"></p>
+      <div id="backlog-run" hidden>
+        <div class="head-actions">
+          <button type="button" class="btn small" id="backlog-settings" data-icon="settings" aria-haspopup="dialog">Backlog settings…</button>
+          <button type="button" class="btn small" id="backlog-pause" data-icon="pause">Pause</button>
+        </div>
+        <form method="dialog" id="backlog-find" novalidate>
+          <div class="field">
+            <label for="backlog-number">Issue number</label>
+            <div class="form-chip-add">
+              <input type="text" id="backlog-number" inputmode="numeric" autocomplete="off" aria-describedby="backlog-number-hint">
+              <button type="submit" class="btn small" data-icon="edit" aria-haspopup="dialog">Plan and blockers…</button>
+            </div>
+            <span class="muted small" id="backlog-number-hint">Prepare any issue, even before it is Ready, or pick one below.</span>
+          </div>
+        </form>
+        <section class="form-section" aria-labelledby="backlog-current-h">
+          <div class="form-section-head"><h3 id="backlog-current-h">Current set</h3></div>
+          <p class="small" id="backlog-current"></p>
+        </section>
+        <section class="form-section" aria-labelledby="backlog-next-h">
+          <div class="form-section-head"><h3 id="backlog-next-h">Next</h3></div>
+          <ol class="backlog-list" id="backlog-next"></ol>
+        </section>
+        <section class="form-section" aria-labelledby="backlog-waiting-h">
+          <div class="form-section-head"><h3 id="backlog-waiting-h">Waiting</h3></div>
+          <ul class="backlog-list" id="backlog-waiting"></ul>
+        </section>
+      </div>
+    </div>
+  </template>
+  </dialog>
+
+  <dialog id="backlog-settings-dialog" class="wide" aria-labelledby="backlog-settings-h" data-discard="your backlog changes">
+  <template>
+    <form method="dialog" id="backlog-settings-form" novalidate>
+      <h2 id="backlog-settings-h">Backlog settings</h2>
+      <div class="error-summary" hidden></div>
+      <label class="check"><input type="checkbox" id="backlog-enabled"><span>Run Ready items automatically. Turning this off keeps the plans and order.</span></label>
+      <section class="form-section" aria-labelledby="backlog-order-h">
+        <div class="form-section-head">
+          <h3 id="backlog-order-h">What runs first</h3>
+          <p class="muted small form-section-about">Next comes before the chosen order. Blocked items still wait.</p>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="backlog-order">Order</label>
+            <select id="backlog-order">
+              <option value="priority">Priority</option>
+              <option value="severity">Severity</option>
+              <option value="kind">Kind</option>
+              <option value="age">Oldest first</option>
+              <option value="manual">By hand</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="backlog-first">Next (optional)</label>
+            <input type="text" id="backlog-first" spellcheck="false" autocomplete="off" aria-describedby="backlog-first-hint">
+            <span class="muted small" id="backlog-first-hint">Issue numbers in order, such as 7, 8.</span>
+          </div>
+          <div class="field form-grid-full" id="backlog-manual-field" hidden>
+            <label for="backlog-manual">Order by hand</label>
+            <input type="text" id="backlog-manual" spellcheck="false" autocomplete="off" aria-describedby="backlog-manual-hint">
+            <span class="muted small" id="backlog-manual-hint">Separate issue numbers with commas. Unlisted items follow, oldest first.</span>
+          </div>
+        </div>
+      </section>
+      <section class="form-section" aria-labelledby="backlog-sets-h">
+        <div class="form-section-head"><h3 id="backlog-sets-h">Sets and starts</h3></div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="backlog-size">Items per set (1 to 10)</label>
+            <input type="number" id="backlog-size" min="1" max="10" required>
+          </div>
+          <div class="field">
+            <label for="backlog-gap">Gap between starts (seconds)</label>
+            <input type="number" id="backlog-gap" min="0" required>
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="backlog-release"><span>Wait for the whole set and its release before starting the next set</span></label>
+      </section>
+      <section class="form-section" aria-labelledby="backlog-drafting-h">
+        <div class="form-section-head"><h3 id="backlog-drafting-h">Items without an approved plan</h3></div>
+        <div class="field">
+          <label for="backlog-grace">Time for a person to plan (seconds)</label>
+          <input type="number" id="backlog-grace" min="0" required aria-describedby="backlog-grace-hint">
+          <span class="muted small" id="backlog-grace-hint">The default is 2,700 seconds (45 minutes).</span>
+        </div>
+        <label class="check"><input type="checkbox" id="backlog-draft"><span>Let Proofkin draft after that time. Otherwise wait for a person indefinitely.</span></label>
+      </section>
+      <div class="form-footer">
+        <p class="form-error" id="backlog-settings-error" role="alert"></p>
+        <p class="form-footer-note" id="backlog-settings-note" role="status"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="backlog-settings-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="backlog-save" data-icon="save">Save settings</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="backlog-item-dialog" class="wide" aria-labelledby="backlog-item-h" data-discard="your item changes">
+  <template>
+    <div class="backlog-body">
+      <h2 id="backlog-item-h">Plan and blockers</h2>
+      <form method="dialog" id="backlog-blocker-form" class="form-section" novalidate>
+        <div class="form-section-head">
+          <h3>Blocked by</h3>
+          <p class="muted small form-section-about">The item waits until these issues close on GitHub.</p>
+        </div>
+        <p class="small" id="backlog-blockers" role="status"></p>
+        <div class="field">
+          <label for="backlog-blocker">Blocking issue</label>
+          <input type="text" id="backlog-blocker" spellcheck="false" autocomplete="off" aria-describedby="backlog-blocker-hint">
+          <span class="muted small" id="backlog-blocker-hint">Enter an issue such as #8 or owner/repo#8 to add or remove it on GitHub.</span>
+        </div>
+        <p class="form-error" role="alert" id="backlog-blocker-error"></p>
+        <div class="dialog-actions">
+          <button type="submit" class="btn small" id="backlog-add" data-icon="add">Add blocker</button>
+          <button type="submit" class="btn small" id="backlog-remove" data-icon="trash">Remove blocker</button>
+        </div>
+      </form>
+      <form method="dialog" id="backlog-plan-form" novalidate>
+        <div class="field">
+          <label for="backlog-plan">Ready plan</label>
+          <textarea id="backlog-plan" rows="10" spellcheck="false" aria-describedby="backlog-plan-hint"></textarea>
+          <span class="muted small" id="backlog-plan-hint">Saving checks the text and clears approval. Review it before approving it to run as written.</span>
+        </div>
+        <p class="small" id="backlog-plan-status" role="status"></p>
+        <ul id="backlog-findings" class="small"></ul>
+        <div class="form-footer">
+          <p class="form-error" role="alert" id="backlog-plan-error"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn" id="backlog-item-cancel">Cancel</button>
+            <button type="button" class="btn" id="backlog-plan-retry" data-icon="refresh" hidden>Retry</button>
+            <button type="submit" class="btn primary" id="backlog-plan-save" data-icon="save">Save and check</button>
+            <button type="button" class="btn primary" id="backlog-approve" hidden>Approve plan</button>
+          </div>
+        </div>
+      </form>
     </div>
   </template>
   </dialog>

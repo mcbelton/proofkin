@@ -208,7 +208,12 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
         .iter()
         .filter(|card| card["hold"].is_string())
         .count();
-    let waiting = waiting + approvals.len() + holds;
+    let backlog = s.backlog_needs_you.lock().unwrap();
+    let waiting = waiting + approvals.len() + holds + backlog.len();
+    if !backlog.is_empty() {
+        v["backlog_needs_you"] = json!(*backlog);
+    }
+    drop(backlog);
     v["releases"] = json!(releases);
     let now = s.clock.secs();
     v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
@@ -380,6 +385,41 @@ mod tests {
         .await
         .unwrap();
         (agent, server, profile)
+    }
+
+    #[tokio::test]
+    async fn a_refused_backlog_draft_returns_in_needs_you_when_the_boss_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let failed = crate::backlog::scheduler::tests::paused_with_failures(&profile).await;
+        let (agent, server, _) = serve(root.path()).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server.shared.backlog_needs_you.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let fields = snapshot(&server.shared).unwrap().fields;
+        assert_eq!(fields["counts"]["needs_you"], 2);
+        let items = &fields["backlog_needs_you"];
+        assert_eq!(items[0]["repository"], "github.com/example/app");
+        assert_eq!(items[0]["number"], 1);
+        assert!(items[0]["run"].is_null());
+        assert!(
+            items[0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("will end unverified")
+        );
+        assert_eq!(
+            items[1],
+            json!({"repository":"github.com/example/app","number":2,
+                "why":"failed: step work failed","run":failed})
+        );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
     }
 
     /// `GET /api/state` sends only what the page needs as it starts (#3182): the feed's newest

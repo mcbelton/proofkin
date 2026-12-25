@@ -3,9 +3,10 @@
 **Settings › GitHub and the tracker › Tracker › Board items** lists the open issues of the
 profile's tracker by their status on the board, so you can plan from it: take the items in
 order, and start a plan on each with **Plan it** or **Draft with a model…**. This page covers
-what each row shows, the order of the rows, the filter, **Close…**, **Suggest next**, and the
-API behind them (#2812). How an item's sub-issues and needs are read, and what **Plan it**
-makes of them, are in [The lifecycle](lifecycle.md).
+what each row shows, the order of the rows, the filter, **Close…**, **Suggest next**, the
+[backlog run](#the-backlog-run-3616) (#3616), and the API behind them (#2812). How an item's
+sub-issues and needs are read, and what **Plan it** makes of them, are in
+[The lifecycle](lifecycle.md).
 
 ## Labels on every row
 
@@ -120,10 +121,244 @@ model…**, which opens the draft dialog filled in with that item and target, fo
 and change before anything is sent. What the model wrote came from issue texts that anyone may
 have written, so it is untrusted: the dialog shows it as plain text and never acts on it.
 
+## The backlog run (#3616)
+
+A **backlog run** works through a repository's Ready items on its own, so nobody has to keep
+a script of their own that starts them. It takes the items in an order, starts them in
+**sets**, holds each one back until the issues it builds on have closed, starts it from a plan
+drafted and approved ahead, follows it to its end, and flags the ones that fail so the next
+can start. It is **off** by default. Each GitHub host and repository has its own backlog run,
+with its own settings, set and plans, kept in the profile's `backlogs.json`; the web UI, the
+CLI and the API share them. The **owner's boss must be running with the web UI** to draft,
+start and follow plans automatically. You don't have to keep a browser open. With the boss
+stopped, the CLI can still change settings, prepare plans and read status.
+
+### Turn it on, pause and resume it
+
+- **Web UI:** in **Board items**, **Backlog…** opens the repository's **Backlog run** dialog. **Backlog
+  settings…** turns it on or off and changes its settings. **Pause** and **Resume** stop or
+  continue new starts, and **Refresh** reads the set, next items and waits again; the countdowns
+  don't ask GitHub again. **Plan and blockers…** next to an item adds or removes its GitHub
+  blockers (after confirmation) and saves, checks and approves its plan.
+- **CLI:** `proofkin tracker backlog on`, `off`, `pause` and `resume`
+  ([below](#proofkin-tracker-backlog)).
+- **API:** `PUT /api/tracker/backlog` ([below](#apitrackerbacklog)).
+
+Turning it on changes only the settings you give; the others keep their values. **Pause**
+stops new starts. The current set keeps running and is followed to its end, and nothing is
+cleared. **Resume** lets new items start again. Turning it off keeps its plans, order and
+history, and starts nothing.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| Order | the [order of the rows](#the-order-of-the-rows) (`priority`) | `priority`, `severity`, `kind`, `age` (the oldest first) or `manual`, a list you keep by hand. |
+| Next | empty | Issue numbers to start first, in this order, whatever the order says. |
+| Set size (N) | **5** | How many items run at once, from **1 to 10**. |
+| Gap | 60 seconds | Minimum wait between starts, including across sets. The boss checks about every 10 seconds and starts at most one plan per check. |
+| Wait for the release | off | Start no new set until the last set has ended and its release is deployed ([Sets](#sets-and-the-wait-for-the-release)). |
+| Grace period | **45 minutes**, per repository | How long an item without an approved plan waits for a person to plan it ([Ready plans](#ready-plans-and-their-approval)). |
+| Drafting | on | Whether Proofkin drafts a plan once the grace period ends. |
+
+### Status
+
+Status shows what the run is doing, in the web UI, with `proofkin tracker backlog status`, and
+with `GET /api/tracker/backlog`:
+
+- whether it is on, paused or off;
+- the **current set**: issue numbers and whether the set is waiting for a release;
+- the **next items**, in the order they will start, each with what happens to it: *start* (its
+  approved plan runs as saved) or *draft* (the grace period is over and a plan is drafted);
+- the items that **wait, and why**: each says its reason in words, as [below](#why-an-item-waits).
+
+Reading status checks GitHub and the boss's records and can start an item's grace period.
+It never asks a model or starts a plan. When there is nothing to show, the CLI prints
+`No backlog items to show.`
+
+### The order and the next list
+
+Only the repository's Ready items count, by the same rules as **Suggest next** (without a
+board, its open issues). Ties, and items missing from a `manual` list, go oldest first. The
+**next list** moves the issues you name to the front, in your order and each once, but never
+past a prerequisite: an item in it still waits for its blockers, and the items after it start
+meanwhile.
+
+### Sets and the wait for the release
+
+The run starts up to N items at once, a **set**, **one new item per gap** (a minute by
+default). N is 5 unless you choose from 1 to 10. An item that finishes, even by failing, frees
+its place for the next in the order.
+
+With **wait for the release** on, a place isn't freed that way. Finished items keep their
+places until the whole set has ended, and the next set starts only once the
+[release flow](releases.md) (#3615) has deployed a release for that set. This setting doesn't
+enable releases. With automatic releases on and **After a set** selected, a finished set
+can trigger a release if at least one pull request has merged since the last release. Other
+triggers keep their own conditions. If there's nothing to release, or releases are off or
+unavailable (including for `mcbelton/proofkin`), turn off the wait to let the next set start.
+With the wait off, the run keeps its places full and doesn't look at releases.
+
+### Prerequisites: blocked by
+
+An item waits while any issue it is **blocked by** on GitHub is open. These are GitHub's own
+*blocked by* relationships, the ones **Suggest next** already reads, so the two agree. A line
+such as `Needs #N` in an issue's body is not a relationship. Set them from the Board or with
+`proofkin tracker backlog blocked-by 7 8`, which adds the relationship on GitHub; `--remove`
+takes it away. A blocker can be in another repository (`owner/repo#8`).
+
+#### Why an item waits
+
+Status gives each waiting item one reason:
+
+| Reason | Says, for example | Ends when |
+| --- | --- | --- |
+| `blocked_by` | *Waiting for #8, #9* (with the repository, if it isn't this one) | every blocker is closed. |
+| `person` | *Waiting for a person to plan* | a plan is saved, or the grace period ends with drafting on. |
+| `approval` | *Waiting for approval of the saved plan* | a person approves the checked text. |
+| `drafting` | *Drafting a plan now* | the drafter answers or a person saves a plan. |
+| `draft_refused` | *Draft refused: …* with the reason | a person saves a replacement, which needs approval. |
+| `set` | *Waiting for a place in the set* | a place opens for planning or starting. |
+| `combined` | *Combined plan needs 3 places in the set* | enough places are free together; increase the set size or split a plan that's too large. |
+| `release` | *Waiting for the release of the last set* | the release is deployed. |
+| `gap` | *Next start in 40 s* | the gap passes. |
+| `paused`, `off` | *Paused*, *Off* | you resume or turn it on. |
+
+An item whose prerequisites are open starts nothing and doesn't use a place in the set.
+If a plan names other open issues on this repository's board, their blockers also hold the
+combined plan, even if those issues aren't Ready on their own.
+
+### Ready plans and their approval
+
+A **ready plan** is a plan drafted ahead and kept with its item, so it can be read and changed
+long before the item starts. Save one from the item's row, with
+`proofkin tracker backlog plan 7 ready.plan`, or with the API. Proofkin runs the
+[plan check](plan-conventions.md#how-the-plan-check-warns) on it as it saves it, and keeps its
+text, the check's findings and whether it is approved.
+
+- **Approve** is a separate action, and approves exactly the text you reviewed
+  (`proofkin tracker backlog approve 7 ready.plan`). A plan the check refuses, or one with a
+  claim that **will end unverified**, can't be approved.
+- **Saving an edit clears the approval.** Read the findings and approve the new text.
+  Approving text other than the saved text is refused, so a plan changed after you read it
+  isn't approved by mistake.
+- When the item starts, it uses its approved plan **as saved**. Nothing rewrites it.
+
+### The grace period and drafting
+
+An item with no saved plan waits for a person to plan it. The **grace period** is **45
+minutes** by default and is set **per repository**. Once the gap has passed, the boss starts
+the clock for as many eligible items in order as there are places free. A restart doesn't
+reset it. A saved plan waits for approval, even past the deadline; automatic drafting won't
+replace your edit. Other approved plans can start while you plan or review.
+
+When it is over, and **drafting** is on, Proofkin drafts a plan for the item, as **Draft with
+a model…** does, and runs the plan check on it. The item starts only from a draft that
+passes. **A draft whose check says a claim will end unverified is refused:** it is kept with
+the check's reason for you to read, never started, and shown in **Needs you**. The run is not
+asked to draft it again at each look, and goes on with the next item. Edit and approve a plan
+to start it.
+
+With drafting **off**, an item without an approved plan waits for a person for as long as it
+takes. The run starts nothing by itself from it and goes on with the others.
+
+### Following an item to its end
+
+Each item is followed until it has ended, not just until it started:
+
+- a plan **resumed** after a stop is the same item: the run follows the resumed run;
+- a plan someone **starts outside the run** for the same issue counts as that item, and the run
+  doesn't start a second one;
+- a **combined plan** that folds several items in is followed for every item it names, and
+  each takes its place in the set until it ends.
+
+An item has ended when its plan has passed or failed. Its result is kept, and a passed item
+frees its place (or waits for the set's release).
+
+### Failed items: Needs you
+
+**Needs you** shows why an item failed or a draft was refused. Select it to open the failed
+run or, for a refused draft, the item's plan and blockers. The CLI also lists these items
+in `status`. A failed item frees its place like any other finished item, subject to the
+release wait. It isn't started again automatically. Resume the failed run or start a new
+plan for the issue to have the backlog follow it and clear the old failure.
+
+### After a restart
+
+The run survives a restart of the boss. The settings, the current set, the start times, the
+grace periods already running, the ready plans and their approvals, the refused drafts and each
+item's result are saved. A start is saved **before** its plan runs, so a restart neither starts
+an item twice nor forgets that it started. The run then follows its plans from where they
+were, and a pause stays a pause. An interrupted draft or a reserved start with no run record
+is flagged for a person rather than tried again.
+
 ## API
 
 The tracker calls answer request errors as JSON `{"error": "…"}` with an error status.
 An error **during a background refresh** is part of the next successful read instead.
+
+### `proofkin tracker backlog`
+
+The CLI for the [backlog run](#the-backlog-run-3616). These act on the linked tracker; add
+`--repo owner/repo` to any command to select another repository on the profile's GitHub host.
+
+```text
+proofkin tracker backlog on --order priority --next 7,8 --set-size 5 --gap-secs 60 --wait-for-release on --grace-secs 2700 --auto-draft on --profile boss
+proofkin tracker backlog status --profile boss
+proofkin tracker backlog pause --profile boss
+proofkin tracker backlog resume --profile boss
+proofkin tracker backlog off --profile boss
+```
+
+`on` changes only the settings you give. `--order` takes `priority`, `severity`, `kind`, `age`
+or `manual`: `--order manual --manual 9,8,7` puts #9 first unless the next list says
+otherwise. `--next none` or `--manual none` clears a list.
+
+```text
+proofkin tracker backlog blocked-by 7 8 --profile boss
+proofkin tracker backlog blocked-by 7 8 --remove --profile boss
+proofkin tracker backlog plan 7 ready.plan --profile boss
+proofkin tracker backlog plan 7 --profile boss
+proofkin tracker backlog approve 7 ready.plan --profile boss
+```
+
+The first command makes #7 wait for #8; the second removes that prerequisite. A blocker can
+also be `owner/repo#8`. `plan` with a file checks and saves it, even with findings to correct,
+and clears approval. Without a file it shows the saved text, its approval and its findings.
+`approve` needs the exact file you reviewed. When the web UI is running, the CLI asks it for
+status and plan checks, so they include live plans and peers; otherwise it reads GitHub
+directly.
+
+### `/api/tracker/backlog`
+
+All backlog routes default to the linked tracker; add `?repo=acme%2Fapp` to select `acme/app`.
+The routes with an item use its issue number as `{number}`.
+
+- `GET /api/tracker/backlog` returns `repo`, `settings`, `current` (issue numbers),
+  `awaiting_release`, `needs_you` (issue numbers mapped to reasons), `next` (number, title
+  and `action`: `start` or `draft`) and `waiting`
+  (number, title and `reason`). The reasons are `off`, `paused`, `blocked_by` (with
+  `issues`), `person` (with `until_unix`, null if drafting is off), `approval`, `drafting`,
+  `draft_refused` (with `why`), `set`, `combined` (with `items`), `release` and `gap` (with
+  `until_unix`). Deadlines are Unix seconds.
+- `PUT /api/tracker/backlog` changes only the settings sent and returns `repo` and
+  `settings`. `{"paused":true}` pauses, `{"paused":false}` resumes and `{"enabled":false}`
+  turns it off. To turn it on:
+
+  ```json
+  {
+    "enabled": true, "order": "manual", "manual": [9, 8, 7], "next": [7],
+    "set_size": 5, "gap_secs": 60, "wait_for_release": true,
+    "grace_secs": 2700, "auto_draft": true
+  }
+  ```
+
+- `PUT /api/tracker/backlog/{number}/blocked-by` with `{"blocker":8,"blocked":true}` makes the
+  item wait for #8; `false` removes it. For another repository, send
+  `"blocker":{"repo":"acme/lib","number":8}`.
+- `GET /api/tracker/backlog/{number}/plan` returns `repo`, `number` and `plan` (null, or an
+  object with `text`, the `check` findings and `approved`). `PUT` to it with `{"text":"…"}`
+  checks and saves that text, clears approval and returns the same shape.
+- `POST /api/tracker/backlog/{number}/plan/approve` with `{"text":"…"}` approves the saved text
+  only when it is the text sent back, and returns the plan in the same shape.
 
 ### `POST /api/tracker/suggest`
 

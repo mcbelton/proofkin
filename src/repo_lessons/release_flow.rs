@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::Store;
 use super::release_auto::{Settings, Trigger};
 use crate::Profile;
+use crate::backlog::scheduler;
 use crate::check_history::now_ms;
 use crate::github::{Repo, RepoStore};
 use crate::plan::{Plan, ReleaseBump, Target};
@@ -47,6 +48,8 @@ pub(crate) enum Stage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct State {
     pub stage: Stage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backlog_set: Vec<u64>,
     pub entered_ms: u64,
     pub version: Option<String>,
     pub branch: Option<String>,
@@ -210,6 +213,7 @@ impl State {
         let now = now_ms();
         Self {
             stage: Stage::Trigger,
+            backlog_set: Vec::new(),
             entered_ms: now,
             version: None,
             branch: None,
@@ -300,7 +304,9 @@ impl State {
         let met = match trigger {
             Trigger::After(n) => count >= n.get() as usize,
             Trigger::Urgent => signals.urgent,
-            Trigger::AfterSet => signals.completed_set,
+            Trigger::AfterSet => {
+                signals.completed_set || (!self.backlog_set.is_empty() && count > 0)
+            }
             Trigger::Schedule(_) => {
                 self.scheduled_from_ms = now;
                 count > 0
@@ -489,7 +495,15 @@ pub(crate) async fn tick(
         Ok(())
     };
     let result = match state.stage {
-        Stage::Trigger | Stage::Deployed => state.trigger(github, repo, &settings.trigger).await,
+        Stage::Trigger | Stage::Deployed => {
+            if state.stage == Stage::Deployed {
+                // Replay the acknowledgement if the boss stopped between the two saves.
+                scheduler::deployed(profile, repo, &state.backlog_set)?;
+            } else {
+                state.backlog_set = scheduler::pending_set(profile, repo)?;
+            }
+            state.trigger(github, repo, &settings.trigger).await
+        }
         Stage::Bump if state.plan.is_none() => {
             if state.drafting {
                 if state.hold.is_some() {
@@ -547,6 +561,9 @@ pub(crate) async fn tick(
     }
     if before.as_ref() != Some(&state) {
         save(profile, repo, &settings, &before, &state)?;
+        if state.stage == Stage::Deployed {
+            scheduler::deployed(profile, repo, &state.backlog_set)?;
+        }
     }
     Ok(())
 }

@@ -45,6 +45,7 @@ use crate::trust::{
 use crate::workiq::notice::Notifier;
 
 mod attach;
+mod backlog;
 mod bundle;
 mod cached;
 mod caching;
@@ -188,10 +189,11 @@ use repo_links::{
     repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
-    approvals_in_running_ui, check_health, check_schedule_plan, deps_take_in_running_ui,
-    freeze_merges_in_running_ui, hold_pull_in_running_ui, idea_in_running_ui,
-    merge_pull_in_running_ui, move_step_in_running_ui, pause_plan_in_running_ui,
-    repo_connect_member_in_running_ui, retry_pull_in_running_ui, running_link, schedule_listing,
+    approvals_in_running_ui, backlog_plan_in_running_ui, backlog_status_in_running_ui,
+    check_health, check_schedule_plan, deps_take_in_running_ui, freeze_merges_in_running_ui,
+    hold_pull_in_running_ui, idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
+    pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
+    running_link, schedule_listing,
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
@@ -253,6 +255,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/56-repo-accounts.js"),
     include_str!("../ui/app/60-workiq.js"),
+    include_str!("../ui/app/61-backlog.js"),
     include_str!("../ui/app/62-images.js"),
     include_str!("../ui/app/63-attach.js"),
     include_str!("../ui/app/65-composer.js"),
@@ -949,6 +952,7 @@ struct Shared {
     /// [`crate::runs::index::RunIndex`]).
     runs_index: Arc<crate::runs::index::RunIndex>,
     release_cards: Mutex<Vec<Value>>,
+    backlog_needs_you: Mutex<Vec<backlog::Attention>>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -2232,6 +2236,7 @@ async fn start_inner(
         suggestions: Default::default(),
         repo_accounts,
         release_cards: Mutex::default(),
+        backlog_needs_you: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
     });
     let history = shared.agent.upgrade_activity();
@@ -2276,6 +2281,7 @@ async fn start_inner(
     // The open P0 issues of the linked repositories, and the priority labels of the issues of
     // the plans that wait or run (#1879).
     fix_main::start(&shared);
+    backlog::start(&shared);
     release_flow::start(&shared);
     // The plans the owner's Inbox handlers propose are drafted and started here.
     inbox::serve_plans(&shared);
@@ -3070,6 +3076,22 @@ async fn start_inner(
         )
         .route("/api/tracker/items", get(tracker_items))
         .route("/api/tracker/items/tree", get(tracker_item_tree))
+        .route(
+            "/api/tracker/backlog",
+            get(backlog::status).put(backlog::change),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/blocked-by",
+            put(backlog::blocked_by),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/plan",
+            get(backlog::plan).put(backlog::save_plan),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/plan/approve",
+            post(backlog::approve),
+        )
         .route("/api/tracker/repo", get(tracker_repo))
         .route("/api/tracker/issues/{number}", get(tracker_issue))
         .route(

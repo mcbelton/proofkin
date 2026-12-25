@@ -18521,6 +18521,296 @@ async fn open_sign_out_and_file_removal_revoke_live_ui_sessions() {
 }
 
 #[tokio::test]
+async fn backlog_routes_keep_repository_settings_and_report_github_blockers_to_the_cli() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog";
+    let set = |body| call("PUT", path, body);
+    let status = || call("GET", path, Value::Null);
+    let first = set(json!({"enabled": true})).await.json();
+    assert_eq!(first["settings"]["set_size"], 5);
+    assert_eq!(first["settings"]["gap_secs"], 60);
+    assert_eq!(first["settings"]["wait_for_release"], false);
+    assert_eq!(first["settings"]["grace_secs"], 2700);
+    assert_eq!(first["settings"]["auto_draft"], true);
+    for bad in [
+        json!({"set_size": 0}),
+        json!({"set_size": 11}),
+        json!({"next": [0]}),
+        json!({"order": "unknown"}),
+    ] {
+        let refused = set(bad).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.json()["error"].is_string());
+    }
+    let changed = set(json!({
+        "order": "manual", "manual": [7, 8], "next": [8], "set_size": 1,
+        "gap_secs": 15, "grace_secs": 0, "wait_for_release": true, "auto_draft": false
+    }))
+    .await
+    .json();
+    assert_eq!(changed["settings"]["enabled"], true);
+    let other = call("GET", "/api/tracker/backlog?repo=acme%2Fother", Value::Null)
+        .await
+        .json();
+    assert_eq!(other["settings"]["enabled"], false);
+    let waiting = status().await.json();
+    assert_eq!(waiting["current"], json!([]));
+    assert_eq!(waiting["waiting"][0]["number"], 8);
+    assert_eq!(waiting["waiting"][0]["reason"], "person");
+    assert_eq!(waiting["waiting"][0]["until_unix"], Value::Null);
+    assert_eq!(waiting["waiting"][1]["reason"], "set");
+    assert_eq!(set(json!({"paused": true})).await.status, 200);
+    assert_eq!(status().await.json()["waiting"][0]["reason"], "paused");
+    let resumed = set(json!({"paused": false, "auto_draft": true, "grace_secs": 2700}))
+        .await
+        .json();
+    assert_eq!(resumed["settings"]["next"], json!([8]));
+    let block = |blocked: bool| {
+        call(
+            "PUT",
+            "/api/tracker/backlog/8/blocked-by",
+            json!({
+                "blocker": {"repo": "acme/lib", "number": 8}, "blocked": blocked,
+            }),
+        )
+    };
+    assert_eq!(block(true).await.status, 200);
+    let blocked = status().await.json();
+    assert_eq!(blocked["waiting"][0]["reason"], "blocked_by");
+    assert_eq!(blocked["waiting"][0]["issues"][0]["repo"], "acme/lib");
+    assert_eq!(blocked["waiting"][1]["number"], 7);
+    assert_eq!(blocked["waiting"][1]["reason"], "person");
+    let cli = fixture.tracker(&["backlog", "status"]).await;
+    assert!(
+        cli.contains("blocked by acme/lib#8") && cli.contains("waiting for a plan until"),
+        "{cli}"
+    );
+    assert_eq!(block(false).await.status, 200);
+    let free = status().await.json();
+    assert_eq!(free["waiting"][0]["number"], 8);
+    assert_eq!(free["waiting"][0]["reason"], "person");
+    assert_eq!(set(json!({"enabled": false})).await.status, 200);
+    assert_eq!(status().await.json()["waiting"][0]["reason"], "off");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_plan_routes_check_edits_and_only_approve_the_reviewed_text() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog/7/plan?repo=acme%2Fbacklog";
+    let approve = |text: &str| {
+        call(
+            "POST",
+            "/api/tracker/backlog/7/plan/approve?repo=acme%2Fbacklog",
+            json!({"text": text}),
+        )
+    };
+    let save = |text: &str| call("PUT", path, json!({"text": text}));
+    assert_eq!(
+        call("GET", path, Value::Null).await.json()["plan"],
+        Value::Null
+    );
+    let valid = "track: off\r\nretro: off\r\nreview approve @me Read the brief  \r\n";
+    let unverified = "claim: C-1 x\nreview approve @me Read the brief";
+    let bad = call(
+        "PUT",
+        path,
+        json!({"text": unverified, "approved": true, "check": []}),
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    let saved = save(unverified).await.json();
+    assert_eq!(saved["plan"]["approved"], false);
+    assert!(
+        saved["plan"]["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unproven-claim")
+    );
+    let refused = approve(unverified).await;
+    assert_eq!(refused.status, 400);
+    assert!(
+        refused.body.contains("will end unverified"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(save(valid).await.json()["plan"]["text"], valid);
+    let approved = approve(valid).await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.json()["plan"]["approved"], true);
+    fixture
+        .tracker(&["backlog", "on", "--repo", "acme/backlog"])
+        .await;
+    let going = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(plan) =
+                proofkin::ui::plans_going(&fixture.profile.runs_in_progress_dir()).pop()
+            {
+                return plan;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the backlog started the local approval step");
+    assert_eq!(going.text, valid);
+    let status = call(
+        "GET",
+        "/api/tracker/backlog?repo=acme%2Fbacklog",
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(status["current"], json!([7]));
+    let edit = "review approve @me Read the revised brief";
+    std::fs::write(fixture.home.path().join("edit.plan"), edit).unwrap();
+    fixture
+        .tracker(&[
+            "backlog",
+            "plan",
+            "7",
+            "edit.plan",
+            "--repo",
+            "acme/backlog",
+        ])
+        .await;
+    let kept = call("GET", path, Value::Null).await.json();
+    assert_eq!(kept["plan"]["approved"], false);
+    assert_eq!(kept["plan"]["text"], edit);
+    let stale = approve(valid).await;
+    assert_eq!(stale.status, 400);
+    assert!(stale.body.contains("plan changed"));
+    let broken = "not a valid step";
+    let checked = save(broken).await.json();
+    assert_eq!(checked["plan"]["check"][0]["error"], true);
+    assert_eq!(approve(broken).await.status, 400);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_cli_controls_and_checks_plans_without_a_running_ui_and_reports_empty_status() {
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let empty = fixture
+        .tracker(&["backlog", "status", "--repo", "acme/empty"])
+        .await;
+    assert!(
+        empty.lines().any(|s| s == "No backlog items to show."),
+        "{empty}"
+    );
+    let bad = fixture
+        .command(&[
+            "tracker",
+            "backlog",
+            "on",
+            "--set-size",
+            "11",
+            "--profile",
+            "boss",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("between 1 and 10"));
+    fixture
+        .tracker(&[
+            "backlog",
+            "on",
+            "--order",
+            "manual",
+            "--manual",
+            "8,7",
+            "--next",
+            "7",
+            "--set-size",
+            "10",
+            "--gap-secs",
+            "20",
+            "--grace-secs",
+            "0",
+            "--wait-for-release",
+            "on",
+            "--auto-draft",
+            "off",
+        ])
+        .await;
+    fixture.tracker(&["backlog", "pause"]).await;
+    let paused = fixture.tracker(&["backlog", "status"]).await;
+    assert!(paused.contains("issue 7: paused"), "{paused}");
+    fixture.tracker(&["backlog", "resume"]).await;
+    fixture.tracker(&["backlog", "blocked-by", "7", "#8"]).await;
+    let blocked = fixture.tracker(&["backlog", "status"]).await;
+    for expected in [
+        "blocked by #8",
+        "automatic drafting off",
+        "set size 10",
+        "gap 20s",
+        "wait for release on",
+        "grace 0s",
+        "Hand order: #8, #7",
+        "Next list: #7",
+    ] {
+        assert!(blocked.contains(expected), "{blocked}");
+    }
+    fixture
+        .tracker(&["backlog", "blocked-by", "7", "8", "--remove"])
+        .await;
+    let file = fixture.home.path().join("ready.plan");
+    let text = "track: #7\nreview approve @me Accept the brief";
+    std::fs::write(&file, text).unwrap();
+    fixture
+        .tracker(&["backlog", "plan", "7", "ready.plan"])
+        .await;
+    fixture
+        .tracker(&["backlog", "approve", "7", "ready.plan"])
+        .await;
+    let shown = fixture.tracker(&["backlog", "plan", "7"]).await;
+    assert!(
+        shown.contains(text) && shown.contains("Approved"),
+        "{shown}"
+    );
+    let ready = fixture.tracker(&["backlog", "status"]).await;
+    assert!(ready.contains("Next: start #7"), "{ready}");
+    std::fs::write(file, "claim: C-1 x\nreview approve @me Accept the brief").unwrap();
+    let edited = fixture
+        .tracker(&["backlog", "plan", "7", "ready.plan"])
+        .await;
+    assert!(
+        edited.contains("Not approved") && edited.contains("will end unverified"),
+        "{edited}"
+    );
+    let refused = fixture
+        .command(&[
+            "tracker",
+            "backlog",
+            "approve",
+            "7",
+            "ready.plan",
+            "--profile",
+            "boss",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("will end unverified"));
+    fixture.tracker(&["backlog", "off"]).await;
+    let off = fixture.tracker(&["backlog", "status"]).await;
+    assert!(off.contains("issue 7: backlog off"), "{off}");
+}
+
+#[tokio::test]
 async fn tasks_tracker_cli_links_reports_and_unlinks_its_own_repository() {
     let fixture = TrackerFixture::new();
     fixture.tracker(&["link", "acme/app"]).await;
@@ -22612,6 +22902,20 @@ fn board_items_cases(section: &str) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn board_backlog_controls_show_waits_change_blockers_and_approve_checked_plans() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_backlog.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the Board backlog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
@@ -46439,6 +46743,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "ui/app/55-github.js",
             "$(\"#pr-proof\").disabled = true;",
             "a checkbox, until the commit's record is checked",
+        ),
+        (
+            "ui/app/61-backlog.js",
+            "for (const field of fields) field.disabled = true;",
+            "backlog settings inputs and select, or the repository input, while a change saves",
         ),
         (
             "ui/docs-reader.js",

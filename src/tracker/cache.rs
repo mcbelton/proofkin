@@ -30,7 +30,7 @@ const SINCE_MARGIN_SECS: i64 = 120;
 /// The mutations after which items read before may be out of date: issues filed, planned
 /// (made, placed under their run's issue and on the board), closed or reopened, and what
 /// the board says of them.
-const CHANGES: [&str; 12] = [
+const CHANGES: [&str; 13] = [
     "createIssue",
     "closeIssue",
     "reopenIssue",
@@ -38,6 +38,7 @@ const CHANGES: [&str; 12] = [
     "updateIssueIssueType",
     "addSubIssue",
     "addBlockedBy",
+    "removeBlockedBy",
     "addLabelsToLabelable",
     "removeLabelsFromLabelable",
     "addAssigneesToAssignable",

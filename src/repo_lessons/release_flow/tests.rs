@@ -530,7 +530,8 @@ async fn protected_repositories_cannot_be_enabled_or_resume_release_writes() {
     assert!(change.save(&p, &repo, &by, "test").is_err());
     assert!(!Settings::read(&p, &repo).unwrap().enabled);
     fake.calls.lock().unwrap().clear();
-    for stage in [Stage::Ready, Stage::Publish, Stage::Deploy] {
+    state.backlog_set = vec![1, 2];
+    for stage in [Stage::Trigger, Stage::Ready, Stage::Publish, Stage::Deploy] {
         state.stage = stage;
         Store::update(&p.dir, &repo, |store| {
             store.release_auto.enabled = true;
@@ -657,6 +658,46 @@ fn ready() -> Fake {
         conclusion: Some("success"),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn a_completed_backlog_set_waits_through_publication_until_the_boss_runs_its_release() {
+    let (_root, profile, repo) = fixture(false);
+    Change {
+        trigger: Some(Trigger::AfterSet),
+        ..Default::default()
+    }
+    .save(
+        &profile,
+        &repo,
+        &By {
+            name: "owner".into(),
+            id: "id".into(),
+        },
+        "test",
+    )
+    .unwrap();
+    let mut fake = Fake {
+        ordinary: true,
+        ..ready()
+    };
+    tick(&profile, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(
+        read(&profile, &repo).unwrap().unwrap().stage,
+        Stage::Trigger
+    );
+    scheduler::tests::finish_set(&profile).await;
+    scheduler::deployed(&profile, &repo, &[4]).unwrap();
+    assert_eq!(scheduler::pending_set(&profile, &repo).unwrap(), [1, 2]);
+    reach(&profile, &repo, &fake, Stage::Publish).await;
+    let profile = profile.reload().unwrap();
+    reach(&profile, &repo, &fake, Stage::Restart).await;
+    assert_eq!(fake.called("PATCH releases/71"), 1);
+    assert_eq!(scheduler::pending_set(&profile, &repo).unwrap(), [1, 2]);
+    fake.running = Some("1.2.4");
+    reach(&profile, &repo, &fake, Stage::Deployed).await;
+    assert!(scheduler::pending_set(&profile, &repo).unwrap().is_empty());
+    scheduler::tests::start_next_set(&profile).await;
 }
 
 #[tokio::test]

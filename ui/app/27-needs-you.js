@@ -111,11 +111,18 @@ function needsYouInbox(inbox, counts = null) {
 /** Everything that waits on the owner, in the order the strip lists it: what it blocks first
  * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
- * ({ kind: "task" | "plan" | "approval" | "inbox" | "release", id }). From `tasks` (state.tasks), `approvals`
+ * ({ kind: "task" | "plan" | "approval" | "inbox" | "release" | "backlog", id }). From `tasks` (state.tasks), `approvals`
  * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null) and `counts` (the agent's
  * count of the Inbox's, state.inboxCounts). */
-function needsYouItems(tasks, approvals, inbox, counts = null, releases = []) {
+function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], backlog = []) {
   const items = [];
+  for (const { repository, number, why, run } of backlog) {
+    items.push({
+      key: `backlog:${repository}#${number}`, rank: 0, what: `Backlog #${number}`,
+      where: repository, why, since_ms: null,
+      go: { kind: "backlog", id: number, repo: repository.slice(repository.indexOf("/") + 1), run },
+    });
+  }
   for (const r of releases) {
     if (!r.hold) continue;
     items.push({
@@ -177,6 +184,11 @@ function needsYouOpenCard(card) {
 /** Goes to what item `go` names ({ kind, id }): its step, task or plan in Tasks, its approval's
  * card, its release, or its request in the Inbox, open, in view and focused. */
 function needsYouGo(go) {
+  if (go.kind === "backlog") {
+    if (go.run) openRun(go.run);
+    else openBacklog(go.repo, go.id);
+    return;
+  }
   if (go.kind === "release") {
     needsYouOpenCard("release-flows");
     const card = [...$("#release-flow-list").children].find((row) => row.dataset.release === go.id);
@@ -314,7 +326,7 @@ function renderNeedsYou() {
   if (!strip || typeof state === "undefined") return;
   renderReleaseFlows(state.releases);
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
-  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases);
+  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases, state.backlogNeedsYou);
   needsYouInboxLine(inbox);
   const now = new Map(items.map((i) => [i.key, { what: i.what, count: i.count ?? 1 }]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
