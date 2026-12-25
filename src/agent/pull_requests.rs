@@ -3402,19 +3402,36 @@ impl Inner {
         };
         if let Some(reason) = blocked {
             let locations: Vec<_> = pending.iter().map(|thread| thread.location()).collect();
-            // A thread someone commented on after a round resolved it (#3363), by its link.
-            let reopened: Vec<_> = pending
+            // A thread someone commented on after a round resolved it (#3363), by its link. The
+            // boss's own ask to redo a decline is no such dispute, and one the rounds' account
+            // resolved says why it is open and what closes it (#3974).
+            let threads: Vec<_> = pending
                 .iter()
                 .filter_map(|thread| thread.reopened())
-                .map(|thread| thread.named())
                 .collect();
-            let reopened = match reopened.as_slice() {
-                [] => String::new(),
-                named => format!(
-                    "; a comment came on {} after a round resolved it",
-                    named.join(", ")
-                ),
+            let named = |which: &dyn Fn(&reviews::Reopened) -> bool| {
+                let named: Vec<_> = threads
+                    .iter()
+                    .filter(|thread| which(thread))
+                    .map(reviews::Reopened::named)
+                    .collect();
+                (!named.is_empty()).then(|| named.join(", "))
             };
+            let mut reopened = String::new();
+            if let Some(named) = named(&|thread| !thread.boss_redo && !thread.own_account) {
+                reopened.push_str(&format!(
+                    "; a comment came on {named} after a round resolved it"
+                ));
+            }
+            if let Some(named) = named(&|thread| thread.boss_redo) {
+                reopened.push_str(&format!("; on {named}, the boss asked for it to be redone"));
+            }
+            if let Some(named) = named(&|thread| thread.own_account) {
+                reopened.push_str(&format!(
+                    "; Proofkin reopened {named}: {}",
+                    reviews::REOPENED_WHY
+                ));
+            }
             let note = format!(
                 "a person to address {} ({reason}{reopened})",
                 conflicts_named(&locations)
