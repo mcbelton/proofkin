@@ -338,76 +338,11 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
             });
         }
     };
-    let squads = s.squads.lock().unwrap().clone();
-    let profile = s.profile_now();
-    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-    let peers = s.agent.peers();
-    // The clones of its folders' repositories first: their plan conventions and skills are
-    // read below, as the repositories have them now (#1576).
-    let clones = plan_clones(s, &profile, &plan, &peers, &squads).await;
-    let skills = profile.skills();
-    let mut problems = crate::plan::preflight(
-        &plan,
-        &peers,
-        &squads,
-        &profile.knowledge(),
-        &skills,
-        &recipients,
-    );
-    let repos = tracker::work_repositories(&profile, &plan, &peers, &squads);
-    problems.extend(tracker::check(&profile, &plan, &repos).await);
-    // The privacy guard's errors: where its run would be tracked against who can read the
-    // repositories it works in, and their hosts (#2197).
-    problems.extend(tracker::guard_problems(&profile, &plan, &peers, &squads).await);
-    problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
-    // Where a project's plan works, and whether its pull requests merge in its order (#1158).
-    if let Ok(Some(project)) = crate::project::of_plan(&profile, &plan) {
-        problems.extend(crate::project::warnings(&project, &plan, &peers, &squads));
-    }
-    // Its waits, and the running plans and open pull requests that touch its files (#1094).
-    problems.extend(
-        wait_problems(s, &profile, &plan)
-            .into_iter()
-            .map(|message| crate::plan::Problem {
-                step: None,
-                claim: None,
-                code: Some("plan_wait"),
-                error: true,
-                info: false,
-                details: Vec::new(),
-                message,
-                fixes: Vec::new(),
-            }),
-    );
-    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
-    // Where it departs from its folders' plan conventions: warnings, each naming the
-    // convention, with the fix that applies them all (#2890), and its overlaps say when the
-    // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
-    // It includes its steps that run the whole suite where the conventions leave it to CI
-    // (#2835), and the pull requests it doesn't open where they ship through them.
-    let mut conventions = crate::plan::conventions::Linked::of(&profile);
-    conventions.unstarted = s.starting.lock().unwrap().clone();
-    problems.extend(conventions.check(
-        text,
-        &peers,
-        &squads,
-        &skills,
-        &|folder| profile.config.plan_checks_in(folder),
-        tracker_repo.as_deref(),
-    ));
-    // Its steps that change a shared doc their repository's branch doesn't have (#2487).
-    if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
-        conventions.read_missing_docs(&store).await;
-    }
-    problems.extend(conventions.missing_doc_notes(&plan, &peers, &squads));
-    let overlaps = plan_overlaps(s, &plan, None, tracker_repo.as_deref()).await;
-    problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
-    // Each clone it reads as it is: once, however many of its steps use it.
-    problems.extend(clones.problems());
-    // Its info notes come at the end, after what it may want to change (#2034).
-    problems.sort_by_key(|p| p.info);
+    let check = PlanCheck::live(s);
+    let problems = check.problems(text, &plan, false).await;
     // Each model step's model, effort and premium requests, and the plan's (#2269).
-    let estimate = crate::plan::estimate(&plan, &peers, &squads, &skills);
+    let estimate =
+        crate::plan::estimate(&plan, &check.peers, &check.squads, &check.profile.skills());
     // The proven factory agents its model steps could act as (#3048).
     let agents = super::plan_agents::picks_of(s, text);
     json!({
@@ -418,6 +353,150 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         "estimate": estimate,
         "agents": agents,
     })
+}
+
+/// The same check for the editor and for saving a schedule, including from the CLI when
+/// only the profile's saved allowlist and squads are available.
+pub(super) struct PlanCheck<'a> {
+    shared: Option<&'a Shared>,
+    profile: Profile,
+    peers: Vec<PeerInfo>,
+    squads: SquadStore,
+    recipients: crate::plan::Recipients,
+}
+
+impl<'a> PlanCheck<'a> {
+    pub(super) fn live(s: &'a Shared) -> Self {
+        let profile = s.profile_now();
+        Self {
+            shared: Some(s),
+            recipients: crate::plan::Recipients::of(&s.agent, &profile),
+            profile,
+            peers: s.agent.peers(),
+            squads: s.squads.lock().unwrap().clone(),
+        }
+    }
+
+    pub(super) fn offline(profile: &Profile) -> Result<Self> {
+        Ok(Self {
+            shared: None,
+            profile: profile.clone(),
+            peers: Vec::new(),
+            squads: SquadStore::load(&profile.squads_path())?,
+            recipients: crate::plan::Recipients::with_trust(profile.trust()?, profile),
+        })
+    }
+
+    pub(super) async fn problems(
+        &self,
+        text: &str,
+        plan: &Plan,
+        scheduling: bool,
+    ) -> Vec<crate::plan::Problem> {
+        let Self {
+            shared,
+            profile,
+            peers,
+            squads,
+            recipients,
+        } = self;
+        // The clones of its folders' repositories first: their plan conventions and skills are
+        // read below, as the repositories have them now (#1576).
+        let clones = match shared {
+            Some(s) => plan_clones(s, profile, plan, peers, squads).await,
+            None => Default::default(),
+        };
+        let skills = profile.skills();
+        let mut problems = crate::plan::preflight_for(
+            plan,
+            peers,
+            squads,
+            &profile.knowledge(),
+            &skills,
+            recipients,
+            scheduling,
+        );
+        let repos = tracker::work_repositories(profile, plan, peers, squads);
+        problems.extend(tracker::check(profile, plan, &repos).await);
+        // The privacy guard's errors: where its run would be tracked against who can read the
+        // repositories it works in, and their hosts (#2197).
+        let mut guarded = tracker::guard_problems(profile, plan, peers, squads).await;
+        if scheduling {
+            warn_of_unknown_repos(&mut guarded, &repos.unknown, |folder| {
+                crate::plan::awaits_offline_peer(plan, folder, peers, squads, recipients)
+            });
+        }
+        problems.extend(guarded);
+        problems.extend(tracker::work_repo_warning(profile, plan, peers, squads));
+        // Where a project's plan works, and whether its pull requests merge in its order (#1158).
+        if let Ok(Some(project)) = crate::project::of_plan(profile, plan) {
+            problems.extend(crate::project::warnings(&project, plan, peers, squads));
+        }
+        // Its waits, and the running plans and open pull requests that touch its files (#1094).
+        problems.extend(
+            wait_problems(*shared, profile, plan)
+                .into_iter()
+                .map(|message| crate::plan::Problem {
+                    step: None,
+                    claim: None,
+                    code: Some("plan_wait"),
+                    error: true,
+                    info: false,
+                    details: Vec::new(),
+                    message,
+                    fixes: Vec::new(),
+                }),
+        );
+        let tracker_repo = tracker::plans_repository(profile, plan).ok().flatten();
+        // Where it departs from its folders' plan conventions: warnings, each naming the
+        // convention, with the fix that applies them all (#2890), and its overlaps say when the
+        // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
+        // It includes its steps that run the whole suite where the conventions leave it to CI
+        // (#2835), and the pull requests it doesn't open where they ship through them.
+        let mut conventions = crate::plan::conventions::Linked::of(profile);
+        if let Some(s) = shared {
+            conventions.unstarted = s.starting.lock().unwrap().clone();
+        }
+        problems.extend(conventions.check(
+            text,
+            peers,
+            squads,
+            &skills,
+            &|folder| profile.config.plan_checks_in(folder),
+            tracker_repo.as_deref(),
+        ));
+        // Its steps that change a shared doc their repository's branch doesn't have (#2487).
+        if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
+            conventions.read_missing_docs(&store).await;
+        }
+        problems.extend(conventions.missing_doc_notes(plan, peers, squads));
+        if let Some(s) = shared {
+            let overlaps = plan_overlaps(s, plan, None, tracker_repo.as_deref()).await;
+            problems.extend(conventions.overlap_problems(plan, peers, squads, &overlaps));
+        }
+        // Each clone it reads as it is: once, however many of its steps use it.
+        problems.extend(clones.problems());
+        // Its info notes come at the end, after what it may want to change (#2034).
+        problems.sort_by_key(|p| p.info);
+        problems
+    }
+}
+
+/// Makes the privacy guard's error about the `unknown` repositories of a scheduled plan's folders
+/// a warning when an offline peer may tell each of them once it connects (`awaits`). The guard
+/// checks each run again before it tracks it. Its other errors stay.
+fn warn_of_unknown_repos(
+    problems: &mut [crate::plan::Problem],
+    unknown: &[String],
+    awaits: impl Fn(&str) -> bool,
+) {
+    if unknown.iter().all(|folder| awaits(folder)) {
+        for problem in problems {
+            if problem.code == Some(tracker::REPO_UNKNOWN) {
+                problem.error = false;
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -681,7 +760,56 @@ pub(super) async fn improve_plan(
 mod tests {
     use serde_json::json;
 
-    use super::{replaces_as_sent, run_counts};
+    use super::{replaces_as_sent, run_counts, warn_of_unknown_repos};
+
+    /// A schedule waits for the offline peer that can tell its folder's repository, but not when
+    /// no such peer is on the allowlist, nor past the guard's refusals.
+    #[test]
+    fn a_schedule_only_warns_of_a_repository_its_offline_peer_can_tell() {
+        use crate::plan::{Plan, Problem, Recipients, SquadStore, awaits_offline_peer};
+        use crate::trust::TrustStore;
+
+        let mut trust = TrustStore::default();
+        let away = json!({ "name": "away", "id": iroh::SecretKey::generate().public() });
+        trust.peers.push(serde_json::from_value(away).unwrap());
+        let recipients = Recipients::new(trust, Vec::new());
+        let mut squads = SquadStore::default();
+        squads.set("night", vec!["away".into()]).unwrap();
+        squads.set("gone", vec!["stranger".into()]).unwrap();
+        let errors = |text: &str| -> Vec<&'static str> {
+            let plan = Plan::parse(text).unwrap();
+            let mut problems = ["tracker_repo_unknown", "tracker_readers"].map(|code| Problem {
+                step: None,
+                claim: None,
+                code: Some(code),
+                error: true,
+                info: false,
+                details: Vec::new(),
+                message: String::new(),
+                fixes: Vec::new(),
+            });
+            let unknown: Vec<String> = plan.steps.iter().filter_map(|s| s.share.clone()).collect();
+            warn_of_unknown_repos(&mut problems, &unknown, |folder| {
+                awaits_offline_peer(&plan, folder, &[], &squads, &recipients)
+            });
+            let errors = problems.into_iter().filter(|p| p.error);
+            errors.filter_map(|p| p.code).collect()
+        };
+        for text in ["do @away:app Work", "do #night:app Work"] {
+            assert_eq!(errors(text), ["tracker_readers"], "{text}");
+        }
+        for text in [
+            "do @stranger:app Work",
+            "do #gone:app Work",
+            "do @away:app Work\nmore @stranger:docs Work",
+        ] {
+            assert_eq!(
+                errors(text),
+                ["tracker_repo_unknown", "tracker_readers"],
+                "{text}"
+            );
+        }
+    }
 
     /// #3180: the health dashboard counts the last day's runs from the runs index, the same
     /// counts the scan of every run record gave: passed, failed and unclaimed, leaving out the

@@ -962,7 +962,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   task if you check it; **Keep nothing** drops it all. Until then this agent keeps none of it.
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
-  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete.
+  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. If a slot was
+  skipped because the previous run was still going, the card shows both. Times are in
+  the agent's zone, named beside the times if yours differs. The dialog checks the plan
+  before saving it. See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
 - **Plugins & tools**: import [plugins](security-model.md#plugins-skills-agents-and-mcp-servers-packaged-together)
   (review what one contains first; importing runs nothing), offer, pause, change or remove
   [MCP servers](security-model.md#mcp-servers-owner-controlled-tools-for-peers-tasks) in your shared

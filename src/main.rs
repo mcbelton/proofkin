@@ -950,7 +950,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Tracker(command)) => run_tracker(command).await,
         Some(Command::Release(command)) => run_release(command).await,
         Some(Command::Monitor(command)) => run_monitor(command),
-        Some(Command::Schedule(command)) => run_schedule(command),
+        Some(Command::Schedule(command)) => run_schedule(command).await,
         Some(Command::Ops(command)) => run_ops(command),
         Some(Command::Open {
             profile,

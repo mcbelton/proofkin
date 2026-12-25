@@ -256,6 +256,11 @@ function librarySpecCases() {
   assert.deepEqual(names("schedules", SCHEDULES, { on: { state: ["paused"] } }), ["backup", "cleanup"]);
   assert.deepEqual(names("schedules", SCHEDULES, { on: { state: ["running"] } }), ["sync"]);
   assert.deepEqual(names("schedules", SCHEDULES, { on: { last: ["never", "missed"] } }), ["sync", "weekly", "audit"]);
+  const skipped = { ...SCHEDULES[0], last_skip: { due_unix: 850, reason: "the run before was still going" } };
+  const withSkip = [skipped, ...SCHEDULES.slice(1)];
+  assert.deepEqual(names("schedules", withSkip, { on: { last: ["skipped"] } }), ["nightly"]);
+  assert.deepEqual(names("schedules", withSkip, { on: { last: ["passed"] } }), []);
+  assert.equal(names("schedules", withSkip, { sort: "last" })[0], "nightly");
 }
 
 // ---------- the sections on the page ----------

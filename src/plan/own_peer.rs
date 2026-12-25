@@ -52,8 +52,8 @@ pub(super) fn refusal(
     pinned_off(step, &peer.name, &peer.id, recipients, squads)
 }
 
-/// [`refusal`] for the peer `name` (`id`).
-fn pinned_off(
+/// [`refusal`] for the peer `name` (`id`), connected or not.
+pub(super) fn pinned_off(
     step: &Step,
     name: &str,
     id: &EndpointId,

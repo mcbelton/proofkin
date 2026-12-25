@@ -1266,8 +1266,8 @@ async function openNewLink(e) {
  * and a request it holds back for a free one waits without a word, its button busy. 15 s, or 10
  * minutes for requests known to do slow work before they answer: a model drafts, checks or
  * answers; the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, or waits up to 10 s
- * for its peers to reconnect and checks a plan, as resuming a run does; or the request uploads
- * images. Checks tried once take as long as the checks, so they keep no limit. A request in
+ * for its peers to reconnect and checks a plan, as resuming a run or saving a schedule does; or
+ * the request uploads images. Checks tried once take as long as the checks, so they keep no limit. A request in
  * doubt is in the slow list: it then waits as long as it always did. Answering a request for
  * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
  * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
@@ -1279,6 +1279,7 @@ function requestLimit(path) {
   const slow = [
     /^\/api\/tasks\/\d+$/,
     /^\/api\/plans(\/draft|\/improve|\/check|\/conventions)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
+    /^\/api\/schedule-check$/, /^\/api\/schedules(\/[^/]+)?$/,
     /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams|setup)(\/|$)/,
     /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,

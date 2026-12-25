@@ -19,6 +19,44 @@ import { pageSources } from "../ux/page-scripts.mjs";
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
+test.describe("Schedule this plan", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+
+  test("the picker, preview, toast and card keep the New York agent's time", async ({ page, agent }) => {
+    const time_zone = { name: "America/New_York", offset_seconds: -18000, offsets: {} };
+    const parts = { time: "09:00", days: [] };
+    const next = [23, 24, 25].map((day) => Date.UTC(2026, 11, day, 14) / 1000);
+    const schedules = [];
+    await page.route("**/api/schedule-preview", (route) => route.fulfill({ json: { ok: true, time_zone, parts, next } }));
+    await page.route("**/api/schedule-check", (route) => route.fulfill({ json: { warnings: [] } }));
+    await page.route("**/api/schedules", (route) => {
+      if (route.request().method() === "POST") {
+        const body = route.request().postDataJSON();
+        expect(body.when).toBe("daily 09:00");
+        schedules.push({ ...body, when_parts: parts, enabled: true, steps: 1, next_unix: next[0] });
+      }
+      return route.fulfill({ json: { time_zone, schedules, warnings: [] } });
+    });
+    await page.goto(agent.link);
+    await expect(page.locator("#me-name")).toHaveText("boss");
+    await page.locator('#composer [data-mode="plan"]').click();
+    await page.locator("#composer-input").fill("note @worker Read README.md");
+    await page.locator("#schedule-open").click();
+    await expect(page.locator("#when-time")).toHaveValue("09:00");
+    await expect(page.locator("#when-zone")).toContainText("America/New_York");
+    const time = "09:00 AM America/New_York";
+    await expect(page.locator("#when-preview")).toContainText("Next runs:");
+    const preview = await page.locator("#when-preview").innerText();
+    expect(preview.replace(/\s+/g, " ").split(time)).toHaveLength(5);
+    await page.locator("#schedule-name").fill("morning");
+    await page.locator("#schedule-submit").click();
+    await expect(page.locator("#toasts")).toContainText(time);
+    const card = page.locator('[data-schedule="morning"]');
+    await expect(card).toContainText(`Every day at ${time}`);
+    await expect(card).toContainText(/Next run .*09:00\sAM America\/New_York/);
+  });
+});
+
 /** Fewer confirmations than this found means the reading broke, not that the page asks less. */
 const LEAST_CONFIRMATIONS = 60;
 /** Fewer form dialogs than this checked means the sweep broke. */
