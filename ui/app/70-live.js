@@ -296,7 +296,7 @@ async function loadState() {
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
       releases: s.releases ?? [],
       backlogNeedsYou: s.backlog_needs_you ?? [],
-      inboxCounts: s.seq < inboxCountsSeq ? state.inboxCounts : {
+      inboxCounts: s.seq < inboxCountsShown().seq ? state.inboxCounts : {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
           ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you).length
@@ -475,8 +475,11 @@ let eventsRetry = null;
 const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
 let heldEvents = [];
 let snapshotSeq;
-// The `seq` of the Inbox event whose counts show: an older snapshot doesn't replace them.
-let inboxCountsSeq;
+/** The `seq` of the Inbox event whose counts show: an older snapshot doesn't replace them. A
+ * function, as live() is, so the page's other functions reach it wherever they run. */
+function inboxCountsShown() {
+  return inboxCountsShown.state ??= { seq: undefined };
+}
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
 const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you"]);
@@ -490,7 +493,7 @@ function receiveEvent(msg) {
     }
     // An older agent may not send sequence numbers.
     if (msg.seq <= snapshotSeq) return;
-    // The Inbox's counts have a guard of their own (inboxCountsSeq): a snapshot behind them
+    // The Inbox's counts have a guard of their own (inboxCountsShown): a snapshot behind them
     // still shows the rest of what it brings.
     if (!inboxCounts && Number.isFinite(msg.seq)) snapshotSeq = msg.seq;
   }
@@ -516,7 +519,7 @@ function connectEvents() {
     // said where it starts, keep what it sent since: the next state may cover only `opened`.
     heldEvents = opened === undefined ? [] : (heldEvents ?? []).filter((msg) => msg.seq > opened);
     snapshotSeq = undefined;
-    inboxCountsSeq = undefined;
+    inboxCountsShown().seq = undefined;
     heardSeq = null;
     beginLoad();
     loadState().catch((err) => toast(err.message, "error"));
@@ -786,7 +789,7 @@ function applyEvent(msg) {
   else if (msg.type === "collection") {
     if (msg.collection === "inbox" && msg.inbox_counts && msg.version > (keptHeard().get("inbox") ?? -1)) {
       state.inboxCounts = msg.inbox_counts;
-      inboxCountsSeq = msg.seq;
+      inboxCountsShown().seq = msg.seq;
       requestRedraw("needs-you");
     }
     onCollectionEvent(msg);
