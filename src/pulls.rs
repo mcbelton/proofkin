@@ -1621,6 +1621,8 @@ pub struct Asked {
     /// The pull requests its plan takes over (see [`PullRequestAsk::supersedes`]), which a
     /// GitHub pull request's description names.
     pub supersedes: Vec<String>,
+    /// Checks of the merge before opening that timed out and were left to CI.
+    pub opening_timeouts: Vec<crate::evidence::CheckResult>,
 }
 
 /// The agent and the model that did a pull request's work, as its description names them.
@@ -2057,13 +2059,55 @@ pub fn task_branch_ok(branch: &str) -> bool {
 pub(crate) struct Updated {
     pub branch: String,
     pub signed: String,
+    /// 0 for a merge about to be pushed, whose pull request isn't open yet.
     pub number: u64,
+    /// The checks that timed out as the pull request opened, left to its CI (#3833): each
+    /// later head's record keeps them, for a resume of the step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_timeouts: Vec<crate::evidence::CheckResult>,
+}
+
+impl Updated {
+    /// The record commit `rev` of `repo` has, if it is of `branch`'s work `signed`.
+    async fn read(repo: &Path, branch: &str, signed: &str, rev: &str) -> Result<Option<Self>> {
+        let record =
+            crate::worktree::read_note_under(repo, crate::worktree::PR_UPDATES_REF, rev).await?;
+        Ok(record
+            .map(|note| serde_json::from_str::<Self>(&note))
+            .transpose()
+            .context("reading the pull request update's record")?
+            .filter(|update| update.branch == branch && update.signed == signed))
+    }
+
+    /// The checks that timed out as the pull request of `branch`'s work `signed` opened, as
+    /// the record of its head `commit` keeps them, or else that of the local branch's head.
+    pub(crate) async fn opening_timeouts(
+        repo: &Path,
+        branch: &str,
+        signed: &str,
+        commit: &str,
+    ) -> Result<Vec<crate::evidence::CheckResult>> {
+        for rev in [commit, &format!("refs/heads/{branch}")] {
+            if let Some(update) = Self::read(repo, branch, signed, rev).await? {
+                return Ok(update.opening_timeouts);
+            }
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// The verified original work and, on a resume only, the PR whose head this agent updated.
 pub(crate) struct CheckedWork {
     pub signed: Evidence,
-    pub resume: Option<(String, u64)>,
+    pub resume: Option<Resumed>,
+}
+
+/// The pull request a resumed step goes on with.
+pub(crate) struct Resumed {
+    pub head: String,
+    pub number: u64,
+    /// See [`Updated::opening_timeouts`].
+    pub opening_timeouts: Vec<crate::evidence::CheckResult>,
 }
 
 /// Only work signed for the requester may open a PR, and only at its original commit.
@@ -2093,21 +2137,18 @@ pub(crate) async fn check_own_work(
     let resume = if head == ask.commit {
         None
     } else {
-        let maintained =
-            crate::worktree::read_note_under(repo, crate::worktree::PR_UPDATES_REF, &head)
-                .await?
-                .map(|note| serde_json::from_str::<Updated>(&note))
-                .transpose()
-                .context("reading the pull request update's record")?;
-        let Some(update) = maintained.filter(|u| u.branch == ask.branch && u.signed == ask.commit)
-        else {
+        let Some(update) = Updated::read(repo, &ask.branch, &ask.commit, &head).await? else {
             bail!(
                 "branch {} moved on from the step's commit {}: its pull request would carry other work",
                 ask.branch,
                 ask.commit.chars().take(12).collect::<String>()
             );
         };
-        Some((head, update.number))
+        Some(Resumed {
+            head,
+            number: update.number,
+            opening_timeouts: update.opening_timeouts,
+        })
     };
     let note = crate::worktree::read_note(repo, &ask.commit)
         .await?
@@ -2265,6 +2306,9 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
                 format!(", noting `{note}`")
             }
         );
+    }
+    if let Some(note) = crate::evidence::timed_out_note(&asked.opening_timeouts) {
+        body += &format!("\n⚠️ {note}\n");
     }
     if signoffs.is_empty() {
         return body;

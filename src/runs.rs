@@ -385,7 +385,7 @@ pub fn utc(secs: u64) -> String {
 /// or whose check failed on its worker without the change too (and so was deferred to that CI,
 /// #2853), proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its other
 /// checks pass. A check that failed only with the change leaves it unverified, whatever CI says.
-fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -> Verdict {
+fn step_verdict(record: &StepRecord, run: &RunRecord) -> Verdict {
     match &record.state {
         StepState::Waiting
         | StepState::WaitingForPeer { .. }
@@ -411,7 +411,7 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
                         || e.checks.iter().any(crate::evidence::CheckResult::deferred))
                     && e.checks.iter().all(|c| !c.blocks(true)) =>
             {
-                ci_gate(record)
+                run.ci_gate(record)
             }
             // A step whose change touched none of its checks' files is proven by the record
             // that says so (#2884), as by checks that passed.
@@ -420,10 +420,22 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
                     && (!e.checks.is_empty() || !e.not_affected.is_empty())
                     && e.checks_passed() =>
             {
-                Verdict::Proven
+                run.first_push_verdict(record, e)
             }
             _ => Verdict::Unverified,
         },
+    }
+}
+
+/// Whether `check` may run tests: any but the usual formatter and linter checks and the
+/// built-in checks that run none. A check of the folder's own may, whatever its name.
+fn may_run_tests(check: &crate::evidence::CheckResult) -> bool {
+    match check.name.as_str() {
+        crate::spec::CHANGED | crate::spec::HOOKS => true,
+        name => {
+            !crate::spec::is_built_in(name)
+                && crate::check_scope::scope(name, Some(&check.command)).is_none()
+        }
     }
 }
 
@@ -516,10 +528,7 @@ impl RunRecord {
                     .iter()
                     .filter(|s| s.step.claims.contains(&claim.id))
                     .collect();
-                let verdicts: Vec<Verdict> = steps
-                    .iter()
-                    .map(|s| step_verdict(s, |s| self.ci_gate(s)))
-                    .collect();
+                let verdicts: Vec<Verdict> = steps.iter().map(|s| step_verdict(s, self)).collect();
                 let verdict = if verdicts.is_empty() {
                     Verdict::Unverified
                 } else if verdicts.contains(&Verdict::Failed) {
@@ -553,6 +562,43 @@ impl RunRecord {
     /// unverified.
     fn ci_gate(&self, record: &StepRecord) -> Verdict {
         self.ci_decision(record).0
+    }
+
+    /// Work that passed locally may still have needed a recheck with a newer base. If that
+    /// timed out as the pull request step that ships the work opened its pull request, only
+    /// that step's CI can finish the check: pending while the step runs, unverified once it
+    /// ended without that CI passing, merged or not. What timed out runs tests, so work whose
+    /// own checks run none (see [`may_run_tests`]) keeps its proof.
+    fn first_push_verdict(&self, work: &StepRecord, signed: &Evidence) -> Verdict {
+        if !signed.checks.iter().any(may_run_tests) {
+            return Verdict::Proven;
+        }
+        self.steps
+            .iter()
+            .filter(|pr| pr.step.pr && self.ships(pr, work))
+            .filter(|pr| match &pr.state {
+                StepState::Done {
+                    evidence: Some(opening),
+                    verified: true,
+                    ..
+                }
+                | StepState::Failed {
+                    evidence: Some(opening),
+                    verified: true,
+                    ..
+                } => opening
+                    .checks
+                    .iter()
+                    .any(crate::evidence::CheckResult::timed_out_for_ci),
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } => progress.opening_warning.is_some(),
+                _ => false,
+            })
+            .map(|pr| self.ci_gate(pr))
+            .find(|verdict| *verdict != Verdict::Proven)
+            .unwrap_or(Verdict::Proven)
     }
 
     /// [`RunRecord::ci_gate`]'s verdict, with the merged pull request that decided it: the one
@@ -614,6 +660,10 @@ impl RunRecord {
     /// it, and no earlier pull request step of that folder it waits for already ships it. So
     /// in `work1 -> ship1 -> work2 -> ship2` only `ship2`'s CI decides for `work2`.
     fn ships(&self, pr: &StepRecord, record: &StepRecord) -> bool {
+        // A timeout on the first push belongs to that pull request itself.
+        if record.step.pr {
+            return pr.step.id == record.step.id;
+        }
         if !pr.step.pr || pr.step.share != record.step.share {
             return false;
         }
@@ -1310,7 +1360,7 @@ impl RunRecord {
             md += &format!(
                 "- Claims: {} ({})\n",
                 step.claims.join(", "),
-                step_verdict(s, |s| self.ci_gate(s)).label()
+                step_verdict(s, self).label()
             );
         }
         for line in self.deferred_lines(s) {
@@ -2091,6 +2141,92 @@ mod tests {
 
     fn verdicts(run: &RunRecord) -> Vec<Verdict> {
         run.claim_results().iter().map(|r| r.verdict).collect()
+    }
+
+    /// Issue #3833: a first push whose `changed` timed out leaves every claim whose work runs
+    /// tests to its pull request's CI, whatever the work's own check is called: pending while
+    /// the step runs, unverified when its pull request closes unmerged or merges without that
+    /// CI passing. Work whose checks run no tests keeps its proof, as does work whose pull
+    /// request opened without a timeout.
+    #[test]
+    fn a_first_push_timeout_leaves_the_claims_of_tested_work_to_the_pull_requests_ci() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "claim: C-1 the parser handles empty input\n\
+                    claim: C-2 the code is formatted\n\
+                    work @worker:repo verify=test claims=C-1 Fix the parser\n\
+                    style after work @worker:repo apply=work verify=fmt claims=C-2 Format it\n\
+                    review after style @worker:repo apply=style verify=changed Review it\n\
+                    ship after review pr @worker:repo Ship it";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let signed = |name: &str, command: &str| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+            let mut check = task_evidence(&key, "", true).checks.remove(0);
+            (check.name, check.command) = (name.into(), command.into());
+            e.checks.push(check);
+            done("done", Some(e.sign("done", &key)), true)
+        };
+        let shipped = |ci: Option<&str>| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            let mut check = task_evidence(&key, "", false).checks.remove(0);
+            (check.name, check.command) = ("changed".into(), "built-in changed".into());
+            (check.exit_code, check.timed_out_to_ci) = (None, true);
+            e.checks.push(check);
+            e.pull_request = ci.map(|result| MergedPullRequest {
+                number: 7,
+                head: "abc".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: result.into(),
+                    millis: None,
+                }],
+            });
+            e.sign("ended", &key)
+        };
+        let running = |warning: Option<&str>| StepState::Running {
+            peer: "worker".into(),
+            progress: Some(crate::protocol::Progress {
+                opening_warning: warning.map(Into::into),
+                ..crate::protocol::Progress::new(
+                    crate::protocol::Phase::PullRequest,
+                    "waiting for CI",
+                )
+            }),
+        };
+        let closed = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "Pull request #7 was closed without being merged".into(),
+            machine_stop: None,
+            evidence: Some(shipped(None)),
+            verified: true,
+            model: None,
+            note: None,
+        };
+        let warning = "`changed` timed out on this worker; CI decides.";
+        for (ship, tested) in [
+            (running(None), Verdict::Proven),
+            (running(Some(warning)), Verdict::Pending),
+            (closed, Verdict::Unverified),
+            (
+                done("merged", Some(shipped(Some("FAILURE"))), true),
+                Verdict::Unverified,
+            ),
+            (
+                done("merged", Some(shipped(Some("SUCCESS"))), true),
+                Verdict::Proven,
+            ),
+        ] {
+            let shown = format!("{ship:?}");
+            let states = BTreeMap::from([
+                ("work".to_owned(), signed("test", "cargo test")),
+                ("style".to_owned(), signed("fmt", "cargo fmt --check")),
+                ("review".to_owned(), signed("changed", "built-in changed")),
+                ("ship".to_owned(), ship),
+            ]);
+            let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+            assert_eq!(verdicts(&run), [tested, Verdict::Proven], "{shown}");
+        }
     }
 
     #[test]

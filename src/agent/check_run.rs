@@ -74,6 +74,20 @@ impl StepChecks<'_> {
 }
 
 impl Inner {
+    /// A timeout can be down to load either when the checks started or when they stopped.
+    /// Other machine stops still count towards the usual retry limit.
+    pub(super) fn check_load(
+        &self,
+        stopped: &CheckResult,
+        started_loaded: Option<String>,
+    ) -> Option<String> {
+        if stopped.timed_out() {
+            self.machine_busy().or(started_loaded)
+        } else {
+            None
+        }
+    }
+
     /// Runs the checks of `task` (a [`LlmTask::check_run`]) from peer `id` in its folder.
     pub(super) async fn run_checks_on_demand(
         self: &Arc<Self>,

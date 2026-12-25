@@ -899,6 +899,13 @@ function unaffectedCases() {
         checks: [{ name: "fmt", passed: true, millis: 1000 }, { name: "clippy", passed: false, millis: 5000 }],
       },
     }),
+    task(54, "ship", "done", {
+      pull_request: true, finished_ms: ago(1),
+      card: {
+        kind: "pr", who: "@w1:app", peer: "w1", started_ms: ago(35),
+        checks: [{ name: "changed", passed: false, timed_out_to_ci: true, millis: 1800000 }],
+      },
+    }),
   ];
   const { box, laid, card, said } = liveBox(tasks);
   assert.deepEqual(tasks.map((t) => [said(t.step, "checks"), said(t.step, "unaffected")]), [
@@ -906,6 +913,7 @@ function unaffectedCases() {
     ["", "clippy: not affected (Markdown only), changed: not affected (Markdown only)"],
     ["Checks: clippy passed (4.0 s)", "changed: not affected (Markdown only)"],
     ["Checks: fmt passed (1.0 s), clippy failed (5.0 s)", ""],
+    ["Checks: changed timed out on this worker; CI decides (30 min)", ""],
   ]);
   const line = card("forced").querySelector('text[data-role="unaffected"]');
   assert.equal(line.getAttribute("class"), "pg-line pg-unaffected");
@@ -924,6 +932,36 @@ function unaffectedCases() {
   // The CSS sets it apart from the checks that passed or failed.
   const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
   assert.match(css, /\.pg-svg \.pg-unaffected \{ font-style: italic; \}/);
+}
+
+/// Issue #3833: while a pull request that opened with a check left to CI waits, its card on the
+/// graph warns of it, and so does its accessible name; one that opened with none has no such
+/// line, and once the step ends its checks say it instead, once.
+function openingCases() {
+  const warning = "`changed` timed out on this worker; CI decides.";
+  const waiting = (more) => ({
+    pull_request: true, pull: { number: 7, url: "https://github.com/o/r/pull/7" },
+    card: { kind: "pr", who: "@w1:app", peer: "w1", started_ms: ago(35) },
+    progress: { phase: "pull_request", waiting: "github", text: "waiting for CI", ...more },
+  });
+  const { box, laid, card, said } = liveBox([
+    task(61, "left", "running", { note: warning, ...waiting({ opening_warning: warning }) }),
+    task(62, "clean", "running", waiting()),
+    task(63, "merged", "done", {
+      ...waiting(), progress: null, note: warning, finished_ms: ago(1),
+      card: {
+        kind: "pr", who: "@w1:app", peer: "w1", started_ms: ago(35),
+        checks: [{ name: "changed", passed: false, timed_out_to_ci: true, millis: 1800000 }],
+      },
+    }),
+  ]);
+  assert.deepEqual(["left", "clean", "merged"].map((id) => said(id, "warning")), [`Warning: ${warning}`, "", ""]);
+  assert.ok(card("left").getAttribute("aria-label").includes("Warning: `changed` timed out on this worker; CI decides"),
+    card("left").getAttribute("aria-label"));
+  assert.equal(said("merged", "checks"), "Checks: changed timed out on this worker; CI decides (30 min)");
+  namedAsShown(box, "opening");
+  fits(box, laid, "opening");
+  box.remove();
 }
 
 function waitsCases() {
@@ -1414,7 +1452,7 @@ const sections = {
   text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
   wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
   pulls: pullsCases, resumed: resumedCases, details: detailsCases, fit: fitCases,
-  tick: tickCases, unaffected: unaffectedCases,
+  tick: tickCases, unaffected: unaffectedCases, opening: openingCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
