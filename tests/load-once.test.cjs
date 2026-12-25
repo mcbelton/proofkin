@@ -75,7 +75,7 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
 
 async function settingsReads() {
   const plans = "/api/plans/settings";
-  const flags = Object.fromEntries(["auto-limits", "delegate-knowledge", "fix-main-first", "work-off",
+  const flags = Object.fromEntries(["auto-limits", "delegate-knowledge", "fix-main-first", "work-off", "install-ci-rust",
     "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "delegate", "auto-resume"].map((k) => [k, { enabled: false }]));
   const body = {
     ...flags, checks: { mode: "local" }, merge: { mode: "owner" }, "merge-queue": { mode: "strict" },

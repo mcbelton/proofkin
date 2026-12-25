@@ -221,11 +221,15 @@ fn checks_json(t: &TaskView) -> Value {
         .checks
         .iter()
         .map(|check| {
-            json!({
+            let mut row = json!({
                 "name": check.name,
                 "passed": check.passed,
                 "took": crate::check_history::span(check.millis),
-            })
+            });
+            if let Some(tools) = &check.toolchain {
+                row["toolchain"] = json!(tools);
+            }
+            row
         })
         .collect()
 }
@@ -946,6 +950,7 @@ mod tests {
                 passed,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis,
                 output: String::new(),
                 cost: None,

@@ -6,7 +6,7 @@ const { loadApp, slice } = require("./app-loader.cjs");
 
 const code = slice("function peerToolchainWarnings(", "/** The peer whose machine limits");
 const vmApi = vm.runInContext(
-  `${code};({ peerToolchainWarnings })`,
+  `${code};({ peerToolchainWarnings, peerRustWarnings })`,
   Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 const chips = (peer) => JSON.parse(JSON.stringify(vmApi.peerToolchainWarnings(peer) ?? null));
@@ -40,5 +40,19 @@ assert.equal(chips({ name: "dave" }), null);
 // Each connected peer's row shows them under its machine line.
 const render = slice("function renderPeers(", "function peerRows(");
 assert.match(render, /machineLine\(p\),\s*peerToolchainWarnings\(p\),/);
+
+// Version drift is visible before opening Details, even if Cargo can run on this worker.
+assert.match(render, /peerRustWarnings\(p\),\s*el\("div", \{ class: "peer-details"/);
+const drift = vmApi.peerRustWarnings({ rustc_behind: true, rustc: null, rust_toolchains: [
+  { share: "app", rustc: "1.99.1", ci_rustc: "1.101.0", behind_ci: true, pinned: "stable", behind_pin: null },
+  { share: "cli", rustc: "1.100.1", ci_rustc: "1.100.0", behind_ci: false, pinned: "1.102.0", behind_pin: true },
+  { share: "ok", rustc: "1.101.0", ci_rustc: "1.101.0", behind_ci: false },
+] });
+assert.deepEqual(drift.children.map((b) => b.attrs.text), [
+  "app: rustc 1.99.1 is behind CI's last rustc 1.101.0",
+  "cli: rustc 1.100.1 is behind rust-toolchain.toml's pin 1.102.0",
+]);
+assert.equal(vmApi.peerRustWarnings({ rustc_behind: false, rust_toolchains: [] }), null);
+assert.equal(vmApi.peerRustWarnings({}), null);
 
 console.log("ok: peer toolchain chips");

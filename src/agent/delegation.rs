@@ -392,6 +392,43 @@ impl Delegation {
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
         let mut run = self.guard.pull_run();
         let task = self.guard.task_id;
+        let mut repo = run.as_ref().and_then(|(_, _, _, work)| work.repo.clone());
+        let mut last_rustc = None;
+        let mut observe_ci = |progress: &Progress| {
+            let Some(rustc) = progress
+                .log
+                .as_ref()
+                .and_then(|log| log.ci_rustc.as_deref())
+            else {
+                return;
+            };
+            if last_rustc.as_deref() == Some(rustc) || !crate::toolchain::release(rustc) {
+                return;
+            }
+            // Identify the repository from the delegated folder, not just a peer-supplied URL.
+            if repo.is_none() {
+                repo = self.guard.pull_run().and_then(|(_, _, _, work)| work.repo);
+            }
+            if let Some(repo) = &repo
+                && let Some(profile) = &self.guard.inner.pull_retries
+                && progress
+                    .pull
+                    .as_ref()
+                    .is_some_and(|p| p.in_repo(&repo.host, &repo.slug))
+            {
+                let saved =
+                    crate::toolchain::CiHistory::remember(profile, &repo.host, &repo.slug, rustc);
+                match saved {
+                    Ok(()) => {
+                        last_rustc = Some(rustc.to_owned());
+                        let _ = self.guard.inner.events.send(Event::PeerBusy {
+                            id: self.guard.peer,
+                        });
+                    }
+                    Err(error) => eprintln!("could not keep CI's Rust version: {error:#}"),
+                }
+            }
+        };
         let mut keep = |progress: &Progress| {
             let pull = progress.pull.as_ref()?;
             let (dir, run, step, mut work) = run.take()?;
@@ -427,6 +464,7 @@ impl Delegation {
             tokio::select! {
                 result = &mut self.reply => break result,
                 Some(progress) = self.progress.recv() => {
+                    observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
                     match &relay {
                         Some(relay) => relay.saw(&progress),
@@ -517,6 +555,7 @@ impl Delegation {
         // The reply and progress use separate channels. Deliver facts already queued
         // for this task even when the reply was selected first.
         while let Ok(progress) = self.progress.try_recv() {
+            observe_ci(&progress);
             watch = watch.or_else(|| keep(&progress));
             self.guard.pull_notice(&progress);
             if logs || !progress.log_only {

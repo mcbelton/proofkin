@@ -10114,13 +10114,15 @@ async fn combined_plan_settings_match_each_read_and_revalidate_after_a_flag_chan
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     let mut tag = etag_in(&head);
     let mut settings: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(settings.as_object().unwrap().len(), 14);
+    assert_eq!(settings.as_object().unwrap().len(), 15);
+    assert_eq!(settings["install-ci-rust"]["enabled"], false);
     for key in [
         "auto-limits",
         "delegate-knowledge",
         "fix-main-first",
         "keep-awake",
         "work-off",
+        "install-ci-rust",
         "upgrade-peers",
         "install-releases",
         "cancel-ci-on-conflict",
@@ -26623,6 +26625,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         passed: true,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis: 12_000,
         output: String::new(),
         cost: None,

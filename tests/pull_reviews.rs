@@ -1097,6 +1097,7 @@ impl Fixture {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -1299,7 +1300,11 @@ impl Fixture {
 
     /// Sends pull request step `task` to the worker, and follows it to its end.
     fn send(&self, task: LlmTask) -> Run {
-        let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
+        self.send_from(task, None)
+    }
+
+    fn send_from(&self, task: LlmTask, origin: Option<proofkin::protocol::Origin>) -> Run {
+        let wait = self.boss.send_task(self.worker.id(), task, origin).unwrap();
         let reviewer = self.reviewer.clone();
         let seen = self.seen.clone();
         tokio::spawn(async move {
@@ -11940,6 +11945,43 @@ async fn ci_fix_reading(gh: &Path, state: Value, source: &str) -> Fixture {
         "{note}: {progress:?}"
     );
     f
+}
+
+#[test]
+fn a_ci_fix_reports_the_setup_steps_rustc_and_the_boss_keeps_it_for_that_repo() {
+    with_fake_gh(
+        "a_ci_fix_reports_the_setup_steps_rustc_and_the_boss_keeps_it_for_that_repo",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            // Only the linked folder is marked as Rust. The check's worktree runs the
+            // fixture's ordinary text check, without probing this machine's Rust tools.
+            fs::write(f.clone.join("Cargo.toml"), "").unwrap();
+            f.fail_ci_here();
+            f.state["ownJobLogs"] = json!([
+                "stable-x86_64-unknown-linux-gnu updated - rustc 1.101.0 (from rustc 1.100.1)"
+            ]);
+            f.save();
+            let origin = proofkin::protocol::Origin {
+                run: Some("run".into()),
+                step: Some("ship".into()),
+                ..Default::default()
+            };
+            let run = f.send_from(f.pull_task(), Some(origin));
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().any(|p| {
+                p.log.as_ref().is_some_and(|log| {
+                    log.round.as_deref() == Some(FIRST_CI)
+                        && log.ci_rustc.as_deref() == Some("1.101.0")
+                })
+            }));
+            let boss = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            let history = proofkin::toolchain::CiHistory::load(&boss).unwrap();
+            assert_eq!(history.get("github.com", "acme/app"), Some("1.101.0"));
+            f.shutdown().await;
+        },
+    );
 }
 
 #[test]

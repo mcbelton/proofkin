@@ -31,8 +31,9 @@ use crate::tracker::{Api, GhApi};
 mod artifacts;
 mod comments;
 mod evidence;
-mod excerpt;
+pub(crate) mod excerpt;
 mod flakes;
+pub(crate) mod rust;
 mod waiting;
 
 pub(crate) use artifacts::{named_zip, zip_text};
@@ -894,6 +895,8 @@ impl CiRerun {
 /// What a CI-fix round read about a failed check, and which source it came from.
 #[derive(Debug)]
 pub struct CiLog {
+    /// From the job's toolchain setup, often outside the failing steps or the excerpt.
+    pub rustc: Option<String>,
     /// What the round shows its model: the log, or an excerpt of it.
     pub(crate) text: String,
     /// What `text` holds, as the round's prompt says before it: "Log (all 205 lines)".
@@ -959,7 +962,8 @@ impl CiLog {
         let excerpt::Excerpt { text, holds, log } = excerpt::excerpt(log);
         let claims = ClaimsFailure::from_log(&log);
         Self {
-            text,
+            rustc: crate::toolchain::ci_rustc(&log),
+            text: crate::toolchain::prompt_excerpt(text),
             holds,
             source,
             github_failure: github_failure(&log),
@@ -978,6 +982,7 @@ impl CiLog {
             writeln!(text, "{line}").expect("writing to a String");
         }
         Self {
+            rustc: None,
             text,
             holds: "The job's log wasn't available; the failed tests of CI's evidence report"
                 .to_owned(),
@@ -993,6 +998,7 @@ impl CiLog {
 
     fn from_annotation(why: String) -> Self {
         Self {
+            rustc: None,
             text: why.clone(),
             holds: "The check run's annotation (no job log)".to_owned(),
             source: "read the check run's annotation".to_owned(),
@@ -1040,6 +1046,7 @@ impl CiLog {
         };
         let names_failure = annotated_failure || excerpt::names_error(&log);
         Self {
+            rustc: None,
             text,
             holds,
             source: source.to_owned(),
@@ -1738,12 +1745,22 @@ impl FailedCheck {
                 }
                 continue;
             }
-            let read = CiLog::read(
+            let mut read = CiLog::read(
                 &String::from_utf8_lossy(&out.stdout),
                 "the failed job's log",
                 attempt,
             )
             .of_attempt(rerun);
+            // --log-failed omits successful setup steps. Keep the model's excerpt limited
+            // to the failure, but look for the version in the job's own log too.
+            if read.rustc.is_none() && report.is_some() && repo.path.join("Cargo.toml").is_file() {
+                if own.is_none()
+                    && let JobLog::Read(log) = own_job_log(creds, &repo.slug, &job).await
+                {
+                    own = Some(log);
+                }
+                read.rustc = own.as_deref().and_then(crate::toolchain::ci_rustc);
+            }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         // The last log request can itself outlast a re-run. There is no next poll then.

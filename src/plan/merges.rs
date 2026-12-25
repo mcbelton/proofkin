@@ -5361,6 +5361,7 @@ mod tests {
             passed: false,
             fails_without_change: true,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1000,
             output: "boom".into(),
             cost: None,

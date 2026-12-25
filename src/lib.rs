@@ -129,6 +129,7 @@ pub mod telemetry;
 #[doc(hidden)]
 pub mod test_peers;
 pub mod tool_progress;
+pub mod toolchain;
 pub mod tracker;
 pub mod trust;
 pub mod ui;

@@ -606,6 +606,7 @@ impl Ops {
                 passed: false,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 0,
                 output: format!("folder '{}' or its check '{}' is gone", m.share, m.check),
                 cost: None,

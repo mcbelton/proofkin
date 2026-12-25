@@ -54,6 +54,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](plans.md#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin project create <name> --repo OWNER/REPO --repo OWNER/REPO… [--order OWNER/REPO,…] [--tracker OWNER/REPO] --profile P` | Link an app's repositories in a [project](plans.md#projects-an-app-of-several-repositories), in the order their changes land; a plan with `project: <name>` is tracked in its tracker and its pull requests merge in that order. `proofkin project list` lists them, `proofkin project remove <name>` removes one |
 | `proofkin machine work off\|on --profile P` | [Keep work off this machine](plans.md#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine, except a pull request step whose branch is there (`on`, the default, lets it while no other member can run it or start it now, and a step that checks another's work while only the member that did that work can) |
+| `proofkin machine install-ci-rust on\|off --profile P` | Let a CI fix on this worker install [CI's Rust toolchain](ci-fix-logs.md#cis-rust-toolchain-3935) and run the failing Rust check with it. Off by default: when versions differ, the round leaves the check to CI instead of claiming it passed. The same switch is in **Settings › This agent › CI's Rust toolchain**. Changing it installs nothing. |
 | `proofkin machines --profile P` | The connected peers' machines from the running agent: what each has now, its [last hour](accounts-and-profiles.md#machine-telemetry) of CPU, memory and disk as charts, its work, what each check typically costs there, and peers on older releases with the release to upgrade to |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](plans.md#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
@@ -375,6 +376,19 @@ the JSON: `{"to": "mail", "address"}`, `{"to": "teams", "chat"}`, or `null` when
 off).
 `proofkin doctor` also shows one Work IQ line per profile (signed in or not, and
 the connection) without calling Work IQ.
+
+### Doctor and Rust toolchains
+
+([#3935](https://github.com/mcbelton/proofkin/issues/3935).) Each Rust check records the
+`rustc` and `cargo clippy` versions it ran with in its signed result, so a result says which
+toolchain passed it. `proofkin doctor` warns on a worker whose `rustc` is behind the release
+CI last used for one of its shared repositories (read from a failed job's log by a
+[CI-fix round](ci-fix-logs.md#cis-rust-toolchain-3935)), or behind the repository's
+`rust-toolchain.toml`. The line names the worker, its `rustc` and the release it is behind,
+for example that a worker has 1.100.1 while CI ran 1.101.0. It is a warning: it doesn't fail
+the doctor and installs nothing. A CI fix installs
+CI's toolchain only on a worker whose owner turned on `proofkin machine install-ci-rust`.
+The Peers list shows the same warning on that worker's card.
 
 ## Cancelling tasks
 

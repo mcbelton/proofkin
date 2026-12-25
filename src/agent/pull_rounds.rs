@@ -17,6 +17,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
+use crate::pulls::ci::rust::{RustChecks, clippy_job};
 use crate::pulls::ci::{
     CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, NoCiChange, Rerun,
     nextest_failed,
@@ -2154,14 +2155,20 @@ impl Inner {
                 // after a push that failed, merges it again if it moved on. Without a fix,
                 // merge onto the original head, not the model's provisional merge: the latest
                 // base must pass the same CI guard and merge checks as any other update.
+                let adjusted = retry
+                    .rust
+                    .for_merge(&active, signed, || self.controls.ci_rust_allowed());
+                let (checks, work) = adjusted
+                    .as_ref()
+                    .map_or((&active, signed), |(share, signed)| (share, signed));
                 let late = Box::pin(self.merge_base_before_push(
                     id,
                     task_id,
                     Push::Strict(opened, original),
                     kept.access,
-                    &active,
+                    checks,
                     &mut wt,
-                    signed,
+                    work,
                     (&repo, &creds),
                     if held && !default_base { None } else { base },
                     kept.commit.as_deref().unwrap_or(&tip.commit),
@@ -2280,11 +2287,14 @@ impl Inner {
             .and_then(Stop::of)
             .and_then(Stop::gave_up);
         let named = conflicts_named(&fixing);
-        let needs_person = if waiting_on_comment {
+        let mut needs_person = if waiting_on_comment {
             "CI needs a person: a comment asks to wait for main".to_owned()
         } else {
             format!("CI needs a person: {named}")
         };
+        if !retry.rust.note.is_empty() {
+            needs_person += &format!("; {}", retry.rust.note);
+        }
         let (head, summary, fact) = match result {
             Ok((commit, summary, fact)) => {
                 let fixed = kept.expect("the CI round pushed its kept work");
@@ -3852,6 +3862,28 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
+        let ci_rustc = match work {
+            PullTask::Ci(failures, ..) => failures
+                .iter()
+                .filter(|(check, log)| clippy_job(check, log))
+                .chain(failures.iter())
+                .find_map(|(_, log)| {
+                    log.rustc
+                        .as_deref()
+                        .filter(|v| crate::toolchain::release(v))
+                }),
+            _ => None,
+        };
+        let worker_rustc = if ci_rustc.is_some() {
+            let probe = crate::toolchain::Versions::probe(&wt.path, "cargo", &[]);
+            match Box::pin(probe).await {
+                Some(tools) => tools.rustc,
+                None => self.measured_rustc(share, signed),
+            }
+            .filter(|v| crate::toolchain::version(v))
+        } else {
+            None
+        };
         let (failed, ci_logs): (Vec<&FailedCheck>, String) = match work {
             PullTask::Ci(failures, ..) => (
                 failures.iter().map(|(check, _)| check).collect(),
@@ -3881,7 +3913,22 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             _ => (share.ci_checks.clone(), None),
         };
-        let (names, left_to_ci) = pull_round_checks(signed, share, access, &failed_names, &ci);
+        let (mut names, left_to_ci) = pull_round_checks(signed, share, access, &failed_names, &ci);
+        // A combined job like `CI / fmt-clippy` needn't have a namesake folder check.
+        if let PullTask::Ci(failures, ..) = work
+            && access >= Access::Full
+            && let Some(command) = share.checks.get("clippy")
+            && !names.iter().chain(&ci).any(|n| n == "clippy")
+            && failures.iter().any(|(check, log)| {
+                log.rustc.as_deref().is_some_and(|ci| {
+                    crate::toolchain::release(ci)
+                        && (worker_rustc.as_deref() != Some(ci)
+                            || crate::toolchain::Versions::selector(command).is_some())
+                }) && clippy_job(check, log)
+            })
+        {
+            names.push("clippy".to_owned());
+        }
         // A fix of the claims runs check changed and the claims gate, and leaves the rest to CI.
         let (names, left_to_ci, why_left) = match &claims_fix {
             Some(_) => {
@@ -3897,7 +3944,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             PullTask::Fix(_, merge) => merge.update.as_ref(),
             _ => None,
         };
-        let (names, left_to_ci) = if let Some(update) = update {
+        let (names, mut left_to_ci) = if let Some(update) = update {
             (update.run.clone(), update.left.clone())
         } else if merging {
             let (run, mut left) = merge_round_checks(names, share);
@@ -3907,11 +3954,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             (names, left_to_ci)
         };
         let merge_note = merge_round_note(&names, &left_to_ci).filter(|_| merging);
-        let ci_verifies = match work {
-            PullTask::Ci(..) => ci_verifies_note(&left_to_ci, why_left.as_deref()),
-            PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
-            PullTask::Reviews(_) => None,
-        };
         // The folder's checks named like the failed CI checks, which the round runs whole.
         let mut broad: Vec<&str> = Vec::new();
         for name in failed_names
@@ -3955,6 +3997,41 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         if let Some(command) = &failing_command {
             checks.insert(0, (&failing_name, Some(command)));
         }
+        let chosen_commands;
+        if let PullTask::Ci(failures, ..) = work {
+            (retry.rust, chosen_commands) = if ci_rustc.is_some() {
+                Box::pin(RustChecks::prepare(
+                    failures,
+                    &checks,
+                    &wt.path,
+                    worker_rustc.as_deref(),
+                    || access >= Access::Full && self.controls.ci_rust_allowed(),
+                    check_timeout,
+                    |name, log| name == failing_name && !failing_tests(&log.text).cargo.is_empty(),
+                ))
+                .await
+            } else {
+                Default::default()
+            };
+            checks.retain(|(name, _)| !retry.rust.left.contains(name));
+            for (name, command) in &mut checks {
+                if let Some(chosen) = chosen_commands.get(*name) {
+                    *command = Some(chosen);
+                }
+            }
+            left_to_ci.extend_from_slice(&retry.rust.left);
+        }
+        let rust_note = retry.rust.note.clone();
+        let rust_progress = if rust_note.is_empty() {
+            String::new()
+        } else {
+            format!("; {rust_note}")
+        };
+        let ci_verifies = match work {
+            PullTask::Ci(..) => ci_verifies_note(&left_to_ci, why_left.as_deref()),
+            PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
+            PullTask::Reviews(_) => None,
+        };
         // The round doesn't check whether the tests CI names fail without its fix when they
         // plainly fail because of the pull request's change.
         let caused = match work {
@@ -4113,8 +4190,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .zip(&saved)
                     .map(|((check, log), saved)| (check, log, saved.as_slice()))
                     .collect();
-                let guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers)
+                let mut guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers)
                     + &retry.flakes.guidance();
+                if !rust_note.is_empty() {
+                    guidance += &format!(
+                        "\n{rust_note}. Don't install or change toolchains yourself. \
+                         Don't report a check left to CI as passed."
+                    );
+                }
                 // A fix of the claims is told what CI's claims gate found, and its check.
                 let prompt = match &claims_fix {
                     Some(fix) => crate::pulls::ci::claims_fix_prompt(
@@ -4247,6 +4330,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // Each attempt of the round keeps its own activity log, and says first when
                 // its model works without the checks tool (#2783).
                 let log = self.start_log(id, task_id, Some(round), Some(used));
+                if let Some(version) = ci_rustc {
+                    log.set_ci_rustc(version, &rust_note);
+                }
                 if let Some(why) = &checks_tool {
                     log.push(EventKind::Tool, Some(false), why);
                 }
@@ -4262,7 +4348,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     attempts: Some(attempts),
                     ..Progress::new(
                         Phase::Running,
-                        format!("{round} · attempt {used} of {attempts}: {doing}"),
+                        format!("{round} · attempt {used} of {attempts}: {doing}{rust_progress}"),
                     )
                 };
                 let answered = handed.as_mut().and_then(|handed| {
@@ -4283,7 +4369,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         Progress {
                             text: format!(
                                 "{round} · attempt {used} of {attempts}: checking the work \
-                                 {whose}, without running the model again"
+                                 {whose}, without running the model again{rust_progress}"
                             ),
                             ..progress.clone()
                         },
@@ -4672,6 +4758,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 );
                 let why = picked.map(RoundPick::words).unwrap_or_default();
                 let mut details = format!("Model: {model}{why}.");
+                if !rust_note.is_empty() {
+                    details += &format!(" {rust_note}.");
+                }
                 if let Some(note) = &handed_note {
                     details += note;
                 }
@@ -4687,7 +4776,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .filter(|r| r.passed)
                     .map(|r| r.name.clone())
                     .collect();
-                if task.checks.is_empty() {
+                if task.checks.is_empty() && !rust_note.is_empty() && !left_to_ci.is_empty() {
+                    details += " No checks ran locally.";
+                } else if task.checks.is_empty() {
                     details += " No checks were requested.";
                 } else if passed.len() == ran_checks.len() {
                     details += &format!(" Checks passed: {}.", conflicts_named(&passed));
@@ -4897,6 +4988,7 @@ mod tests {
                 passed: true,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -5133,6 +5225,7 @@ mod tests {
                 passed: true,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -5213,6 +5306,7 @@ mod tests {
                 passed: true,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -5586,6 +5680,7 @@ mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -5778,6 +5873,7 @@ mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -5841,6 +5937,7 @@ mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -6929,6 +7026,7 @@ mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -7195,11 +7293,14 @@ mod tests {
 
     impl TimingOut {
         async fn new(model: Staller) -> Self {
-            Self::with_task_checks(model, None).await
+            Self::with_settings(model, None, None).await
         }
 
-        /// The same, whose worker starts the checks tool's server with `task_checks`.
-        async fn with_task_checks(model: Staller, task_checks: Option<PathBuf>) -> Self {
+        async fn with_settings(
+            model: Staller,
+            task_checks: Option<PathBuf>,
+            profile: Option<crate::Profile>,
+        ) -> Self {
             let repo = crate::worktree::tests::repo().await;
             let worktrees = tempfile::tempdir().unwrap();
             let root = worktrees.path().join("app");
@@ -7214,6 +7315,7 @@ mod tests {
             let mut config = crate::agent::tests::local_peer("w1");
             config.executor = Some(model.clone());
             config.task_checks = task_checks;
+            config.pause_profile = profile;
             let (agent, events) = crate::agent::Agent::bind(config).await.unwrap();
             let requester = SecretKey::generate().public();
             let asks = Arc::new(PullAsks::default());
@@ -7250,6 +7352,7 @@ mod tests {
                 passed: true,
                 fails_without_change: false,
                 timed_out_to_ci: false,
+                toolchain: None,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -7374,6 +7477,215 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap()
         }
+    }
+
+    async fn rust_fix(allowed: bool, install_ok: bool) -> (Vec<String>, String) {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(home.path(), "w1").unwrap();
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        let mut fx = TimingOut::with_settings(
+            Staller::new(0, true, Some(gate.clone())),
+            None,
+            Some(profile.clone()),
+        )
+        .await;
+        if allowed {
+            profile.set_install_ci_rust(true).unwrap();
+        }
+        // The fixture's text-only checkout has no real Rust tools to probe. Use this
+        // worker's signed measurement and the failed job's own log.
+        let command = "cargo clippy --all-targets --locked -- -D warnings";
+        fx.share.checks = [("clippy".to_owned(), command.to_owned())].into();
+        fx.signed.signer_id = fx.agent.id().to_string();
+        let mut check = passed_check("clippy", command);
+        check.toolchain = Some(crate::toolchain::Versions::parse(
+            "rustc 1.100.1 (abc)",
+            "clippy 0.1.100 (abc)",
+        ));
+        fx.signed.checks = vec![check];
+        fx.failures = [(
+            FailedCheck::named("CI / fmt-clippy"),
+            CiLog::read(
+                "stable-x86_64-unknown-linux-gnu updated - rustc 1.101.0 \
+                 (from rustc 1.100.1) SETUP_SENTINEL\n\
+                 toolchain: invalid;SETUP_SENTINEL\n\
+                 rustc SETUP_SENTINEL\n\
+                 error: new lint",
+                "the failed job's log",
+                1,
+            ),
+        )];
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let fake = move |name: &str, command: &str, options: &crate::evidence::CheckOptions| {
+            let mut result = passed_check(name, command);
+            if let Some(program) = &options.program {
+                assert_eq!(program.join(" "), command);
+                if !install_ok {
+                    result.exit_code = Some(1);
+                    result.passed = false;
+                }
+            }
+            log.lock().unwrap().push(command.to_owned());
+            result
+        };
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let running =
+            crate::evidence::FAKE_CHECK.scope(Box::new(fake), fx.run(&wt, &mut retry, carried));
+        let watching = async {
+            while fx.model.seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let card = fx.card();
+            gate.notify_one();
+            card
+        };
+        let (fixed, card) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(running, watching)
+        })
+        .await
+        .unwrap();
+        let details = fixed.unwrap().details;
+        let (merge_share, merge_work) = retry
+            .rust
+            .for_merge(&fx.share, &fx.signed, || {
+                fx.agent.inner.controls.ci_rust_allowed()
+            })
+            .unwrap();
+        let (run, _) = update_round_checks(&merge_work, &merge_share, Access::Full, false);
+        if allowed && install_ok {
+            assert_eq!(run, ["clippy"]);
+            assert!(merge_share.checks["clippy"].starts_with("cargo +1.101.0 clippy "));
+            profile.set_install_ci_rust(false).unwrap();
+            let (_, revoked) = retry
+                .rust
+                .for_merge(&fx.share, &fx.signed, || {
+                    fx.agent.inner.controls.ci_rust_allowed()
+                })
+                .unwrap();
+            assert!(revoked.checks.is_empty());
+        } else {
+            assert!(run.is_empty(), "{run:?}");
+        }
+        let mut rounds = reviews::MaintenanceRounds::default();
+        retry.needs_person = true;
+        rounds.ci_retries.insert(fx.head.clone(), retry);
+        let wait = fx.agent.inner.ci_person_wait(
+            &rounds,
+            &fx.head,
+            &["CI / fmt-clippy".to_owned()],
+            &fx.share,
+            &fx.signed,
+        );
+        let prompt = fx.model.seen.lock().unwrap()[0].0.clone();
+        assert!(prompt.contains("error: new lint"), "{prompt}");
+        for text in [&card, &prompt, &wait, &details] {
+            assert!(!text.contains("SETUP_SENTINEL"), "{text}");
+            let why =
+                "CI ran rustc 1.101.0, this worker 1.100.1: clippy here can't see CI's new lints";
+            assert!(text.contains(why), "{text}");
+            if !allowed || !install_ok {
+                assert!(text.contains("left to CI: `clippy`"), "{text}");
+                assert!(!text.contains("Checks passed: `clippy`"), "{text}");
+            }
+        }
+        fx.agent.shutdown().await;
+        (calls.lock().unwrap().clone(), details)
+    }
+
+    #[tokio::test]
+    async fn a_ci_fix_never_substitutes_the_default_rustc_for_an_unmeasured_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let failures = [(
+            FailedCheck::named("CI / fmt-clippy"),
+            CiLog::read("rustc 1.101.0", "job", 1),
+        )];
+        let name = "clippy".to_owned();
+        let command = "cargo +other clippy".to_owned();
+        // No Rust checkout or tools: the override can't be measured, even though
+        // the worker's default happens to match CI.
+        let (rust, commands) = RustChecks::prepare(
+            &failures,
+            &[(&name, Some(&command))],
+            dir.path(),
+            Some("1.101.0"),
+            || false,
+            CHECK_TIMEOUT,
+            |_, _| false,
+        )
+        .await;
+        assert_eq!(rust.left, ["clippy"]);
+        assert!(rust.note.contains("couldn't verify"), "{}", rust.note);
+        assert!(commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_ci_fix_does_not_pick_one_of_two_clippy_releases_or_change_unrelated_checks() {
+        let share = ci_share(&[]);
+        let checks: Vec<_> = share.checks.iter().map(|(n, c)| (n, Some(c))).collect();
+        let failures = [
+            ("linux / clippy", "rustc 1.101.0"),
+            ("windows / clippy", "rustc 1.100.1"),
+            ("CI / test", "rustc 1.100.1"),
+        ]
+        .map(|(name, log)| (FailedCheck::named(name), CiLog::read(log, "job", 1)));
+        let unexpected = Box::new(
+            |_: &str, command: &str, _: &crate::evidence::CheckOptions| -> CheckResult {
+                panic!("unexpected command: {command}")
+            },
+        );
+        let (rust, commands) = crate::evidence::FAKE_CHECK
+            .scope(
+                unexpected,
+                RustChecks::prepare(
+                    &failures,
+                    &checks,
+                    &share.path,
+                    Some("1.100.1"),
+                    || true,
+                    CHECK_TIMEOUT,
+                    |_, _| false,
+                ),
+            )
+            .await;
+        assert_eq!(rust.left, ["clippy"]);
+        assert!(rust.note.contains("several Rust releases"), "{}", rust.note);
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[tokio::test]
+    async fn a_ci_fix_explains_the_rust_difference_and_leaves_clippy_to_ci_by_default() {
+        let (calls, details) = rust_fix(false, true).await;
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(details.contains("CI verifies the fix"), "{details}");
+    }
+
+    #[tokio::test]
+    async fn an_opted_in_ci_fix_installs_the_job_release_then_runs_the_folders_clippy_with_it() {
+        let (calls, details) = rust_fix(true, true).await;
+        assert_eq!(
+            calls,
+            [
+                "rustup toolchain install 1.101.0 --component clippy",
+                "cargo +1.101.0 clippy --all-targets --locked -- -D warnings"
+            ]
+        );
+        assert!(details.contains("Checks passed: `clippy`"), "{details}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_ci_rust_install_never_falls_back_to_the_workers_clippy() {
+        let (calls, details) = rust_fix(true, false).await;
+        assert_eq!(
+            calls,
+            ["rustup toolchain install 1.101.0 --component clippy"]
+        );
+        assert!(
+            details.contains("couldn't install rustc 1.101.0"),
+            "{details}"
+        );
     }
 
     /// Issue #1677: a CI fix whose model's first run times out doesn't stop for the machine:
@@ -7737,7 +8049,7 @@ mod tests {
     async fn a_round_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
         let bin = tempfile::tempdir().unwrap();
         let program = failing_task_checks(bin.path());
-        let fx = TimingOut::with_task_checks(Staller::new(0, false, None), Some(program)).await;
+        let fx = TimingOut::with_settings(Staller::new(0, false, None), Some(program), None).await;
         let (wt, carried) = fx.worktree().await;
         let fixed = fx
             .run(&wt, &mut RetryRound::default(), carried)

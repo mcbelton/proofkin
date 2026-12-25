@@ -197,6 +197,7 @@ const planGraph = (() => {
       apply: appliedOf(n.apply),
       checks: n.checks ?? [],
       checkResults: n.checkResults ?? [],
+      leftToCi: n.leftToCi ?? [],
       notAffected: n.notAffected ?? [],
       checkLive: n.checkLive ?? [],
     }));
@@ -353,6 +354,7 @@ const planGraph = (() => {
         effortOf: card.effort ?? null,
         checks: t.shape?.checks ?? [],
         checkResults: card.checks ?? [],
+        leftToCi: card.left_to_ci ?? [],
         notAffected: card.not_affected ?? [],
         checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
@@ -552,14 +554,15 @@ const planGraph = (() => {
   /// (3.0 s)"), none when none ran, how each is going while they run ("lint running"), else the
   /// ones it asks for.
   function checksWords(n) {
-    if (n.checkResults.length) {
-      return n.checkResults.map((c) => {
-        const result = c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed";
-        return `${c.name} ${result}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`;
-      }).join(", ");
+    if (n.checkResults.length || n.leftToCi.length) {
+      const { results, left } = signedCheckResults(n.checkResults, n.leftToCi);
+      const ran = results.map(({ text, millis, versions }) =>
+        `${text}${Number.isFinite(millis) ? ` (${span(millis)})` : ""}${versions}`);
+      return [...ran, ...left.map((name) => `${name} left to CI`)].join(", ");
     }
     if (n.notAffected.length) return "";
-    if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");
+    if (n.checkLive.length) return n.checkLive.map((c) =>
+      `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}${checkToolchainText(c.toolchain)}`).join(", ");
     return n.checks.join(", ");
   }
 

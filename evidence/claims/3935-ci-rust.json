@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "CI-FIX-RUST-3935",
+      "area": "checks",
+      "claim": "A CI fix explains a Rust version difference in its progress, prompt and wait for a person. Only an opted-in worker installs CI's release and runs the folder's Clippy command with it. Otherwise, including after a failed install, the round leaves that check to CI instead of reporting a local pass.",
+      "tests": [
+        "lib::agent::pull_rounds::a_ci_fix_explains_the_rust_difference_and_leaves_clippy_to_ci_by_default",
+        "lib::agent::pull_rounds::a_ci_fix_never_substitutes_the_default_rustc_for_an_unmeasured_override",
+        "lib::agent::pull_rounds::a_ci_fix_does_not_pick_one_of_two_clippy_releases_or_change_unrelated_checks",
+        "lib::agent::pull_rounds::an_opted_in_ci_fix_installs_the_job_release_then_runs_the_folders_clippy_with_it",
+        "lib::agent::pull_rounds::a_failed_ci_rust_install_never_falls_back_to_the_workers_clippy"
+      ]
+    }
+  ]
+}

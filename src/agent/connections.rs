@@ -1361,6 +1361,15 @@ impl Inner {
         ok: Option<bool>,
         text: &str,
     ) {
+        self.with_log(peer, task_id, |log| log.push(kind, ok, text));
+    }
+
+    pub(super) fn with_log(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        add: impl FnOnce(&crate::step_activity::AttemptLog),
+    ) {
         let log = self
             .served
             .lock()
@@ -1369,7 +1378,7 @@ impl Inner {
             .get(&(*peer, task_id))
             .and_then(|task| task.log.clone());
         if let Some(log) = log {
-            log.push(kind, ok, text);
+            add(&log);
             self.resend_with(peer, task_id, None);
         }
     }

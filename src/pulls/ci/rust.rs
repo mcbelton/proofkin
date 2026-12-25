@@ -1,0 +1,224 @@
+//! Match a failed job to the worker's own checks. Only a release number, never a
+//! command or flags, comes from CI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use super::{CiLog, FailedCheck};
+use crate::evidence::{CheckOptions, Evidence, run_check_live};
+use crate::shares::Share;
+use crate::toolchain::{Versions, behind, release, version};
+use crate::worktree::conflicts_named;
+
+#[derive(Default)]
+pub(crate) struct RustChecks {
+    pub(crate) note: String,
+    pub(crate) left: Vec<String>,
+    releases: BTreeMap<String, String>,
+}
+
+pub(crate) fn difference(ci: &str, worker: &str) -> Option<String> {
+    if !release(ci) || !version(worker) || ci == worker {
+        return None;
+    }
+    let why = if behind(worker, ci) == Some(true) {
+        "clippy here can't see CI's new lints"
+    } else {
+        "clippy here can give different results"
+    };
+    Some(format!("CI ran rustc {ci}, this worker {worker}: {why}"))
+}
+
+pub(crate) fn clippy_job(check: &FailedCheck, log: &CiLog) -> bool {
+    check.name.to_ascii_lowercase().contains("clippy")
+        || log.text.contains("cargo clippy")
+        || log.text.contains("clippy::")
+}
+
+fn matches_job(name: &str, command: &str, check: &FailedCheck, log: &CiLog) -> bool {
+    let job = check.name.rsplit(" / ").next().unwrap_or_default();
+    let cargo = command.split_whitespace().any(|word| word == "cargo");
+    if (name == "clippy" || command.split_whitespace().any(|word| word == "clippy"))
+        && clippy_job(check, log)
+    {
+        return true;
+    }
+    cargo && (name == job || name == check.name)
+}
+
+/// Don't partially rewrite a wrapper or shell pipeline and call it a CI-version run.
+fn selected(command: &str, ci: &str) -> Option<String> {
+    if !command.trim_start().starts_with("cargo") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in command.split("&&").map(str::trim) {
+        if part.contains([';', '|', '&', '\n', '\r', '`']) || part.contains("$(") {
+            return None;
+        }
+        if part.starts_with("node --test ") {
+            parts.push(part.to_owned());
+            continue;
+        }
+        let (program, args) = part.split_once(char::is_whitespace)?;
+        if program != "cargo" {
+            return None;
+        }
+        let mut args = args.trim_start();
+        if args.starts_with('+') {
+            args = args.split_once(char::is_whitespace)?.1.trim_start();
+        }
+        parts.push(format!("cargo +{ci} {args}"));
+    }
+    Some(parts.join(" && "))
+}
+
+async fn install(dir: &Path, ci: &str, clippy: bool, timeout: Duration) -> bool {
+    // A worker's minimal rustup profile doesn't include Clippy.
+    let component = if clippy { " --component clippy" } else { "" };
+    let command = format!("rustup toolchain install {ci}{component}");
+    let options = CheckOptions {
+        program: Some(command.split_whitespace().map(str::to_owned).collect()),
+        ..CheckOptions::default()
+    };
+    run_check_live("install-ci-rust", &command, dir, timeout, &options, |_| {})
+        .await
+        .passed
+}
+
+impl RustChecks {
+    pub(crate) async fn prepare(
+        failures: &[(FailedCheck, CiLog)],
+        checks: &[(&String, Option<&String>)],
+        dir: &Path,
+        worker: Option<&str>,
+        allowed: impl Fn() -> bool,
+        timeout: Duration,
+        named_tests: impl Fn(&str, &CiLog) -> bool,
+    ) -> (Self, BTreeMap<String, String>) {
+        let mut choice = Self::default();
+        let mut commands = BTreeMap::new();
+        let jobs: Vec<_> = failures
+            .iter()
+            .filter_map(|(check, log)| {
+                let ci = log.rustc.as_deref().filter(|v| release(v))?;
+                Some((check, log, ci))
+            })
+            .collect();
+        let mut installed = BTreeMap::new();
+        let mut notes = Vec::new();
+        let mut compared = BTreeSet::new();
+        for &(name, command) in checks {
+            let Some(command) = command else { continue };
+            let targets: BTreeSet<_> = jobs
+                .iter()
+                .filter(|(check, log, _)| {
+                    matches_job(name, command, check, log)
+                        || (command.starts_with("cargo test ") && named_tests(name, log))
+                })
+                .map(|&(_, _, ci)| ci)
+                .collect();
+            let Some(&ci) = targets.first() else { continue };
+            // A folder check can already select a different release from the worktree.
+            let local = if Versions::selector(command).is_some() {
+                Box::pin(Versions::probe(dir, command, &[]))
+                    .await
+                    .and_then(|tools| tools.rustc)
+            } else {
+                worker.map(str::to_owned)
+            };
+            for target in &targets {
+                compared.insert(*target);
+                if let Some(why) = local.as_deref().and_then(|v| difference(target, v))
+                    && !notes.contains(&why)
+                {
+                    notes.push(why);
+                }
+            }
+            if targets.len() > 1 {
+                notes.push(format!("CI used several Rust releases for `{name}`"));
+            } else if local.is_none() {
+                notes.push(format!(
+                    "CI ran rustc {ci}, couldn't verify this worker's rustc for `{name}`"
+                ));
+            } else if local.as_deref() == Some(ci) {
+                continue;
+            } else if !allowed() {
+                let why = "this worker doesn't allow Rust installs".to_owned();
+                if !notes.contains(&why) {
+                    notes.push(why);
+                }
+            } else if let Some(chosen) = selected(command, ci) {
+                let ok = match installed.get(ci) {
+                    Some(ok) => *ok,
+                    None => {
+                        let clippy = jobs
+                            .iter()
+                            .any(|(check, log, target)| *target == ci && clippy_job(check, log));
+                        let ok = install(dir, ci, clippy, timeout).await;
+                        installed.insert(ci, ok);
+                        if !ok {
+                            notes.push(format!("couldn't install rustc {ci}"));
+                        }
+                        ok
+                    }
+                };
+                if ok {
+                    choice.releases.insert(name.clone(), ci.to_owned());
+                    commands.insert(name.clone(), chosen);
+                    continue;
+                }
+            } else {
+                notes.push(format!("can't select CI's Rust for `{name}`"));
+            }
+            choice.left.push(name.clone());
+        }
+        for (_, _, ci) in jobs {
+            if compared.insert(ci)
+                && let Some(why) = worker.and_then(|v| difference(ci, v))
+            {
+                notes.push(why);
+            }
+        }
+        if !choice.releases.is_empty() {
+            let names = choice.releases.keys().cloned().collect::<Vec<_>>();
+            notes.push(format!("using CI's Rust for {}", conflicts_named(&names)));
+        }
+        if !choice.left.is_empty() {
+            notes.push(format!("left to CI: {}", conflicts_named(&choice.left)));
+        }
+        choice.note = notes.join("; ");
+        (choice, commands)
+    }
+
+    /// A late merge checks the signed work again. Don't bring back a deferred check
+    /// or run an overridden one with the default toolchain on that path.
+    pub(crate) fn for_merge(
+        &self,
+        share: &Share,
+        signed: &Evidence,
+        allowed: impl FnOnce() -> bool,
+    ) -> Option<(Share, Evidence)> {
+        if self.left.is_empty() && self.releases.is_empty() {
+            return None;
+        }
+        let mut share = share.clone();
+        let mut signed = signed.clone();
+        let mut left = self.left.clone();
+        let allowed = !self.releases.is_empty() && allowed();
+        for (name, ci) in &self.releases {
+            if allowed
+                && let Some(command) = share.checks.get_mut(name)
+                && let Some(chosen) = selected(command, ci)
+            {
+                *command = chosen;
+            } else {
+                left.push(name.clone());
+            }
+        }
+        signed.checks.retain(|c| !left.contains(&c.name));
+        share.pull_request_checks.retain(|n| !left.contains(n));
+        Some((share, signed))
+    }
+}

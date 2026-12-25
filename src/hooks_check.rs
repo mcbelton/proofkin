@@ -1106,6 +1106,7 @@ pub(crate) async fn run(
     env: &[(String, String)],
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
+    let toolchain = Box::pin(crate::toolchain::Versions::probe(dir, "", env)).await;
     let started = Instant::now();
     let slots = crate::check_slots::CheckSlots::for_user();
     // The sandbox's probe counts against the check's time limit too.
@@ -1116,7 +1117,7 @@ pub(crate) async fn run(
         }
         Err(_) => Err("looking for a sandbox took the check's whole time limit".to_owned()),
     };
-    run_with(
+    let mut result = run_with(
         dir,
         base,
         message,
@@ -1127,7 +1128,9 @@ pub(crate) async fn run(
         slots.as_ref(),
         progress,
     )
-    .await
+    .await;
+    result.toolchain = toolchain;
+    result
 }
 
 /// [`run`], started at `limit`'s instant and stopped once its time limit is up, with the hooks
@@ -1155,6 +1158,7 @@ async fn run_with(
         passed,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output: crate::evidence::tail(&crate::redact::redact(&output).0, OUTPUT_KEPT),
         cost: None,

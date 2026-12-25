@@ -1464,6 +1464,9 @@ pub struct ShareToolchain {
     /// `rustc --version`'s version, e.g. `1.93.1`. None: Rust didn't answer there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rustc: Option<String>,
+    /// The repository's rust-toolchain.toml channel or release, when it pins one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
     /// Where rustup took the toolchain from.
     pub source: ToolchainOrigin,
     /// The repository's `rust-version` (the package's, else the workspace's), if it has one.
@@ -2636,6 +2639,7 @@ mod tests {
 
         let toolchain = ShareToolchain {
             rustc: Some("1.93.1".into()),
+            pinned: None,
             source: ToolchainOrigin::DirectoryOverride,
             rust_version: Some("1.94".into()),
             meets: Some(false),

@@ -584,6 +584,14 @@ starts doesn't show. If its checks fail while CI is green, see
 slow on Windows, see
 [Faster builds on a Windows worker](troubleshooting.md#faster-builds-on-a-windows-worker).
 
+`proofkin doctor` asks each running profile about its connected workers. With `--profile`,
+it checks only that profile's peers and also compares its local folders. A `WARN` line
+names the folder, worker and versions, for example `belton-devbox runs rustc 1.100.1, CI
+last used 1.101.0`. The Peers data carries the same warning in `rust_toolchains` for each
+folder behind the last rustc the boss saw in that repository's CI or a numeric
+`rust-toolchain.toml` pin. Unknown versions and unnumbered channels like `stable` don't
+trigger a warning. This comparison doesn't change readiness or where steps run.
+
 The agent measures the same thing for each folder it shares whose checks run Cargo, with
 its own environment, when it starts, when the folder's path, checks or worktrees change,
 and otherwise at most hourly. Its share info (`/peers`) then carries the folder's

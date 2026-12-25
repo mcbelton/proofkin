@@ -1088,7 +1088,11 @@ pub(crate) async fn run_reporting(
         build: timeout,
         tests: timeout,
     };
-    run_limited(dir, start, ci, limits, env, builds, &mut progress).await
+    let toolchain = Box::pin(crate::toolchain::Versions::probe(dir, "", env)).await;
+    let (mut result, skipped) =
+        run_limited(dir, start, ci, limits, env, builds, &mut progress).await;
+    result.toolchain = toolchain;
+    (result, skipped)
 }
 
 /// Runs the `changed` check as [`run_reporting`] does, within `limits`.
@@ -1111,6 +1115,7 @@ async fn run_limited(
         passed,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output: crate::evidence::tail(&crate::redact::redact(&output).0, OUTPUT_KEPT),
         cost: None,
@@ -1389,6 +1394,7 @@ mod tests {
             passed: false,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1_800_000,
             output: "timed out after 1800s".into(),
             cost: None,

@@ -2024,7 +2024,7 @@ impl Inner {
                                 }
                             }
                         }
-                        let fix = rounds.ci_person_wait(&head, &names);
+                        let fix = self.ci_person_wait(&rounds, &head, &names, share, signed);
                         ci_needs_person = Some(match rerun {
                             FlakeRerun::No => fix,
                             FlakeRerun::Person(why) if rounds.can_ask_ci(&head) => {
@@ -2179,7 +2179,9 @@ impl Inner {
                                 rounds.end_ci(&head, stopped);
                             }
                             if needs_person {
-                                ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
+                                ci_needs_person = Some(
+                                    self.ci_person_wait(rounds, &head, &fixing, share, signed),
+                                );
                             }
                             last_wait.clear();
                         }
@@ -3081,6 +3083,46 @@ impl Inner {
         );
     }
 
+    pub(super) fn measured_rustc(&self, share: &Share, signed: &Evidence) -> Option<String> {
+        let tools = self.toolchains.lock().unwrap();
+        if let Some(version) = tools.get(&share.name).and_then(|t| t.rustc.clone()) {
+            return Some(version);
+        }
+        // A step can move. Its signed checks then describe a different machine.
+        if signed.signer_id != self.endpoint.id().to_string() {
+            return None;
+        }
+        signed
+            .checks
+            .iter()
+            .find_map(|c| c.toolchain.as_ref()?.rustc.clone())
+    }
+
+    pub(super) fn ci_person_wait(
+        &self,
+        rounds: &MaintenanceRounds,
+        head: &str,
+        names: &[String],
+        share: &Share,
+        signed: &Evidence,
+    ) -> String {
+        let wait = rounds.ci_person_wait(head, names);
+        if let Some(retry) = rounds.ci_retries.get(head)
+            && !retry.rust.note.is_empty()
+        {
+            return format!("{wait}; {}", retry.rust.note);
+        }
+        // The last fix can have pushed a new head with no rounds left. Reuse the
+        // logs read for its free flake re-run, without starting a tool or a round.
+        if let Some(ci) = rounds.flakes.get(head).and_then(|f| f.ci_rustc.as_deref())
+            && let Some(worker) = self.measured_rustc(share, signed)
+            && let Some(why) = crate::pulls::ci::rust::difference(ci, &worker)
+        {
+            return format!("{wait}; {why}");
+        }
+        wait
+    }
+
     /// The linked repository for a free flake re-run or a comparison with main.
     async fn ci_repository(
         &self,
@@ -3892,6 +3934,7 @@ mod tests {
             passed: false,
             fails_without_change: true,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1000,
             output: "boom".into(),
             cost: None,

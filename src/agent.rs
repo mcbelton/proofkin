@@ -2067,6 +2067,12 @@ impl Agent {
     /// from the profile's runs).
     pub fn machines_report(&self) -> crate::telemetry::MachinesReport {
         let peers = self.peers();
+        let ci = self
+            .inner
+            .pull_retries
+            .as_ref()
+            .map(crate::toolchain::CiHistory::for_display)
+            .unwrap_or_default();
         let mut history = self.machine_history();
         let ids: HashSet<&str> = peers
             .iter()
@@ -2078,6 +2084,7 @@ impl Agent {
                 .into_iter()
                 .map(|peer| crate::telemetry::MachinePeer {
                     name: peer.name,
+                    rust: ci.peer(&peer.shares),
                     version: peer.version,
                     machine: peer.machine,
                     running: peer.load.map_or(0, |load| load.running),
