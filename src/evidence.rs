@@ -1224,10 +1224,7 @@ async fn run_check_with_output(
             // scratch checkout on the host, even between sandboxed hook invocations.
             let toolchain = match name {
                 crate::spec::HOOKS | crate::spec::CHANGED => None,
-                _ => {
-                    let probe = crate::toolchain::Versions::probe(dir, command, &options.env);
-                    Box::pin(probe).await
-                }
+                _ => crate::toolchain::Versions::probe(dir, command, &options.env).await,
             };
             let home = slots.ok().map(|slots| slots.home.as_path());
             // What antivirus uses while it runs, for the profile whose folder it runs in.

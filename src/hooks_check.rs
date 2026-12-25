@@ -1106,7 +1106,7 @@ pub(crate) async fn run(
     env: &[(String, String)],
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
-    let toolchain = Box::pin(crate::toolchain::Versions::probe(dir, "", env)).await;
+    let toolchain = crate::toolchain::Versions::probe(dir, "", env).await;
     let started = Instant::now();
     let slots = crate::check_slots::CheckSlots::for_user();
     // The sandbox's probe counts against the check's time limit too.

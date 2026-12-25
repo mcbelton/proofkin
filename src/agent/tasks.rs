@@ -710,9 +710,10 @@ impl Inner {
                 .await;
         }
         if let Some(ask) = &task.pull_request {
-            return self
-                .open_pull_request(id, from, task_id, task, ask, origin, run)
-                .await;
+            return super::pull_rounds::on_heap(|| {
+                self.open_pull_request(id, from, task_id, task, ask, origin, run)
+            })
+            .await;
         }
         let executor = self
             .executor

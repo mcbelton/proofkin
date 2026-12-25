@@ -442,8 +442,10 @@ impl std::error::Error for OutsideConflicts {}
 /// The future `make` makes, made and kept on the heap. In a debug build, a future made in an
 /// async function itself takes its whole size in that function's stack frame, which is on the
 /// stack whenever the function is polled: a round's merge before its push, deep in the round,
-/// would overflow a test thread's stack resolving its conflicts (#1532, #2973).
-fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+/// would overflow a test thread's stack resolving its conflicts (#1532, #2973). So is each
+/// future from a step's task down to its CI fix's model and checks, or every one of them would
+/// hold all those below it.
+pub(super) fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
     Box::pin(make())
 }
 
@@ -2056,8 +2058,8 @@ impl Inner {
                 // again, told why, when its change breaks a lesson line rule (#3032), as often
                 // in all of the round's tries.
                 let fix = loop {
-                    let fixed = self
-                        .run_pull_task(
+                    let fixed = on_heap(|| {
+                        self.run_pull_task(
                             id,
                             task_id,
                             access,
@@ -2070,7 +2072,8 @@ impl Inner {
                             pulls.maintenance_check_timeout(),
                             handed.take(),
                         )
-                        .await;
+                    })
+                    .await;
                     let fixed = match fixed {
                         Ok(fixed) => fixed,
                         Err(error) if error.is::<NoCiChange>() => break None,
@@ -3881,8 +3884,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             *asks.ci_rustc.lock().unwrap() = Some(version.into());
         }
         let worker_rustc = if ci_rustc.is_some() {
-            let probe = crate::toolchain::Versions::probe(&wt.path, "cargo", &[]);
-            match Box::pin(probe).await {
+            match crate::toolchain::Versions::probe(&wt.path, "cargo", &[]).await {
                 Some(tools) => tools.rustc,
                 None => self.measured_rustc(share, signed),
             }
@@ -4014,15 +4016,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let chosen_commands;
         if let PullTask::Ci(failures, ..) = work {
             (retry.rust, chosen_commands) = if ci_rustc.is_some() {
-                Box::pin(RustChecks::prepare(
-                    failures,
-                    &checks,
-                    &wt.path,
-                    worker_rustc.as_deref(),
-                    || access >= Access::Full && self.controls.ci_rust_allowed(),
-                    check_timeout,
-                    |name, log| name == failing_name && !failing_tests(&log.text).cargo.is_empty(),
-                ))
+                on_heap(|| {
+                    RustChecks::prepare(
+                        failures,
+                        &checks,
+                        &wt.path,
+                        worker_rustc.as_deref(),
+                        || access >= Access::Full && self.controls.ci_rust_allowed(),
+                        check_timeout,
+                        |name, log| {
+                            name == failing_name && !failing_tests(&log.text).cargo.is_empty()
+                        },
+                    )
+                })
                 .await
             } else {
                 Default::default()

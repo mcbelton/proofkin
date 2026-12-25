@@ -1088,7 +1088,7 @@ pub(crate) async fn run_reporting(
         build: timeout,
         tests: timeout,
     };
-    let toolchain = Box::pin(crate::toolchain::Versions::probe(dir, "", env)).await;
+    let toolchain = crate::toolchain::Versions::probe(dir, "", env).await;
     let (mut result, skipped) =
         run_limited(dir, start, ci, limits, env, builds, &mut progress).await;
     result.toolchain = toolchain;

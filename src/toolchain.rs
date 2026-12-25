@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures_util::future::BoxFuture;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -139,40 +140,49 @@ impl Versions {
     /// that isn't known. Neither a missing component nor a missing toolchain is permission to
     /// install it. It runs `cargo-clippy` itself: an alias in the checkout's Cargo config can
     /// make `cargo clippy` run the repository's code, outside the check's sandbox.
-    pub(crate) async fn probe(dir: &Path, command: &str, env: &[(String, String)]) -> Option<Self> {
-        if !dir.join("Cargo.toml").is_file() && !dir.join("rust-toolchain.toml").is_file() {
-            return None;
-        }
-        let selector = match Selection::of(command) {
-            Selection::Default => None,
-            Selection::Named(name) => Some(format!("+{name}")),
-            Selection::Unmeasured => return None,
-        };
-        let run = |program: &str| {
-            let mut cmd = Command::new(program);
-            crate::evidence::check_environment(&mut cmd);
-            cmd.current_dir(dir)
-                .args(&selector)
-                .arg("-V")
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .env("RUSTUP_AUTO_INSTALL", "0")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            async move {
-                let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-                    .await
-                    .ok()?
-                    .ok()?;
-                out.status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    ///
+    /// Its future is made here and kept on the heap: checks run deep in a pull request round,
+    /// where a debug build would hold it in each caller's stack frame.
+    pub(crate) fn probe<'a>(
+        dir: &'a Path,
+        command: &'a str,
+        env: &'a [(String, String)],
+    ) -> BoxFuture<'a, Option<Self>> {
+        Box::pin(async move {
+            if !dir.join("Cargo.toml").is_file() && !dir.join("rust-toolchain.toml").is_file() {
+                return None;
             }
-        };
-        let (rustc, clippy) = tokio::join!(run("rustc"), run("cargo-clippy"));
-        Some(Self::parse(
-            rustc.as_deref().unwrap_or_default(),
-            clippy.as_deref().unwrap_or_default(),
-        ))
+            let selector = match Selection::of(command) {
+                Selection::Default => None,
+                Selection::Named(name) => Some(format!("+{name}")),
+                Selection::Unmeasured => return None,
+            };
+            let run = |program: &str| {
+                let mut cmd = Command::new(program);
+                crate::evidence::check_environment(&mut cmd);
+                cmd.current_dir(dir)
+                    .args(&selector)
+                    .arg("-V")
+                    .envs(env.iter().map(|(k, v)| (k, v)))
+                    .env("RUSTUP_AUTO_INSTALL", "0")
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                async move {
+                    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+                        .await
+                        .ok()?
+                        .ok()?;
+                    out.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                }
+            };
+            let (rustc, clippy) = tokio::join!(run("rustc"), run("cargo-clippy"));
+            Some(Self::parse(
+                rustc.as_deref().unwrap_or_default(),
+                clippy.as_deref().unwrap_or_default(),
+            ))
+        })
     }
 }
 

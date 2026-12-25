@@ -133,7 +133,7 @@ impl RustChecks {
             // A folder check can already select a different release from the worktree.
             let local = match Selection::of(command) {
                 Selection::Default => worker.map(str::to_owned),
-                Selection::Named(_) => Box::pin(Versions::probe(dir, command, &[]))
+                Selection::Named(_) => Versions::probe(dir, command, &[])
                     .await
                     .and_then(|tools| tools.rustc),
                 Selection::Unmeasured => None,

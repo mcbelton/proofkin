@@ -12,8 +12,8 @@ use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, VerifiedPullTask,
-    merge_wait_on, merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis,
-    pushed_wait,
+    merge_wait_on, merged_base_note, on_heap, pull_request_progress, pull_request_wait,
+    pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
@@ -803,8 +803,8 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let followed = self
-                .follow_pull_request(
+            let followed = on_heap(|| {
+                self.follow_pull_request(
                     pulls.as_ref(),
                     id,
                     task_id,
@@ -818,7 +818,8 @@ impl Inner {
                     ask.retry_profile.as_deref().unwrap_or(from),
                     &run.leftovers,
                 )
-                .await;
+            })
+            .await;
             drop(waiting);
             let (state, without_ci) = match followed? {
                 FollowEnd::Closed(state, without_ci) => (state, without_ci.map(|record| *record)),
@@ -2091,27 +2092,29 @@ impl Inner {
                             round =
                                 format!("update with {}", now.base.as_deref().unwrap_or("main"));
                         }
-                        let fixed = self.fix_pull_ci(
-                            pulls,
-                            id,
-                            task_id,
-                            share,
-                            opened,
-                            tip,
-                            now.base.as_deref(),
-                            closes,
-                            &ask.commit,
-                            signed,
-                            &queued,
-                            &ask.labels,
-                            &reruns,
-                            &round,
-                            has_round,
-                            merger,
-                            retry,
-                            flakes,
-                            &mut statuses,
-                        );
+                        let fixed = on_heap(|| {
+                            self.fix_pull_ci(
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                tip,
+                                now.base.as_deref(),
+                                closes,
+                                &ask.commit,
+                                signed,
+                                &queued,
+                                &ask.labels,
+                                &reruns,
+                                &round,
+                                has_round,
+                                merger,
+                                retry,
+                                flakes,
+                                &mut statuses,
+                            )
+                        });
                         let fixed = match unless_paused(&mut paused, fixed).await {
                             Ok(fixed) => fixed,
                             Err(began) => {
