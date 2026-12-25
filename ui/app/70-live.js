@@ -255,7 +255,9 @@ async function loadState() {
   heldEvents ??= [];
   // Live events mutate the page's lists. Keep the versioned snapshot separate so
   // a delta always merges into the exact state its `since` names.
-  const asked = readKept("/api/state", { list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store" }).then(loadCopy);
+  const asked = readKept("/api/state", {
+    list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store", reread: loadState, streamed: true,
+  }).then(loadCopy);
   stateRead = asked.then((s) => (Number.isFinite(s?.seq) ? s.seq : null), () => null);
   const s = await asked.catch((err) => {
     endLoad(load);
@@ -264,6 +266,15 @@ async function loadState() {
   });
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return endLoad(load);
   try {
+    // A cached snapshot can predate events already drawn before this read began.
+    // Keep those rows and replay only the events held during the read.
+    if (s.seq < snapshotSeq) {
+      releaseHeldEvents(snapshotSeq);
+      chaseState();
+      return;
+    }
+    stateCaughtUp();
+    const first = !state.me;
     // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
     // changes wait already: it is newer than those.
     const paused = live().paused;
@@ -285,7 +296,7 @@ async function loadState() {
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
       releases: s.releases ?? [],
       backlogNeedsYou: s.backlog_needs_you ?? [],
-      inboxCounts: {
+      inboxCounts: s.seq < inboxCountsShown().seq ? state.inboxCounts : {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
           ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you).length
@@ -298,7 +309,6 @@ async function loadState() {
     renderMe();
     if (delayedRefresh) showStreamDelayed();
     renderPlanDraftModels();
-    // A whole new state draws at once, with any redraws asked for before it (#3184).
     requestRedraw("peers");
     if (typeof renderProjects === "function") renderProjects();
     if (typeof startRender === "function") startRender();
@@ -306,7 +316,10 @@ async function loadState() {
       renderFeed();
       requestRedraw("tasks");
     }
-    flushRedraws();
+    // Keep the snapshot and event replay together. Only the first draw is
+    // split across frames; each pane reads the latest state when it draws.
+    if ((first || redraws().first) && typeof requestAnimationFrame === "function") redraws().first = true;
+    else flushRedraws();
     // The Ask conversation's turns follow their tasks, paused or not.
     syncAskTurns(paused ? s.tasks : undefined);
     renderApprovals();
@@ -332,6 +345,46 @@ async function loadState() {
   } finally {
     endLoad(load);
   }
+}
+
+/** Reads the state again after a wait: the snapshot just read is older than the events drawn, so
+ * it wasn't shown, and no later event may tell of what else it brought. A few tries, each after
+ * twice as long, then none until a snapshot is as new as the page (stateCaughtUp). A try due
+ * while the page is hidden waits until it shows (chaseShown). */
+function chaseState() {
+  const retries = 6;
+  const chase = chaseState.chase ??= { tries: 0, timer: null, hidden: false };
+  if (chase.timer !== null || chase.hidden || authLost || chase.tries >= retries) return;
+  chase.timer = setTimeout(() => {
+    chase.timer = null;
+    chase.hidden = pageHidden();
+    if (!chase.hidden) chaseRead();
+  }, 1000 * 2 ** chase.tries);
+  chase.tries += 1;
+}
+
+/** One try of chaseState. */
+function chaseRead() {
+  loadState().catch(() => {
+    // Still behind: a read that failed after its snapshot was shown isn't tried again.
+    if (chaseState.chase.tries) chaseState();
+  });
+}
+
+/** The page shows again: makes the try that came due while it was hidden, if any. */
+function chaseShown() {
+  const chase = chaseState.chase;
+  if (!chase?.hidden) return;
+  chase.hidden = false;
+  chaseRead();
+}
+
+/** The page shows a snapshot as new as its events: chaseState has nothing left to read. */
+function stateCaughtUp() {
+  const chase = chaseState.chase;
+  if (!chase) return;
+  if (chase.timer !== null) clearTimeout(chase.timer);
+  Object.assign(chase, { tries: 0, timer: null, hidden: false });
 }
 
 /** The reads shared by Settings, Get started and live updates. */
@@ -419,21 +472,30 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
+const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
 let heldEvents = [];
 let snapshotSeq;
+/** The `seq` of the Inbox event whose counts show: an older snapshot doesn't replace them. A
+ * function, as live() is, so the page's other functions reach it wherever they run. */
+function inboxCountsShown() {
+  return inboxCountsShown.state ??= { seq: undefined };
+}
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
 const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
-  if (STATE_EVENTS.has(msg.type) || (msg.collection === "inbox" && msg.inbox_counts)) {
+  const inboxCounts = msg.collection === "inbox" && msg.inbox_counts;
+  if (STATE_EVENTS.has(msg.type) || inboxCounts) {
     if (heldEvents) {
       heldEvents.push(msg);
       return;
     }
     // An older agent may not send sequence numbers.
     if (msg.seq <= snapshotSeq) return;
+    // The Inbox's counts have a guard of their own (inboxCountsShown): a snapshot behind them
+    // still shows the rest of what it brings.
+    if (!inboxCounts && Number.isFinite(msg.seq)) snapshotSeq = msg.seq;
   }
   applyEvent(msg);
   // Get started, shown, reads its steps again on the events that change them (ui/start.js).
@@ -452,10 +514,13 @@ function connectEvents() {
   events = source;
   watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
   // Reads again what the page shows: changes made while no stream was open show.
-  const reload = () => {
-    // A reconnect can be to a restarted agent whose sequence starts over.
-    heldEvents = [];
+  const reload = (opened) => {
+    // A reconnect can be to a restarted agent whose sequence starts over. Once the stream has
+    // said where it starts, keep what it sent since: the next state may cover only `opened`.
+    heldEvents = opened === undefined ? [] : (heldEvents ?? []).filter((msg) => msg.seq > opened);
     snapshotSeq = undefined;
+    inboxCountsShown().seq = undefined;
+    heardSeq = null;
     beginLoad();
     loadState().catch((err) => toast(err.message, "error"));
     Promise.resolve(liveSkills()).catch(() => {});
@@ -476,7 +541,9 @@ function connectEvents() {
       source.awaitOpened = true;
       return;
     }
-    source.awaitOpened = false;
+    // A native reconnect can read the cached state before the server's `opened`
+    // watermark is ready. Check that read against the watermark as well.
+    source.awaitOpened = true;
     reload();
   };
   source.addEventListener("opened", async (e) => {
@@ -490,7 +557,7 @@ function connectEvents() {
     const read = await stateRead;
     const known = Math.max(read ?? -Infinity, heard ?? -Infinity);
     if (events !== source) return;
-    if (!(known >= opened)) reload();
+    if (!(known >= opened)) reload(opened);
     else liveBack();
   });
   source.onmessage = (e) => {
@@ -566,8 +633,12 @@ function watchStream(source, wait) {
 function followTabVisibility() {
   document.addEventListener("visibilitychange", () => {
     if (authLost) return;
-    if (document.visibilityState === "hidden") pauseEvents();
-    else if (streamPaused) connectEvents();
+    if (document.visibilityState === "hidden") {
+      pauseEvents();
+      return;
+    }
+    if (streamPaused) connectEvents();
+    chaseShown();
   });
 }
 
@@ -646,6 +717,7 @@ function refreshSlowPanels() {
 
 function applyEvent(msg) {
   if (msg.type === "feed") {
+    if (msg.item.id != null && state.feed.some((item) => item.id === msg.item.id)) return;
     // The owner's own message shows at once, after what the feed held back.
     if (msg.item.self) liveRelease("feed");
     if (msg.item.self || !liveHold({ part: "feed", item: msg.item, count: 1 })) {
@@ -717,6 +789,7 @@ function applyEvent(msg) {
   else if (msg.type === "collection") {
     if (msg.collection === "inbox" && msg.inbox_counts && msg.version > (keptHeard().get("inbox") ?? -1)) {
       state.inboxCounts = msg.inbox_counts;
+      inboxCountsShown().seq = msg.seq;
       requestRedraw("needs-you");
     }
     onCollectionEvent(msg);

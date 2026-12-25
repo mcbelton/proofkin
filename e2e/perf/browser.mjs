@@ -4,11 +4,13 @@
 // updates measured.
 import { expect } from "@playwright/test";
 import { runStream } from "./stream.mjs";
-import { TRACE_CATEGORIES, analyzeTrace, windowResult } from "./measure.mjs";
+import { NetworkLog, TRACE_CATEGORIES, analyzeTrace, interactiveAt, staticSummary, windowResult } from "./measure.mjs";
 
 /** How long each window of live updates lasts: the budgets are a minute's. */
 export const SECONDS = 60;
 export const VIEWPORT = { width: 1440, height: 900 };
+export const LIVE_SHAPED_VIEWPORT = { width: 1440, height: 1000 };
+const INTERACTIVE_QUIET = 5000;
 
 /** In the page, before its scripts: it is shown, as a person's open tab is. */
 export function shown() {
@@ -40,6 +42,52 @@ export async function stopTrace(cdp, warnings, what) {
   await cdp.send("IO.close", { handle: stream });
   const parsed = JSON.parse(Buffer.concat(parts).toString("utf8"));
   return Array.isArray(parsed) ? parsed : parsed.traceEvents ?? [];
+}
+
+/** From the link in a fresh context through the first draw and its quiet window.
+ * Wait for late API calls too, including ones started during the five seconds. */
+export async function coldLoad(page, agent, warnings, label) {
+  await page.clock.setFixedTime(agent.nowMs);
+  await page.addInitScript(shown);
+  const cdp = await page.context().newCDPSession(page);
+  const net = new NetworkLog(agent.origin);
+  net.attach(cdp);
+  await cdp.send("Network.enable");
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await startTrace(cdp);
+  const from = net.now();
+  await page.goto(agent.link, { waitUntil: "commit" });
+  const ready = await (await page.waitForFunction(
+    () => document.querySelector("#me-name")?.textContent === "boss" && performance.now(),
+    undefined, { polling: "raf", timeout: 120000 },
+  )).jsonValue();
+  expect(await page.evaluate(() => document.visibilityState), "the page must say it is shown").toBe("visible");
+  await sleep(INTERACTIVE_QUIET);
+  const settled = await net.waitForQuiet({ since: from, quiet: 1000, cap: 30000 });
+  const use = net.usage(from, settled.at);
+  const trace = analyzeTrace(await stopTrace(cdp, warnings, `${label} cold load`), { origin: agent.origin, zero: "navigation" });
+  const timing = await page.evaluate(() => {
+    const nav = performance.getEntriesByType("navigation")[0];
+    const fcp = performance.getEntriesByName("first-contentful-paint")[0];
+    return { dcl: nav?.domContentLoadedEventEnd ?? 0, fcp: fcp?.startTime ?? null };
+  });
+  const cold = {
+    requests: use.requests,
+    api_bytes: use.bytes,
+    interactive_ms: trace.longest_task_ms === null
+      ? null
+      : interactiveAt({ ready, dcl: timing.dcl, longTasks: trace.long_tasks, quiet: INTERACTIVE_QUIET }),
+    ready_ms: Math.round(ready),
+    fcp_ms: timing.fcp === null ? null : Math.round(timing.fcp),
+    dcl_ms: Math.round(timing.dcl),
+    settled_ms: Math.round(settled.at - from),
+    settled_capped: settled.capped,
+    endpoints: use.endpoints,
+    longest_task_ms: trace.longest_task_ms,
+    long_tasks: trace.long_tasks,
+    redraw: trace.redraw,
+  };
+  return { cdp, net, cold, statics: staticSummary(net.staticFiles(from, net.now())) };
 }
 
 /** Shows the Tasks pane, folded or behind its tab. */

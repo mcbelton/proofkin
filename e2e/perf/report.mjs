@@ -60,21 +60,23 @@ export function size(bytes) {
 export function amount(value, unit) {
   if (unit === "bytes") return size(value);
   if (unit === "bytes/min") return `${size(value)} a minute`;
-  if (unit === "ms") return `${number(value)} ms`;
+  if (unit === "ms") return `${number(value, 3)} ms`;
   return `${number(value, 1)}${unit ? ` ${unit}` : ""}`;
 }
 
 function describeTask(t) {
   const parts = Object.entries(t.breakdown ?? {}).filter(([, ms]) => ms >= 1).map(([k, ms]) => `${k} ${number(ms)} ms`);
   const window = t.window ? ` (${t.window})` : "";
-  return `${number(t.duration_ms)} ms at ${number(t.start_ms / 1000, 1)} s${window}: ${t.name}${parts.length ? ` [${parts.join(", ")}]` : ""}`;
+  return `${amount(t.duration_ms, "ms")} at ${number(t.start_ms / 1000, 1)} s${window}: ${t.name}${parts.length ? ` [${parts.join(", ")}]` : ""}`;
 }
 
 function describeEndpoint(e, by) {
   const requests = `${number(e.requests)} request${e.requests === 1 ? "" : "s"}`;
   if (by === "requests") return `${e.endpoint}: ${requests}, ${size(e.bytes)}`;
   if (by === "bytes_per_minute") return `${e.endpoint}: ${size(e.bytes_per_minute)} a minute (${number(e.requests_per_minute ?? e.requests, 1)} requests a minute)`;
-  if (by === "ms") return `${e.endpoint}: ${number(e.ms)} ms at most (${requests})`;
+  if (by === "ms" && e.failure) return `${e.endpoint}: ${e.failure} (${amount(e.ms, "ms")} at most)`;
+  if (by === "ms" && e.pending_ms != null) return `${e.endpoint}: still waiting after ${amount(e.pending_ms, "ms")}`;
+  if (by === "ms") return `${e.endpoint}: ${amount(e.ms, "ms")} at most (${requests})`;
   return `${e.endpoint}: ${size(e.bytes)} (${requests})`;
 }
 
@@ -95,19 +97,20 @@ function eachKindFirst(list, kind, n) {
   return list.filter((x) => picked.has(x));
 }
 
-/** What is behind missed budget `b` in `results`, most first: at most five lines a source. */
+/** Name every cold-load violation, and the top five contributors to other misses. */
 function behind(results, b) {
   const lines = [];
   for (const from of b.behind ?? []) {
     const value = valueAt(results, from.from);
     if (from.kind === "endpoints") {
       const key = from.by ?? "bytes";
-      const list = (value ?? []).filter((e) => e[key] > 0).sort((x, y) => y[key] - x[key]);
-      lines.push(...list.slice(0, 5).map((e) => describeEndpoint(e, key)));
+      const list = (value ?? []).filter((e) => from.over_limit ? e.failure || e.pending_ms != null || e[key] > b.limit : e[key] > 0)
+        .sort((x, y) => y[key] - x[key]);
+      lines.push(...(b.per_fixture ? list : list.slice(0, 5)).map((e) => describeEndpoint(e, key)));
     } else if (from.kind === "long_tasks") {
       const list = (value ?? []).filter((t) => !from.over_limit || t.duration_ms > b.limit)
         .sort((x, y) => y.duration_ms - x.duration_ms);
-      lines.push(...eachKindFirst(list, (t) => t.name, 5).map(describeTask));
+      lines.push(...(b.per_fixture ? list : eachKindFirst(list, (t) => t.name, 5)).map(describeTask));
     } else if (from.kind === "elements" && value) {
       lines.push(...(value.largest ?? []).slice(0, 5).map((c) => `${c.selector}: ${number(c.elements)} elements${value.where ? ` (on ${value.where})` : ""}`));
     } else if (from.kind === "files") {
@@ -126,14 +129,27 @@ function behind(results, b) {
  * `behind`, what is behind a missed one.
  */
 export function judge(results, budgets) {
-  return budgets.map((b) => {
-    const value = valueAt(results, b.measure);
+  // Keep the original 10x paths for saved reports. Both cold loads are required, even
+  // when a fixture is absent from the input to the command that rejudges the report.
+  const checks = budgets.flatMap((b) => !b.per_fixture ? [b] : [
+    { ...b, title: `10x: ${b.title}` },
+    {
+      ...b, id: `live-shaped-${b.id}`, title: `Live-shaped (1x): ${b.title}`, measure: `live_shaped.${b.measure}`,
+      behind: b.behind.map((source) => ({ ...source, from: `live_shaped.${source.from}` })),
+    },
+  ]);
+  return checks.map((b) => {
+    let value = valueAt(results, b.measure);
+    if (b.max) {
+      value = Array.isArray(value) && value.length && value.every((e) => Number.isFinite(e[b.max]) && !e.failure && e.pending_ms == null)
+        ? Math.max(...value.map((e) => e[b.max])) : null;
+    }
     const allowed = b.limit + (b.limit * b.margin_percent) / 100;
     const verdict = {
       id: b.id, title: b.title, measure: b.measure, unit: b.unit, limit: b.limit, margin_percent: b.margin_percent,
       allowed, mode: b.mode, value: null, missed: true, over: null, over_percent: null, behind: [],
     };
-    if (typeof value !== "number" || !Number.isFinite(value)) return { ...verdict, error: `${b.measure} was not measured` };
+    if (!Number.isFinite(value)) return { ...verdict, error: `${b.measure} was not measured`, behind: behind(results, b) };
     const missed = value > allowed;
     return {
       ...verdict, value, missed,
@@ -152,9 +168,9 @@ export function failing(verdicts) {
 /** What a verdict says in one line. */
 export function describeVerdict(v) {
   if (v.error) return `${v.title}: ${v.error}`;
-  const limit = `${amount(v.limit, v.unit)} (${amount(v.allowed, v.unit)} with its ${v.margin_percent}% margin)`;
+  const limit = amount(v.limit, v.unit) + (v.margin_percent ? ` (${amount(v.allowed, v.unit)} with its ${v.margin_percent}% margin)` : "");
   if (!v.missed) return `${v.title}: ${amount(v.value, v.unit)}, within ${limit}`;
-  const percent = v.over_percent !== null ? ` (+${v.over_percent}%)` : "";
+  const percent = v.over_percent ? ` (+${v.over_percent}%)` : "";
   return `${v.title}: ${amount(v.value, v.unit)}, ${amount(v.over, v.unit)} over its limit of ${limit}${percent}`;
 }
 
@@ -169,7 +185,8 @@ export function annotations(verdicts) {
   return verdicts.filter((v) => v.missed).map((v) => {
     const command = v.mode === "fail" ? "error" : "warning";
     const title = commandProperty(`Performance budget missed: ${v.title}`);
-    const message = commandData([describeVerdict(v), ...v.behind.slice(0, 3)].join("\n"));
+    const details = v.mode === "fail" ? v.behind : v.behind.slice(0, 3);
+    const message = commandData([describeVerdict(v), ...details].join("\n"));
     return `::${command} title=${title}::${message}`;
   });
 }
@@ -195,7 +212,7 @@ function table(headers, rows) {
 function result(v) {
   if (v.error) return v.mode === "fail" ? "❌ not measured" : "⚠️ not measured";
   if (!v.missed) return "✅ within";
-  const percent = v.over_percent !== null ? ` (+${v.over_percent}%)` : "";
+  const percent = v.over_percent ? ` (+${v.over_percent}%)` : "";
   return `${v.mode === "fail" ? "❌" : "⚠️"} missed by ${amount(v.over, v.unit)}${percent}`;
 }
 
@@ -230,16 +247,23 @@ export function markdown(results, verdicts) {
     }
     out.push("");
   }
-  const c = results.cold;
-  if (c) {
-    out.push("### Cold load", "",
+  const loads = [["10x", results], ["Live-shaped (1x)", results.live_shaped]];
+  for (const [label, run] of loads) {
+    const c = run?.cold;
+    if (!c) continue;
+    out.push(`### Cold load: ${label}`, "");
+    if (run === results.live_shaped && run.fixture && run.viewport) {
+      out.push(`${number(run.fixture.tasks)} tasks, ${number(run.fixture.runs)} runs at ${run.viewport.width} × ${run.viewport.height}.`, "");
+    }
+    out.push(
       `Interactive at ${number(c.interactive_ms)} ms (ready at ${number(c.ready_ms)} ms, first contentful paint at`
       + ` ${c.fcp_ms === null || c.fcp_ms === undefined ? "—" : `${number(c.fcp_ms)} ms`}, DOMContentLoaded at ${number(c.dcl_ms ?? 0)} ms);`
       + ` the API quiet at ${number(c.settled_ms)} ms${c.settled_capped ? " (it never went quiet: measured up to then)" : ""}.`
-      + ` ${number(c.requests)} API requests, ${size(c.api_bytes)}; longest task ${number(c.longest_task_ms)} ms;`
+      + ` ${number(c.requests)} API requests, ${size(c.api_bytes)}; longest task ${amount(c.longest_task_ms, "ms")};`
       + ` redraw (script / style / layout / paint) ${redrawCells(c.redraw)}.`, "");
-    out.push(table(["Endpoint", "Requests", "Bytes", "Slowest"], (c.endpoints ?? []).slice(0, 15)
-      .map((e) => [e.endpoint, number(e.requests), size(e.bytes), e.ms ? `${number(e.ms)} ms` : "—"])), "");
+    out.push(table(["Endpoint", "Requests", "Bytes", "Slowest"], (c.endpoints ?? [])
+      .map((e) => [e.endpoint, number(e.requests), size(e.bytes),
+        e.pending_ms != null ? `pending after ${amount(e.pending_ms, "ms")}` : amount(e.ms, "ms")])), "");
   }
   const live = results.live;
   if (live) {
@@ -255,13 +279,13 @@ export function markdown(results, verdicts) {
     }
   }
   const tasks = [
-    ...(c?.long_tasks ?? []).map((t) => ({ ...t, window: "cold load" })),
+    ...loads.flatMap(([label, run]) => (run?.cold?.long_tasks ?? []).map((t) => ({ ...t, window: `${label} cold load` }))),
     ...(live?.long_tasks ?? []),
     ...(results.openings ?? []).flatMap((o) => (o.long_tasks ?? []).map((t) => ({ ...t, window: o.name }))),
   ].sort((a, b) => b.duration_ms - a.duration_ms);
   if (tasks.length) {
     out.push("### Long tasks", "", table(["When", "Start", "Length", "Function", "Script / style / layout / paint / other"],
-      tasks.slice(0, 20).map((t) => [t.window, `${number(t.start_ms / 1000, 1)} s`, `${number(t.duration_ms)} ms`, t.name,
+      tasks.slice(0, 20).map((t) => [t.window, `${number(t.start_ms / 1000, 1)} s`, amount(t.duration_ms, "ms"), t.name,
         t.breakdown ? `${redrawCells(t.breakdown).replace(" ms", "")} / ${number(t.breakdown.other)} ms` : "—"])), "");
   }
   if (results.openings?.length) {

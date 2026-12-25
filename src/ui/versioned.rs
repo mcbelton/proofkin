@@ -147,6 +147,23 @@ pub(super) struct Collection {
     kept: Option<(PathBuf, u64)>,
 }
 
+/// A published version and its delta history, never shared with the writer.
+pub(super) struct Frozen {
+    name: &'static str,
+    log: Log,
+}
+
+impl Frozen {
+    pub fn version(&self) -> u64 {
+        self.log.version
+    }
+
+    pub fn reading(&self, since: Option<u64>) -> Reading {
+        self.log.reading(self.name, since)
+    }
+}
+
+#[derive(Clone)]
 struct Log {
     version: u64,
     /// The version `kept` holds: no version from here on was given before it was saved.
@@ -157,6 +174,7 @@ struct Log {
     changes: VecDeque<Entry>,
 }
 
+#[derive(Clone)]
 struct Entry {
     version: u64,
     id: String,
@@ -233,6 +251,15 @@ impl Collection {
     /// The version now.
     pub fn version(&self) -> u64 {
         self.log.lock().unwrap().version
+    }
+
+    /// A read-only copy for a published snapshot. Its deltas stay at that snapshot's
+    /// version while the next refresh records changes and reserves versions on disk.
+    pub fn frozen(&self) -> Frozen {
+        Frozen {
+            name: self.name,
+            log: self.log.lock().unwrap().clone(),
+        }
     }
 
     /// Records that the items `changes` names changed, once that change is saved: the version
@@ -316,18 +343,21 @@ impl Collection {
     /// What a request for the changes since `since` answers, decided at the version now. Take
     /// it before reading the items (see the module's doc).
     pub fn reading(&self, since: Option<u64>) -> Reading {
-        let log = self.log.lock().unwrap();
-        Reading {
-            name: self.name,
-            version: log.version,
-            since,
-            delta: since.and_then(|since| log.delta(since)),
-            shape: None,
-        }
+        self.log.lock().unwrap().reading(self.name, since)
     }
 }
 
 impl Log {
+    fn reading(&self, name: &'static str, since: Option<u64>) -> Reading {
+        Reading {
+            name,
+            version: self.version,
+            since,
+            delta: since.and_then(|since| self.delta(since)),
+            shape: None,
+        }
+    }
+
     /// Drops the oldest changes, a version's at a time, while more than `capacity` are kept.
     fn trim(&mut self, capacity: usize) {
         while self.changes.len() > capacity {
@@ -523,7 +553,7 @@ impl Reading {
     }
 
     /// `body` as the `200` answer, with the version's `ETag`.
-    pub fn respond(&self, body: Value) -> Response {
+    pub fn respond(&self, body: impl Serialize) -> Response {
         let mut res = Json(body).into_response();
         res.headers_mut().extend(self.headers());
         res

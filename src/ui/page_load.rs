@@ -102,11 +102,27 @@ async fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Reply {
 
 /// The web UI of a new profile in `root`: its agent, its server and the server's port.
 async fn served(root: &std::path::Path) -> (Agent, UiServer, u16) {
+    serve(root, false).await
+}
+
+async fn serve(root: &std::path::Path, workers: bool) -> (Agent, UiServer, u16) {
     let profile = crate::profile::Profile::open_in(root, "owner").unwrap();
     let mut config = AgentConfig::new("owner", profile.identity().unwrap());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     let (agent, events) = Agent::bind(config).await.unwrap();
+    let workers = workers.then(|| {
+        crate::workers::Supervisor::new(
+            profile.clone(),
+            agent.clone(),
+            crate::workers::Launch {
+                exe: root.join("unused"),
+                network: Network::Local,
+                ip: None,
+                bridge: None,
+            },
+        )
+    });
     let info = UiInfo {
         profile,
         network: Network::Local,
@@ -115,7 +131,7 @@ async fn served(root: &std::path::Path) -> (Agent, UiServer, u16) {
         workspace: root.to_path_buf(),
         providers: Vec::new(),
         accounts: Vec::new(),
-        workers: None,
+        workers,
     };
     let server = super::start(
         agent.clone(),
@@ -128,6 +144,137 @@ async fn served(root: &std::path::Path) -> (Agent, UiServer, u16) {
     .unwrap();
     let port = server.shared.port.load(Ordering::Relaxed);
     (agent, server, port)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_and_workers_answer_while_the_peer_list_is_locked_then_show_the_changes() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = serve(root.path(), true).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let headers = [("Authorization", bearer.as_str())];
+    let read = async |path: &str| {
+        let reply = get(port, path, &headers).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    let first = read("/api/state").await;
+    assert_eq!(read("/api/workers").await["folders"], json!([]));
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let peer = agent.clone();
+    let slow = tokio::task::spawn_blocking(move || {
+        peer.with_peers_locked(|| {
+            locked.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(15));
+        });
+    });
+    ready.await.unwrap();
+    s.info
+        .profile
+        .update_shares(|shares| {
+            shares.add("app", root.path(), crate::llm::Access::ReadOnly)?;
+            Ok(())
+        })
+        .unwrap();
+    s.add_task(&super::tests::task(7, "running", None));
+    s.send(json!({ "type": "workers" }));
+    let (state, workers) = tokio::join!(read("/api/state"), read("/api/workers"));
+    assert_eq!(state["state_refreshing"], true);
+    assert_eq!(workers["state_refreshing"], true);
+    // A second event after the refresh started must not get lost.
+    s.add_task(&super::tests::task(8, "running", None));
+    release
+        .send(())
+        .expect("both reads finished before the peer");
+    slow.await.unwrap();
+    assert_eq!(state["tasks"], first["tasks"]);
+    assert_eq!(workers["folders"], json!([]));
+    // Don't poll the endpoints: the events alone must have started the refreshes.
+    let wait = Duration::from_secs(15);
+    s.page_state.settled_within(wait).await;
+    s.workers.settled_within(wait).await;
+    let delta = read(&format!("/api/state?since={}", first["version"])).await;
+    assert_eq!(delta["full"], false);
+    assert_eq!(delta["added"][0]["id"], 7);
+    assert_eq!(delta["added"][1]["id"], 8);
+    assert!(delta["seq"].as_u64() > first["seq"].as_u64());
+    assert_eq!(read("/api/workers").await["folders"][0]["name"], "app");
+    agent.shutdown().await;
+}
+
+/// A folder shared from a terminal sends no event: an ordinary read answers from the last
+/// list, and the New worker dialog's (`?accounts=true`) waits for the current one.
+#[tokio::test]
+async fn the_new_worker_dialog_reads_folders_changed_in_a_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let bearer = format!("Bearer {}", server.shared.token);
+    let read = async |path: &str| {
+        let reply = get(port, path, &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    server
+        .shared
+        .info
+        .profile
+        .update_shares(|shares| {
+            shares.add("app", root.path(), crate::llm::Access::ReadOnly)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read("/api/workers").await["folders"], json!([]));
+    let dialog = read("/api/workers?accounts=true").await;
+    assert_eq!(dialog["folders"][0]["name"], "app");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let read = async || {
+        let reply = get(port, "/api/skills", &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    let first = read().await;
+    assert!(first["agents"].is_array());
+    assert!(!first["skills"].as_array().unwrap().is_empty());
+    s.info
+        .profile
+        .skills()
+        .add("new-skill", "New skill")
+        .unwrap();
+    assert_eq!(read().await["skills"], first["skills"]);
+    s.send(json!({ "type": "tools" }));
+    s.skills
+        .settled_within(std::time::Duration::from_secs(10))
+        .await;
+    let next = read().await;
+    let skill = next["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "new-skill")
+        .expect("the tools event refreshed the skills");
+    assert_eq!(skill["sharing"]["scope"], "any");
+    s.info
+        .profile
+        .skills()
+        .add_agent("helper", "Help with the build")
+        .unwrap();
+    s.send(json!({ "type": "factory", "agent": "helper" }));
+    s.skills
+        .settled_within(std::time::Duration::from_secs(10))
+        .await;
+    assert_eq!(read().await["agents"][0]["name"], "helper");
+    agent.shutdown().await;
 }
 
 /// The static files `page` loads from this server, as its tags ask for them: each script's
@@ -300,6 +447,7 @@ async fn api_json_is_compressed() {
             row.id = id;
             row
         }));
+    server.shared.page_state.refreshed().await;
 
     let plain = get(port, "/api/state", &[auth, ("Accept-Encoding", "identity")]).await;
     assert_eq!(plain.status, 200, "{}", plain.head);
@@ -355,6 +503,7 @@ async fn api_json_is_compressed() {
     }
 
     server.shared.tasks.lock().unwrap()[49].target = "other:app".into();
+    server.shared.page_state.refreshed().await;
     let path = format!("/api/state?since={version}");
     let changed = get(port, &path, &[auth, ("If-None-Match", &etag)]).await;
     assert_eq!(changed.status, 200, "{}", changed.head);
@@ -375,6 +524,7 @@ async fn api_json_is_compressed() {
         task.id = 501;
         tasks.push(task);
     }
+    server.shared.page_state.refreshed().await;
     let path = format!("/api/state?since={}", delta["version"]);
     let changed = get(port, &path, &[auth]).await;
     let delta: Value = serde_json::from_slice(&changed.body).unwrap();

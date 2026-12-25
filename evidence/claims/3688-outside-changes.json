@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "UI-STATE-RETRIES-3688",
+      "area": "ui",
+      "claim": "A page whose state read is older than the updates it shows reads again at most six times, with growing waits, then stops until a state catches up. It never reads while its tab is hidden: a retry that comes due then is made once the tab shows. Inbox counts that arrive with an Inbox event neither hold back an older state's other fields nor are undone by it. An idle page reads no collection.",
+      "tests": [
+        "ui::a_page_behind_its_events_reads_nothing_while_hidden_and_stops_after_its_retries",
+        "ui::a_state_older_than_the_inbox_counts_shows_and_keeps_them",
+        "ui::an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed",
+        "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages"
+      ]
+    },
+    {
+      "id": "UI-OUTSIDE-CHANGES-3688",
+      "area": "ui",
+      "claim": "GET /api/state shows a change that a command made to the saved peer settings, such as proofkin peers ignore, though no event says so: the read compares them with its snapshot's and waits for a refresh when they differ. The page asks for the skills as they are now, so a skill saved outside it shows when its list is read again.",
+      "tests": [
+        "ui::cli_ignore_removes_refusals_from_state_and_updates_open_pages",
+        "ui::the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_owner_can_change_it"
+      ]
+    }
+  ]
+}

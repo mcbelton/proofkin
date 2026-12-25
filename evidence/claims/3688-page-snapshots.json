@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "UI-PAGE-SNAPSHOTS-3688",
+      "area": "ui",
+      "claim": "The first view's published reads return the last snapshot even during publication. GET /api/state and GET /api/workers answer while a slow peer listing holds the peer lock. After it releases, event-driven refreshes expose the changed worker folders and both new tasks in the versioned delta. GET /api/skills serves the last listing without rescanning on each request and refreshes it on a tools event, including sharing scopes. A stale snapshot cannot undo a live task update: the page reads the state again, a bounded number of times, until it is as new as the events drawn. The page checks the stream watermark even on a native reconnect.",
+      "tests": [
+        "lib::ui::cached::published_reads_do_not_wait_for_the_refresh_slot",
+        "ui::held_task_events_only_apply_if_newer_than_the_page_state",
+        "ui::a_hidden_tab_closes_its_stream_and_shown_again_reads_what_it_shows",
+        "lib::ui::page_load::state_and_workers_answer_while_the_peer_list_is_locked_then_show_the_changes",
+        "lib::ui::page_load::skills_serve_the_last_listing_until_a_tools_event_refreshes_it",
+        "lib::ui::page_load::api_json_is_compressed",
+        "lib::ui::live::the_live_stream_tells_a_slow_page_to_reopen_and_ends_when_its_channel_closes"
+      ]
+    }
+  ]
+}

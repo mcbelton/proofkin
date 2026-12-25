@@ -4,7 +4,8 @@
 //! their owner's sign-ins, so this profile can also sign in to Copilot here, with
 //! an account of the GitHub CLI.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -12,7 +13,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, AppState, ControlBody, Shared, bad_request, internal};
+use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, internal};
 use crate::agent::PeerInfo;
 use crate::auth::{LoginMethod, ProviderTools};
 use crate::llm::Provider;
@@ -74,59 +75,91 @@ pub(super) struct ListQuery {
     accounts: bool,
 }
 
-/// This profile's workers, what they could run on (its sign-ins) and the folders
-/// they could work in (its shared folders).
-pub(super) async fn list(
-    State(s): State<AppState>,
-    Query(query): Query<ListQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let me = s.info.profile.reload().map_err(internal)?;
+pub(super) fn kept(me: Weak<Shared>) -> cached::Cached<Result<Arc<Value>, String>> {
+    cached::Cached::fallible("digital workers", Duration::from_secs(5), move || {
+        let s = me.upgrade().ok_or("the web UI stopped")?;
+        workers_json(&s).map(Arc::new).map_err(|e| e.to_string())
+    })
+}
+
+fn workers_json(s: &Shared) -> anyhow::Result<Value> {
+    let me = s.info.profile.reload()?;
     let signed_in: Vec<Value> = [Provider::Copilot, Provider::Claude, Provider::Codex]
         .into_iter()
         .filter(|p| me.is_configured(*p))
         .map(|p| json!({ "provider": p, "account": account(&me, p) }))
         .collect();
     let folders: Vec<Value> = me
-        .shares()
-        .map_err(internal)?
+        .shares()?
         .shares
         .iter()
         .filter(|f| f.name != DATA_SHARE)
         .map(|f| json!({ "name": f.name, "path": f.path.display().to_string(), "max_access": f.max_access }))
         .collect();
     let can_own = me.config.owner.is_none() && s.info.workers.is_some();
-    // To sign in to Copilot here: the GitHub CLI's accounts.
-    let gh_accounts: Vec<Value> =
-        if query.accounts && can_own && !me.is_configured(Provider::Copilot) {
-            tokio::task::spawn_blocking(crate::github::gh_accounts)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| json!({ "login": a.login, "host": a.host, "active": a.active }))
-                .collect()
-        } else {
-            Vec::new()
-        };
     let list = match &s.info.workers {
         Some(sup) => {
             let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
-            workers::workers_of(&me)
-                .map_err(internal)?
+            workers::workers_of(&me)?
                 .iter()
                 .map(|w| worker_json(sup, w, &trusted, &peers))
                 .collect()
         }
         None => Vec::new(),
     };
-    Ok(Json(json!({
+    Ok(json!({
         "profile": me.name,
         "owner": me.config.owner,
         "can_own": can_own,
         "signed_in": signed_in,
-        "gh_accounts": gh_accounts,
+        "gh_accounts": [],
         "folders": folders,
         "workers": list,
-    })))
+    }))
+}
+
+/// Only the New worker dialog asks for accounts. It needs the current sign-ins, folders and
+/// accounts, even before Get started has run or just after the owner signs in from a terminal,
+/// so it waits for a refresh. Other requests answer at once from the last list.
+pub(super) async fn list(
+    State(s): State<AppState>,
+    Query(query): Query<ListQuery>,
+    Query(refresh): Query<cached::Refresh>,
+) -> Result<Json<Value>, ApiError> {
+    let kept = if query.accounts {
+        s.workers.refreshed().await
+    } else {
+        s.workers.read(&refresh)
+    };
+    let mut answer = match &kept.value {
+        Some(Ok(value)) => value.as_ref().clone(),
+        Some(Err(error)) => return Err(internal(error)),
+        None => json!({
+            "profile": s.info.profile.name, "owner": s.info.profile.config.owner,
+            "can_own": s.info.profile.config.owner.is_none() && s.info.workers.is_some(),
+            "signed_in": [], "gh_accounts": [], "folders": [], "workers": [],
+        }),
+    };
+    kept.stamp(&mut answer);
+    if query.accounts
+        && answer["can_own"] == true
+        && !answer["signed_in"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider"] == "copilot")
+    {
+        let accounts = tokio::task::spawn_blocking(crate::github::gh_accounts)
+            .await
+            .map_err(internal)?;
+        answer["gh_accounts"] = Value::Array(
+            accounts
+                .into_iter()
+                .map(|a| json!({ "login": a.login, "host": a.host, "active": a.active }))
+                .collect(),
+        );
+    }
+    Ok(Json(answer))
 }
 
 /// Creates a worker; one that starts with this agent starts now.

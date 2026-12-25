@@ -1,7 +1,14 @@
 use super::*;
+use axum::http::HeaderMap;
 
-pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
-    let skills = s.info.profile.skills();
+pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<Value>> {
+    cached::Cached::new(Duration::from_secs(5), move || {
+        Arc::new(skills_json(&profile))
+    })
+}
+
+fn skills_json(profile: &Profile) -> Value {
+    let skills = profile.skills();
     // The profile's own skills with their sharing scopes (none while those can't be read).
     let scopes = skills.scopes().ok();
     let listed: Vec<Value> = skills
@@ -19,7 +26,41 @@ pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
             entry
         })
         .collect();
-    Json(json!({ "skills": listed, "agents": skills.agents() }))
+    json!({ "skills": listed, "agents": skills.agents() })
+}
+
+/// The last listing, or with `Cache-Control: no-cache`, as the page asks, one that shows the
+/// skill files as they are now: no event says that one was edited outside the page.
+pub(super) async fn list_skills(
+    State(s): State<AppState>,
+    Query(query): Query<cached::Refresh>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    #[derive(Serialize)]
+    struct Listing<'a> {
+        #[serde(flatten)]
+        listing: &'a Value,
+        state_at_ms: Option<u128>,
+        state_refreshing: bool,
+    }
+    let current = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("no-cache"));
+    let kept = if current {
+        s.skills.refreshed_within(live::READ_WAIT).await
+    } else {
+        s.skills.read(&query)
+    };
+    Ok(Json(Listing {
+        listing: kept
+            .value
+            .as_deref()
+            .ok_or_else(|| internal("no skills listing yet"))?,
+        state_at_ms: kept.at_ms,
+        state_refreshing: kept.refreshing,
+    })
+    .into_response())
 }
 
 pub(super) async fn agent_def(

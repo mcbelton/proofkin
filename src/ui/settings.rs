@@ -865,6 +865,7 @@ pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::
     .on_tickets_changed(move || {
         if let Some(s) = changed.upgrade() {
             s.run_lists.changed();
+            s.page_state.changed();
         }
     })
 }

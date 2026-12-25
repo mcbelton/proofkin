@@ -2924,6 +2924,26 @@ async function workersCases() {
   await tick();
   confirmWith(false);
   assert.deepEqual(await asked, []);
+
+  // Two account lookups at once, with a worker read between: the older lookup, answering last,
+  // replaces neither the newer one's accounts nor its workers.
+  const lookups = [];
+  sandbox.api = (p, options) => p.endsWith("?accounts=true")
+    ? new Promise((resolve) => lookups.push(resolve)) : api(p, options);
+  const accounts = () => Array.from(run("workerState").ghAccounts, (a) => a.login);
+  const lookup = (login) => ({ ...workers, workers: [], gh_accounts: [{ login, host: "github.com", active: true }] });
+  const older = S.loadWorkers(true);
+  const newer = S.loadWorkers(true);
+  await tick();
+  await S.loadWorkers();
+  lookups[1](lookup("new"));
+  await newer;
+  assert.deepEqual(accounts(), ["new"], "a lookup a worker read overtook still brings its accounts");
+  lookups[0](lookup("old"));
+  await older;
+  assert.deepEqual(accounts(), ["new"]);
+  assert.deepEqual(Array.from(run("workerState").list, (w) => w.name), ["helper"]);
+  sandbox.api = api;
 }
 
 // ---------- Stand-in: Try a question ----------

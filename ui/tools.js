@@ -1,7 +1,8 @@
 // Proofkin web UI: Plugins & tools. Import plugins (reviewed before anything is
 // kept; importing runs nothing), offer MCP servers in shared folders, and add the
 // profile's own skills and agents. Uses app.js helpers: $, el, api, toast, state,
-// confirmDialog, radioGroup, openSkill, loadSkills, ACCESS_SHORT, sharingBadge, sharingSummary.
+// confirmDialog, radioGroup, openSkill, loadSkills, readSkills, ACCESS_SHORT, sharingBadge,
+// sharingSummary.
 // Plugin and server text is rendered with textContent only.
 "use strict";
 
@@ -51,7 +52,7 @@ function field(label, control, hint) {
  * waits for the newest instead, so whoever awaits it still sees the lists drawn. */
 let toolsLoad = null;
 
-async function loadTools(skills = api("/api/skills")) {
+async function loadTools(skills = readSkills()) {
   const load = Promise.all([api("/api/plugins"), api("/api/mcp"), skills]).then(
     (lists) => (load === toolsLoad ? showTools(...lists) : toolsLoad),
     (err) => {

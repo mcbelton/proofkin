@@ -18,11 +18,10 @@ name: ux
 # look finished before it.
 #
 # The perf job is the web UI's performance check (#3185, docs/web-ui.md "The performance
-# check"): e2e/perf's spec on a test agent with the 10x fixture, whose report goes into the job's
-# summary and the perf-report artifact, with a warning for each missed budget. It runs on pull
+# check"): e2e/perf's spec on the live-shaped and 10x fixtures, whose report goes into the job's
+# summary and the perf-report artifact, with an annotation for each missed budget. It runs on pull
 # requests, pushes to main, nightly and by hand, never on a batch branch. It needs no other job
-# and none needs it, and it never blocks a merge: continue-on-error keeps its failure out of the
-# workflow's result, and it is not a required check.
+# and none needs it. Its hard cold-load budgets fail the workflow on pull requests (#3688).
 on:
   push:
     branches: [main, 'proofkin/queue/**']
@@ -410,23 +409,15 @@ jobs:
           gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
           gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed
 
-  # The web UI's performance check (#3185): the cold load, a minute with nothing new, a minute of
-  # live updates and four screens opened, measured on a test agent with the 10x fixture
-  # (e2e/perf/fixture.mjs) and held against e2e/perf/budgets.json. The spec adds its report to
-  # the job's summary; the next step turns each missed budget into an annotation. Every budget
-  # in warn mode only warns, so the job passes when they are missed, and when the spec saved no
-  # results; one in fail mode fails it. Nightly and by hand it also runs the check's own tests
-  # on two regressions, which only warn.
-  # On pull requests the paths above take, pushes to main, nightly and by hand; never on a batch
-  # branch. It needs no job and no job needs it, so it neither waits for the UX check nor holds
-  # it up, and continue-on-error keeps a failure here out of the workflow's result, which a
-  # release waits for: perf is not a required check.
+  # Two cold loads, then idle, live updates and screen openings on 10x. A missed fail budget
+  # or a broken measurement fails the pull request's check. Keep this out of the workflow's
+  # result on main, which a release waits for.
   perf:
     if: >-
       github.event_name == 'pull_request' || github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -494,12 +485,9 @@ jobs:
           npx playwright install --with-deps chromium
       # The check alone (its project perf, not the check's own tests): writes
       # e2e/perf-report/results.json and summary.md, and adds summary.md's tables to the job's
-      # summary. Its failure doesn't fail the job: the next step judges what it saved, so the
-      # job fails only on a missed budget whose mode is fail, and a check that saved nothing
-      # only warns. GitHub lists a job that failed as a failed check on the commit, and the
-      # boss's pull request steps and a release read every check there.
+      # summary. On a pull request, even a failure before it saves results must fail the job.
       - name: Run the performance check
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
         working-directory: e2e
         run: npx playwright test -c perf --project perf
       # A warning for each missed budget whose mode is warn, naming it and by how much it was
@@ -526,17 +514,17 @@ jobs:
             e2e/perf-report/summary.md
           retention-days: 14
           if-no-files-found: warn
-      # The check's own tests (its project regressions: two regressions put into the page, each
+      # The check's own tests (its project regressions: regressions put into the page, each
       # caught), nightly and by hand only, so pull requests and pushes to main don't wait for
       # them. A failure warns, in the annotations and the job's summary; it fails nothing.
-      - name: Test the check on two regressions
+      - name: Test the check on cold and live regressions
         if: >-
           !cancelled()
           && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         working-directory: e2e
         run: |
           if npx playwright test -c perf --project regressions; then
-            printf '\nThe check caught both regressions put into the page.\n' >> "$GITHUB_STEP_SUMMARY"
+            printf '\nThe check caught all regressions put into the page.\n' >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::warning title=Performance check's own tests::a regression put into the page wasn't caught: see this step's log"
             printf "\nThe check's own tests failed: a regression put into the page was not caught. See the job log.\n" \

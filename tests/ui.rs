@@ -366,9 +366,7 @@ async fn peers_api_shows_which_peers_share_a_machine_and_its_load() {
         peers.len() == 2 && peers.iter().all(|p| p.machine.is_some())
     })
     .await;
-    let response = boss.call("GET", "/api/state", None).await;
-    assert_eq!(response.status, 200);
-    let state = response.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     let peers = state["peers"].as_array().unwrap();
     assert_eq!(peers[0]["name"], "alice");
     assert_eq!(peers[1]["name"], "bob");
@@ -655,7 +653,7 @@ async fn peers_show_announced_versions_and_route_without_a_version_as_current() 
     let (boss, _server) = signoff_page(profile, None).await;
     let _old = ReleasePeer::connect(&boss, "belton-devbox", Some(OLD_RELEASE)).await;
     let mut silent = ReleasePeer::connect(&boss, "silent", None).await;
-    let state = boss.call("GET", "/api/state", None).await.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     let peers = state["peers"].as_array().unwrap();
     assert_eq!(peers[0]["version"], OLD_RELEASE);
     assert_eq!(peers[0]["older_than_boss"], true);
@@ -691,9 +689,7 @@ async fn peers_state_reports_upgrade_version_support_and_advertised_permission()
             .await,
         );
     }
-    let response = boss.call("GET", "/api/state", None).await;
-    assert_eq!(response.status, 200);
-    let state = response.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     let peers = state["peers"].as_array().unwrap();
     assert_eq!(peers.len(), cases.len());
     for (peer, (name, version, can_upgrade, upgrade_requests)) in peers.iter().zip(cases) {
@@ -769,14 +765,14 @@ async fn the_allowlist_grants_and_withdraws_upgrade_and_control_while_connected(
         let saved = worker_profile.trust().unwrap();
         let peer = saved.get(&boss.agent.id()).unwrap();
         assert_eq!((peer.can_upgrade, peer.can_control), (upgrade, control));
-        let state = worker.call("GET", "/api/state", None).await.json();
+        let state = fresh_state(worker.port, &worker.token, "/api/state").await;
         let entry = &state["trusted"][0];
         assert_eq!(entry["can_upgrade"], upgrade, "{entry}");
         assert_eq!(entry["can_control"], control, "{entry}");
         assert_eq!(entry["connected"], true, "{entry}");
     };
     assert_grants(false, false).await;
-    let state = boss.call("GET", "/api/state", None).await.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     let card = &state["peers"][0];
     assert_eq!(card["older_than_boss"], true, "{card}");
     assert_eq!(card["upgrade_requests"], true, "{card}");
@@ -1385,7 +1381,7 @@ async fn cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlis
             Ok(())
         })
         .unwrap();
-    let state = boss.call("GET", "/api/state", None).await.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     assert_eq!(state["peers"][0]["id"], alice.id());
     assert_eq!(state["peers"][0]["private_chat"], false);
     wait_for_chat_listing(&mut live, &alice.id(), false).await;
@@ -23633,7 +23629,7 @@ async fn the_state_says_this_agents_machine_as_its_peers_on_it_report_theirs() {
         boss.agent.peers().iter().any(|p| p.machine.is_some())
     })
     .await;
-    let state = boss.call("GET", "/api/state", None).await.json();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
     let machine = &state["me"]["machine"];
     assert!(
         machine.as_str().is_some_and(|id| id.len() == 36),
@@ -25993,6 +25989,7 @@ fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api(
 /// keeps the dialog open with the error under the field. While it deletes, Delete is busy:
 /// aria-disabled, never disabled, keeping the focus, its words and accessible name alike
 /// "Deleting helper…", and another click asks and deletes nothing. Cancel deletes nothing.
+/// Of two GitHub CLI account lookups at once, the newer one's accounts stay.
 #[test]
 fn deleting_a_digital_worker_asks_for_its_name_and_is_busy_while_it_deletes() {
     settings_cases("workers");
@@ -26591,7 +26588,7 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// the page's functions that ran it, by the whole heaviest path of them, with its script and
 /// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
 /// their mode says; and a missed long task budget names each kind of long task before a second
-/// of one kind.
+/// of one kind. Both cold fixtures fail above 100 ms per endpoint or 200 ms per task (#3688).
 #[test]
 fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
     let cases =
@@ -26605,8 +26602,8 @@ fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_t
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.lines().any(|line| line.trim() == "# pass 8"),
-        "all eight cases must run and pass: {stdout}"
+        stdout.lines().any(|line| line.trim() == "# pass 10"),
+        "all ten cases must run and pass: {stdout}"
     );
 }
 
@@ -26916,6 +26913,21 @@ fn held_task_events_only_apply_if_newer_than_the_page_state() {
     early_events_case("early-tasks");
 }
 
+#[test]
+fn events_held_while_a_state_older_than_the_stream_is_read_again_still_show() {
+    early_events_case("opened-ahead");
+}
+
+#[test]
+fn a_page_behind_its_events_reads_nothing_while_hidden_and_stops_after_its_retries() {
+    early_events_case("chase");
+}
+
+#[test]
+fn a_state_older_than_the_inbox_counts_shows_and_keeps_them() {
+    early_events_case("inbox-counts");
+}
+
 #[tokio::test]
 async fn the_state_watermark_separates_earlier_and_later_task_events() {
     let home = tempfile::tempdir().unwrap();
@@ -26938,7 +26950,7 @@ async fn the_state_watermark_separates_earlier_and_later_task_events() {
             break seq;
         }
     };
-    let snapshot = page.call("GET", "/api/state", None).await.json();
+    let snapshot = settled_state(page.port, &page.token, "/api/state").await;
     let snapshot_seq = snapshot["seq"].as_u64().expect("sequence on the state");
     assert_eq!(snapshot["tasks"][0]["id"], id);
     assert_eq!(snapshot["tasks"][0]["status"], "done");
@@ -29318,7 +29330,7 @@ async fn the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scop
     .await;
     assert_eq!(missing.status, 404);
 
-    let listed = get("/api/skills").await;
+    let listed = fresh_state(port, &token, "/api/skills").await;
     let skill = |name: &str| {
         listed["skills"]
             .as_array()
@@ -32332,7 +32344,7 @@ async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
     let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
     admitted.finish(None, 40_000).unwrap();
     let used = "1 task · 40 seconds";
-    let (usage, _) = shown(call("GET", "/api/state", Value::Null).await.json());
+    let (usage, _) = shown(fresh_state(port, &token, "/api/state").await);
     assert_eq!(usage["week"], used, "{usage}");
     assert_eq!(usage["caps_text"], "none", "{usage}");
 
@@ -37978,9 +37990,7 @@ async fn saving_a_skill_or_an_agent_refuses_front_matter_yaml_cant_read_and_the_
         assert_eq!(saved.status, 200, "{path}: {}", saved.body);
     }
     std::fs::write(profile.skills().dir().join("plex.md"), UNREADABLE_SKILL).unwrap();
-    let listed = request(port, "GET", "/api/skills", &host, Some(&token), None)
-        .await
-        .json();
+    let listed = fresh_state(port, &token, "/api/skills").await;
     let row = |name: &str| {
         listed["skills"]
             .as_array()
@@ -38028,6 +38038,7 @@ async fn the_skills_list_shows_a_long_description_whole_and_notes_front_matter_y
     );
     skills.add("long-one", &text).unwrap();
     std::fs::write(skills.dir().join("plex.md"), UNREADABLE_SKILL).unwrap();
+    fresh_state(port, &token, "/api/skills").await;
 
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skill_edit.test.cjs");
     let out = tokio::process::Command::new("node")

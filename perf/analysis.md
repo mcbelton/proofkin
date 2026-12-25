@@ -40,3 +40,41 @@ Where: `src/ui/runs.rs` `run_resume_json`, `src/resume.rs` `prepare_preview`.
 
 Fix: Share the report's fresh verification results with its preview. Never cache them
 across requests or use them to start a resume.
+
+## Cold loads (#3688)
+
+The four live-boss loads in #3688 are a baseline, not measurements of either
+fixture. `GET /api/state` had the highest reported maximum (163 ms; three misses
+in four loads). `GET /api/skills` reached 112 ms and `GET /api/workers` 101 ms.
+The longest tasks took 215, 189, 233 and 198 ms: two misses. These are maximum
+budgets, not percentiles.
+
+The report rejected synthetic 100.001 ms answers and 200.001 ms tasks separately
+on both fixture paths, and accepted 100 and 200 ms. This checks the gate, not the
+page's speed. Browser measurements are still needed: compare `live_shaped.cold`
+and `cold` in `e2e/perf-report/results.json` from `npm run perf` in `e2e`.
+
+## F3: Keep snapshot work off the cold request path
+
+Cause: The original state handler waited for a serialized snapshot including
+peer and task locks. The live maxima alone do not isolate lock time.
+
+Where: `src/ui/live.rs` `state`, `StateChanges::read` and `snapshot`.
+
+Fix: Publish the state and delta history together. Serve the published state
+and skills without waiting for the refresh slot and serialize the shared rows
+directly. Only a state read after a change the snapshot doesn't show yet waits,
+for the refresh that shows it; each state read checks the shared folders' few
+files for one. Session authentication still reads the authoritative device list.
+Check the slowest request per endpoint, including repeats, against 100 ms.
+
+## F4: Check which first-draw work can wait
+
+Cause: The original state draw flushed peers and tasks alongside the feed.
+Whether that explains the tasks over 200 ms is unconfirmed.
+
+Where: `ui/app/70-live.js` `loadState` and its `flushRedraws` call.
+
+Fix: Yield after the feed and after the peer cards. Verify the longest task
+against 200 ms on both fixtures and inspect the cold trace's named stacks
+and script/layout breakdown if it still exceeds the limit.

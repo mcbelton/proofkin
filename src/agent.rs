@@ -2017,6 +2017,12 @@ impl Agent {
             .map(|(_, departure)| departure.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_peers_locked(&self, work: impl FnOnce()) {
+        let _peers = self.inner.peers.lock().unwrap();
+        work();
+    }
+
     pub fn peers(&self) -> Vec<PeerInfo> {
         let trust = self.inner.trust.lock().unwrap();
         let refusals = self.inner.model_refusals.lock().unwrap();

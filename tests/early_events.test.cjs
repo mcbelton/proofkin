@@ -43,8 +43,9 @@ function earlyPage() {
     "#update-banner": { hidden: true }, 'meta[name="proofkin-version"]': { content: version },
   };
   const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [] };
-  const seen = { peerRenders: [], taskRenders: [], answer: null };
+  const seen = { peerRenders: [], taskRenders: [], answer: null, timers: [] };
   let source;
+  const listeners = {};
   const noop = () => {};
   const context = {
     state, authLost: false, token: "test-session", reconcileList: plainReconcile,
@@ -57,11 +58,12 @@ function earlyPage() {
     EventSource: class {
       static CLOSED = 2;
       constructor() { source = this; }
-      addEventListener() {}
+      addEventListener(type, listener) { listeners[type] = listener; }
       close() {}
     },
-    // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    // Timers run only when a test runs them: the stream's open and silence watches don't fire
+    // here (tests/stream_delay.test.cjs).
+    setTimeout: (fn, ms) => seen.timers.push({ fn, ms }), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     api: (route) => {
       assert.equal(route, "/api/state");
       return new Promise((resolve) => { seen.answer = resolve; });
@@ -105,7 +107,8 @@ function earlyPage() {
     await new Promise((resolve) => setImmediate(resolve));
     page.flushRedraws();
   };
-  return { nodes, state, seen, send, answer };
+  const opened = (seq) => listeners.opened({ data: JSON.stringify({ type: "opened", seq }) });
+  return { nodes, state, seen, send, answer, opened, page, reload: () => page.loadState() };
 }
 
 async function earlyPeers() {
@@ -133,7 +136,7 @@ async function earlyPeers() {
 }
 
 async function earlyTasks() {
-  const { seen, send, answer } = earlyPage();
+  const { seen, send, answer, reload, state } = earlyPage();
   const task = (seq, id, status) => send({ type: "task", seq, task: { id, status } });
   task(4, 1, "running");
   task(5, 3, "running");
@@ -144,6 +147,139 @@ async function earlyTasks() {
   await answer(5, [{ id: 1, status: "done" }, { id: 3, status: "running" }]);
   assert.deepEqual(seen.taskRenders, [["1:done", "3:running"], ["1:done", "3:running", "2:waiting"]],
     "only tasks newer than the snapshot are replayed, in order, and drawn once together");
+
+  const shown = () => Array.from(state.tasks, (t) => `${t.id}:${t.status}`);
+  // Runs the retry that waits `ms`, if any: whether there was one.
+  const retry = (ms) => {
+    const i = seen.timers.findIndex((t) => t.ms === ms);
+    if (i < 0) return false;
+    seen.answer = null;
+    seen.timers.splice(i, 1)[0].fn();
+    assert.equal(typeof seen.answer, "function", "the retry sends a request of its own");
+    return true;
+  };
+  seen.timers.length = 0;
+  const loading = reload();
+  task(8, 3, "waiting");
+  await answer(6, [{ id: 2, status: "running" }, { id: 4, status: "done" }]);
+  await loading;
+  assert.deepEqual(shown(), ["1:done", "3:waiting", "2:waiting"],
+    "a background snapshot behind the stream cannot undo a drawn event or lose a held one");
+
+  // Task 4 changed outside the page, and no event tells of it again.
+  assert.ok(retry(1000));
+  await answer(7, [{ id: 4, status: "done" }]);
+  assert.deepEqual(shown(), ["1:done", "3:waiting", "2:waiting"], "still behind");
+  assert.ok(retry(2000));
+  const current = [{ id: 1, status: "done" }, { id: 2, status: "waiting" }, { id: 3, status: "waiting" }, { id: 4, status: "done" }];
+  await answer(8, current);
+  assert.deepEqual(shown(), ["1:done", "2:waiting", "3:waiting", "4:done"], "a snapshot as new as the events shows it");
+  assert.ok(!retry(4000), "and ends the retries");
+
+  // An agent whose snapshots stay behind isn't asked again and again.
+  const behind = reload();
+  await answer(7, []);
+  await behind;
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 32000]) {
+    assert.ok(retry(ms), `a retry after ${ms} ms`);
+    await answer(7, []);
+  }
+  assert.ok(!seen.timers.some((t) => t.ms === 1000 || t.ms > 32000), "the retries are bounded");
+  assert.equal(shown().length, 4);
+}
+
+/** The first state is older than the stream's `opened`, so the page reads it again. The events
+ * the stream sent meanwhile stay held: the second state may cover no more than `opened`. */
+async function openedAhead() {
+  const { seen, send, answer, opened, state } = earlyPage();
+  const task = (seq, id, status) => send({ type: "task", seq, task: { id, status } });
+  opened(6);
+  task(7, 1, "done");
+  task(8, 2, "running");
+  const first = seen.answer;
+  await answer(5, [{ id: 1, status: "queued" }]);
+  assert.notEqual(seen.answer, first, "a state older than the stream is read again");
+  task(9, 3, "running");
+  await answer(7, [{ id: 1, status: "done" }]);
+  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done", "2:running", "3:running"],
+    "events held during the first read show, with those held during the second");
+}
+
+const RETRIES = [1000, 2000, 4000, 8000, 16000, 32000];
+/** The retries that wait, by how long: not the frames that draw, nor the stream's watch. */
+const waitingRetries = (seen) => seen.timers.map((t) => t.ms).filter((ms) => RETRIES.includes(ms));
+
+/** The retries for a state behind the page: none reads while the tab is hidden, the one that came
+ * due then reads once it shows, and after the last one another state behind starts none. */
+async function chase() {
+  const { seen, send, answer, page, reload, state } = earlyPage();
+  const listeners = [];
+  page.document = {
+    hidden: false, visibilityState: "visible",
+    addEventListener: (type, listener) => { if (type === "visibilitychange") listeners.push(listener); },
+  };
+  page.followTabVisibility();
+  const show = (visible) => {
+    Object.assign(page.document, { hidden: !visible, visibilityState: visible ? "visible" : "hidden" });
+    for (const listener of listeners) listener();
+  };
+  const fire = (ms) => {
+    const i = seen.timers.findIndex((t) => t.ms === ms);
+    assert.ok(i >= 0, `a retry after ${ms} ms`);
+    seen.answer = null;
+    seen.timers.splice(i, 1)[0].fn();
+  };
+  const behind = async () => {
+    const read = reload();
+    await answer(2);
+    await read;
+  };
+  await answer(1);
+  send({ type: "task", seq: 5, task: { id: 1, status: "done" } });
+  seen.timers.length = 0;
+
+  await behind();
+  show(false);
+  fire(1000);
+  assert.equal(seen.answer, null, "a retry due while the tab is hidden reads nothing");
+  assert.deepEqual(waitingRetries(seen), [], "and waits on no timer");
+  show(true);
+  assert.equal(typeof seen.answer, "function", "it reads once the tab shows");
+  await answer(2);
+
+    for (const ms of RETRIES.slice(1)) {
+    fire(ms);
+    await answer(2);
+  }
+  await behind();
+  await behind();
+  assert.deepEqual(waitingRetries(seen), [], "the retries ended for good");
+  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done"]);
+
+  // A state as new as the page shows, and the next one behind is retried again.
+  const read = reload();
+  await answer(5, [{ id: 1, status: "done" }, { id: 2, status: "running" }]);
+  await read;
+  assert.equal(state.tasks.length, 2);
+  send({ type: "task", seq: 6, task: { id: 2, status: "running" } });
+  await behind();
+  fire(1000);
+  assert.equal(typeof seen.answer, "function");
+}
+
+/** The Inbox's counts come with its events: a state read before them shows the rest of what it
+ * brings, starts no retry and keeps the newer counts. */
+async function inboxCounts() {
+  const { seen, send, answer, reload, state } = earlyPage();
+  await answer(1);
+  seen.timers.length = 0;
+  send({ type: "collection", collection: "inbox", version: 3, seq: 5, inbox_counts: { needs_you: 4 } });
+  const read = reload();
+  await answer(2, [{ id: 1, status: "done" }]);
+  await read;
+  assert.deepEqual(Array.from(state.tasks, (t) => t.id), [1], "the state shows");
+  assert.equal(state.inboxCounts.needs_you, 4, "with the newer counts");
+  assert.deepEqual(waitingRetries(seen), [], "and isn't read again");
 }
 
 function cardsWithoutMe() {
@@ -171,7 +307,8 @@ function cardsWithoutMe() {
 }
 
 const run = {
-  "early-peers": earlyPeers, "early-tasks": earlyTasks, "cards-without-me": cardsWithoutMe,
+  "early-peers": earlyPeers, "early-tasks": earlyTasks, "opened-ahead": openedAhead,
+  chase, "inbox-counts": inboxCounts, "cards-without-me": cardsWithoutMe,
 }[process.argv[3]];
 assert(run, `unknown case ${process.argv[3]}`);
 Promise.resolve().then(run).then(

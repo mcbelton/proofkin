@@ -1465,7 +1465,8 @@ function keptAnswer(entry, normalize) {
  * left out, as is a delta from a version the copy is no longer at (two reads at once): then what
  * changed since the copy's is read. An answer with no version is kept as it is, and read whole
  * next time. `normalize`, if given, makes what resolves (the copy keeps the agent's), and
- * `reread` reads it again when a collection event says it changed (onCollectionEvent). */
+ * `reread` reads it again when a collection event says it changed (onCollectionEvent). `streamed`:
+ * the stream's own events keep what it shows current, so rereadUnversioned leaves it out. */
 async function readKept(path, options = {}) {
   const load = currentLoad();
   if (!load) return readKeptNow(path, options);
@@ -1477,10 +1478,11 @@ async function readKept(path, options = {}) {
 }
 
 /** readKept's read, which no load shares. */
-async function readKeptNow(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null, cache } = {}) {
+async function readKeptNow(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null, streamed = false, cache } = {}) {
   const all = keptReads();
   const entry = all.get(path) ?? { answer: null, version: null, etag: null, name: null, reread: null, wanted: null };
   if (reread) entry.reread = reread;
+  entry.streamed = streamed;
   all.set(path, entry);
   const kept = entry.answer !== null;
   const since = kept && list && entry.version !== null;
@@ -1515,7 +1517,7 @@ async function readKeptNow(path, { list = null, order = null, lists = [], whole 
   // into it: the copy is as new, or what changed since its version is read.
   if (delta && entry.version !== asked) {
     if (entry.version !== null && answer.version <= entry.version) return keptCaughtUp(entry, normalize);
-    return readKeptNow(path, { list, order, lists, whole, normalize, reread, cache });
+    return readKeptNow(path, { list, order, lists, whole, normalize, reread, streamed, cache });
   }
   let merged;
   if (delta) {
@@ -1654,10 +1656,11 @@ function rereadKept(reread) {
 }
 
 /** Reads again the kept copies whose answer named no collection (#3181): no event says when
- * those change, so the page's slow refresh reads them, as it reads slow panels. */
+ * those change, so the page's slow refresh reads them, as it reads slow panels. Not the page's
+ * state (`streamed`), whose reread is a whole load. */
 function rereadUnversioned() {
   const due = new Set();
-  for (const entry of keptReads().values()) if (entry.reread && entry.name === null) due.add(entry.reread);
+  for (const entry of keptReads().values()) if (entry.reread && entry.name === null && !entry.streamed) due.add(entry.reread);
   return Promise.all([...due].map(rereadKept));
 }
 
