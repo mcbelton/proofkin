@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use data_encoding::BASE64URL_NOPAD;
+use iroh::{EndpointId, SecretKey, Signature};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::github::GithubCredentials;
+use crate::llm::policy::WriteRefusal;
 use crate::protocol::{DeclinedReview, HeldReview};
 use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
@@ -19,6 +21,8 @@ pub(crate) const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+const REFUSAL_MARKER: &str = "<!-- proofkin-write-refused: ";
+const GRANTS_MARKER: &str = "<!-- proofkin-review-grants: ";
 /// What a reply that resolves its review thread carries besides [`REPLY_MARKER`] (#3363): the
 /// record that it resolved the thread. Any later comment on the thread without the reply marker
 /// is new, and the boss opens the thread again before it merges.
@@ -53,6 +57,8 @@ pub struct ReviewThreads {
     /// collaborators the rounds don't act on (see [`ReviewThreads::hold_others`]).
     pub(crate) held: Vec<HeldReview>,
     rounds: Vec<ReviewRound>,
+    /// The signed records of its rounds' grants, as its comments have them ([`grants_marker`]).
+    grants: Vec<String>,
     ci_heads: Vec<String>,
     ready: Vec<String>,
     /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
@@ -68,6 +74,12 @@ pub struct ReviewThreads {
 }
 
 impl ReviewThreads {
+    /// The files the owner granted earlier rounds on `pull`, as one of `workers` recorded them
+    /// in the comments read here ([`grants_marker`]).
+    pub(crate) fn grants(&self, pull: &str, workers: &[EndpointId]) -> Vec<String> {
+        signed_grants(&self.grants, pull, workers)
+    }
+
     /// Leaves out of the rounds (`candidates` and `replied`) every thread with a comment
     /// from anyone but GitHub's Copilot code review, this agent's own account and the
     /// accounts in `acts_on` (#1213): other people's words are data, so a collaborator the
@@ -217,16 +229,65 @@ impl ReviewThread {
         })
     }
 
-    pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
-        let last = self.decline()?;
-        self.latest_from_worker.then(|| DeclinedReview {
-            thread_id: self.id.clone(),
-            comment_id: last.id.clone(),
-        })
+    /// The worker's decline of the thread, for its boss. `workers` is this worker, then those
+    /// the boss says followed the pull request before it: a policy refusal one of them signed
+    /// still holds after the step moved.
+    pub(crate) fn worker_decline(
+        &self,
+        pull: &str,
+        workers: &[EndpointId],
+    ) -> Option<DeclinedReview> {
+        if !self.latest_from_worker {
+            return None;
+        }
+        self.decline(pull, workers)
+    }
+
+    /// Bind the worker's record to the PR and the exact comment it answered. Someone using
+    /// the same host account can write a reply too, or copy one from another thread.
+    fn refusal_payload(&self, pull: &str, prior: &str, refusal: &WriteRefusal) -> Vec<u8> {
+        serde_json::to_vec(&("proofkin-write-refused-v1", pull, &self.id, prior, refusal))
+            .expect("a write refusal")
+    }
+
+    fn reply_refusal(&self, pull: &str, workers: &[EndpointId]) -> Option<WriteRefusal> {
+        let body = &self.comments.last()?.body;
+        let mut lines = body.trim_end().lines().rev();
+        if lines.next()? != REPLY_MARKER || !lines.next()?.is_empty() {
+            return None;
+        }
+        let encoded = lines
+            .next()?
+            .strip_prefix(REFUSAL_MARKER)?
+            .strip_suffix(" -->")?;
+        let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
+        let (signature, record) = bytes.split_first_chunk::<64>()?;
+        let refused = serde_json::from_slice(record).ok()?;
+        let prior = &self.comments.iter().nth_back(1)?.id;
+        let payload = self.refusal_payload(pull, prior, &refused);
+        let signature = Signature::from_bytes(signature);
+        workers
+            .iter()
+            .any(|worker| worker.verify(&payload, &signature).is_ok())
+            .then_some(refused)
     }
 
     pub(crate) fn matches_decline(&self, comment_id: &str) -> bool {
-        self.decline().is_some_and(|last| last.id == comment_id)
+        self.comments.len() >= 2
+            && self.comments.last().is_some_and(|last| {
+                last.id == comment_id
+                    && last.body.starts_with("Not changed: ")
+                    && last.marked_reply()
+            })
+    }
+
+    pub(crate) fn matches_report(
+        &self,
+        report: &DeclinedReview,
+        pull: &str,
+        workers: &[EndpointId],
+    ) -> bool {
+        self.decline(pull, workers).as_ref() == Some(report)
     }
 
     /// The thread's latest comment from a person: neither Copilot code review's nor a reply
@@ -237,14 +298,18 @@ impl ReviewThread {
         })
     }
 
-    fn decline(&self) -> Option<&ReviewComment> {
-        if self.comments.len() < 2 {
+    fn decline(&self, pull: &str, workers: &[EndpointId]) -> Option<DeclinedReview> {
+        let last = self.comments.last()?;
+        if !self.matches_decline(&last.id) {
             return None;
         }
         let first = self.comments.first()?.author.as_ref()?;
-        let last = self.comments.last()?;
-        (first.kind == "User" && last.body.starts_with("Not changed: ") && last.marked_reply())
-            .then_some(last)
+        let refusal = self.reply_refusal(pull, workers);
+        (first.kind == "User" || refusal.is_some()).then(|| DeclinedReview {
+            thread_id: self.id.clone(),
+            comment_id: last.id.clone(),
+            refusal,
+        })
     }
 
     /// What became of this thread, as GitHub reports it now, since a round read it as
@@ -962,6 +1027,7 @@ pub(super) async fn read_threads(
                 if let Some(round) = ReviewRound::from_comment(&comment.body) {
                     reviews.rounds.push(round);
                 }
+                reviews.grants.extend(grants_record(&comment.body));
                 if let Some(head) = commit_marker(&comment.body, CI_MARKER) {
                     reviews.ci_heads.push(head.to_owned());
                 }
@@ -1102,6 +1168,7 @@ impl ReviewThreads {
             if let Some(round) = ReviewRound::from_comment(&comment.body) {
                 reviews.rounds.push(round);
             }
+            reviews.grants.extend(grants_record(&comment.body));
             if let Some(head) = commit_marker(&comment.body, CI_MARKER) {
                 reviews.ci_heads.push(head.to_owned());
             }
@@ -1217,6 +1284,62 @@ impl ReviewRound {
     }
 }
 
+fn grants_payload(pull: &str, grants: &[String]) -> Vec<u8> {
+    serde_json::to_vec(&("proofkin-review-grants-v1", pull, grants)).expect("a round's grants")
+}
+
+/// The record a round's comment on `pull` keeps of the files the owner granted the step's
+/// rounds so far (`grants`, as its output says them), signed with the worker's `key`: whoever
+/// writes comments with the same host account can't add to what a step's signed output says.
+/// It only reports them: no round takes a permission from it.
+pub(crate) fn grants_marker(pull: &str, grants: &[String], key: &SecretKey) -> Option<String> {
+    if grants.is_empty() {
+        return None;
+    }
+    let mut record = key.sign(&grants_payload(pull, grants)).to_bytes().to_vec();
+    serde_json::to_writer(&mut record, grants).expect("a round's grants");
+    Some(format!(
+        "{GRANTS_MARKER}{} -->",
+        BASE64URL_NOPAD.encode(&record)
+    ))
+}
+
+fn grants_record(body: &str) -> Option<String> {
+    body.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(GRANTS_MARKER)?.strip_suffix(" -->"))
+        .map(str::to_owned)
+}
+
+/// The grants the `records` one of `workers` signed for `pull` say, each once.
+fn signed_grants(records: &[String], pull: &str, workers: &[EndpointId]) -> Vec<String> {
+    let mut grants: Vec<String> = Vec::new();
+    for record in records {
+        let Ok(bytes) = BASE64URL_NOPAD.decode(record.as_bytes()) else {
+            continue;
+        };
+        let Some((signature, said)) = bytes.split_first_chunk::<64>() else {
+            continue;
+        };
+        let Ok(said) = serde_json::from_slice::<Vec<String>>(said) else {
+            continue;
+        };
+        let payload = grants_payload(pull, &said);
+        let signature = Signature::from_bytes(signature);
+        if workers
+            .iter()
+            .any(|worker| worker.verify(&payload, &signature).is_ok())
+        {
+            for grant in said {
+                if !grants.contains(&grant) {
+                    grants.push(grant);
+                }
+            }
+        }
+    }
+    grants
+}
+
 /// Why a lessons repair round's change was refused and not pushed, as its comment `body` says
 /// after [`super::LESSONS_BLOCKED`] and [`super::LESSONS_REFUSED`], to the end of that line.
 fn lessons_refusal(body: &str) -> Option<String> {
@@ -1251,6 +1374,8 @@ pub(crate) struct MaintenanceRounds {
     /// Why the latest review round of a lessons repair whose comment says its change was
     /// refused and not pushed was refused (#3188), unless a review round came after it.
     refused: Option<String>,
+    /// The signed records of its rounds' grants ([`grants_marker`]), for reports only.
+    grants: Vec<String>,
 }
 
 type RoundLock = tokio::sync::Mutex<MaintenanceRounds>;
@@ -1282,6 +1407,7 @@ impl MaintenanceRounds {
         for round in &snapshot.rounds {
             self.remember(round);
         }
+        self.grants.extend(snapshot.grants.iter().cloned());
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ready.extend(snapshot.ready.iter().cloned());
         self.cancelled.restore(&snapshot.reruns);
@@ -1297,6 +1423,12 @@ impl MaintenanceRounds {
             }
         }
         self.loaded = true;
+    }
+
+    /// The files the owner granted earlier rounds on `pull`, as one of `workers` recorded them
+    /// in its comments ([`ReviewThreads::grants`]).
+    pub(crate) fn grants(&self, pull: &str, workers: &[EndpointId]) -> Vec<String> {
+        signed_grants(&self.grants, pull, workers)
     }
 
     /// Reopen disputes before choosing the next round, even while CI is running (#3386).
@@ -1698,6 +1830,9 @@ pub(crate) enum Decision {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewAnswer {
     thread_id: String,
+    /// Filled by the worker after validating the model's JSON.
+    #[serde(skip)]
+    pub(crate) refusal: Option<WriteRefusal>,
     pub(crate) answer: Decision,
     pub(crate) reply: String,
     /// For [`Decision::AlreadyFixed`]: the commit on the branch that fixed the cause.
@@ -1709,6 +1844,35 @@ pub(crate) struct ReviewAnswer {
 }
 
 impl ReviewAnswer {
+    /// Add the policy's record after filtering the model's words, never as part of them.
+    pub(crate) fn mark_refusal(
+        &self,
+        thread: &ReviewThread,
+        pull: &str,
+        key: &SecretKey,
+        body: &mut String,
+    ) {
+        if let Some(refusal) = &self.refusal {
+            let refusal = WriteRefusal {
+                file: crate::redact::redact(&refusal.file).0,
+                rule: refusal.rule,
+            };
+            let named = crate::worktree::conflicts_named(std::slice::from_ref(&refusal.file));
+            let note = format!(
+                "Refused by policy: {named} {}.",
+                refusal.rule.round_reason()
+            );
+            let payload = thread.refusal_payload(pull, thread.latest(), &refusal);
+            let mut record = key.sign(&payload).to_bytes().to_vec();
+            serde_json::to_writer(&mut record, &refusal).expect("a write refusal");
+            let encoded = BASE64URL_NOPAD.encode(&record);
+            body.push_str(&format!(
+                "\n\n{}\n{REFUSAL_MARKER}{encoded} -->",
+                crate::redact::redact(&note).0
+            ));
+        }
+    }
+
     /// The commit an [`Decision::AlreadyFixed`] answer names, as the model wrote it.
     pub(crate) fn named_commit(&self) -> &str {
         self.commit.as_deref().unwrap_or_default()
@@ -1891,6 +2055,38 @@ mod tests {
                 .collect(),
             ..thread(id)
         }
+    }
+
+    /// #3975: a round's record of its grants counts only as one of the step's workers signed it
+    /// for this pull request, though anyone with the host account can write the comment.
+    #[test]
+    fn recorded_grants_count_only_as_a_worker_of_the_step_signed_them_for_the_pull_request() {
+        let (before, now, other) = (
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        );
+        let said = |text: &str, pull: &str, key: &SecretKey| HostComment {
+            id: text.to_owned(),
+            author: Some("worker".to_owned()),
+            body: format!(
+                "Review round\n\n{}\n",
+                grants_marker(pull, &[text.to_owned()], key).unwrap()
+            ),
+        };
+        let history = [
+            said("from before the move", "pr", &before),
+            said("from now", "pr", &now),
+            said("from now", "pr", &now),
+            said("another key's", "pr", &other),
+            said("another pull request's", "other", &now),
+        ];
+        let read = ReviewThreads::from_host("worker", Vec::new(), Some(&history));
+        assert_eq!(
+            read.grants("pr", &[now.public(), before.public()]),
+            ["from before the move", "from now"]
+        );
+        assert_eq!(read.grants("pr", &[now.public()]), ["from now"]);
     }
 
     #[test]

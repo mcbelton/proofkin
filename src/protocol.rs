@@ -367,6 +367,9 @@ pub enum Message {
     /// rounds act on, the ones it declined included (#1388). Older peers ignore it.
     PullAddressReviews {
         task_id: u64,
+        /// Only from the task's boss, for this pull request and one review round (#3975).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<crate::pulls::retry::ReviewGrant>,
     },
     /// What the sender's forward of this pull request step's repository heard (#2803), sent
     /// only to peers whose hello says `relays_events`: each event the step's subscriptions want
@@ -2088,6 +2091,9 @@ pub struct UsualTime {
 pub struct DeclinedReview {
     pub thread_id: String,
     pub comment_id: String,
+    /// The worker's policy record for this reply, not an inference from the discussion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::llm::policy::WriteRefusal>,
 }
 
 /// An open review thread a pull request step's rounds don't act on: some of its comments

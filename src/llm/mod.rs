@@ -153,6 +153,9 @@ pub struct LlmTask {
     /// send them, and older workers change nothing there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<String>,
+    /// Local only: the round's file-tool policies report denied writes here.
+    #[serde(skip)]
+    pub(crate) write_refusals: Option<policy::WriteRefusals>,
     /// The files of `.proofkin/` the patch [`LlmTask::patch`] may change: those the steps whose
     /// work it is, along the chain of earlier work it holds (the step it applies and those that
     /// one applied, or this step's own and those it applied, for its own earlier work), changed
@@ -435,6 +438,7 @@ impl LlmTask {
             work_required_by: None,
             for_pull_request: false,
             changes: Vec::new(),
+            write_refusals: None,
             patch_changes: None,
             left_to_ci: Vec::new(),
             timeouts_to_ci: false,

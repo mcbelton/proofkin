@@ -194,7 +194,8 @@ section is the source.
 - **What a task may change in `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#2795](https://github.com/mcbelton/proofkin/issues/2795),
-  [#2899](https://github.com/mcbelton/proofkin/issues/2899)). A task may change a
+  [#2899](https://github.com/mcbelton/proofkin/issues/2899),
+  [#3975](https://github.com/mcbelton/proofkin/issues/3975)). A work step may change a
   repository's `.proofkin/` plan conventions and skills only when its step names each file as
   one it changes. A step that starts from earlier work (`apply=`, `base=`) takes that work's
   changes to those files only when a step whose work it holds, along its own chain, both
@@ -225,6 +226,18 @@ section is the source.
   the step's own names alone
   ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan),
   [what tasks may do](security-model.md#what-tasks-may-do)).
+- **What a pull request round may change in `.proofkin/`**
+  ([#3975](https://github.com/mcbelton/proofkin/issues/3975),
+  [#2300](https://github.com/mcbelton/proofkin/issues/2300)). A review round or CI fix may
+  change the `.proofkin/` files its pull request already changes against its base when the
+  round starts. A review comment or CI log never widens this. A lessons repair can still
+  edit its skill. Only the plan owner can grant exact extra `.proofkin/` files for one
+  review round, with `allow` on `POST /api/pr/address-reviews`, not a stand-in or a peer.
+  The folder's agent accepts grants only from its owner's own boss. The round's report and
+  the run record name the grant. Credentials and tool configuration stay refused. When the
+  worker marks a decline **refused by policy**, the boss checks its signature and leaves the
+  thread open for a person, without asking for a redo
+  ([pull request steps](pull-request-steps.md#rounds-and-proofkin-files)).
 - **Who merges a change to `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#3040](https://github.com/mcbelton/proofkin/issues/3040),

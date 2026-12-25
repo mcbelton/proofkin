@@ -10,10 +10,13 @@
 //            read them, their paths being in its prompt, and Codex gets each with --image)
 //            "changes":["<path from the folder's top>", ...] (optional: the files the task's plan step
 //            names as files it changes; of a repository's .proofkin/, Claude may change only these)
+//            "record_refusals":true (optional: the reply lists the writes and commands Claude was denied)
 //   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000,
 //            "timing":{"calls":[{"kind":"shell"|"read"|"edit"|"mcp"|"other","command":"<first 200 chars>","at":0,"ms":0}],
 //                      "turns":[{"at":0,"ms":0,"retries":0,"rate_limit_wait_ms":0}]}}
 //           or {"id":1,"ok":false,"error":"...","timing":{...}}
+//           (either also has "refused_writes":["<path>"] and "refused_commands":["<command>"], what the
+//            permission hook denied, when record_refusals asked for them and there are some)
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
 //            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens,
 //            cost_usd and context_window, each only when the SDK reports it; context_window: the
@@ -35,7 +38,7 @@ import { fileURLToPath } from "node:url";
 console.log = console.info = console.debug = (...args) => console.error(...args);
 
 /** What this bridge can do beyond running tasks; proofkin asks before relying on it. */
-export const FEATURES = ["mcp-arg-rules", "mcp-arg-deny", "images"];
+export const FEATURES = ["mcp-arg-rules", "mcp-arg-deny", "images", "write-refusals"];
 
 const READ = ["Read", "Glob", "Grep"];
 const WRITE = ["Edit", "Write", "NotebookEdit"];
@@ -974,7 +977,7 @@ function timeCodex(timing, event) {
 export async function runClaude(
   { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [], changes = [] },
   abortController,
-  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk"), timing = new Timing() } = {},
+  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk"), timing = new Timing(), refusedWrites, refusedCommands } = {},
 ) {
   const { query } = await loadSdk();
   // `max`: the model's largest window, where the SDK lists a larger one for it.
@@ -988,6 +991,17 @@ export async function runClaude(
   const guard = async (input) => {
     const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images, changes);
     if (!reason) return {};
+    if (refusedWrites && !question_only && CLAUDE_TOOLS[access]?.includes(input.tool_name)
+        && ["Edit", "Write", "NotebookEdit"].includes(input.tool_name)) {
+      const key = input.tool_name === "NotebookEdit" ? "notebook_path" : "file_path";
+      const path = input.tool_input?.[key];
+      if (typeof path === "string") refusedWrites.add(path);
+    }
+    // Proofkin finds which files a denied command writes: it may be denied for one it only reads.
+    if (refusedCommands && !question_only && access === "full" && input.tool_name === "Bash") {
+      const command = input.tool_input?.command;
+      if (typeof command === "string") refusedCommands.add(command);
+    }
     if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {
       hookSpecificOutput: {
@@ -1388,6 +1402,12 @@ async function handle(line) {
   const controller = new AbortController();
   running.set(id, controller);
   const timing = new Timing();
+  const refusedWrites = request.record_refusals ? new Set() : undefined;
+  const refusedCommands = request.record_refusals ? new Set() : undefined;
+  const refusals = () => ({
+    refused_writes: refusedWrites?.size ? [...refusedWrites] : undefined,
+    refused_commands: refusedCommands?.size ? [...refusedCommands] : undefined,
+  });
   try {
     const run = PROVIDERS[provider];
     if (!run) throw new Error(`unknown provider: ${provider}`);
@@ -1395,10 +1415,13 @@ async function handle(line) {
     if (request.review_files && (access !== "read-only" || Object.keys(request.mcp ?? {}).length)) {
       throw new Error("sign-off reviews can only read files in their review folder");
     }
-    const { text, model, effort, usage, context_window, context_tier } = await run(request, controller, { timing });
+    const { text, model, effort, usage, context_window, context_tier } = await run(
+      request, controller, { timing, refusedWrites, refusedCommands },
+    );
     reply({
       id, ok: true, text, model: model || undefined, effort: effort || undefined, usage, context_window, context_tier,
       timing: timing.report(),
+      ...refusals(),
     });
   } catch (err) {
     reply({
@@ -1406,6 +1429,7 @@ async function handle(line) {
       ok: false,
       error: controller.signal.aborted ? "cancelled" : String(err?.message ?? err),
       timing: timing.report(),
+      ...refusals(),
     });
   } finally {
     running.delete(id);

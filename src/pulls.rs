@@ -420,6 +420,11 @@ pub struct PullTakeover {
     /// Older peers ignore it, and start the round over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<Box<MovedRound>>,
+    /// The endpoint ids of the agents that followed it before, as the boss knows them: a
+    /// policy refusal one of them signed on a review thread still holds, though the agent
+    /// that takes over signs with its own key. Older peers ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
 }
 
 /// A review or CI-fix round a pull request step's peer stopped because its owner moved the
@@ -449,6 +454,22 @@ pub struct MovedRound {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::llm::Provider>,
+}
+
+impl PullRequestAsk {
+    /// The agents whose signed records on its pull request count: `worker`, which follows it
+    /// now, then those the boss says followed it before.
+    pub(crate) fn workers(&self, worker: iroh::EndpointId) -> Vec<iroh::EndpointId> {
+        let mut workers = vec![worker];
+        for id in self.takeover.iter().flat_map(|takeover| &takeover.workers) {
+            if let Ok(id) = id.parse()
+                && !workers.contains(&id)
+            {
+                workers.push(id);
+            }
+        }
+        workers
+    }
 }
 
 impl PullTakeover {

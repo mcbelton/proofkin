@@ -3,9 +3,11 @@
 //! run code later (git hooks/config, editor tasks, agent settings).
 
 mod patterns;
+mod shell_writes;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Directory names whose contents are credentials or agent state. Proofkin's own profile folder
 /// isn't one of them: a repository's [`REPOSITORY_DIR`] has its name, so the profile is refused
@@ -1067,6 +1069,78 @@ fn named_home(var: Option<&OsStr>, home: Option<&Path>, default: &str) -> Option
     (path.is_absolute() && path.to_str().is_some()).then_some(path)
 }
 
+/// A write the policy actually denied, never a reason supplied by the model.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WriteRefusal {
+    pub file: String,
+    pub rule: WriteRule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteRule {
+    Credentials,
+    ToolConfiguration,
+    Unnamed,
+}
+
+impl WriteRule {
+    pub(crate) fn round_reason(self) -> &'static str {
+        match self {
+            Self::Unnamed => "is not among the .proofkin/ files this round may change",
+            _ => self.reason(),
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Credentials => "may contain credentials",
+            Self::ToolConfiguration => {
+                "is tool configuration that could run code; edit it yourself"
+            }
+            Self::Unnamed => {
+                "is in .proofkin/, whose plan conventions and skills every later step \
+                 follows: a task may change it only when its step names the file as one it changes"
+            }
+        }
+    }
+}
+
+/// Shared only by a round's staging and file-tool policies, including their clones.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WriteRefusals {
+    records: Arc<Mutex<Vec<WriteRefusal>>>,
+    /// Whether the task may run only where every denied write is reported.
+    pub(crate) required: bool,
+}
+
+impl PartialEq for WriteRefusals {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.records, &other.records)
+    }
+}
+
+impl Eq for WriteRefusals {}
+
+impl WriteRefusals {
+    pub(crate) fn new(required: bool) -> Self {
+        Self {
+            required,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn records(&self) -> Vec<WriteRefusal> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl WriteRefusal {
+    pub(crate) fn matches(&self, file: &str) -> bool {
+        same_file(&self.file, file)
+    }
+}
+
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -1082,6 +1156,7 @@ pub struct Workspace {
     /// The files its task's step names as files it changes, from the workspace's top with `/`
     /// between names ([`Self::with_changes`]).
     changes: Vec<String>,
+    refusals: Option<WriteRefusals>,
 }
 
 impl Workspace {
@@ -1104,6 +1179,7 @@ impl Workspace {
             programs: Vec::new(),
             profile,
             changes: Vec::new(),
+            refusals: None,
         })
     }
 
@@ -1179,6 +1255,32 @@ impl Workspace {
         self
     }
 
+    pub(crate) fn for_task(mut self, task: &super::LlmTask) -> Self {
+        self.refusals.clone_from(&task.write_refusals);
+        self.with_changes(&task.changes)
+    }
+
+    pub(crate) fn recording(mut self, refusals: &WriteRefusals) -> Self {
+        self.refusals = Some(refusals.clone());
+        self
+    }
+
+    /// One exact file in this checkout's top-level `.proofkin/`. Never let normalizing a
+    /// Git name or following a link turn permission for one file into permission for another.
+    pub(crate) fn round_grant(&self, path: &str) -> Result<String, String> {
+        let invalid = || format!("{path} must name a file in this repository's .proofkin/");
+        let named = round_grant_path(path)?;
+        if link_on_way(&self.root.join(&named)).is_some() {
+            return Err(invalid());
+        }
+        let (resolved, rel) = self.locate(&named)?;
+        if self.in_profile(&resolved) || resolved.is_dir() || !same_file(&slash_path(&rel), &named)
+        {
+            return Err(invalid());
+        }
+        Ok(named)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -1214,10 +1316,27 @@ impl Workspace {
             Ok(found) => found,
             Err(reason) => return Some(reason),
         };
-        if self.in_profile(&resolved) {
-            return Some(format!("{path} may contain credentials"));
+        let rule = if self.in_profile(&resolved) {
+            WriteRule::Credentials
+        } else {
+            write_rule(&rel).or_else(|| self.unnamed_change(&rel))?
+        };
+        if let Some(refusals) = &self.refusals {
+            let refused = WriteRefusal {
+                file: slash_path(&rel),
+                rule,
+            };
+            let mut records = refusals.records.lock().unwrap();
+            if !records.contains(&refused) {
+                records.push(refused);
+            }
         }
-        rule_refusal(path, &rel).or_else(|| self.unnamed_change(path, &rel))
+        let reason = if self.refusals.is_some() {
+            rule.round_reason()
+        } else {
+            rule.reason()
+        };
+        Some(format!("{path} {reason}"))
     }
 
     /// Whether `resolved`, a path with `..` and links resolved, is in one of Proofkin's profile
@@ -1230,40 +1349,47 @@ impl Workspace {
             .any(|folder| is_within(resolved, folder) && !(own && is_within(&self.root, folder)))
     }
 
-    /// Why changing `rel`, named `path`, is refused when it is in a repository's `.proofkin/`
+    /// Why changing `rel` is refused when it is in a repository's `.proofkin/`
     /// ([`REPOSITORY_DIR`]) and its task's step doesn't name it as a file it changes
     /// ([`Self::with_changes`]); `None` otherwise.
-    fn unnamed_change(&self, path: &str, rel: &Path) -> Option<String> {
-        let names: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(REPOSITORY_DIR)) {
+    fn unnamed_change(&self, rel: &Path) -> Option<WriteRule> {
+        let file = slash_path(rel);
+        if !file
+            .split('/')
+            .any(|n| n.eq_ignore_ascii_case(REPOSITORY_DIR))
+            || self.changes.iter().any(|named| same_file(named, &file))
+        {
             return None;
         }
-        let file = names.join("/");
-        if self.changes.iter().any(|named| same_file(named, &file)) {
-            return None;
-        }
-        Some(format!(
-            "{path} is in .proofkin/, whose plan conventions and skills every later step \
-             follows: a task may change it only when its step names the file as one it changes"
-        ))
+        Some(WriteRule::Unnamed)
     }
 
     /// Why applying the `apply_patch` patch `patch` is refused, or `None` if allowed: each
     /// file it adds, changes or deletes, and both paths of a move, are checked as
     /// [`Self::check_write`] checks a file, as written and without quotes around them. One
     /// refused path refuses the whole patch, and so does a patch whose paths can't be read
-    /// ([`patch_paths`]).
+    /// ([`patch_paths`]). Every path is checked, so that each refused one is recorded.
     pub fn check_patch(&self, patch: &str) -> Option<String> {
         let quote = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
         match patch_paths(patch) {
-            Ok(paths) => paths.iter().find_map(|path| {
-                self.check_write(path)
-                    .or_else(|| self.check_write(path.trim_matches(quote)))
-            }),
+            Ok(paths) => paths
+                .iter()
+                .filter_map(|path| {
+                    self.check_write(path)
+                        .or_else(|| self.check_write(path.trim_matches(quote)))
+                })
+                .fold(None, |first, reason| first.or(Some(reason))),
             Err(reason) => Some(reason),
+        }
+    }
+
+    /// Records the files the denied shell command `text` plainly writes, where the policy
+    /// refuses the write itself: a file the command only reads is never recorded.
+    pub(crate) fn denied_command(&self, text: &str) {
+        if self.refusals.is_some() {
+            for file in shell_writes::targets(text) {
+                self.check_write(&file);
+            }
         }
     }
 
@@ -1398,15 +1524,20 @@ impl Workspace {
     }
 }
 
-/// Why no task may change `rel`, a path in its workspace named `path`: it may hold credentials,
+fn slash_path(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Why no task may change `rel`, a path in its workspace: it may hold credentials,
 /// or it is tool configuration that could run code.
-fn rule_refusal(path: &str, rel: &Path) -> Option<String> {
+fn write_rule(rel: &Path) -> Option<WriteRule> {
     if is_sensitive(rel) {
-        Some(format!("{path} may contain credentials"))
+        Some(WriteRule::Credentials)
     } else if is_protected(rel) {
-        Some(format!(
-            "{path} is tool configuration that could run code; edit it yourself"
-        ))
+        Some(WriteRule::ToolConfiguration)
     } else {
         None
     }
@@ -1418,9 +1549,32 @@ fn rule_refusal(path: &str, rel: &Path) -> Option<String> {
 /// `.proofkin/` it may change, as its step names it ([`Workspace::with_changes`]).
 pub fn change_refusal(path: &str) -> Option<String> {
     match repository_path(path) {
-        Some(rel) => rule_refusal(path, Path::new(&rel)),
+        Some(rel) => write_rule(Path::new(&rel)).map(|rule| format!("{path} {}", rule.reason())),
         None => Some(format!("{path} is outside the workspace")),
     }
+}
+
+/// Check a grant's name on both the boss and the worker. Only the worker can also check
+/// the actual checkout for links and directories ([`Workspace::round_grant`]).
+pub(crate) fn round_grant_path(path: &str) -> Result<String, String> {
+    let invalid = || format!("{path} must name a file in this repository's .proofkin/");
+    let named = repository_path(path).ok_or_else(invalid)?;
+    if !named
+        .split_once('/')
+        .is_some_and(|(dir, _)| same_file(dir, REPOSITORY_DIR))
+        || path.trim() != path
+        || path.split(['/', '\\']).any(|part| part == "..")
+        || path.ends_with(['/', '\\', '.'])
+        || named.split('/').any(|part| part.ends_with([' ', '.']))
+        || named.contains(':')
+        || named.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    if let Some(why) = change_refusal(path) {
+        return Err(why);
+    }
+    Ok(named)
 }
 
 /// Whether no task may change `path`, a path from the top of a repository as a plan step's text

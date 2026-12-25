@@ -63,6 +63,27 @@ pub(super) async fn run_pull_request_ci(
 #[serde(deny_unknown_fields)]
 pub(super) struct AddressPullRequestReviews {
     pr: String,
+    #[serde(default, deserialize_with = "review_files")]
+    allow: Option<Vec<String>>,
+}
+
+// Only an omitted field means an ordinary ask. In particular, don't treat null as one.
+fn review_files<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+fn grant_review_round(
+    profile: &Profile,
+    asker: &plan_controls::OwnerAsker,
+    pr: &str,
+    allow: &[String],
+    peers: &[crate::agent::PeerInfo],
+) -> Result<crate::pulls::retry::PullRef, ApiError> {
+    asker.require_owner("let a review round change .proofkin/ files with allow")?;
+    crate::pulls::retry::request_reviews_with(profile, pr, allow, peers)
+        .map_err(|error| bad_request(format!("{error:#}")))
 }
 
 /// Address review comments on a pull request step's card (#1388): asks the live step
@@ -70,10 +91,22 @@ pub(super) struct AddressPullRequestReviews {
 /// rounds act on, the ones it declined included.
 pub(super) async fn address_pull_request_reviews(
     State(s): State<AppState>,
-    Json(ask): Json<AddressPullRequestReviews>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let pull = crate::pulls::retry::request_address_reviews(&s.profile_now(), &ask.pr)
-        .map_err(|error| bad_request(format!("{error:#}")))?;
+    use axum::extract::FromRequest;
+
+    let local = is_local_request(&s, &req);
+    let caller = req.extensions().get::<sessions::Caller>().cloned();
+    let Json(ask) = Json::<AddressPullRequestReviews>::from_request(req, &s)
+        .await
+        .map_err(|error| bad_request(error.body_text()))?;
+    let pull = if let Some(allow) = ask.allow {
+        let asker = plan_controls::OwnerAsker::identify(&s, local, caller).await?;
+        grant_review_round(&s.profile_now(), &asker, &ask.pr, &allow, &s.agent.peers())?
+    } else {
+        crate::pulls::retry::request_address_reviews(&s.profile_now(), &ask.pr)
+            .map_err(|error| bad_request(format!("{error:#}")))?
+    };
     Ok(Json(json!({ "message": format!(
         "Asked the pull request step for #{} to address its review comments.", pull.number
     ) })))
@@ -2037,6 +2070,59 @@ pub(super) fn start_scheduler(
 mod tests {
     use super::*;
     use crate::agent::AgentConfig;
+
+    #[test]
+    fn review_grants_from_peers_link_sessions_or_the_stand_in_leave_the_pending_ask_alone() {
+        use crate::pulls::retry::{PullRef, PullRepo, PullWork, Watching};
+        use plan_controls::{OwnerAsker, owner_asker};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let watch = Watching::keep(
+            &profile.pull_retries_dir(),
+            "run",
+            "ship",
+            7,
+            &PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            PullWork {
+                peer: "worker".into(),
+                branch: "feature".into(),
+                commit: "a".repeat(40),
+                repo: Some(PullRepo {
+                    host: "github.com".into(),
+                    slug: "acme/app".into(),
+                }),
+                workers: Vec::new(),
+            },
+        )
+        .unwrap();
+        crate::pulls::retry::request_address_reviews(&profile, "7").unwrap();
+        let files = [".proofkin/skills/review.md".into()];
+        for (asker, who) in [
+            (owner_asker(false, Some("peer"), Some("boss")), "peer"),
+            (OwnerAsker::LinkSession, "link"),
+            (OwnerAsker::StandIn, "stand-in"),
+        ] {
+            for allow in [&files[..], &[]] {
+                let (status, Json(body)) =
+                    grant_review_round(&profile, &asker, "7", allow, &[]).unwrap_err();
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                let error = body["error"].as_str().unwrap();
+                assert!(error.contains("only the plan's owner") && error.contains(who));
+            }
+        }
+        let mut pending = None;
+        watch
+            .send_reviews(|grant| {
+                pending = Some(grant);
+                true
+            })
+            .unwrap();
+        assert_eq!(pending, Some(None), "the original ask, without any grant");
+    }
 
     /// Waits until `done` holds, or fails the test after a minute.
     async fn until(what: &str, done: impl Fn() -> bool) {

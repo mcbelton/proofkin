@@ -101,6 +101,8 @@ pub(crate) fn why_failed(error: &anyhow::Error) -> String {
 
 #[derive(Default)]
 pub(crate) struct RetryRound {
+    /// The pinned PR diff's `.proofkin/` paths, refreshed before the model starts.
+    pub(crate) pull_changes: Vec<String>,
     pub(crate) failures: Vec<String>,
     pub(crate) check_comparisons: CheckComparisons,
     /// The tries that stopped before they finished ([`Stop`]).
