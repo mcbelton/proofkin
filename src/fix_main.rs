@@ -661,9 +661,10 @@ pub(crate) async fn flaky_tests(
     Ok(tests)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MainCi {
-    pub(crate) issues: BTreeMap<u64, Vec<String>>,
+    /// Issue number to the reported run and its list of failing tests, if any.
+    pub(crate) issues: BTreeMap<u64, (u64, Vec<String>)>,
     pub(crate) failed_runs: Vec<u64>,
     pub(crate) pending: bool,
 }
@@ -708,10 +709,13 @@ pub(crate) async fn main_ci(
         {
             return Ok(MainCi::default());
         }
-        if let Some((_, list)) = issue.body.split_once("Failing tests:") {
-            ci.issues
-                .insert(issue.number, failing_tests(list).collect());
-        }
+        let tests = issue
+            .body
+            .split_once("Failing tests:")
+            .into_iter()
+            .flat_map(|(_, list)| failing_tests(list))
+            .collect();
+        ci.issues.insert(issue.number, (run, tests));
     }
     for run in gh.latest_push(&repo.slug, &repo.branch).await? {
         if run.failed() {
@@ -722,16 +726,16 @@ pub(crate) async fn main_ci(
     Ok(ci)
 }
 
-pub(crate) async fn failed_push_jobs(
+pub(crate) async fn failed_run_jobs(
     creds: &crate::github::GithubCredentials,
     repo: &str,
     run: u64,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<(u64, String)>> {
     let (jobs, _) = Github::new(creds.clone()).jobs(repo, run).await?;
     Ok(jobs
         .into_iter()
         .filter(github::Job::failed)
-        .map(|j| j.id)
+        .map(|j| (j.id, j.name))
         .collect())
 }
 

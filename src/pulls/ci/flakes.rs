@@ -244,7 +244,7 @@ pub(crate) struct FlakeReruns {
     looks: u32,
 }
 
-fn same_attempts(one: &[FailedCheck], other: &[FailedCheck]) -> bool {
+pub(crate) fn same_attempts(one: &[FailedCheck], other: &[FailedCheck]) -> bool {
     !one.is_empty()
         && one.len() == other.len()
         && one

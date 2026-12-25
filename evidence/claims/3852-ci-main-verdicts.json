@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-MAIN-VERDICTS",
+      "area": "pull-requests",
+      "claim": "After both CI fixes are spent, a failed check that only names another failed job matches main only if that job fails there with the same errors, and an unproven claim main doesn't have is the pull request's own (#3852). The step never waits for a log or on an error that lasts: it asks a person. While main's latest push still runs it asks, but compares again when main's CI changes, and then waits for main's fix.",
+      "tests": [
+        "lib::pulls::ci::a_line_about_another_job_or_an_unproven_claim_never_says_why_a_check_failed",
+        "pull_reviews::after_both_ci_fixes_a_check_that_blames_another_job_waits_only_if_main_fails_it_the_same",
+        "pull_reviews::after_both_ci_fixes_a_failure_main_shows_only_once_its_run_ends_waits_for_main_then",
+        "pull_reviews::after_both_ci_fixes_a_comparison_github_never_answers_asks_a_person",
+        "pull_reviews::after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_step"
+      ]
+    }
+  ]
+}
