@@ -219,6 +219,8 @@ pub(super) struct StepWait {
 pub(super) struct CheckSeen {
     pub(super) name: String,
     pub(super) passed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) timed_out_to_ci: bool,
     pub(super) millis: u64,
 }
 
@@ -487,6 +489,7 @@ impl StepCard {
             .map(|check| CheckSeen {
                 name: check.name.clone(),
                 passed: check.passed,
+                timed_out_to_ci: check.timed_out_for_ci(),
                 millis: check.millis,
             })
             .collect();
