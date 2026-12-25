@@ -204,7 +204,8 @@ pub(super) async fn run(command: Command) -> Result<()> {
         } => {
             let (profile, config) = board.open()?;
             let plan = if let Some(file) = file {
-                let plan = check(&profile, read(&file)?).await?;
+                let text = profile.shown_names()?.real_targets(&read(&file)?);
+                let plan = check(&profile, text).await?;
                 Backlogs::update(&profile, &config, |run| {
                     run.save_plan(number, plan.clone(), false);
                     Ok(())
@@ -239,8 +240,10 @@ pub(super) async fn run(command: Command) -> Result<()> {
             board,
         } => {
             let (profile, config) = board.open()?;
-            let text = read(&file)?;
-            Backlogs::update(&profile, &config, |run| run.approve(number, &text))?;
+            let (text, names) = (read(&file)?, profile.shown_names()?);
+            Backlogs::update(&profile, &config, |run| {
+                run.approve_shown(number, &text, &names)
+            })?;
             println!("Approved the plan for {}#{number}", config.repo);
         }
     }

@@ -2,7 +2,7 @@
 //! boss's drafter, runner and run journal.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
@@ -15,14 +15,14 @@ use super::tools::err400;
 use super::*;
 use super::{AppState, Shared, draft_plan, plan_start, running_plans};
 use crate::agent::WorkKind;
-use crate::backlog::scheduler::{self, Boss};
+use crate::backlog::follow::Live;
+use crate::backlog::scheduler::{self, Boss, Idle};
 use crate::backlog::{Backlogs, Change, ReadyPlan};
 use crate::plan::NamedIssue;
-use crate::plan::waits::Running;
 use crate::plan_draft::Ask;
 use crate::profile::Profile;
 use crate::pulls::reviews::Author;
-use crate::tracker::{self, Slot, Tracker, TrackerConfig};
+use crate::tracker::{self, Item, ItemState, ItemsRead, Slot, Tracker, TrackerConfig};
 
 struct Hands(AppState);
 
@@ -32,29 +32,64 @@ impl Boss for Hands {
         self.0.clock.secs()
     }
 
-    fn running(&self, host: &str) -> Vec<Running> {
+    fn live(&self, host: &str) -> Live {
         let s = &self.0;
         let default_host = s.profile_now().github_host();
         let mut running = running_plans(s);
+        let mut written = HashMap::new();
         {
             let plans = s.plans.lock().unwrap();
             for plan in &mut running {
-                if plans
-                    .get(&plan.plan)
+                let control = plans.get(&plan.plan);
+                if control
                     .and_then(|p| p.written.tracking_host())
                     .or(default_host.as_deref())
                     .is_some_and(|h| !h.eq_ignore_ascii_case(host))
                 {
                     plan.issues.clear();
                 }
+                if let Some(control) = control {
+                    written.insert(plan.run.clone(), control.written.clone());
+                }
             }
         }
         running.extend(s.ending.now());
-        running
+        Live {
+            running,
+            written,
+            peers: s.agent.peers(),
+            squads: s.squads.lock().unwrap().clone(),
+        }
     }
 
     async fn board(&self, repo: &str) -> Result<Tracker> {
         tracker::open_repo(&self.0.profile_now(), repo, Slot::Main).await
+    }
+
+    async fn kept_items(&self, repo: &str) -> Option<Vec<Item>> {
+        let profile = self.0.profile_now();
+        let config = TrackerConfig::for_board(&profile, Some(repo), Slot::Main).ok()?;
+        // As Board items reads them, so both use what is kept once.
+        let read = ItemsRead {
+            state: Some(ItemState::Open),
+            closed: false,
+            depth: 1,
+            ..Default::default()
+        };
+        let key = tracker::CacheKey::new(&profile.name, &config, &read);
+        let repo = repo.to_owned();
+        let connect: tracker::Connect = Arc::new(move || {
+            let (profile, repo) = (profile.clone(), repo.clone());
+            Box::pin(async move {
+                let tracker = tracker::open_repo(&profile, &repo, Slot::Main).await?;
+                Ok(Some(tracker))
+            })
+        });
+        let kept = tracker::item_cache()
+            .items(key, connect, false)
+            .await
+            .ok()?;
+        (!kept.more).then_some(kept.items)
     }
 
     async fn outsider(&self, config: &TrackerConfig, authors: &[Author]) -> Result<Option<String>> {
@@ -86,9 +121,12 @@ impl Boss for Hands {
         plan_start::bring_clones_up(&self.0, text).await;
     }
 
-    fn start(&self, id: &str, text: String) -> Result<()> {
-        plan_start::start_backlog(&self.0, text, id).map_err(|why| anyhow!(why))?;
-        Ok(())
+    fn start(&self, id: &str, text: String) -> Result<bool> {
+        let Ok(work) = self.0.agent.try_work(WorkKind::PlanRun) else {
+            return Ok(false);
+        };
+        plan_start::start_backlog(&self.0, text, id, work).map_err(|why| anyhow!(why))?;
+        Ok(true)
     }
 }
 
@@ -139,6 +177,7 @@ pub(super) fn start(s: &AppState) {
     tokio::spawn(async move {
         let mut jobs = JoinSet::new();
         let mut busy = HashMap::new();
+        let idle: Arc<Mutex<HashMap<String, Idle>>> = Arc::default();
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -168,8 +207,14 @@ pub(super) fn start(s: &AppState) {
                             continue;
                         }
                         let (hands, repo, profile) = (Hands(s.clone()), key.clone(), profile.clone());
+                        let idle = idle.clone();
                         let job = jobs.spawn(async move {
-                            scheduler::tick(&profile, &repo, &hands).await
+                            let mut last = idle.lock().unwrap().remove(&repo);
+                            let result = scheduler::tick(&profile, &repo, &hands, &mut last).await;
+                            if let Some(last) = last {
+                                idle.lock().unwrap().insert(repo, last);
+                            }
+                            result
                         });
                         busy.insert(job.id(), key.clone());
                     }
@@ -204,9 +249,10 @@ pub(super) async fn status(
     query: Selection,
 ) -> Result<Json<Value>, ApiError> {
     let (profile, config) = selected(&s, query)?;
+    let live = Hands(s).live(&config.host);
     let tracker = config.connect(&profile).await.map_err(err400)?;
     let status = tracker
-        .backlog_status(&profile, &running_plans(&s), crate::runs::unix_now())
+        .backlog_status_of(&profile, &live, crate::runs::unix_now())
         .await
         .map_err(err400)?;
     let mut answer = json!(status);
@@ -280,6 +326,8 @@ pub(super) async fn save_plan(
 ) -> Result<Json<Value>, ApiError> {
     let number = issue(&number)?;
     let Json(PlanText { text }) = body.map_err(|e| bad_request(e.body_text()))?;
+    // It starts from what is saved, so save the names its steps really run on.
+    let text = s.shown_names().real_targets(&text);
     let (profile, config) = selected(&s, query)?;
     let Json(answer) = check_plan(
         State(s),
@@ -308,9 +356,10 @@ pub(super) async fn approve(
 ) -> Result<Json<Value>, ApiError> {
     let number = issue(&number)?;
     let Json(PlanText { text }) = body.map_err(|e| bad_request(e.body_text()))?;
+    let names = s.shown_names();
     let (profile, config) = selected(&s, query)?;
     let plan = Backlogs::update(&profile, &config, |run| {
-        run.approve(number, &text)?;
+        run.approve_shown(number, &text, &names)?;
         Ok(run.plan(number).cloned())
     })
     .map_err(err400)?;

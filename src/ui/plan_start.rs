@@ -559,10 +559,17 @@ pub(super) async fn start_bump(
 
 enum Reserved<'a> {
     Release(&'a str, crate::plan::ReleaseBump),
-    Backlog(&'a str),
+    /// With the place the boss gave it, until the start takes it.
+    Backlog(&'a str, Option<crate::agent::Work>),
 }
 
-pub(super) fn start_backlog(s: &AppState, text: String, run: &str) -> Result<StartedPlan, String> {
+/// Starts plan `text`, which the boss has admitted as `work`: an error is about the plan.
+pub(super) fn start_backlog(
+    s: &AppState,
+    text: String,
+    run: &str,
+    work: crate::agent::Work,
+) -> Result<StartedPlan, String> {
     start_plan_now_with(
         s,
         text,
@@ -570,7 +577,7 @@ pub(super) fn start_backlog(s: &AppState, text: String, run: &str) -> Result<Sta
         None,
         Default::default(),
         None,
-        Some(Reserved::Backlog(run)),
+        Some(Reserved::Backlog(run, Some(work))),
     )
 }
 
@@ -627,12 +634,19 @@ fn start_plan_now_with(
     session: Option<&str>,
     images: plan_images::PlanImages,
     schedule: Option<crate::schedule::ScheduleLink>,
-    reserved: Option<Reserved<'_>>,
+    mut reserved: Option<Reserved<'_>>,
 ) -> Result<StartedPlan, String> {
-    let active = s
-        .agent
-        .try_work(crate::agent::WorkKind::PlanRun)
-        .map_err(|error| error.to_string())?;
+    let admitted = match &mut reserved {
+        Some(Reserved::Backlog(_, work)) => work.take(),
+        _ => None,
+    };
+    let active = match admitted {
+        Some(work) => work,
+        None => s
+            .agent
+            .try_work(crate::agent::WorkKind::PlanRun)
+            .map_err(|error| error.to_string())?,
+    };
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
@@ -699,7 +713,7 @@ fn start_plan_now_with(
     }
     let (run, release_bump, checkpoint) = match reserved {
         Some(Reserved::Release(run, bump)) => (run.to_owned(), Some(bump), Some("release")),
-        Some(Reserved::Backlog(run)) => (run.to_owned(), None, Some("backlog")),
+        Some(Reserved::Backlog(run, _)) => (run.to_owned(), None, Some("backlog")),
         None => (crate::runs::new_run_id(), None, None),
     };
     let progress = PlanProgress {

@@ -48,8 +48,8 @@ pub(crate) enum Stage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct State {
     pub stage: Stage,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    backlog_set: Vec<u64>,
+    #[serde(default, skip_serializing_if = "scheduler::Set::is_empty")]
+    backlog_set: scheduler::Set,
     pub entered_ms: u64,
     pub version: Option<String>,
     pub branch: Option<String>,
@@ -213,7 +213,7 @@ impl State {
         let now = now_ms();
         Self {
             stage: Stage::Trigger,
-            backlog_set: Vec::new(),
+            backlog_set: scheduler::Set::new(),
             entered_ms: now,
             version: None,
             branch: None,
@@ -436,7 +436,7 @@ impl State {
         Ok(())
     }
 
-    async fn merge(&mut self, hub: &dyn Hub, repo: &Repo) -> Result<()> {
+    async fn merge(&mut self, profile: &Profile, hub: &dyn Hub, repo: &Repo) -> Result<()> {
         let number = self
             .pull_request
             .as_ref()
@@ -462,6 +462,18 @@ impl State {
                 .as_str()
                 .context("missing merge commit")?;
             self.commit = Some(crate::release_publish::commit_id(sha)?);
+            // The release tags this commit, so it also has the work of a set that finished
+            // after the release began but before this merge.
+            if let Some(merged) = pr["merged_at"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| at.timestamp().try_into().ok())
+            {
+                let covered = scheduler::covered_set(profile, repo, merged)?;
+                if !covered.is_empty() {
+                    self.backlog_set = covered;
+                }
+            }
             self.enter(Stage::Checks);
         } else {
             ensure!(
@@ -524,7 +536,7 @@ pub(crate) async fn tick(
             }
         }
         Stage::Bump => state.bump(repo, boss, reserve).await,
-        Stage::Merge => state.merge(github, repo).await,
+        Stage::Merge => state.merge(profile, github, repo).await,
         Stage::Checks | Stage::Ready => {
             // A restart, a rerun or a settings change can invalidate a saved green result.
             match checks::green(github, repo, &settings, &state).await {

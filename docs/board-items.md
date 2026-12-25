@@ -154,7 +154,7 @@ history, and starts nothing.
 | Order | the [order of the rows](#the-order-of-the-rows) (`priority`) | `priority`, `severity`, `kind`, `age` (the oldest first) or `manual`, a list you keep by hand. |
 | Next | empty | Issue numbers to start first, in this order, whatever the order says. |
 | Set size (N) | **5** | How many items run at once, from **1 to 10**. |
-| Gap | 60 seconds | Minimum wait between starts, including across sets. The boss checks about every 10 seconds and starts at most one plan per check. |
+| Gap | 60 seconds | Minimum wait between starts, including across sets. The boss checks about every 10 seconds and starts at most one plan per check. With nothing to start, it reads the whole board again only when its items, plans or settings change, a wait ends, or five minutes pass. |
 | Wait for the release | off | Start no new set until the last set has ended and its release is deployed ([Sets](#sets-and-the-wait-for-the-release)). |
 | Grace period | **45 minutes**, per repository | How long an item without an approved plan waits for a person to plan it ([Ready plans](#ready-plans-and-their-approval)). |
 | Drafting | on | Whether Proofkin drafts a plan once the grace period ends. |
@@ -177,7 +177,8 @@ It never asks a model or starts a plan. When there is nothing to show, the CLI p
 ### The order and the next list
 
 Only the repository's Ready items count, by the same rules as **Suggest next** (without a
-board, its open issues). Ties, and items missing from a `manual` list, go oldest first. The
+board, its open issues). The run reads at most 5,000 open items; with more, it says so and
+starts nothing. Ties, and items missing from a `manual` list, go oldest first. The
 **next list** moves the issues you name to the front, in your order and each once, but never
 past a prerequisite: an item in it still waits for its blockers, and the items after it start
 meanwhile.
@@ -186,11 +187,14 @@ meanwhile.
 
 The run starts up to N items at once, a **set**, **one new item per gap** (a minute by
 default). N is 5 unless you choose from 1 to 10. An item that finishes, even by failing, frees
-its place for the next in the order.
+its place for the next in the order. A combined plan needs a place for each item it names,
+also for one that failed before and that it tries again.
 
 With **wait for the release** on, a place isn't freed that way. Finished items keep their
 places until the whole set has ended, and the next set starts only once the
-[release flow](releases.md) (#3615) has deployed a release for that set. This setting doesn't
+[release flow](releases.md) (#3615) has deployed a release for that set. A set that ends
+while a release is under way is part of it if all its runs ended before the version bump
+merged; otherwise it waits for the next one. This setting doesn't
 enable releases. With automatic releases on and **After a set** selected, a finished set
 can trigger a release if at least one pull request has merged since the last release. Other
 triggers keep their own conditions. If there's nothing to release, or releases are off or
@@ -240,7 +244,13 @@ text, the check's findings and whether it is approved.
 - **Saving an edit clears the approval.** Read the findings and approve the new text.
   Approving text other than the saved text is refused, so a plan changed after you read it
   isn't approved by mistake.
-- When the item starts, it uses its approved plan **as saved**. Nothing rewrites it.
+- When the item starts, it uses its approved plan **as saved**. Nothing rewrites it. A peer's
+  shown-as name in a plan you save or approve is taken as its real name, which is what is saved.
+- A bare number (`track: #7`) is an issue of the tracker the plan's run uses. If that is another
+  repository than the backlog's, the plan isn't started, and **Needs you** says what to write
+  instead (`owner/repo#7`).
+- A plan that **can't start** is shown in **Needs you** and needs your approval again. While the
+  boss only isn't taking new work, the plan stays approved and starts later.
 
 ### The grace period and drafting
 

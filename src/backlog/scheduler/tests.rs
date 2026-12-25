@@ -20,6 +20,8 @@ fn config() -> TrackerConfig {
 
 struct Github {
     blocked: Mutex<Option<u64>>,
+    /// The issue with an open pull request, so it isn't Ready.
+    pulled: Mutex<Option<u64>>,
     /// What differs from an issue the owner opened and nobody touched since.
     changes: Mutex<BTreeMap<u64, Value>>,
 }
@@ -58,13 +60,17 @@ impl Api for Github {
         } else {
             assert!(query.contains("issues(first:") && query.contains("blockedBy"));
             let blocked = *self.blocked.lock().unwrap();
+            let pulled = *self.pulled.lock().unwrap();
             let nodes: Vec<_> = (1..=4).map(|number| {
                 let needs: Vec<_> = (blocked == Some(number)).then(|| json!({
                     "number": 99, "title": "First", "state": "OPEN",
                     "url":"https://github.com/example/app/issues/99",
                     "repository":{"nameWithOwner":"example/app"}
                 })).into_iter().collect();
+                let pulls: Vec<_> = (pulled == Some(number))
+                    .then(|| json!({"number": 50, "state": "OPEN"})).into_iter().collect();
                 json!({"id":format!("I{number}"), "number":number, "state":"OPEN",
+                    "closedByPullRequestsReferences":{"nodes":pulls},
                     "title":"Issue", "url":format!("https://github.com/example/app/issues/{number}"),
                     "repository":{"nameWithOwner":"example/app"}, "blockedBy":{"nodes":needs}})
             }).collect();
@@ -84,6 +90,13 @@ struct Fake {
     drafts: Mutex<Vec<u64>>,
     starts: Mutex<Vec<(String, String)>>,
     outside: Vec<Running>,
+    written: HashMap<String, Arc<Plan>>,
+    /// None as if the boss were still reading them: each pass then reads the board.
+    kept: Option<Vec<Item>>,
+    idle: Option<Idle>,
+    boards: Mutex<usize>,
+    /// The boss isn't admitting plans.
+    closed: bool,
     interrupt: Option<Arc<tokio::sync::Notify>>,
     edited: bool,
     block_before_start: Option<u64>,
@@ -105,12 +118,18 @@ impl Fake {
             profile: profile.clone(),
             github: Arc::new(Github {
                 blocked: Mutex::new(None),
+                pulled: Mutex::default(),
                 changes: Mutex::default(),
             }),
             time: 0,
             drafts: Mutex::default(),
             starts: Mutex::default(),
             outside: Vec::new(),
+            written: HashMap::new(),
+            kept: None,
+            idle: None,
+            boards: Mutex::default(),
+            closed: false,
             interrupt: None,
             edited: false,
             block_before_start: None,
@@ -130,8 +149,20 @@ impl Fake {
     async fn at(&mut self, time: u64) -> Run {
         self.time = time;
         let profile = self.profile.reload().unwrap();
-        tick(&profile, KEY, self).await.unwrap();
+        let mut idle = self.idle.take();
+        tick(&profile, KEY, self, &mut idle).await.unwrap();
+        self.idle = idle;
         Backlogs::load(&profile).unwrap().0.remove(KEY).unwrap()
+    }
+
+    /// Runs plan `text` as `id` without the backlog having started it.
+    fn run_outside(&mut self, id: &str, text: &str) {
+        self.outside.push(Running {
+            run: id.into(),
+            ..Default::default()
+        });
+        let plan = Plan::parse(text).unwrap();
+        self.written.insert(id.into(), Arc::new(plan));
     }
 
     fn restart(&self) -> Self {
@@ -184,7 +215,7 @@ impl Boss for Fake {
         self.time
     }
 
-    fn running(&self, host: &str) -> Vec<Running> {
+    fn live(&self, host: &str) -> Live {
         assert_eq!(host, "github.com");
         let mut running = self.outside.clone();
         for (id, _) in self.starts.lock().unwrap().iter() {
@@ -195,12 +226,22 @@ impl Boss for Fake {
                 });
             }
         }
-        running
+        Live {
+            running,
+            written: self.written.clone(),
+            ..Default::default()
+        }
     }
 
     async fn board(&self, repo: &str) -> Result<Tracker> {
         assert_eq!(repo, "example/app");
+        *self.boards.lock().unwrap() += 1;
         Tracker::connect(self.github.clone(), config()).await
+    }
+
+    async fn kept_items(&self, repo: &str) -> Option<Vec<Item>> {
+        assert_eq!(repo, "example/app");
+        self.kept.clone()
     }
 
     async fn outsider(&self, _: &TrackerConfig, authors: &[Author]) -> Result<Option<String>> {
@@ -250,7 +291,10 @@ impl Boss for Fake {
         }
     }
 
-    fn start(&self, id: &str, text: String) -> Result<()> {
+    fn start(&self, id: &str, text: String) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
         let saved = Backlogs::load(&self.profile)?;
         let run = saved.get(&config()).unwrap();
         let number = *run
@@ -262,7 +306,7 @@ impl Boss for Fake {
         assert_eq!(run.plan(number).unwrap().text, text);
         ensure!(!self.reject_start, "plan could not start");
         self.starts.lock().unwrap().push((id.to_owned(), text));
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -436,6 +480,7 @@ async fn a_rejected_launch_does_not_create_a_release_wait_or_consume_the_gap() {
     let refused = fake.at(10).await;
     assert!(refused.current.is_empty());
     assert_eq!(refused.needs_you()[&1], "plan could not start");
+    assert!(!refused.plan(1).unwrap().approved);
     fake.reject_start = false;
     assert_eq!(fake.at(11).await.current, [2]);
 }
@@ -551,28 +596,13 @@ async fn an_outside_plan_takes_over_the_same_issue_but_not_its_number_in_another
     fake.approve(2, WORK);
     let first = fake.at(10).await;
     fake.save(first.run_id(1).unwrap(), WORK, None, false);
-    fake.outside.push(Running {
-        run: "outside".into(),
-        repo: Some("example/app".into()),
-        issues: vec![
-            NamedIssue::Local(1),
-            NamedIssue::Qualified {
-                repo: "example/other".into(),
-                number: 2,
-            },
-        ],
-        ..Default::default()
-    });
+    let text = "track: Example/App#1\nwork @worker issue=example/other#2 Do it";
+    fake.run_outside("outside", text);
     let taken = fake.at(11).await;
     assert_eq!(taken.run_id(1), Some("outside"));
     assert_eq!(taken.current, [1]);
     assert!(taken.needs_you().is_empty());
-    fake.save(
-        "outside",
-        "track: Example/App#1\nwork @worker issue=example/other#2 Do it",
-        None,
-        true,
-    );
+    fake.save("outside", text, None, true);
     let mut restarted = fake.restart();
     let next = restarted.at(12).await;
     assert_eq!(next.outcome(1), Some(&Outcome::Passed));
@@ -791,6 +821,231 @@ async fn an_issue_changed_since_its_draft_is_drafted_again_not_started_from_it()
         assert_eq!(again.current.contains(&2), starts, "{change}");
         assert_eq!(again.needs_you().contains_key(&2), !starts, "{change}");
     }
+}
+
+fn quick(set_size: usize) -> Settings {
+    Settings {
+        set_size,
+        gap_secs: 0,
+        ..Default::default()
+    }
+}
+
+fn app(slug: &str) -> Repo {
+    Repo {
+        name: "app".into(),
+        slug: slug.into(),
+        host: "github.com".into(),
+        branch: "main".into(),
+        path: "app".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_retried_failure_takes_a_place_and_comes_back_if_its_new_plan_cannot_start() {
+    let (_dir, profile) = fixture();
+    let mut fake = Fake::new(&profile, quick(1));
+    fake.approve(2, WORK);
+    let failed = fake.at(10).await;
+    let id = failed.run_id(2).unwrap();
+    fake.save(id, WORK, None, false);
+    let combined = "track: example/app#1\nwork @worker issue=#2 Fix both";
+    fake.approve(1, combined);
+    assert!(fake.at(11).await.current.is_empty(), "it needs two places");
+
+    Backlogs::update(&profile, &config(), |run| {
+        run.settings.set_size = 2;
+        Ok(())
+    })
+    .unwrap();
+    fake.reject_start = true;
+    let refused = fake.at(12).await;
+    assert!(refused.current.is_empty());
+    assert_eq!(refused.run_id(2), Some(id));
+    assert_eq!(refused.needs_you()[&2], "failed: step work failed");
+    fake.reject_start = false;
+    fake.approve(1, combined);
+    let retried = fake.at(13).await;
+    assert_eq!(retried.current, [1, 2]);
+    assert_eq!(retried.run_id(2), retried.run_id(1));
+    assert!(retried.needs_you().is_empty());
+}
+
+#[tokio::test]
+async fn an_outside_plan_on_a_folded_or_next_issue_that_was_never_ready_takes_its_place() {
+    for (next, number) in [(vec![], 2), (vec![4], 4)] {
+        let (_dir, profile) = fixture();
+        let mut fake = Fake::new(&profile, Settings { next, ..quick(3) });
+        *fake.github.pulled.lock().unwrap() = Some(number);
+        fake.approve(1, COMBINED);
+        let text = format!("track: example/app#{number}\nwork @worker Do it");
+        fake.run_outside("outside", &text);
+        let taken = fake.at(10).await;
+        assert_eq!(taken.current, [number]);
+        assert_eq!(taken.run_id(number), Some("outside"));
+        assert!(fake.starts.lock().unwrap().is_empty());
+        fake.outside.clear();
+        fake.written.clear();
+        fake.save("outside", &text, None, true);
+        let after = fake.at(11).await;
+        assert_eq!(after.outcome(number), Some(&Outcome::Passed));
+        assert_eq!(fake.starts.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bare_numbers_are_of_the_tracker_the_plans_run_uses() {
+    let (_dir, mut profile) = fixture();
+    profile.config.github = Some(crate::profile::GithubAuth::Gh {
+        user: "owner".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    let mut other = config();
+    other.repo = "example/other".into();
+    other.save(&profile.tracker_path()).unwrap();
+    let store = crate::github::RepoStore {
+        repos: vec![app("example/code")],
+    };
+    store.save(&profile.repos_path()).unwrap();
+    crate::tracker::RepoTrackers::update(&profile, |trackers| {
+        let code = crate::repo_account::RepoRef {
+            host: "github.com".into(),
+            slug: "example/code".into(),
+        };
+        let tracker = crate::tracker::TrackerRef::parse("example/app", "github.com")?;
+        trackers.map(code, tracker, None);
+        Ok(())
+    })
+    .unwrap();
+
+    let mut fake = Fake::new(&profile, quick(2));
+    let mapped = "track: #1\nwork @worker:app issue=#2 Fix both";
+    fake.approve(1, mapped);
+    let started = fake.at(10).await;
+    assert_eq!(started.current, [1, 2]);
+    fake.save(started.run_id(1).unwrap(), mapped, None, true);
+    fake.save("untracked", "work @worker:app issue=#3 Do it", None, true);
+    fake.save("elsewhere", "work @worker issue=#4 Do it", None, true);
+    fake.approve(4, "track: #4\nwork @worker Do it");
+    let next = fake.at(11).await;
+    assert_eq!(next.run_id(3), Some("untracked"));
+    assert_eq!(next.outcome(3), Some(&Outcome::Passed));
+    assert_eq!(next.run_id(4), None);
+    assert_eq!(
+        next.needs_you()[&4],
+        "#4 in the plan means example/other#4; write example/app#4"
+    );
+    assert!(!next.plan(4).unwrap().approved);
+    assert_eq!(fake.starts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn issues_filed_to_track_a_run_are_not_the_backlog_items_it_works_on() {
+    let (_dir, profile) = fixture();
+    let mut fake = Fake::new(&profile, quick(1));
+    fake.at(10).await;
+    fake.save("manual", "track: #3\nwork @worker Do it", None, true);
+    let mut record = RunRecord::load(&profile.runs_dir(), "manual").unwrap();
+    let filed = |number: u64| crate::tracker::IssueRef {
+        number,
+        url: format!("https://github.com/example/app/issues/{number}"),
+    };
+    record.tracked = Some(crate::tracker::TrackedRun {
+        repo: Some("example/app".into()),
+        issue: Some(filed(2)),
+        continues: Some(3),
+        steps: [("work".to_owned(), filed(4))].into(),
+        ..Default::default()
+    });
+    record.save(&profile.runs_dir()).unwrap();
+    let after = fake.at(11).await;
+    assert_eq!(after.run_id(3), Some("manual"));
+    assert_eq!((after.run_id(2), after.run_id(4)), (None, None));
+}
+
+#[tokio::test]
+async fn a_plan_the_boss_is_not_admitting_stays_approved_and_starts_later() {
+    let (_dir, profile) = fixture();
+    let mut fake = Fake::new(&profile, quick(1));
+    fake.approve(1, WORK);
+    fake.closed = true;
+    let held = fake.at(10).await;
+    assert!(held.current.is_empty() && held.needs_you().is_empty());
+    assert!(held.plan(1).unwrap().approved);
+    assert_eq!(held.last_start_unix, None);
+    fake.closed = false;
+    assert_eq!(fake.at(11).await.current, [1]);
+}
+
+#[tokio::test]
+async fn an_idle_backlog_reads_the_board_only_after_a_change_or_a_deadline() {
+    let (_dir, profile) = fixture();
+    let mut fake = Fake::new(
+        &profile,
+        Settings {
+            grace_secs: 1000,
+            ..quick(1)
+        },
+    );
+    fake.kept = Some(Vec::new());
+    let reads = |fake: &Fake| *fake.boards.lock().unwrap();
+    for (time, expected) in [(10, 1), (20, 1), (309, 1), (310, 2), (320, 2)] {
+        fake.at(time).await;
+        assert_eq!(reads(&fake), expected, "at {time}");
+    }
+    let tracker = Tracker::connect(fake.github.clone(), config())
+        .await
+        .unwrap();
+    fake.kept = Some(tracker.backlog_items().await.unwrap());
+    fake.at(330).await;
+    assert_eq!(reads(&fake), 3, "an item changed");
+
+    let text = "track: example/app#4\nwork @worker Do it";
+    fake.run_outside("outside", text);
+    fake.at(340).await;
+    assert_eq!(reads(&fake), 3, "the set is full");
+    fake.outside.clear();
+    fake.written.clear();
+    fake.save("outside", text, None, true);
+    fake.at(900).await;
+    assert_eq!(reads(&fake), 4, "a place is free");
+    fake.at(1009).await;
+    assert_eq!(reads(&fake), 4);
+    assert!(fake.drafts.lock().unwrap().is_empty());
+    fake.at(1010).await;
+    assert_eq!(
+        *fake.drafts.lock().unwrap(),
+        [1],
+        "its grace period is over"
+    );
+}
+
+#[tokio::test]
+async fn a_release_does_not_end_the_wait_of_a_set_resumed_since_it_began() {
+    let (_dir, profile) = fixture();
+    let mut fake = Fake::new(
+        &profile,
+        Settings {
+            wait_for_release: true,
+            ..quick(1)
+        },
+    );
+    let repo = app("example/app");
+    fake.approve(1, WORK);
+    let started = fake.at(10).await;
+    let id = started.run_id(1).unwrap();
+    fake.save(id, WORK, None, false);
+    fake.at(11).await;
+    let released = pending_set(&profile, &repo).unwrap();
+    assert_eq!(released, Set::from([(1, id.to_owned())]));
+    fake.save("resume-1", WORK, Some(id), true);
+    assert_eq!(fake.at(12).await.outcome(1), Some(&Outcome::Passed));
+    deployed(&profile, &repo, &released).unwrap();
+    let resumed = pending_set(&profile, &repo).unwrap();
+    assert_eq!(resumed, Set::from([(1, "resume-1".to_owned())]));
+    deployed(&profile, &repo, &resumed).unwrap();
+    assert!(pending_set(&profile, &repo).unwrap().is_empty());
 }
 
 pub(crate) async fn finish_set(profile: &Profile) {

@@ -20,7 +20,7 @@ use tokio::time::Instant;
 pub type Connect = Arc<dyn Fn() -> BoxFuture<'static, Result<Option<Tracker>>> + Send + Sync>;
 
 /// The most pages of items one read takes.
-const MAX_PAGES: usize = 50;
+pub(super) const MAX_PAGES: usize = 50;
 /// The most items whose sub-issue trees a refresh reads again because an issue in them
 /// changed.
 const MAX_TREES: usize = 20;

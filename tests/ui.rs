@@ -18698,6 +18698,82 @@ async fn backlog_plan_routes_check_edits_and_only_approve_the_reviewed_text() {
 }
 
 #[tokio::test]
+async fn backlog_plans_are_saved_and_approved_by_a_peers_real_name_when_shown_by_another() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let peer = signoff_peer("devbox-office2", iroh::SecretKey::generate().public());
+    proofkin::trust::TrustStore::update(&fixture.profile.trust_path(), |trust| {
+        trust.allow(peer);
+        Ok(())
+    })
+    .unwrap();
+    let allowed = ["devbox-office2".to_owned()];
+    fixture
+        .profile
+        .set_peer_name("devbox-office2", "Office 2", &allowed)
+        .unwrap();
+    let shown = "review @Office 2 Read the brief";
+    let real = "review @devbox-office2 Read the brief";
+    std::fs::write(fixture.home.path().join("shown.plan"), shown).unwrap();
+    fixture
+        .tracker(&["backlog", "plan", "7", "shown.plan"])
+        .await;
+    fixture
+        .tracker(&["backlog", "approve", "7", "shown.plan"])
+        .await;
+    let printed = fixture.tracker(&["backlog", "plan", "7"]).await;
+    assert!(
+        printed.contains(real) && printed.contains("Approved"),
+        "{printed}"
+    );
+
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog/8/plan";
+    let saved = call("PUT", path, json!({"text": shown})).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json()["plan"]["text"], real);
+    let approve = "/api/tracker/backlog/8/plan/approve";
+    for text in [shown, real] {
+        let approved = call("POST", approve, json!({"text": text})).await;
+        assert_eq!(approved.status, 200, "{}", approved.body);
+        assert_eq!(approved.json()["plan"]["text"], real);
+    }
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_status_leaves_out_plans_that_run_for_another_hosts_repository_of_that_name() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let text = "tracker: git.example.org/acme/backlog\ntrack: acme/backlog#7\n\
+                review approve @me Read it";
+    let started = call("POST", "/api/plans", json!({"text": text})).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let going = || !proofkin::ui::plans_going(&fixture.profile.runs_in_progress_dir()).is_empty();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !going() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the plan runs until its sign-off");
+    let status = call("GET", "/api/tracker/backlog", Value::Null)
+        .await
+        .json();
+    assert!(going(), "the plan still runs");
+    let waiting = status["waiting"].as_array().unwrap();
+    assert!(waiting.iter().any(|item| item["number"] == 7), "{status}");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn backlog_cli_controls_and_checks_plans_without_a_running_ui_and_reports_empty_status() {
     let fixture = TrackerFixture::new();
     fixture.tracker(&["link", "acme/backlog"]).await;

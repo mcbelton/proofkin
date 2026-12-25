@@ -16,6 +16,8 @@ use crate::tracker::{Item, Need, Tracker, TrackerConfig, ready_items};
 pub(crate) mod follow;
 pub(crate) mod scheduler;
 
+use follow::Live;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Order {
@@ -296,9 +298,32 @@ impl Run {
         Ok(())
     }
 
+    /// [`Self::approve`]s what a person was shown, which may name peers by their shown-as
+    /// names.
+    pub fn approve_shown(
+        &mut self,
+        number: u64,
+        text: &str,
+        names: &crate::peer_names::Names,
+    ) -> Result<()> {
+        if self.plan(number).is_some_and(|plan| plan.text == text) {
+            return self.approve(number, text);
+        }
+        self.approve(number, &names.real_targets(text))
+    }
+
     pub fn refuse_draft(&mut self, number: u64, why: String) {
         self.clear_draft(number);
         self.refused.insert(number, why);
+    }
+
+    /// Keeps a plan that couldn't start for its owner to change or approve again.
+    fn refuse_start(&mut self, number: u64, why: String) {
+        if let Some(plan) = self.plans.get_mut(&number) {
+            plan.approved = false;
+        }
+        self.sources.remove(&number);
+        self.refuse_draft(number, why);
     }
 
     fn clear_draft(&mut self, number: u64) {
@@ -423,6 +448,22 @@ pub struct Status {
     pub needs_you: BTreeMap<u64, String>,
 }
 
+impl Status {
+    /// When time alone next changes what waits.
+    fn deadline(&self) -> u64 {
+        let until = |waiting: &Waiting| match waiting.reason {
+            Wait::Person { until_unix } => until_unix,
+            Wait::Gap { until_unix } => Some(until_unix),
+            _ => None,
+        };
+        self.waiting
+            .iter()
+            .filter_map(until)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Next {
     pub number: u64,
@@ -501,6 +542,7 @@ impl Run {
         board: &HashMap<u64, &Item>,
         profile: &Profile,
         config: &TrackerConfig,
+        live: &Live,
         now: u64,
     ) -> Result<Status> {
         let settings = &self.settings;
@@ -548,7 +590,7 @@ impl Run {
             let plan = self.plans.get(&number).filter(|p| p.approved);
             let approved = plan.is_some();
             let mut folded = match plan {
-                Some(plan) => plan.folded(profile, config, number, board)?,
+                Some(plan) => plan.folded(profile, config, number, board, live),
                 None => Vec::new(),
             };
             let issues: Vec<_> = std::iter::once(item)
@@ -559,7 +601,8 @@ impl Run {
                 })
                 .cloned()
                 .collect();
-            folded.retain(|n| !self.finished.contains_key(n));
+            // The plan works on a failed item again, so that item takes a place too.
+            folded.retain(|n| self.finished.get(n) != Some(&Outcome::Passed));
             let reason = if let Some(why) = self.refused.get(&number) {
                 Wait::DraftRefused { why: why.clone() }
             } else if !issues.is_empty() {
@@ -636,24 +679,25 @@ impl Tracker {
     async fn with_backlog<T>(
         &self,
         profile: &Profile,
-        running: &[Running],
+        live: &Live,
         now: u64,
         change: impl FnOnce(&mut Run, Status) -> Result<T>,
     ) -> Result<T> {
         let items = self.backlog_items().await?;
-        self.decide(profile, &items, running, now, None, change)
+        self.decide(profile, &items, live, now, None, change)
     }
 
     fn decide<T>(
         &self,
         profile: &Profile,
         items: &[Item],
-        running: &[Running],
+        live: &Live,
         now: u64,
         journal: Option<&follow::Journal>,
         change: impl FnOnce(&mut Run, Status) -> Result<T>,
     ) -> Result<T> {
-        let ready = ready_items(items, self.board.is_some(), &self.config.repo, running, now);
+        let on_board = self.board.is_some();
+        let ready = ready_items(items, on_board, &self.config.repo, &live.running, now);
         let by_number: HashMap<_, _> = items.iter().filter_map(|i| Some((i.number?, i))).collect();
         let mut seen = BTreeSet::new();
         let ordered = ready
@@ -666,12 +710,17 @@ impl Tracker {
                 run.watching.extend(
                     items
                         .iter()
-                        .filter(|i| i.ready_to_plan(self.board.is_some()))
+                        .filter(|i| i.ready_to_plan(on_board))
                         .filter_map(|i| i.number),
                 );
+                // Another plan may work on an item that an approved plan includes.
+                for (&number, plan) in run.plans.iter().filter(|(_, p)| p.approved) {
+                    let folded = plan.folded(profile, &self.config, number, &by_number, live);
+                    run.watching.extend(folded);
+                }
                 run.follow(profile, journal)?;
             }
-            let status = run.status(ordered, &by_number, profile, &self.config, now)?;
+            let status = run.status(ordered, &by_number, profile, &self.config, live, now)?;
             change(run, status)
         })
     }
@@ -682,7 +731,18 @@ impl Tracker {
         running: &[Running],
         now: u64,
     ) -> Result<Status> {
-        self.with_backlog(profile, running, now, |_, status| Ok(status))
+        let live = Live::of(running);
+        self.backlog_status_of(profile, &live, now).await
+    }
+
+    /// [`Tracker::backlog_status`] as the running boss sees it.
+    pub(crate) async fn backlog_status_of(
+        &self,
+        profile: &Profile,
+        live: &Live,
+        now: u64,
+    ) -> Result<Status> {
+        self.with_backlog(profile, live, now, |_, status| Ok(status))
             .await
     }
 
@@ -694,7 +754,7 @@ impl Tracker {
         running: &[Running],
         now: u64,
     ) -> Result<Option<(u64, String)>> {
-        self.with_backlog(profile, running, now, |run, status| {
+        self.with_backlog(profile, &Live::of(running), now, |run, status| {
             let Some(next) = status.next.first().filter(|n| n.action == Action::Start) else {
                 return Ok(None);
             };
@@ -717,7 +777,10 @@ impl Run {
             bail!("can't start item #{number}: {why}");
         }
         self.current.push(number);
-        self.current.extend(&next.folded);
+        for n in &next.folded {
+            self.finished.remove(n);
+            self.current.push(*n);
+        }
         self.last_start_unix = Some(now);
         self.grace_started_unix.remove(&number);
         Ok(plan.text.clone())

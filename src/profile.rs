@@ -1286,6 +1286,12 @@ impl Profile {
         Ok((was, name))
     }
 
+    /// The allowlisted peers' real names, with the names the owner shows them by, as saved.
+    pub fn shown_names(&self) -> Result<crate::peer_names::Names> {
+        let real = self.trust()?.peers.into_iter().map(|p| p.name);
+        Ok(crate::peer_names::Names::new(real, &self.config.peer_names))
+    }
+
     /// The display name of the profile's Work IQ account, when it is a name: sign-in keeps an
     /// address (or the Work IQ CLI's placeholder) there when the account has none.
     pub fn workiq_name(&self) -> Option<String> {

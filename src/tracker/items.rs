@@ -149,7 +149,8 @@ impl Tracker {
     }
 
     /// The backlog needs every open page, but not the sub-issue trees or dependencies
-    /// inferred from prose. Never substitute all open issues for an unreadable board.
+    /// inferred from prose. Never substitute all open issues for an unreadable board, nor
+    /// a part of a board too long to read: a blocker could be on the pages left out.
     pub(crate) async fn backlog_items(&self) -> Result<Vec<Item>> {
         if self.config.project.is_some() && self.board.is_none() {
             bail!(
@@ -170,6 +171,13 @@ impl Tracker {
         while let Some(at) = cursor {
             if !seen.insert(at.to_string()) {
                 bail!("GitHub repeated a page of board items");
+            }
+            if seen.len() > super::cache::MAX_PAGES {
+                bail!(
+                    "the backlog reads at most {} open items, and {} has more",
+                    super::cache::MAX_PAGES * ITEM_PAGE,
+                    self.config.repo
+                );
             }
             let mut page = Vec::new();
             cursor = self
@@ -1845,6 +1853,26 @@ mod tests {
         assert!(
             matches!(&status.waiting[0].reason, BacklogWait::BlockedBy { issues } if issues.len() == 1 && issues[0].number == 21)
         );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_longer_than_it_reads_is_refused_not_read_in_part() {
+        let pages = crate::tracker::cache::MAX_PAGES as u64;
+        for (last, read) in [(pages, true), (pages + 1, false)] {
+            let (api, tracker) = canned(true, move |name, _, vars| {
+                assert_eq!(name, "Items");
+                let page = vars["after"].as_str().map_or(1, |n| n.parse().unwrap());
+                let next = (page < last).then(|| (page + 1).to_string());
+                board_page(vec![(Some("Ready"), ready(page))], next.as_deref())
+            })
+            .await;
+            let items = tracker.backlog_items().await;
+            assert_eq!(api.asked("Items").len() as u64, pages);
+            match items {
+                Ok(items) => assert!(read && items.len() as u64 == pages),
+                Err(error) => assert!(!read && error.to_string().contains("at most"), "{error}"),
+            }
+        }
     }
 
     #[tokio::test]
