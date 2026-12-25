@@ -612,11 +612,15 @@ textarea { resize: vertical; }
    1180 px and less), they would reach past the conversation once the box scrolls, as it does
    with Lead's About open. */
 .composer { position: relative; container-type: inline-size; padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 6px; flex: none; max-height: 40%; overflow-y: auto; overscroll-behavior: contain; }
+/* More room for what must be read or acted on whole: an error with its buttons, a plan's check
+   under its six rows, the form that picks an attachment. :where() keeps a dragged height's limit. */
+.composer:where(:has(> .form-error:not(:empty, [hidden]), .develop-pane:not([hidden]) > #develop-error:not(:empty))) { max-height: 56%; }
+.composer:where([data-mode="plan"], :has(.image-attach:not([hidden]) > .attach-pick:not([hidden]))) { max-height: 72%; }
 .composer-top { display: flex; flex: none; flex-wrap: wrap; gap: 6px; align-items: center; }
 .composer .segmented { flex: none; padding: 2px; }
 .composer .segmented button { min-height: 24px; padding: 3px 6px; font-size: 12.5px; }
 #chat-error:empty { display: none; }
-.composer > .form-error, #develop-error { flex: none; max-height: 3em; overflow: auto; overflow-wrap: anywhere; }
+.composer > .form-error, #develop-error { flex: none; overflow-wrap: anywhere; }
 .chat-options { display: contents; }
 .chat-options select, #task-opts :is(select, input.model-name) {
   min-width: 0; width: 100%; height: 30px; padding: 3px 4px; font-size: 12.5px; text-overflow: ellipsis;
@@ -836,6 +840,11 @@ textarea { resize: vertical; }
 .composer-card .image-attach { margin: 0; max-height: 8rem; overflow-y: auto; }
 .composer-card:has(.image-attach:not([hidden]) > :not([hidden], :empty)) { min-height: 124px; }
 .composer-card .image-attach:has(> :not([hidden], :empty)) { min-height: 44px; }
+/* The form that picks a topic, a link or a file shows whole, its buttons too: the draft gives
+   up the space, down to two lines. */
+.composer-card:has(> .image-attach:not([hidden]) > .attach-pick:not([hidden])) { flex-shrink: 0; }
+.composer-card:has(> .image-attach:not([hidden]) > .attach-pick:not([hidden])) > :is(.md-box, textarea) { flex-basis: calc(2lh + 12px); }
+.composer-card > .image-attach:has(> .attach-pick:not([hidden])) { flex: none; max-height: none; overflow: visible; }
 .composer-card :is(.image-thumbs, .attach-list) { flex-flow: row wrap; margin: 0; gap: 4px; padding: 4px; }
 .composer-card :is(.image-thumb, .attach-item) {
   flex-direction: row; max-width: 100%; padding: 2px 6px; border-radius: var(--radius-sm);
@@ -872,7 +881,8 @@ textarea { resize: vertical; }
 .develop-pane { display: contents; }
 .develop-controls { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 38px; padding: 2px; }
 .develop-controls > * { flex: none; }
-.develop-status { flex: none; line-height: 24px; white-space: nowrap; overflow-x: auto; }
+.develop-status { flex: none; line-height: 20px; overflow-wrap: anywhere; }
+#develop-setup a { display: inline-block; line-height: 24px; }
 .develop-status:has(#develop-why:empty):has(#develop-usage:empty) { display: none; }
 #develop-why:not(:empty) ~ #develop-usage:not(:empty)::before { content: " · "; }
 .develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
@@ -3099,6 +3109,10 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .msg { max-width: 92%; }
   /* The phone's main pane has only a minimum height (75vh), not a definite percentage base. */
   .composer { padding: 4px 8px 8px; gap: 6px; max-height: 30vh; }
+  /* Lead's reason and usage wrap to several lines here. */
+  .composer:where(:has(.develop-pane:not([hidden]) #develop-why:not(:empty))) { max-height: 36vh; }
+  .composer:where(:has(> .form-error:not(:empty, [hidden]), .develop-pane:not([hidden]) > #develop-error:not(:empty))) { max-height: 50vh; }
+  .composer:where([data-mode="plan"], :has(.image-attach:not([hidden]) > .attach-pick:not([hidden]))) { max-height: 60vh; }
 }
 
 /* No transitions at all, rather than very short ones: transition-property is all by default, so

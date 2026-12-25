@@ -8,8 +8,31 @@ function run(...args) {
 }
 if (require.main === module) run();
 
+/** Whether all of `locator` shows in the composer as it stands: no box around it, up to the
+ * composer itself, has cut it off or scrolled it away. */
+function showsWhole(locator) {
+  return locator.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    if (!box.width || !box.height) return false;
+    for (let around = node.parentElement; around; around = around.parentElement) {
+      const { overflowX, overflowY, display } = getComputedStyle(around);
+      if (display !== "contents" && (overflowX !== "visible" || overflowY !== "visible")) {
+        const edge = around.getBoundingClientRect();
+        if (box.top < edge.top - 1 || box.bottom > edge.bottom + 1 || box.left < edge.left - 1 || box.right > edge.right + 1) return false;
+      }
+      if (around.id === "composer") return true;
+    }
+    return false;
+  });
+}
+
 module.exports = function composerCases(test, expect) {
   const height = async (page, selector) => (await page.locator(selector).boundingBox()).height;
+  // toBeInViewport measures an alert's box, not the words scrolled away inside it.
+  const expectUnclipped = async (alert) => {
+    const { content, box } = await alert.evaluate((node) => ({ content: node.scrollHeight, box: node.clientHeight }));
+    expect(content, "the whole error shows").toBeLessThanOrEqual(box);
+  };
 
   async function ask(page) {
     await page.locator("#chat-conversation").selectOption("ask");
@@ -78,12 +101,14 @@ module.exports = function composerCases(test, expect) {
     const lookupError = page.locator('#chat-lookup-error[role="alert"]');
     await expect(lookupError).toHaveText(error);
     await expect(lookupError).toBeInViewport({ ratio: 1 });
+    await expectUnclipped(lookupError);
     await page.locator("#chat-lookup").uncheck();
     await expect(lookupError).toBeHidden();
     await input.press("Enter");
     const chatError = page.locator('#chat-error[role="alert"]');
     await expect(chatError).toHaveText(error);
     await expect(chatError).toBeInViewport({ ratio: 1 });
+    await expectUnclipped(chatError);
     await expect(input).toHaveValue(long);
   });
 
@@ -184,7 +209,15 @@ module.exports = function composerCases(test, expect) {
       await expect(page.locator("#chat-help")).toContainText("Shift+Enter");
       await page.keyboard.press("Escape");
       await expect(page.locator("#chat-help")).toBeHidden();
+      // The form + opens shows whole, even over a long question.
+      await page.locator("#chat-input").fill("A line of the question.\n".repeat(20));
+      await page.locator("#composer-images-add").click();
+      await page.locator("#composer-images-add-menu [role=menuitem]").filter({ hasText: /^\s*Link/ }).click();
+      for (const id of ["link", "pick-cancel", "pick-add"]) {
+        await expect.poll(() => showsWhole(page.locator(`#composer-images-${id}`)), `#composer-images-${id} shows whole`).toBe(true);
+      }
     });
   }
 };
 module.exports.run = run;
+module.exports.showsWhole = showsWhole;

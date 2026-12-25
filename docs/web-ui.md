@@ -443,19 +443,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   explanation. Under the card at most one short muted line says who will see the message
   ("Public: you and all connected…") or, once a question is typed, what the lookup preview
   sends; it shows only when it says something new. Chat and lookup errors appear below
-  the card, Lead errors above it. Screen readers announce each error.
+  the card, Lead errors above it, each whole, with its buttons. Screen readers announce each
+  error.
 
   **The default split favors the conversation.** With nothing dragged, the composer takes what
   it needs (about 120 to 160 px for Chat with one line typed; at most 200 px empty at
-  1396×768 and at 1440×900, so the feed has at least 60% of the main pane) and never more than
-  40% of the main pane. A height you drag it to stays (kept in this browser as the layout's
+  1396×768 and at 1440×900, so the feed has at least 60% of the main pane) and no more than
+  40% of the main pane. It may take up to 56% while it shows an error, and up to 72% in **Plan**,
+  for the plan's check under its box, and while the form that attaches a topic, a link or a
+  Microsoft 365 file is open. A height you drag it to stays (kept in this browser as the layout's
   composer height); double-click the splitter above the composer, or press Enter on it, to
   reset to the default.
 
   **Run task, Plan and Lead use the same frame.** **Run task**'s Provider, Run on, Model,
   Reasoning and folder choices are in the toolbar row, the same way. **Plan** keeps its
   taller box (6 rows) and its plan hint (colored as you type, **Ctrl+Space** and the rest)
-  is behind **?**. **Lead** shows its usage and why it can't send as one muted line.
+  is behind **?**. **Lead** shows why it can't send and its usage together in muted text, which
+  wraps when it is long.
 
   Choose **Ask an agent** to ask a question without sending a chat message to peers.
   To ask a model, pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
@@ -1187,7 +1191,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you write for **Chat**, **Run task**, **Plan** and **Lead**) so the feed grows, and the
   border above it resizes the split between the feed and the composer the same way;
   double-clicking it (or Enter on it) returns the composer to its default height, which
-  is what it needs and at most 40% of the main pane. The
+  is what it needs and usually at most 40% of the main pane. The
   layout is kept in this browser; **Reset layout** in the header returns every pane, card
   and the composer to the default. On phones the panes
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them). What you

@@ -2,7 +2,16 @@
 // page and keeps the screenshots in the same UX report as the other screens.
 "use strict";
 const assert = require("node:assert/strict");
-if (require.main === module) require("./composer_layout.test.cjs").run("--grep", "Composer at");
+const { run, showsWhole } = require("./composer_layout.test.cjs");
+if (require.main === module) run("--grep", "Composer at");
+
+// The longest reason Lead can't send (ui/develop.js, DEVELOP_NO_REPO), with its link.
+const LONG_REASON = "To start a session, link a repository to a folder this agent shares (Settings › GitHub and the tracker › Link repo): a lead reads its code.";
+const REFUSED_PLAN = {
+  ok: false, steps: 1, claims: 0,
+  problems: [{ error: true, step: "build", message: "no peer is named nobody", fixes: [{ label: "Use builder-one", edits: [] }] }],
+  estimate: { text: "About 1 premium request", steps: [{ text: "build: 1 premium request" }] },
+};
 
 async function namedControls(root, expect) {
   const controls = root.locator("button:visible, select:visible, input:visible, textarea:visible, summary:visible");
@@ -106,6 +115,18 @@ async function checkMode(page, mode, testInfo, expect) {
     await page.keyboard.press("Escape");
     await form.locator("#schedule-open").click();
     await form.locator("#plan-options input:focus").waitFor();
+    // A refused plan's errors, fixes and estimate stay in view under the six rows.
+    await form.locator("#plan-track-kind").selectOption("new");
+    await page.keyboard.press("Escape");
+    if (width !== 390) await page.setViewportSize({ width: 1396, height: 768 });
+    await page.route("**/api/plans/check", (route) => route.fulfill({ json: REFUSED_PLAN }));
+    await input.fill("- build @nobody: Build it");
+    await input.press("Control+Enter");
+    const check = form.locator("#plan-problems");
+    await expect(check).toContainText("Can't run yet:");
+    for (const part of [check.locator("li.bad"), check.getByRole("button", { name: "Use builder-one" }), check.locator("p.plan-estimate")]) {
+      await expect.poll(() => showsWhole(part), `${where}: the plan's check shows whole`).toBe(true);
+    }
   } else if (mode === "task") {
     await form.locator('[popovertarget="task-tools"]').click();
     await form.locator("#check-options input").first().check();
@@ -116,6 +137,25 @@ async function checkMode(page, mode, testInfo, expect) {
     await form.locator("#develop-input-preview").waitFor();
     await form.getByRole("radio", { name: "Write" }).click();
     await input.waitFor();
+    // A long reason wraps, its link in view. Set and measured at once: a live update puts the
+    // seeded lead's own reason back.
+    const reason = await form.evaluate((node, text) => {
+      node.querySelector("#develop-why").textContent = text;
+      node.querySelector("#develop-setup").hidden = false;
+      node.scrollTop = 0;
+      const status = node.querySelector(".develop-status");
+      const link = node.querySelector("#develop-setup a").getBoundingClientRect();
+      const [line, box] = [status.getBoundingClientRect(), node.getBoundingClientRect()];
+      node.querySelector("#develop-setup").hidden = true;
+      return {
+        link: [link.left, link.top, link.right, link.bottom],
+        within: [line.left, Math.max(line.top, box.top), line.right, Math.min(line.bottom, box.bottom)],
+      };
+    }, LONG_REASON);
+    const [linkLeft, linkTop, linkRight, linkBottom] = reason.link;
+    const [left, upper, end, lower] = reason.within;
+    assert.ok(linkRight > linkLeft && linkLeft >= left - 1 && linkRight <= end + 1
+      && linkTop >= upper - 1 && linkBottom <= lower + 1, `${where}: Set up GitHub is in view: ${JSON.stringify(reason)}`);
     // A long draft and a server error mustn't push the alert behind the writing area.
     await input.fill("Check the board.\n".repeat(20));
     const error = form.locator('#develop-error[role="alert"]');
@@ -123,6 +163,7 @@ async function checkMode(page, mode, testInfo, expect) {
     const alert = await error.boundingBox();
     const card = await form.locator(".composer-card").boundingBox();
     assert.ok(alert && alert.height > 0 && alert.y + alert.height <= card.y, "Lead error is above the draft");
+    assert.ok(await error.evaluate((node) => node.scrollHeight <= node.clientHeight), "the whole Lead error shows");
   }
 }
 
