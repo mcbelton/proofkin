@@ -417,7 +417,8 @@ guesses from the pull requests merged since main last passed, even when there is
 
 The boss proposes nothing while a review or shipping step runs, while the fix's pull request
 is open (even if the plan stopped), or once that fix has merged. It also waits while another
-plan works on the issue. If the issue [joined a plan that merged a fix](#a-plans-merge-and-the-run-after-it)
+plan works on the issue, or if one that stopped since the boss took the issue left its pull
+request open or merged it. If the issue [joined a plan that merged a fix](#a-plans-merge-and-the-run-after-it)
 and got its own plan before GitHub listed the next run, the boss considers a revert only if
 the issue's workflow fails on a commit that includes the fix.
 

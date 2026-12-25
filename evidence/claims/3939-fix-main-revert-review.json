@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-REVERT-REVIEW-3939-1",
+      "area": "fix main first",
+      "claim": "Issue #3939: the boss proposes no revert while another plan on the issue that stopped since the boss took it left its pull request open, or while that plan's run isn't saved yet. A verdict line that lists alternatives (`#41, or #42`, `#41 and/or #42`) names no pull request to revert. When find first gives no verdict and, once resumed, says that no merge broke main, the issue and the feed still explain why, once.",
+      "tests": [
+        "fix_main::no_revert_while_a_stopped_replacement_plans_pull_request_is_open",
+        "lib::fix_main::revert::only_an_unambiguous_verdict_line_identifies_a_pull_request_to_revert",
+        "fix_main::a_resumed_find_that_says_no_merge_broke_main_explains_so_after_the_no_verdict_notice"
+      ]
+    }
+  ]
+}

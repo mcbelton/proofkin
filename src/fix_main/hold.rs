@@ -268,6 +268,7 @@ mod tests {
             revert: None,
             overdue_told: false,
             stuck_told: false,
+            no_merge_told: false,
             resolved: false,
             comment: None,
             acted_ms: None,

@@ -13,11 +13,12 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{Intake, NamedIssue, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
+use super::{Intake, Members, NamedIssue, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
 use crate::audit::FixMainEvent;
-use crate::plan::StepState;
+use crate::plan::{Plan, StepState};
 use crate::pulls::retry::{self, PullRef};
 use crate::runs::RunRecord;
+use crate::tracker::TrackedRun;
 
 /// How the line a real break's plan ends its first step's result with starts: `Broke main: #N`.
 pub const BROKE_MAIN: &str = "Broke main: ";
@@ -94,14 +95,23 @@ impl Finding {
             }
             // A single line can name alternatives too, e.g. "#41 or #42".
             if let Some((between, other)) = tail.split_once('#') {
-                ambiguous |= matches!(between.trim(), "" | "/" | "," | "or" | "and")
-                    && other.starts_with(|c: char| c.is_ascii_digit());
+                ambiguous |=
+                    only_separates(between) && other.starts_with(|c: char| c.is_ascii_digit());
             }
             ambiguous |= matches!(found, Self::Broke(other, _) if other != pull);
             found = Self::Broke(pull, quote(line));
         }
         if ambiguous { Self::NoPull } else { found }
     }
+}
+
+/// Whether `between`, the text between two pull requests, only lists them as alternatives, as in
+/// "#41, or #42" and "#41 and/or #42".
+fn only_separates(between: &str) -> bool {
+    between
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '|' | '&'))
+        .filter(|word| !word.is_empty())
+        .all(|word| word.eq_ignore_ascii_case("or") || word.eq_ignore_ascii_case("and"))
 }
 
 /// Bound what goes from a step's result to the owner or a public issue.
@@ -133,22 +143,77 @@ fn saved_run(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
     if !matches!(finding, Finding::Broke(..)) {
         return Ok((finding, Vec::new()));
     }
-    if !crate::tracker::pulls_merged_by(&record).is_empty() {
-        return Ok((Finding::Pending, Vec::new()));
+    Ok(match unmerged_pulls(profile, &record)? {
+        Some(pulls) => (finding, pulls),
+        None => (Finding::Pending, Vec::new()),
+    })
+}
+
+/// The pull requests saved run `record` left, which can still be open; none once one merged.
+fn unmerged_pulls(profile: &Profile, record: &RunRecord) -> Result<Option<Vec<PullRef>>> {
+    if !crate::tracker::pulls_merged_by(record).is_empty() {
+        return Ok(None);
     }
     let mut pulls = Vec::new();
-    let receipts = retry::for_run(profile, run)?;
+    let receipts = retry::for_run(profile, &record.id)?;
     for step in record.steps.iter().filter(|s| s.step.pr) {
         if let Some(pull) = step.state.finished_pull() {
             if pull.merged {
-                return Ok((Finding::Pending, Vec::new()));
+                return Ok(None);
             }
             pulls.push(pull.link());
         } else if let Some(receipt) = receipts.get(&step.step.id) {
             pulls.push(receipt.pull.clone());
         }
     }
-    Ok((finding, pulls))
+    Ok(Some(pulls))
+}
+
+/// What the runs of other plans than `run`'s on issue `number` of `repo` left, of those that
+/// ended since `since` (Unix seconds), as [`unmerged_pulls`] has it; none too while one still
+/// goes on, as between a plan's end and its run being saved.
+fn replacement_pulls(
+    profile: &Profile,
+    members: &Members,
+    run: &str,
+    (repo, number): (&str, u64),
+    since: u64,
+) -> Result<Option<Vec<PullRef>>> {
+    let works_on = |text: &str, tracked: Option<&TrackedRun>| {
+        let Ok(plan) = Plan::parse(text) else {
+            return false;
+        };
+        let issues = match tracked.and_then(|t| t.repo.as_deref()) {
+            Some(on) => super::plan_issues(&plan, Some(on)),
+            None => super::live_issues(profile, &plan, &members.peers, &members.squads),
+        };
+        issues
+            .iter()
+            .any(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
+    };
+    // A run is saved before its progress goes, so the saved runs are read last.
+    if crate::ui::plans_going(&profile.runs_in_progress_dir())
+        .iter()
+        .any(|going| going.run_id != run && works_on(&going.text, going.tracked.as_ref()))
+    {
+        return Ok(None);
+    }
+    let mut pulls = Vec::new();
+    let (_, saved) = crate::runs::index::RunIndex::open(&profile.runs_dir()).kept();
+    for (id, kept) in saved {
+        if id == run || kept.superseding.finished_unix() < since {
+            continue;
+        }
+        let record = RunRecord::load(&profile.runs_dir(), &id)?;
+        if !works_on(&record.plan_text, record.tracked.as_ref()) {
+            continue;
+        }
+        let Some(left) = unmerged_pulls(profile, &record)? else {
+            return Ok(None);
+        };
+        pulls.extend(left);
+    }
+    Ok(Some(pulls))
 }
 
 /// A resume keeps the plan's steps but writes a new record and its own PR receipts.
@@ -174,6 +239,16 @@ fn saved(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
 }
 
 impl Intake<'_> {
+    /// Whether one of `pulls`, which stopped runs left, is open in `repo` or merged there.
+    async fn any_fix(&self, repo: &str, pulls: &[PullRef]) -> Result<bool> {
+        for pull in pulls {
+            if self.gh.open_or_merged(repo, pull).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn finding(&self, repo: &str, number: u64, plan: &PlanRef) -> Result<Finding> {
         let finding = if let Some(progress) = self.boss.fix_progress(&plan.run) {
             if progress.shipping && matches!(progress.find, Finding::Broke(..)) {
@@ -186,12 +261,8 @@ impl Intake<'_> {
             let (profile, run) = (self.profile.clone(), plan.run.clone());
             let (finding, pulls) =
                 tokio::task::spawn_blocking(move || saved(&profile, &run)).await??;
-            if matches!(finding, Finding::Broke(..)) {
-                for pull in pulls {
-                    if self.gh.open_or_merged(repo, &pull).await? {
-                        return Ok(Finding::Pending);
-                    }
-                }
+            if matches!(finding, Finding::Broke(..)) && self.any_fix(repo, &pulls).await? {
+                return Ok(Finding::Pending);
             }
             finding
         };
@@ -205,6 +276,22 @@ impl Intake<'_> {
             .iter()
             .any(|other| other.run != plan.run && other.works_on(repo, number))
         {
+            return Ok(Finding::Pending);
+        }
+        // Or it stopped too, and left its pull request open.
+        let since = self
+            .taken(repo, number)
+            .map_or(0, |taken| taken.taken_ms / 1000);
+        let members = self.boss.members().unwrap_or_default();
+        let (profile, run, on) = (self.profile.clone(), plan.run.clone(), repo.to_owned());
+        let left = tokio::task::spawn_blocking(move || {
+            replacement_pulls(&profile, &members, &run, (&on, number), since)
+        })
+        .await??;
+        let Some(pulls) = left else {
+            return Ok(Finding::Pending);
+        };
+        if self.any_fix(repo, &pulls).await? {
             return Ok(Finding::Pending);
         }
         // A joined report can get its own plan before GitHub even lists the first run
@@ -269,14 +356,14 @@ impl Intake<'_> {
                 return Ok(());
             }
             Finding::NoMerge(reason) => {
-                if !taken.stuck_told {
+                if !taken.no_merge_told {
                     let message = format!(
                         "A revert wouldn't help. Plan {}'s `find` step said: {}",
                         plan.plan,
                         crate::outbound::code_span(&reason, 0)
                     );
                     self.gh.comment(repo, number, &message).await?;
-                    self.change(repo, number, |t| t.stuck_told = true)?;
+                    self.change(repo, number, |t| t.no_merge_told = true)?;
                     self.boss
                         .tell("info", &format!("Fix main first: {issue}: {message}"));
                 }
@@ -565,10 +652,17 @@ mod tests {
             "Broke main: #0",
             "Broke main: #42x",
             "Broke main: #41 or #42",
+            "Broke main: #41, or #42",
+            "Broke main: #41 and/or #42",
             "Broke main: #41\nBroke main: #42",
         ] {
             assert_eq!(Finding::read(output), Finding::NoPull, "{output}");
         }
+        let explained = "Broke main: #42 (#41 passes without it)";
+        assert_eq!(
+            Finding::read(explained),
+            Finding::Broke(42, explained.into())
+        );
         assert!(matches!(
             Finding::read("Broke main: #42\nNo merge broke main.\nThe date changed."),
             Finding::NoMerge(reason) if reason.contains("The date changed.")

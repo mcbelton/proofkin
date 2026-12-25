@@ -130,6 +130,11 @@ impl RunFacts {
         }
     }
 
+    /// When the run ended, in Unix seconds.
+    pub(crate) fn finished_unix(&self) -> u64 {
+        self.finished_unix
+    }
+
     /// The plan it did, if it was tracked and did its work (see [`DoneBy::of`]).
     fn done_by(&self) -> Option<&DoneBy> {
         match &self.tracked.as_ref()?.ended {

@@ -2616,6 +2616,84 @@ fn no_revert_while_the_fix_is_shipping_or_its_pull_request_is_open_after_the_pla
 }
 
 #[test]
+fn no_revert_while_a_stopped_replacement_plans_pull_request_is_open() {
+    with_fake_gh(
+        "no_revert_while_a_stopped_replacement_plans_pull_request_is_open",
+        async |gh| {
+            const TEXT: &str =
+                "fix @alice:app issue=acme/app#7 Fix it\nship after fix pr @alice:app";
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            fake.live.lock().unwrap().clear();
+            let stopped = || StepState::failed(None, "review stopped".into());
+            let states = [("find", done("Broke main: #41")), ("ship", stopped())];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &states, 7, &[]);
+
+            // Plan 9 replaced it and stopped too, but its run isn't saved yet.
+            let going = profile.runs_in_progress_dir();
+            fs::create_dir_all(&going).unwrap();
+            let progress =
+                json!({ "run_id": "run-9", "text": TEXT, "started": 1, "plan": 9, "steps": {} });
+            fs::write(going.join("9.json"), progress.to_string()).unwrap();
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+
+            let states = [("fix", done("Fixed.")), ("ship", stopped())];
+            save_run(&profile, ("run-9", 9), TEXT, &states, 20, &[]);
+            fs::remove_file(going.join("9.json")).unwrap();
+            let receipts = profile.pull_retries_dir();
+            fs::create_dir_all(&receipts).unwrap();
+            let receipt = json!({
+                "run": "run-9", "step": "ship", "task": 45,
+                "pull": { "number": 43, "url": "https://github.com/acme/app/pull/43" }
+            });
+            fs::write(receipts.join("45.json"), receipt.to_string()).unwrap();
+            look_again(&profile, &fake).await;
+            assert!(calls(gh).contains(&"GRAPHQL MergedPullRequest".to_owned()));
+            no_proposal(&profile, &fake);
+
+            // Without a pull request of its own, the replacement blocks nothing.
+            fs::remove_file(receipts.join("45.json")).unwrap();
+            look_again(&profile, &fake).await;
+            assert!(fake.asked.lock().unwrap()[0].1.starts_with("Revert #41 "));
+        },
+    );
+}
+
+#[test]
+fn a_resumed_find_that_says_no_merge_broke_main_explains_so_after_the_no_verdict_notice() {
+    with_fake_gh(
+        "a_resumed_find_that_says_no_merge_broke_main_explains_so_after_the_no_verdict_notice",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            fake.live.lock().unwrap().clear();
+            let failed = [("find", StepState::failed(None, "timed out".into()))];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &failed, 7, &[]);
+            look_again(&profile, &fake).await;
+            assert!(fake.said("found no pull request to revert, so the owner decides"));
+
+            let verdict = "No merge broke main. CI upgraded Rust from 1.100 to 1.101.";
+            let mut resumed = RunRecord::load(&profile.runs_dir(), "run-41").unwrap();
+            resumed.resumes = Some("run-41".into());
+            resumed.id = "run-42".into();
+            resumed.plan = Some(42);
+            let find = resumed.steps.iter_mut().find(|s| s.step.id == "find");
+            find.unwrap().state = done(verdict);
+            resumed.save(&profile.runs_dir()).unwrap();
+            for _ in 0..2 {
+                look_again(&profile, &fake).await;
+            }
+            no_proposal(&profile, &fake);
+            for messages in [comments(gh, 7), fake.feed()] {
+                let explains = messages.iter().filter(|m| m.contains("CI upgraded Rust"));
+                assert_eq!(explains.count(), 1, "{messages:?}");
+            }
+        },
+    );
+}
+
+#[test]
 fn find_still_running_after_the_limit_waits_without_a_revert_until_its_verdict() {
     with_fake_gh(
         "find_still_running_after_the_limit_waits_without_a_revert_until_its_verdict",

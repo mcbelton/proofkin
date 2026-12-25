@@ -390,9 +390,13 @@ pub struct Taken {
     /// The feed heard that the boss is waiting for the fix plan past the revert limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
-    /// The issue and the feed heard why find's result gives no pull request to revert.
+    /// The issue and the feed heard that find gave no verdict, so the owner decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stuck_told: bool,
+    /// The issue and the feed heard find's reason why no merge broke main: a resumed find can
+    /// give one after it gave no verdict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_merge_told: bool,
     /// A plan that worked on it passed, its pull requests merged, and main is green again: the
     /// step issues that ended runs on it left open are closed as not planned, and so is it, if
     /// it was still open (see [`resolved`]).
@@ -1178,6 +1182,7 @@ impl Intake<'_> {
             revert: None,
             overdue_told: false,
             stuck_told: false,
+            no_merge_told: false,
             resolved: false,
             comment: mine.as_ref().map(|mark| mark.comment),
             acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
