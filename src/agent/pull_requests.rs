@@ -23,9 +23,7 @@ use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, Waiting};
-use crate::pulls::ci::{
-    CiRerun, FlakeRerun, MainFailures, SavedFlakes, StalledCi, StalledLook, same_attempts,
-};
+use crate::pulls::ci::{CiRerun, FlakeRerun, MainFailures, SavedFlakes, StalledCi, StalledLook};
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, MachineStop, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
 };
@@ -1974,10 +1972,7 @@ impl Inner {
                         // the same head. Don't use an earlier comparison for those logs.
                         if matches!(rerun, FlakeRerun::No)
                             && queued.iter().all(FailedCheck::on_actions)
-                            && !rounds
-                                .ci_retries
-                                .get(&head)
-                                .is_some_and(|retry| same_attempts(&retry.compared, &queued))
+                            && !rounds.ci_compared(&head, &queued)
                         {
                             let compare = self.compare_stalled_ci(
                                 pulls,

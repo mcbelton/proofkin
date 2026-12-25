@@ -746,7 +746,8 @@ ship after ok pr @alice:shop
   merge of the newer main as below, then waits for CI on that head. Neither the wait nor
   the update uses a round, even if the step has already spent both CI fixes or all its
   review rounds. With no CI fix left, the step remembers the comparison until the failed
-  checks or their attempts change. If any failure is its own or it can't read a failed
+  checks or their attempts change. After a restart, a head whose own CI fix failed counts as
+  already compared, since that fix did it. If any failure is its own or it can't read a failed
   check's log yet, it asks a person instead of waiting for the log, and tries the log again
   on its next few looks. While a run on main's latest push goes on, main may yet fail the
   same way, so it asks a person but compares again when main's CI changes. If GitHub's
