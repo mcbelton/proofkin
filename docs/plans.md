@@ -3131,14 +3131,10 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   `proofkin schedule list` show the last skipped run and why ("Skipped 21:41: the run before
   was still going"). If the agent missed one or more slots while off, it runs the plan
   **once** at startup. A late start doesn't shift later slots.
-- A scheduled run that goes on after the agent restarts is still its schedule's: the
-  schedule shows it running, Run now and its next due time wait for it, and its result is
-  recorded when it ends, cancelled or failed too. Its result never goes on a schedule that
-  replaced it under the same name. A run kept by an older release goes on as a plain plan,
-  and its schedule's last result says `cancelled: the run didn't go on after the restart`.
-  A run whose schedule was removed or replaced goes on as a plain plan too: the feed says
-  it isn't recorded on the schedule, and a schedule that replaced it keeps its own last
-  result.
+- After a [restart](#a-scheduled-run-that-was-going-when-the-agent-restarted), a recovered
+  run still holds its schedule. **Run now** is refused and due times are skipped until it
+  ends. Its result, including a cancellation or failure, belongs to that schedule alone,
+  never to a replacement with the same name.
 - **The plan is checked when you schedule it.** **Schedule…** and **Save changes** run the
   plan check, as **Run plan** does, and show its result in the dialog. An error no run could
   get past (an unknown peer, folder, skill or check, or a peer that isn't on the allowlist)
@@ -3168,30 +3164,29 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
 
 ### A scheduled run that was going when the agent restarted
 
-A restart doesn't lose a scheduled run that was in the middle. Like any plan run, it goes
-on after the restart, and the schedule
-takes it back as its own:
+Like other plan runs, a scheduled run can continue after a restart.
 
 - **What you see.** **Tasks** shows the run's steps with the `Schedule` label, as before the
   restart: the steps that had ended as they ended, the others waiting and then running
-  again. The schedule's row in **Schedules** says **running**, with the run's start time,
-  and links to that run. `proofkin schedule list` shows it as `running` too.
-- **No second run.** While the recovered run is going, the schedule counts as running, as
-  if the agent had never stopped. **Run now** says "already running" and starts nothing,
-  and a due time is skipped, like any run that is still going when the next is due. The
-  schedule is marked running before any run can start, so a due tick right after the
-  restart can't beat the recovery.
-- **The verdict and the evidence.** The row keeps saying **running** until the run ends.
-  Then it shows the run's verdict (`PASS`, `FAIL`, `CANCELLED`, …) and the link to its
-  evidence run, the same as for a run that never restarted. Neither appears earlier,
-  and a recovered run that is still going shows no verdict from before the restart.
+  again. **Schedules** and `proofkin schedule list` show the schedule as **running**.
+- **Which run holds the schedule.** Before starting work, the agent saves the same unique
+  run ID in the schedule and the run's checkpoint, separate from the evidence link. It
+  checks that ID both when recovering the run and when recording its result. Even if two
+  runs started in the same second, the first run's leftover checkpoint or late result
+  can't take over the schedule, release it or replace the second run's result.
+- **No second run.** Recovery happens before the scheduler checks for due runs. **Run now**
+  says "already running" and due times are skipped until the recovered run ends.
+- **The verdict and the evidence.** Once the run ends, the row shows its verdict (`PASS`,
+  `FAIL`, `CANCELLED`, …) and a link to its saved evidence. The schedule can run again.
+- **Older profiles.** If the schedule has no active run ID but the checkpoint names the
+  schedule, the agent still matches them by schedule identity and start second. If the
+  checkpoint has no schedule link, the run continues as a plain plan instead.
 - **A run that can't be recovered.** If the run's record can't be read, its plan no longer
   parses or checks, or its steps can't go on (the feed says why), the schedule doesn't
   stay **running** forever. As the agent starts, its entry is released and the last result
   says `cancelled: the run didn't go on after the restart`, followed by the reason when the
-  run's record named the schedule. The same goes for a run an older release kept, which has
-  no link to its schedule. It has no evidence link, because no evidence run was made. The
-  schedule then runs at its next due time, and **Run now** works again at once. If the
-  schedule was removed or replaced, nothing is released: the run goes on as a plain plan,
-  the feed says it isn't recorded on the schedule, and a schedule that replaced it keeps
-  its own last result.
+  run's record identified the run and schedule. A schedule left without a matching
+  checkpoint gets the same cancellation, without an evidence link. It runs at its next
+  due time, and **Run now** works again at once. If the schedule was removed or replaced,
+  the run goes on as a plain plan, the feed says it isn't recorded on the schedule, and
+  a replacement keeps its own last result.

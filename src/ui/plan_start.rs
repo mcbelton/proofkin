@@ -536,7 +536,7 @@ pub(super) async fn start_plan_with_images(
     images: plan_images::PlanImages,
 ) -> Result<StartedPlan, String> {
     bring_clones_up(s, &text).await;
-    start_plan_now_with(s, text, None, None, images, None, None)
+    start_plan_now_with(s, text, None, None, images, None)
 }
 
 pub(super) async fn start_bump(
@@ -552,13 +552,13 @@ pub(super) async fn start_bump(
         Some(release_flow::VIA),
         None,
         Default::default(),
-        None,
         Some(Reserved::Release(run, bump)),
     )
 }
 
 enum Reserved<'a> {
     Release(&'a str, crate::plan::ReleaseBump),
+    Schedule(&'a str, crate::schedule::ScheduleLink),
     /// With the place the boss gave it, until the start takes it.
     Backlog(&'a str, Option<crate::agent::Work>),
 }
@@ -576,7 +576,6 @@ pub(super) fn start_backlog(
         Some("Backlog"),
         None,
         Default::default(),
-        None,
         Some(Reserved::Backlog(run, Some(work))),
     )
 }
@@ -603,7 +602,7 @@ pub(super) fn start_plan_now(
     session: Option<&str>,
 ) -> Result<StartedPlan, String> {
     let images = plan_images::PlanImages::default();
-    start_plan_now_with(s, text, via, session, images, None, None)
+    start_plan_now_with(s, text, via, session, images, None)
 }
 
 /// [`start_plan_now`] for the run of a schedule `link` names: its plan, shown as the
@@ -611,6 +610,7 @@ pub(super) fn start_plan_now(
 pub(super) fn start_scheduled_plan(
     s: &AppState,
     text: String,
+    run: &str,
     link: crate::schedule::ScheduleLink,
 ) -> Result<StartedPlan, String> {
     let images = plan_images::PlanImages::default();
@@ -620,8 +620,7 @@ pub(super) fn start_scheduled_plan(
         Some(plan_runs::SCHEDULE_VIA),
         None,
         images,
-        Some(link),
-        None,
+        Some(Reserved::Schedule(run, link)),
     )
 }
 
@@ -633,7 +632,6 @@ fn start_plan_now_with(
     via: Option<&'static str>,
     session: Option<&str>,
     images: plan_images::PlanImages,
-    schedule: Option<crate::schedule::ScheduleLink>,
     mut reserved: Option<Reserved<'_>>,
 ) -> Result<StartedPlan, String> {
     let admitted = match &mut reserved {
@@ -711,10 +709,13 @@ fn start_plan_now_with(
             return Err(format!("the bump must run only in {}", bump.repository));
         }
     }
-    let (run, release_bump, checkpoint) = match reserved {
-        Some(Reserved::Release(run, bump)) => (run.to_owned(), Some(bump), Some("release")),
-        Some(Reserved::Backlog(run, _)) => (run.to_owned(), None, Some("backlog")),
-        None => (crate::runs::new_run_id(), None, None),
+    let (run, release_bump, schedule, checkpoint) = match reserved {
+        Some(Reserved::Release(run, bump)) => (run.to_owned(), Some(bump), None, Some("release")),
+        Some(Reserved::Backlog(run, _)) => (run.to_owned(), None, None, Some("backlog")),
+        Some(Reserved::Schedule(run, link)) => {
+            (run.to_owned(), None, Some(link), Some("scheduled"))
+        }
+        None => (crate::runs::new_run_id(), None, None, None),
     };
     let progress = PlanProgress {
         release_bump,
