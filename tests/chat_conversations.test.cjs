@@ -377,8 +377,7 @@ async function askCases() {
 
 async function m365Cases() {
   // A conversation holding Microsoft 365 content: Microsoft 365 goes on with its earlier turns,
-  // and a peer that answered none of them gets only the question, as the line under the box
-  // says, with how to bring an answer along (#2061).
+  // and Composer help says a peer that answered none gets only the question (#2061).
   sandbox.syncChatWorkiq();
   await tick();
   await fire(row("c3").querySelector(".chat-item-open"), "click");
@@ -393,6 +392,7 @@ async function m365Cases() {
   $("#chat-responder").value = `${BUILDER}:copilot`;
   await fire($("#chat-responder"), "change");
   assert.equal(audience(), "builder-one gets only your question: the earlier turns came from Microsoft 365. To bring an answer along, use Quote in question under it.");
+  assert.equal($("#chat-help-audience").textContent, audience());
   assert.deepEqual($("#chat-audience").querySelectorAll(".whole-word").map((w) => w.textContent), ["builder-one"]);
   assert.equal($("#send-btn").disabled, false);
   assert.equal($("#send-btn").getAttribute("aria-disabled"), null);
@@ -890,8 +890,7 @@ async function retentionCases() {
 }
 
 async function followUpCases() {
-  // #2061: the line under the box says what a follow-up to a peer's agent carries. It answered
-  // here: its own turns go, not Microsoft 365's, and the line says how to bring an answer along.
+  // #2061: Composer help says which turns a follow-up carries and how to bring an answer along.
   server.atHand.push(
     conversation("c7", "Analyze the TruGreen mail", ask(BUILDER, "builder-one"), [
       { role: "owner", text: "Analyze the TruGreen mail", at_ms: 2000, task: 41 },
@@ -911,6 +910,8 @@ async function followUpCases() {
   await tick();
   assert.equal(P.chat.thread.id, "c7");
   assert.equal($("#chat-responder").value, `${BUILDER}:copilot`);
+  assert.ok($("#chat-audience").hidden);
+  assert.equal($("#chat-help-audience").textContent, audience());
   assert.equal(audience(),
     "Follow-ups include your latest turns with builder-one that fit its context, not the turns from Microsoft 365. To bring an answer along, use Quote in question under it.");
   // Turned off on the allowlist, it gets only the question.
@@ -952,6 +953,11 @@ async function quoteCases() {
     selection = null;
   };
   const preview = vm.runInContext(`mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs })`, sandbox);
+  vm.runInContext(`mdPreview.attach($("#develop-input"), { name: "your message to the lead", shown: "chat", refs: chatRefs })`, sandbox);
+  sandbox.ResizeObserver = class { observe() {} };
+  sandbox.wireComposerFrame();
+  assert.ok($(".composer-footer").contains(preview.previewOption));
+  assert.ok($("#chat-help").contains($("#chat-input-md-hint")));
   assert.equal(button.textContent, "Quote in question");
   assert.match(button.getAttribute("title"), /selected text or the whole answer/);
 
@@ -962,6 +968,7 @@ async function quoteCases() {
   await fire(button, "click");
   const selected = "Turn that into a reply\n\n> a sync on Friday\n\n";
   assert.equal(input.value, selected);
+  assert.ok(!$("#chat-audience").hidden, "a quote's sharing warning stays inline");
   assert.match(audience(), /Microsoft 365.*Confidential.*Internal.*This agent gets it/);
   assert.equal(document.activeElement, input);
   assert.deepEqual([input.selectionStart, input.selectionEnd], [selected.length, selected.length]);
@@ -1007,7 +1014,7 @@ async function quoteCases() {
   const block = ["Read [mail][2] and [chat][3]. See [note][1].", ...detail, "", `[2]: ${url}`, `[3]: ${teams}`];
   const expected = block.map((line) => line ? `> ${line}` : ">").join("\n") + "\n\n";
   assert.equal(input.value, expected);
-  assert.equal(input.rows, 12);
+  assert.equal(input.rows, block.length + 2, "the fallback counts all lines; CSS caps the height");
   assert.equal(input.selectionStart, input.value.length);
   await fire($("#ask-quote-43"), "click");
   assert.equal(input.value, expected, "the whole quote is present once");
@@ -1024,8 +1031,8 @@ async function quoteCases() {
   assert.equal(preview.previewing(), false);
   assert.ok(input.value.endsWith(`\n\n> [mail][1]\n>\n> [1]: ${url}\n\n`));
   input.value = "";
-  sandbox.updateChatQuestion(true);
-  assert.equal(input.rows, 2);
+  await fire(input, "input");
+  assert.equal(input.rows, 1);
   delete document.getSelection;
 }
 

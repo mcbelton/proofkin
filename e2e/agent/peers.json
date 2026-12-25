@@ -11,6 +11,7 @@
         "lead_turns": true,
         "check_runs": true,
         "chat_context": true,
+        "exact_effort": true,
         "shares": [
           { "name": "app", "access": "full", "repo": "acme/app", "checks": ["test", "lint", "e2e"],
             "worktrees": true, "pull_requests": true },

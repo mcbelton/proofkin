@@ -88,8 +88,11 @@ ask @workiq What changed in the launch plan this week?
 
 #### Asking Microsoft 365 in chat
 
-In **Chat**, choose **Ask an agent** and select **Microsoft 365 Copilot (Work IQ)** or a
-named agent. No plan, digital worker or model provider is needed. If those responders are
+In **Chat**, choose **Ask an agent** in the composer's conversation select, then **Responder**
+(in the same toolbar row) and select **Microsoft 365 Copilot (Work IQ)** or a
+named agent. No plan, digital worker or model provider is needed. Microsoft 365 responders take
+no **Look up context** chip, **Model** or **Reasoning**, and the composer's **?** popover
+carries the Work IQ sign-in note. If those responders are
 missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
 The question shows at once with the time it has waited, Work IQ's progress (Proofkin asks
 for it with `_meta.progressToken` and reads the reply as it streams), and **Stop**. It runs

@@ -57,7 +57,7 @@ const sandbox = {
     };
   },
   state: { mode: "task", me: { providers: ["copilot"] }, peers: [], tasks: [], runs: [] },
-  chat: { active: "all", lookup: null },
+  chat: { active: "all", lookup: null, m365: { account: null } },
   // Run task's model picker (ui/models.js): the model it says was chosen.
   taskModelPicker: { selected: () => ({ model: "gpt-5.5", effort: null }) },
   planTrack: { ready: () => true, sync() {} },
@@ -107,7 +107,7 @@ const posted = () => requests.filter((r) => r.method === "POST");
 async function attachCases() {
   sandbox.state.mode = "task";
   sandbox.updateComposer();
-  // The box shows in Run task under the text box, its + button beside it; nothing is asked yet.
+  // Run task and Ask an agent share the card, its footer and its help.
   assert.equal(box().hidden, false);
   const plus = $("#composer-images-add");
   assert.equal(plus.getAttribute("aria-label"), "Attach to the message");
@@ -141,10 +141,23 @@ async function attachCases() {
   assert.equal($("#composer-images-notice").hidden, true);
 
   // A pasted image (the clipboard's file) adds one; pasted text is the browser's own paste.
-  const pasted = await fire($("#composer-input"), "paste", {
+  sandbox.state.mode = "chat";
+  sandbox.chat.active = "ask";
+  sandbox.updateComposer();
+  assert.ok($(".composer-footer").contains(plus));
+  assert.ok($("#chat-help").contains($("#composer-images-hint")));
+  const pasted = await fire($("#chat-input"), "paste", {
     clipboardData: { files: [], items: [{ kind: "string" }, { kind: "file", getAsFile: () => new File("image.png", png("pasted")) }] },
   });
   assert.equal(pasted.defaultPrevented, true);
+  assert.ok($("#chat-card").contains(thumbs()[1]));
+  sandbox.state.mode = "task";
+  sandbox.chat.active = "all";
+  sandbox.updateComposer();
+  await tick();
+  assert.deepEqual(requests.splice(0).map((r) => r.path), [`/api/images/takes?${takes}`],
+    "back in Run task, check the task's model again");
+  assert.ok($("#chat-help").contains($("#composer-images-hint")));
   const text = await fire($("#composer-input"), "paste", { clipboardData: { files: [], items: [{ kind: "string" }] } });
   assert.equal(text.defaultPrevented, false);
   assert.deepEqual(names(), ["screen.png", "image.png"]);

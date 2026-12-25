@@ -197,7 +197,10 @@ async function check() {
   assert.deepEqual(options().filter(([value]) => value.includes(peer)), [[`${peer}:copilot`, "Teammate (Copilot)"]]);
   responder.value = "workiq:sales:1";
   page.renderChatAsk();
-  assert($("#chat-model").parentElement.hidden && $("#chat-lookup-options").hidden);
+  assert($("#chat-model").parentElement.hidden && $("#chat-effort").parentElement.hidden);
+  assert($("#chat-lookup-options").hidden);
+  assert($("#chat-audience").hidden);
+  assert.match($("#chat-help-audience").textContent, /Follow-ups include recent turns/);
   assert(!$("#ask-feed").hidden && $("#feed").hidden);
   assert.equal(sendLabel.textContent, "Ask Microsoft 365");
 
@@ -213,6 +216,7 @@ async function check() {
   replies.push(new Promise((resolve) => { answer = resolve; }));
   await send(first.prompt);
   assert.equal($("#chat-input").value, "");
+  assert.equal($("#chat-input").rows, 1);
   assert(feed().includes(first.prompt), feed());
   assert(feed().includes("Asking Sales… 1s"), feed());
   // The line isn't a live region, so its counts aren't read out as they change; the turn's own
@@ -336,6 +340,7 @@ async function check() {
   // The conversation stays, as it is kept; its responder can't answer now, and the line says so.
   assert(!$("#ask-feed").hidden && feed().includes(restart.output), feed());
   assert.equal(responder.value, "");
+  assert.equal($("#chat-audience").hidden, false, "an unavailable responder is announced outside Help");
   assert.equal($("#chat-audience").textContent,
     "Microsoft 365 agent sales:1 (Work IQ) answered here last and can't answer now. Choose a responder to go on.");
   console.log("ok: Microsoft 365 Ask shows the question at once, its progress, Stop and Try again, in the conversation the agent keeps");
