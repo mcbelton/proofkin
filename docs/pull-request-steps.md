@@ -660,6 +660,20 @@ ship after ok pr @alice:shop
     person and names the thread by the new comment's link or, without a link, its ID.
     If a person resolves a thread the boss reopened, the boss doesn't reopen it for
     that same comment again unless it restarts.
+  - **Who resolved the thread** (#3974). A round resolves a thread only with the account the
+    step's rounds post with. A thread any other account resolved is a person's decision:
+    neither the step nor the boss reopens it, even if a comment came after the round's
+    reply. The one exception is a decline the boss upheld and resolved with its own account:
+    a comment after the boss's reply still reopens it.
+    A thread resolved with the step's own account, with a comment after the round's reply, is
+    still reopened: when a person and the rounds share the account, Proofkin can't tell the
+    person's resolution from a round's. The step first replies on the thread, saying why it
+    reopens it and to use **Address review comments** on the step's card to close it as
+    handled. While the thread waits for a person, the card says the same. If the boss finds
+    the comment first, right before merging, it reopens the thread without that reply.
+    When the comment after the round's reply is the boss's own request to redo a decline, the
+    card says the boss asked for it to be redone, not that a comment came after a round
+    resolved it.
   - **A round's own replies never hold a merge.** Each is marked
     `<!-- proofkin-review-reply -->`. The boss tells them from other comments by that
     marker, not by the author: an unmarked reply from the same account counts as new.

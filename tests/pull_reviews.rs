@@ -14555,6 +14555,173 @@ fn a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_c
     );
 }
 
+/// What the step says on a thread it reopens though its own account resolved it (#3974).
+const REOPENED_WHY: &str = "it was resolved with the account its rounds post with, so it can't \
+    tell your resolution from a round's. To close it as handled, use Address review comments on \
+    the step's card";
+
+fn three_earlier_rounds() -> Value {
+    (1..=3)
+        .map(|n| {
+            recorded_round(
+                &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                &format!("earlier-{n}"),
+            )
+        })
+        .collect()
+}
+
+/// #3974: a person comments after a round's reply and resolves the thread with an account of
+/// their own, between two polls. Neither the step nor the boss reopens it, and the boss merges.
+#[test]
+fn a_thread_another_account_resolved_after_a_later_comment_stays_resolved_and_merges() {
+    with_fake_gh(
+        "a_thread_another_account_resolved_after_a_later_comment_stays_resolved_and_merges",
+        async |gh| {
+            let mut resolved = challenged_decline("Worker");
+            resolved["resolvedBy"] = json!({"login": "maintainer"});
+            let mut f = Fixture::new(gh, Mode::Replies, vec![resolved]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert!(f.calls("UnresolveReviewThread").is_empty());
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3974: the step's own account resolved the thread after a later comment, so a person may
+/// have. The step reopens it, saying why once even when GitHub refuses the first tries, and its
+/// card says the same. Resolved again, the thread stays so (#3386).
+#[test]
+fn a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it() {
+    with_fake_gh(
+        "a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it",
+        async |gh| {
+            let mut resolved = challenged_decline("Worker");
+            resolved["resolvedBy"] = json!({"login": "worker"});
+            let mut f = Fixture::new(gh, Mode::Replies, vec![resolved]).await;
+            f.state["conversation"] = three_earlier_rounds();
+            f.state["githubFails"] = json!({"UnresolveReviewThread": "gh: HTTP 502"});
+            let run = f.start();
+            wait_for("GitHub to refuse to reopen it twice", || {
+                f.calls("GithubFailed").len() >= 2
+            })
+            .await;
+            f.state.as_object_mut().unwrap().remove("githubFails");
+            f.save();
+            wait_for("the thread to reopen", || {
+                !f.calls("UnresolveReviewThread").is_empty()
+            })
+            .await;
+            f.wait_polls(2).await;
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            f.wait_polls(2).await;
+            let progress = f.finish(run, false).await;
+            assert_eq!(
+                f.calls("ReplyToReviewThread"),
+                [json!({
+                    "id": "challenged",
+                    "body": format!("Proofkin reopened this: {REOPENED_WHY}.\n\n{REPLY_MARKER}"),
+                })]
+            );
+            assert_eq!(f.calls("UnresolveReviewThread").len(), 1);
+            let card = format!("Proofkin reopened {DISPUTE_URL} (`README.md:1`): {REOPENED_WHY}");
+            assert!(
+                progress.iter().any(|p| {
+                    p.waiting == Some(Waiting::Person)
+                        && p.address_reviews
+                        && p.text.contains(&card)
+                        && !p.text.contains("after a round resolved it")
+                }),
+                "{progress:?}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3974: what the step says on a thread it reopens answers nothing. A challenge to a thread a
+/// round resolved still goes to the next round, as the thread's latest comment (#3386).
+#[test]
+fn a_reopened_threads_notice_leaves_its_challenge_to_the_next_round() {
+    with_fake_gh(
+        "a_reopened_threads_notice_leaves_its_challenge_to_the_next_round",
+        async |gh| {
+            let mut challenged = challenged_decline("Worker");
+            challenged["resolvedBy"] = json!({"login": "Worker"});
+            let mut f = Fixture::new(gh, Mode::Replies, vec![challenged]).await;
+            let run = f.start();
+            wait_for("the round to resolve the thread", || {
+                f.calls("ResolveReviewThread") == [json!({"id": "challenged"})]
+            })
+            .await;
+            f.wait_polls(2).await;
+            f.finish(run, false).await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 2, "{replies:?}");
+            let said = |at: usize| replies[at]["body"].as_str().unwrap();
+            assert!(said(0).starts_with("Proofkin reopened this: "));
+            assert!(said(1).starts_with("Fixed in `"));
+            assert_eq!(f.calls("UnresolveReviewThread").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3974: the comment after the round's decline is the boss's reply asking for it to be redone.
+/// With the rounds used up, the card says so, not that someone disputed a round's resolution.
+#[test]
+fn a_card_names_the_bosss_redo_of_a_decline_once_the_rounds_are_used_up() {
+    with_fake_gh(
+        "a_card_names_the_bosss_redo_of_a_decline_once_the_rounds_are_used_up",
+        async |gh| {
+            let mut redo = declined_thread("redo", "writer");
+            let mut asked = comment(
+                "redo-asked",
+                "Boss",
+                "User",
+                &format!("The boss disagrees: {REDO_REASON}"),
+            );
+            asked["url"] = json!(DISPUTE_URL);
+            redo["comments"].as_array_mut().unwrap().push(asked);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![redo]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["conversation"] = three_earlier_rounds();
+            let run = f.start();
+            f.wait_polls(3).await;
+            let progress = f.finish(run, false).await;
+            let card = format!(
+                "review rounds are used up; on {DISPUTE_URL} (`README.md:1`), the boss asked for \
+                 it to be redone)"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.waiting == Some(Waiting::Person) && p.text.contains(&card)),
+                "{progress:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("after a round resolved it"))
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_challenge_from_another_writer_is_left_for_a_person_not_the_model() {
     with_fake_gh(
