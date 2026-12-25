@@ -1206,17 +1206,26 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   each second, and a peer's load badge follows its tasks, without drawing the card again (issue
   [#2332](https://github.com/mcbelton/proofkin/issues/2332)).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
-  it is, its Proofkin version and whether it's older than this boss. **Details** opens the
+  it is, its Proofkin version and whether it's older than this boss. A warning names each
+  shared folder where the worker's rustc is behind the version CI last used or the version
+  pinned in `rust-toolchain.toml`. **Details** opens the
   rest: its endpoint id, providers, whether its machine is company-managed (found on the
   machine or set by its owner) and its Dev Box, its machine, upgrade hints and its buttons
   (**Availability**, **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list
   updates.
+- <a id="peers-list-and-rust-toolchains"></a>**A worker behind CI's Rust** (#3935): a peer
+  card warns when the worker's `rustc` is behind the release CI last used for one of its
+  repositories, or behind the repository's `rust-toolchain.toml`, with the versions. The
+  worker's owner can turn installs on or off in **Settings › This agent › CI's Rust
+  toolchain** or with `proofkin machine install-ci-rust on|off --profile worker`. It is off by default
+  ([CI's Rust toolchain](ci-fix-logs.md#cis-rust-toolchain-3935)). `proofkin doctor` warns
+  on the same worker ([doctor](commands.md#doctor-and-rust-toolchains)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
   composer and the tasks. The first visit to Settings builds its sections, including when
   you follow a link straight to one. They stay on the page for later visits.
   Its sections are **This agent** (name and identity, your name,
-  the ticket, pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers
+  the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
@@ -1392,6 +1401,7 @@ setting's own `GET`:
 | `auto-resume` | `GET /api/plans/auto-resume` |
 | `fix-main-first` | `GET /api/plans/fix-main-first` |
 | `work-off` | `GET /api/plans/work-off` |
+| `install-ci-rust` | `GET /api/plans/install-ci-rust` (`{"enabled": false}` by default; `PUT` the same shape to change it) |
 | `auto-limits` | `GET /api/plans/auto-limits` |
 | `delegate` | `GET /api/plans/delegate` |
 | `delegate-knowledge` | `GET /api/plans/delegate-knowledge` |
@@ -2959,7 +2969,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
   checks, failure and where it was placed). A failed or cancelled task says why it stopped in
   `reason`, its output's first line cut at 200 characters, which the plan's graph and its
   "Cancelled by …" or "Earlier, … was cancelled by …" line use. A step keeps its activity log's
-  latest 3 events, which its card shows (`card.activity.latest`, with no `rounds`). A task's
+  latest 3 events, which its card shows (`card.activity.latest`). When the newest round
+  reports `ci_rustc`, the summary also keeps that round's CI version, comparison, peer, start time and
+  last check reporting rustc, so **Needs you** can explain a mismatch. A task's
   **output and prompt** and a step's activity log by round and attempt are left out, and are
   read when the task opens, or its **Activity…** dialog does, with `GET /api/tasks/{id}`, which
   needs the page's token as the rest of the API does. The page reads it once per opening, and

@@ -31,6 +31,13 @@ function needsYouTaskWhy(t) {
   }
   if (p.merge_left) return { rank: 0, why: "The boss left its merge to you", since_ms: since };
   if (p.merge_owner) return { rank: 0, why: "Its pull request is ready for you to merge", since_ms: since };
+  if (p.retry || p.waiting === "person") {
+    const difference = ciRustDifference(t.card?.activity?.rounds?.at(-1), t);
+    if (difference) {
+      const why = p.text && !p.retry ? (p.text.includes(difference) ? p.text : `${difference} ${p.text}`) : difference;
+      return { rank: 1, why, since_ms: since };
+    }
+  }
   if (p.retry) return { rank: 1, why: "A maintenance round of its pull request didn't succeed: it needs you", since_ms: since };
   if (p.waiting === "person") return { rank: 1, why: p.text ? `Waits for a person: ${p.text}` : "Waits for a person", since_ms: since };
   return null;

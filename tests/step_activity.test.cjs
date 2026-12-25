@@ -70,6 +70,66 @@ assert.ok(ended.querySelector("button[data-activity]"));
 assert.equal(sandbox.taskNode(step({ status: "running", card: {} })).querySelector(".step-log"), null);
 assert.equal(sandbox.taskNode(step({ status: "running", card: undefined })).querySelector(".step-log"), null);
 
+// The CI fix's own check, not the peer's current default or an earlier attempt.
+const clippy = line(8, "check clippy passed", {
+  kind: "check", ok: true, toolchain: { rustc: "1.100.1", clippy: "0.1.100" },
+});
+const fix = { round: "CI fix 1 of 2", peer: "w1", ci_rustc: "1.101.0", lines: [clippy] };
+const ship = (round, events = round.lines) => step({
+  status: "running", title: "Ship it", pull_request: true, progress: { retry: true, waiting: "person" },
+  card: { activity: { latest: events, rounds: [fix, round] } },
+});
+const mismatch = ship(fix);
+const card = sandbox.taskNode(mismatch);
+assert.equal(card.querySelector(".activity-line").textContent,
+  "T8✓check clippy passed · rustc 1.100.1, clippy 0.1.100");
+const why = sandbox.needsYouItems([mismatch], [], null)[0].why;
+assert.match(why, /CI ran rustc 1\.101\.0, this worker 1\.100\.1.*Clippy.*lints/);
+assert.ok(card.textContent.includes(why));
+assert.ok(sandbox.taskNode(ship(fix, latest)).textContent.includes(why), "even after the check scrolls off");
+assert.ok(sandbox.activityRoundNode(fix, true).querySelector("summary").textContent.includes(why));
+const matched = ship({ ...fix, lines: [{ ...clippy, toolchain: { rustc: fix.ci_rustc } }] });
+const rustNote = "CI ran rustc 1.101.0, this worker 1.100.1; left to CI: `clippy`";
+const later = { ...clippy, text: "check fmt passed", toolchain: { rustc: fix.ci_rustc } };
+const mixed = ship({ ...fix, rust_note: rustNote, lines: [later] });
+assert.ok(sandbox.taskNode(mixed).textContent.includes(rustNote));
+assert.equal(sandbox.needsYouTaskWhy(mixed).why, rustNote);
+assert.doesNotMatch(sandbox.taskNode(ship({ ...fix, rust_note: "" })).textContent, /CI ran rustc/);
+for (const task of [matched, ship(older)]) {
+  assert.doesNotMatch(sandbox.taskNode(task).textContent, /CI ran rustc/);
+  assert.match(sandbox.needsYouTaskWhy(task).why, /maintenance round/);
+}
+// When no check ran, use this folder's Rust, not the first share's, and don't imply a pass.
+sandbox.state.peers = [{ name: "w1", rust_toolchains: [
+  { share: "other", rustc: "1.101.0" }, { share: "app", rustc: "1.100.1" },
+] }];
+const left = line(9, "check clippy left to CI", { kind: "check", ok: true });
+const deferred = { ...fix, lines: [left], summary: "1 check (passed)" };
+const skipped = sandbox.taskNode(ship(deferred));
+assert.ok(skipped.textContent.includes(why));
+assert.equal(skipped.querySelector(".activity-line").textContent, "T9check clippy left to CI");
+assert.doesNotMatch(sandbox.activityRoundNode(deferred, true).textContent, /passed|✓/);
+assert.doesNotMatch(sandbox.taskNode(matched).textContent, /CI ran rustc/);
+const signed = sandbox.taskNode(step({
+  status: "done", card: {
+    checks: [{ name: "clippy", passed: true, toolchain: clippy.toolchain }],
+    left_to_ci: ["clippy", "test"], activity: { latest: [clippy], rounds: [] },
+  },
+}));
+assert.match(signed.textContent, /check clippy left to CI/);
+assert.match(signed.textContent, /Checks left to CI: test/);
+assert.doesNotMatch(signed.textContent, /passed|✓/);
+const results = sandbox.taskNode(step({
+  status: "failed", card: {
+    checks: [{ name: "fmt", passed: false, toolchain: { rustc: "1.99.0" } },
+      { name: "clippy", passed: true, toolchain: clippy.toolchain }],
+    activity: { latest: [clippy], rounds: [] },
+  },
+}));
+assert.match(results.textContent, /check fmt failed · rustc 1\.99\.0/);
+assert.equal(results.textContent.match(/check clippy passed/g).length, 1);
+sandbox.state.peers = [];
+
 // ---------- the dialog ----------
 async function dialogCases() {
   sandbox.state.tasks = [step({ status: "running" })];
@@ -167,6 +227,15 @@ async function dialogCases() {
   assert.equal(reads.length, 2);
   assert.equal(rounds()[0].querySelectorAll(".activity-lines").at(-1).querySelectorAll("li").at(-1).textContent,
     "T9100pushed abc123 to work/build");
+  // The signed record can arrive without changing the events in the open dialog.
+  const activity = { latest: [clippy], rounds: [{ ...fix, summary: "1 check (passed)" }] };
+  sandbox.state.tasks = [step({ status: "running", card: { activity } })];
+  sandbox.drawActivityDialog();
+  assert.match(body.textContent, /check clippy passed/);
+  sandbox.state.tasks = [step({ status: "done", card: { activity, left_to_ci: ["clippy"] } })];
+  sandbox.drawActivityDialog();
+  assert.match(body.textContent, /check clippy left to CI/);
+  assert.doesNotMatch(body.textContent, /passed|✓/);
   await fire($("#activity-close"), "click");
 }
 

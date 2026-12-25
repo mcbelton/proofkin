@@ -597,6 +597,7 @@ mod tests {
             passed,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1200,
             output: output.into(),
             cost: None,

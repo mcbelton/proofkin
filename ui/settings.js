@@ -82,6 +82,12 @@ const SETTINGS = [
     value: ({ workOff }) => settingsOnOff(workOff),
   },
   {
+    id: "install-ci-rust", section: "agent", name: "CI's Rust toolchain",
+    what: "Let CI fixes install CI's Rust toolchain on this worker. Off by default: a check that needs a different version is left to CI.",
+    words: "rustup rustc clippy machine",
+    value: ({ installCiRust }) => settingsOnOff(installCiRust),
+  },
+  {
     id: "auto-limits", section: "agent", name: "Automatic limits",
     what: "The boss reviews its peers' machines hourly and under pressure and proposes limits with its evidence; when on, it applies a proposal within the peer owner's ranges itself. Off by default: the peer's owner applies it.",
     words: "plans capacity limits machine pressure proposal review boss automatic 1114",
@@ -454,6 +460,7 @@ function settingsSnapshot() {
     upgradePeers: read(() => upgradePeersSetting.enabled()),
     autoResume: read(() => autoResumeEnabled),
     workOff: read(() => workOffSetting.enabled()),
+    installCiRust: read(() => installCiRustSetting.enabled()),
     autoLimits: read(() => autoLimitsSetting.enabled()),
     delegate: read(() => delegateSetting),
     delegateKnowledge: read(() => delegateKnowledgeSetting.enabled()),

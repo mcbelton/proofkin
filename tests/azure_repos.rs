@@ -611,6 +611,7 @@ impl World {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1,
             output: String::new(),
             cost: None,

@@ -1124,6 +1124,7 @@ pub(super) fn evidence(commit: Option<&str>) -> Evidence {
         passed: true,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis: 1500,
         output: "ok".into(),
         cost: None,

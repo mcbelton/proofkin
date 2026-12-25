@@ -1066,7 +1066,8 @@ function taskActivityNode(activity) {
     : count(activity.tool_calls, "tool call")];
   if (activity.checks?.length) {
     const marks = { passed: "✓", failed: "✗", running: "…" };
-    parts.push(`checks: ${activity.checks.map((check) => `${check.name} ${marks[check.status] ?? "?"}`).join(", ")}`);
+    parts.push(`checks: ${activity.checks.map((check) =>
+      `${check.name} ${marks[check.status] ?? "?"}${checkToolchainText(check.toolchain)}`).join(", ")}`);
   }
   const seconds = activity.idle_secs;
   const age = seconds < 60 ? `${seconds}\u00a0s` : `${Math.floor(seconds / 60)}\u00a0min`;
@@ -1093,6 +1094,51 @@ function activityTaskName(t) {
   return t.step ? `step ${t.step}` : `task #${t.id}`;
 }
 
+function checkToolchainText(tools) {
+  const versions = [];
+  if (tools?.rustc) versions.push(`rustc ${tools.rustc}`);
+  if (tools?.clippy) versions.push(`clippy ${tools.clippy}`);
+  return versions.length ? ` · ${versions.join(", ")}` : "";
+}
+
+/** A build timeout can leave the tests to CI and still have a signed attempt.
+ * Keep its warning, time and versions instead of listing the check twice. */
+function signedCheckResults(checks = [], leftToCi = []) {
+  const left = leftToCi.filter((name) => !checks.some((c) => c.name === name && c.timed_out_to_ci));
+  const results = checks.filter((c) => c.timed_out_to_ci || !leftToCi.includes(c.name)).map((c) => ({
+    text: `${c.name} ${c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed"}`,
+    millis: c.millis,
+    versions: checkToolchainText(c.toolchain),
+  }));
+  return { results, left };
+}
+
+/** Use the round's own comparison. Only older records need a check or peer fallback. */
+function ciRustDifference(round, task) {
+  if (!round?.ci_rustc) return "";
+  if (round.rust_note != null) return round.rust_note;
+  const checked = round.lines?.findLast((l) => l.kind === "check" && l.toolchain?.rustc);
+  let worker = checked?.toolchain.rustc;
+  if (!worker && task?.status === "running") {
+    const [target, share] = (task.target ?? "").split(":");
+    const name = round.peer ?? task.card?.peer ?? task.peer ?? target;
+    const peer = state.peers?.find((p) => p.name === name);
+    worker = peer?.rust_toolchains?.find((f) => f.share === (task.folder ?? share))?.rustc ?? peer?.rustc;
+  }
+  if (!worker || worker === round.ci_rustc) return "";
+  return `CI ran rustc ${round.ci_rustc}, this worker ${worker}. Clippy can report different lints.`;
+}
+
+/** A check can return success without running its tests. The signed result then lists
+ * it as left to CI, even if the earlier activity line still says "passed". */
+function activityCheckResult(line, leftToCi) {
+  if (line.kind !== "check") return line;
+  const left = leftToCi?.find((name) => line.text.startsWith(`check ${name} passed`));
+  if (left) return { ...line, ok: null, text: `check ${left} left to CI`, toolchain: null };
+  if (!/\bleft to (?:the )?(?:pull request(?:'s)? )?CI\b/i.test(line.text)) return line;
+  return { ...line, ok: null, text: line.text.replace(/^(check \S+) passed[ ,;:]*/, "$1 ") };
+}
+
 /** One event of a step's activity log (#2783): when, how it ended (the text says it too, so
  * the mark is only for the eye), and what happened. */
 function activityLineNode(line) {
@@ -1100,7 +1146,7 @@ function activityLineNode(line) {
     el("span", { class: "activity-when", text: stamp(line.at_ms) }),
     line.ok == null ? null
       : el("span", { class: "activity-mark", "aria-hidden": "true", text: line.ok ? "✓" : "✗" }),
-    el("span", { class: "activity-text" }, ...wholeWords(line.text)));
+    el("span", { class: "activity-text" }, ...wholeWords(line.text + checkToolchainText(line.toolchain))));
 }
 
 /** Step `t`'s latest events from its activity log (#2783), newest last, and the Activity…
@@ -1111,7 +1157,7 @@ function stepLogNode(t) {
   const name = activityTaskName(t);
   return el("div", { class: "step-log" },
     el("ol", { class: "step-log-latest", "aria-label": `Latest activity of ${name}` },
-      ...latest.map(activityLineNode)),
+      ...latest.map((line) => activityLineNode(activityCheckResult(line, t.card.left_to_ci)))),
     el("button", {
       type: "button", class: "btn small", "data-activity": t.id,
       title: "Every event it logged, by round and attempt",
@@ -1152,10 +1198,13 @@ function activityFold(key, open, attrs, summary, ...children) {
 /** One attempt's log in the Activity… dialog (#2783): its title and what it did in a line,
  * then its newest lines, its earlier ones folded behind a control that counts them and the
  * ones it left out. Only the newest attempt starts open. */
-function activityRoundNode(round, newest) {
+function activityRoundNode(round, newest, leftToCi) {
   const key = activityRoundKey(round);
   const title = activityRoundTitle(round);
-  const lines = round.lines ?? [];
+  const lines = (round.lines ?? []).map((line) => activityCheckResult(line, newest ? leftToCi : null));
+  const difference = ciRustDifference(round);
+  const summary = lines.some((line) => line.kind === "check" && line.ok == null)
+    ? round.summary?.replace(/ \((?:all )?passed\)/, "") : round.summary;
   const earlier = lines.slice(0, Math.max(0, lines.length - ACTIVITY_OPEN_LINES));
   const recent = lines.slice(earlier.length);
   const leftOut = round.left_out ?? 0;
@@ -1176,18 +1225,18 @@ function activityRoundNode(round, newest) {
     : el("p", { class: "muted small", text: "No events logged yet." }));
   return activityFold(`round:${key}`, newest, { class: "activity-round" }, [
     el("span", { class: "activity-round-title" }, ...wholeWords(title)),
-    el("span", { class: "activity-summary muted small" }, ...wholeWords(round.summary ?? "")),
+    el("span", { class: "activity-summary muted small" }, ...wholeWords(summary ?? "")),
+    difference ? el("span", { class: "small warn-text", text: difference }) : null,
   ], ...body);
 }
 
-/** What the Activity… dialog `shown` draws of task `t`'s log: as its card has it, or, for a
- * summary in the state (#3505), which keeps only its latest events, as its detail read has it,
- * read again as those events change. None while that read is under way or failed. */
+/** A summary in the state (#3505) keeps the latest events and a compact CI comparison.
+ * Read the full log again as either changes. */
 function shownActivity(shown, t) {
   if (!t || t.prompt != null || t.title == null) {
     return t?.card?.activity ?? openTaskDetails().get(shown.id)?.task?.card?.activity ?? { latest: [], rounds: [] };
   }
-  const latest = JSON.stringify(t.card?.activity?.latest ?? []);
+  const latest = JSON.stringify(t.card?.activity ?? {});
   if (shown.latest !== latest) {
     shown.latest = latest;
     readShownActivity(shown);
@@ -1222,7 +1271,8 @@ function drawActivityDialog() {
   if (!shown) return;
   const t = (state.tasks ?? []).find((task) => task.id === shown.id);
   const activity = shownActivity(shown, t);
-  const drawn = JSON.stringify(activity ?? { error: shown.error ?? null });
+  const leftToCi = t?.card?.left_to_ci;
+  const drawn = JSON.stringify([activity ?? { error: shown.error ?? null }, leftToCi]);
   if (drawn === shown.drawn) return;
   shown.drawn = drawn;
   const body = $("#activity-body");
@@ -1236,7 +1286,7 @@ function drawActivityDialog() {
   const focusKey = active && body.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
   const top = body.scrollTop;
   const rounds = [...(activity.rounds ?? [])].reverse();
-  const nodes = rounds.map((round, i) => activityRoundNode(round, i === 0));
+  const nodes = rounds.map((round, i) => activityRoundNode(round, i === 0, leftToCi));
   if (!nodes.length) nodes.push(el("p", { class: "muted", text: "Nothing logged yet." }));
   if (activity.rounds_left_out) {
     nodes.push(el("p", {
@@ -1581,6 +1631,22 @@ function taskNode(t, planGoing = false) {
     // The state's summary keeps its latest events; its detail, the rest (#3505).
     const log = stepLogNode(t);
     if (log) node.append(log);
+  }
+  const difference = ciRustDifference(t.card?.activity?.rounds?.at(-1), t);
+  if (difference) node.append(el("p", { class: "task-meta warn-text", text: difference }));
+  // A signed result can outlast its entry in the three latest events.
+  const signed = signedCheckResults(t.card?.checks, t.card?.left_to_ci);
+  for (const { text, versions } of signed.results) {
+    if (!versions) continue;
+    const result = `check ${text}`;
+    if (t.card.activity?.latest?.some((line) => line.kind === "check"
+      && line.text.startsWith(result) && checkToolchainText(line.toolchain) === versions)) continue;
+    node.append(el("p", { class: "task-meta", text: result + versions }));
+  }
+  const left = signed.left.filter((name) => !t.card.activity?.latest?.some((line) =>
+    line.kind === "check" && (line.text.startsWith(`check ${name} passed`) || line.text.startsWith(`check ${name} left to `))));
+  if (left.length) {
+    node.append(el("p", { class: "task-meta", text: `Checks left to CI: ${left.join(", ")}` }));
   }
   // What became of it when the boss restarted while its run waited for it at a peer (#1991).
   const restart = stepRestartWords(t);
