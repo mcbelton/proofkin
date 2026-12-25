@@ -467,11 +467,13 @@ review @alice:app verify=test Check the change:
   number of attempts, the commit, and hashes of the prompt and output. The worker **signs**
   it with its identity key. The boss accepts it only if it is signed by the peer the task
   was sent to, for exactly the output received. Results show `Signed ✓` in the web UI.
-- For a Rust folder, each check's signed result includes the versions reported by
+- For a Rust folder, each check's result includes the versions reported by
   `rustc -V` and `cargo-clippy -V` in that checkout, with the toolchain the check's command
   picks, shown next to the result on the card. A
-  missing version means that tool didn't report one, or that Proofkin can't tell which
-  toolchain the command picks. A CI fix records the Rust release found
+  missing version means that tool didn't report one, that Proofkin can't tell which
+  toolchain the command picks, or that the checkout's toolchain file gives a `path`, which
+  Proofkin doesn't run. The versions aren't signed, so older releases still verify the
+  record. A CI fix records the Rust release found
   in the failed job's log separately, compares it with the worker's, says so in its progress
   and prompt, and installs and runs CI's toolchain only where the worker's owner turned that
   on, off by default; otherwise it leaves that check to CI and never claims it passed

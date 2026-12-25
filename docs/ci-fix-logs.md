@@ -355,7 +355,7 @@ folder compares the two toolchains and says so:
   also when the pull request has no CI fix left,
   to compare the Peers list and `proofkin doctor` with ([below](#a-worker-behind-ci)).
 - **It compares it with the worker's** `rustc -V` and `cargo-clippy -V` in the round's
-    checkout, which each Rust check records in its signed result
+    checkout, which each Rust check records in its result
     ([evidence](evidence-driven-development.md)).
 - **When they differ, the round's progress and its prompt say so**, for example: *CI ran rustc
     1.101.0, this worker 1.100.1: clippy here can't see its new lints.* The step's card shows
@@ -369,7 +369,9 @@ What the round does next depends on a setting of the worker's owner, **off by de
   runs `cargo fmt`) and runs the failing Rust check with it
   (`cargo +1.101.0 clippy …`). For a Clippy job, that is the folder's check named `clippy`, or
   one whose command runs Clippy. The check
-  passes or fails with CI's lints.
+  passes or fails with CI's lints. A `cargo fmt` part that names its own toolchain
+  (`cargo +nightly fmt --check && cargo clippy`) keeps it, and a check that runs only such a
+  part is left to CI.
 - **Setting off:** the round doesn't run rustup. It leaves that check to CI and never
   claims it passed. The same applies when an allowed install fails, or when it can't verify
   the worker's version: a `cargo +…` or `RUSTUP_TOOLCHAIN=…` toolchain that isn't installed, or
@@ -377,7 +379,8 @@ What the round does next depends on a setting of the worker's owner, **off by de
   invocations that pick different ones.
 
 The comparison reads only `rustc -V`, `cargo-clippy -V` and the log. It never runs `cargo
-clippy -V`, which a Cargo alias in the checkout could replace. A worker without Rust,
+clippy -V`, which a Cargo alias in the checkout could replace, nor a toolchain that the
+checkout's toolchain file gives the `path` of: its versions show as unknown. A worker without Rust,
 or a folder that isn't a Rust folder, gets none of this.
 
 ### Letting a CI fix install CI's Rust

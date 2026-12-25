@@ -3,11 +3,11 @@
     {
       "id": "CHECK-RUST-TOOLCHAINS-3935",
       "area": "checks",
-      "claim": "The step card keeps the worker's signed rustc and Clippy versions separate from the CI fix's release. The boss remembers CI releases per repository and compares worker folders with CI and numeric pins. Permission to install CI's Rust release is off by default and the owner can grant or revoke it.",
+      "claim": "The step card keeps the worker's rustc and Clippy versions separate from the CI fix's release. The boss remembers CI releases per repository and compares worker folders with CI and numeric pins. Permission to install CI's Rust release is off by default and the owner can grant or revoke it.",
       "tests": [
         {"test": "lib::toolchain::ci_reports_the_updated_release_or_the_toolchain_step_never_free_text"},
         {"test": "lib::toolchain::peers_compare_each_folder_with_its_own_repository_and_numeric_pin"},
-        {"test": "lib::ui::plan_view::the_card_keeps_the_signed_worker_versions_and_the_ci_rounds_release"},
+        {"test": "lib::ui::plan_view::the_card_keeps_the_workers_versions_and_the_ci_rounds_release"},
         {"test": "pull_reviews::a_ci_fix_reports_the_setup_steps_rustc_and_the_boss_keeps_it_for_that_repo"},
         {"test": "agents::only_an_opted_in_worker_allows_ci_rust_installs_and_the_cli_can_revoke_it"}
       ]

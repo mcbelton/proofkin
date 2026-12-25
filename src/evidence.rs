@@ -75,7 +75,8 @@ pub struct CheckResult {
     /// [`CheckResult::leave_timeout_to_ci`]). Absent otherwise, so other records sign as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timed_out_to_ci: bool,
-    /// The Rust folder's versions at check time. Unlike costs these are signed.
+    /// The Rust folder's versions at check time. Like its cost they aren't signed: a requester
+    /// on an older release drops the field, and must still verify the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain: Option<crate::toolchain::Versions>,
     pub millis: u64,
@@ -636,17 +637,18 @@ impl Evidence {
         for report in &mut unsigned.e2e {
             report.drop_data();
         }
-        unsigned.drop_costs();
+        unsigned.drop_measurements();
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(serde_json::to_vec(&unsigned).expect("evidence serializes"));
         bytes
     }
 
-    /// Leaves out what its checks cost, and those of the team run it carries (see
-    /// [`CheckCost`]).
-    fn drop_costs(&mut self) {
+    /// Leaves out what its checks cost and their Rust versions, and those of the team run it
+    /// carries (see [`CheckCost`] and [`CheckResult::toolchain`]).
+    fn drop_measurements(&mut self) {
         for check in &mut self.checks {
             check.cost = None;
+            check.toolchain = None;
         }
         for step in self.team.iter_mut().flat_map(|run| &mut run.steps) {
             if let crate::plan::StepState::Done {
@@ -658,7 +660,7 @@ impl Evidence {
                 ..
             } = &mut step.state
             {
-                evidence.drop_costs();
+                evidence.drop_measurements();
             }
         }
     }
@@ -2896,6 +2898,26 @@ mod tests {
         let mut older = back.clone();
         older.checks[0].cost = None;
         older.verify(&key.public(), "out").unwrap();
+    }
+
+    /// Issue #3935: a requester on a release without the field reads the record without it.
+    #[test]
+    fn an_older_requester_verifies_a_record_whose_check_has_rust_versions() {
+        let key = SecretKey::generate();
+        for versions in [
+            crate::toolchain::Versions::parse("rustc 1.100.1 (abc)", "clippy 0.1.100 (abc)"),
+            crate::toolchain::Versions::default(),
+        ] {
+            let mut e = record(&key);
+            e.checks[0].toolchain = Some(versions.clone());
+            let json = serde_json::to_string(&e.sign("out", &key)).unwrap();
+            let back: Evidence = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.checks[0].toolchain, Some(versions));
+            back.verify(&key.public(), "out").unwrap();
+            let mut older = back;
+            older.checks[0].toolchain = None;
+            older.verify(&key.public(), "out").unwrap();
+        }
     }
 
     /// A timed-out check's processes all die, one it left behind too: on Linux its whole process

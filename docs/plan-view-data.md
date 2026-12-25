@@ -102,7 +102,7 @@ stopped.
 - The latest 3 events show under the step, newest last, and change live, while it runs, while
   its checks run and after it ends.
 - A Rust check shows its reported `toolchain` next to the result, for example
-  `check clippy passed · rustc 1.100.1, clippy 0.1.100`. The card keeps signed Rust results
+  `check clippy passed · rustc 1.100.1, clippy 0.1.100`. The card keeps Rust results
   visible even after they leave the latest three events. When a CI fix reports a different
   `ci_rustc`, its card and **Needs you** keep the round's `rust_note` with both versions
   and what the worker ran or left to CI, even after later checks.

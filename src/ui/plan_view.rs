@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn the_card_keeps_the_signed_worker_versions_and_the_ci_rounds_release() {
+    fn the_card_keeps_the_workers_versions_and_the_ci_rounds_release() {
         let key = iroh::SecretKey::generate();
         let id = key.public();
         let mut evidence = Evidence::new(EvidenceKind::Task, "worker", id, id, 1);
@@ -1084,7 +1084,7 @@ mod tests {
         activity.saw("ship", Some("worker"), log.snapshot());
         evidence.checks.push(result);
         evidence.left_to_ci.push("test".into());
-        let mut signed = evidence.sign("ok", &key);
+        let signed = evidence.sign("ok", &key);
         signed.verify_record().unwrap();
         assert!(signed.summary().contains("rustc 1.100.1, clippy 0.1.100"));
         let mut card = StepCard::default();
@@ -1098,8 +1098,6 @@ mod tests {
         assert_eq!(card["activity"]["latest"][0]["toolchain"], versions);
         assert_eq!(card["activity"]["rounds"][0]["ci_rustc"], "1.101.0");
         assert_eq!(card["activity"]["rounds"][0]["rust_note"], note);
-        signed.checks[0].toolchain.as_mut().unwrap().rustc = Some("1.101.0".into());
-        assert!(signed.verify_record().is_err());
     }
 
     /// Issue #2884: a step's card keeps the checks its signed record has as not affected by its

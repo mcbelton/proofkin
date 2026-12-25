@@ -51,12 +51,15 @@ fn matches_job(name: &str, command: &str, check: &FailedCheck, log: &CiLog) -> b
     cargo && (name == job || name == check.name)
 }
 
-/// Don't partially rewrite a wrapper or shell pipeline and call it a CI-version run.
+/// Don't partially rewrite a wrapper or shell pipeline and call it a CI-version run. A
+/// `cargo fmt` that names its toolchain keeps it, as `rustfmt.toml` can need nightly, and a
+/// command that runs nothing else is left to CI.
 fn selected(command: &str, ci: &str) -> Option<String> {
     if !command.trim_start().starts_with("cargo") {
         return None;
     }
     let mut parts = Vec::new();
+    let mut selects = false;
     for part in command.split("&&").map(str::trim) {
         if composed(part) {
             return None;
@@ -72,10 +75,15 @@ fn selected(command: &str, ci: &str) -> Option<String> {
         let mut args = args.trim_start();
         if args.starts_with('+') {
             args = args.split_once(char::is_whitespace)?.1.trim_start();
+            if args.split_whitespace().next() == Some("fmt") {
+                parts.push(part.to_owned());
+                continue;
+            }
         }
+        selects = true;
         parts.push(format!("cargo +{ci} {args}"));
     }
-    Some(parts.join(" && "))
+    selects.then(|| parts.join(" && "))
 }
 
 async fn install(dir: &Path, ci: &str, clippy: bool, rustfmt: bool, timeout: Duration) -> bool {
@@ -241,5 +249,28 @@ impl RustChecks {
         signed.checks.retain(|c| !left.contains(&c.name));
         share.pull_request_checks.retain(|n| !left.contains(n));
         Some((share, signed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_rust_replaces_the_toolchain_of_what_compiles_never_a_named_one_of_cargo_fmt() {
+        for (command, chosen) in [
+            (
+                "cargo +nightly fmt --check && cargo clippy -- -D warnings",
+                Some("cargo +nightly fmt --check && cargo +1.101.0 clippy -- -D warnings"),
+            ),
+            (
+                "cargo fmt --check && cargo +1.100.1 clippy",
+                Some("cargo +1.101.0 fmt --check && cargo +1.101.0 clippy"),
+            ),
+            ("cargo fmt --check", Some("cargo +1.101.0 fmt --check")),
+            ("cargo +nightly fmt --check", None),
+        ] {
+            assert_eq!(selected(command, "1.101.0").as_deref(), chosen, "{command}");
+        }
     }
 }

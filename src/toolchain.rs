@@ -47,6 +47,14 @@ pub(crate) fn composed(part: &str) -> bool {
     part.contains([';', '|', '&', '\n', '\r', '`']) || part.contains("$(")
 }
 
+/// A name rustup keeps a toolchain under, never the path of one.
+fn toolchain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 /// The toolchain a check's command runs its Rust tools with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Selection<'a> {
@@ -114,14 +122,7 @@ impl<'a> Selection<'a> {
         let fmt = program == "cargo" && words.next() == Some("fmt");
         let selection = match named {
             None => Self::Default,
-            Some(name)
-                if !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) =>
-            {
-                Self::Named(name)
-            }
+            Some(name) if toolchain_name(name) => Self::Named(name),
             Some(_) => return None,
         };
         Some((fmt, selection))
@@ -139,7 +140,9 @@ impl Versions {
     /// Probe in the check's directory with the toolchain its command picks, or nothing when
     /// that isn't known. Neither a missing component nor a missing toolchain is permission to
     /// install it. It runs `cargo-clippy` itself: an alias in the checkout's Cargo config can
-    /// make `cargo clippy` run the repository's code, outside the check's sandbox.
+    /// make `cargo clippy` run the repository's code, outside the check's sandbox. For the same
+    /// reason it has rustup name the directory's toolchain first, which runs none, and then
+    /// runs that one by name: the checkout's toolchain file can give the path of its own.
     ///
     /// Its future is made here and kept on the heap: checks run deep in a pull request round,
     /// where a debug build would hold it in each caller's stack frame.
@@ -152,17 +155,11 @@ impl Versions {
             if !dir.join("Cargo.toml").is_file() && !dir.join("rust-toolchain.toml").is_file() {
                 return None;
             }
-            let selector = match Selection::of(command) {
-                Selection::Default => None,
-                Selection::Named(name) => Some(format!("+{name}")),
-                Selection::Unmeasured => return None,
-            };
-            let run = |program: &str| {
+            let run = |program: &str, args: &[&str]| {
                 let mut cmd = Command::new(program);
                 crate::evidence::check_environment(&mut cmd);
                 cmd.current_dir(dir)
-                    .args(&selector)
-                    .arg("-V")
+                    .args(args)
                     .envs(env.iter().map(|(k, v)| (k, v)))
                     .env("RUSTUP_AUTO_INSTALL", "0")
                     .stdin(std::process::Stdio::null())
@@ -170,14 +167,29 @@ impl Versions {
                 async move {
                     let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
                         .await
-                        .ok()?
-                        .ok()?;
-                    out.status
-                        .success()
-                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                        .map_err(|_| std::io::ErrorKind::TimedOut)?
+                        .map_err(|e| e.kind())?;
+                    if !out.status.success() {
+                        return Err(std::io::ErrorKind::Other);
+                    }
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
                 }
             };
-            let (rustc, clippy) = tokio::join!(run("rustc"), run("cargo-clippy"));
+            let selector = match Selection::of(command) {
+                Selection::Named(name) => Some(format!("+{name}")),
+                Selection::Unmeasured => return None,
+                Selection::Default => match run("rustup", &["show", "active-toolchain"]).await {
+                    Ok(out) => match crate::setup::parse_active_toolchain(&out) {
+                        Some((name, _)) if toolchain_name(&name) => Some(format!("+{name}")),
+                        _ => return Some(Self::default()),
+                    },
+                    // Without rustup nothing reads a toolchain file.
+                    Err(std::io::ErrorKind::NotFound) => None,
+                    Err(_) => return Some(Self::default()),
+                },
+            };
+            let args: Vec<&str> = selector.as_deref().into_iter().chain(["-V"]).collect();
+            let (rustc, clippy) = tokio::join!(run("rustc", &args), run("cargo-clippy", &args));
             Some(Self::parse(
                 rustc.as_deref().unwrap_or_default(),
                 clippy.as_deref().unwrap_or_default(),
@@ -496,6 +508,34 @@ mod tests {
         }
         assert!(Versions::probe(dir.path(), "", &[]).await.is_some());
         assert!(!dir.path().join("Cargo.lock").exists());
+    }
+
+    /// The path is a working toolchain's, so running it would record its version.
+    #[tokio::test]
+    async fn the_version_probe_never_runs_a_toolchain_the_checkout_gives_the_path_of() {
+        let stdout = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output();
+            out.ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+        };
+        if stdout("rustup", &["show", "active-toolchain"]).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let named = Versions::probe(dir.path(), "", &[]).await.unwrap();
+        assert!(named.rustc.is_some());
+        let sysroot = stdout("rustc", &["--print", "sysroot"]).unwrap();
+        // `cargo test` sets the variable, which wins over the file; empty is unset.
+        let env = [("RUSTUP_TOOLCHAIN".to_owned(), String::new())];
+        for file in ["rust-toolchain.toml", "rust-toolchain"] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, format!("[toolchain]\npath = '{sysroot}'\n")).unwrap();
+            let probed = Versions::probe(dir.path(), "", &env).await;
+            assert_eq!(probed, Some(Versions::default()), "{file}");
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

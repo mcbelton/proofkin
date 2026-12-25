@@ -380,7 +380,7 @@ the connection) without calling Work IQ.
 ### Doctor and Rust toolchains
 
 ([#3935](https://github.com/mcbelton/proofkin/issues/3935).) Each Rust check records the
-`rustc` and `cargo clippy` versions it ran with in its signed result, so a result says which
+`rustc` and `cargo clippy` versions it ran with in its result, so a result says which
 toolchain passed it. `proofkin doctor` warns on a worker whose `rustc` is behind the release
 CI last used for one of its shared repositories (read from a failed job's log by a
 [CI-fix round](ci-fix-logs.md#cis-rust-toolchain-3935)), or behind the repository's
