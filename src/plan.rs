@@ -124,6 +124,7 @@ mod testing;
 mod upgrade_rounds;
 pub mod waits;
 
+pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
 pub(crate) use controls::cancellation_text;
@@ -140,9 +141,9 @@ pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
-pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
-pub(crate) use placement::pause_wait;
+pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at, with_agent};
 pub use placement::{Choice, choose_peer, model_wait};
+pub(crate) use placement::{off_machine, pause_wait};
 pub use priority::{
     Line, Move, Order, Place, Priority, RunOrder, move_queued_step, move_waiting_plan,
     with_priority,

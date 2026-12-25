@@ -486,7 +486,7 @@ impl FullMachine {
 
 /// Whether `peer` runs off the boss's own machine (`own_machine`): on another one, or on one
 /// it doesn't name.
-pub(super) fn off_machine(peer: &PeerInfo, own_machine: Option<&str>) -> bool {
+pub(crate) fn off_machine(peer: &PeerInfo, own_machine: Option<&str>) -> bool {
     own_machine.is_none_or(|own| peer.machine.as_ref().is_none_or(|m| m.id != own))
 }
 
@@ -546,12 +546,45 @@ fn checked_work(step: &Step) -> &str {
     }
 }
 
+/// What the card of a pull request step says when it goes to the peer that holds its branch on
+/// the boss's own machine, though work is kept off that machine (#3938).
+pub(super) const BRANCH_HERE: &str =
+    "runs here though work is kept off this machine: its branch is here";
+
+/// `note`, which takes the place of a step's note `before`, still saying [`BRANCH_HERE`] first
+/// if that did.
+pub(super) fn still_branch_here(before: Option<&str>, note: String) -> String {
+    match before {
+        Some(before) if before.starts_with(BRANCH_HERE) => format!("{BRANCH_HERE}; {note}"),
+        _ => note,
+    }
+}
+
+/// Adds a step's `note` to what its card says (`text`), without what `text` says already.
+pub(super) fn add_note(text: &mut String, note: &str) {
+    let (here, rest) = match note
+        .strip_prefix(BRANCH_HERE)
+        .and_then(|rest| rest.strip_prefix("; "))
+    {
+        Some(rest) => (Some(BRANCH_HERE), rest),
+        None => (None, note),
+    };
+    for part in here.into_iter().chain([rest]) {
+        if !text.contains(part) {
+            text.push_str("; ");
+            text.push_str(part);
+        }
+    }
+}
+
 /// [`choose_peer`], knowing more, among it the boss's own machine (`own_machine`): a squad
 /// step goes to an agent there only while no member elsewhere can run it, or no member
 /// elsewhere can start it now and one there can (see [`NoFreeSlot`], #1714), and never with
 /// work kept off it (`work_off`). A check's independence (#402) comes first (#1671): it goes
 /// there rather than to the member that did the work it checks, and with work kept off it
-/// waits for a member elsewhere instead ([`IndependentWait`]).
+/// waits for a member elsewhere instead ([`IndependentWait`]). Only a pull request step whose
+/// branch a peer there holds (`holder`) still goes to that peer, while no member elsewhere can
+/// run it, its note saying so ([`BRANCH_HERE`], #3938).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choose_peer_with(
     step: &Step,
@@ -639,14 +672,16 @@ pub(super) fn choose_peer_with(
             skipped.extend(model_skipped.iter().cloned());
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
             // A pull request step for the branch it holds (`holder`) follows that work: it still
-            // takes it when no other member can (#1249).
+            // takes it when no other member can (#1249), as one that work is kept off can't.
             let follows = step.pr
                 && holder.is_some_and(|holder| {
                     draining.contains_key(holder)
                         && pool.iter().any(|p| p.name == holder)
-                        && pool
-                            .iter()
-                            .all(|p| p.name == holder || draining.contains_key(&p.name))
+                        && pool.iter().all(|p| {
+                            p.name == holder
+                                || draining.contains_key(&p.name)
+                                || (work_off && !off_machine(p, own_machine))
+                        })
                 });
             let mut drained: Vec<String> = Vec::new();
             pool.retain(|p| match draining.get(&p.name) {
@@ -675,10 +710,17 @@ pub(super) fn choose_peer_with(
                 }
                 None => true,
             });
-            // Never on the boss's own machine, with work kept off it.
+            // Never on the boss's own machine, with work kept off it, but for a pull request step
+            // whose branch a peer there holds: it goes to that peer while no member elsewhere
+            // can run it (#3938).
             let elsewhere = |p: &&PeerInfo| off_machine(p, own_machine);
+            let holds = |p: &&PeerInfo| holder == Some(p.name.as_str());
+            let branch_here =
+                work_off && step.pr && !pool.iter().any(elsewhere) && pool.iter().any(holds);
             let mut kept_off: Vec<String> = Vec::new();
-            if work_off {
+            if branch_here {
+                pool.retain(holds);
+            } else if work_off {
                 kept_off = pool
                     .iter()
                     .filter(|p| !elsewhere(p))
@@ -910,6 +952,14 @@ pub(super) fn choose_peer_with(
                     .filter(|by| *by == peer.name)
                     .map(same_peer_note)
             });
+            let note = if branch_here {
+                Some(note.map_or_else(
+                    || BRANCH_HERE.to_owned(),
+                    |note| format!("{BRANCH_HERE}; {note}"),
+                ))
+            } else {
+                note
+            };
             let why = if paused.is_empty() {
                 why
             } else {
@@ -1998,6 +2048,123 @@ mod tests {
             )
         );
         assert_eq!(choose("work @w1:app check it", None).unwrap(), "w1");
+    }
+
+    /// Issue #3938: with work kept off this machine, a pull request step still goes to the peer
+    /// there that holds its branch, its card saying why. An open pull request goes to a member
+    /// elsewhere that can take it over, and never to another agent on this machine. Steps of a
+    /// squad or `#any`, and those moved to their fallback, still wait.
+    #[test]
+    fn with_work_off_only_the_pull_request_step_of_a_branch_held_here_runs_here() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for (peer, machine) in peers.iter_mut().zip(["boss", "boss", "elsewhere"]) {
+            peer.machine = Some(machine_with(machine, (12, 16), (400, 500), 10));
+            peer.shares[0].pull_requests = true;
+        }
+        let mut squads = SquadStore::default();
+        let members = ["w1", "w2", "w3"].map(String::from).to_vec();
+        squads.set("devboxes", members).unwrap();
+        // Where `step` goes when only `able` can run it, w1 holding its branch.
+        let place = |step: &Step, able: &[&str], work_off: bool| {
+            choose_peer_with(
+                step,
+                &peers,
+                &squads,
+                &HashMap::from([("w1".to_owned(), 5)]),
+                &HashMap::new(),
+                &[],
+                None,
+                &CheckHistory::default(),
+                Some("boss"),
+                work_off,
+                &HashMap::new(),
+                Some("w1"),
+                None,
+                |p: &PeerInfo| (!able.contains(&p.name.as_str())).then(|| "it can't".to_owned()),
+            )
+            .map(|choice| (choice.peer.name, choice.note))
+        };
+        let plan = "build #devboxes:app Build it\nship after build pr #devboxes:app";
+        let ship = Plan::parse(plan).unwrap().steps.remove(1);
+        let here = "runs here though work is kept off this machine: its branch is here";
+        let on = |peer: &str, note: Option<&str>| (peer.to_owned(), note.map(str::to_owned));
+        assert_eq!(place(&ship, &["w1"], true).unwrap(), on("w1", Some(here)));
+        assert_eq!(place(&ship, &["w1"], false).unwrap(), on("w1", None));
+        // Its pull request open, others could take it over: w2 is less busy, but also here.
+        let able = ["w1", "w2"];
+        assert_eq!(place(&ship, &able, true).unwrap(), on("w1", Some(here)));
+        let able = ["w1", "w2", "w3"];
+        assert_eq!(place(&ship, &able, true).unwrap(), on("w3", None));
+        let error = place(&ship, &["w2"], true).unwrap_err();
+        assert!(pause_wait(&error).is_some_and(|text| text.contains("(w2 is on it)")));
+
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let mut moved = step("work @gone:app or #devboxes check it");
+        moved.target = Target::Squad(moved.fallback.take().unwrap().squad);
+        for step in [
+            step("work #devboxes:app check it"),
+            step("work #any:app check it"),
+            moved,
+        ] {
+            let error = place(&step, &["w1"], true).unwrap_err();
+            let text = pause_wait(&error).unwrap_or_default();
+            assert!(
+                text.starts_with("waiting: work is kept off this machine (w1 is on it)"),
+                "{:?}: {error:#}",
+                step.target
+            );
+        }
+    }
+
+    /// Issue #3938: a pull request step goes to the peer that holds its branch while that peer
+    /// drains (#1249), when the only other member that can run it is one work is kept off. With
+    /// work on, or another member elsewhere, it goes to that one instead.
+    #[test]
+    fn with_work_off_a_draining_branch_holder_isnt_passed_over_for_a_peer_kept_off() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for (peer, machine) in peers.iter_mut().zip(["boss", "boss", "elsewhere"]) {
+            peer.machine = Some(machine_with(machine, (12, 16), (400, 500), 10));
+            peer.shares[0].pull_requests = true;
+        }
+        let plan = "build #any:app Build it\nship after build pr #any:app";
+        let ship = Plan::parse(plan).unwrap().steps.remove(1);
+        let place = |able: &[&str], work_off: bool| {
+            choose_peer_with(
+                &ship,
+                &peers,
+                &SquadStore::default(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &CheckHistory::default(),
+                Some("boss"),
+                work_off,
+                &HashMap::from([("w1".to_owned(), "it is upgrading".to_owned())]),
+                Some("w1"),
+                None,
+                |p: &PeerInfo| (!able.contains(&p.name.as_str())).then(|| "it can't".to_owned()),
+            )
+            .map(|choice| choice.peer.name)
+        };
+        assert_eq!(place(&["w1", "w2"], true).unwrap(), "w1");
+        assert_eq!(place(&["w1", "w2"], false).unwrap(), "w2");
+        assert_eq!(place(&["w1", "w2", "w3"], true).unwrap(), "w3");
+    }
+
+    /// Issue #3938: a pull request step that follows its open pull request again on this machine
+    /// still says why it runs here, once, beside what it says of the pull request.
+    #[test]
+    fn a_step_kept_with_its_branch_still_says_so_when_it_follows_its_pull_request_again() {
+        let again = "following the open pull request again: it was cancelled";
+        let note = still_branch_here(Some(BRANCH_HERE), again.to_owned());
+        let mut text = format!("pull request #7 is open; {again}");
+        let said = format!("{text}; {BRANCH_HERE}");
+        add_note(&mut text, &note);
+        assert_eq!(text, said);
+        add_note(&mut text, &note);
+        assert_eq!(text, said);
+        assert_eq!(still_branch_here(Some("other"), again.to_owned()), again);
     }
 
     /// Peers sharing folder "app" with worktrees, as `apply=` needs, each on the machine its
