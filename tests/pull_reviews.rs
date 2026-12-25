@@ -14650,6 +14650,86 @@ fn a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it
     );
 }
 
+/// A challenge to a decline of the step's that the boss, with its own account, upheld (#3974).
+fn challenged_uphold(resolved_by: &str) -> Value {
+    let mut upheld = challenged_decline("Worker");
+    upheld["resolvedBy"] = json!({"login": resolved_by});
+    upheld["comments"].as_array_mut().unwrap().insert(
+        2,
+        comment(
+            "upheld",
+            "Boss",
+            "User",
+            &format!("The boss agrees: It is covered.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+        ),
+    );
+    upheld
+}
+
+/// #3974: the boss upheld a decline, then a person challenged it and resolved the thread with
+/// the step's account. The boss, which looks before the step does, reopens it as the step would.
+#[test]
+fn an_upheld_decline_the_steps_account_resolved_after_a_challenge_holds_the_boss_merge() {
+    with_fake_gh(
+        "an_upheld_decline_the_steps_account_resolved_after_a_challenge_holds_the_boss_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            // Only the boss sees the thread: it checks first.
+            f.state["bossThreads"] = json!([challenged_uphold("worker")]);
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL}"
+            ))
+            .await;
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "challenged"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["bossThreads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3974: the boss's own account resolved the thread of a decline it upheld. A later comment
+/// still reopens it, but neither the thread nor the card says the rounds' account resolved it.
+#[test]
+fn an_upheld_decline_the_boss_resolved_reopens_without_blaming_the_rounds_account() {
+    with_fake_gh(
+        "an_upheld_decline_the_boss_resolved_reopens_without_blaming_the_rounds_account",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, vec![challenged_uphold("boss")]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["conversation"] = three_earlier_rounds();
+            let run = f.start();
+            wait_for("the thread to reopen", || {
+                !f.calls("UnresolveReviewThread").is_empty()
+            })
+            .await;
+            f.wait_polls(2).await;
+            let progress = f.finish(run, false).await;
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(
+                progress.iter().any(|p| {
+                    p.waiting == Some(Waiting::Person)
+                        && p.text.contains(&format!("a comment came on {DISPUTE_URL}"))
+                }),
+                "{progress:?}"
+            );
+            assert!(progress.iter().all(|p| !p.text.contains(REOPENED_WHY)));
+            f.shutdown().await;
+        },
+    );
+}
+
 /// #3974: what the step says on a thread it reopens answers nothing. A challenge to a thread a
 /// round resolved still goes to the next round, as the thread's latest comment (#3386).
 #[test]
