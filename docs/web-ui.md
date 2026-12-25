@@ -1263,7 +1263,7 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/start` | Get started's steps, as last worked out |
 | `GET /api/state` | The page snapshot, including task summaries, peer listings, feed, approvals and run links |
 | `GET /api/skills` | Skills with their sharing scopes and agent definitions |
-| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker dialog adds `?accounts=true` to look up current GitHub CLI accounts when needed |
+| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker dialog adds `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed |
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock, a peer or a disk scan, even while plans run (#3688). Session
@@ -1285,10 +1285,11 @@ The agent prepares the first page, skills and worker snapshots before advertisin
 a background refresh, as does `?refresh=1`. Live events refresh the page snapshot, tool and
 factory changes refresh skills, and worker, peer, sign-in or folder changes refresh workers.
 An edit that publishes changes gives the snapshots up to a second to catch up. Reads don't
-wait. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
+wait, except the New worker dialog's. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
 If a refresh finds a change without a live event, it notifies open pages. A page keeps
-newer live updates when a cached reply arrives late.
+newer live updates when a cached reply arrives late, and reads the state again, up to six
+times with growing waits, until the reply is as new as those updates.
 
 The refresh runs in the background, on a blocking thread, never on the server's async workers,
 and only one at a time per endpoint. It starts when the state has gone stale while a page asks

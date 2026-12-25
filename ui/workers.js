@@ -22,8 +22,11 @@ const WORKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 async function loadWorkers(accounts = false) {
   const request = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
   const w = await api(accounts ? "/api/workers?accounts=true" : "/api/workers");
-  // The dialog's account lookup can outlast a newer worker notification.
-  if (accounts) workerState.ghAccounts = w.gh_accounts ?? [];
+  // The dialog's account lookup can outlast a newer worker notification, but not a newer lookup.
+  if (accounts && request > (loadWorkers.accountsApplied ?? 0)) {
+    loadWorkers.accountsApplied = request;
+    workerState.ghAccounts = w.gh_accounts ?? [];
+  }
   if (request < (loadWorkers.applied ?? 0)) return;
   loadWorkers.applied = request;
   Object.assign(workerState, {

@@ -24899,6 +24899,7 @@ fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api(
 /// keeps the dialog open with the error under the field. While it deletes, Delete is busy:
 /// aria-disabled, never disabled, keeping the focus, its words and accessible name alike
 /// "Deleting helper…", and another click asks and deletes nothing. Cancel deletes nothing.
+/// Of two GitHub CLI account lookups at once, the newer one's accounts stay.
 #[test]
 fn deleting_a_digital_worker_asks_for_its_name_and_is_busy_while_it_deletes() {
     settings_cases("workers");

@@ -3,7 +3,7 @@
     {
       "id": "UI-PAGE-SNAPSHOTS-3688",
       "area": "ui",
-      "claim": "The first view's published reads return the last snapshot even during publication. GET /api/state and GET /api/workers answer while a slow peer listing holds the peer lock. After it releases, event-driven refreshes expose the changed worker folders and both new tasks in the versioned delta. GET /api/skills serves the last listing without rescanning on each request and refreshes it on a tools event, including sharing scopes. A stale snapshot cannot undo a live task update, and the page checks the stream watermark even on a native reconnect.",
+      "claim": "The first view's published reads return the last snapshot even during publication. GET /api/state and GET /api/workers answer while a slow peer listing holds the peer lock. After it releases, event-driven refreshes expose the changed worker folders and both new tasks in the versioned delta. GET /api/skills serves the last listing without rescanning on each request and refreshes it on a tools event, including sharing scopes. A stale snapshot cannot undo a live task update: the page reads the state again, a bounded number of times, until it is as new as the events drawn. The page checks the stream watermark even on a native reconnect.",
       "tests": [
         "lib::ui::cached::published_reads_do_not_wait_for_the_refresh_slot",
         "ui::held_task_events_only_apply_if_newer_than_the_page_state",

@@ -205,6 +205,33 @@ async fn state_and_workers_answer_while_the_peer_list_is_locked_then_show_the_ch
     agent.shutdown().await;
 }
 
+/// A folder shared from a terminal sends no event: an ordinary read answers from the last
+/// list, and the New worker dialog's (`?accounts=true`) waits for the current one.
+#[tokio::test]
+async fn the_new_worker_dialog_reads_folders_changed_in_a_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let bearer = format!("Bearer {}", server.shared.token);
+    let read = async |path: &str| {
+        let reply = get(port, path, &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    server
+        .shared
+        .info
+        .profile
+        .update_shares(|shares| {
+            shares.add("app", root.path(), crate::llm::Access::ReadOnly)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read("/api/workers").await["folders"], json!([]));
+    let dialog = read("/api/workers?accounts=true").await;
+    assert_eq!(dialog["folders"][0]["name"], "app");
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
     let root = tempfile::tempdir().unwrap();

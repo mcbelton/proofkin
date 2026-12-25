@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-NEW-WORKER-CURRENT-3688",
+      "area": "ui",
+      "claim": "GET /api/workers?accounts=true, which only the New worker dialog asks for, waits for a refresh, so a folder shared from a terminal shows in its answer with no event. GET /api/workers without it still answers at once from the last list.",
+      "tests": [
+        "lib::ui::page_load::the_new_worker_dialog_reads_folders_changed_in_a_terminal"
+      ]
+    }
+  ]
+}

@@ -43,7 +43,7 @@ function earlyPage() {
     "#update-banner": { hidden: true }, 'meta[name="proofkin-version"]': { content: version },
   };
   const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [] };
-  const seen = { peerRenders: [], taskRenders: [], answer: null };
+  const seen = { peerRenders: [], taskRenders: [], answer: null, timers: [] };
   let source;
   const noop = () => {};
   const context = {
@@ -60,8 +60,9 @@ function earlyPage() {
       addEventListener() {}
       close() {}
     },
-    // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    // Timers run only when a test runs them: the stream's open and silence watches don't fire
+    // here (tests/stream_delay.test.cjs).
+    setTimeout: (fn, ms) => seen.timers.push({ fn, ms }), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     api: (route) => {
       assert.equal(route, "/api/state");
       return new Promise((resolve) => { seen.answer = resolve; });
@@ -145,12 +146,44 @@ async function earlyTasks() {
   assert.deepEqual(seen.taskRenders, [["1:done", "3:running"], ["1:done", "3:running", "2:waiting"]],
     "only tasks newer than the snapshot are replayed, in order, and drawn once together");
 
+  const shown = () => Array.from(state.tasks, (t) => `${t.id}:${t.status}`);
+  // Runs the retry that waits `ms`, if any: whether there was one.
+  const retry = (ms) => {
+    const i = seen.timers.findIndex((t) => t.ms === ms);
+    if (i < 0) return false;
+    seen.answer = null;
+    seen.timers.splice(i, 1)[0].fn();
+    assert.equal(typeof seen.answer, "function", "the retry sends a request of its own");
+    return true;
+  };
+  seen.timers.length = 0;
   const loading = reload();
   task(8, 3, "waiting");
-  await answer(6, [{ id: 2, status: "running" }]);
+  await answer(6, [{ id: 2, status: "running" }, { id: 4, status: "done" }]);
   await loading;
-  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done", "3:waiting", "2:waiting"],
+  assert.deepEqual(shown(), ["1:done", "3:waiting", "2:waiting"],
     "a background snapshot behind the stream cannot undo a drawn event or lose a held one");
+
+  // Task 4 changed outside the page, and no event tells of it again.
+  assert.ok(retry(1000));
+  await answer(7, [{ id: 4, status: "done" }]);
+  assert.deepEqual(shown(), ["1:done", "3:waiting", "2:waiting"], "still behind");
+  assert.ok(retry(2000));
+  const current = [{ id: 1, status: "done" }, { id: 2, status: "waiting" }, { id: 3, status: "waiting" }, { id: 4, status: "done" }];
+  await answer(8, current);
+  assert.deepEqual(shown(), ["1:done", "2:waiting", "3:waiting", "4:done"], "a snapshot as new as the events shows it");
+  assert.ok(!retry(4000), "and ends the retries");
+
+  // An agent whose snapshots stay behind isn't asked again and again.
+  const behind = reload();
+  await answer(7, []);
+  await behind;
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 32000]) {
+    assert.ok(retry(ms), `a retry after ${ms} ms`);
+    await answer(7, []);
+  }
+  assert.ok(!seen.timers.some((t) => t.ms === 1000 || t.ms > 32000), "the retries are bounded");
+  assert.equal(shown().length, 4);
 }
 
 function cardsWithoutMe() {

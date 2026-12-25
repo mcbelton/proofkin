@@ -268,7 +268,12 @@ async function loadState() {
   try {
     // A cached snapshot can predate events already drawn before this read began.
     // Keep those rows and replay only the events held during the read.
-    if (s.seq < snapshotSeq) return releaseHeldEvents(snapshotSeq);
+    if (s.seq < snapshotSeq) {
+      releaseHeldEvents(snapshotSeq);
+      chaseState();
+      return;
+    }
+    stateCaughtUp();
     const first = !state.me;
     // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
     // changes wait already: it is newer than those.
@@ -339,6 +344,36 @@ async function loadState() {
   } finally {
     endLoad(load);
   }
+}
+
+/** Reads the state again after a wait: the snapshot just read is older than the events drawn, so
+ * it wasn't shown, and no later event may tell of what else it brought. A few tries, each after
+ * twice as long, until a snapshot is as new as the page (stateCaughtUp). */
+function chaseState() {
+  const retries = 6;
+  const chase = chaseState.chase ??= { tries: 0, timer: null };
+  if (chase.timer !== null || authLost) return;
+  if (chase.tries >= retries) {
+    // The next snapshot behind the page starts again.
+    chase.tries = 0;
+    return;
+  }
+  chase.timer = setTimeout(() => {
+    chase.timer = null;
+    loadState().catch(() => {
+      // Still behind: a read that failed after its snapshot was shown isn't tried again.
+      if (chase.tries) chaseState();
+    });
+  }, 1000 * 2 ** chase.tries);
+  chase.tries += 1;
+}
+
+/** The page shows a snapshot as new as its events: chaseState has nothing left to read. */
+function stateCaughtUp() {
+  const chase = chaseState.chase;
+  if (!chase) return;
+  if (chase.timer !== null) clearTimeout(chase.timer);
+  Object.assign(chase, { tries: 0, timer: null });
 }
 
 /** The reads shared by Settings, Get started and live updates. */

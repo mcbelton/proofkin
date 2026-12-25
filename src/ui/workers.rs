@@ -118,14 +118,19 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
     }))
 }
 
-/// Only the New worker dialog asks for accounts. It needs the current list, even
-/// before Get started has run or just after the owner signs in from a terminal.
+/// Only the New worker dialog asks for accounts. It needs the current sign-ins, folders and
+/// accounts, even before Get started has run or just after the owner signs in from a terminal,
+/// so it waits for a refresh. Other requests answer at once from the last list.
 pub(super) async fn list(
     State(s): State<AppState>,
     Query(query): Query<ListQuery>,
     Query(refresh): Query<cached::Refresh>,
 ) -> Result<Json<Value>, ApiError> {
-    let kept = s.workers.read(&refresh);
+    let kept = if query.accounts {
+        s.workers.refreshed().await
+    } else {
+        s.workers.read(&refresh)
+    };
     let mut answer = match &kept.value {
         Some(Ok(value)) => value.as_ref().clone(),
         Some(Err(error)) => return Err(internal(error)),
