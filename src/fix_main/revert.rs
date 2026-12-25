@@ -1,9 +1,8 @@
 //! The revert Fix main first proposes (#1879). A real break's issue that is still open once the
 //! profile's limit passed since the boss found it (`proofkin plans fix-main-first on
-//! --revert-after MINUTES`, 2 hours by default) means no fix merged: main still fails. The boss
-//! then proposes reverting the pull request the plan found broke main, which its first step
-//! names at the end of its result (`Broke main: #N`, [`BROKE_MAIN`]); else the one pull request
-//! merged between main's last pass and the failure, when there was only one ([`culprit`]).
+//! --revert-after MINUTES`, 2 hours by default) may need a revert. Only the result of the
+//! plan's `find` step can name the pull request to revert (#3939). While the fix is in review
+//! or shipping, or its pull request is open, the boss proposes nothing.
 //!
 //! A revert always asks the owner first, Fix main first on or not: the boss comments on the
 //! issue that it proposes it, says so in the feed and the audit log, and asks the owner to
@@ -14,8 +13,11 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{Intake, NamedIssue, PlanRef, Priority, RETRY_MS, Verdict, now_ms};
+use super::{Intake, NamedIssue, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
 use crate::audit::FixMainEvent;
+use crate::plan::StepState;
+use crate::pulls::retry::{self, PullRef};
+use crate::runs::RunRecord;
 
 /// How the line a real break's plan ends its first step's result with starts: `Broke main: #N`.
 pub const BROKE_MAIN: &str = "Broke main: ";
@@ -23,7 +25,7 @@ pub const BROKE_MAIN: &str = "Broke main: ";
 /// The revert the boss proposed for a real break.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revert {
-    /// The pull request that broke main, and how the boss knows (see [`culprit`]).
+    /// The pull request that broke main, and find's verdict.
     pub pull: u64,
     #[serde(default)]
     pub why: String,
@@ -37,37 +39,193 @@ pub struct Revert {
     pub plan: Option<PlanRef>,
 }
 
-/// The pull request that broke main, and how the boss knows: the last `Broke main: #N` line of
-/// the plan's `results`, if N is among the pull requests `merged` between the last pass and the
-/// failure (or the triage couldn't read them); else the only one of `merged`.
-pub fn culprit(results: &[String], merged: &[u64]) -> Option<(u64, String)> {
-    let said = results
-        .iter()
-        .flat_map(|result| result.lines())
-        .filter_map(|line| {
-            let (_, rest) = line.split_once(BROKE_MAIN)?;
-            let digits: String = rest
-                .trim_start()
-                .trim_start_matches('#')
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            digits.parse::<u64>().ok().filter(|n| *n > 0)
-        })
-        .next_back();
-    match (said, merged) {
-        (Some(pull), _) if merged.is_empty() || merged.contains(&pull) => {
-            Some((pull, "its plan found it broke main".to_owned()))
+/// What the boss knows about the fix while the plan runs.
+#[derive(Clone)]
+pub struct Progress {
+    pub find: Finding,
+    /// The fix is in review, shipping, open on GitHub or already merged.
+    pub shipping: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Finding {
+    /// The verdict or the outcome of the fix isn't known yet.
+    Pending,
+    NoPull,
+    NoMerge(String),
+    Broke(u64, String),
+}
+
+impl Finding {
+    /// Only a verdict line counts, not a mention of a pull request in the diagnosis.
+    pub fn read(output: &str) -> Self {
+        let mut found = Self::NoPull;
+        let mut ambiguous = false;
+        let mut lines = output.lines().map(str::trim).filter(|s| !s.is_empty());
+        let mut previous = None;
+        while let Some(raw) = lines.next() {
+            let line = raw.trim_matches(['`', '*']).trim();
+            if line.starts_with("No merge broke main") {
+                // Older prompts often got the reason on an adjacent line. Don't publish
+                // the rest of the step's report on GitHub.
+                if line.trim_end_matches(['.', ':']) == "No merge broke main"
+                    && let Some(reason) = lines.next().or(previous)
+                {
+                    return Self::NoMerge(quote(&format!("No merge broke main: {reason}")));
+                }
+                return Self::NoMerge(quote(raw));
+            }
+            previous = Some(raw);
+            let Some(rest) = line
+                .strip_prefix(BROKE_MAIN)
+                .and_then(|s| s.trim_start().strip_prefix('#'))
+            else {
+                continue;
+            };
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let Ok(pull) = rest[..end].parse::<u64>() else {
+                continue;
+            };
+            let tail = &rest[end..];
+            if pull == 0 || tail.starts_with(char::is_alphanumeric) {
+                continue;
+            }
+            // A single line can name alternatives too, e.g. "#41 or #42".
+            if let Some((between, other)) = tail.split_once('#') {
+                ambiguous |= matches!(between.trim(), "" | "/" | "," | "or" | "and")
+                    && other.starts_with(|c: char| c.is_ascii_digit());
+            }
+            ambiguous |= matches!(found, Self::Broke(other, _) if other != pull);
+            found = Self::Broke(pull, quote(line));
         }
-        (_, [only]) => Some((
-            *only,
-            "it is the only pull request merged since main last passed".to_owned(),
-        )),
-        _ => None,
+        if ambiguous { Self::NoPull } else { found }
     }
 }
 
+/// Bound what goes from a step's result to the owner or a public issue.
+fn quote(text: &str) -> String {
+    crate::redact::redact(text).0.chars().take(600).collect()
+}
+
+/// Read the saved run after its checkpoint goes away. A failed PR step can leave a pull
+/// request open: the boss keeps its link in a receipt even after a restart.
+fn saved_run(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
+    if crate::resume::still_going(&profile.runs_in_progress_dir(), run).is_some() {
+        return Ok((Finding::Pending, Vec::new()));
+    }
+    let record = match RunRecord::load(&profile.runs_dir(), run) {
+        Ok(record) => record,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok((Finding::NoPull, Vec::new()));
+        }
+        Err(e) => return Err(e),
+    };
+    let find = record.steps.iter().find(|s| s.step.id == "find");
+    let Some(StepState::Done { output, .. }) = find.map(|s| &s.state) else {
+        return Ok((Finding::NoPull, Vec::new()));
+    };
+    let finding = Finding::read(output);
+    if !matches!(finding, Finding::Broke(..)) {
+        return Ok((finding, Vec::new()));
+    }
+    if !crate::tracker::pulls_merged_by(&record).is_empty() {
+        return Ok((Finding::Pending, Vec::new()));
+    }
+    let mut pulls = Vec::new();
+    let receipts = retry::for_run(profile, run)?;
+    for step in record.steps.iter().filter(|s| s.step.pr) {
+        if let Some(pull) = step.state.finished_pull() {
+            if pull.merged {
+                return Ok((Finding::Pending, Vec::new()));
+            }
+            pulls.push(pull.link());
+        } else if let Some(receipt) = receipts.get(&step.step.id) {
+            pulls.push(receipt.pull.clone());
+        }
+    }
+    Ok((finding, pulls))
+}
+
+/// A resume keeps the plan's steps but writes a new record and its own PR receipts.
+fn saved(profile: &Profile, run: &str) -> Result<(Finding, Vec<PullRef>)> {
+    let (mut finding, mut pulls) = saved_run(profile, run)?;
+    if finding == Finding::Pending {
+        return Ok((finding, pulls));
+    }
+    let runs = crate::runs::index::RunIndex::open(&profile.runs_dir()).runs();
+    let mut current = run;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(next) = runs.iter().find(|r| r.resumes.as_deref() == Some(current)) {
+        anyhow::ensure!(seen.insert(&next.id), "cyclic resume of run {run}");
+        current = &next.id;
+        let (resumed, more) = saved_run(profile, current)?;
+        if resumed == Finding::Pending {
+            return Ok((resumed, more));
+        }
+        finding = resumed;
+        pulls.extend(more);
+    }
+    Ok((finding, pulls))
+}
+
 impl Intake<'_> {
+    async fn finding(&self, repo: &str, number: u64, plan: &PlanRef) -> Result<Finding> {
+        let finding = if let Some(progress) = self.boss.fix_progress(&plan.run) {
+            if progress.shipping && matches!(progress.find, Finding::Broke(..)) {
+                return Ok(Finding::Pending);
+            }
+            progress.find
+        } else if self.live(&plan.run) {
+            return Ok(Finding::Pending);
+        } else {
+            let (profile, run) = (self.profile.clone(), plan.run.clone());
+            let (finding, pulls) =
+                tokio::task::spawn_blocking(move || saved(&profile, &run)).await??;
+            if matches!(finding, Finding::Broke(..)) {
+                for pull in pulls {
+                    if self.gh.open_or_merged(repo, &pull).await? {
+                        return Ok(Finding::Pending);
+                    }
+                }
+            }
+            finding
+        };
+        if !matches!(finding, Finding::Broke(..)) {
+            return Ok(finding);
+        }
+        // A replacement plan can be working on the same issue after this one stopped.
+        if self
+            .boss
+            .plans()
+            .iter()
+            .any(|other| other.run != plan.run && other.works_on(repo, number))
+        {
+            return Ok(Finding::Pending);
+        }
+        // A joined report can get its own plan before GitHub even lists the first run
+        // with the merged fix. Only a failure of that workflow with the fix rules it out.
+        if self.taken(repo, number).is_some_and(|t| t.fix.is_some()) {
+            let tried = self.run_on_fix(repo, number).await?;
+            if !tried.is_some_and(|run| run.failed()) {
+                return Ok(Finding::Pending);
+            }
+        }
+        if self.live(&plan.run)
+            && self
+                .boss
+                .fix_progress(&plan.run)
+                .is_none_or(|p| p.shipping || p.find != finding)
+        {
+            return Ok(Finding::Pending);
+        }
+        Ok(finding)
+    }
+
     /// Proposes reverting what broke main for open real issue `number` of `repo` once no fix
     /// merged within the limit, and acts on the owner's answer (see the module's docs).
     pub(super) async fn revert(&mut self, repo: &str, number: u64) -> Result<()> {
@@ -93,85 +251,97 @@ impl Intake<'_> {
         }
         let within = crate::pulls::duration_words(limit);
         let issue = format!("{repo}#{number}");
-        let (pull, why) = match &taken.revert {
-            Some(revert) => (revert.pull, revert.why.clone()),
-            None => {
-                let merged = taken
-                    .facts
-                    .as_ref()
-                    .map(|f| f.pulls.clone())
-                    .unwrap_or_default();
-                let Some((pull, how)) = culprit(&self.boss.results(plan.plan), &merged) else {
-                    let working = self.live(&plan.run)
-                        || self.live.iter().any(|live| live.works_on(repo, number));
-                    if !working {
-                        return self.tell_stuck(repo, number, &plan, &merged, &within).await;
-                    }
-                    if !taken.overdue_told {
-                        self.change(repo, number, |t| t.overdue_told = true)?;
-                        self.boss.tell(
-                            "warn",
-                            &format!(
-                                "Fix main first: no fix of {issue} merged within {within}, and \
-                                 plan {} hasn't found which pull request broke main yet: the \
-                                 boss proposes a revert once it has",
-                                plan.plan
-                            ),
-                        );
-                    }
-                    return Ok(());
-                };
-                self.change(repo, number, |t| {
-                    t.revert = Some(Revert {
-                        pull,
-                        why: how.clone(),
-                        asked_ms: now_ms(),
-                        approved: None,
-                        plan: None,
-                    });
-                })?;
-                self.boss.tell(
-                    "warn",
-                    &format!(
-                        "Fix main first: no fix of {issue} merged within {within}: the boss \
-                         proposes reverting #{pull} of {repo} ({how}), and asks you first"
-                    ),
-                );
-                self.audit_pull(
-                    FixMainEvent::RevertProposed,
-                    repo,
-                    number,
-                    Some(&plan),
-                    Some(pull),
-                );
-                self.gh
-                    .comment(
-                        repo,
-                        number,
+        // Recheck even a saved proposal: an earlier version could guess a pull request, or
+        // the plan could have started shipping while the owner considered the proposal.
+        let (pull, why) = match self.finding(repo, number, &plan).await? {
+            Finding::Pending => {
+                if self.live(&plan.run) && !taken.overdue_told {
+                    self.change(repo, number, |t| t.overdue_told = true)?;
+                    self.boss.tell(
+                        "warn",
                         &format!(
-                            "No fix merged within {within}. The boss proposes reverting #{pull} \
-                             ({how}), and asks its owner first: it reverts nothing without \
-                             their approval. Meanwhile plan {} goes on fixing main forward.",
+                            "Fix main first: {issue} is still open after {within}. The boss \
+                             waits for plan {} before considering a revert.",
                             plan.plan
                         ),
-                    )
-                    .await?;
-                (pull, how)
+                    );
+                }
+                return Ok(());
             }
+            Finding::NoMerge(reason) => {
+                if !taken.stuck_told {
+                    let message = format!(
+                        "A revert wouldn't help. Plan {}'s `find` step said: {}",
+                        plan.plan,
+                        crate::outbound::code_span(&reason, 0)
+                    );
+                    self.gh.comment(repo, number, &message).await?;
+                    self.change(repo, number, |t| t.stuck_told = true)?;
+                    self.boss
+                        .tell("info", &format!("Fix main first: {issue}: {message}"));
+                }
+                return Ok(());
+            }
+            Finding::NoPull => {
+                let merged = taken.facts.as_ref().map_or(&[][..], |f| f.pulls.as_slice());
+                return self.tell_stuck(repo, number, &plan, merged, &within).await;
+            }
+            Finding::Broke(pull, why) => (pull, why),
         };
-        let how = Some(why)
-            .filter(|why| !why.is_empty())
-            .map(|why| format!(" ({why})"))
-            .unwrap_or_default();
+        if taken
+            .revert
+            .as_ref()
+            .is_none_or(|r| r.pull != pull || r.why != why)
+        {
+            self.change(repo, number, |t| {
+                t.revert = Some(Revert {
+                    pull,
+                    why: why.clone(),
+                    asked_ms: now_ms(),
+                    approved: None,
+                    plan: None,
+                });
+            })?;
+            self.boss.tell(
+                "warn",
+                &format!(
+                    "Fix main first: no fix of {issue} merged within {within}: the boss \
+                     proposes reverting #{pull} of {repo}, and asks you first"
+                ),
+            );
+            self.audit_pull(
+                FixMainEvent::RevertProposed,
+                repo,
+                number,
+                Some(&plan),
+                Some(pull),
+            );
+            self.gh
+                .comment(
+                    repo,
+                    number,
+                    &format!(
+                        "No fix merged within {within}. The boss proposes reverting #{pull} \
+                         (its plan found it broke main), and asks its owner first: it reverts \
+                         nothing without their approval. Meanwhile plan {} goes on fixing main \
+                         forward.",
+                        plan.plan
+                    ),
+                )
+                .await?;
+            if self.finding(repo, number, &plan).await? != Finding::Broke(pull, why.clone()) {
+                return Ok(());
+            }
+        }
         let title = format!("Revert #{pull} of {repo}? Main is failing ({issue})");
         let text = format!(
-            "Main of {repo} is failing ({issue}, {}), and no fix merged within {within}: plan {} \
-             still fixes it forward. Pull request #{pull} broke main{how}.\n\nApprove to have the \
+            "Main of {repo} is failing ({issue}, {}), and no fix merged within {within}. \
+             Plan {}'s find step said: \"{why}\"\n\nApprove to have the \
              boss revert #{pull}: it starts an urgent plan that reverts its merge on main, whose \
              pull request closes {issue}. Reject to leave main to plan {}.",
             taken.url, plan.plan, plan.plan
         );
-        let key = format!("fix-main revert {issue} #{pull}");
+        let key = format!("fix-main revert {issue} {} #{pull} {why}", plan.run);
         match self.boss.approval(&key, &title, &text) {
             None => Ok(()),
             Some(false) => {
@@ -227,10 +397,8 @@ impl Intake<'_> {
         }
     }
 
-    /// Says once, on open real issue `number` of `repo` and in the feed, that its plan `plan`
-    /// ended while the issue stays open, without saying which of `merged`, the pull requests
-    /// merged since main last passed, broke main: the boss starts nothing more by itself, so its
-    /// owner decides.
+    /// A failed or inconclusive find leaves the decision to the owner, even if other steps
+    /// are still running.
     async fn tell_stuck(
         &mut self,
         repo: &str,
@@ -248,30 +416,33 @@ impl Intake<'_> {
             let pulls: Vec<String> = merged.iter().map(|pull| format!("#{pull}")).collect();
             format!("Merged since main last passed: {}.", pulls.join(", "))
         };
+        let decision = format!(
+            "Plan {} found no pull request to revert, so the owner decides.",
+            plan.plan
+        );
         self.gh
             .comment(
                 repo,
                 number,
                 &format!(
-                    "This issue is still open after {within}, and plan {} (run {}) ended without \
-                     saying which pull request broke main, so the boss can't propose a revert. \
+                    "This issue is still open after {within}. {decision} The `find` step of \
+                     run {} gave no verdict, so the boss can't propose a revert. \
                      {candidates} The boss starts no other plan by itself, and this issue holds \
                      the merges of {repo} while it is open. Its owner can start a plan that names \
                      this issue (`issue={repo}#{number}`), to fix main or to revert the pull \
                      request that broke it; close this issue, if main is fine; or release a \
                      single pull request with **Merge anyway**.",
-                    plan.plan, plan.run
+                    plan.run
                 ),
             )
             .await?;
         self.change(repo, number, |t| t.stuck_told = true)?;
+        self.audit(FixMainEvent::NoPullToRevert, repo, number, Some(plan));
         self.boss.tell(
             "warn",
             &format!(
-                "Fix main first: {repo}#{number} needs you: it is still open after {within}, and \
-                 plan {} ended without saying which pull request broke main. {candidates} The \
-                 issue says what you can do",
-                plan.plan
+                "Fix main first: {repo}#{number} needs you: it is still open after {within}. \
+                 {decision} {candidates} The issue says what you can do"
             ),
         );
         Ok(())
@@ -327,6 +498,13 @@ impl Intake<'_> {
         if let Some(why) = self.gone(repo, number).await? {
             return self.drop_plan(repo, number, "the revert's plan", why).await;
         }
+        // The fix may have started shipping while the revert was being drafted.
+        let (Some(plan), Some(approved)) = (&taken.plan, &taken.revert) else {
+            return Ok(());
+        };
+        if self.finding(repo, number, plan).await? != Finding::Broke(pull, approved.why.clone()) {
+            return Ok(());
+        }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,
             Err(e) => return self.failed(repo, number, "start the revert's plan", &e),
@@ -376,24 +554,24 @@ impl Intake<'_> {
 mod tests {
     use super::*;
 
-    /// The plan's own `Broke main: #N` line names the pull request to revert when it is one of
-    /// those merged since main last passed; else only a single merged pull request does.
     #[test]
-    fn the_pull_request_to_revert_is_the_one_the_plan_found_among_those_merged() {
-        let results = vec![
-            "Tested the merges between 111 and bad.".to_owned(),
-            "Found it.\n`Broke main: #42`\n".to_owned(),
-        ];
-        assert_eq!(culprit(&results, &[41, 42]).map(|(n, _)| n), Some(42));
-        assert_eq!(culprit(&results, &[]).map(|(n, _)| n), Some(42));
-        assert_eq!(culprit(&results, &[40, 41]), None, "not among those merged");
+    fn only_an_unambiguous_verdict_line_identifies_a_pull_request_to_revert() {
         assert_eq!(
-            culprit(&[], &[41]),
-            Some((
-                41,
-                "it is the only pull request merged since main last passed".to_owned()
-            ))
+            Finding::read("Found it.\n`Broke main: #42`\n"),
+            Finding::Broke(42, "Broke main: #42".into())
         );
-        assert_eq!(culprit(&["Broke main: #x".to_owned()], &[41, 42]), None);
+        for output in [
+            "Not `Broke main: #42`",
+            "Broke main: #0",
+            "Broke main: #42x",
+            "Broke main: #41 or #42",
+            "Broke main: #41\nBroke main: #42",
+        ] {
+            assert_eq!(Finding::read(output), Finding::NoPull, "{output}");
+        }
+        assert!(matches!(
+            Finding::read("Broke main: #42\nNo merge broke main.\nThe date changed."),
+            Finding::NoMerge(reason) if reason.contains("The date changed.")
+        ));
     }
 }

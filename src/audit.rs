@@ -696,6 +696,8 @@ pub enum FixMainEvent {
     /// (#3851).
     Dropped,
     Planned,
+    /// The fix's find step ended without identifying a pull request to revert.
+    NoPullToRevert,
     /// No fix merged within the limit: the boss proposed reverting the pull request that broke
     /// main, and asked the owner.
     RevertProposed,
@@ -753,6 +755,9 @@ impl FixMainRecord {
                     .map(|p| format!(" at priority {p}"))
                     .unwrap_or_default();
                 format!("The boss started {plan}{priority} for {issue}")
+            }
+            FixMainEvent::NoPullToRevert => {
+                format!("For {issue}, {plan} found no pull request to revert, so the owner decides")
             }
             FixMainEvent::RevertProposed => format!(
                 "No fix of {issue} merged in time: the boss proposed reverting {pull} and asked \

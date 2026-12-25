@@ -16,6 +16,7 @@ use anyhow::Result;
 use proofkin::agent::PeerLoad;
 use proofkin::audit::{AuditLog, AuditRecord, FixMainEvent};
 use proofkin::fix_main::hold::{health, holding};
+use proofkin::fix_main::revert::{Finding, Progress};
 use proofkin::fix_main::{self, Boss, LivePlan, Members, State, Verdict};
 use proofkin::plan::{Plan, Priority, SquadStore, StepState};
 use proofkin::plan_draft::Subject;
@@ -325,8 +326,7 @@ struct FakeBoss {
     live: Arc<Mutex<Vec<LivePlan>>>,
     priorities: Mutex<Vec<(u64, Priority, String)>>,
     feed: Mutex<Vec<String>>,
-    /// What the steps of each plan that ended said, by plan.
-    results: Mutex<Vec<(u64, String)>>,
+    progress: Mutex<BTreeMap<String, Progress>>,
     /// The approvals asked of the owner, as `(key, title, text)`, each once; and the owner's
     /// answer to them, none while they wait.
     asked: Mutex<Vec<(String, String, String)>>,
@@ -354,6 +354,13 @@ impl FakeBoss {
 
     fn said(&self, text: &str) -> bool {
         self.feed().iter().any(|line| line.contains(text))
+    }
+
+    fn finding(&self, run: &str, find: Finding, shipping: bool) {
+        self.progress
+            .lock()
+            .unwrap()
+            .insert(run.into(), Progress { find, shipping });
     }
 }
 
@@ -422,13 +429,8 @@ impl Boss for FakeBoss {
         self.feed.lock().unwrap().push(text.to_owned());
     }
 
-    fn results(&self, plan: u64) -> Vec<String> {
-        let results = self.results.lock().unwrap();
-        results
-            .iter()
-            .filter(|(of, _)| *of == plan)
-            .map(|(_, result)| result.clone())
-            .collect()
+    fn fix_progress(&self, run: &str) -> Option<Progress> {
+        self.progress.lock().unwrap().get(run).cloned()
     }
 
     fn approval(&self, key: &str, title: &str, text: &str) -> Option<bool> {
@@ -653,6 +655,7 @@ fn a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_me
                 "The pull requests merged between: #41, #42.",
                 "The plan's first step finds which merge broke main: it tests the merges in \
                  that range",
+                "`No merge broke main` and why",
                 "Name that step find. Steps can't run gh: the boss adds the failing jobs",
                 "Then the plan fixes the break forward",
                 "Put issue=acme/app#7 on the step that makes the fix",
@@ -1036,8 +1039,7 @@ fn with_work_kept_off_an_approved_reverts_steps_go_to_members_on_other_machines(
             let worker = member("worker", "worker-machine", "app");
             let fake = drafting(ON_ALICE, true, vec![worker]);
             fix_main::look(&profile, &fake).await.unwrap();
-            let found = (41, "`Broke main: #42`".into());
-            fake.results.lock().unwrap().push(found);
+            fake.finding("run-41", Finding::read("`Broke main: #42`"), false);
             // Found real two minutes ago.
             let mut kept = State::load(&profile).unwrap();
             let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
@@ -1204,17 +1206,6 @@ async fn joined_plan_ended(
     assert!(looked.problems.is_empty(), "{:?}", looked.problems);
     assert_eq!(fake.drafts().len(), drafted, "its run isn't saved yet");
 
-    let done = |output: &str| StepState::Done {
-        peer: "alice".into(),
-        output: output.into(),
-        evidence: None,
-        verified: true,
-        patch: None,
-        model: None,
-        note: None,
-        pull: None,
-        built_on: None,
-    };
     let shipped = if merged {
         done("Pull request #43 was merged: https://github.com/acme/app/pull/43")
     } else {
@@ -1227,6 +1218,20 @@ async fn joined_plan_ended(
     let states = [("fix", done("Fixed.")), ("ship", shipped)];
     save_run(profile, (run, plan), TEXT, &states, 7, &[]);
     fs::remove_file(&progress).unwrap();
+}
+
+fn done(output: &str) -> StepState {
+    StepState::Done {
+        peer: "alice".into(),
+        output: output.into(),
+        evidence: None,
+        verified: true,
+        patch: None,
+        model: None,
+        note: None,
+        pull: None,
+        built_on: None,
+    }
 }
 
 /// Run `id` of the fake gh ends with `conclusion`.
@@ -2418,6 +2423,260 @@ fn a_real_break_holds_other_pull_requests_but_its_fix_until_the_issue_closes() {
     );
 }
 
+/// Only #41 merged in the range. The verdict, not that coincidence, decides what to revert.
+async fn overdue_fix(home: &Path, gh: &Path) -> (Profile, FakeBoss) {
+    let profile = boss(home);
+    profile.set_fix_main_revert_after(1).unwrap();
+    let profile = profile.reload().unwrap();
+    seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+    rerun_by_another(gh, "completed", Some("failure"));
+    change_state(gh, |state| {
+        state["compare"][format!("{GOOD}...{BAD}")] = json!(["Speed up the parser (#41)"]);
+    });
+    let fake = FakeBoss {
+        draft: Some(ON_ALICE.into()),
+        ..Default::default()
+    };
+    look_again(&profile, &fake).await;
+    let mut kept = State::load(&profile).unwrap();
+    let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
+    let taken = issues.get_mut(&7).unwrap();
+    assert_eq!(taken.facts.as_ref().unwrap().pulls, [41]);
+    assert_eq!(taken.plan.as_ref().unwrap().run, "run-41");
+    *taken.real_ms.as_mut().unwrap() -= 2 * 60 * 1000;
+    fs::write(State::path(&profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+    (profile, fake)
+}
+
+async fn look_again(profile: &Profile, fake: &FakeBoss) {
+    let looked = fix_main::look(profile, fake).await.unwrap();
+    assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+}
+
+fn no_proposal(profile: &Profile, fake: &FakeBoss) {
+    assert!(fake.asked.lock().unwrap().is_empty());
+    assert!(!fake.said("proposes reverting"));
+    assert!(
+        !audited(profile)
+            .iter()
+            .any(|(event, _)| *event == FixMainEvent::RevertProposed)
+    );
+    assert!(
+        State::load(profile).unwrap().repos["acme/app"]
+            .issues
+            .values()
+            .all(|t| t.revert.is_none())
+    );
+}
+
+#[test]
+fn a_joined_report_gets_no_revert_until_its_workflow_fails_with_the_merged_fix() {
+    with_fake_gh(
+        "a_joined_report_gets_no_revert_until_its_workflow_fails_with_the_merged_fix",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = FakeBoss::default();
+            joined_plan_ended(gh, &profile, &fake, false, true, &[]).await;
+            // GitHub hasn't listed a Windows run on the fix yet, so #8 gets its own plan.
+            look_again(&profile, &fake).await;
+            let mut kept = State::load(&profile).unwrap();
+            let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
+            let report = issues.get_mut(&8).unwrap();
+            assert_eq!(report.plan.as_ref().unwrap().run, "run-42");
+            report.real_ms = Some(1);
+            fs::write(State::path(&profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+            fake.finding("run-42", Finding::read("Broke main: #41"), false);
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+
+            change_state(gh, |state| {
+                let runs = state["runs"].as_array_mut().unwrap();
+                runs.push(windows_run(210, FIX, "queued", None));
+            });
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+            run_ends(gh, 210, "success");
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+            assert!(
+                !comments(gh, 8)
+                    .iter()
+                    .any(|c| c.contains("proposes reverting"))
+            );
+
+            run_ends(gh, 210, "failure");
+            look_again(&profile, &fake).await;
+            let asked = fake.asked.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(
+                asked[0].1,
+                "Revert #41 of acme/app? Main is failing (acme/app#8)"
+            );
+        },
+    );
+}
+
+#[test]
+fn find_says_no_merge_broke_main_so_after_the_limit_the_issue_and_feed_explain_why_not_to_revert() {
+    with_fake_gh(
+        "find_says_no_merge_broke_main_so_after_the_limit_the_issue_and_feed_explain_why_not_to_revert",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            let verdict = "**No merge broke main.** CI upgraded Rust from 1.100 to 1.101.";
+            fake.finding("run-41", Finding::read(verdict), false);
+            for _ in 0..2 {
+                look_again(&profile, &fake).await;
+            }
+            no_proposal(&profile, &fake);
+            for messages in [comments(gh, 7), fake.feed()] {
+                let explains = messages.iter().filter(|m| {
+                    m.contains("revert wouldn't help") && m.contains("CI upgraded Rust")
+                });
+                assert_eq!(explains.count(), 1, "{messages:?}");
+            }
+        },
+    );
+}
+
+#[test]
+fn only_the_saved_runs_find_names_the_pull_request_and_the_sign_off_quotes_its_verdict() {
+    with_fake_gh(
+        "only_the_saved_runs_find_names_the_pull_request_and_the_sign_off_quotes_its_verdict",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            fake.live.lock().unwrap().clear();
+            let verdict = "Broke main: #42 - drops empty lines";
+            let states = [("find", done(verdict)), ("fix", done("Broke main: #41"))];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &states, 7, &[]);
+            look_again(&profile, &fake).await;
+            let asked = fake.asked.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            let (_, title, text) = &asked[0];
+            assert!(title.starts_with("Revert #42 "), "{title}");
+            assert!(text.contains(&format!("\"{verdict}\"")), "{text}");
+            assert!(!text.contains("#41"), "{text}");
+        },
+    );
+}
+
+#[test]
+fn no_revert_while_the_fix_is_shipping_or_its_pull_request_is_open_after_the_plan_stops() {
+    with_fake_gh(
+        "no_revert_while_the_fix_is_shipping_or_its_pull_request_is_open_after_the_plan_stops",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            let verdict = "Broke main: #41";
+            fake.finding("run-41", Finding::read(verdict), true);
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+
+            fake.live.lock().unwrap().clear();
+            fake.progress.lock().unwrap().clear();
+            let states = [
+                ("find", done(verdict)),
+                ("ship", StepState::failed(None, "review stopped".into())),
+            ];
+            save_run(&profile, ("run-41", 41), ON_ALICE, &states, 7, &[]);
+            let replacement = other_plan("fix @alice:app issue=acme/app#7 Fix it");
+            fake.live.lock().unwrap().push(replacement);
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+            fake.live.lock().unwrap().clear();
+
+            let receipts = profile.pull_retries_dir();
+            fs::create_dir_all(&receipts).unwrap();
+            let mut receipt = json!({
+                "run": "run-41", "step": "ship", "task": 45,
+                "pull": { "number": 43, "url": "https://github.com/acme/app/pull/43" }
+            });
+            fs::write(receipts.join("45.json"), receipt.to_string()).unwrap();
+            look_again(&profile, &fake).await;
+            assert!(calls(gh).contains(&"GRAPHQL MergedPullRequest".to_owned()));
+            no_proposal(&profile, &fake);
+
+            // A resume may be the one that opened the pull request.
+            let mut resumed = RunRecord::load(&profile.runs_dir(), "run-41").unwrap();
+            resumed.resumes = Some("run-41".into());
+            resumed.id = "run-42".into();
+            resumed.plan = Some(42);
+            resumed.save(&profile.runs_dir()).unwrap();
+            receipt["run"] = json!("run-42");
+            fs::write(receipts.join("45.json"), receipt.to_string()).unwrap();
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+            change_state(gh, |state| state["pulls"] = json!({ "43": FIX }));
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+        },
+    );
+}
+
+#[test]
+fn find_still_running_after_the_limit_waits_without_a_revert_until_its_verdict() {
+    with_fake_gh(
+        "find_still_running_after_the_limit_waits_without_a_revert_until_its_verdict",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, fake) = overdue_fix(home.path(), gh).await;
+            fake.finding("run-41", Finding::Pending, false);
+            fake.finding("run-40", Finding::read("Broke main: #41"), false);
+            look_again(&profile, &fake).await;
+            no_proposal(&profile, &fake);
+            assert!(!audited(&profile).contains(&(FixMainEvent::NoPullToRevert, 7)));
+            fake.finding("run-41", Finding::read("Broke main: #42"), false);
+            look_again(&profile, &fake).await;
+            assert!(fake.asked.lock().unwrap()[0].1.starts_with("Revert #42 "));
+        },
+    );
+}
+
+#[test]
+fn find_ended_without_a_verdict_so_issue_feed_and_audit_leave_the_revert_to_the_owner_once() {
+    with_fake_gh(
+        "find_ended_without_a_verdict_so_issue_feed_and_audit_leave_the_revert_to_the_owner_once",
+        async |gh| {
+            for find in [
+                done("I tested #41 but couldn't isolate the failure."),
+                StepState::failed(None, "Broke main: #41".into()),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let (profile, fake) = overdue_fix(home.path(), gh).await;
+                if let StepState::Done { output, .. } = &find {
+                    // The rest of the plan needn't have ended to tell the owner.
+                    fake.finding("run-41", Finding::read(output), false);
+                    look_again(&profile, &fake).await;
+                    assert!(audited(&profile).contains(&(FixMainEvent::NoPullToRevert, 7)));
+                    fake.progress.lock().unwrap().clear();
+                }
+                fake.live.lock().unwrap().clear();
+                let states = [("find", find), ("fix", done("Broke main: #41"))];
+                save_run(&profile, ("run-41", 41), ON_ALICE, &states, 7, &[]);
+                for _ in 0..2 {
+                    look_again(&profile, &fake).await;
+                }
+                no_proposal(&profile, &fake);
+                let audit: Vec<String> = AuditLog::read_records(&profile.audit_path(), 100)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|record| match record {
+                        AuditRecord::FixMain(fix) if fix.issue == 7 => Some(fix.describe()),
+                        _ => None,
+                    })
+                    .collect();
+                let decision = "found no pull request to revert, so the owner decides";
+                for messages in [comments(gh, 7), fake.feed(), audit] {
+                    let said = messages.iter().filter(|m| m.contains(decision));
+                    assert_eq!(said.count(), 1, "{messages:?}");
+                }
+            }
+        },
+    );
+}
+
 /// No fix of the real break merged within the limit (1 minute here): the boss proposes
 /// reverting #42, which plan 41 found broke main, comments so on the issue and asks the owner
 /// first, though Fix main first is on. While the owner hasn't answered, nothing is reverted and
@@ -2434,10 +2693,11 @@ fn a_revert_asks_the_owner_first() {
         let fake = FakeBoss::default();
         fix_main::look(&profile, &fake).await.unwrap();
         fix_main::look(&profile, &fake).await.unwrap();
-        fake.results.lock().unwrap().push((
-            41,
-            "Tested #41 and #42: #42 drops the empty lines.\n`Broke main: #42`".into(),
-        ));
+        fake.finding(
+            "run-41",
+            Finding::read("Tested #41 and #42: #42 drops the empty lines.\n`Broke main: #42`"),
+            false,
+        );
         fix_main::look(&profile, &fake).await.unwrap();
         assert!(fake.asked.lock().unwrap().is_empty(), "within the limit");
 
@@ -2459,7 +2719,7 @@ fn a_revert_asks_the_owner_first() {
             "Revert #42 of acme/app? Main is failing (acme/app#7)"
         );
         assert!(
-            text.contains("Pull request #42 broke main (its plan found it broke main)."),
+            text.contains("Plan 41's find step said: \"Broke main: #42\""),
             "{text}"
         );
         assert!(
@@ -2540,8 +2800,7 @@ fn an_approved_revert_doesnt_start_once_its_issue_closed_or_lost_p0_while_it_was
                 let fake = FakeBoss::default();
                 fix_main::look(&profile, &fake).await.unwrap();
                 assert_eq!(fake.started().len(), 1);
-                let found = (41, "`Broke main: #42`".into());
-                fake.results.lock().unwrap().push(found);
+                fake.finding("run-41", Finding::read("`Broke main: #42`"), false);
                 let mut kept = State::load(&profile).unwrap();
                 let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
                 let taken = issues.get_mut(&7).unwrap();
