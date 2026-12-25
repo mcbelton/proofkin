@@ -6595,6 +6595,360 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+#[tokio::test]
+async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    boss.agent
+        .allow(pause_trust("away", &SecretKey::generate(), false));
+    let body = |plan: &str| json!({ "name": "nightly", "when": "every 1h", "plan": plan });
+    let unknown = "note @no-such-peer:proofkin Read README.md";
+    let error = boss.check(unknown).await;
+    let check = boss
+        .send(
+            "POST",
+            "/api/schedule-check",
+            json!({"text": unknown, "shown_names": true}),
+        )
+        .await;
+    assert_eq!(check.status, 200, "{}", check.body);
+    let refused = boss.send("POST", "/api/schedules", body(unknown)).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(check.json()["error"], refused.json()["error"]);
+    assert_eq!(
+        refused.json()["error"],
+        "step note: no-such-peer is not connected"
+    );
+    assert_eq!(refused.json()["problems"][0], error[0]);
+    let fallback = body("note @no-such-peer or #any Read README.md");
+    let refused = boss.send("POST", "/api/schedules", fallback).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.body.contains("no-such-peer is not connected"));
+
+    let good = "note @worker Read README.md";
+    let added = boss.send("POST", "/api/schedules", body(good)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.json()["warnings"], json!([]));
+    assert_eq!(added.json()["schedules"][0]["plan"], good);
+
+    let path = "/api/schedules/nightly";
+    for bad in [
+        unknown,
+        "note @worker:missing Read README.md",
+        "note @worker:data verify=missing Read README.md",
+        "note @away skill=missing Read README.md",
+    ] {
+        let checked = boss.check(bad).await;
+        let error = checked.iter().find(|p| p["error"] == true).unwrap();
+        let edit = json!({ "plan": bad, "when": "every 2h" });
+        let refused = boss.send("PUT", path, edit).await;
+        assert_eq!(refused.status, 400, "{bad}: {}", refused.body);
+        assert!(
+            refused.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains(error["message"].as_str().unwrap()),
+            "{}",
+            refused.body
+        );
+    }
+    let saved = boss.call("GET", "/api/schedules").await.json();
+    assert_eq!(saved["schedules"][0]["plan"], good);
+    assert_eq!(saved["schedules"][0]["when"], "every 1h");
+    let preview = boss
+        .send(
+            "POST",
+            "/api/schedule-preview",
+            json!({"when": "daily 09:00"}),
+        )
+        .await
+        .json();
+    let zone = &preview["time_zone"];
+    assert_eq!(zone["name"], json!(proofkin::schedule::local_zone_name()));
+    assert_eq!(
+        zone["offset_seconds"],
+        chrono::Local::now().offset().local_minus_utc()
+    );
+    for answer in [&saved, &added.json()] {
+        assert_eq!(answer["time_zone"]["name"], zone["name"]);
+        assert_eq!(
+            answer["time_zone"]["offset_seconds"],
+            zone["offset_seconds"]
+        );
+    }
+    for at in preview["next"].as_array().unwrap() {
+        let unix = at.as_i64().unwrap();
+        let offset = zone["offsets"][unix.to_string()]
+            .as_i64()
+            .unwrap_or_else(|| zone["offset_seconds"].as_i64().unwrap());
+        assert_eq!((unix + offset).rem_euclid(86400), 9 * 3600);
+    }
+
+    let offline = "note @away pin=strict Read README.md";
+    assert!(boss.check(offline).await.iter().any(|p| p["error"] == true));
+    for edit in [json!({ "plan": offline }), json!({ "when": "every 2h" })] {
+        let saved = boss.send("PUT", path, edit).await;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        assert_eq!(saved.json()["schedules"][0]["plan"], offline);
+        assert_eq!(
+            saved.json()["warnings"],
+            json!(["step note: away isn't connected now: each run waits up to an hour for it."])
+        );
+        assert_eq!(saved.json()["problems"][0]["error"], false);
+    }
+    let added = boss
+        .send(
+            "POST",
+            "/api/schedules",
+            json!({"name": "weekly", "when": "every 7d", "plan": "note @away Read README.md"}),
+        )
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert!(
+        added
+            .body
+            .contains("away isn't connected now: each run waits up to an hour for it.")
+    );
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_and_save_keep_an_hourly_schedules_slots_after_a_skip() {
+    use proofkin::schedule::{ScheduleStore, SkippedRun};
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    let boss = rig.boss_with_profile(profile.clone()).await;
+    let add = json!({"name":"hourly", "when":"every 60m", "plan":"note @worker Read README.md"});
+    let added = boss.send("POST", "/api/schedules", add).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let skipped = chrono::Local::now().timestamp() - 1800;
+    ScheduleStore::update(&profile.schedules_path(), |store| {
+        let s = store.get_mut("hourly").unwrap();
+        s.created_unix = skipped - 7200;
+        s.last_run_unix = Some(skipped - 3600);
+        s.anchor_unix = Some(skipped);
+        s.last_skip = Some(SkippedRun {
+            due_unix: skipped,
+            reason: "the run before was still going".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+    let preview = boss
+        .send(
+            "POST",
+            "/api/schedule-preview",
+            json!({"editing": "hourly", "when": "every 1h"}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        preview["next"],
+        json!([skipped + 3600, skipped + 7200, skipped + 10800])
+    );
+    let edit = json!({"when":"every 1h", "plan":"note @worker Read the first heading"});
+    let saved = boss.send("PUT", "/api/schedules/hourly", edit).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let row = &saved["schedules"][0];
+    assert_eq!(row["next_runs"], preview["next"]);
+    assert_eq!(row["last_skip"]["due_unix"], skipped);
+    assert_eq!(row["plan"], "note @worker Read the first heading");
+
+    // A shell can override TZ without changing the running agent's zone.
+    let zone = &saved["time_zone"];
+    let other = if zone["offset_seconds"] == 0 {
+        "Asia/Tokyo"
+    } else {
+        "UTC"
+    };
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["schedule", "list", "--profile", "boss"])
+        .env("PROOFKIN_HOME", rig.home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("TZ", other)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = String::from_utf8(out.stdout).unwrap();
+    let name = zone["name"].as_str().unwrap_or("local");
+    assert!(
+        list.contains(&format!("Agent time: {name} (now UTC")),
+        "{list}"
+    );
+    let local = |unix| {
+        chrono::DateTime::from_timestamp(unix, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%a %Y-%m-%d %H:%M UTC%:z")
+            .to_string()
+    };
+    assert!(
+        list.contains(&format!("next: {}", local(skipped + 3600))),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "Skipped {}: the run before was still going",
+            local(skipped)
+        )),
+        "{list}"
+    );
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders() {
+    use proofkin::schedule::ScheduleStore;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &rig.worker_key, false));
+            Ok(())
+        })
+        .unwrap();
+    let saved = || ScheduleStore::load(&profile.schedules_path()).unwrap();
+    let add = async |text: &str, success: bool| {
+        let file = rig.home.path().join("nightly.plan");
+        std::fs::write(&file, text).unwrap();
+        let other = if chrono::Local::now().offset().local_minus_utc() == 0 {
+            "Asia/Tokyo"
+        } else {
+            "UTC"
+        };
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", rig.home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .env("TZ", other)
+            .args([
+                "schedule",
+                "add",
+                "nightly",
+                "--profile",
+                "boss",
+                "--when",
+                "every 1h",
+                "--plan",
+            ])
+            .arg(file)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), success, "{text}: {stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let unknown = "note @no-such-peer Read README.md";
+    let (_, refused) = add(unknown, false).await;
+    assert!(
+        refused.contains("step note: no-such-peer is not connected"),
+        "{refused}"
+    );
+    assert!(saved().schedules.is_empty());
+    let offline = "note @worker pin=strict Read README.md";
+    let (_, warning) = add(offline, true).await;
+    assert!(
+        warning.contains("worker isn't connected now: each run waits up to an hour for it."),
+        "{warning}"
+    );
+    assert_eq!(saved().get("nightly").unwrap().plan, offline);
+
+    let boss = rig.boss_with_profile(profile.clone()).await;
+    let (_, live) = add(unknown, false).await;
+    assert!(
+        live.contains("step note: no-such-peer is not connected"),
+        "{live}"
+    );
+    let (_, refused) = add("note @worker:missing Read README.md", false).await;
+    assert!(
+        refused.contains("worker shares no folder 'missing'"),
+        "{refused}"
+    );
+    assert_eq!(saved().get("nightly").unwrap().plan, offline);
+    let good = "note @worker:data Read README.md";
+    let (stdout, stderr) = add(good, true).await;
+    assert!(!stderr.contains("isn't connected"), "{stderr}");
+    assert_eq!(saved().get("nightly").unwrap().plan, good);
+    let next = saved().get("nightly").unwrap().next_run().unwrap();
+    assert!(
+        stdout.contains(&next.format("%a %Y-%m-%d %H:%M UTC%:z").to_string()),
+        "{stdout}"
+    );
+    boss.agent.shutdown().await;
+}
+
+/// An agent of an older release has no schedule check: `schedule add` checks against the saved
+/// profile instead, and the schedule counts from after the check, not before.
+#[tokio::test]
+async fn schedule_add_checks_the_saved_profile_when_the_running_agent_is_older() {
+    use std::sync::atomic::AtomicI64;
+
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use proofkin::schedule::ScheduleStore;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &rig.worker_key, false));
+            Ok(())
+        })
+        .unwrap();
+    let answered = Arc::new(AtomicI64::new(0));
+    let at = answered.clone();
+    let check = move || async move {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        at.store(Utc::now().timestamp(), Ordering::SeqCst);
+        StatusCode::NOT_FOUND
+    };
+    let app = axum::Router::new()
+        .route("/api/state", get(|| async { "{}" }))
+        .route("/api/schedule-check", post(check));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!(
+        "http://{}/#t={}",
+        listener.local_addr().unwrap(),
+        "a".repeat(32)
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::fs::write(profile.ui_link_path(), link).unwrap();
+
+    let file = rig.home.path().join("nightly.plan");
+    std::fs::write(&file, "note @worker pin=strict Read README.md").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .env("PROOFKIN_HOME", rig.home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .args(["schedule", "add", "nightly", "--profile", "boss"])
+        .args(["--when", "every 1h", "--plan"])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("worker isn't connected now: each run waits up to an hour for it."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("in this shell's time zone"), "{stdout}");
+    let answered = answered.load(Ordering::SeqCst);
+    assert!(answered > 0, "the running agent was asked first");
+    let saved = ScheduleStore::load(&profile.schedules_path()).unwrap();
+    assert!(saved.get("nightly").unwrap().created_unix >= answered);
+}
+
 /// A scheduled plan run that goes on after its boss restarts stays its schedule's: Tasks and
 /// Schedules show the same run going on, Run now says it is already running, and a tick that
 /// finds the schedule due again starts nothing (its worker runs the step once, and the plan and
@@ -6836,7 +7190,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(again.status, 400, "{}", again.body);
     assert!(again.body.contains("already running"), "{}", again.body);
 
-    // A tick finds both schedules due: it tries the probe, and leaves the running one be.
+    // A tick finds both schedules due: it tries the probe and skips the held slots.
     let (p, t) = (port, token.clone());
     let probe = tokio::time::timeout(wait(), async {
         loop {
@@ -6860,6 +7214,12 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(nightly["running"], true, "{nightly}");
     assert_eq!(nightly["last_result"], "running", "{nightly}");
     assert_eq!(nightly["last_run_unix"], last_run_unix, "not started again");
+    let skipped = nightly["last_skip"].clone();
+    assert_eq!(skipped["reason"], "the run before was still going");
+    assert_eq!(
+        skipped["due_unix"],
+        nightly["next_unix"].as_i64().unwrap() - 3600
+    );
     let now = call(port, token.clone(), "GET", "/api/state".into())
         .await
         .json();
@@ -6897,6 +7257,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert!(verdict.contains("1/1 steps done"), "{nightly}");
     assert_eq!(nightly["last_run_id"], run_id.as_str(), "{nightly}");
     assert_eq!(nightly["last_run_unix"], last_run_unix);
+    assert_eq!(nightly["last_skip"], skipped, "the verdict keeps the skip");
     let detail = call(port, token.clone(), "GET", format!("/api/runs/{run_id}")).await;
     assert_eq!(detail.status, 200, "{}", detail.body);
     assert_eq!(detail.json()["verdict"], verdict);
@@ -7283,6 +7644,10 @@ impl PauseRig {
     /// Starts the boss (again), connected to the worker.
     async fn boss(&self) -> PauseBoss {
         let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        self.boss_with_profile(profile).await
+    }
+
+    async fn boss_with_profile(&self, profile: Profile) -> PauseBoss {
         let mut config = AgentConfig::new("boss", self.boss_key.clone());
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -9745,13 +10110,15 @@ async fn combined_plan_settings_match_each_read_and_revalidate_after_a_flag_chan
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     let mut tag = etag_in(&head);
     let mut settings: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(settings.as_object().unwrap().len(), 14);
+    assert_eq!(settings.as_object().unwrap().len(), 15);
+    assert_eq!(settings["install-ci-rust"]["enabled"], false);
     for key in [
         "auto-limits",
         "delegate-knowledge",
         "fix-main-first",
         "keep-awake",
         "work-off",
+        "install-ci-rust",
         "upgrade-peers",
         "install-releases",
         "cancel-ci-on-conflict",
@@ -10377,6 +10744,16 @@ fn plan_editor_case(file: &str, section: &str) {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+#[test]
+fn schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run() {
+    plan_editor_case("tests/schedules.test.cjs", "times");
+}
+
+#[test]
+fn the_schedule_dialog_keeps_refused_edits_and_shows_warnings_on_save() {
+    plan_editor_case("tests/schedules.test.cjs", "check");
 }
 
 #[test]
@@ -18142,6 +18519,372 @@ async fn open_sign_out_and_file_removal_revoke_live_ui_sessions() {
 }
 
 #[tokio::test]
+async fn backlog_routes_keep_repository_settings_and_report_github_blockers_to_the_cli() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog";
+    let set = |body| call("PUT", path, body);
+    let status = || call("GET", path, Value::Null);
+    let first = set(json!({"enabled": true})).await.json();
+    assert_eq!(first["settings"]["set_size"], 5);
+    assert_eq!(first["settings"]["gap_secs"], 60);
+    assert_eq!(first["settings"]["wait_for_release"], false);
+    assert_eq!(first["settings"]["grace_secs"], 2700);
+    assert_eq!(first["settings"]["auto_draft"], true);
+    for bad in [
+        json!({"set_size": 0}),
+        json!({"set_size": 11}),
+        json!({"next": [0]}),
+        json!({"order": "unknown"}),
+    ] {
+        let refused = set(bad).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.json()["error"].is_string());
+    }
+    let changed = set(json!({
+        "order": "manual", "manual": [7, 8], "next": [8], "set_size": 1,
+        "gap_secs": 15, "grace_secs": 0, "wait_for_release": true, "auto_draft": false
+    }))
+    .await
+    .json();
+    assert_eq!(changed["settings"]["enabled"], true);
+    let other = call("GET", "/api/tracker/backlog?repo=acme%2Fother", Value::Null)
+        .await
+        .json();
+    assert_eq!(other["settings"]["enabled"], false);
+    let waiting = status().await.json();
+    assert_eq!(waiting["current"], json!([]));
+    assert_eq!(waiting["waiting"][0]["number"], 8);
+    assert_eq!(waiting["waiting"][0]["reason"], "person");
+    assert_eq!(waiting["waiting"][0]["until_unix"], Value::Null);
+    assert_eq!(waiting["waiting"][1]["reason"], "set");
+    assert_eq!(set(json!({"paused": true})).await.status, 200);
+    assert_eq!(status().await.json()["waiting"][0]["reason"], "paused");
+    let resumed = set(json!({"paused": false, "auto_draft": true, "grace_secs": 2700}))
+        .await
+        .json();
+    assert_eq!(resumed["settings"]["next"], json!([8]));
+    let block = |blocked: bool| {
+        call(
+            "PUT",
+            "/api/tracker/backlog/8/blocked-by",
+            json!({
+                "blocker": {"repo": "acme/lib", "number": 8}, "blocked": blocked,
+            }),
+        )
+    };
+    assert_eq!(block(true).await.status, 200);
+    let blocked = status().await.json();
+    assert_eq!(blocked["waiting"][0]["reason"], "blocked_by");
+    assert_eq!(blocked["waiting"][0]["issues"][0]["repo"], "acme/lib");
+    assert_eq!(blocked["waiting"][1]["number"], 7);
+    assert_eq!(blocked["waiting"][1]["reason"], "person");
+    let cli = fixture.tracker(&["backlog", "status"]).await;
+    assert!(
+        cli.contains("blocked by acme/lib#8") && cli.contains("waiting for a plan until"),
+        "{cli}"
+    );
+    assert_eq!(block(false).await.status, 200);
+    let free = status().await.json();
+    assert_eq!(free["waiting"][0]["number"], 8);
+    assert_eq!(free["waiting"][0]["reason"], "person");
+    assert_eq!(set(json!({"enabled": false})).await.status, 200);
+    assert_eq!(status().await.json()["waiting"][0]["reason"], "off");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_plan_routes_check_edits_and_only_approve_the_reviewed_text() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog/7/plan?repo=acme%2Fbacklog";
+    let approve = |text: &str| {
+        call(
+            "POST",
+            "/api/tracker/backlog/7/plan/approve?repo=acme%2Fbacklog",
+            json!({"text": text}),
+        )
+    };
+    let save = |text: &str| call("PUT", path, json!({"text": text}));
+    assert_eq!(
+        call("GET", path, Value::Null).await.json()["plan"],
+        Value::Null
+    );
+    let valid = "track: off\r\nretro: off\r\nreview approve @me Read the brief  \r\n";
+    let unverified = "claim: C-1 x\nreview approve @me Read the brief";
+    let bad = call(
+        "PUT",
+        path,
+        json!({"text": unverified, "approved": true, "check": []}),
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    let saved = save(unverified).await.json();
+    assert_eq!(saved["plan"]["approved"], false);
+    assert!(
+        saved["plan"]["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unproven-claim")
+    );
+    let refused = approve(unverified).await;
+    assert_eq!(refused.status, 400);
+    assert!(
+        refused.body.contains("will end unverified"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(save(valid).await.json()["plan"]["text"], valid);
+    let approved = approve(valid).await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.json()["plan"]["approved"], true);
+    fixture
+        .tracker(&["backlog", "on", "--repo", "acme/backlog"])
+        .await;
+    let going = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(plan) =
+                proofkin::ui::plans_going(&fixture.profile.runs_in_progress_dir()).pop()
+            {
+                return plan;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the backlog started the local approval step");
+    assert_eq!(going.text, valid);
+    let status = call(
+        "GET",
+        "/api/tracker/backlog?repo=acme%2Fbacklog",
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(status["current"], json!([7]));
+    let edit = "review approve @me Read the revised brief";
+    std::fs::write(fixture.home.path().join("edit.plan"), edit).unwrap();
+    fixture
+        .tracker(&[
+            "backlog",
+            "plan",
+            "7",
+            "edit.plan",
+            "--repo",
+            "acme/backlog",
+        ])
+        .await;
+    let kept = call("GET", path, Value::Null).await.json();
+    assert_eq!(kept["plan"]["approved"], false);
+    assert_eq!(kept["plan"]["text"], edit);
+    let stale = approve(valid).await;
+    assert_eq!(stale.status, 400);
+    assert!(stale.body.contains("plan changed"));
+    let broken = "not a valid step";
+    let checked = save(broken).await.json();
+    assert_eq!(checked["plan"]["check"][0]["error"], true);
+    assert_eq!(approve(broken).await.status, 400);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_plans_are_saved_and_approved_by_a_peers_real_name_when_shown_by_another() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let peer = signoff_peer("devbox-office2", iroh::SecretKey::generate().public());
+    proofkin::trust::TrustStore::update(&fixture.profile.trust_path(), |trust| {
+        trust.allow(peer);
+        Ok(())
+    })
+    .unwrap();
+    let allowed = ["devbox-office2".to_owned()];
+    fixture
+        .profile
+        .set_peer_name("devbox-office2", "Office 2", &allowed)
+        .unwrap();
+    let shown = "review @Office 2 Read the brief";
+    let real = "review @devbox-office2 Read the brief";
+    std::fs::write(fixture.home.path().join("shown.plan"), shown).unwrap();
+    fixture
+        .tracker(&["backlog", "plan", "7", "shown.plan"])
+        .await;
+    fixture
+        .tracker(&["backlog", "approve", "7", "shown.plan"])
+        .await;
+    let printed = fixture.tracker(&["backlog", "plan", "7"]).await;
+    assert!(
+        printed.contains(real) && printed.contains("Approved"),
+        "{printed}"
+    );
+
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let path = "/api/tracker/backlog/8/plan";
+    let saved = call("PUT", path, json!({"text": shown})).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json()["plan"]["text"], real);
+    let approve = "/api/tracker/backlog/8/plan/approve";
+    for text in [shown, real] {
+        let approved = call("POST", approve, json!({"text": text})).await;
+        assert_eq!(approved.status, 200, "{}", approved.body);
+        assert_eq!(approved.json()["plan"]["text"], real);
+    }
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_status_leaves_out_plans_that_run_for_another_hosts_repository_of_that_name() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let text = "tracker: git.example.org/acme/backlog\ntrack: acme/backlog#7\n\
+                review approve @me Read it";
+    let started = call("POST", "/api/plans", json!({"text": text})).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let going = || !proofkin::ui::plans_going(&fixture.profile.runs_in_progress_dir()).is_empty();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !going() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the plan runs until its sign-off");
+    let status = call("GET", "/api/tracker/backlog", Value::Null)
+        .await
+        .json();
+    assert!(going(), "the plan still runs");
+    let waiting = status["waiting"].as_array().unwrap();
+    assert!(waiting.iter().any(|item| item["number"] == 7), "{status}");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn backlog_cli_controls_and_checks_plans_without_a_running_ui_and_reports_empty_status() {
+    let fixture = TrackerFixture::new();
+    fixture.tracker(&["link", "acme/backlog"]).await;
+    let empty = fixture
+        .tracker(&["backlog", "status", "--repo", "acme/empty"])
+        .await;
+    assert!(
+        empty.lines().any(|s| s == "No backlog items to show."),
+        "{empty}"
+    );
+    let bad = fixture
+        .command(&[
+            "tracker",
+            "backlog",
+            "on",
+            "--set-size",
+            "11",
+            "--profile",
+            "boss",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("between 1 and 10"));
+    fixture
+        .tracker(&[
+            "backlog",
+            "on",
+            "--order",
+            "manual",
+            "--manual",
+            "8,7",
+            "--next",
+            "7",
+            "--set-size",
+            "10",
+            "--gap-secs",
+            "20",
+            "--grace-secs",
+            "0",
+            "--wait-for-release",
+            "on",
+            "--auto-draft",
+            "off",
+        ])
+        .await;
+    fixture.tracker(&["backlog", "pause"]).await;
+    let paused = fixture.tracker(&["backlog", "status"]).await;
+    assert!(paused.contains("issue 7: paused"), "{paused}");
+    fixture.tracker(&["backlog", "resume"]).await;
+    fixture.tracker(&["backlog", "blocked-by", "7", "#8"]).await;
+    let blocked = fixture.tracker(&["backlog", "status"]).await;
+    for expected in [
+        "blocked by #8",
+        "automatic drafting off",
+        "set size 10",
+        "gap 20s",
+        "wait for release on",
+        "grace 0s",
+        "Hand order: #8, #7",
+        "Next list: #7",
+    ] {
+        assert!(blocked.contains(expected), "{blocked}");
+    }
+    fixture
+        .tracker(&["backlog", "blocked-by", "7", "8", "--remove"])
+        .await;
+    let file = fixture.home.path().join("ready.plan");
+    let text = "track: #7\nreview approve @me Accept the brief";
+    std::fs::write(&file, text).unwrap();
+    fixture
+        .tracker(&["backlog", "plan", "7", "ready.plan"])
+        .await;
+    fixture
+        .tracker(&["backlog", "approve", "7", "ready.plan"])
+        .await;
+    let shown = fixture.tracker(&["backlog", "plan", "7"]).await;
+    assert!(
+        shown.contains(text) && shown.contains("Approved"),
+        "{shown}"
+    );
+    let ready = fixture.tracker(&["backlog", "status"]).await;
+    assert!(ready.contains("Next: start #7"), "{ready}");
+    std::fs::write(file, "claim: C-1 x\nreview approve @me Accept the brief").unwrap();
+    let edited = fixture
+        .tracker(&["backlog", "plan", "7", "ready.plan"])
+        .await;
+    assert!(
+        edited.contains("Not approved") && edited.contains("will end unverified"),
+        "{edited}"
+    );
+    let refused = fixture
+        .command(&[
+            "tracker",
+            "backlog",
+            "approve",
+            "7",
+            "ready.plan",
+            "--profile",
+            "boss",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("will end unverified"));
+    fixture.tracker(&["backlog", "off"]).await;
+    let off = fixture.tracker(&["backlog", "status"]).await;
+    assert!(off.contains("issue 7: backlog off"), "{off}");
+}
+
+#[tokio::test]
 async fn tasks_tracker_cli_links_reports_and_unlinks_its_own_repository() {
     let fixture = TrackerFixture::new();
     fixture.tracker(&["link", "acme/app"]).await;
@@ -22237,6 +22980,20 @@ fn board_items_cases(section: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn board_backlog_controls_show_waits_change_blockers_and_approve_checked_plans() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_backlog.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the Board backlog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Board items shows each item on one line on a fake board, with its open sub-issues in
 /// nested lists three levels down (a closed one only above an open one, and "N closed
 /// sub-issues hidden"), each a link (reached by Tab in tree order) with its board status and
@@ -26250,6 +27007,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         passed: true,
         fails_without_change: false,
         timed_out_to_ci: false,
+        toolchain: None,
         millis: 12_000,
         output: String::new(),
         cost: None,
@@ -29626,7 +30384,7 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 /// answer is coming in comes back running), and goes on in it; New conversation starts another,
 /// the last kept in the list. Rename in place,
 /// pin, archive and restore (an archived one opens read only), delete with an undo, and a
-/// search over titles and messages, archived ones too. The line under the box says what a
+/// search over titles and messages, archived ones too. Composer help says what a
 /// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
 /// answer along (#2061). Each answer's Context chip lists its receipt, each memory item by its
 /// words and each turn by its question, linked to the turn and never by id (#3687), and each
@@ -46065,6 +46823,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "ui/app/55-github.js",
             "$(\"#pr-proof\").disabled = true;",
             "a checkbox, until the commit's record is checked",
+        ),
+        (
+            "ui/app/61-backlog.js",
+            "for (const field of fields) field.disabled = true;",
+            "backlog settings inputs and select, or the repository input, while a change saves",
         ),
         (
             "ui/docs-reader.js",

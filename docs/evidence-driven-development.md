@@ -467,6 +467,20 @@ review @alice:app verify=test Check the change:
   number of attempts, the commit, and hashes of the prompt and output. The worker **signs**
   it with its identity key. The boss accepts it only if it is signed by the peer the task
   was sent to, for exactly the output received. Results show `Signed ✓` in the web UI.
+- For a Rust folder, each check's result includes the versions reported by
+  `rustc -V` and `cargo-clippy -V` in that checkout, with the toolchain the check's command
+  picks, shown next to the result on the card. A
+  missing version means that tool didn't report one, that Proofkin can't tell which
+  toolchain the command picks, or that the checkout's toolchain file gives a `path`, which
+  Proofkin doesn't run. The versions aren't signed, so older releases still verify the
+  record. A CI fix records the Rust release found
+  in the failed job's log separately, compares it with the worker's, says so in its progress
+  and prompt, and installs and runs CI's toolchain only where the worker's owner turned that
+  on, off by default; otherwise it leaves that check to CI and never claims it passed
+  ([CI's Rust toolchain](ci-fix-logs.md#cis-rust-toolchain-3935)). The boss keeps the last
+  release it saw for each repository in `ci-rustc.json` and compares workers' folder versions
+  with it and with numeric `rust-toolchain.toml` pins; the Peers list and `proofkin doctor`
+  warn on a worker that is behind.
 - Every result **names the model** that did the work, as its provider says (Copilot: the
   models the session's usage events name; Claude: the Agent SDK's init message; Codex: the
   thread's model, else `model` at the top of the profile's own `config.toml`). The web UI

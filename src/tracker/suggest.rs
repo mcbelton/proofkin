@@ -66,7 +66,7 @@ fn item_key(repo: Option<&str>, number: u64) -> String {
 }
 
 impl Item {
-    pub(super) fn ready_to_plan(&self, board: bool) -> bool {
+    pub(crate) fn ready_to_plan(&self, board: bool) -> bool {
         self.kind == "issue"
             && self.open
             && !self.has_open_pull
@@ -655,7 +655,7 @@ mod tests {
                 needs: vec![Need {
                     number: 12,
                     repo: None,
-                    source: "body",
+                    source: "body".into(),
                     title: None,
                     state: Some("open".into()),
                     url: None,

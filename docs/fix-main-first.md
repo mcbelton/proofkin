@@ -139,9 +139,9 @@ other: it is triaged as **Flaky** or **Real**, as before.
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing
 tests* list), the failing commit, the last commit main passed on (that of the newest run of the
 workflow on main that passed), and the pull requests merged between. Its first step, which the
-goal asks to be named `find`, finds which merge broke main by testing the merges in that range,
-and ends its result with the line `Broke main: #N`. Then the plan fixes the break forward, in a
-pull request. It doesn't revert a pull request on its own: a revert is the owner's to decide
+goal asks to be named `find`, tests the merges in that range. It ends its result with the line
+`Broke main: #N` or, if none caused the failure, `No merge broke main` and the reason. Then the
+plan fixes the break forward in a pull request. A revert is the owner's to decide
 (see [The revert](#the-revert)).
 
 ### A job GitHub cancelled
@@ -270,7 +270,8 @@ the plan works in may map to; in a plan with `track: off`, a step's is of the re
 step works in.
 
 If that plan ends without a fix, the boss starts no second one, as after a plan of its own: it
-proposes [the revert](#the-revert), or says what you can do when it can't tell what to revert.
+proposes [the revert](#the-revert) only if the plan's `find` step named a pull request; otherwise
+it says why it proposes none, or what you can do.
 
 ### Right before a plan starts
 
@@ -332,11 +333,21 @@ It ignores issues labeled `flaky` and unrelated urgent work. It also checks the 
 jobs of the latest push to that branch, even when no issue has opened yet. A pull
 request that closes the break's issue can fix it itself.
 
-If every failure is a test listed there, the card and a pull request comment name the
-issue or push run and say the step is waiting for main's fix. It spends no CI round.
+For a failed job that names no test, such as a lint or build check, the agent compares
+the errors with the same job of the same workflow on that push or in a run linked by
+an open issue ([#3852](https://github.com/mcbelton/proofkin/issues/3852)). The whole
+messages must match, in any order. A matching job name or exit code alone doesn't count.
+If the log only says another job failed, as a job that sums up others does, that job must
+fail with the same errors in the same run on main too. A claim left unproven here but not
+on main is the pull request's own failure.
+
+If every failure matches, the card and a pull request comment name the
+issue or push run and say the step is waiting for main's fix. This works even after
+both CI fixes are spent: neither the wait nor the update uses a round.
 Once the matching issues close and no run on the latest push is pending or failing,
 the step takes the newer main and lets CI run again. If only some tests match,
-the model gets the other failures to fix and is told to leave the matching tests to main.
+the model gets the other failures to fix and is told to leave the matching tests to main,
+or the step asks a person if it has no CI fix left.
 This is separate from the merge hold, which starts only after the triage finds a real break.
 
 ## The merge hold
@@ -389,13 +400,29 @@ it) has its leftover step issues closed the same way.
 ## The revert
 
 If no fix merged within a limit after the boss found main really broken (the issue is still
-open), the boss proposes reverting the pull request that broke main: the one the plan's first
-step named (`Broke main: #N`, among the pull requests merged since the last pass), or else the
-only pull request merged since main last passed. Until it knows which, the feed says so once.
-If the issue's plan has ended and the boss still can't tell which, it has nothing to propose: it
-says so once on the issue and in the feed, with the pull requests merged since the last pass and
-what you can do: start a plan that names the issue, close the issue if main is fine, or release a
-single pull request with **Merge anyway**.
+open), the boss goes by the verdict of the plan's `find` step, and by nothing else. It never
+guesses from the pull requests merged since main last passed, even when there is only one.
+
+- **`Broke main: #N`**: the boss proposes reverting #N, the pull request `find` named. The
+  sign-off quotes `find`'s verdict, so you can see what the proposal rests on.
+- **`No merge broke main`** (a toolchain, the CI environment, a date, an external service):
+  the boss proposes no revert, since reverting a pull request wouldn't help. It says so once on
+  the issue and in the feed, with why, in `find`'s words.
+- **`find` is still running**: the boss waits for its verdict and proposes nothing. The feed
+  says so once.
+- **`find` ended with neither line**: the boss proposes no revert. It says once, on the issue,
+  in the feed and in the audit log, that the plan found no pull request to revert, so the
+  decision is yours: start a plan that names the issue, close the issue if main is fine, or
+  release a single pull request with **Merge anyway**.
+
+The boss proposes nothing while a review, approval or shipping step runs, is next in turn or
+waits for the work to be fixed after a review, while the fix's pull request is open (even if the
+plan stopped), or once that fix has merged. If the plan's run stopped and its automatic or
+queued resume is still to come, the boss waits for that too. It also waits while another
+plan works on the issue, or if one that stopped since the boss took the issue left its pull
+request open or merged it. If the issue [joined a plan that merged a fix](#a-plans-merge-and-the-run-after-it)
+and got its own plan before GitHub listed the next run, the boss considers a revert only if
+the issue's workflow fails on a commit that includes the fix.
 
 A revert **always asks the owner first**, even with Fix main first on: the boss comments the
 proposal on the issue, says it in the feed and the audit log, and sends you an approval request

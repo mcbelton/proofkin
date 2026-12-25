@@ -155,6 +155,38 @@ const PLAN_EXAMPLE = "fix @alice:app skill=implement-change verify=test claims=C
 
 let composerBusy = false;
 
+function wireComposerFrame() {
+  const split = $("#composer-split");
+  const reset = () => setLayout({ ...paneLayout, composer: { ...paneLayout.composer, height: null } });
+  split.addEventListener("dblclick", reset);
+  split.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") reset();
+  });
+
+  // Move the switches once, after both Markdown boxes have been wired. Live updates
+  // mustn't detach the focused control or lose a preview's selection.
+  for (const mode of ["chat", "develop"]) {
+    const box = mdPreview.boxOf($(`#${mode}-input`));
+    const bar = box.querySelector(".md-switch-bar");
+    bar.classList.add(`${mode}-markdown`);
+    $("#composer .composer-footer").prepend(bar);
+    $("#chat-help").append(box.querySelector(".md-hint"));
+  }
+  if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
+  for (const input of document.querySelectorAll(".composer-card textarea")) {
+    const resize = () => {
+      if (input.id !== "composer-input" || state.mode !== "plan") sizeChatQuestion(input);
+    };
+    input.addEventListener("input", resize);
+    let width = 0;
+    new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      if (width) resize();
+    }).observe(input);
+  }
+}
+
 /** Wires the message box's mode switch (Chat, Run task, Plan, Develop) as a radio group: the
  * mode chosen, by a click or the arrow keys, is the one checked and the switch's one tab stop.
  * Only the switch's own radios: the box carries its mode in data-mode, for its layout, and its
@@ -199,7 +231,6 @@ function updateComposer() {
   $("#chat-label").hidden = !chatting;
   $("#chat-label").textContent = asking ? "Question" : "Message";
   const chatInput = $("#chat-input");
-  // Its wrapper, with the Write / Preview switch, so the preview never shows outside chat.
   mdPreview.boxOf(chatInput).hidden = !chatting;
   chatInput.readOnly = composerBusy;
   chatInput.placeholder = asking ? "Write a question…"
@@ -233,11 +264,20 @@ function updateComposer() {
   $("#playbook-opts").hidden = !plan;
   // The playbooks and skills a plan's options draw are read as they first show (#3182).
   if (plan && typeof readsShown === "function") readsShown();
-  // The layout follows the mode: in a plan the text box takes the full width.
-  $("#composer").dataset.mode = state.mode;
+  const form = $("#composer");
+  const changedMode = form.dataset.mode !== state.mode;
+  if (changedMode) {
+    form.querySelector(".composer-help-text:popover-open")?.hidePopover();
+    form.dataset.mode = state.mode;
+  }
   if (!plan) $("#plan-problems").hidden = true;
   renderPlanExplain();
-  input.rows = plan ? 6 : 2;
+  if (plan) input.rows = 6;
+  else if (task && (changedMode || !input.value)) {
+    input.rows = 1;
+    if (input.value) sizeChatQuestion(input);
+  }
+  if (developing && !$("#develop-input").value) $("#develop-input").rows = 1;
   // A plan is colored as it is typed; a task prompt is plain text.
   planLayer()?.on(input, plan);
   // So are suggestions after @ and # (who runs a step).
@@ -247,7 +287,7 @@ function updateComposer() {
     ? `Start from a playbook, or write a plan: claim lines, then one step per line, e.g.\nclaim: C-1 The parser handles empty input\n${PLAN_EXAMPLE}`
     : noProviders
       ? "No provider here yet: connect a peer that runs one, or create a digital worker (it runs on your own sign-ins)"
-      : "Describe the task, e.g. “Add unit tests for the parser module”";
+      : "Describe the task…";
   $("#composer-label").textContent = plan ? "Plan" : "Task prompt";
   if (!asking) {
     const send = $("#send-btn");
@@ -260,26 +300,26 @@ function updateComposer() {
     renderChatPicker();
     renderChatRecipients();
     updateChatAudience();
+    if (!chatInput.value && chatInput.rows !== 1) chatInput.rows = 1;
   }
   $("#composer-hint").textContent = plan
     ? "Ctrl+Enter to run · claims are proven only by checks peers run (verify=) or a sign-off (approve) · the run is saved under Evidence runs"
     : "Enter to send · Shift+Enter for a new line";
-  // Only keys: phones leave it out to keep the composer short.
-  $("#composer-hint").classList.toggle("keys-only", !plan);
   syncComposerImages();
   planTrack.sync();
 }
 
 /** The composer's images (#1401), for Run task, Plan, Develop and Chat's Ask an agent, and what
  * else is attached (#1840): made the first time, in place of #composer-images, with its + button
- * beside the text box; null on a page without it. */
+ * in the footer; null on a page without it. */
 function composerImages() {
   if (composerImages.box) return composerImages.box;
   const slot = $("#composer-images");
   if (!slot) return null;
   const box = imageAttacher("composer-images", { attach: true });
   slot.replaceWith(box.node);
-  $("#composer .input-row").prepend(box.plus);
+  $("#composer .composer-footer").prepend(box.plus);
+  $("#chat-help").append(box.node.querySelector(".image-attach-bar"), $("#composer-images-note"));
   for (const id of ["#chat-input", "#develop-input", "#composer-input"]) box.watch($(id));
   box.dropOn($("#composer"));
   box.onSend(() => submitComposer());

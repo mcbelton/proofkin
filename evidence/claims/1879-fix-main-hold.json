@@ -17,10 +17,17 @@
     {
       "id": "FIX-MAIN-REVERT",
       "area": "fix main first",
-      "claim": "Issue #1879: when no fix of a real break merged within the profile's limit (2 hours by default), the boss proposes reverting the pull request its plan found broke main (the plan's `Broke main: #N` line, among the pull requests merged since the last pass, else the only one merged), comments so on the issue and asks the owner first, even with Fix main first on: nothing is reverted before they answer, and they are asked once. Approved, it drafts and starts one urgent plan that reverts that pull request, whose pull request closes the issue; the audit log keeps the proposal, the approval and the revert's plan.",
+      "claim": "Issues #1879 and #3939: after the profile's limit (2 hours by default), the boss waits for find and proposes reverting only the pull request its `Broke main: #N` verdict names, quoting it to the owner. No proposal while the fix is in review or shipping, its pull request is open or another plan works on the issue. A joined report waits for its workflow to fail with the merged fix before proposing a revert. If no merge broke main the issue and feed explain why a revert wouldn't help; if find gave no verdict the issue, feed and audit leave the decision to the owner once. The boss comments on the issue and asks the owner first: nothing is reverted before they answer, and they are asked once. Approved, it drafts and starts one urgent plan that reverts that pull request, whose pull request closes the issue; the audit log keeps the proposal, the approval and the revert's plan.",
       "tests": [
         "fix_main::a_revert_asks_the_owner_first",
-        "lib::fix_main::revert::the_pull_request_to_revert_is_the_one_the_plan_found_among_those_merged"
+        "lib::fix_main::revert::only_an_unambiguous_verdict_line_identifies_a_pull_request_to_revert",
+        "fix_main::find_says_no_merge_broke_main_so_after_the_limit_the_issue_and_feed_explain_why_not_to_revert",
+        "fix_main::only_the_saved_runs_find_names_the_pull_request_and_the_sign_off_quotes_its_verdict",
+        "fix_main::no_revert_while_the_fix_is_shipping_or_its_pull_request_is_open_after_the_plan_stops",
+        "lib::ui::fix_main::a_live_fix_in_review_or_shipping_blocks_a_revert_before_the_pull_request_opens",
+        "fix_main::a_joined_report_gets_no_revert_until_its_workflow_fails_with_the_merged_fix",
+        "fix_main::find_still_running_after_the_limit_waits_without_a_revert_until_its_verdict",
+        "fix_main::find_ended_without_a_verdict_so_issue_feed_and_audit_leave_the_revert_to_the_owner_once"
       ]
     }
   ]

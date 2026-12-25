@@ -415,6 +415,8 @@ async function main() {
     listen('#composer [data-mode="plan"]', "plan mode");
     await doStep("schedules", 1);
     assert.deepEqual(opened, ["plan mode"], "step 1 clicks the composer's own Plan");
+    assert.ok($(".composer-top").contains($("#schedule-open")), "Schedule is in the Plan toolbar");
+    assert.ok(!$("#schedule-open").closest("[popover]"), "the guide needn't open a menu first");
     $("#playbook-opts").hidden = false;
     redraw();
     listen("#schedule-open", "schedule");

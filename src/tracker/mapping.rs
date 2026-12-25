@@ -273,7 +273,7 @@ pub(super) fn tracker_account(profile: &Profile, host: &str, repo: &str) -> Resu
 impl TrackerConfig {
     /// The credentials it acts with (see [`tracker_account`]), its token from gh (`cli`) or the
     /// OS credential store.
-    pub(super) async fn credentials(
+    pub(crate) async fn credentials(
         &self,
         profile: &Profile,
         cli: &Cli,

@@ -99,7 +99,11 @@ impl Intake<'_> {
         if !self.keep_fix(repo, number).await? {
             return Ok(Some(Awaited::Record));
         }
-        Ok(self.run_on_fix(repo, number).await?.map(Awaited::Run))
+        Ok(self
+            .run_on_fix(repo, number)
+            .await?
+            .filter(Run::unfinished)
+            .map(Awaited::Run))
     }
 
     /// Once the plan that issue `number` joined has ended, keeps what it merged in `repo` with
@@ -152,11 +156,11 @@ impl Intake<'_> {
         Ok(true)
     }
 
-    /// The run that issue `number` of `repo` waits for, while it is queued or in progress: the
-    /// one it waited for before, unless that one was cancelled, skipped or deleted; else, of the
+    /// The run that tries the fix, including its result once it ends: the one the issue
+    /// waited for before, unless that one was cancelled, skipped or deleted; else, of the
     /// runs of its workflow that GitHub started after the one it is about, the newest on a commit
     /// that has the fix kept with it. Runs that were cancelled or skipped say nothing.
-    async fn run_on_fix(&self, repo: &str, number: u64) -> Result<Option<Run>> {
+    pub(super) async fn run_on_fix(&self, repo: &str, number: u64) -> Result<Option<Run>> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(None);
         };
@@ -167,13 +171,9 @@ impl Intake<'_> {
         };
         if let Some(awaited) = fix.run
             && let Some(run) = self.gh.run_if_any(repo, awaited).await?
+            && (run.unfinished() || run.passed() || run.failed())
         {
-            if run.unfinished() {
-                return Ok(Some(run));
-            }
-            if run.passed() || run.failed() {
-                return Ok(None);
-            }
+            return Ok(Some(run));
         }
         let failed = self.gh.run(repo, id).await?;
         let runs = self
@@ -204,7 +204,7 @@ impl Intake<'_> {
                 }
             };
             if has_it {
-                return Ok(run.unfinished().then(|| run.clone()));
+                return Ok(Some(run.clone()));
             }
         }
         Ok(None)

@@ -730,20 +730,31 @@ ship after ok pr @alice:shop
   comment links the comments it followed. If the limits change before the push,
   it stops rather than pushing a fix checked under the old limits.
   The step first checks for [known flakes](#known-flakes).
-  **When a test fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643)),
-  the agent leaves it to [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
+  **When CI fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643),
+  [#3852](https://github.com/mcbelton/proofkin/issues/3852)), the agent leaves the shared
+  failures to [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
   For a pull request targeting the default branch, it compares the failed tests in GitHub
   Actions logs with the repository's open failing-main `P0` issues and the failed jobs
-  of the latest push to that branch. If they explain every failure, the card and a
-  comment name the issue or push run, for example, *`agents::shared` fails on main too
+  of the latest push to that branch. For a job that names no test, such as `fmt-clippy`,
+  the same workflow and job must report the same errors on that push or in the run
+  an open issue links to. An exit code alone isn't enough.
+  If main explains every failure, the card and a comment name the issue or push run,
+  for example, *`agents::shared` fails on main too
   (#3604): waiting for main's fix*. It runs no model, pushes nothing and spends no CI fix.
   Once the matching issues close and the latest push has no pending or failing runs,
   if those same checks still fail on the same attempts, it checks and pushes just the
-  merge of the newer main as below, then waits for CI on that head. It does so even if
-  review rounds used up their budget meanwhile. If other checks fail by then, the step
-  can still use its CI fixes.
-  With other failures, the model is told which tests to leave to main and to fix only the
-  others. The round's `failing-tests` check leaves out main's tests too.
+  merge of the newer main as below, then waits for CI on that head. Neither the wait nor
+  the update uses a round, even if the step has already spent both CI fixes or all its
+  review rounds. With no CI fix left, the step remembers the comparison until the failed
+  checks or their attempts change. After a restart, a head whose own CI fix failed counts as
+  already compared, since that fix did it. If any failure is its own or it can't read a failed
+  check's log yet, it asks a person instead of waiting for the log, and tries the log again
+  on its next few looks. While a run on main's latest push goes on, main may yet fail the
+  same way, so it asks a person but compares again when main's CI changes. If GitHub's
+  connection fails during the comparison, the step waits for GitHub and tries again; on an
+  error that waiting doesn't fix, such as lost access, it asks a person.
+  With a CI fix left, the model is told what to leave to main and to fix only the other
+  failures. The round's `failing-tests` check leaves out main's tests too.
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
@@ -818,8 +829,9 @@ ship after ok pr @alice:shop
   and check, for example, "waiting for a person to fix CI on `abc1234`: `test`
   (review rounds 0 of 3, CI fixes 1 of 2)". Push a fix or use **Address review comments**
   for open threads.
-  Once both budgets are spent and no automatic fix remains for the failed head, the
-  card says, for example, "waiting for a person: its rounds are used up (review rounds
+  Once both budgets are spent, if the head has no automatic fix left and main doesn't
+  explain every failure, the card says, for example,
+  "waiting for a person: its rounds are used up (review rounds
   3 of 3, CI fixes 2 of 2) and `test` failed on `abc1234`; Try another round starts one
   more CI fix".
   **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head
@@ -938,6 +950,15 @@ ship after ok pr @alice:shop
   test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
   names and relative file paths are taken from the log, at most 30 of each. This needs
   `full` access in the folder.
+- **When CI uses a different Rust release** (#3935), the round shows both versions in
+  its progress, prompt and report, and explains the difference if the step needs you.
+  For example, the worker's older Clippy may not know the lint that failed `fmt-clippy`.
+  By default the round leaves that check to CI, not marked as passed. The worker's owner
+  can allow `proofkin machine install-ci-rust on --profile P`: the round then runs
+  `rustup toolchain install 1.101.0 --component clippy` for a Clippy job that reported
+  rustc 1.101.0 (with `--component rustfmt` too when the check runs `cargo fmt`) and runs the
+  folder's check as `cargo +1.101.0 clippy` with its usual flags. If installation fails,
+  CI verifies the check instead. Use `off` to revoke permission.
 - **CI fixes that CI checks faster** (issue #1188): when the pull request's CI ran the
   failed check in less time than this worker usually takes for the folder's check named
   like it (its recorded times in `check-slots/durations.json`; the median of its last

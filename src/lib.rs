@@ -15,6 +15,7 @@ pub mod auth;
 pub mod authorship;
 pub mod awake;
 pub mod azure_repos;
+pub mod backlog;
 pub mod boundary;
 pub mod capacity;
 mod cargo_deps;
@@ -129,6 +130,7 @@ pub mod telemetry;
 #[doc(hidden)]
 pub mod test_peers;
 pub mod tool_progress;
+pub mod toolchain;
 pub mod tracker;
 pub mod trust;
 pub mod ui;

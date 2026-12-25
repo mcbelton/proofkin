@@ -20,7 +20,7 @@ use tokio::time::Instant;
 pub type Connect = Arc<dyn Fn() -> BoxFuture<'static, Result<Option<Tracker>>> + Send + Sync>;
 
 /// The most pages of items one read takes.
-const MAX_PAGES: usize = 50;
+pub(super) const MAX_PAGES: usize = 50;
 /// The most items whose sub-issue trees a refresh reads again because an issue in them
 /// changed.
 const MAX_TREES: usize = 20;
@@ -30,7 +30,7 @@ const SINCE_MARGIN_SECS: i64 = 120;
 /// The mutations after which items read before may be out of date: issues filed, planned
 /// (made, placed under their run's issue and on the board), closed or reopened, and what
 /// the board says of them.
-const CHANGES: [&str; 12] = [
+const CHANGES: [&str; 13] = [
     "createIssue",
     "closeIssue",
     "reopenIssue",
@@ -38,6 +38,7 @@ const CHANGES: [&str; 12] = [
     "updateIssueIssueType",
     "addSubIssue",
     "addBlockedBy",
+    "removeBlockedBy",
     "addLabelsToLabelable",
     "removeLabelsFromLabelable",
     "addAssigneesToAssignable",

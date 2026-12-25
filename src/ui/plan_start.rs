@@ -480,7 +480,7 @@ pub(super) async fn start_plan(
 /// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`] and
 /// [`crate::plan::waits::check_superseded`]): each as an error.
 pub(super) fn wait_problems(
-    s: &Shared,
+    s: Option<&Shared>,
     profile: &crate::profile::Profile,
     plan: &Plan,
 ) -> Vec<String> {
@@ -491,14 +491,17 @@ pub(super) fn wait_problems(
         Ok(repo) => repo,
         Err(e) => return vec![format!("{e:#}")],
     };
-    let running = running_plans(s);
-    let runs_dir = s.info.profile.runs_dir();
+    let running = s.map(running_plans).unwrap_or_default();
+    let ending = s.map(|s| s.ending.clone()).unwrap_or_default();
+    let runs_dir = profile.runs_dir();
     let mut errors = crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
-        crate::plan::waits::known_plan(&runs_dir, &running, &s.ending, n)
+        crate::plan::waits::known_plan(&runs_dir, &running, &ending, n)
     });
     if !plan.supersedes.is_empty() {
-        let squads = s.squads.lock().unwrap().clone();
-        let peers = s.agent.peers();
+        let squads = s
+            .map(|s| s.squads.lock().unwrap().clone())
+            .unwrap_or_default();
+        let peers = s.map(|s| s.agent.peers()).unwrap_or_default();
         let work = crate::plan::work_repo(plan, &peers, &squads).map(|(_, slug)| slug);
         errors.extend(crate::plan::waits::check_superseded(
             &plan.waits,
@@ -550,13 +553,37 @@ pub(super) async fn start_bump(
         None,
         Default::default(),
         None,
-        Some((run, bump)),
+        Some(Reserved::Release(run, bump)),
+    )
+}
+
+enum Reserved<'a> {
+    Release(&'a str, crate::plan::ReleaseBump),
+    /// With the place the boss gave it, until the start takes it.
+    Backlog(&'a str, Option<crate::agent::Work>),
+}
+
+/// Starts plan `text`, which the boss has admitted as `work`: an error is about the plan.
+pub(super) fn start_backlog(
+    s: &AppState,
+    text: String,
+    run: &str,
+    work: crate::agent::Work,
+) -> Result<StartedPlan, String> {
+    start_plan_now_with(
+        s,
+        text,
+        Some("Backlog"),
+        None,
+        Default::default(),
+        None,
+        Some(Reserved::Backlog(run, Some(work))),
     )
 }
 
 /// Brings the clones of the linked repositories plan `text`'s folders use up to date (see
 /// [`start_plan_for`]).
-async fn bring_clones_up(s: &AppState, text: &str) {
+pub(super) async fn bring_clones_up(s: &AppState, text: &str) {
     if let Ok(plan) = Plan::parse(text) {
         let profile = s.profile_now();
         let squads = s.squads.lock().unwrap().clone();
@@ -599,7 +626,7 @@ pub(super) fn start_scheduled_plan(
 }
 
 /// [`start_plan_now`] with `images`, kept with the plan and its steps' tasks once checked, and
-/// the schedule or release that started it, if any.
+/// the schedule, backlog or release that started it, if any.
 fn start_plan_now_with(
     s: &AppState,
     text: String,
@@ -607,16 +634,23 @@ fn start_plan_now_with(
     session: Option<&str>,
     images: plan_images::PlanImages,
     schedule: Option<crate::schedule::ScheduleLink>,
-    release: Option<(&str, crate::plan::ReleaseBump)>,
+    mut reserved: Option<Reserved<'_>>,
 ) -> Result<StartedPlan, String> {
-    let active = s
-        .agent
-        .try_work(crate::agent::WorkKind::PlanRun)
-        .map_err(|error| error.to_string())?;
+    let admitted = match &mut reserved {
+        Some(Reserved::Backlog(_, work)) => work.take(),
+        _ => None,
+    };
+    let active = match admitted {
+        Some(work) => work,
+        None => s
+            .agent
+            .try_work(crate::agent::WorkKind::PlanRun)
+            .map_err(|error| error.to_string())?,
+    };
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
-    let wait_errors = wait_problems(s, &profile, &plan);
+    let wait_errors = wait_problems(Some(s), &profile, &plan);
     if !wait_errors.is_empty() {
         return Err(format!(
             "the plan was not started:\n{}",
@@ -661,7 +695,7 @@ fn start_plan_now_with(
     let mut kept = plan_images::keep(s, plan_id, &ids, &images)?;
     let repos = project_repos(s, &plan);
     let peers = s.agent.peers();
-    if let Some((_, bump)) = &release {
+    if let Some(Reserved::Release(_, bump)) = &reserved {
         bump.ensure_enabled(
             &profile,
             plan.steps.first().and_then(|s| s.share.as_deref()),
@@ -677,9 +711,10 @@ fn start_plan_now_with(
             return Err(format!("the bump must run only in {}", bump.repository));
         }
     }
-    let (run, release_bump) = match release {
-        Some((run, bump)) => (run.to_owned(), Some(bump)),
-        None => (crate::runs::new_run_id(), None),
+    let (run, release_bump, checkpoint) = match reserved {
+        Some(Reserved::Release(run, bump)) => (run.to_owned(), Some(bump), Some("release")),
+        Some(Reserved::Backlog(run, _)) => (run.to_owned(), None, Some("backlog")),
+        None => (crate::runs::new_run_id(), None, None),
     };
     let progress = PlanProgress {
         release_bump,
@@ -704,11 +739,11 @@ fn start_plan_now_with(
         schedule,
         ..PlanProgress::default()
     };
-    if progress.release_bump.is_some() {
-        // A release can recover this run even if it stopped before recording the plan id.
+    if let Some(source) = checkpoint {
+        // The caller can recover this run even if it stopped before recording the plan id.
         progress
             .keep(&profile.runs_in_progress_dir())
-            .map_err(|e| format!("Could not checkpoint the release plan: {e:#}"))?;
+            .map_err(|e| format!("Could not checkpoint the {source} plan: {e:#}"))?;
     }
     let plan_run = PlanRunView {
         p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),

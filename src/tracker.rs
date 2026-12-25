@@ -143,6 +143,7 @@ mod record;
 mod run;
 mod settings;
 mod settling;
+mod source;
 mod suggest;
 mod superseding;
 #[cfg(test)]
@@ -165,6 +166,7 @@ use comments::{
     unmarked, with_model,
 };
 pub use filing::{Filed, IssueToFile};
+pub(crate) use guard::UNRESOLVED as REPO_UNKNOWN;
 pub use guard::{PrivacyRefusal, REFUSED_BY, Readers, problems as guard_problems, refused};
 pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
 pub use items::{
@@ -433,7 +435,7 @@ pub struct IssueRef {
 }
 
 impl IssueRef {
-    fn location(&self) -> Option<(&str, &str)> {
+    pub(crate) fn location(&self) -> Option<(&str, &str)> {
         let (scheme, address) = self.url.split_once(':')?;
         if !matches!(scheme, "http" | "https") {
             return None;

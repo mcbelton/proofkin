@@ -410,6 +410,7 @@ pub(super) async fn plan_settings(State(s): State<AppState>) -> Result<Json<Valu
             "fix-main-first": fix_main_first_json(&profile),
             "keep-awake": awake,
             "work-off": work_off_setting(&profile),
+            "install-ci-rust": install_ci_rust_setting(&profile),
             "upgrade-peers": upgrade_peers_setting(&profile),
             "install-releases": install_releases_setting(&profile),
             "cancel-ci-on-conflict": cancel_ci_setting(&profile),
@@ -520,6 +521,22 @@ pub(super) async fn change_fix_main_first_setting(
 /// own machine (`proofkin machine work off`, #1050).
 pub(super) fn work_off_setting(profile: &Profile) -> Value {
     json!({ "enabled": profile.config.work_off })
+}
+
+pub(super) fn install_ci_rust_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.install_ci_rust })
+}
+
+pub(super) async fn change_install_ci_rust_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_install_ci_rust(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
 pub(super) async fn change_work_off_setting(

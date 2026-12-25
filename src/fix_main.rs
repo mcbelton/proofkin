@@ -207,8 +207,8 @@ pub trait Boss: Send + Sync {
     fn tell(&self, level: &str, text: &str);
     /// A record was added to the audit log.
     fn audited(&self) {}
-    /// What the steps of plan `plan` that ended said, in their order (see [`revert`]).
-    fn results(&self, plan: u64) -> Vec<String>;
+    /// The diagnosis and shipping status of the running fix, by run id (see [`revert`]).
+    fn fix_progress(&self, run: &str) -> Option<revert::Progress>;
     /// Asks the owner to approve `text`, titled `title`, as request `key`, unless that request
     /// was asked already: their answer once they gave it (true: approved), none while it waits.
     /// The boss never acts on a revert without it.
@@ -387,14 +387,16 @@ pub struct Taken {
     /// The revert the boss proposed once no fix merged within the limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<revert::Revert>,
-    /// The feed heard that no fix merged within the limit while the plan hadn't found the pull
-    /// request that broke main.
+    /// The feed heard that the boss is waiting for the fix plan past the revert limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
-    /// The issue and the feed heard that its plan ended without closing it and without naming
-    /// the pull request that broke main, and what its owner can do.
+    /// The issue and the feed heard that find gave no verdict, so the owner decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stuck_told: bool,
+    /// The issue and the feed heard find's reason why no merge broke main: a resumed find can
+    /// give one after it gave no verdict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_merge_told: bool,
     /// A plan that worked on it passed, its pull requests merged, and main is green again: the
     /// step issues that ended runs on it left open are closed as not planned, and so is it, if
     /// it was still open (see [`resolved`]).
@@ -661,9 +663,10 @@ pub(crate) async fn flaky_tests(
     Ok(tests)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MainCi {
-    pub(crate) issues: BTreeMap<u64, Vec<String>>,
+    /// Issue number to the reported run and its list of failing tests, if any.
+    pub(crate) issues: BTreeMap<u64, (u64, Vec<String>)>,
     pub(crate) failed_runs: Vec<u64>,
     pub(crate) pending: bool,
 }
@@ -708,10 +711,13 @@ pub(crate) async fn main_ci(
         {
             return Ok(MainCi::default());
         }
-        if let Some((_, list)) = issue.body.split_once("Failing tests:") {
-            ci.issues
-                .insert(issue.number, failing_tests(list).collect());
-        }
+        let tests = issue
+            .body
+            .split_once("Failing tests:")
+            .into_iter()
+            .flat_map(|(_, list)| failing_tests(list))
+            .collect();
+        ci.issues.insert(issue.number, (run, tests));
     }
     for run in gh.latest_push(&repo.slug, &repo.branch).await? {
         if run.failed() {
@@ -722,16 +728,16 @@ pub(crate) async fn main_ci(
     Ok(ci)
 }
 
-pub(crate) async fn failed_push_jobs(
+pub(crate) async fn failed_run_jobs(
     creds: &crate::github::GithubCredentials,
     repo: &str,
     run: u64,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<(u64, String)>> {
     let (jobs, _) = Github::new(creds.clone()).jobs(repo, run).await?;
     Ok(jobs
         .into_iter()
         .filter(github::Job::failed)
-        .map(|j| j.id)
+        .map(|j| (j.id, j.name))
         .collect())
 }
 
@@ -1176,6 +1182,7 @@ impl Intake<'_> {
             revert: None,
             overdue_told: false,
             stuck_told: false,
+            no_merge_told: false,
             resolved: false,
             comment: mine.as_ref().map(|mark| mark.comment),
             acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
@@ -2216,7 +2223,9 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
                      The plan's first step finds which merge broke main: it tests the merges in \
                      that range, running the failing tests at each (halving the range when there \
                      are many), and says which pull request broke it and why, ending its result \
-                     with the line `{}#N`, N that pull request's number. Name that step find. \
+                     with the line `{}#N`, N that pull request's number. If no merge caused \
+                     the failure, say `No merge broke main` and why on that line instead. \
+                     Name that step find. \
                      Steps can't run gh: the boss adds the failing jobs, the ends of their logs \
                      and, for the UX check, its failing screens to find's text. Then the plan \
                      fixes the break forward, on main, in a pull request. Don't revert a pull \

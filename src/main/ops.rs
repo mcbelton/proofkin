@@ -4,13 +4,20 @@ use super::*;
 pub(super) enum ScheduleCommand {
     /// Run a plan file or a playbook at set times (replaces a schedule of that name).
     #[command(after_help = "\
-when (local time): 'every 30m', 'every 2h', 'daily 09:00', 'weekdays 08:30', 'mon,fri 17:00'
+when (agent's local time): 'every 30m', 'every 2h', 'daily 09:00', 'weekdays 08:30', 'mon,fri 17:00'
 examples:
   proofkin schedule add nightly-learn --when \"daily 02:00\" --playbook learn --set peer=alice --set folder=app --profile boss
   proofkin schedule add smoke --when \"every 1h\" --plan smoke.plan --profile boss
-Schedules run while the profile's agent runs (with or without --ui), never overlap
-themselves, and each run is saved as an evidence run. A run missed while the agent
-was off runs once when it starts again.")]
+The plan is checked before saving and again before each run. Unknown peers are
+refused; an offline peer on the allowlist gives a warning. Without a running web
+UI the check uses the saved profile. A run that can't start retries for an hour.
+If the clock skips a time, it runs at the first valid minute after the gap.
+A repeated time runs only at its first occurrence.
+Schedules run while the profile's agent runs (with or without --ui). Each run is saved
+as an evidence run. Slots due while the previous run is still going are skipped.
+The next run is at the first scheduled slot after it ends. A late start doesn't shift
+the slots. If the agent missed one or more slots while off, it runs the schedule once
+at startup.")]
     Add {
         name: String,
         /// When to run, e.g. "weekdays 09:00" or "every 2h".
@@ -28,7 +35,7 @@ was off runs once when it starts again.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// List a profile's schedules, their next run and last verdict.
+    /// List a profile's schedules, their next run, last verdict and any skipped slot.
     List {
         #[command(flatten)]
         profile: ProfileArg,
@@ -280,13 +287,8 @@ pub(super) fn ops_report(profile: &Profile, hours: u64) -> Result<String> {
     Ok(md)
 }
 
-pub(super) fn run_schedule(command: ScheduleCommand) -> Result<()> {
+pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
     use proofkin::schedule::{Schedule, ScheduleStore};
-    let when = |s: &Schedule| {
-        s.next_run()
-            .map(|t| t.format("%a %Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "paused".into())
-    };
     match command {
         ScheduleCommand::Add {
             name,
@@ -309,8 +311,28 @@ pub(super) fn run_schedule(command: ScheduleCommand) -> Result<()> {
                 ),
                 _ => bail!("give the plan to run: --plan FILE or --playbook NAME (with --set)"),
             };
-            let schedule = Schedule::new(&name, &at, &text, &source)?;
-            let next = when(&schedule);
+            let mut schedule = Schedule::new(&name, &at, &text, &source)?;
+            let messages = proofkin::ui::check_schedule_plan(&profile, &schedule).await?;
+            for warning in messages.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            for note in messages.notes {
+                eprintln!("Note: {note}");
+            }
+            if let Some(error) = messages.error {
+                bail!("{error}");
+            }
+            let next = if let Some(start) = messages.start {
+                schedule.created_unix = start.created_unix;
+                start.next
+            } else {
+                schedule.created_unix = chrono::Local::now().timestamp();
+                let next = schedule.next_run().context("invalid first run time")?;
+                format!(
+                    "{} in this shell's time zone, as no web UI told the agent's",
+                    next.format(proofkin::schedule::DISPLAY_TIME)
+                )
+            };
             ScheduleStore::update(&profile.schedules_path(), |store| {
                 store.add(schedule);
                 Ok(())
@@ -322,18 +344,31 @@ pub(super) fn run_schedule(command: ScheduleCommand) -> Result<()> {
         }
         ScheduleCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
-            for s in ScheduleStore::load(&profile.schedules_path())?.schedules {
+            let list = proofkin::ui::schedule_listing(&profile).await?;
+            if !list.schedules.is_empty() {
+                println!("Agent time: {}", list.zone()?);
+            }
+            for s in &list.schedules {
+                let next = s.next_unix.map(|t| list.time(t)).transpose()?;
                 println!(
-                    "  {:<14} {:<20} next: {:<22} {}{}",
+                    "  {:<14} {:<20} next: {} {}",
                     s.name,
                     s.when,
-                    when(&s),
-                    s.source,
-                    s.last_result
-                        .as_deref()
-                        .map(|r| format!("\n  {:<14} last: {r}", ""))
-                        .unwrap_or_default()
+                    next.as_deref().unwrap_or("paused"),
+                    s.source
                 );
+                if let Some(skip) = &s.last_skip {
+                    println!(
+                        "  {:<14} last: Skipped {}: {}",
+                        "",
+                        list.time(skip.due_unix)?,
+                        skip.reason
+                    );
+                }
+                if let Some(result) = &s.last_result {
+                    let label = if s.last_skip.is_some() { "run" } else { "last" };
+                    println!("  {:<14} {label}: {result}", "");
+                }
             }
         }
         ScheduleCommand::Remove { name, profile } => {

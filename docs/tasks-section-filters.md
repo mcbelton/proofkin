@@ -19,7 +19,7 @@ them.
 | Health (its monitors) | State (Incident, Failing, Can't run, Unknown, Up); under **More filters**, SLO (Missed, Met) and Folder | Name A–Z, Problems first, Lowest availability first |
 | Knowledge (its topics) | Kind (TSGs, From Microsoft 365, Other topics); Sharing (Private, Own peers, Named peers, Any peer, Not shared); under **More filters**, TSG status (Active, Draft) | Name A–Z, Changed last first, Largest first |
 | Skills | Source (Yours, From a plugin, Built-in); under **More filters**, Sharing of yours and Plugin | Name A–Z, Yours first |
-| Schedules | State (Running, Active, Paused); under **More filters**, Last run (Passed, Failed, Missed, Didn't start, No claims, Cancelled, Not run yet) | Order added, Next run first, Name A–Z, Ran last first |
+| Schedules | State (Running, Active, Paused); under **More filters**, Last run (Passed, Failed, Skipped, Missed, Didn't start, No claims, Cancelled, Not run yet) | Order added, Next run first, Name A–Z, Ran last first |
 
 In the Inbox:
 

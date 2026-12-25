@@ -219,7 +219,7 @@ enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// This machine, as the boss's plans see it.
+    /// Control work on this machine and whether CI fixes may install Rust here.
     #[command(subcommand)]
     Machine(MachineCommand),
     /// The connected peers' machines: what each has now, the last hour of its processor,
@@ -595,6 +595,17 @@ enum Switch {
 
 #[derive(Subcommand)]
 enum MachineCommand {
+    /// Allow CI fixes to install CI's Rust toolchain on this worker. Off by default.
+    #[command(after_help = "\
+examples:
+  proofkin machine install-ci-rust on --profile worker
+  proofkin machine install-ci-rust off --profile worker")]
+    InstallCiRust {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Whether the profile's plans may send work to agents on this machine. With `off`, no
     /// squad, #any or fallback step ever goes to an agent on the boss's own machine, even
     /// when no other member can run it: such a step waits and says why. Steps pinned to a
@@ -882,6 +893,16 @@ async fn main() -> Result<ExitCode> {
             print!("{}", proofkin::telemetry::machines_text(&report, now_ms()));
             Ok(())
         }
+        Some(Command::Machine(MachineCommand::InstallCiRust { setting, profile })) => {
+            let enabled = setting == Switch::On;
+            Profile::open(&profile.name)?.set_install_ci_rust(enabled)?;
+            let permission = if enabled { "may" } else { "may not" };
+            println!(
+                "CI fixes on {} {permission} install CI's Rust toolchain",
+                profile.name
+            );
+            Ok(())
+        }
         Some(Command::Machine(MachineCommand::Work { setting, profile })) => {
             let off = setting == Switch::Off;
             Profile::open(&profile.name)?.set_work_off(off)?;
@@ -950,7 +971,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Tracker(command)) => run_tracker(command).await,
         Some(Command::Release(command)) => run_release(command).await,
         Some(Command::Monitor(command)) => run_monitor(command),
-        Some(Command::Schedule(command)) => run_schedule(command),
+        Some(Command::Schedule(command)) => run_schedule(command).await,
         Some(Command::Ops(command)) => run_ops(command),
         Some(Command::Open {
             profile,

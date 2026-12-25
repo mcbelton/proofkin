@@ -45,6 +45,7 @@ use crate::trust::{
 use crate::workiq::notice::Notifier;
 
 mod attach;
+mod backlog;
 mod bundle;
 mod cached;
 mod caching;
@@ -188,15 +189,17 @@ use repo_links::{
     repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
-    approvals_in_running_ui, check_health, deps_take_in_running_ui, freeze_merges_in_running_ui,
+    approvals_in_running_ui, backlog_plan_in_running_ui, backlog_status_in_running_ui,
+    check_health, check_schedule_plan, deps_take_in_running_ui, freeze_merges_in_running_ui,
     hold_pull_in_running_ui, idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
     pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
-    running_link,
+    running_link, schedule_listing,
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
     open_run_pull_request, resume_preview, run_details, run_file, run_links, runs_stats,
 };
+pub use schedules::{ScheduleListing, ScheduleMessages};
 use schedules::{
     ToggleBody, add_schedule, edit_schedule, list_schedules, preview_when, remove_project,
     remove_schedule, remove_squad, run_schedule, save_project, save_squad, toggle_schedule,
@@ -252,6 +255,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/56-repo-accounts.js"),
     include_str!("../ui/app/60-workiq.js"),
+    include_str!("../ui/app/61-backlog.js"),
     include_str!("../ui/app/62-images.js"),
     include_str!("../ui/app/63-attach.js"),
     include_str!("../ui/app/65-composer.js"),
@@ -842,6 +846,21 @@ impl PeerListing {
     }
 }
 
+/// Keep version warnings with their comparisons: `toolchain_warnings` tells the page
+/// which checks will fail and where placement will prefer another worker.
+fn rust_toolchains_json(worker: &str, rust: &crate::toolchain::PeerRust) -> Vec<Value> {
+    rust.rust_toolchains
+        .iter()
+        .map(|status| {
+            let mut folder = json!(status);
+            if let Some(warning) = status.warning(worker) {
+                folder["warning"] = json!(warning);
+            }
+            folder
+        })
+        .collect()
+}
+
 /// What a peer's tasks used of this agent's accounts today, this month and in the last 7
 /// days, and the caps its owner set on it (#1212).
 fn peer_usage_json(
@@ -951,6 +970,7 @@ struct Shared {
     /// [`crate::runs::index::RunIndex`]).
     runs_index: Arc<crate::runs::index::RunIndex>,
     release_cards: Mutex<Vec<Value>>,
+    backlog_needs_you: Mutex<Vec<backlog::Attention>>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -1415,9 +1435,11 @@ impl Shared {
         // The plan conventions of the linked repositories, as the plan check reads them: each
         // folder of theirs gets its defaults from them (#2551).
         let conventions = crate::plan::conventions::Linked::of(&self.info.profile);
+        let ci = crate::toolchain::CiHistory::for_display(&self.info.profile);
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
+                let rust = ci.peer(&p.shares);
                 // The repositories whose pull requests it reviews for this agent (#1127).
                 let reviews: Vec<Value> = reviewing
                     .iter()
@@ -1509,6 +1531,9 @@ impl Shared {
                     "shown_as": names.shown_as(&p.name),
                     "display_name": display_names.get(&p.id),
                     "version": p.version,
+                    "rustc": rust.rustc,
+                    "rustc_behind": rust.rustc_behind,
+                    "rust_toolchains": rust_toolchains_json(&p.name, &rust),
                     "older_than_boss": p.older_than(self.agent.version()),
                     "can_upgrade": self.agent.peer_can_upgrade(p.id),
                     "upgrade_requests": p.takes_upgrade_requests(),
@@ -2264,6 +2289,7 @@ async fn start_inner(
         suggestions: Default::default(),
         repo_accounts,
         release_cards: Mutex::default(),
+        backlog_needs_you: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
     });
     let history = shared.agent.upgrade_activity();
@@ -2308,6 +2334,7 @@ async fn start_inner(
     // The open P0 issues of the linked repositories, and the priority labels of the issues of
     // the plans that wait or run (#1879).
     fix_main::start(&shared);
+    backlog::start(&shared);
     release_flow::start(&shared);
     // The plans the owner's Inbox handlers propose are drafted and started here.
     inbox::serve_plans(&shared);
@@ -2811,6 +2838,11 @@ async fn start_inner(
             get_setting(work_off_setting).put(change_work_off_setting),
         )
         .route(
+            "/api/plans/install-ci-rust",
+            get_setting(settings::install_ci_rust_setting)
+                .put(settings::change_install_ci_rust_setting),
+        )
+        .route(
             "/api/plans/auto-limits",
             get_setting(auto_limits_setting).put(change_auto_limits_setting),
         )
@@ -2852,6 +2884,7 @@ async fn start_inner(
                 .put(edit_schedule),
         )
         .route("/api/schedules/{name}/run", post(run_schedule))
+        .route("/api/schedule-check", post(schedules::check_schedule))
         .route("/api/schedule-preview", post(preview_when))
         .route("/api/runs", get(list_runs))
         // Where the runs' time and premium requests went, from their ledgers (#2267).
@@ -3101,6 +3134,22 @@ async fn start_inner(
         )
         .route("/api/tracker/items", get(tracker_items))
         .route("/api/tracker/items/tree", get(tracker_item_tree))
+        .route(
+            "/api/tracker/backlog",
+            get(backlog::status).put(backlog::change),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/blocked-by",
+            put(backlog::blocked_by),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/plan",
+            get(backlog::plan).put(backlog::save_plan),
+        )
+        .route(
+            "/api/tracker/backlog/{number}/plan/approve",
+            post(backlog::approve),
+        )
         .route("/api/tracker/repo", get(tracker_repo))
         .route("/api/tracker/issues/{number}", get(tracker_issue))
         .route(
@@ -4362,6 +4411,45 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_data_warns_only_about_newer_rust_versions_in_each_folder() {
+        use crate::protocol::ShareToolchain;
+        use crate::shares::ShareInfo;
+        use crate::toolchain::CiHistory;
+
+        let ci: CiHistory = serde_json::from_str(r#"{"github.com/a/app":"1.101.0"}"#).unwrap();
+        let folder = |name: &str, rustc: &str, pin: &str| ShareInfo {
+            name: name.into(),
+            repo: Some("a/app".into()),
+            toolchain: Some(ShareToolchain {
+                rustc: Some(rustc.into()),
+                pinned: Some(pin.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rust = ci.peer(&[
+            folder("both", "1.100.1", "1.102.0"),
+            folder("pin", "1.101.0", "1.102.0"),
+            folder("current", "1.101.0", "1.101.0"),
+            folder("ahead", "1.103.0", "stable"),
+        ]);
+        let rows = rust_toolchains_json("devbox", &rust);
+        assert_eq!(rows[0]["share"], "both");
+        assert_eq!(rows[0]["behind_ci"], true);
+        assert_eq!(rows[0]["behind_pin"], true);
+        assert_eq!(
+            rows[0]["warning"],
+            "devbox runs rustc 1.100.1, CI last used 1.101.0, rust-toolchain.toml pins 1.102.0"
+        );
+        assert_eq!(
+            rows[1]["warning"],
+            "devbox runs rustc 1.101.0, rust-toolchain.toml pins 1.102.0"
+        );
+        assert!(rows[2].get("warning").is_none());
+        assert!(rows[3].get("warning").is_none());
+    }
 
     const PULL: &str = "https://github.com/acme/app/pull/9";
 

@@ -295,10 +295,11 @@ async function loadState() {
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
       releases: s.releases ?? [],
+      backlogNeedsYou: s.backlog_needs_you ?? [],
       inboxCounts: {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
-          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases).length
+          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you).length
           : s.counts?.needs_you,
         inbox_error: s.counts?.inbox_error,
       },
@@ -461,12 +462,12 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows"]);
+const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
 let heldEvents = [];
 let snapshotSeq;
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
-const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows"]);
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   if (STATE_EVENTS.has(msg.type) || (msg.collection === "inbox" && msg.inbox_counts)) {
@@ -776,6 +777,10 @@ function applyEvent(msg) {
     state.releases = msg.releases;
     requestRedraw("needs-you");
   }
+  else if (msg.type === "backlog-needs-you") {
+    state.backlogNeedsYou = msg.backlog_needs_you;
+    requestRedraw("needs-you");
+  }
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;
@@ -809,9 +814,11 @@ function applyEvent(msg) {
     redrawChats();
   }
   else if (msg.type === "peers") {
-    // The names you show peers by (#1890): tasks name them too, so they are drawn again when
-    // these change.
+    // Tasks name peers and use their Rust versions when a CI fix hasn't run a check yet.
     const names = JSON.stringify(state.peerNames ?? {});
+    const rust = (peers) => JSON.stringify((peers ?? []).filter((p) => p.rustc || p.rust_toolchains?.length)
+      .map((p) => [p.name, p.rustc, p.rust_toolchains?.map((f) => [f.share, f.rustc])]));
+    const rustChanged = rust(state.peers) !== rust(msg.peers);
     state.peers = msg.peers;
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
@@ -833,7 +840,7 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
-    if (JSON.stringify(state.peerNames) !== names) requestRedraw("tasks");
+    if (JSON.stringify(state.peerNames) !== names || rustChanged) requestRedraw("tasks");
   }
 }
 
@@ -917,6 +924,7 @@ function initSettingsControls() {
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
+  $("#plan-install-ci-rust").addEventListener("click", installCiRustSetting.change);
   $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
   $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
   $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);
@@ -1040,8 +1048,12 @@ function init() {
   });
   onDialogReady("#tracker-items-dialog", () => {
     $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
+    $("#tracker-backlog").addEventListener("click", () => openBacklog());
     wireTrackerItems();
   });
+  onDialogReady("#backlog-dialog", wireBacklog);
+  onDialogReady("#backlog-settings-dialog", wireBacklogSettings);
+  onDialogReady("#backlog-item-dialog", wireBacklogItem);
   onDialogReady("#repo-new-dialog", () => {
     $("#repo-new-form").addEventListener("submit", submitRepoNew);
     $("#repo-new-cancel").addEventListener("click", () => $("#repo-new-dialog").close());
@@ -1212,6 +1224,7 @@ function init() {
   onDialogReady("#schedule-dialog", () => {
     $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
     $("#schedule-form").addEventListener("submit", submitSchedule);
+    $("#schedule-replan").addEventListener("change", scheduleReplanChanged);
     $("#when-repeat").addEventListener("change", syncWhenPicker);
     for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
     $("#when-days").addEventListener("change", previewWhen);
@@ -1265,6 +1278,7 @@ function init() {
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#inbox-snooze-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
+    "#backlog-dialog", "#backlog-settings-dialog", "#backlog-item-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
@@ -1272,6 +1286,7 @@ function init() {
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
     "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
   initDevelop();
+  wireComposerFrame();
   initPlanEditorPage();
   initPlanDraftKeep();
   initChatList();

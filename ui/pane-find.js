@@ -280,10 +280,11 @@ function paneFindRunRecord(r, status) {
 
 /** Schedule `s`'s record (GET /api/schedules). */
 function paneFindScheduleRecord(s) {
+  const at = s.last_skip?.due_unix ?? s.last_run_unix;
   return {
-    text: [s.name, s.plan],
-    is: [s.running ? "running" : s.enabled ? "active" : "paused", s.last_status],
-    at: [s.last_run_unix != null ? s.last_run_unix * 1000 : null],
+    text: [s.name, s.plan, s.last_skip?.reason],
+    is: [s.running ? "running" : s.enabled ? "active" : "paused", s.last_skip ? "skipped" : s.last_status],
+    at: [at != null ? at * 1000 : null],
   };
 }
 

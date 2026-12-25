@@ -300,8 +300,8 @@ fn new_since_resolved(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct Author {
-    login: String,
+pub(crate) struct Author {
+    pub(crate) login: String,
     #[serde(rename = "__typename")]
     kind: String,
 }
@@ -315,6 +315,11 @@ impl Author {
             )
     }
 
+    /// Whether this is the user account `login`, not an app whose slug is the same.
+    pub(crate) fn is_user(&self, login: &str) -> bool {
+        self.kind == "User" && self.login.eq_ignore_ascii_case(login)
+    }
+
     async fn counts(
         &self,
         slug: &str,
@@ -325,7 +330,7 @@ impl Author {
     }
 
     /// A bot's login can be its app's slug. Never look it up as a user's login.
-    pub(super) async fn can_write(
+    pub(crate) async fn can_write(
         &self,
         slug: &str,
         creds: &GithubCredentials,
@@ -1233,6 +1238,22 @@ impl MaintenanceRounds {
             || self.loaded && !self.has_ci_round(head),
             |retry| retry.needs_person,
         )
+    }
+
+    /// Whether the failed attempts `checks` on `head` were already compared with main. A CI fix
+    /// compares them before its model runs, so after a restart a head whose fix ended, as its
+    /// comment says, keeps that verdict for the attempts first seen: only later ones are new.
+    pub(crate) fn ci_compared(&mut self, head: &str, checks: &[super::FailedCheck]) -> bool {
+        if let Some(retry) = self.ci_retries.get(head) {
+            return super::ci::same_attempts(&retry.compared, checks);
+        }
+        if !self.ci_heads.contains(head) {
+            return false;
+        }
+        let retry = self.ci_retries.entry(head.to_owned()).or_default();
+        retry.end_main_wait(false);
+        retry.compared = checks.to_vec();
+        true
     }
 
     /// Whether a person's Retry can start a CI fix on `head`: once the rounds are used up, a

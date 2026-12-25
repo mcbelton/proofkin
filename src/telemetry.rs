@@ -298,6 +298,8 @@ pub struct MachinesReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePeer {
     pub name: String,
+    #[serde(flatten)]
+    pub rust: crate::toolchain::PeerRust,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -644,6 +646,7 @@ mod tests {
             peers: vec![
                 MachinePeer {
                     name: "w1".into(),
+                    rust: Default::default(),
                     version: Some("0.54.0".into()),
                     machine: Some(info(id)),
                     running: 2,

@@ -386,7 +386,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   Choose one peer (your boss, a worker, or another teammate) or several for a group.
   **Select All** ticks the peers currently connected that support
   private chat; it does not switch to All Peers or add peers that connect later. The composer
-  shows exactly who can see the message before you send it. To reply, pick the private
+  shows exactly who can see the message before you send it, in its audience line (in the
+  **?** popover, and as the one short muted line under the card when it says something new). To reply, pick the private
   conversation; a reply goes to the same members, not everyone online now.
 
   **Conversations**, beside the feed, lists every **Ask an agent** conversation and private
@@ -424,6 +425,46 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   chat with that peer without restarting, but does not erase copies it already received.
   The removed peer also stops being offered to answer questions and stops being asked for
   context at once.
+
+  **The composer** ([#3742](https://github.com/mcbelton/proofkin/issues/3742)) gives the
+  conversation the room, and the text box is the main thing in it. Above the box is one
+  toolbar row: the mode tabs (**Chat**, **Run task**, **Plan**, **Lead**) at the left, then
+  the choices for the mode as compact selects. For Chat that is the conversation kind
+  (**All Peers**, **New private chat**, **Ask an agent**), and for Ask an agent **Responder**,
+  **Model** and **Reasoning** follow it in the same row. There is no fieldset legend: each
+  select has an accessible name (an `aria-label` or a visually hidden label), and the row wraps
+  to a second row only when the width runs out (at 390 px, to two rows at most). Tab goes
+  mode tabs, toolbar selects, text box, the card's footer, **Send**.
+
+  The box is one bordered card. Its text box is 1 row when empty, grows with its text up to
+  about 40% of the main pane, then scrolls inside itself, and shrinks back after you send.
+  In Chat, the footer holds **Write | Preview**, **?** and **Send** at the right, even at
+  390 px. **Ask an agent** adds **+** (attach) and, for model responders, **Look up context**.
+  Images and documents you paste, drop or attach show as chips inside the
+  card. Enter sends and Shift+Enter adds a line, as before. The hints that used to sit in rows of
+  their own are out of the way: the Enter and Shift+Enter keys, the Markdown help (with
+  `@` and `#`), what you can paste or drop, and the follow-up note are in the placeholder, a
+  tooltip or the **?** popover, which also holds the audience line and the lookup's
+  explanation. Under the card at most one short muted line says who will see the message
+  ("Public: you and all connected…") or, once a question is typed, what the lookup preview
+  sends; it shows only when it says something new. Chat and lookup errors appear below
+  the card, Lead errors above it, each whole, with its buttons. Screen readers announce each
+  error.
+
+  **The default split favors the conversation.** With nothing dragged, the composer takes what
+  it needs (about 120 to 160 px for Chat with one line typed; at most 200 px empty at
+  1396×768 and at 1440×900, so the feed has at least 60% of the main pane) and no more than
+  40% of the main pane. It may take up to 56% while it shows an error, and up to 72% in **Plan**,
+  for the plan's check under its box, and while the form that attaches a topic, a link or a
+  Microsoft 365 file is open. A height you drag it to stays (kept in this browser as the layout's
+  composer height); double-click the splitter above the composer, or press Enter on it, to
+  reset to the default.
+
+  **Run task, Plan and Lead use the same frame.** **Run task**'s Provider, Run on, Model,
+  Reasoning and folder choices are in the toolbar row, the same way. **Plan** keeps its
+  taller box (6 rows) and its plan hint (colored as you type, **Ctrl+Space** and the rest)
+  is behind **?**. **Lead** shows why it can't send and its usage together in muted text, which
+  wraps when it is long.
 
   Choose **Ask an agent** to ask a question without sending a chat message to peers.
   To ask a model, pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
@@ -551,18 +592,20 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     the arguments shown. What it answers comes back to the card as external content, with
     its source: data, from which no step is made.
 
-  For model responders, **Look up context in peers' shared notes** is on by default.
-  A question quoting Microsoft 365 content skips the preview and lookup, even when ticked.
+  For model responders, **Look up context** (the toggle chip in the card's footer; its
+  tooltip and accessible name say **Look up context in peers' shared notes**) is on by default.
+  A question quoting Microsoft 365 content skips the preview and lookup, even when on.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
-  peers it would ask. Your words come first, then quoted lines if there's room. Link text
-  counts, but URLs don't. The responder, model and reasoning choices stay in place as you type.
+  peers it would ask, in the muted line under the card. Your words come first, then quoted
+  lines if there's room. Link text counts, but URLs don't. The responder, model and reasoning
+  choices stay in place as you type.
   The last preview for the responder stays visible, marked **Updating…**, and the button
   says **Checking…** while the new preview loads. With lookup on, you can send only after
   the preview matches your question. A change to which connected peers can receive the lookup
   refreshes the preview; a change in peer load doesn't.
   Eligible sources get unsalted SHA-256 hashes of up to 16 topic words, not the full
   question or any chat history. A peer can guess common words by hashing a word list.
-  Untick the box to ask without the lookup; no peer gets a context query.
+  Turn the chip off to ask without the lookup; no peer gets a context query.
 
   To make notes searchable, put UTF-8 `.txt` or `.md` files directly in a `chat-context`
   folder at the root of a share (including `data`). Publish only notes suitable for that
@@ -579,14 +622,15 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   notifications, caches, logs, or model input. A revocation does not recall copies
   already released to an authorized requester. All Peers and private messages do not
   search shares.
-- **Run task**: pick a provider and where to run it (*This agent*, a named peer, *Any peer*
+- **Run task**: in the toolbar, pick a provider and where to run it (*This agent*, a named peer, *Any peer*
   when several serve it, or a squad: its least busy member that can run it, moving to another
   member if that one turns it down; the built-in **#any** is every peer on your allowlist), and the peer's folder. **Model** and **Reasoning** list
-  what that peer lets you pick (its defaults selected; see [Models](accounts-and-profiles.md#models)). If that folder offers MCP servers, tick
+  what that peer lets you pick (its defaults selected; see [Models](accounts-and-profiles.md#models)).
+  Open **Tools and checks** in the footer when the folder offers them. For MCP servers, tick
   the ones the task may use (each shows what its owner says it is for). Where you have
   full access to the folder, tick the checks its runtime runs after the model
   (**Verify with**, and how many attempts it gets while they fail): the task is proven
-  only if they pass, and it is kept under **Evidence runs**. The **+** beside the text box,
+  only if they pass, and it is kept under **Evidence runs**. The **+** below the text box,
   a paste or a drop sends [images, documents, knowledge topics and links](#attachments-in-a-message)
   with the task, to the peer that runs it only.
   The **Tasks** panel shows status and elapsed time, what the peer is doing right now
@@ -733,8 +777,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (`state_at_ms`, null until the first time) and whether a refresh runs now
   (`state_refreshing`); `?refresh=1` starts one at once, and the pages load again by
   themselves when the state changes (#3180).
-- **Plan** mode: write a [plan](plans.md#squads-and-plans) in the composer (Enter adds a line,
-  Ctrl+Enter runs it), or press **Open editor** for the plan editor, a page of its own
+- **Plan** mode: write a [plan](plans.md#squads-and-plans) in the six-row box (Enter adds a line,
+  Ctrl+Enter runs it). **?** explains the syntax and shortcuts. **Plan options** holds tracking,
+  kind and the plan's model and reasoning choices. Use **Open editor** for a page of its own
   with four views of the same plan:
   - **Builder** (forms, no syntax to learn): what must be true (claims), then a card per
     step, an agent task, a team task (handed to a peer's [team](plans.md#team-steps-handing-work-down-a-level);
@@ -846,7 +891,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   setting or an option does, what a step kind is, who runs a step (or signs it off) and in
   which folder, the steps it waits for, the claim it proves. The meanings live with the
   plan check's own words, and a test keeps them equal to the words the plan parser takes.
-  Beside **Run plan** in Plan mode and the editor, **Model** and **Reasoning** choose
+  Under **Plan options** in the composer or beside **Run plan** in the editor, **Model** and **Reasoning** choose
   defaults for the whole plan. The choices write `model:` and `effort:` into the plan
   before its claims and steps; choosing a peer default removes the corresponding line.
   The menu offers the models the steps' peers allow in common, counting online squad
@@ -873,10 +918,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   repository has issue types).* For an existing issue it says that the issues the run
   makes for its steps get the label, and that the issue keeps its own. The Builder and the
   Text view keep the `kind:` and `about:` lines as written; edit the description in the
-  Text view. "What is a
-  plan?" stays folded until you open it. Open, it is up to 280 px tall (scroll inside it
-  for the rest), even in a short window: there the composer scrolls to reach the plan and
-  **Run plan**, rather than squeezing the explanation.
+  Text view. Open **?** for **What is a plan?** or the playbook's explanation. It stays
+  folded until you open it, then scrolls inside the help without moving **Run plan**.
 - **Knowledge**: the knowledge base's topics and TSGs. **Import from Microsoft 365** does
   what `proofkin kb import workiq` does: you name the topic, say what to look for and where
   (all of your Microsoft 365, or your mail, meetings, files, Teams messages, people or
@@ -924,7 +967,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   task if you check it; **Keep nothing** drops it all. Until then this agent keeps none of it.
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
-  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete.
+  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. If a slot was
+  skipped because the previous run was still going, the card shows both. Times are in
+  the agent's zone, named beside the times if yours differs. The dialog checks the plan
+  before saving it. See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
 - **Plugins & tools**: import [plugins](security-model.md#plugins-skills-agents-and-mcp-servers-packaged-together)
   (review what one contains first; importing runs nothing), offer, pause, change or remove
   [MCP servers](security-model.md#mcp-servers-owner-controlled-tools-for-peers-tasks) in your shared
@@ -1098,23 +1144,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   without their brackets, lists, paragraphs; markup in the text stays text). A long prompt
   is cut at about four lines
   with a fade until **Show all**.
-- **Write / Preview**: the text boxes whose text shows as Markdown (the chat composer, a
-  sign-off's note, **Add a skill** and the plan editor's **Describe** tab, both its goal
-  and its **What should change?** note) have **Write | Preview** at their top left, as
-  GitHub's comment boxes do: two options, the current one selected (one radio group, so
-  screen readers announce which is checked; the arrow keys switch too). In Chat and Lead,
-  **Send** goes under the box and its hint, on the right, as GitHub's **Comment** does.
+- **Write / Preview**: in Chat and Lead, **Write | Preview** sits in the card's footer
+  with **Send** at the right. In a sign-off's note, **Add a skill** and the plan editor's
+  **Describe** tab (both its goal and its **What should change?** note), it sits at the
+  top left. It's one radio group, so screen readers announce which option is checked;
+  the arrow keys switch too. Run task takes plain text and Plan uses its own syntax.
   **Preview** shows
   the text in the box's place as it will look
   (a message in its bubble, a note as the audit log shows it, a skill without its front
   matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box,
   its preview or the switch has the focus; switching back keeps the text, the cursor and
   where the box was scrolled. The preview is in the tab order, so it can be scrolled and
-  read by keyboard and screen reader. A short hint under each of these boxes says what it
+  read by keyboard and screen reader. A short hint (under **?** in the composer) says what it
   takes: Markdown (`**bold**`, `*italic*`, `[link](https://…)`, `` `code` ``) and
   **Ctrl+Shift+P** to preview, and in the chat composer that `@` mentions a peer and `#`
-  links an issue. In Plan mode, and in the plan editor's **Text** view, the hint under the
-  plan says that it is colored as you type, that **Ctrl+Space** suggests what goes where
+  links an issue. The chat composer's hint is in its **?** popover, not under the box, and
+  so is Plan mode's. In the plan editor's **Text** view (under the plan), the hint says
+  that it is colored as you type, that **Ctrl+Space** suggests what goes where
   the cursor is, with what it means, and that `@`, `#` and `key=` (like `verify=`)
   suggest what to type. The hints are muted text readable in the light and dark themes
   (WCAG AA), and screen readers read them with their box. The same
@@ -1151,7 +1197,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   move onto a line under its heading, aligned to the right, instead of running over it; a
   button's label never breaks. Under the feed, **Composer** hides the composer (where
   you write for **Chat**, **Run task**, **Plan** and **Lead**) so the feed grows, and the
-  border above it resizes the split between the feed and the composer the same way. The
+  border above it resizes the split between the feed and the composer the same way;
+  double-clicking it (or Enter on it) returns the composer to its default height, which
+  is what it needs and usually at most 40% of the main pane. The
   layout is kept in this browser; **Reset layout** in the header returns every pane, card
   and the composer to the default. On phones the panes
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them). What you
@@ -1163,17 +1211,26 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   each second, and a peer's load badge follows its tasks, without drawing the card again (issue
   [#2332](https://github.com/mcbelton/proofkin/issues/2332)).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
-  it is, its Proofkin version and whether it's older than this boss. **Details** opens the
+  it is, its Proofkin version and whether it's older than this boss. A warning names each
+  shared folder where the worker's rustc is behind the version CI last used or the version
+  pinned in `rust-toolchain.toml`. **Details** opens the
   rest: its endpoint id, providers, whether its machine is company-managed (found on the
   machine or set by its owner) and its Dev Box, its machine, upgrade hints and its buttons
   (**Availability**, **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list
   updates.
+- <a id="peers-list-and-rust-toolchains"></a>**A worker behind CI's Rust** (#3935): a peer
+  card warns when the worker's `rustc` is behind the release CI last used for one of its
+  repositories, or behind the repository's `rust-toolchain.toml`, with the versions. The
+  worker's owner can turn installs on or off in **Settings › This agent › CI's Rust
+  toolchain** or with `proofkin machine install-ci-rust on|off --profile worker`. It is off by default
+  ([CI's Rust toolchain](ci-fix-logs.md#cis-rust-toolchain-3935)). `proofkin doctor` warns
+  on the same worker ([doctor](commands.md#doctor-and-rust-toolchains)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
   composer and the tasks. The first visit to Settings builds its sections, including when
   you follow a link straight to one. They stay on the page for later visits.
   Its sections are **This agent** (name and identity, your name,
-  the ticket, pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers
+  the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
@@ -1374,6 +1431,7 @@ setting's own `GET`:
 | `auto-resume` | `GET /api/plans/auto-resume` |
 | `fix-main-first` | `GET /api/plans/fix-main-first` |
 | `work-off` | `GET /api/plans/work-off` |
+| `install-ci-rust` | `GET /api/plans/install-ci-rust` (`{"enabled": false}` by default; `PUT` the same shape to change it) |
 | `auto-limits` | `GET /api/plans/auto-limits` |
 | `delegate` | `GET /api/plans/delegate` |
 | `delegate-knowledge` | `GET /api/plans/delegate-knowledge` |
@@ -1693,7 +1751,7 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     question says so ("Earlier turns of this conversation were withheld: they hold Microsoft
     365 content from another responder."), so the responder asks for what it needs rather than
     saying there is nothing before.
-  - The line under the box says which applies, such as "Follow-ups include your latest turns
+  - Open **?** in the footer to see which applies, such as "Follow-ups include your latest turns
     with m365-reader that fit its context", "m365-reader gets only your question: the earlier
     turns came from Microsoft 365", or, asking this agent, "Follow-ups to This agent include
     this conversation's latest turns that fit its context, whoever answered them". To bring an
@@ -1703,8 +1761,8 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     [#3685](https://github.com/mcbelton/proofkin/issues/3685)):
     - **What it quotes.** The text you have selected inside that answer; with nothing selected,
       the whole answer. Pressing it again with that quote already in the box adds nothing: it
-      moves the caret there. The box grows to show the quote and the caret, up to about 12 rows,
-      then scrolls, and the caret is after the quote, ready for your question.
+      moves the caret there. The box grows until the composer reaches its height limit,
+      then scrolls to the caret after the quote, ready for your question.
     - **Links read short.** A quoted web link reads `[text][1]`, with its address on a
       reference line at the end of the quote (`[1]: https://…`), so the box isn't mostly address.
       The responder still gets the address, and **Preview** shows the quote as it will be read.
@@ -1830,10 +1888,9 @@ You can attach images, documents and links in **Ask an agent** in **Chat**, **Ru
 [#3561](https://github.com/mcbelton/proofkin/issues/3561)).
 
 - **The + menu.** Each of those boxes has a **+** button (*Attach to the message*):
-  left of the text box in Chat, Run task and Lead, just under it in the plan editor's
-  **Describe** view, From an idea and Try it, and above it when Plan
-  mode's row stacks for **Run plan**.
-  Tab reaches it. It opens a menu that works by keyboard: the arrow keys, Home and End move,
+  at the left of the composer's footer in Ask an agent, Run task, Plan and Lead (its attached
+  images and documents show as chips inside the card), and just under the text box in the
+  plan editor's **Describe** view, From an idea and Try it. Tab reaches it. It opens a menu that works by keyboard: the arrow keys, Home and End move,
   Enter picks, and Escape closes it and puts focus back on the **+**. It offers:
   - **Image**: a PNG, JPEG, GIF or WebP image, as below.
   - **Document**: a PDF, Word (`.docx`), Markdown (`.md`) or text (`.txt`) file, or a
@@ -2216,8 +2273,8 @@ only Describe, which drafts a plan with its own buttons, may hide it
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
 in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
-the line under the message box that says who sees a message, puts the message box's **Send**
-under the box rather than beside **Write | Preview**, and wraps its top bar onto a second
+the line under the message box that says who sees a message, aligns **Send** with the
+other buttons in the card's footer, and wraps its top bar onto a second
 line in a 1024 px window, its buttons in the middle of their line with the theme switch.
 Settings keeps each word of the commands in its text whole on one line (`pull-requests`,
 `--profile`, the profile's name), and `never-approve` in Pull request reviews' hint; a squad
@@ -2945,7 +3002,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
   checks, failure and where it was placed). A failed or cancelled task says why it stopped in
   `reason`, its output's first line cut at 200 characters, which the plan's graph and its
   "Cancelled by …" or "Earlier, … was cancelled by …" line use. A step keeps its activity log's
-  latest 3 events, which its card shows (`card.activity.latest`, with no `rounds`). A task's
+  latest 3 events, which its card shows (`card.activity.latest`). When the newest round
+  reports `ci_rustc`, the summary also keeps that round's CI version, comparison, peer, start time and
+  last check reporting rustc, so **Needs you** can explain a mismatch. A task's
   **output and prompt** and a step's activity log by round and attempt are left out, and are
   read when the task opens, or its **Activity…** dialog does, with `GET /api/tasks/{id}`, which
   needs the page's token as the rest of the API does. The page reads it once per opening, and

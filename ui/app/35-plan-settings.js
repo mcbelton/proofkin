@@ -1451,7 +1451,8 @@ function upgradeToggle(name, label) {
     const button = $(selector);
     button.disabled = enabled === undefined;
     if (buttonBusy(button)) return;
-    button.textContent = enabled === undefined ? "Loading…" : label(enabled);
+    if (label) button.textContent = enabled === undefined ? "Loading…" : label(enabled);
+    else button.setAttribute("aria-checked", String(enabled === true));
   }
 
   return {
@@ -1493,6 +1494,7 @@ const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
 // Keep work off this machine (#1050): no squad, #any or fallback step goes to an agent here.
 const workOffSetting = upgradeToggle("work-off", (enabled) =>
   enabled ? "Let work run on this machine" : "Keep work off this machine");
+const installCiRustSetting = upgradeToggle("install-ci-rust");
 // Automatic limits (#1114): the boss applies its capacity proposals within the owners' ranges.
 const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
   enabled ? "Only propose limits" : "Apply limits within the owners' ranges");
@@ -1507,7 +1509,7 @@ const fixMainFirstSetting = upgradeToggle("fix-main-first", (enabled) =>
 
 function loadUpgradeSettings() {
   return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
-    autoLimitsSetting.load(), delegateKnowledgeSetting.load(), fixMainFirstSetting.load()]);
+    installCiRustSetting.load(), autoLimitsSetting.load(), delegateKnowledgeSetting.load(), fixMainFirstSetting.load()]);
 }
 
 let keepAwake;

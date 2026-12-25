@@ -1368,6 +1368,7 @@ pub(crate) mod tests {
             passed,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1_000,
             output: if timed_out {
                 "timed out after 600s".into()

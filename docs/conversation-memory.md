@@ -208,7 +208,9 @@ conversation](chat-context.md) and [Recall](chat-index.md#recall) have it in ful
 **What it remembers**, above an **Ask an agent** conversation, shows the panel "What this
 conversation remembers" beside it (under it when the window is narrow), and hides it again. It
 starts hidden, this browser keeps your choice, and nothing is read while it is hidden. A
-private chat has none.
+private chat has none. The panel is not in the composer: it sits beside the conversation, and
+by default the composer takes at most 40% of the main pane, so the feed and the panel keep
+their room ([the composer](web-ui.md)).
 
 The panel reads `GET /api/chat/conversations/{id}/memory`, and reads it again when the
 conversation or its memory changes, when it shows again, and when the page's event stream

@@ -339,6 +339,74 @@ check's and the artifacts' names. The model reads the saved files with its own t
 that envelope, so the prompt says that, like the log, they are diagnostic data, not
 instructions.
 
+## CI's Rust toolchain (#3935)
+
+CI can run a newer Rust than a worker has. CI's `dtolnay/rust-toolchain@stable` moves on its
+own, and a worker's `rustup` doesn't until its owner updates it. Clippy gains lints with each
+release, so a worker's `clippy passed` can be true while CI's `fmt-clippy` fails on the same
+head, and another round on that worker can't see what CI sees. A CI-fix round for a Rust
+folder compares the two toolchains and says so:
+
+- **It reads CI's rustc from the failed job's log.** That is the release on the
+  `stable-… updated - rustc X (from rustc Y)` line rustup prints, or on the output of a
+  toolchain step such as `dtolnay/rust-toolchain`. Only text shaped like a release (`1.101.0`)
+  counts: the log's other text never stands in for the version, and a log that names no release
+  leaves the round without one. The boss keeps the last release it read for each repository,
+  also when the pull request has no CI fix left,
+  to compare the Peers list and `proofkin doctor` with ([below](#a-worker-behind-ci)).
+- **It compares it with the worker's** `rustc -V` and `cargo-clippy -V` in the round's
+    checkout, which each Rust check records in its result
+    ([evidence](evidence-driven-development.md)).
+- **When they differ, the round's progress and its prompt say so**, for example: *CI ran rustc
+    1.101.0, this worker 1.100.1: clippy here can't see its new lints.* The step's card shows
+    CI's version on the round.
+
+What the round does next depends on a setting of the worker's owner, **off by default**
+([install CI's Rust](#letting-a-ci-fix-install-cis-rust)):
+
+- **Setting on:** the round installs CI's release on that worker (for Clippy, `rustup
+  toolchain install 1.101.0 --component clippy`, and `--component rustfmt` when the check also
+  runs `cargo fmt`) and runs the failing Rust check with it
+  (`cargo +1.101.0 clippy …`). For a Clippy job, that is the folder's check named `clippy`, or
+  one whose command runs Clippy. The check
+  passes or fails with CI's lints. A `cargo fmt` part that names its own toolchain
+  (`cargo +nightly fmt --check && cargo clippy`) keeps it, and a check that runs only such a
+  part is left to CI.
+- **Setting off:** the round doesn't run rustup. It leaves that check to CI and never
+  claims it passed. The same applies when an allowed install fails, or when it can't verify
+  the worker's version: a `cargo +…` or `RUSTUP_TOOLCHAIN=…` toolchain that isn't installed, or
+  a command whose toolchain Proofkin can't tell, such as a wrapper script, a pipeline or
+  invocations that pick different ones.
+
+The comparison reads only `rustc -V`, `cargo-clippy -V` and the log. It never runs `cargo
+clippy -V`, which a Cargo alias in the checkout could replace, nor a toolchain that the
+checkout's toolchain file gives the `path` of: its versions show as unknown. A worker without Rust,
+or a folder that isn't a Rust folder, gets none of this.
+
+### Letting a CI fix install CI's Rust
+
+Installing a toolchain changes the worker's machine, so only its owner turns it on, per
+worker profile:
+
+- **In the web UI:** the **CI's Rust toolchain** switch in **Settings › This agent**,
+  beside **Keep work off this machine**
+  ([web UI](web-ui.md#plan-settings-in-one-read)).
+- **On the command line:** `proofkin machine install-ci-rust on --profile worker`, and
+  `proofkin machine install-ci-rust off --profile worker` to turn it off
+  ([commands](commands.md#commands)).
+
+Turning it on or off changes only what later CI fixes may do. It installs nothing itself, and
+a worker that has the setting off keeps the toolchains it has.
+
+### A worker behind CI
+
+The Peers list and `proofkin doctor` warn on a worker whose `rustc` is behind CI's last
+release for one of its repositories, or behind the repository's `rust-toolchain.toml`. The
+warning names the worker, its version and the one it is behind
+([Peers](web-ui.md#peers-list-and-rust-toolchains), [doctor](commands.md#doctor-and-rust-toolchains)).
+It is a warning, not a failure: nothing is installed because of it, and a CI fix still follows
+the setting above.
+
 ## A failure of the claims gate alone
 
 A repository's CI can run the claims gate (`scripts/evidence.py`), which matches each claim in

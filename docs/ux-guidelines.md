@@ -794,7 +794,8 @@ risk is a queue that hides what matters or looks emptier than it is.
 - A text box whose text is shown as Markdown gets a Write / Preview switch
   (`mdPreview.attach` in `ui/md-preview.js`) whose preview renders through the same
   `markdownShown` function as the place that shows the text later, so the two never
-  differ. The switch is **Write | Preview** at the box's top left, one radio group with
+  differ. The switch is **Write | Preview** at the box's top left (in the footer for
+  Chat and Lead), one radio group with
   the current option checked (`aria-checked`), never a lone button. Put it inside the
   field after its `<label for>`, never inside a wrapping
   `<label>` (the switch would take the label). Its Markdown shortcuts (Ctrl+B, Ctrl+I,
@@ -802,7 +803,7 @@ risk is a queue that hides what matters or looks emptier than it is.
   `document.execCommand` so the browser's undo takes them back, and list them in
   `aria-keyshortcuts`.
 - A text box that does something as you type says so in a short `.muted.small` hint
-  right under it, tied to the box with `aria-describedby` next to its other
+  right under it (in **?** in the composer), tied to the box with `aria-describedby` next to its other
   descriptions: a Markdown box names the marks with an example of each, `@` and `#` only
   where they suggest (the chat composer, `mentions: true`), and Ctrl+Shift+P; a plan's
   box (Plan mode, the plan editor's Text view) says it is colored as you type, that

@@ -289,6 +289,8 @@ answer("GET /api/plans/install-releases", { enabled: false });
 answer("PUT /api/plans/install-releases", (body) => body);
 answer("GET /api/plans/work-off", { enabled: false });
 answer("PUT /api/plans/work-off", (body) => body);
+answer("GET /api/plans/install-ci-rust", { enabled: false });
+answer("PUT /api/plans/install-ci-rust", (body) => body);
 answer("GET /api/plans/auto-limits", { enabled: false });
 answer("PUT /api/plans/auto-limits", (body) => body);
 answer("GET /api/plans/keep-awake", { mode: "plugged-in", status: "idle" });
@@ -360,7 +362,7 @@ const limitsInfo = {
 };
 answer("GET /api/limits", () => limitsInfo);
 answer("GET /api/plans/settings", () => {
-  const flags = ["auto-limits", "delegate-knowledge", "fix-main-first", "keep-awake", "work-off",
+  const flags = ["auto-limits", "delegate-knowledge", "fix-main-first", "keep-awake", "work-off", "install-ci-rust",
     "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "checks", "merge-queue", "merge",
     "delegate", "auto-resume", "limits"];
   return Object.fromEntries(flags.map((key) => {
@@ -467,7 +469,7 @@ run(statement("const chatList ="), "app.js");
 run(statement("const repoSettings ="), "app.js");
 sandbox.whenSettingsReady(sandbox.initSettingsControls);
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
-  "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
+  "plan-work-off", "plan-install-ci-rust", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-dialog", "confirm-cancel", "cancel-plan-dialog", "cancel-plan-"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
@@ -572,7 +574,7 @@ async function sectionsCases() {
   const expected = {
     identity: "boss · profile boss · internet", "your-name": "Ada Lovelace (your Work IQ display name)",
     "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
-    "install-releases": "Off",
+    "install-releases": "Off", "install-ci-rust": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "delegate-knowledge": "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
@@ -617,6 +619,20 @@ async function sectionsCases() {
   assert.equal($("#plan-work-off").textContent, "Let work run on this machine");
   S.settingsRefresh();
   assert.equal(nowValue("work-off"), "On");
+  const rust = $("#plan-install-ci-rust");
+  assert.equal(rust.getAttribute("role"), "switch");
+  assert.match(rust.textContent, /CI fixes install CI's Rust toolchain on this worker/);
+  assert.match(document.getElementById(rust.getAttribute("aria-describedby")).textContent, /leaves that check to CI/);
+  assert.equal(rust.getAttribute("aria-checked"), "false");
+  for (const enabled of [true, false]) {
+    const saving = writes(() => fire(rust, "click"));
+    assert.equal(rust.getAttribute("aria-disabled"), "true");
+    assert.equal(rust.textContent, "Saving…");
+    assert.deepEqual(await saving, [{ method: "PUT", path: "/api/plans/install-ci-rust", body: { enabled } }]);
+    S.settingsRefresh();
+    assert.equal(rust.getAttribute("aria-checked"), String(enabled));
+    assert.equal(nowValue("install-ci-rust"), enabled ? "On" : "Off");
+  }
   // Automatic limits (#1114): off by default; on, the boss applies proposals within ranges.
   assert.equal($("#plan-auto-limits").textContent, "Apply limits within the owners' ranges");
   assert.deepEqual(await writes(() => fire($("#plan-auto-limits"), "click")),
@@ -924,6 +940,10 @@ async function mainCases() {
   const main = $(".layout");
   // The peers, the conversation and the tasks stay; no configuration card does.
   assert.ok($("#peers-pane") && $("#main") && $("#tasks-pane") && $("#composer") && $("#feed"));
+  const help = $("#chat-help");
+  assert.ok($("#chat-card").contains(help) && help.hasAttribute("popover"));
+  assert.equal(help.getAttribute("role"), "region", "message help opens on the main page, not as a settings dialog");
+  assert.equal($("#chat-card .composer-help").getAttribute("popovertarget"), help.id);
   const cards = main.querySelectorAll("section.card");
   assert.deepEqual(cards.map((c) => c.getAttribute("aria-labelledby")), ["peers-h"], "the peers card is the main page's only card");
   assert.equal(main.querySelectorAll("[data-setting]").length, 0);
@@ -931,7 +951,7 @@ async function mainCases() {
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
-    "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
+    "plan-install-ci-rust", "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
     "plan-checks-control"];
   for (const id of moved) assert.equal(document.getElementById(id), null, `#${id} waits for Settings`);
   go("#settings/peers");
@@ -3024,9 +3044,10 @@ async function standinTryCases() {
 async function dialogsCases() {
   S.initSettings(win);
   go("#settings/standin");
-  for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog"]) {
+  for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog",
+    "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog"]) {
     assert.ok(DIALOGS.includes(id), `${id} is among the guarded dialogs`);
-    assert.equal($(`#${id}`).firstElementChild.localName, "template", "memory controls wait for the picker to open");
+    assert.equal($(`#${id}`).firstElementChild.localName, "template", `${id} waits for first use`);
   }
   const confirm = sandbox.prepareDialog("#confirm-dialog");
   const ok = $("#confirm-ok");

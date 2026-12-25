@@ -242,9 +242,11 @@ pub(crate) struct FlakeReruns {
     judged: Vec<FailedCheck>,
     /// The looks that found no log of a head no CI fix is left for.
     looks: u32,
+    /// The stalled head's job log can explain its failure even without another fix round.
+    pub(crate) ci_rustc: Option<String>,
 }
 
-fn same_attempts(one: &[FailedCheck], other: &[FailedCheck]) -> bool {
+pub(crate) fn same_attempts(one: &[FailedCheck], other: &[FailedCheck]) -> bool {
     !one.is_empty()
         && one.len() == other.len()
         && one
@@ -359,6 +361,7 @@ impl FlakeReruns {
     ) -> Result<FlakeRerun> {
         if !self.waits_for(checks) {
             let mut logs = Vec::new();
+            self.ci_rustc = None;
             for check in checks {
                 let Some(log) = check.own_log(repo, creds).await else {
                     self.looks += 1;
@@ -367,6 +370,9 @@ impl FlakeReruns {
                     }
                     return Ok(FlakeRerun::No);
                 };
+                if self.ci_rustc.is_none() {
+                    self.ci_rustc.clone_from(&log.rustc);
+                }
                 logs.push(log);
             }
             let failures: Vec<_> = checks.iter().zip(&logs).collect();

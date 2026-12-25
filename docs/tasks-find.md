@@ -18,7 +18,7 @@ From an idea, Tasks, Health, Knowledge, Skills, Schedules, Evidence runs and the
 
   | Qualifier | Matches | Example |
   |---|---|---|
-  | `is:` | its state: `running`, `waiting`, `failed`, `done`, `cancelled`, `skipped`, `paused`; `needs-me`, what [Tasks' Needs you](tasks-groups.md) holds; `held`, a merge held while its work goes on; a run's `passed`; a schedule's `active`, or its last run's `passed`, `failed`, `missed`, `not-run`, `no-claims` or `cancelled`; a request's `new`, `triaged` or `waiting`; a monitor's `up`, `failing`, `incident`, `unknown` or `misconfigured` (can't run), and `missed` while it misses its SLO; a topic's `tsg`, `active`, `draft` or `cut`; a skill's `profile` (yours), `plugin` or `built-in` | `is:failed`, `is:needs-me` |
+  | `is:` | its state: `running`, `waiting`, `failed`, `done`, `cancelled`, `skipped`, `paused`; `needs-me`, what [Tasks' Needs you](tasks-groups.md) holds; `held`, a merge held while its work goes on; a run's `passed`; a schedule's `active`, or its last run's `passed`, `failed`, `skipped`, `missed`, `not-run`, `no-claims` or `cancelled`; a request's `new`, `triaged` or `waiting`; a monitor's `up`, `failing`, `incident`, `unknown` or `misconfigured` (can't run), and `missed` while it misses its SLO; a topic's `tsg`, `active`, `draft` or `cut`; a skill's `profile` (yours), `plugin` or `built-in` | `is:failed`, `is:needs-me` |
   | `peer:` | the peer (its real or shown-as name), squad, or who asked, in part | `peer:builder` |
   | `repo:` | the repository its step works in, or its pull request's or issue's, in part | `repo:acme/app` |
   | `plan:` | its plan's number | `plan:41` |

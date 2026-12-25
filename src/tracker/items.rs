@@ -102,6 +102,129 @@ impl Tracker {
         self.read_items(&ItemsRead::default()).await
     }
 
+    /// Change the GitHub relationship, not the issue text. Resolve both numbers with
+    /// this tracker's account before sending a mutation.
+    pub async fn set_blocked_by(
+        &self,
+        number: u64,
+        blocker: &NamedIssue,
+        blocked: bool,
+    ) -> Result<()> {
+        let repo = blocker.repo().unwrap_or(&self.config.repo);
+        if !crate::github::valid_repo_slug(repo) || number == 0 || blocker.number() == 0 {
+            bail!("expected an issue and a blocking issue");
+        }
+        if repo.eq_ignore_ascii_case(&self.config.repo) && number == blocker.number() {
+            bail!("an issue can't block itself");
+        }
+        let issues = self
+            .issues_by_repo(
+                [
+                    (self.config.repo.as_str(), number),
+                    (repo, blocker.number()),
+                ]
+                .into_iter(),
+            )
+            .await?;
+        let id = &issues[self.config.repo.as_str()][&number].id;
+        let blocking = &issues[repo][&blocker.number()].id;
+        if id.is_empty() || blocking.is_empty() {
+            bail!("GitHub didn't give both issue IDs");
+        }
+        let (field, input) = if blocked {
+            ("addBlockedBy", "AddBlockedByInput")
+        } else {
+            ("removeBlockedBy", "RemoveBlockedByInput")
+        };
+        let change = op(
+            field,
+            input,
+            json!({ "issueId": id, "blockingIssueId": blocking }),
+        );
+        self.run_ops("SetBlockedBy", vec![change])
+            .await
+            .pop()
+            .context("GitHub didn't answer the blocked-by change")??;
+        Ok(())
+    }
+
+    /// The backlog needs every open page, but not the sub-issue trees or dependencies
+    /// inferred from prose. Never substitute all open issues for an unreadable board, nor
+    /// a part of a board too long to read: a blocker could be on the pages left out.
+    pub(crate) async fn backlog_items(&self) -> Result<Vec<Item>> {
+        if self.config.project.is_some() && self.board.is_none() {
+            bail!(
+                "{}",
+                self.board_problem
+                    .as_deref()
+                    .unwrap_or("can't read the board")
+            );
+        }
+        let read = ItemsRead {
+            state: Some(ItemState::Open),
+            ..Default::default()
+        };
+        let mut cursor = Some(ItemsCursor::first(&read, self.board.is_some()));
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut blocked_by = true;
+        while let Some(at) = cursor {
+            if !seen.insert(at.to_string()) {
+                bail!("GitHub repeated a page of board items");
+            }
+            if seen.len() > super::cache::MAX_PAGES {
+                bail!(
+                    "the backlog reads at most {} open items, and {} has more",
+                    super::cache::MAX_PAGES * ITEM_PAGE,
+                    self.config.repo
+                );
+            }
+            let mut page = Vec::new();
+            cursor = self
+                .items_page(&read, at, &mut page, &mut blocked_by, &mut Vec::new())
+                .await?;
+            if !blocked_by {
+                bail!("{NO_BLOCKED_BY}");
+            }
+            for (mut item, mut issue) in page {
+                // A combined plan can name another open board issue even when it
+                // isn't Ready on its own. Its blockers still hold the whole plan.
+                if item.repo.is_some() || item.kind != "issue" || !item.open {
+                    continue;
+                }
+                let nodes = issue
+                    .pointer("/blockedBy/nodes")
+                    .and_then(Value::as_array)
+                    .context("GitHub didn't return the blocked-by issues")?;
+                // Board items shows at most MAX_NEEDS. Don't miss an open issue past
+                // that cut, even if every one of the first page is closed.
+                if nodes.len() == MAX_NEEDS {
+                    let data = self
+                        .api
+                        .graphql(
+                            "query Blockers($id: ID!) { node(id: $id) { ... on Issue { blockedBy(first: 100) { totalCount nodes { number title url state repository { nameWithOwner } } } } } }",
+                            json!({ "id": item.id }),
+                        )
+                        .await?
+                        .ok()?;
+                    issue = data["node"].clone();
+                }
+                item.needs = self.blockers(&issue);
+                if issue["blockedBy"]["totalCount"]
+                    .as_u64()
+                    .is_some_and(|n| n != item.needs.len() as u64)
+                    || issue["blockedBy"]["nodes"]
+                        .as_array()
+                        .is_none_or(|nodes| nodes.len() != item.needs.len())
+                {
+                    bail!("GitHub didn't return all the blocked-by issues");
+                }
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
     /// The items `read` asks for, [`ITEM_PAGE`] to a page, up to `read.pages` pages from
     /// `read.after`, each issue with its sub-issues and the issues it needs. `next` says
     /// where the pages after them start.
@@ -622,17 +745,8 @@ impl Tracker {
                 needs.push(need);
             }
         };
-        for b in v
-            .pointer("/blockedBy/nodes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(number) = b.get("number").and_then(Value::as_u64) {
-                let mut need = Need::new(number, self.other_repo(b), "blocked_by");
-                need.fill(b);
-                add(need);
-            }
+        for need in self.blockers(v) {
+            add(need);
         }
         let body = v.get("body").and_then(Value::as_str).unwrap_or_default();
         for (repo, number) in needs_in(body) {
@@ -642,6 +756,20 @@ impl Tracker {
         }
         needs.truncate(MAX_NEEDS);
         needs
+    }
+
+    fn blockers(&self, v: &Value) -> Vec<Need> {
+        v.pointer("/blockedBy/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let mut need =
+                    Need::new(b.get("number")?.as_u64()?, self.other_repo(b), "blocked_by");
+                need.fill(b);
+                Some(need)
+            })
+            .collect()
     }
 
     /// The issues and pull requests `wanted` (`(repository, number)`, as
@@ -1292,13 +1420,13 @@ pub struct SubIssue {
 }
 
 /// An issue (or pull request) an item needs done first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
     pub number: u64,
     /// Its repository, when it isn't the tracker's.
     pub repo: Option<String>,
     /// `blocked_by` (GitHub's relationship) or `body` ("Needs #N" in the item's text).
-    pub source: &'static str,
+    pub source: std::borrow::Cow<'static, str>,
     /// Its title, state (`open`, `closed` or `merged`) and URL, when GitHub gave them.
     pub title: Option<String>,
     pub state: Option<String>,
@@ -1310,7 +1438,7 @@ impl Need {
         Need {
             number,
             repo,
-            source,
+            source: source.into(),
             title: None,
             state: None,
             url: None,
@@ -1328,6 +1456,10 @@ impl Need {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backlog::{
+        Action, Backlogs, Order, Outcome, ReadyPlan, Settings, Wait as BacklogWait,
+    };
+    use crate::plan::waits::Running;
     use crate::tracker::testing::{Fake, config};
     use std::sync::Mutex;
 
@@ -1440,6 +1572,509 @@ mod tests {
             .collect();
         json!({ "data": { "node": { "items": {
             "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next }, "nodes": nodes } } } })
+    }
+
+    fn ready(number: u64) -> Value {
+        let mut issue = gh_issue("acme/app", number, true, 0, "");
+        issue["blockedBy"] = json!({ "nodes": [] });
+        issue
+    }
+
+    async fn backlog_board(numbers: &[u64]) -> Tracker {
+        let items: Vec<_> = numbers.iter().map(|&n| (Some("Ready"), ready(n))).collect();
+        canned(true, move |name, _, _| {
+            assert_eq!(name, "Items");
+            board_page(items.clone(), None)
+        })
+        .await
+        .1
+    }
+
+    #[tokio::test]
+    async fn backlog_refuses_invalid_set_sizes_and_keeps_repositories_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let mut config = backlog_board(&[1]).await.config;
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.set_size, 5);
+        for size in [1, 10, 0, 11] {
+            let valid = matches!(size, 1 | 10);
+            let parsed = serde_json::from_value::<Settings>(json!({ "set_size": size }));
+            assert_eq!(parsed.is_ok(), valid);
+            let result = Backlogs::update(&profile, &config, |run| {
+                run.settings.set_size = size;
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), valid);
+        }
+        config.repo = "acme/other".into();
+        Backlogs::update(&profile, &config, |run| {
+            run.settings.enabled = true;
+            Ok(())
+        })
+        .unwrap();
+        let saved = Backlogs::load(&profile).unwrap();
+        assert!(saved.get(&config).unwrap().settings.enabled);
+        config.repo = "Acme/App".into();
+        let app = saved.get(&config).unwrap();
+        assert!(!app.settings.enabled);
+        assert_eq!(app.settings.set_size, 10);
+        config.host = "git.example.org".into();
+        assert!(saved.get(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn backlog_orders_ready_items_across_pages_and_promotes_next_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (_, tracker) = canned(true, |name, _, vars| {
+            assert_eq!(name, "Items");
+            let labeled = |n, day, labels: &[&str]| {
+                let mut issue = ready(n);
+                issue["createdAt"] = json!(format!("2026-02-{day:02}T00:00:00Z"));
+                issue["labels"] = json!({ "nodes": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() });
+                (Some("Ready"), issue)
+            };
+            if vars["after"].is_null() {
+                board_page(vec![
+                    labeled(11, 5, &["P1", "Sev4", "bug"]),
+                    labeled(12, 4, &["p0", "enhancement"]),
+                    (Some("Todo"), ready(17)),
+                    (Some("Ready"), gh_issue("acme/other", 12, true, 0, "")),
+                    (Some("Ready"), ready(18)),
+                ], Some("more"))
+            } else {
+                assert_eq!(vars["after"], "more");
+                board_page(vec![
+                    labeled(13, 1, &["Sev-1", "documentation"]),
+                    labeled(14, 2, &["P1", "Sev 2", "enhancement"]),
+                    labeled(15, 3, &["bug"]),
+                    labeled(16, 6, &[]),
+                ], None)
+            }
+        }).await;
+        let running = [Running {
+            repo: Some("acme/app".into()),
+            issues: vec![NamedIssue::Local(18)],
+            ..Default::default()
+        }];
+        for (order, expected) in [
+            (Order::Priority, [12, 14, 11, 13, 15]),
+            (Order::Severity, [13, 14, 11, 15, 12]),
+            (Order::Kind, [15, 11, 14, 12, 13]),
+            (Order::Age, [13, 14, 15, 12, 11]),
+            (Order::Manual, [11, 12, 13, 14, 15]),
+        ] {
+            Backlogs::update(&profile, &tracker.config, |run| {
+                run.settings = Settings {
+                    enabled: true,
+                    order,
+                    manual: vec![11, 12],
+                    grace_secs: 0,
+                    ..Default::default()
+                };
+                Ok(())
+            })
+            .unwrap();
+            let status = tracker
+                .backlog_status(&profile, &running, 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                status.next.iter().map(|i| i.number).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(status.waiting.len(), 1);
+            assert_eq!(status.waiting[0].number, 16);
+            assert_eq!(status.waiting[0].reason, BacklogWait::Set);
+        }
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.next = vec![17, 16, 15, 16, 18];
+            Ok(())
+        })
+        .unwrap();
+        let status = tracker
+            .backlog_status(&profile, &running, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            status.next.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [16, 15, 11, 12, 13]
+        );
+    }
+
+    #[tokio::test]
+    async fn backlog_waits_only_for_github_blockers_and_changes_them_by_issue_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let blocked = Mutex::new(false);
+        let (_, mut tracker) = canned(true, move |name, query, vars| match name {
+            "Issues" => {
+                let issue = match vars["name"].as_str().unwrap() {
+                    "app" => gh_issue("acme/app", 7, true, 0, ""),
+                    "lib" => gh_issue("acme/lib", 7, true, 0, ""),
+                    other => panic!("{other}"),
+                };
+                json!({ "data": { "repository": { "n7": issue } } })
+            }
+            "SetBlockedBy" => {
+                let mut linked = blocked.lock().unwrap();
+                let field = if *linked {
+                    "removeBlockedBy"
+                } else {
+                    "addBlockedBy"
+                };
+                assert!(query.contains(&format!("{field}(input: $m0)")));
+                assert_eq!(
+                    vars["m0"],
+                    json!({ "issueId": "I-acme/app-7", "blockingIssueId": "I-acme/lib-7" })
+                );
+                *linked = !*linked;
+                json!({ "data": { "m0": { "clientMutationId": null } } })
+            }
+            "Items" => {
+                assert!(query.contains("blockedBy("));
+                let mut issue = gh_issue("acme/app", 7, true, 0, "Needs #20");
+                let mut needs = vec![gh_issue("acme/app", 8, false, 0, "")];
+                if *blocked.lock().unwrap() {
+                    needs.push(gh_issue("acme/lib", 7, true, 0, ""));
+                    needs.push(gh_issue("acme/app", 9, true, 0, ""));
+                }
+                issue["blockedBy"] = json!({ "nodes": needs });
+                board_page(
+                    vec![(Some("Ready"), issue), (Some("Ready"), ready(10))],
+                    None,
+                )
+            }
+            other => panic!("{other}"),
+        })
+        .await;
+        // Don't schedule refreshes of another test's global item cache on this runtime.
+        tracker.config.host = "backlog.example.org".into();
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.settings.next = vec![7];
+            run.settings.set_size = 1;
+            Ok(())
+        })
+        .unwrap();
+        let blocker = NamedIssue::parse("acme/lib#7").unwrap();
+        tracker.set_blocked_by(7, &blocker, true).await.unwrap();
+        let status = tracker.backlog_status(&profile, &[], 100).await.unwrap();
+        let BacklogWait::BlockedBy { issues } = &status.waiting[0].reason else {
+            panic!("{status:?}")
+        };
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].repo.as_deref(), Some("acme/lib"));
+        assert_eq!(issues[0].number, 7);
+        assert_eq!(issues[1].number, 9);
+        assert_eq!(
+            status.waiting[1].reason,
+            BacklogWait::Person {
+                until_unix: Some(2800)
+            }
+        );
+        tracker.set_blocked_by(7, &blocker, false).await.unwrap();
+        let status = tracker.backlog_status(&profile, &[], 5000).await.unwrap();
+        assert_eq!(status.waiting[0].number, 7);
+        assert_eq!(
+            status.waiting[0].reason,
+            BacklogWait::Person {
+                until_unix: Some(7700)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_combined_backlog_plan_waits_for_a_folded_issues_blocker_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let open = Arc::new(Mutex::new(true));
+        let blocked = open.clone();
+        let (_, tracker) = canned(true, move |name, _, _| {
+            assert_eq!(name, "Items");
+            let mut folded = ready(2);
+            let blocker = gh_issue("acme/lib", 9, *blocked.lock().unwrap(), 0, "");
+            folded["blockedBy"] = json!({ "nodes": [blocker] });
+            board_page(
+                vec![(Some("Ready"), ready(1)), (Some("Todo"), folded)],
+                None,
+            )
+        })
+        .await;
+        let text = "track: acme/app#1\nwork @worker issue=acme/app#2 Fix both";
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.save_plan(1, ReadyPlan::checked(text.into(), &[])?, false);
+            run.approve(1, text)
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 100).await.unwrap();
+        assert!(status.next.is_empty());
+        assert_eq!(status.waiting.len(), 1);
+        assert!(
+            matches!(&status.waiting[0].reason, BacklogWait::BlockedBy { issues } if issues[0].number == 9)
+        );
+        *open.lock().unwrap() = false;
+        assert_eq!(
+            tracker
+                .reserve_backlog_plan(&profile, &[], 101)
+                .await
+                .unwrap(),
+            Some((1, text.to_owned()))
+        );
+        let status = tracker.backlog_status(&profile, &[], 102).await.unwrap();
+        assert_eq!(status.current, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn backlog_does_not_miss_a_blocker_past_the_board_display_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (_, tracker) = canned(true, |name, _, _| {
+            let mut issues: Vec<_> = (1..=20).map(|n| gh_issue("acme/app", n, false, 0, "")).collect();
+            if name == "Blockers" {
+                issues.push(ready(21));
+                return json!({ "data": { "node": { "blockedBy": { "totalCount": 21, "nodes": issues } } } });
+            }
+            assert_eq!(name, "Items");
+            let mut issue = ready(22);
+            issue["blockedBy"] = json!({ "nodes": issues });
+            board_page(vec![(Some("Ready"), issue)], None)
+        }).await;
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.settings.grace_secs = 0;
+            Ok(())
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 0).await.unwrap();
+        assert!(status.next.is_empty());
+        assert!(
+            matches!(&status.waiting[0].reason, BacklogWait::BlockedBy { issues } if issues.len() == 1 && issues[0].number == 21)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_longer_than_it_reads_is_refused_not_read_in_part() {
+        let pages = crate::tracker::cache::MAX_PAGES as u64;
+        for (last, read) in [(pages, true), (pages + 1, false)] {
+            let (api, tracker) = canned(true, move |name, _, vars| {
+                assert_eq!(name, "Items");
+                let page = vars["after"].as_str().map_or(1, |n| n.parse().unwrap());
+                let next = (page < last).then(|| (page + 1).to_string());
+                board_page(vec![(Some("Ready"), ready(page))], next.as_deref())
+            })
+            .await;
+            let items = tracker.backlog_items().await;
+            assert_eq!(api.asked("Items").len() as u64, pages);
+            match items {
+                Ok(items) => assert!(read && items.len() as u64 == pages),
+                Err(error) => assert!(!read && error.to_string().contains("at most"), "{error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backlog_grace_survives_restart_and_a_refused_draft_is_flagged_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let tracker = backlog_board(&[1, 2]).await;
+        let status = tracker.backlog_status(&profile, &[], 0).await.unwrap();
+        assert_eq!(status.waiting[0].reason, BacklogWait::Off);
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.settings.set_size = 1;
+            Ok(())
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 100).await.unwrap();
+        assert_eq!(
+            status.waiting[0].reason,
+            BacklogWait::Person {
+                until_unix: Some(2800)
+            }
+        );
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let tracker = backlog_board(&[1, 2]).await;
+        for (paused, auto, now, reason) in [
+            (true, true, 2798, BacklogWait::Paused),
+            (
+                false,
+                true,
+                2799,
+                BacklogWait::Person {
+                    until_unix: Some(2800),
+                },
+            ),
+            (false, false, 2800, BacklogWait::Person { until_unix: None }),
+        ] {
+            Backlogs::update(&profile, &tracker.config, |run| {
+                run.settings.paused = paused;
+                run.settings.auto_draft = auto;
+                Ok(())
+            })
+            .unwrap();
+            let status = tracker.backlog_status(&profile, &[], now).await.unwrap();
+            assert_eq!(status.waiting[0].reason, reason);
+        }
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.auto_draft = true;
+            Ok(())
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 2800).await.unwrap();
+        assert_eq!(status.next[0].action, Action::Draft);
+        let why = "Nothing proves C-1, so it will end unverified.";
+        let problem = Problem {
+            error: false,
+            code: Some("unproven-claim"),
+            message: why.into(),
+            step: None,
+            claim: Some("C-1".into()),
+            info: false,
+            details: Vec::new(),
+            fixes: Vec::new(),
+        };
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.save_plan(
+                1,
+                ReadyPlan::checked("claim C-1: work".into(), &[problem])?,
+                true,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 9000).await.unwrap();
+        assert!(status.next.is_empty());
+        assert_eq!(
+            status.waiting[0].reason,
+            BacklogWait::DraftRefused { why: why.into() }
+        );
+        assert_eq!(
+            status.waiting[1].reason,
+            BacklogWait::Person {
+                until_unix: Some(11700)
+            }
+        );
+        let saved = Backlogs::load(&profile).unwrap();
+        let plan = saved.get(&tracker.config).unwrap().plan(1).unwrap();
+        assert_eq!(plan.check[0].message, why);
+        assert!(!plan.approved);
+    }
+
+    #[tokio::test]
+    async fn backlog_reuses_a_failed_items_slot_without_starting_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let tracker = backlog_board(&[1, 2]).await;
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.settings.set_size = 1;
+            run.settings.gap_secs = 0;
+            for n in [1, 2] {
+                run.save_plan(
+                    n,
+                    ReadyPlan::checked(format!("do @worker Item {n}"), &[])?,
+                    true,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        let first = tracker
+            .reserve_backlog_plan(&profile, &[], 100)
+            .await
+            .unwrap();
+        assert_eq!(first.unwrap().0, 1);
+        assert!(
+            tracker
+                .reserve_backlog_plan(&profile, &[], 100)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.finish(1, Outcome::Failed("checks".into()))
+        })
+        .unwrap();
+        let second = tracker
+            .reserve_backlog_plan(&profile, &[], 101)
+            .await
+            .unwrap();
+        assert_eq!(second.unwrap().0, 2);
+        let saved = Backlogs::load(&profile).unwrap();
+        assert_eq!(
+            saved.get(&tracker.config).unwrap().outcome(1),
+            Some(&Outcome::Failed("checks".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn backlog_reserves_saved_text_and_keeps_the_gap_set_and_release_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let tracker = backlog_board(&[1, 2, 3]).await;
+        let text = "track: #1\r\ndo @worker Work on it\r\n";
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.settings.enabled = true;
+            run.settings.set_size = 2;
+            run.settings.wait_for_release = true;
+            run.save_plan(1, ReadyPlan::checked(text.into(), &[])?, false);
+            assert!(run.approve(1, text.trim()).is_err());
+            run.approve(1, text)?;
+            for n in [2, 3] {
+                run.save_plan(
+                    n,
+                    ReadyPlan::checked(format!("do @worker Item {n}"), &[])?,
+                    true,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            tracker
+                .reserve_backlog_plan(&profile, &[], 100)
+                .await
+                .unwrap(),
+            Some((1, text.into()))
+        );
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let tracker = backlog_board(&[2, 3]).await;
+        let status = tracker.backlog_status(&profile, &[], 159).await.unwrap();
+        assert_eq!(status.current, [1]);
+        assert_eq!(
+            status.waiting[0].reason,
+            BacklogWait::Gap { until_unix: 160 }
+        );
+        assert_eq!(
+            tracker
+                .reserve_backlog_plan(&profile, &[], 160)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            2
+        );
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.finish(1, Outcome::Failed("checks".into()))
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 220).await.unwrap();
+        assert_eq!(status.current, [1, 2]);
+        assert_eq!(status.waiting[0].reason, BacklogWait::Set);
+        Backlogs::update(&profile, &tracker.config, |run| {
+            run.finish(2, Outcome::Passed)
+        })
+        .unwrap();
+        let status = tracker.backlog_status(&profile, &[], 221).await.unwrap();
+        assert!(status.awaiting_release);
+        assert_eq!(status.waiting[0].reason, BacklogWait::Release);
+        Backlogs::update(&profile, &tracker.config, |run| run.released()).unwrap();
+        let status = tracker.backlog_status(&profile, &[], 222).await.unwrap();
+        assert!(status.current.is_empty());
+        assert_eq!(status.next[0].number, 3);
     }
 
     /// How many sub-issues a page of `query` asks for.
