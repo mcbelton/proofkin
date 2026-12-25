@@ -217,15 +217,17 @@ function paneSectionScheduleState(s) {
 function paneSectionSchedulesSpec() {
   // When it runs next, while it waits for that; one running, paused or without a next run last.
   const next = (s) => (s.enabled && s.next_unix && !s.running ? s.next_unix : Infinity);
-  const last = [["passed", "Passed"], ["failed", "Failed"], ["missed", "Missed"], ["not-run", "Didn't start"],
+  const lastAt = (s) => s.last_skip?.due_unix ?? s.last_run_unix ?? 0;
+  const status = (s) => s.last_skip ? "skipped" : s.last_status;
+  const last = [["passed", "Passed"], ["failed", "Failed"], ["skipped", "Skipped"], ["missed", "Missed"], ["not-run", "Didn't start"],
     ["no-claims", "No claims"], ["cancelled", "Cancelled"]];
   return {
     id: "schedules", pane: "tasks", prefix: "schedules-", label: "Schedules",
     chips: [
       ...[["running", "Running"], ["active", "Active"], ["paused", "Paused"]]
         .map(([value, label]) => ({ param: "state", value, label, test: (s) => paneSectionScheduleState(s) === value })),
-      ...last.map(([value, label]) => ({ param: "last", value, label, test: (s) => s.last_status === value })),
-      { param: "last", value: "never", label: "Not run yet", test: (s) => !s.last_status },
+      ...last.map(([value, label]) => ({ param: "last", value, label, test: (s) => status(s) === value })),
+      { param: "last", value: "never", label: "Not run yet", test: (s) => !status(s) },
     ],
     groups: [
       { param: "state", label: "State" },
@@ -238,7 +240,7 @@ function paneSectionSchedulesSpec() {
         compare: (a, b) => (next(a) === next(b) ? 0 : next(a) - next(b)) || paneSectionByName(a, b),
       },
       { value: "name", label: "Name A–Z", compare: paneSectionByName },
-      { value: "last", label: "Ran last first", compare: (a, b) => (b.last_run_unix ?? 0) - (a.last_run_unix ?? 0) },
+      { value: "last", label: "Ran last first", compare: (a, b) => lastAt(b) - lastAt(a) },
     ],
   };
 }

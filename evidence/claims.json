@@ -1821,6 +1821,15 @@
       "live": ["boss ran a missed scheduled plan on its own as an evidence run"]
     },
     {
+      "id": "SCH-CHECK",
+      "area": "squads",
+      "claim": "The schedules API and schedule add check plans before saving (#3609). They refuse unknown peers with the plan check's message, check connected peers' offers, and warn instead of refusing a peer that is only offline. A refused edit or replacement leaves the old schedule intact.",
+      "tests": [
+        "ui::schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer",
+        "ui::schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders"
+      ]
+    },
+    {
       "id": "RHS-1",
       "area": "design",
       "claim": "The rehearse playbook rehearses a feature's reviews before they happen: agents on a squad play the tech lead, the security and privacy champions, the product owner, leadership and a customer in parallel (stakeholder-simulation skill), and a synthesis (feedback-synthesis skill) writes the rehearsal, proven by review:rehearsal (readiness, each audience's likely verdict, a severity and an action for every concern, at least 3 prepared answers), before the owner decides what to fix. spec check runs review:rehearsal once a rehearsal exists.",

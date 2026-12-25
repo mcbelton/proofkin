@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "SCH-CLOCK-3622",
+      "area": "squads",
+      "claim": "A local time skipped by the spring clock change runs at the first valid minute after the gap that day. A repeated autumn time runs only at its first occurrence. The next day uses the usual scheduled time.",
+      "tests": [
+        "lib::schedule::a_time_in_the_spring_gap_runs_once_at_the_first_valid_minute",
+        "lib::schedule::a_repeated_autumn_time_runs_only_at_its_first_occurrence",
+        "lib::schedule::an_overlapping_run_skips_the_adjusted_clock_change_slot_only_once"
+      ]
+    }
+  ]
+}

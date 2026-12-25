@@ -188,15 +188,16 @@ use repo_links::{
     repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
-    approvals_in_running_ui, check_health, deps_take_in_running_ui, freeze_merges_in_running_ui,
-    hold_pull_in_running_ui, idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
-    pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
-    running_link,
+    approvals_in_running_ui, check_health, check_schedule_plan, deps_take_in_running_ui,
+    freeze_merges_in_running_ui, hold_pull_in_running_ui, idea_in_running_ui,
+    merge_pull_in_running_ui, move_step_in_running_ui, pause_plan_in_running_ui,
+    repo_connect_member_in_running_ui, retry_pull_in_running_ui, running_link, schedule_listing,
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
     open_run_pull_request, resume_preview, run_details, run_file, run_links, runs_stats,
 };
+pub use schedules::{ScheduleListing, ScheduleMessages};
 use schedules::{
     ToggleBody, add_schedule, edit_schedule, list_schedules, preview_when, remove_project,
     remove_schedule, remove_squad, run_schedule, save_project, save_squad, toggle_schedule,
@@ -2819,6 +2820,7 @@ async fn start_inner(
                 .put(edit_schedule),
         )
         .route("/api/schedules/{name}/run", post(run_schedule))
+        .route("/api/schedule-check", post(schedules::check_schedule))
         .route("/api/schedule-preview", post(preview_when))
         .route("/api/runs", get(list_runs))
         // Where the runs' time and premium requests went, from their ledgers (#2267).

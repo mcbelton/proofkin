@@ -108,7 +108,8 @@ async function heldBackPastItsLimit() {
   }
 
   // Requests known to do slow work wait 10 minutes; checks tried once wait as long as they run.
-  for (const path of ["/api/repos/app/sync", "/api/tracker/items?state=open"]) {
+  for (const path of ["/api/repos/app/sync", "/api/tracker/items?state=open",
+    "/api/schedule-check", "/api/schedules", "/api/schedules/nightly"]) {
     held = await holdBack(path, 15000);
     assert.equal(held.ended, null, `${path} waits past 15 s`);
     await advance(10 * 60 * 1000 - 15000);

@@ -3221,6 +3221,10 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .day-toggles .day input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
 .when-preview { margin: 0; font-size: 12.5px; font-weight: 400; color: var(--muted); min-height: 1.4em; }
 .when-preview[data-state="bad"] { color: var(--danger); }
+#schedule-warning, #schedule-error { white-space: pre-line; overflow-wrap: anywhere; }
+#schedule-warning:empty { display: none; }
+#schedule-form[data-saved] > :is(label, fieldset, #schedule-desc, #schedule-error),
+#schedule-form[data-saved] #schedule-submit { display: none; }
 .last-run { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .last-run .btn.link { font-size: 12.5px; }
 
