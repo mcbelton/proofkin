@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-REVERT-WAITS-3939-1",
+      "area": "fix main first",
+      "claim": "Issue #3939: the boss proposes no revert while a review, approval or shipping step of the fix's plan is next in turn but not sent yet, or waits in a review round while the work is fixed. While a stopped run on the issue waits for its automatic or queued resume, the boss proposes no revert and doesn't say that find gave no verdict; with automatic resumes off, a pending automatic resume holds nothing back.",
+      "tests": [
+        "lib::ui::fix_main::a_fix_in_a_review_round_ready_to_ship_or_waiting_for_approval_blocks_a_revert",
+        "fix_main::no_revert_and_no_verdict_notice_while_a_stopped_run_waits_to_be_resumed"
+      ]
+    }
+  ]
+}
