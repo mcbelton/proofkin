@@ -1,11 +1,11 @@
 // ---------- chat context: receipts, question ids and history pages (#2064, part 3) ----------
 // Under each answer in Ask an agent, a Context chip lists its receipt: what the context of the
-// question it answers used and withheld, by the messages' ids, with why, the tokens of each part
-// and the budget (docs/chat-context.md). Each question gets a ULID when it is written, and a
-// retry sends it again, so the agent asks and keeps it once. A conversation opens at its latest
-// page of messages; the older ones come a page at a time as it is scrolled up, or with Show
-// earlier messages. One continued from another past its soft limit links to it. Settings › Data
-// and retention sets the context's limit.
+// question it answers used and withheld, each named as What it remembers names it (#3687), with
+// why, the tokens of each part and the budget (docs/chat-context.md). Each question gets a ULID
+// when it is written, and a retry sends it again, so the agent asks and keeps it once. A
+// conversation opens at its latest page of messages; the older ones come a page at a time as it is
+// scrolled up, or with Show earlier messages. One continued from another past its soft limit links
+// to it. Settings › Data and retention sets the context's limit.
 
 /** A new ULID for time `now` (ms): 10 characters of the time, then 16 random ones, in
  * Crockford's base 32, as the agent checks a question's id. */
@@ -61,7 +61,7 @@ function chatAskedAlready(thread, sent) {
 // ---------- the Context chip ----------
 /** A part of a receipt, as the chip names it. */
 function chatReceiptPart(part) {
-  return { turn: "Turn", pinned: "Pinned item", summary: "Summary", excerpt: "Excerpt" }[part] ?? part;
+  return { turn: "Turn", pinned: "Pinned item", summary: "Memory's sum", excerpt: "Excerpt" }[part] ?? part;
 }
 
 /** Why a receipt's part was withheld (`left`, with its `why` and its `labels`), in words. */
@@ -71,8 +71,7 @@ function chatReceiptWhy(left) {
     case "m365": return "another responder answered it with Microsoft 365 content";
     case "account": return "Microsoft 365 answered it for another account";
     case "labels": return `its sensitivity labels aren't allowed: ${(left.labels ?? []).join(", ")}`;
-    case "summarized": return "the summary has it";
-    case "room": return "no room was left for it";
+    case "room": return "no room was left for it in the budget";
     case "follow_ups_off": return "you turned off carrying this peer's turns to its follow-ups";
     default: return String(left.why ?? "withheld");
   }
@@ -105,41 +104,63 @@ function chatReceiptRung(receipt) {
   }[receipt.rung] ?? "";
 }
 
-/** What the chip says of a receipt: how many parts its context used and withheld. */
+/** What the chip says of a receipt: how many parts it lists as used and as withheld. */
 function chatReceiptSummary(receipt) {
-  const used = receipt.used?.length ?? 0;
-  const withheld = receipt.withheld?.length ?? 0;
+  const used = receipt.shown?.used?.length ?? 0;
+  const withheld = receipt.shown?.withheld?.length ?? 0;
   if (!used && !withheld) return "question only";
   return [used ? `${used} used` : null, withheld ? `${withheld} withheld` : null].filter(Boolean).join(", ");
 }
 
-/** The words of the question among message `ids` the open conversation has, cut short, to name
- * a receipt's turn by; "" when it isn't read yet. */
-function chatReceiptQuestion(ids) {
-  const messages = chat.thread.conversation?.messages ?? [];
-  const asked = messages.find((m) => m.role === "owner" && ids.includes(m.id));
-  if (!asked) return "";
-  const text = String(asked.text ?? "").replace(/\s+/g, " ").trim();
-  return text.length > 60 ? `${text.slice(0, 59).trimEnd()}…` : text;
+/** A link (with id `id`, so a redraw keeps its focus) named `words`, that shows the turn of message
+ * `cite` in the conversation, as the links of What it remembers do. */
+function chatReceiptLink(id, cite, words, title) {
+  return el("button", { type: "button", class: "btn link", id, title, onclick: () => chatMemoryShowTurn(cite) }, ...wholeWords(words));
 }
 
-/** A part a receipt's context used (or withheld, `left`): what it is, its tokens (or why it was
- * withheld), the question it asked, and its messages' ids. */
-function chatReceiptItem(entry, left = false) {
+/** A receipt's turn, by its question; one whose question was deleted isn't linked. */
+function chatReceiptTurn(turn, id) {
+  if (turn.deleted || turn.seq == null) return el("span", { class: "muted", text: "a deleted message" });
+  return chatReceiptLink(id, { id: turn.id, seq: turn.seq }, chatMemoryQuote(turn.question), "Show this turn in the conversation");
+}
+
+/** A receipt's memory item, by its kind and words, linked to the first turn it comes from that the
+ * conversation still holds. */
+function chatReceiptItem(item, id) {
+  if (item.gone) return el("span", { class: "muted", text: "an item the memory no longer holds" });
+  const words = `${chatMemoryKindName(item.kind)}: ${item.text}`;
+  const cite = item.cites?.find((c) => c.seq != null);
+  return el("span", {},
+    cite ? chatReceiptLink(id, cite, words, "Show the turn it comes from in the conversation") : wholeWords(words),
+    item.status === "forgotten" ? " (you forgot it since)" : null);
+}
+
+/** An entry of a receipt's `shown` (src/chats/receipts/shown.rs), used or withheld (`left`): what it
+ * is, its tokens or why it was withheld, then its turn or its memory items by name, never by id. */
+function chatReceiptEntry(entry, id, left = false) {
   const head = [chatReceiptPart(entry.part)];
+  if (entry.tokens != null) head.push(chatTokens(entry.tokens));
+  if (entry.cut) head.push("cut to fit");
+  if (entry.summed) head.push("as part of the memory's sum");
   if (left) head.push(chatReceiptWhy(entry));
-  else head.push(chatTokens(entry.tokens), ...(entry.cut ? ["cut to fit"] : []));
-  const ids = entry.ids ?? [];
-  const asked = chatReceiptQuestion(ids);
-  return el("li", {},
-    el("span", { text: `${head.join(" · ")}${asked ? `: “${asked}”` : ""}` }), " ",
-    el("span", { class: "ask-receipt-ids" }, ...ids.flatMap((id, at) => [at ? " " : null, el("code", { text: id })])));
+  else if (entry.why) head.push(`the rest stayed out: ${chatReceiptWhy(entry)}`);
+  if (entry.turn?.answer_deleted) head.push("its answer was deleted");
+  const names = entry.turn ? [chatReceiptTurn(entry.turn, id)]
+    : (entry.items ?? []).map((item, at) => chatReceiptItem(item, `${id}-${at}`));
+  return el("li", {}, `${head.join(" · ")}${names.length ? ": " : ""}`,
+    names.length > 1 ? el("ul", {}, ...names.map((name) => el("li", {}, name))) : names);
+}
+
+/** Whether a receipt is open in the conversation shown. */
+function chatReceiptShown() {
+  return chat.thread.turns.some((turn) => chat.receiptsOpen.has(turn.receipt?.answer));
 }
 
 /** The receipt of an answer, listed: its budget, its tokens, how far down the ladder it went,
  * and each part its context used and withheld. */
 function chatReceiptPanel(receipt, id) {
   const tokens = receipt.tokens ?? {};
+  const { used = [], withheld = [] } = receipt.shown ?? {};
   const head = `${id}-h`;
   return el("div", { class: "ask-receipt small", id, role: "region", "aria-labelledby": head },
     el("p", { class: "ask-receipt-head", id: head, text: "What went with the question" }),
@@ -148,11 +169,11 @@ function chatReceiptPanel(receipt, id) {
       text: `Tokens: context ${Number(tokens.context ?? 0).toLocaleString()}, question ${Number(tokens.question ?? 0).toLocaleString()}${tokens.attachments ? `, attachments ${Number(tokens.attachments).toLocaleString()}` : ""}.`,
     }),
     el("p", { text: chatReceiptRung(receipt) }),
-    receipt.used?.length ? [el("p", { class: "ask-receipt-head", text: "Used" }),
-      el("ul", {}, ...receipt.used.map((entry) => chatReceiptItem(entry)))] : null,
-    receipt.withheld?.length ? [el("p", { class: "ask-receipt-head", text: "Withheld" }),
-      el("ul", {}, ...receipt.withheld.map((entry) => chatReceiptItem(entry, true)))] : null,
-    el("p", { class: "muted", text: "Message ids only: a receipt keeps no message's text." }));
+    used.length ? [el("p", { class: "ask-receipt-head", text: "Used" }),
+      el("ul", {}, ...used.map((entry, at) => chatReceiptEntry(entry, `${id}-used-${at}`)))] : null,
+    withheld.length ? [el("p", { class: "ask-receipt-head", text: "Withheld" }),
+      el("ul", {}, ...withheld.map((entry, at) => chatReceiptEntry(entry, `${id}-withheld-${at}`, true)))] : null,
+    el("p", { class: "muted", text: "The receipt keeps no words: these are the conversation's and its memory's, as this page last read them." }));
 }
 
 /** An answer's Context chip (`turn.receipt`, as the history page gives it), which shows and hides
@@ -176,6 +197,7 @@ function chatReceiptNode(turn) {
     else chat.receiptsOpen.delete(key);
     chip.setAttribute("aria-expanded", String(on));
     panel.hidden = !on;
+    if (!on) chatMemoryUnframe();
   };
   chip.addEventListener("click", () => show(!chat.receiptsOpen.has(key)));
   const box = el("div", { class: "ask-context" }, chip, panel);

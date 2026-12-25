@@ -241,7 +241,7 @@ impl Conversations {
             Loaded::Kept(memory) => memory,
             Loaded::Missing => Memory {
                 due: Some(Rebuild::Missing),
-                ..Memory::default()
+                ..Memory::anew()
             },
             Loaded::Corrupt { why } => bail!(
                 "the working memory can't be changed until it is rebuilt from the turn log: {why}"
@@ -285,6 +285,17 @@ pub struct Cited {
     /// Who wrote it, when it is linked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+}
+
+impl Cited {
+    /// Message `id`, linked to `message`, it as the conversation holds it, if it does.
+    pub(in crate::chats) fn of(id: &str, message: Option<&Message>) -> Self {
+        Self {
+            id: id.to_owned(),
+            seq: message.map(|m| m.seq),
+            role: message.map(|m| m.role),
+        }
+    }
 }
 
 /// One of a working memory's items as the owner's panel shows it.
@@ -394,11 +405,7 @@ pub fn panel<'a>(
                 .sources
                 .iter()
                 .zip(&messages)
-                .map(|(id, message)| Cited {
-                    id: id.clone(),
-                    seq: message.map(|m| m.seq),
-                    role: message.map(|m| m.role),
-                })
+                .map(|(id, message)| Cited::of(id, *message))
                 .collect(),
             labels: labels_in(messages.into_iter().flatten()),
             correction: memory.corrects(item),

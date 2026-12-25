@@ -29,7 +29,9 @@ use tokio::sync::Notify;
 use super::chat::no_store;
 use super::{ApiError, AppState, Shared, TaskView, bad_request, internal, now_ms};
 use crate::agent::PrivateChat;
+use crate::chats::memory::Loaded;
 use crate::chats::receipts::Receipt;
+use crate::chats::receipts::shown::Names;
 use crate::chats::{self, Conversation, Conversations, Ended, Message, Role, With};
 use crate::images::NewImage;
 use crate::settings_history::Origin;
@@ -656,7 +658,7 @@ fn listed(conversation: &Conversation, answering: &HashSet<String>) -> Value {
 /// whether older ones are left (`more`), with how many it has (`message_count`); when it was
 /// last active, whether an answer is coming in it, the images sent with its questions, each with
 /// the link that serves it, each answer's receipt (`receipt`, for its Context chip: see
-/// [`chats::receipts`]), the next steps its answers offer (`actions`, see
+/// [`served`]), the next steps its answers offer (`actions`, see
 /// [`super::chat_actions`]) and the answers (by their tasks) whose next steps are being proposed
 /// (`proposing`).
 fn view(s: &Shared, conversation: &Conversation) -> Value {
@@ -673,6 +675,12 @@ fn view_page(s: &Shared, conversation: &Conversation, before: Option<u64>) -> Va
     view["actions"] = super::chat_actions::shown(s, conversation);
     view["proposing"] = json!(s.chats.actions.proposing_in(&conversation.id));
     let receipts = receipts_of(s, conversation, page);
+    let memory = if receipts.is_empty() {
+        Loaded::Missing
+    } else {
+        Conversations::of(&s.info.profile).memory(&conversation.id)
+    };
+    let names = Names::of(conversation, &memory);
     if let Some(messages) = view["messages"].as_array_mut() {
         for (message, kept) in messages.iter_mut().zip(page) {
             if !kept.images.is_empty() {
@@ -683,11 +691,19 @@ fn view_page(s: &Shared, conversation: &Conversation, before: Option<u64>) -> Va
                 message["images"] = json!(crate::images::shown(&kept.images, &base));
             }
             if let Some(receipt) = receipts.get(kept.id.as_str()) {
-                message["receipt"] = json!(receipt);
+                message["receipt"] = served(receipt, &names);
             }
         }
     }
     view
+}
+
+/// `receipt` as the page gets it: all it keeps, with `shown`, what its context used and withheld
+/// named by `names` as the memory's panel names it (see [`chats::receipts::shown`]).
+fn served(receipt: &Receipt, names: &Names<'_>) -> Value {
+    let mut served = json!(receipt);
+    served["shown"] = json!(names.shown(receipt));
+    served
 }
 
 /// The receipts of the answers among `page`, messages of `conversation`, by their answers' ids.
@@ -1181,8 +1197,9 @@ pub(super) async fn image(
 /// `GET /api/chat/conversations/{id}/receipts/{answer}`: the receipt of answer `answer` (its
 /// id) of a conversation at hand or archived, for its Context chip: what the context of the
 /// question it answers used and withheld, by the messages' ids, with why, the tokens of each
-/// part and the budget (see [`chats::receipts`]). 404 when it has no such answer, or the answer
-/// has no receipt, as one asked before receipts were kept.
+/// part and the budget (see [`chats::receipts`]), and those named (`shown`, see [`served`]). 404
+/// when it has no such answer, or the answer has no receipt, as one asked before receipts were
+/// kept.
 pub(super) async fn receipt(
     State(s): State<AppState>,
     Path((id, answer)): Path<(String, String)>,
@@ -1196,7 +1213,8 @@ pub(super) async fn receipt(
     {
         return Err(gone("this conversation has no such answer"));
     }
-    let receipt = Conversations::of(&s.info.profile)
+    let store = Conversations::of(&s.info.profile);
+    let receipt = store
         .receipts(&id)
         .map_err(internal)?
         .into_iter()
@@ -1205,7 +1223,9 @@ pub(super) async fn receipt(
         .ok_or_else(|| {
             gone("this answer has no receipt: it was asked before receipts were kept")
         })?;
-    Ok(no_store(Json(receipt)).into_response())
+    let memory = store.memory(&id);
+    let names = Names::of(&conversation, &memory);
+    Ok(no_store(Json(served(&receipt, &names))).into_response())
 }
 
 /// Conversation `id` was deleted: its private messages leave the page's live list, and the

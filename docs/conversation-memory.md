@@ -148,7 +148,8 @@ working memory as last saved and the search index. No responder gets the convers
    alone. Notes after the earlier turns say what was summarized, left out, cut or withheld, and
    to ask for a turn by its number.
 5. **The receipt** keeps what the pack used and withheld, with why, by the ids of the messages
-   and items, never their text. The **Context** chip under the answer opens it.
+   and items, never their text. The **Context** chip under the answer opens it, naming each item
+   by its words and each turn by its question.
 
 **Recall's query** takes what you typed, the names of the memory's active entities the responder
 may see, the last turn it may see, then quoted lines (Markdown `>` lines, as **Quote in
