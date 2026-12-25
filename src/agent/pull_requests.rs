@@ -12,8 +12,8 @@ use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, VerifiedPullTask,
-    merge_wait_on, merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis,
-    pushed_wait,
+    merge_wait_on, merged_base_note, on_heap, pull_request_progress, pull_request_wait,
+    pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
@@ -803,8 +803,8 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let followed = self
-                .follow_pull_request(
+            let followed = on_heap(|| {
+                self.follow_pull_request(
                     pulls.as_ref(),
                     id,
                     task_id,
@@ -818,7 +818,8 @@ impl Inner {
                     ask.retry_profile.as_deref().unwrap_or(from),
                     &run.leftovers,
                 )
-                .await;
+            })
+            .await;
             drop(waiting);
             let (state, without_ci) = match followed? {
                 FollowEnd::Closed(state, without_ci) => (state, without_ci.map(|record| *record)),
@@ -1941,7 +1942,11 @@ impl Inner {
                                 let (repo, creds) = self.ci_repository(pulls, id, share).await?;
                                 flakes.rerun_unasked(&repo, &creds, closes, &queued).await
                             };
-                            match unless_paused(&mut paused, work).await {
+                            let looked = unless_paused(&mut paused, work).await;
+                            if let Some(version) = flakes.ci_rustc.as_deref() {
+                                self.report_ci_rustc(id, task_id, &asks, version);
+                            }
+                            match looked {
                                 Ok(Ok(found)) => {
                                     ci_note.clear();
                                     rerun = found;
@@ -2024,7 +2029,7 @@ impl Inner {
                                 }
                             }
                         }
-                        let fix = rounds.ci_person_wait(&head, &names);
+                        let fix = self.ci_person_wait(&rounds, &head, &names, share, signed);
                         ci_needs_person = Some(match rerun {
                             FlakeRerun::No => fix,
                             FlakeRerun::Person(why) if rounds.can_ask_ci(&head) => {
@@ -2087,27 +2092,29 @@ impl Inner {
                             round =
                                 format!("update with {}", now.base.as_deref().unwrap_or("main"));
                         }
-                        let fixed = self.fix_pull_ci(
-                            pulls,
-                            id,
-                            task_id,
-                            share,
-                            opened,
-                            tip,
-                            now.base.as_deref(),
-                            closes,
-                            &ask.commit,
-                            signed,
-                            &queued,
-                            &ask.labels,
-                            &reruns,
-                            &round,
-                            has_round,
-                            merger,
-                            retry,
-                            flakes,
-                            &mut statuses,
-                        );
+                        let fixed = on_heap(|| {
+                            self.fix_pull_ci(
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                tip,
+                                now.base.as_deref(),
+                                closes,
+                                &ask.commit,
+                                signed,
+                                &queued,
+                                &ask.labels,
+                                &reruns,
+                                &round,
+                                has_round,
+                                merger,
+                                retry,
+                                flakes,
+                                &mut statuses,
+                            )
+                        });
                         let fixed = match unless_paused(&mut paused, fixed).await {
                             Ok(fixed) => fixed,
                             Err(began) => {
@@ -2179,7 +2186,9 @@ impl Inner {
                                 rounds.end_ci(&head, stopped);
                             }
                             if needs_person {
-                                ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
+                                ci_needs_person = Some(
+                                    self.ci_person_wait(rounds, &head, &fixing, share, signed),
+                                );
                             }
                             last_wait.clear();
                         }
@@ -3081,6 +3090,46 @@ impl Inner {
         );
     }
 
+    pub(super) fn measured_rustc(&self, share: &Share, signed: &Evidence) -> Option<String> {
+        let tools = self.toolchains.lock().unwrap();
+        if let Some(version) = tools.get(&share.name).and_then(|t| t.rustc.clone()) {
+            return Some(version);
+        }
+        // A step can move. Its signed checks then describe a different machine.
+        if signed.signer_id != self.endpoint.id().to_string() {
+            return None;
+        }
+        signed
+            .checks
+            .iter()
+            .find_map(|c| c.toolchain.as_ref()?.rustc.clone())
+    }
+
+    pub(super) fn ci_person_wait(
+        &self,
+        rounds: &MaintenanceRounds,
+        head: &str,
+        names: &[String],
+        share: &Share,
+        signed: &Evidence,
+    ) -> String {
+        let wait = rounds.ci_person_wait(head, names);
+        if let Some(retry) = rounds.ci_retries.get(head)
+            && !retry.rust.note.is_empty()
+        {
+            return format!("{wait}; {}", retry.rust.note);
+        }
+        // The last fix can have pushed a new head with no rounds left. Reuse the
+        // logs read for its free flake re-run, without starting a tool or a round.
+        if let Some(ci) = rounds.flakes.get(head).and_then(|f| f.ci_rustc.as_deref())
+            && let Some(worker) = self.measured_rustc(share, signed)
+            && let Some(why) = crate::pulls::ci::rust::difference(ci, &worker)
+        {
+            return format!("{wait}; {why}");
+        }
+        wait
+    }
+
     /// The linked repository for a free flake re-run or a comparison with main.
     async fn ci_repository(
         &self,
@@ -3909,6 +3958,7 @@ mod tests {
             passed: false,
             fails_without_change: true,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1000,
             output: "boom".into(),
             cost: None,

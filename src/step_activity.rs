@@ -62,6 +62,8 @@ pub struct LogLine {
     pub ok: Option<bool>,
     /// What happened, in a short redacted line.
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<crate::toolchain::Versions>,
 }
 
 /// One attempt's log: of a step, or of a pull request step's round.
@@ -71,6 +73,12 @@ pub struct RoundLog {
     /// round 1 of 3"); none for a step's own attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rustc: Option<String>,
+    /// The comparison made before the round, even if it ran no check or later ran
+    /// unrelated checks. An empty note means the versions didn't differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
     /// When the attempt started, by its member's clock: two runs of the same attempt (the step
@@ -122,6 +130,7 @@ impl RoundLog {
             kind,
             ok,
             text: clean(text, MAX_TEXT),
+            toolchain: None,
         });
         self.cap();
     }
@@ -137,8 +146,19 @@ impl RoundLog {
         if let Some(round) = &mut self.round {
             *round = clean(round, MAX_TEXT);
         }
+        self.ci_rustc = self
+            .ci_rustc
+            .take()
+            .filter(|v| crate::toolchain::release(v));
+        if let Some(note) = &mut self.rust_note {
+            *note = clean(note, 512);
+        }
         for line in &mut self.lines {
             line.text = clean(&line.text, MAX_TEXT);
+            if let Some(tools) = &mut line.toolchain {
+                tools.rustc = tools.rustc.take().filter(|v| crate::toolchain::version(v));
+                tools.clippy = tools.clippy.take().filter(|v| crate::toolchain::version(v));
+            }
         }
     }
 
@@ -198,6 +218,21 @@ impl RoundLog {
 pub struct AttemptLog(Arc<Mutex<RoundLog>>);
 
 impl AttemptLog {
+    pub(crate) fn set_ci_rustc(&self, version: &str, note: &str) {
+        let mut log = self.0.lock().unwrap();
+        log.ci_rustc = Some(version.to_owned());
+        log.rust_note = Some(clean(note, 512));
+    }
+
+    pub(crate) fn check(&self, result: &crate::evidence::CheckResult, how: &str) {
+        let mut log = self.0.lock().unwrap();
+        let text = format!("check {} {how}", result.name);
+        log.push(EventKind::Check, Some(result.passed), &text);
+        if let Some(line) = log.lines.last_mut() {
+            line.toolchain.clone_from(&result.toolchain);
+        }
+    }
+
     /// The log of a new attempt, of the pull request step's `round` if it is one.
     pub fn new(round: Option<String>, attempt: Option<u32>) -> Self {
         Self(Arc::new(Mutex::new(RoundLog::new(round, attempt))))
@@ -259,6 +294,10 @@ impl ActivityFile {
 pub struct RoundView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rustc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +368,8 @@ impl StepLog {
                 .iter()
                 .map(|kept| RoundView {
                     round: kept.log.round.clone(),
+                    ci_rustc: kept.log.ci_rustc.clone(),
+                    rust_note: kept.log.rust_note.clone(),
                     attempt: kept.log.attempt,
                     peer: kept.peer.clone(),
                     started_ms: kept.log.started_ms,

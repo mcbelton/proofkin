@@ -106,6 +106,7 @@ fn signed_step(boss: &Agent, peer: &crate::test_peers::TestPeer, n: usize) -> St
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1200,
             output: (1..=32)
                 .map(|i| format!("Checking report component {i} of {file}\n"))

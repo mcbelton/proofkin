@@ -38,15 +38,30 @@ impl TaskView {
             progress.remove("rerun");
         }
         if !self.card.is_empty() {
-            // The plan's graph, table and Timeline draw from the card (planGraph.fromTasks), and
-            // its card shows its latest events: only its activity log by round and attempt
-            // waits for the task's detail read.
+            // The card and Needs you compare the current CI fix's versions even after its
+            // check scrolls out of latest. Don't send earlier attempts or the whole log.
             row["card"] = json!(StepCard {
                 activity: self.card.activity.as_ref().map(|log| {
-                    crate::step_activity::ActivityView {
+                    use crate::step_activity::{ActivityView, EventKind, RoundView};
+                    let mut view = ActivityView {
                         latest: log.latest.clone(),
-                        ..Default::default()
+                        ..ActivityView::default()
+                    };
+                    if let Some(round) = log.rounds.last().filter(|r| r.ci_rustc.is_some()) {
+                        let check = round.lines.iter().rev().find(|line| {
+                            line.kind == EventKind::Check
+                                && line.toolchain.as_ref().is_some_and(|t| t.rustc.is_some())
+                        });
+                        view.rounds.push(RoundView {
+                            ci_rustc: round.ci_rustc.clone(),
+                            rust_note: round.rust_note.clone(),
+                            peer: round.peer.clone(),
+                            started_ms: round.started_ms,
+                            lines: check.cloned().into_iter().collect(),
+                            ..RoundView::default()
+                        });
                     }
+                    view
                 }),
                 ..self.card.clone()
             });
@@ -474,6 +489,28 @@ mod tests {
             json!({ "latest": latest, "rounds": [] }),
             "{row}"
         );
+        let check = json!({
+            "at_ms": 6, "kind": "check", "text": "check clippy passed", "ok": true,
+            "toolchain": { "rustc": "1.100.1", "clippy": "0.1.100" },
+        });
+        s.update_task(id, |t| {
+            let log = t.card.activity.as_mut().unwrap();
+            let note = "CI ran rustc 1.101.0, this worker 1.100.1; left to CI: `clippy`";
+            log.rounds.push(
+                serde_json::from_value(json!({
+                    "round": "CI fix 1 of 2", "ci_rustc": "1.101.0", "started_ms": 6,
+                    "rust_note": note,
+                    "peer": "w1", "summary": "1 check, 1 edit", "lines": [check, latest[0]],
+                }))
+                .unwrap(),
+            );
+            let summary = t.summary();
+            let rounds = &summary["card"]["activity"]["rounds"];
+            assert_eq!(rounds.as_array().unwrap().len(), 1);
+            assert_eq!(rounds[0]["ci_rustc"], "1.101.0");
+            assert_eq!(rounds[0]["rust_note"], note);
+            assert_eq!(rounds[0]["lines"], json!([check]));
+        });
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
@@ -513,6 +550,10 @@ mod tests {
             passed: false,
             fails_without_change: false,
             timed_out_to_ci: true,
+            toolchain: Some(crate::toolchain::Versions::parse(
+                "rustc 1.100.1 (abc 2026-11-20)",
+                "clippy 0.1.100 (abc 2026-11-20)",
+            )),
             millis: 1_800_000,
             output: "timed out after 1800s building the tests".into(),
             cost: None,
@@ -534,6 +575,7 @@ mod tests {
         let row = restored.summary();
         assert_eq!(row["note"], warning);
         assert_eq!(row["card"]["checks"][0]["timed_out_to_ci"], true);
+        assert_eq!(row["card"]["checks"][0]["toolchain"]["rustc"], "1.100.1");
         assert!(row.get("output").is_none());
         agent.shutdown().await;
         server.stopped().await.unwrap();

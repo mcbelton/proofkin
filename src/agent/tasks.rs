@@ -710,9 +710,10 @@ impl Inner {
                 .await;
         }
         if let Some(ask) = &task.pull_request {
-            return self
-                .open_pull_request(id, from, task_id, task, ask, origin, run)
-                .await;
+            return super::pull_rounds::on_heap(|| {
+                self.open_pull_request(id, from, task_id, task, ask, origin, run)
+            })
+            .await;
         }
         let executor = self
             .executor
@@ -1496,13 +1497,7 @@ impl Inner {
                 }
                 None => how.to_owned(),
             };
-            self.log_event(
-                id,
-                task_id,
-                EventKind::Check,
-                Some(result.passed),
-                &format!("check {name} {how}"),
-            );
+            self.with_log(id, task_id, |log| log.check(&result, &how));
             results.push(result);
             if stopped {
                 break;
@@ -3400,6 +3395,7 @@ mod tests {
             passed: exit_code == Some(0),
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 1_800_000,
             output: output.into(),
             cost: None,

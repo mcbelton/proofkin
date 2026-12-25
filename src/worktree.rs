@@ -5046,6 +5046,7 @@ pub(crate) mod tests {
             passed: true,
             fails_without_change: false,
             timed_out_to_ci: false,
+            toolchain: None,
             millis: 2100,
             output: "ok".into(),
             cost: None,

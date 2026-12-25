@@ -356,8 +356,10 @@ async function newSessionCases() {
   assert.ok(!status.contains($("#develop-error")), "errors aren't clipped to the status line");
   const first = feed.children[0];
   requests.length = 0;
-  D.onDevelopEvent({ type: "develop", session: "s1", turn: { ...turn, status: "Reading issue #811" } });
+  D.onDevelopEvent({ type: "develop", session: "s1", turn: { ...turn, status: "Reading issue #811",
+    activity: { ...turn.activity, checks: [{ name: "fmt", status: "passed", toolchain: { rustc: "1.100.1" } }] } } });
   assert.equal($("#develop-turn-status").textContent, "Lead: Reading issue #811");
+  assert.match($("#develop-turn-activity").textContent, /fmt ✓ · rustc 1\.100\.1/);
   assert.equal(requests.length, 0, "a turn's status needs no request");
   assert.equal(feed.children[0], first, "the conversation isn't drawn again");
 
