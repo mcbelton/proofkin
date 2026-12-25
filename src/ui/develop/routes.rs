@@ -160,8 +160,20 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .ok_or_else(not_found)
 }
 
-/// The end of the start event `after::start` sends for a kept plan. The delivery key
-/// contains the waiting id, but isn't part of the event the session keeps.
+/// The plan waiting plan `id` started as, as its own start event says.
+fn started_from(session: &Session, id: &str) -> Option<u64> {
+    session
+        .messages
+        .iter()
+        .flat_map(|message| &message.events)
+        .chain(&session.follow.pending)
+        .filter(|event| event.waiting.as_deref() == Some(id))
+        .find_map(|event| event.started_plan())
+        .map(|(plan, _)| plan)
+}
+
+/// The end of the start event `after::start` sends for a kept plan, to match one an older
+/// version saved without its waiting id.
 fn start_item(result: &Value, unresolved: &[&Value]) -> Option<String> {
     let trigger: after::Trigger = serde_json::from_value(result.get("after")?.clone()).ok()?;
     let repo = trigger.repo.filter(|r| !r.is_empty())?.to_ascii_lowercase();
@@ -177,8 +189,9 @@ fn start_item(result: &Value, unresolved: &[&Value]) -> Option<String> {
         ),
     };
     // At the message limit, Session::decide can save approval without its answer.
-    // A long `about:` can cut the result of a lead's own wait before its trigger. Either's
-    // start would be indistinguishable from this one, even after a cancellation.
+    // A long `about:` can cut the result of a lead's own wait before its trigger, and one its
+    // model stopped waiting for can be kept all the same. Any of their starts would be
+    // indistinguishable from this one, even after a cancellation.
     if unresolved.iter().any(|args| {
         changes::number_value(&args[key]) == Some(number)
             && changes::repo_arg(args)
@@ -191,8 +204,8 @@ fn start_item(result: &Value, unresolved: &[&Value]) -> Option<String> {
     Some(item)
 }
 
-/// Only a single subsequent start identifies a plan. A wake delivered after the answer
-/// can include an event gathered before it.
+/// Of the starts saved without a waiting id, only a single subsequent one identifies a plan.
+/// A wake delivered after the answer can include an event gathered before it.
 fn started_after(session: &Session, answer: usize, item: &str) -> Option<u64> {
     let events = session.messages[answer + 1..]
         .iter()
@@ -200,6 +213,7 @@ fn started_after(session: &Session, answer: usize, item: &str) -> Option<u64> {
         .chain(&session.follow.pending);
     let mut plans = events.filter_map(|event| {
         if event.kind != develop::EventKind::PlanStarted
+            || event.waiting.is_some()
             || event.at_ms < session.messages[answer].at_ms
         {
             return None;
@@ -247,9 +261,11 @@ fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
                 .iter()
                 .filter(|call| {
                     call.name == "run_plan_after"
-                        && !call.error
-                        && call.result.starts_with('{')
-                        && call.change_result().is_none()
+                        && if call.error {
+                            tools::outcome_unknown(call)
+                        } else {
+                            call.result.starts_with('{') && call.change_result().is_none()
+                        }
                 })
                 .map(|call| &call.arguments),
         );
@@ -304,6 +320,8 @@ fn approval_tasks(s: &Shared, session: &Session, messages: &mut [Value]) {
                 };
                 if waiting.contains(id) {
                     *target = json!({ "waiting": id });
+                } else if let Some(plan) = started_from(session, id) {
+                    *target = json!({ "plan": plan });
                 } else if let Some(item) = item
                     && kept.get(item) == Some(&1)
                     && let Some(plan) = started_after(session, *answer, item)

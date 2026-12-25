@@ -398,6 +398,16 @@ function developAfterItem(after) {
   return after.kind === "pull_request" ? `pull request ${item} merged.` : null;
 }
 
+/** Whether a failed run_plan_after call may have kept its plan all the same, by its result, as
+ * outcome_unknown in src/ui/develop/tools.rs. */
+function developOutcomeUnknown(result) {
+  const text = result ?? "";
+  if (!/^run_plan_after (timed out after|was cancelled after|hadn't answered when the turn ended,|broke after) /.test(text)
+    || text.includes(" s after it was called: ")) return false;
+  const late = text.split(", which the model didn't read:\n")[1];
+  return late === undefined || late.startsWith("{");
+}
+
 /** Show in Tasks (#2332, #4024). Only the server sees all approvals, results and pending
  * starts on a paged read. Its null is authoritative too. */
 function developKeptAt(approval, session) {
@@ -424,8 +434,11 @@ function developKeptAt(approval, session) {
   const item = developAfterItem(result.after);
   if (!item) return null;
   const answered = new Set(messages.filter((m) => m.role === "owner").map((m) => m.answers));
-  // An approval without its answer, or a result cut before its trigger, can be another wait for it.
+  // An approval without its answer, a result cut before its trigger, or a call that may have kept
+  // a plan after its model stopped waiting can be another wait for it.
   const unresolved = [
+    ...messages.flatMap((m) => m.tools ?? [])
+      .filter((call) => call.name === "run_plan_after" && call.error && developOutcomeUnknown(call.result)),
     ...messages.map((m) => m.approval)
       .filter((other) => other?.tool === "run_plan_after" && other.state === "approved" && !answered.has(other.id)),
     ...changes.filter((c) => c.result && !c.result.waiting && !Number.isInteger(c.result.plan)),

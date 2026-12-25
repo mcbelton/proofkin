@@ -681,14 +681,13 @@ fn not_started(s: &AppState, plan: &WaitingPlan, why: &str, recorded: bool) {
 }
 
 fn tell(s: &AppState, plan: &WaitingPlan, kind: EventKind, text: &str) {
-    let key = Some(format!("after:{}", plan.id));
-    follow::happened(
-        s,
-        std::slice::from_ref(&plan.origin.session),
-        kind,
-        text,
-        key,
-    );
+    let event = develop::Event {
+        waiting: Some(plan.id.clone()),
+        ..develop::Event::new(kind, text, now())
+    };
+    let key = format!("after:{}", plan.id);
+    let session = std::slice::from_ref(&plan.origin.session);
+    follow::tell_event(s, session, &event, Some(&key));
 }
 
 /// Checks the waiting plans sooner: issues closed.

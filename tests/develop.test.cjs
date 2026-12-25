@@ -1202,6 +1202,22 @@ async function keptCases() {
     await fire(show(), "click");
     assert.equal(document.activeElement, plan41, "a cut result that isn't another wait for the issue rules nothing out");
   }
+  // A call the model stopped waiting for can have kept its plan; one refused, or that failed late, didn't.
+  const timedOut = "run_plan_after timed out after 60 s: the model stopped waiting for its answer";
+  const late = `${timedOut}. It answered 61 s after it was called, which the model didn't read:\n`;
+  const failedCall = (result, args = { issue: 5 }) =>
+    lead("It failed.", 620, { tools: [{ name: "run_plan_after", arguments: args, result, error: true }] });
+  for (const result of [timedOut, `${late}{"done": "will run a plan"}`,
+    "run_plan_after hadn't answered when the turn ended, 9 s after it was called"]) {
+    D.developShow(view({ id: "k1", messages: [...kept, failedCall(result), started] }));
+    assert.equal(show(), undefined, "a call with an unknown outcome can be another wait for the same issue");
+  }
+  for (const ruledIn of [failedCall("the plan has errors"), failedCall(timedOut, { issue: 6 }), failedCall(`${late}${asked}`),
+    failedCall(`${timedOut}. It failed 61 s after it was called: the plan has errors`)]) {
+    D.developShow(view({ id: "k1", messages: [...kept, ruledIn, started] }));
+    await fire(show(), "click");
+    assert.equal(document.activeElement, plan41, "a call that kept nothing for the issue rules nothing out");
+  }
   D.developShow(view({ id: "k1", messages: [...kept, keep("missing", 620, other)[0], started] }));
   assert.equal(button(cards()[0], "Show in Tasks"), undefined, "another approval could have lost its answer at the message limit");
   D.developShow(view({ id: "k1", messages: [...kept, started, { ...started, at_ms: 710 }] }));

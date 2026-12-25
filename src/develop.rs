@@ -593,6 +593,10 @@ pub struct Event {
     pub kind: EventKind,
     pub text: String,
     pub at_ms: u64,
+    /// The id of the waiting plan it is about (none: it isn't about one, or an older version
+    /// saved it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 impl Event {
@@ -607,12 +611,13 @@ impl Event {
             kind,
             text: cut(text.trim(), most),
             at_ms,
+            waiting: None,
         }
     }
 
     /// The plan and run a [`EventKind::PlanStarted`] event says started: "... started as plan
     /// 9 (run r9): ...".
-    fn started_plan(&self) -> Option<(u64, &str)> {
+    pub(crate) fn started_plan(&self) -> Option<(u64, &str)> {
         if self.kind != EventKind::PlanStarted {
             return None;
         }

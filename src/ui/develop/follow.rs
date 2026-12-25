@@ -738,16 +738,26 @@ pub(super) fn happened(
     text: &str,
     key: Option<String>,
 ) {
+    let event = develop::Event::new(kind, text, now());
+    tell_event(s, sessions, &event, key.as_deref());
+}
+
+/// [`happened`], for an `event` made already.
+pub(super) fn tell_event(
+    s: &AppState,
+    sessions: &[String],
+    event: &develop::Event,
+    key: Option<&str>,
+) {
     let batch = s.develop.follow.batch_ms();
     for id in sessions {
-        if let Some(key) = &key
+        if let Some(key) = key
             && index(s, |index| index.saw(id, key))
         {
             continue;
         }
-        let event = develop::Event::new(kind, text, now());
         let added = update(s, id, |session| {
-            if session.follow.add(event, key.as_deref(), batch) {
+            if session.follow.add(event.clone(), key, batch) {
                 session.follow.wake_at()
             } else {
                 None

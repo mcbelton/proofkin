@@ -679,6 +679,105 @@ mod tests {
         f.agent.shutdown().await;
     }
 
+    /// A start names its waiting plan, so a request links to its own start only, whatever else
+    /// waited for the same pull request: here also a wait the lead kept with a call its model
+    /// stopped waiting for. Without the name (a start an older version saved), that call rules
+    /// out a guess, and one that was refused doesn't.
+    #[tokio::test]
+    async fn a_start_links_only_the_request_that_kept_it_despite_a_call_the_model_abandoned() {
+        use super::super::tests::{approve_asked, fixture, tools_of, use_tool};
+        use after::{ItemKind::PullRequest, ItemState::Merged};
+
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let path = format!("/api/develop/sessions/{id}");
+        let args = json!({ "pull_request": 5, "plan": "ok approve @me Approve the release" });
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            let tools = tools_of(&f, &id, Mode::AskFirst);
+            let (failed, text) = use_tool(&f, &tools, "run_plan_after", args.clone()).await;
+            assert!(!failed, "{text}");
+            let reply = approve_asked(&f, &tools).await;
+            waits.push(reply["result"]["waiting"].as_str().unwrap().to_owned());
+        }
+        let own = tools_of(&f, &id, Mode::OnItsOwn);
+        let (failed, text) = use_tool(&f, &own, "run_plan_after", args).await;
+        assert!(!failed, "{text}");
+        let mut calls = own.calls().close();
+        calls[0].error = true;
+        calls[0].result = "run_plan_after timed out after 60 s: the model stopped waiting for its \
+                           answer"
+            .to_owned();
+        store
+            .update(&id, |session| {
+                session.answer(Message::answer("It timed out.", None, calls, now()));
+                Ok(())
+            })
+            .unwrap();
+        let _ = after::cancel(State(s.clone()), Path(waits[0].clone()))
+            .await
+            .unwrap();
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((PullRequest, 5), Merged);
+        after::check(&s).await;
+        s.develop.follow.stop();
+
+        let requests = async || {
+            let (_, _, page) = http_get(&s, &format!("{path}?limit=20"), None).await;
+            let mut rows = page["messages"].as_array().unwrap().clone();
+            rows.retain(|row| row["approval"].is_object());
+            rows.reverse();
+            rows
+        };
+        let session = store.get(&id).unwrap().unwrap();
+        let started: Vec<_> = session
+            .messages
+            .iter()
+            .flat_map(|message| &message.events)
+            .chain(&session.follow.pending)
+            .filter_map(|event| Some((event.waiting.clone()?, event.started_plan()?.0)))
+            .collect();
+        assert_eq!(started.len(), 2, "the abandoned call's plan started too");
+        let (_, plan) = started.iter().find(|(id, _)| *id == waits[1]).unwrap();
+        let rows = requests().await;
+        assert_eq!(rows.len(), 2);
+        check_target(&s, &path, &rows[0], Value::Null).await;
+        check_target(&s, &path, &rows[1], json!({ "plan": plan })).await;
+
+        // As an older version saved it: the first request, its answer, the lead's call, one start.
+        let refused = "the plan has errors";
+        for (result, target) in [(None, Value::Null), (Some(refused), json!({ "plan": 77 }))] {
+            store
+                .update(&id, |session| {
+                    let lead = session.messages.iter().rposition(|message| {
+                        message.role == Role::Lead && !message.tools.is_empty()
+                    });
+                    let mut lead = session.messages[lead.unwrap()].clone();
+                    if let Some(result) = result {
+                        lead.tools[0].result = result.to_owned();
+                    }
+                    session.messages.truncate(2);
+                    session.messages.push(lead);
+                    let text = "The plan you kept with run_plan_after started as plan 77 (run \
+                                r77): pull request acme/app#5 merged.";
+                    session.follow.pending = vec![develop::Event::new(
+                        develop::EventKind::PlanStarted,
+                        text,
+                        now(),
+                    )];
+                    Ok(())
+                })
+                .unwrap();
+            check_target(&s, &path, &requests().await[0], target).await;
+        }
+        f.agent.shutdown().await;
+    }
+
     #[tokio::test]
     async fn every_page_has_what_the_session_made_even_before_a_message_is_opened() {
         let f = super::super::tests::fixture(false).await;

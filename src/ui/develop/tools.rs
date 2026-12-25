@@ -899,6 +899,28 @@ fn stopped_waiting(name: &str, started: Instant, reason: Option<&str>) -> String
     }
 }
 
+/// Whether `call`, listed as failed, may have made its change all the same: the model stopped
+/// waiting for it, the turn ended first or its tool broke, and it isn't known to have failed or
+/// asked the owner later. Its words are those [`Calls`] keeps.
+pub(super) fn outcome_unknown(call: &ToolCall) -> bool {
+    let Some(ended) = call.result.strip_prefix(call.name.as_str()) else {
+        return false;
+    };
+    call.error
+        && [
+            " timed out after ",
+            " was cancelled after ",
+            " hadn't answered when the turn ended, ",
+            " broke after ",
+        ]
+        .iter()
+        .any(|how| ended.starts_with(how))
+        && !ended.contains(" s after it was called: ")
+        && ended
+            .split_once(", which the model didn't read:\n")
+            .is_none_or(|(_, answer)| answer.starts_with('{'))
+}
+
 /// A call being run, kept in its turn's list: dropped before it answered (its model's MCP
 /// client stopped waiting for it and closed its request, or its tool broke), the list says so,
 /// and the turn's status goes back to Thinking.
@@ -1390,6 +1412,39 @@ mod tests {
         assert!(answered.contains("\"number\": 8"), "{answered}");
         assert!(!answered.contains(&secret()), "{answered}");
         f.agent.shutdown().await;
+    }
+
+    /// #4024: a call the model stopped waiting for, or the turn's end cut off, may have made its
+    /// change; one refused, or that failed or asked the owner late, didn't.
+    #[test]
+    fn only_a_failed_call_that_may_have_made_its_change_has_an_unknown_outcome() {
+        let kept = "{\n  \"done\": \"will run a plan\"\n}";
+        let asked = "The owner is asked to approve this: run a plan.";
+        for (reason, late, unknown) in [
+            (Some("Request timed out"), None, true),
+            (Some("the user pressed Esc"), None, true),
+            (None, Some((kept, false)), true),
+            (None, Some((asked, false)), false),
+            (None, Some(("the plan has errors", true)), false),
+        ] {
+            let mut calls = Calls::default();
+            let at = calls.begin("run_plan_after", json!({}), Some(&json!(1)));
+            assert!(calls.abandoned(&json!(1), reason));
+            if let Some((result, error)) = late {
+                calls.answered(at.unwrap(), result, error);
+            }
+            let call = &calls.close()[0];
+            assert_eq!(outcome_unknown(call), unknown, "{}", call.result);
+        }
+        let mut calls = Calls::default();
+        for request in 0..3 {
+            calls.begin("run_plan_after", json!({}), Some(&json!(request)));
+        }
+        calls.stopped(0, true);
+        calls.answered(1, "the plan has errors", true);
+        calls.refused("run_plan_after", json!({}), "this turn has made its calls");
+        let unknown: Vec<bool> = calls.close().iter().map(outcome_unknown).collect();
+        assert_eq!(unknown, [true, false, true, false]);
     }
 
     /// CALLS-1 (#2326): a call that fails is listed with its error where the model made it,

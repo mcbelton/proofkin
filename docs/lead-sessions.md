@@ -204,13 +204,14 @@ events are still read only when you open them.
   made** list or words in an answer.
 - **Started plan.** The plan number from that answer when the plan ran at once, or from the
   session's later **Waiting plan started** event, whether the page has it yet or not. That
-  event doesn't name the waiting entry, only the issue or pull request, so it counts only if
-  it is the one start after your answer for it, and the session kept no other plan for the
-  same issue or pull request, even one the lead kept on its own. Two plans kept for one
-  issue or pull request still have their exact **Waiting to start** links while they wait,
-  but neither links to a started plan. If the session filled up before it could save another
-  approval's answer, or a long `about:` cut the saved result of a plan the lead kept on its
-  own, the card won't guess which plan started for that item.
+  event keeps the waiting ID, so the link goes to the plan your approval kept, even when the
+  session kept others for the same issue or pull request. An event saved by an older version
+  has no waiting ID, only the issue or pull request, so it counts only if it is the one start
+  after your answer for it, and the session kept no other plan for the same issue or pull
+  request, even one the lead kept on its own. The card doesn't guess either when another plan
+  may have been kept for that item: the session filled up before it could save another
+  approval's answer, a long `about:` cut the saved result of a plan the lead kept on its own,
+  or the lead's call timed out, was cancelled or hadn't answered when its turn ended.
 - **Live changes.** When the plan starts, or the waiting list changes, the link changes to
   the new target without the card collapsing or any message opening; a page reload gives the
   same link.
