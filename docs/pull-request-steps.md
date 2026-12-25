@@ -1027,9 +1027,13 @@ ship after ok pr @alice:shop
   (#3833, #3365) is a warning, not a machine stop, where the pull request's CI runs the
   folder's tests ([check time](check-time.md#when-changed-would-take-too-long)). On the
   first push, the step checks the merge with the latest base. Even if building the tests
-  took all the time, the step opens the pull request. Its card and the description say
-  "`changed` timed out on this worker; CI decides." The merged head's CI decides the
-  affected claims. A review round pushes its work with the same warning on its card, in its
+  took all the time, the step opens the pull request. Its card, the plan graph and the
+  description say "`changed` timed out on this worker; CI decides." The merged head's CI
+  decides the claims of all the work it ships whose checks run tests, whatever those checks
+  are called: they stay pending while the step runs, and unverified if the pull request
+  closes unmerged or merges without that CI passing. A step resumed after its worker
+  restarted keeps the timeout. A review round pushes its work with the same warning on its
+  card, in its
   comment and in its replies to the threads it fixed. A failing test or build error still
   fails the step before opening, or fails the round. Without test CI, a timeout stops the
   try as above. A CI fix's `changed` timeout still stops its try: the fix is judged by

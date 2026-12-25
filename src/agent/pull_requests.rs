@@ -29,7 +29,7 @@ use crate::pulls::maintenance::{
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewThread};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
-    PullRequestAsk, PullRequests, ReviewThreads,
+    PullRequestAsk, PullRequests, Resumed, ReviewThreads, Updated,
 };
 use crate::shares::Share;
 use crate::worktree::{Worktree, conflicts_named};
@@ -553,7 +553,10 @@ impl Inner {
                 work_item: None,
                 // Its plan's `supersedes:` (#2529), which its description names.
                 supersedes: ask.supersedes.clone(),
-                opening_timeouts: Vec::new(),
+                opening_timeouts: resume
+                    .as_ref()
+                    .map(|resumed| resumed.opening_timeouts.clone())
+                    .unwrap_or_default(),
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
@@ -657,7 +660,7 @@ impl Inner {
             }
             let mut head = resume
                 .as_ref()
-                .map_or_else(|| ask.commit.clone(), |(head, _)| head.clone());
+                .map_or_else(|| ask.commit.clone(), |resumed| resumed.head.clone());
             let opened = if let Some(lessons) = &ask.lessons {
                 let (opened, fetched) = self
                     .adopt_lessons_pull(pulls.as_ref(), id, task_id, &share, ask, lessons)
@@ -668,9 +671,13 @@ impl Inner {
                 let (opened, fetched) = self
                     .adopt_pull_request(pulls.as_ref(), id, task_id, &share, ask, takeover)
                     .await?;
+                // This agent may have opened it itself, before the run was resumed.
+                asked.opening_timeouts =
+                    Updated::opening_timeouts(&share.path, &ask.branch, &ask.commit, &fetched)
+                        .await?;
                 head = fetched;
                 opened
-            } else if let Some((head, number)) = &resume {
+            } else if let Some(Resumed { head, number, .. }) = &resume {
                 let mut at_tip = checked.clone();
                 at_tip.commit.clone_from(head);
                 pulls
@@ -700,13 +707,15 @@ impl Inner {
                     .await?
             };
             let warning = timed_out_note(&asked.opening_timeouts);
+            if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+                served.opening_warning = warning.as_deref().map(Into::into);
+            }
             if opened.state == "OPEN" {
                 self.send_progress(
                     id,
                     task_id,
                     Progress {
                         pull: Some((&opened).into()),
-                        opening_warning: warning.clone().map(String::into_boxed_str),
                         ..pull_request_progress(&opened, "is open")
                     },
                 );
@@ -968,6 +977,13 @@ impl Inner {
                         ..ask.clone()
                     };
                     if let Some(found) = pulls.find(&share.name, &at_pushed).await? {
+                        asked.opening_timeouts = Updated::opening_timeouts(
+                            &repo.path,
+                            &ask.branch,
+                            &ask.commit,
+                            &pushed,
+                        )
+                        .await?;
                         return Ok(Err((found, pushed)));
                     }
                     on = pushed;
@@ -1010,8 +1026,14 @@ impl Inner {
                     other => break other?,
                 }
             };
+            // The merge an earlier try pushed keeps what timed out checking it, unless a newer
+            // merge on it was checked now.
+            asked.opening_timeouts = if late.commit.is_none() && on != ask.commit {
+                Updated::opening_timeouts(&repo.path, &ask.branch, &ask.commit, &on).await?
+            } else {
+                late.timed_out
+            };
             let head = late.commit.or((on != ask.commit).then_some(on));
-            asked.opening_timeouts = late.timed_out;
             Ok::<_, anyhow::Error>(Ok((head, late.note)))
         }
         .await;
@@ -1046,6 +1068,21 @@ impl Inner {
                 task_id,
                 Progress::new(Phase::PullRequest, crate::redact::redact(note).0),
             );
+        }
+        // Recorded before the push too: a try that stops before it records the pull request
+        // leaves the next one what timed out.
+        if let Some(head) = &head
+            && !asked.opening_timeouts.is_empty()
+        {
+            let record = serde_json::to_string(&Updated {
+                branch: ask.branch.clone(),
+                signed: ask.commit.clone(),
+                number: 0,
+                opening_timeouts: asked.opening_timeouts.clone(),
+            })?;
+            wt.note_under(crate::worktree::PR_UPDATES_REF, head, &record)
+                .await
+                .context("recording the checks left to CI")?;
         }
         let (opened, at_head) = pulls
             .open_at(&share.name, ask, issues, asked, head.as_deref())

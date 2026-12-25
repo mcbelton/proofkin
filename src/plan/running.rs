@@ -4634,6 +4634,12 @@ pub(crate) async fn run_plan_reporting(
                             }) => Some(before),
                             _ => None,
                         };
+                        // What this agent says of the step itself, such as that its peer
+                        // reconnects, keeps the checks its pull request left to CI (#3833).
+                        if progress.opening_warning.is_none() {
+                            progress.opening_warning =
+                                before.and_then(|before| before.opening_warning.clone());
+                        }
                         history.time(&mut progress, before, peer, step, merge_queue::now_ms());
                     }
                     // How much of its timeout it has used, once its task runs (#1629).

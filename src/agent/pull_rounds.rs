@@ -2356,6 +2356,8 @@ impl Inner {
             branch: wt.branch.clone(),
             signed: original.to_owned(),
             number,
+            opening_timeouts: Updated::opening_timeouts(&wt.path, &wt.branch, original, commit)
+                .await?,
         })?;
         wt.note_under(crate::worktree::PR_UPDATES_REF, commit, &record)
             .await?;
@@ -5838,6 +5840,103 @@ mod tests {
             millis: 1,
             output: String::new(),
             cost: None,
+        }
+    }
+
+    /// Issue #3833: what timed out as a pull request opened, left to its CI, is known to a step
+    /// resumed after its worker restarted: from the record made before the opening push, and
+    /// from the opened pull request's and each later round's head.
+    #[tokio::test]
+    async fn a_resumed_pull_request_step_knows_what_timed_out_as_it_opened() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let branch = "p2p/boss/1";
+        let key = SecretKey::generate();
+        let boss = SecretKey::generate().public();
+        let wt = Worktree::create(repo.path(), &root, branch).await.unwrap();
+        std::fs::write(wt.path.join("a.txt"), "one\nwork\n").unwrap();
+        let (worked, _) = wt.commit("Signed work").await.unwrap();
+        let signed = worked.commit.clone().unwrap();
+        let mut record = Evidence::new(EvidenceKind::Task, "w1", key.public(), boss, 1);
+        record.git = Some(worked);
+        let record = record.sign("Signed work", &key);
+        let record = serde_json::to_string(&record).unwrap();
+        wt.note(&signed, &record).await.unwrap();
+        drop(wt);
+        let ask = PullRequestAsk {
+            branch: branch.into(),
+            commit: signed.clone(),
+            title: "Signed work".into(),
+            signoffs: Vec::new(),
+            reviewers: Vec::new(),
+            update_off: false,
+            comments_off: false,
+            ci_off: false,
+            ci_cancel_off: false,
+            draft: false,
+            labels: Vec::new(),
+            retry_profile: None,
+            takeover: None,
+            boss_merges: false,
+            people: Default::default(),
+            requester_github: None,
+            copilot_review: false,
+            work_item: None,
+            supersedes: Vec::new(),
+            lessons: None,
+        };
+        let me = key.public().to_string();
+        let resumed = async || {
+            crate::pulls::check_own_work(repo.path(), &ask, &boss.to_string(), &me)
+                .await
+                .unwrap()
+                .resume
+        };
+        let commit_on = |parent: &str| {
+            let tree = format!("{parent}^{{tree}}");
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let made = ["commit-tree", "-p", parent, "-m", "Next", &tree];
+            git_in(repo.path(), &[&who[..], &made[..]].concat())
+                .trim()
+                .to_owned()
+        };
+        let left = vec![CheckResult {
+            exit_code: None,
+            passed: false,
+            timed_out_to_ci: true,
+            output: "timed out after 1800s building the tests".into(),
+            ..passed_check(crate::spec::CHANGED, "built-in changed")
+        }];
+
+        let wt = Worktree::for_pull_request(repo.path(), &root, branch, &signed)
+            .await
+            .unwrap();
+        let opening = commit_on(&signed);
+        let before = serde_json::to_string(&Updated {
+            branch: branch.into(),
+            signed: signed.clone(),
+            number: 0,
+            opening_timeouts: left.clone(),
+        })
+        .unwrap();
+        wt.note_under(crate::worktree::PR_UPDATES_REF, &opening, &before)
+            .await
+            .unwrap();
+        // Not open yet: the next try opens it, and finds what timed out at the pushed merge.
+        assert!(resumed().await.is_none());
+        let pushed = Updated::opening_timeouts(repo.path(), branch, &signed, &opening);
+        assert_eq!(pushed.await.unwrap(), left);
+
+        let mut head = opening;
+        for at in ["opened", "a later round"] {
+            Inner::record_pull_update(&wt, 7, &signed, &head)
+                .await
+                .unwrap();
+            let resume = resumed().await.expect(at);
+            assert_eq!((resume.head, resume.number), (head.clone(), 7), "{at}");
+            assert_eq!(resume.opening_timeouts, left, "{at}");
+            head = commit_on(&head);
         }
     }
 

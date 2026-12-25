@@ -206,7 +206,8 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
                 progress.approvals = t.progress.as_ref().and_then(|p| p.approvals.clone());
             }
             if t.pull_request {
-                if let Some(warning) = progress.as_mut().and_then(|p| p.opening_warning.take()) {
+                // The graph's card reads it from the progress, the step's card from its note.
+                if let Some(warning) = progress.as_ref().and_then(|p| p.opening_warning.clone()) {
                     t.note = Some(warning.into());
                 }
             } else {

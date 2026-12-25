@@ -977,6 +977,7 @@ impl Inner {
                 sessions: crate::housekeeping::SessionIds::default(),
                 work: peer_upgrade::WorkSlot::default(),
                 checks_tool: None,
+                opening_warning: None,
                 log: None,
             },
         );
@@ -1484,6 +1485,13 @@ impl Inner {
                     .running
                     .get(&(*peer, task_id))
                     .and_then(|task| task.checks_tool.clone());
+            }
+            // And the checks its pull request left to CI as it opened (#3833).
+            if progress.opening_warning.is_none() {
+                progress.opening_warning = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.opening_warning.clone());
             }
             // And the activity log of its attempt or round, as it is now (#2783).
             if progress.log.is_none() {
@@ -3869,6 +3877,40 @@ pub(super) mod tests {
         assert_eq!(logs(), [vec!["edited src/lib.rs (+1/−0)".to_owned()]]);
         inner.flush_log(&boss, 9);
         assert!(logs().is_empty());
+    }
+
+    /// Issue #3833: the warning of the checks a pull request left to CI as it opened stays in
+    /// each progress its step reports, and in what a reconnected requester gets.
+    #[tokio::test]
+    async fn every_progress_after_the_opening_keeps_its_warning() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "ship");
+        let _stop = inner.begin_serving(1, (boss, 9), &task, None).unwrap();
+        let mut warned = |text: &str| {
+            inner.send_progress(&boss, 9, Progress::new(Phase::PullRequest, text));
+            match sent.try_recv() {
+                Ok(Message::TaskProgress { progress, .. }) => progress.opening_warning,
+                _ => panic!("no progress"),
+            }
+        };
+        assert_eq!(warned("opening the pull request"), None);
+        let warning = "`changed` timed out on this worker; CI decides.";
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get_mut(&(boss, 9))
+            .unwrap()
+            .opening_warning = Some(warning.into());
+        for text in ["pull request #7 is open", "waiting for CI"] {
+            assert_eq!(warned(text).as_deref(), Some(warning), "{text}");
+        }
+        let kept = inner.last_progress.lock().unwrap()[&(boss, 9)].clone();
+        assert_eq!(kept.opening_warning.as_deref(), Some(warning));
     }
 
     #[tokio::test]

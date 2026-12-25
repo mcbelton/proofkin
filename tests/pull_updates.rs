@@ -5783,6 +5783,7 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
         supersedes: Vec::new(),
         lessons: None,
     }));
+    let again = task.clone();
     let pending = boss
         .send_task(
             worker.id(),
@@ -5964,6 +5965,30 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
             let mut missing = opening;
             missing.pull_request = None;
             assert_eq!(verdict(missing), proofkin::runs::Verdict::Unverified);
+            // A step sent again after its worker restarted goes on from the recorded head, and
+            // its result still has what timed out as the first one opened it.
+            let resumed = boss
+                .send_task(
+                    worker.id(),
+                    again,
+                    Some(Origin {
+                        run: None,
+                        plan: None,
+                        step: Some("ship".into()),
+                        task: None,
+                        repair: None,
+                    }),
+                )
+                .unwrap();
+            let resumed = timeout(wait(), resumed.finish(|_| {}))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(resumed.output.contains(warning), "{}", resumed.output);
+            assert!(matches!(
+                resumed.evidence.unwrap().checks.as_slice(),
+                [c] if c.name == "changed" && c.timed_out_for_ci()
+            ));
         }
         boss.shutdown().await;
         worker.shutdown().await;
