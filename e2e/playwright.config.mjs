@@ -36,8 +36,9 @@ export default defineConfig({
     { name: "page-scripts", testMatch: /page-scripts\.spec\.mjs/ },
     // How far the page itself scrolls (#3694): never past its panes.
     { name: "page-scroll", testMatch: /page-scroll\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "composer", testMatch: /composer-layout\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
-    { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
+    { name: "dark", testMatch: /(?:screens|composer-layout)\.spec\.mjs/, use: { colorScheme: "dark" } },
     // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9), with
     // friction by recoverability (#2672).
     { name: "dialogs", testMatch: /dialog-contract\.spec\.mjs/, use: { colorScheme: "light" } },

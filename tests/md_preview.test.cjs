@@ -188,10 +188,10 @@ function page({ approvals = [] } = {}) {
   };
   document.body = h("body", {},
     h("form", { id: "composer" },
-      h("div", { class: "input-row" },
+      h("div", { id: "chat-card", class: "composer-card" },
         h("label", { for: "chat-input", class: "visually-hidden", id: "chat-label" }, "Message"),
-        h("textarea", { id: "chat-input", rows: "2", "aria-describedby": "chat-audience chat-lookup-preview chat-error" }),
-        h("button", { type: "submit", class: "btn primary" }, "Send"))),
+        h("textarea", { id: "chat-input", rows: "1", "aria-describedby": "chat-audience chat-lookup-preview chat-error" }),
+        h("div", { class: "composer-footer" }, h("button", { type: "submit", class: "btn primary" }, "Send")))),
     h("form", { id: "plan-describe" },
       h("div", { class: "field", id: "plan-draft-note-field" },
         h("label", { for: "plan-draft-note" }, "What should change?"),
@@ -374,6 +374,8 @@ async function boxCases() {
   assert.match(take("feedNode"), /el\("div", \{ class: `msg\$\{item\.self \? " self" : ""\}` \}[\s\S]*el\("div", \{ class: "msg-body" \}[\s\S]*markdownShown\.chat\(item\.text/);
   // The chat composer's switch comes and goes with it.
   assert.ok(take("updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
+  assert.ok(take("init").includes("wireComposerFrame();"));
+  assert.ok(take("wireComposerFrame").includes('$("#composer .composer-footer").prepend(bar);'));
   assert.ok(take("init").includes("markdownBoxes();"));
 
   // The page loads md-preview.js after markdown.js, before the scripts that use it; the
@@ -682,24 +684,27 @@ function hintCases() {
   assert.doesNotMatch(/mdPreview\.attach\(text, \{[^}]*\}/.exec(tools)[0], /mentions/);
   assert.match(take("init"), /planSuggestions\(\)\?\.on\(\$\("#chat-input"\), true, CHAT_SUGGEST_SOURCES/);
 
-  // In Plan mode (the composer) and the plan editor's Text view: the plan's own hint, under
-  // the plan's box, with what is typed as code; no Markdown, which a plan isn't.
+  // Plan's hint is in the composer's help and under the editor's Text view.
   const html = read("index.html");
   for (const [box, hint] of [["composer-input", "composer-plan-hint"], ["plan-editor-text", "plan-editor-text-hint"]]) {
     const at = html.indexOf(`<textarea id="${box}"`);
     const tag = new RegExp(`<p class="muted small plan-hint" id="${hint}" hidden>(.*?)</p>`).exec(html);
     assert.ok(at >= 0 && tag, hint);
-    assert.match(html.slice(at, html.indexOf(tag[0])), new RegExp(`^<textarea id="${box}"[^>]*></textarea>\\s*$`),
-      `${hint} is right under ${box}`);
+    const before = html.slice(at, html.indexOf(tag[0]));
+    if (box === "composer-input") {
+      assert.match(before, /popovertarget="chat-help"[\s\S]*id="chat-help" popover/);
+    } else {
+      assert.match(before, new RegExp(`^<textarea id="${box}"[^>]*></textarea>\\s*$`), `${hint} is right under ${box}`);
+    }
     assert.equal(tag[1].replace(/<\/?code>/g, ""), PLAN_HINT, hint);
     assert.deepEqual([...tag[1].matchAll(/<code>(.*?)<\/code>/g)].map((m) => m[1]), ["@", "#", "key=", "verify="], hint);
     assert.doesNotMatch(tag[1], /<(?!\/?code>)/, `${hint}: text and code only`);
   }
   // The composer shows it in Plan mode only (a task prompt is plain text, and Chat mode shows
-  // the chat's Markdown hint, in the chat box's wrapper); the plan editor whenever it opens,
+  // the chat's Markdown hint in Help); the plan editor whenever it opens,
   // its Builder view hiding it with the plan's text box.
   assert.match(take("updateComposer"), /const plan = state\.mode === "plan";[\s\S]*const input = \$\("#composer-input"\);[\s\S]*showPlanHint\(input, \$\("#composer-plan-hint"\), plan\);/);
-  assert.ok(take("updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
+  assert.ok(take("wireComposerFrame").includes('$("#chat-help").append(box.querySelector(".md-hint"));'));
   assert.match(take("openPlanEditor"), /const editor = \$\("#plan-editor-text"\);[\s\S]*showPlanHint\(editor, \$\("#plan-editor-text-hint"\), true\);/);
   const { rules, rule, meets, count } = themeColors();
   const builder = rules.find((r) => r.sel.split(",").map((s) => s.trim()).includes('.editor-body[data-view="builder"] #plan-editor-text-hint'));

@@ -94,6 +94,7 @@ function renderChatPicker() {
     select.append(el("option", { value: key, text: `Private: ${names}${chat.unread.has(key) ? " (new)" : ""}` }));
   }
   select.value = chat.active;
+  select.title = select.selectedOptions?.[0]?.textContent ?? "";
 }
 
 function renderChatRecipients() {
@@ -587,12 +588,14 @@ function questionQuote(text) {
   return lines.map((line) => line.trim() ? `> ${line}` : ">").join("\n");
 }
 
+/** Fallback for browsers without field-sizing. Start with the explicit lines, then count
+ * soft wraps. The card, not a fixed row count, limits the space it can take. */
 function sizeChatQuestion(input) {
-  input.rows = Math.max(2, input.value.split("\n", 12).length);
-  // Count soft wraps too, once the box is visible (focus switches Preview back to Write).
-  if (input.rows < 12 && input.clientHeight && input.scrollHeight > input.clientHeight) {
+  if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
+  input.rows = input.value.split("\n").length;
+  if (input.clientHeight && input.scrollHeight > input.clientHeight) {
     const line = parseFloat(getComputedStyle(input).lineHeight);
-    input.rows = Math.min(12, input.rows + Math.ceil((input.scrollHeight - input.clientHeight) / line));
+    input.rows += Math.ceil((input.scrollHeight - input.clientHeight) / line);
   }
 }
 
@@ -878,7 +881,10 @@ async function askWorkiq(chosen, text, input = null, again = false) {
     name: chosen.name, target: chosen.target, question,
   };
   thread.turns.push(turn);
-  if (input) input.value = "";
+  if (input) {
+    input.value = "";
+    sizeChatQuestion(input);
+  }
   $("#chat-error").textContent = "";
   showChatContext();
   renderAskConversation();
@@ -914,7 +920,10 @@ async function askWorkiq(chosen, text, input = null, again = false) {
       return;
     }
     if (authLost || thread !== chat.thread) return;
-    if (input && !input.value) input.value = text;
+    if (input && !input.value) {
+      input.value = text;
+      sizeChatQuestion(input);
+    }
     showRequestError($("#chat-error"), err);
     renderAskConversation();
     renderChatAsk();
@@ -1027,6 +1036,7 @@ function syncChatOptions(select, options, value) {
     chatOptionSignatures.set(select, signature);
   }
   if (select.value !== value) select.value = value;
+  select.title = select.selectedOptions?.[0]?.textContent ?? "";
 }
 
 function renderChatAsk() {
@@ -1088,13 +1098,14 @@ function renderChatAsk() {
   // Its command's words whole on one line (--profile, never -- / profile; #1676).
   if (hint.textContent !== status) hint.replaceChildren(...wholeWords(status));
   hint.hidden = !status;
-  const note = $("#chat-audience");
   const audience = mixed ? "Quote only one answer per question. Remove the other quotes before sending."
     : chatAskAudience({ targets, chosen, key, m365, pick, archived, source: quotes[0] });
-  if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
+  // Routine follow-up details belong in Help. Keep warnings next to the question itself.
+  showChatAudience(audience, archived || mixed || quotes[0]?.m365 || (pick && !pick.valid)
+    || (!chosen && Boolean(key || chat.thread.conversation?.with)));
 }
 
-/** What the line under Ask an agent's box says: who gets the question and what goes with it, or
+/** Who gets the question and what goes with it, or
  * why it can't be asked. A peer's agent gets, with a follow-up, only the turns it answered in the
  * conversation, unless the owner turned that off for it (#2061): the line says which applies, and
  * how to bring another responder's answer along when one stays here. This agent's model gets
@@ -1145,11 +1156,9 @@ function updateChatQuestion(typing = false, edit = "") {
     const count = undone ? -1 : chat.quotes.length;
     $("#chat-error").textContent = "";
     if (chatQuestionQuotes(input).length !== count) {
-      sizeChatQuestion(input);
       return renderChatAsk();
     }
   }
-  if (!input.value && input.rows !== 2) input.rows = 2;
   const { responder, target, m365, canAsk, pending } = chat.ask ?? {};
   const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
   const send = $("#send-btn");
@@ -1176,7 +1185,12 @@ function clearChatLookup() {
 function showChatLookup(message, updating = false, problem = "") {
   const note = $("#chat-lookup-preview");
   const errorNote = $("#chat-lookup-error");
-  if (note.textContent !== message) note.textContent = message;
+  if (note.textContent !== message) {
+    note.textContent = message;
+    note.title = message;
+    const help = $("#chat-help-lookup");
+    if (help) chatSetText(help, message);
+  }
   const busy = String(updating);
   if (note.ariaBusy !== busy) note.ariaBusy = busy;
   if (errorNote.textContent !== problem) errorNote.textContent = problem;
@@ -1193,8 +1207,7 @@ function updateChatLookup(responder, target, typing) {
   const prompt = $("#chat-input").value.trim();
   if (!checked || !prompt || !target || authLost) {
     cancelChatLookup();
-    showChatLookup(checked ? "Choose a responder and write a question to see what the lookup sends."
-      : "No peer will receive a context lookup.");
+    showChatLookup(!checked && prompt && target && !authLost ? "No peer will receive a context lookup." : "");
     return { ready: true, pending: false };
   }
   // Context sources need not be responders: even a peer without a data share may be asked.
@@ -1258,6 +1271,17 @@ function showChatContext(context) {
       })))));
 }
 
+function showChatAudience(audience, inline = true) {
+  const note = $("#chat-audience");
+  note.hidden = !inline;
+  if (note.textContent === audience) return;
+  // Keep names whole (#1676), with the full audience in Help even on narrow screens.
+  note.replaceChildren(...wholeWords(audience));
+  note.title = audience;
+  const help = $("#chat-help-audience");
+  if (help) chatSetText(help, audience);
+}
+
 function updateChatAudience() {
   if (chat.active === "ask") return renderChatAsk();
   const { recipients: ids, unavailable, canSend } = privateChatAudience();
@@ -1272,9 +1296,7 @@ function updateChatAudience() {
       : ids.length
         ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable.length ? ` Unavailable: ${unavailable.map(chatName).join(", ")}. All recipients must be available to send.` : ""}`
         : "Private: choose who can see this message. No recipients selected.";
-  const note = $("#chat-audience");
-  // Each peer's name whole on one line (m365-meeting-notes, never m365- / meeting-notes; #1676).
-  if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
+  showChatAudience(audience);
   setButtonBusy($("#send-btn"), composerBusy, authLost || !state.me || (!isPublic && (!canSend || archived)));
 }
 
@@ -1329,8 +1351,7 @@ function chooseChat(key, conversation = null) {
     chat.active = key;
     showChatContext();
     input.value = chat.drafts.get(key) ?? "";
-    if (key === "ask") sizeChatQuestion(input);
-    else input.rows = 2;
+    sizeChatQuestion(input);
     $("#chat-error").textContent = "";
   }
   chatShowPrivate(key, conversation);

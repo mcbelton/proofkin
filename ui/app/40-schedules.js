@@ -12,13 +12,43 @@ const LAST_STATUS = {
   cancelled: ["cancelled", "Cancelled"],
 };
 
-/// An absolute time in the browser's locale: "today 09:00", "Tue, Mar 4 09:00".
-function when(unix) {
-  if (!unix) return "";
-  const d = new Date(unix * 1000);
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  if (d.toDateString() === new Date().toDateString()) return `today ${time}`;
-  return `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
+function scheduleOffset(seconds) {
+  const minutes = Math.floor(Math.abs(seconds) / 60);
+  const hh = String(Math.floor(minutes / 60)).padStart(2, "0");
+  const mm = String(minutes % 60).padStart(2, "0");
+  return `UTC${seconds < 0 ? "−" : "+"}${hh}:${mm}`;
+}
+
+function scheduleZoneLabel(zone) {
+  if (!zone) return "agent time";
+  const offset = scheduleOffset(zone.offset_seconds);
+  return zone.name ? `${zone.name} (now ${offset})` : `agent time (now ${offset})`;
+}
+
+/// In the same zone, naming it once by the picker is enough.
+function scheduleSuffix(zone, unix) {
+  if (!zone) return "";
+  const browser = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const offset = zone.offsets?.[unix] ?? zone.offset_seconds;
+  const here = new Date(unix == null ? Date.now() : unix * 1000);
+  if ((zone.name === browser || (zone.name === "Etc/UTC" && browser === "UTC"))
+      && offset === -here.getTimezoneOffset() * 60) return "";
+  if (!zone.name && unix == null) return ` ${scheduleZoneLabel(zone)}`;
+  return ` ${zone.name || scheduleOffset(offset)}`;
+}
+
+/// Use the agent's wall clock and calendar day, but the reader's locale. The
+/// offset at a run can differ from today's, even within a three-run preview.
+function when(unix, zone = state.scheduleZone) {
+  if (unix == null) return "";
+  const offset = zone?.offsets?.[unix] ?? zone?.offset_seconds ?? 0;
+  const d = new Date((unix + offset) * 1000);
+  const now = new Date(Date.now() + (zone?.offset_seconds ?? 0) * 1000);
+  const timeZone = zone ? "UTC" : undefined;
+  const time = d.toLocaleTimeString([], { timeZone, hour: "2-digit", minute: "2-digit" });
+  const today = d.toLocaleDateString([], { timeZone }) === now.toLocaleDateString([], { timeZone });
+  const day = today ? "today" : d.toLocaleDateString([], { timeZone, weekday: "short", month: "short", day: "numeric" });
+  return `${day} ${time}${scheduleSuffix(zone, unix)}`;
 }
 
 /// A time relative to now: "in 3 hours", "5 minutes ago".
@@ -30,8 +60,11 @@ function fromNow(unix) {
   return relative.format(Math.round(value), unit);
 }
 
-function timeEl(unix, text) {
-  return el("time", { datetime: new Date(unix * 1000).toISOString(), title: when(unix), text });
+function timeEl(unix, mode) {
+  const title = when(unix);
+  const absolute = mode === "next" || scheduleSuffix(state.scheduleZone, unix);
+  const text = mode === "skip" ? title : fromNow(unix) + (absolute ? ` · ${title}` : "");
+  return el("time", { datetime: new Date(unix * 1000).toISOString(), title, text });
 }
 
 function dayName(key, style = "short") {
@@ -41,19 +74,19 @@ function dayName(key, style = "short") {
 
 function timeText(hhmm) {
   const [h, m] = hhmm.split(":").map(Number);
-  return new Date(2024, 0, 1, h, m).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return new Date(Date.UTC(2024, 0, 1, h, m)).toLocaleTimeString([], { timeZone: "UTC", hour: "2-digit", minute: "2-digit" });
 }
 
 /// When a schedule runs, in plain words: "Every 2 hours", "Weekdays at 08:30".
-function describeWhen(parts, raw) {
-  if (!parts) return raw;
+function describeWhen(parts, raw, zone = state.scheduleZone) {
+  if (!parts) return raw + scheduleSuffix(zone);
   if (parts.every_minutes) {
     const m = parts.every_minutes;
     const [n, unit] = m % 1440 === 0 ? [m / 1440, "day"] : m % 60 === 0 ? [m / 60, "hour"] : [m, "minute"];
     return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
   }
   const days = [...(parts.days ?? [])].sort((a, b) => DAY_KEYS.indexOf(a) - DAY_KEYS.indexOf(b));
-  const at = timeText(parts.time);
+  const at = timeText(parts.time) + scheduleSuffix(zone);
   const key = days.join(",");
   if (!days.length) return `Every day at ${at}`;
   if (key === "mon,tue,wed,thu,fri") return `Weekdays at ${at}`;
@@ -62,18 +95,20 @@ function describeWhen(parts, raw) {
 }
 
 async function loadSchedules() {
-  renderSchedules((await api("/api/schedules")).schedules);
+  const res = await api("/api/schedules");
+  renderSchedules(res.schedules, res.time_zone);
 }
 
-function renderSchedules(schedules) {
+function renderSchedules(schedules, zone = state.scheduleZone) {
   // Get started's Set up more reads them.
   state.schedules = schedules;
+  state.scheduleZone = zone;
   const list = $("#schedule-list");
   $("#schedules-count").textContent = schedules.length;
   list.replaceChildren();
   if (!schedules.length) {
     list.append(el("li", { class: "empty" }, "None yet. Write or pick a plan in ", el("strong", { text: "Plan" }),
-      " mode, then press ", el("strong", { text: "Schedule…" }), " to run it on its own, e.g. every weekday at 09:00."));
+      " mode, then press ", el("strong", { text: "Schedule…" }), ` to run it on its own, e.g. every weekday at 09:00${scheduleSuffix(zone)}.`));
   }
   // Its toolbar (ui/pane-sections.js) filters and sorts them.
   const shown = typeof paneSectionShow === "function"
@@ -83,7 +118,8 @@ function renderSchedules(schedules) {
     if (buttonBusy(button)) return;
     const restore = markBusy(button);
     try {
-      renderSchedules((await api(path, init)).schedules);
+      const res = await api(path, init);
+      renderSchedules(res.schedules, res.time_zone);
       if (done) toast(done);
     } catch (err) {
       restore();
@@ -96,22 +132,27 @@ function renderSchedules(schedules) {
     const meta = [describeWhen(s.when_parts, s.when), `${s.steps} step${s.steps === 1 ? "" : "s"}`, s.source || null]
       .filter(Boolean).join(" · ");
     const next = s.enabled && s.next_unix && !s.running
-      ? el("div", { class: "task-meta" }, "Next run ", timeEl(s.next_unix, fromNow(s.next_unix)), ` · ${when(s.next_unix)}`)
+      ? el("div", { class: "task-meta" }, "Next run ", timeEl(s.next_unix, "next"))
       : null;
+    const skip = s.last_skip;
+    const skipped = skip ? el("div", { class: "last-run" },
+      el("span", { class: "muted small", text: "Last run" }),
+      el("span", { class: "tag skipped", text: "Skipped" }),
+      el("span", { class: "small" }, timeEl(skip.due_unix, "skip"), `: ${skip.reason}`)) : null;
     let last = null;
     let why = null;
     if (s.last_status && s.last_status !== "running") {
       const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
       last = el("div", { class: "last-run" },
-        el("span", { class: "muted small", text: "Last run" }),
+        el("span", { class: "muted small", text: skip ? "Previous run" : "Last run" }),
         el("span", { class: `tag ${cls}`, text: label }),
-        s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix, fromNow(s.last_run_unix))) : null,
+        s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix)) : null,
         s.last_run_id ? el("button", {
           type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id, { title: s.name, verdict: label }),
         }, "Open run") : null);
       const detail = (s.last_result ?? "").replace(/^(not run yet \(trying again\)|missed|cancelled):\s*/, "");
       why = s.retry_unix
-        ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix, fromNow(s.retry_unix)), `: ${detail}`)
+        ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix), `: ${detail}`)
         : detail ? el("div", { class: "task-meta", text: detail }) : null;
     }
     const card = el("li", { class: "task schedule", "data-schedule": s.name },
@@ -119,7 +160,7 @@ function renderSchedules(schedules) {
         el("span", { class: "task-title", text: s.name }),
         el("span", { class: `tag ${status[0]}`, text: status[1] })),
       el("div", { class: "task-meta", text: meta }),
-      next, last, why,
+      next, skipped, last, why,
       el("details", {}, el("summary", { text: "Plan" }), el("pre", { text: s.plan })),
       el("div", { class: "task-actions" },
         el("button", {
@@ -215,25 +256,60 @@ let whenTimer = null;
 function previewWhen() {
   clearTimeout(whenTimer);
   const out = $("#when-preview");
+  out.textContent = "";
   const text = whenFromPicker();
   if (!text) {
     out.dataset.state = "bad";
     out.textContent = $("#when-repeat").value === "days" ? "Pick at least one day." : "";
     return;
   }
-  whenTimer = setTimeout(async () => {
+  const timer = setTimeout(async () => {
     try {
-      const res = await api("/api/schedule-preview", { method: "POST", body: JSON.stringify({ when: text }) });
-      if (whenFromPicker() !== text) return;
+      const res = await api("/api/schedule-preview", {
+        method: "POST", body: JSON.stringify({ when: text, editing: scheduleEditing?.name }),
+      });
+      if (whenTimer !== timer || whenFromPicker() !== text) return;
+      const zone = res.time_zone ?? state.scheduleZone;
+      $("#when-zone").textContent = scheduleZoneLabel(zone);
       out.dataset.state = res.ok ? "ok" : "bad";
       out.textContent = res.ok
-        ? `${describeWhen(res.parts, text)}. Next runs: ${res.next.map(when).join(" · ")}`
+        ? `${describeWhen(res.parts, text, zone)}. Next runs: ${res.next.map((t) => when(t, zone)).join(" · ")}`
         : res.error;
     } catch (err) {
+      if (whenTimer !== timer || whenFromPicker() !== text) return;
       out.dataset.state = "bad";
       out.textContent = err.message;
     }
   }, 250);
+  whenTimer = timer;
+}
+
+/// The preview is advisory. Saving checks again, and its answer takes precedence.
+async function checkSchedulePlan() {
+  const dialog = $("#schedule-dialog");
+  const fromEditor = !scheduleEditing || $("#schedule-replan").checked;
+  const text = fromEditor ? $("#composer-input").value : scheduleEditing.plan;
+  const check = {};
+  dialog.planCheck = check;
+  $("#schedule-error").textContent = "";
+  $("#schedule-warning").textContent = "";
+  try {
+    const res = await api("/api/schedule-check", {
+      method: "POST", body: JSON.stringify({ text, shown_names: fromEditor }),
+    });
+    if (dialog.planCheck !== check) return;
+    $("#schedule-error").textContent = res.error ?? "";
+    $("#schedule-warning").textContent = (res.warnings ?? []).join("\n");
+  } catch (err) {
+    if (dialog.planCheck === check) $("#schedule-error").textContent = err.message;
+  }
+}
+
+/// Checks the plan "Also replace its plan" picks. A save under way, or done with warnings to
+/// acknowledge, keeps the dialog: its own check covers the plan it sent.
+function scheduleReplanChanged() {
+  if ($("#schedule-dialog").planCheck?.saving || $("#schedule-form").dataset.saved) return;
+  return checkSchedulePlan();
 }
 
 /// Schedules the plan in the composer, or (`edit`) changes an existing schedule.
@@ -246,7 +322,9 @@ function openScheduleDialog(edit = null) {
   }
   prepareDialog("#schedule-dialog");
   scheduleEditing = edit;
-  $("#schedule-error").textContent = "";
+  $("#schedule-form").removeAttribute("data-saved");
+  $("#schedule-cancel").textContent = "Cancel";
+  $("#when-zone").textContent = scheduleZoneLabel(state.scheduleZone);
   $("#schedule-h").textContent = edit ? `Edit schedule ${edit.name}` : "Schedule this plan";
   $("#schedule-submit").textContent = edit ? "Save changes" : "Schedule";
   const name = $("#schedule-name");
@@ -268,10 +346,16 @@ function openScheduleDialog(edit = null) {
   }
   $("#schedule-dialog").showModal();
   (edit || name.value ? $("#when-repeat") : name).focus();
+  checkSchedulePlan();
 }
 
 async function submitSchedule(e) {
   e.preventDefault();
+  const dialog = $("#schedule-dialog");
+  const form = $("#schedule-form");
+  const button = $("#schedule-submit");
+  if (form.dataset.saved || buttonBusy(button)) return;
+  dialog.planCheck = null;
   const error = $("#schedule-error");
   const name = $("#schedule-name").value.trim();
   const at = whenFromPicker();
@@ -285,32 +369,65 @@ async function submitSchedule(e) {
     $("#when-repeat").focus();
     return;
   }
-  const button = $("#schedule-submit");
-  if (buttonBusy(button)) return;
+  error.textContent = "";
+  const warning = $("#schedule-warning");
+  warning.textContent = "";
+  const plan = $("#composer-input").value;
   const restore = markBusy(button, "Saving…");
+  const saving = { saving: true };
+  dialog.planCheck = saving;
+  const current = () => dialog.planCheck === saving && dialog.open;
   try {
     const editing = scheduleEditing;
     let res;
     if (editing) {
       const body = { when: at };
-      if ($("#schedule-replan").checked) body.plan = $("#composer-input").value;
+      if ($("#schedule-replan").checked) body.plan = plan;
       res = await api(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
     } else {
       const book = state.playbook;
       res = await api("/api/schedules", {
         method: "POST",
-        body: JSON.stringify({ name, when: at, plan: $("#composer-input").value, source: book ? `playbook ${book}` : "" }),
+        body: JSON.stringify({ name, when: at, plan, source: book ? `playbook ${book}` : "" }),
       });
     }
-    renderSchedules(res.schedules);
+    const warnings = (res.warnings ?? []).join("\n");
+    if (res.error) {
+      if (!current()) {
+        toast(res.error, "error");
+        return;
+      }
+      warning.textContent = warnings;
+      error.textContent = res.error;
+      return;
+    }
+    renderSchedules(res.schedules, res.time_zone);
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
-    if (!editing) planDraftDone($("#composer-input").value);
+    if (!editing) planDraftDone(plan);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
-    $("#schedule-dialog").close();
-    toast(`${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`);
+    const message = `${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`;
+    // A late answer must not close a newly opened dialog or replace its check.
+    if (!current()) {
+      toast([message, warnings].filter(Boolean).join("\n"));
+    } else if (warnings) {
+      warning.textContent = warnings;
+      form.dataset.saved = "1";
+      $("#schedule-h").textContent = message;
+      $("#schedule-cancel").textContent = "Done";
+      $("#schedule-cancel").focus();
+    } else {
+      dialog.close();
+      toast(message);
+    }
   } catch (err) {
+    if (!current()) {
+      toast(err.message, "error");
+      return;
+    }
     error.textContent = err.message;
+    warning.textContent = (err.body?.warnings ?? []).join("\n");
   } finally {
+    saving.saving = false;
     restore();
   }
 }

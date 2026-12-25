@@ -242,17 +242,19 @@ assert.strictEqual(values(claude.efforts).includes("minimal"), false);
 
 const uiDir = path.join(path.dirname(__dirname), "ui");
 const page = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
-assert.match(page, /<fieldset id="chat-ask" hidden>/);
+assert.match(page, /<fieldset id="chat-ask" aria-label="Ask an agent" hidden>/);
+assert.match(page, /<select id="chat-responder" aria-label="Responder"/);
+for (const [id, name] of [["chat-model", "Model"], ["chat-effort", "Reasoning"]]) {
+  assert.match(page, new RegExp(`<span class="visually-hidden">${name}</span>\\s*<select id="${id}"`));
+}
 assert.match(page, /id="chat-context"[^>]+role="status"/);
 const fields = {};
 const previewWrites = [];
 for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
-  assert(page.includes(`<label for="${id}">`));
-  assert(page.includes(`<select id="${id}"`));
   fields[id] = { value: "", parentElement: {}, replaceChildren() { this.options = Array.from(arguments); } };
 }
 Object.assign(fields, {
-  "chat-ask": {}, "chat-error": {},
+  "chat-ask": {}, "chat-error": {}, "chat-help-lookup": {}, "chat-help-audience": {},
   "send-btn": {
     label: {}, attrs: {},
     querySelector() { return this.label; },
@@ -349,16 +351,19 @@ async function checkChatSubmit() {
   renderChatAsk();
   fields["chat-effort"].value = "high";
   renderChatAsk();
-  // The line under it names the responder, its name whole on one line (#1676), and where its
+  // Help names the responder, its name whole on one line (#1676), and where its
   // answer shows: in the conversation (#1744), and under Tasks.
   const audience = fields["chat-audience"].parts.map((part) => (typeof part === "string" ? part : [part.class, part.text]));
   assert.deepStrictEqual(audience, ["Send only your question to ", ["whole-word", "named-peer."], " Its answer shows here and under Tasks."]);
+  assert.ok(fields["chat-audience"].hidden);
+  assert.equal(fields["chat-help-audience"].textContent, fields["chat-audience"].textContent);
   const type = (text) => {
     fields["chat-input"].value = text;
     fields["chat-input"].input();
   };
   const note = fields["chat-lookup-preview"];
   const send = fields["send-btn"];
+  assert.equal(note.textContent, "", "no lookup preview before typing");
   type("Question");
   assert.strictEqual(note.textContent, "Checking what the lookup sends...");
   // Busy while it checks (#2670): it says so and keeps its focus, aria-disabled, and sends nothing.
@@ -370,6 +375,7 @@ async function checkChatSubmit() {
   await replyWithPreview(["server-word"], ["source-peer"]);
   assert.strictEqual(note.textContent,
     "Looks up context: the hashed words server-word go to source-peer. A peer can guess common words from them.");
+  assert.equal(fields["chat-help-lookup"].textContent, note.textContent);
   assert.strictEqual(send.disabled, false);
   assert.strictEqual(send.getAttribute("aria-disabled"), null);
 

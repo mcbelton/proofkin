@@ -6599,6 +6599,360 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+#[tokio::test]
+async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    boss.agent
+        .allow(pause_trust("away", &SecretKey::generate(), false));
+    let body = |plan: &str| json!({ "name": "nightly", "when": "every 1h", "plan": plan });
+    let unknown = "note @no-such-peer:proofkin Read README.md";
+    let error = boss.check(unknown).await;
+    let check = boss
+        .send(
+            "POST",
+            "/api/schedule-check",
+            json!({"text": unknown, "shown_names": true}),
+        )
+        .await;
+    assert_eq!(check.status, 200, "{}", check.body);
+    let refused = boss.send("POST", "/api/schedules", body(unknown)).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(check.json()["error"], refused.json()["error"]);
+    assert_eq!(
+        refused.json()["error"],
+        "step note: no-such-peer is not connected"
+    );
+    assert_eq!(refused.json()["problems"][0], error[0]);
+    let fallback = body("note @no-such-peer or #any Read README.md");
+    let refused = boss.send("POST", "/api/schedules", fallback).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.body.contains("no-such-peer is not connected"));
+
+    let good = "note @worker Read README.md";
+    let added = boss.send("POST", "/api/schedules", body(good)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.json()["warnings"], json!([]));
+    assert_eq!(added.json()["schedules"][0]["plan"], good);
+
+    let path = "/api/schedules/nightly";
+    for bad in [
+        unknown,
+        "note @worker:missing Read README.md",
+        "note @worker:data verify=missing Read README.md",
+        "note @away skill=missing Read README.md",
+    ] {
+        let checked = boss.check(bad).await;
+        let error = checked.iter().find(|p| p["error"] == true).unwrap();
+        let edit = json!({ "plan": bad, "when": "every 2h" });
+        let refused = boss.send("PUT", path, edit).await;
+        assert_eq!(refused.status, 400, "{bad}: {}", refused.body);
+        assert!(
+            refused.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains(error["message"].as_str().unwrap()),
+            "{}",
+            refused.body
+        );
+    }
+    let saved = boss.call("GET", "/api/schedules").await.json();
+    assert_eq!(saved["schedules"][0]["plan"], good);
+    assert_eq!(saved["schedules"][0]["when"], "every 1h");
+    let preview = boss
+        .send(
+            "POST",
+            "/api/schedule-preview",
+            json!({"when": "daily 09:00"}),
+        )
+        .await
+        .json();
+    let zone = &preview["time_zone"];
+    assert_eq!(zone["name"], json!(proofkin::schedule::local_zone_name()));
+    assert_eq!(
+        zone["offset_seconds"],
+        chrono::Local::now().offset().local_minus_utc()
+    );
+    for answer in [&saved, &added.json()] {
+        assert_eq!(answer["time_zone"]["name"], zone["name"]);
+        assert_eq!(
+            answer["time_zone"]["offset_seconds"],
+            zone["offset_seconds"]
+        );
+    }
+    for at in preview["next"].as_array().unwrap() {
+        let unix = at.as_i64().unwrap();
+        let offset = zone["offsets"][unix.to_string()]
+            .as_i64()
+            .unwrap_or_else(|| zone["offset_seconds"].as_i64().unwrap());
+        assert_eq!((unix + offset).rem_euclid(86400), 9 * 3600);
+    }
+
+    let offline = "note @away pin=strict Read README.md";
+    assert!(boss.check(offline).await.iter().any(|p| p["error"] == true));
+    for edit in [json!({ "plan": offline }), json!({ "when": "every 2h" })] {
+        let saved = boss.send("PUT", path, edit).await;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        assert_eq!(saved.json()["schedules"][0]["plan"], offline);
+        assert_eq!(
+            saved.json()["warnings"],
+            json!(["step note: away isn't connected now: each run waits up to an hour for it."])
+        );
+        assert_eq!(saved.json()["problems"][0]["error"], false);
+    }
+    let added = boss
+        .send(
+            "POST",
+            "/api/schedules",
+            json!({"name": "weekly", "when": "every 7d", "plan": "note @away Read README.md"}),
+        )
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert!(
+        added
+            .body
+            .contains("away isn't connected now: each run waits up to an hour for it.")
+    );
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_and_save_keep_an_hourly_schedules_slots_after_a_skip() {
+    use proofkin::schedule::{ScheduleStore, SkippedRun};
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    let boss = rig.boss_with_profile(profile.clone()).await;
+    let add = json!({"name":"hourly", "when":"every 60m", "plan":"note @worker Read README.md"});
+    let added = boss.send("POST", "/api/schedules", add).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let skipped = chrono::Local::now().timestamp() - 1800;
+    ScheduleStore::update(&profile.schedules_path(), |store| {
+        let s = store.get_mut("hourly").unwrap();
+        s.created_unix = skipped - 7200;
+        s.last_run_unix = Some(skipped - 3600);
+        s.anchor_unix = Some(skipped);
+        s.last_skip = Some(SkippedRun {
+            due_unix: skipped,
+            reason: "the run before was still going".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+    let preview = boss
+        .send(
+            "POST",
+            "/api/schedule-preview",
+            json!({"editing": "hourly", "when": "every 1h"}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        preview["next"],
+        json!([skipped + 3600, skipped + 7200, skipped + 10800])
+    );
+    let edit = json!({"when":"every 1h", "plan":"note @worker Read the first heading"});
+    let saved = boss.send("PUT", "/api/schedules/hourly", edit).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let row = &saved["schedules"][0];
+    assert_eq!(row["next_runs"], preview["next"]);
+    assert_eq!(row["last_skip"]["due_unix"], skipped);
+    assert_eq!(row["plan"], "note @worker Read the first heading");
+
+    // A shell can override TZ without changing the running agent's zone.
+    let zone = &saved["time_zone"];
+    let other = if zone["offset_seconds"] == 0 {
+        "Asia/Tokyo"
+    } else {
+        "UTC"
+    };
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["schedule", "list", "--profile", "boss"])
+        .env("PROOFKIN_HOME", rig.home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("TZ", other)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = String::from_utf8(out.stdout).unwrap();
+    let name = zone["name"].as_str().unwrap_or("local");
+    assert!(
+        list.contains(&format!("Agent time: {name} (now UTC")),
+        "{list}"
+    );
+    let local = |unix| {
+        chrono::DateTime::from_timestamp(unix, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%a %Y-%m-%d %H:%M UTC%:z")
+            .to_string()
+    };
+    assert!(
+        list.contains(&format!("next: {}", local(skipped + 3600))),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!(
+            "Skipped {}: the run before was still going",
+            local(skipped)
+        )),
+        "{list}"
+    );
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders() {
+    use proofkin::schedule::ScheduleStore;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &rig.worker_key, false));
+            Ok(())
+        })
+        .unwrap();
+    let saved = || ScheduleStore::load(&profile.schedules_path()).unwrap();
+    let add = async |text: &str, success: bool| {
+        let file = rig.home.path().join("nightly.plan");
+        std::fs::write(&file, text).unwrap();
+        let other = if chrono::Local::now().offset().local_minus_utc() == 0 {
+            "Asia/Tokyo"
+        } else {
+            "UTC"
+        };
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", rig.home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .env("TZ", other)
+            .args([
+                "schedule",
+                "add",
+                "nightly",
+                "--profile",
+                "boss",
+                "--when",
+                "every 1h",
+                "--plan",
+            ])
+            .arg(file)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), success, "{text}: {stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let unknown = "note @no-such-peer Read README.md";
+    let (_, refused) = add(unknown, false).await;
+    assert!(
+        refused.contains("step note: no-such-peer is not connected"),
+        "{refused}"
+    );
+    assert!(saved().schedules.is_empty());
+    let offline = "note @worker pin=strict Read README.md";
+    let (_, warning) = add(offline, true).await;
+    assert!(
+        warning.contains("worker isn't connected now: each run waits up to an hour for it."),
+        "{warning}"
+    );
+    assert_eq!(saved().get("nightly").unwrap().plan, offline);
+
+    let boss = rig.boss_with_profile(profile.clone()).await;
+    let (_, live) = add(unknown, false).await;
+    assert!(
+        live.contains("step note: no-such-peer is not connected"),
+        "{live}"
+    );
+    let (_, refused) = add("note @worker:missing Read README.md", false).await;
+    assert!(
+        refused.contains("worker shares no folder 'missing'"),
+        "{refused}"
+    );
+    assert_eq!(saved().get("nightly").unwrap().plan, offline);
+    let good = "note @worker:data Read README.md";
+    let (stdout, stderr) = add(good, true).await;
+    assert!(!stderr.contains("isn't connected"), "{stderr}");
+    assert_eq!(saved().get("nightly").unwrap().plan, good);
+    let next = saved().get("nightly").unwrap().next_run().unwrap();
+    assert!(
+        stdout.contains(&next.format("%a %Y-%m-%d %H:%M UTC%:z").to_string()),
+        "{stdout}"
+    );
+    boss.agent.shutdown().await;
+}
+
+/// An agent of an older release has no schedule check: `schedule add` checks against the saved
+/// profile instead, and the schedule counts from after the check, not before.
+#[tokio::test]
+async fn schedule_add_checks_the_saved_profile_when_the_running_agent_is_older() {
+    use std::sync::atomic::AtomicI64;
+
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use proofkin::schedule::ScheduleStore;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &rig.worker_key, false));
+            Ok(())
+        })
+        .unwrap();
+    let answered = Arc::new(AtomicI64::new(0));
+    let at = answered.clone();
+    let check = move || async move {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        at.store(Utc::now().timestamp(), Ordering::SeqCst);
+        StatusCode::NOT_FOUND
+    };
+    let app = axum::Router::new()
+        .route("/api/state", get(|| async { "{}" }))
+        .route("/api/schedule-check", post(check));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!(
+        "http://{}/#t={}",
+        listener.local_addr().unwrap(),
+        "a".repeat(32)
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::fs::write(profile.ui_link_path(), link).unwrap();
+
+    let file = rig.home.path().join("nightly.plan");
+    std::fs::write(&file, "note @worker pin=strict Read README.md").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .env("PROOFKIN_HOME", rig.home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .args(["schedule", "add", "nightly", "--profile", "boss"])
+        .args(["--when", "every 1h", "--plan"])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("worker isn't connected now: each run waits up to an hour for it."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("in this shell's time zone"), "{stdout}");
+    let answered = answered.load(Ordering::SeqCst);
+    assert!(answered > 0, "the running agent was asked first");
+    let saved = ScheduleStore::load(&profile.schedules_path()).unwrap();
+    assert!(saved.get("nightly").unwrap().created_unix >= answered);
+}
+
 /// A scheduled plan run that goes on after its boss restarts stays its schedule's: Tasks and
 /// Schedules show the same run going on, Run now says it is already running, and a tick that
 /// finds the schedule due again starts nothing (its worker runs the step once, and the plan and
@@ -6840,7 +7194,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(again.status, 400, "{}", again.body);
     assert!(again.body.contains("already running"), "{}", again.body);
 
-    // A tick finds both schedules due: it tries the probe, and leaves the running one be.
+    // A tick finds both schedules due: it tries the probe and skips the held slots.
     let (p, t) = (port, token.clone());
     let probe = tokio::time::timeout(wait(), async {
         loop {
@@ -6864,6 +7218,12 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert_eq!(nightly["running"], true, "{nightly}");
     assert_eq!(nightly["last_result"], "running", "{nightly}");
     assert_eq!(nightly["last_run_unix"], last_run_unix, "not started again");
+    let skipped = nightly["last_skip"].clone();
+    assert_eq!(skipped["reason"], "the run before was still going");
+    assert_eq!(
+        skipped["due_unix"],
+        nightly["next_unix"].as_i64().unwrap() - 3600
+    );
     let now = call(port, token.clone(), "GET", "/api/state".into())
         .await
         .json();
@@ -6901,6 +7261,7 @@ async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules
     assert!(verdict.contains("1/1 steps done"), "{nightly}");
     assert_eq!(nightly["last_run_id"], run_id.as_str(), "{nightly}");
     assert_eq!(nightly["last_run_unix"], last_run_unix);
+    assert_eq!(nightly["last_skip"], skipped, "the verdict keeps the skip");
     let detail = call(port, token.clone(), "GET", format!("/api/runs/{run_id}")).await;
     assert_eq!(detail.status, 200, "{}", detail.body);
     assert_eq!(detail.json()["verdict"], verdict);
@@ -7287,6 +7648,10 @@ impl PauseRig {
     /// Starts the boss (again), connected to the worker.
     async fn boss(&self) -> PauseBoss {
         let profile = Profile::open_in(self.home.path(), "boss").unwrap();
+        self.boss_with_profile(profile).await
+    }
+
+    async fn boss_with_profile(&self, profile: Profile) -> PauseBoss {
         let mut config = AgentConfig::new("boss", self.boss_key.clone());
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -10381,6 +10746,16 @@ fn plan_editor_case(file: &str, section: &str) {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+#[test]
+fn schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run() {
+    plan_editor_case("tests/schedules.test.cjs", "times");
+}
+
+#[test]
+fn the_schedule_dialog_keeps_refused_edits_and_shows_warnings_on_save() {
+    plan_editor_case("tests/schedules.test.cjs", "check");
 }
 
 #[test]
@@ -29624,7 +29999,7 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 /// answer is coming in comes back running), and goes on in it; New conversation starts another,
 /// the last kept in the list. Rename in place,
 /// pin, archive and restore (an archived one opens read only), delete with an undo, and a
-/// search over titles and messages, archived ones too. The line under the box says what a
+/// search over titles and messages, archived ones too. Composer help says what a
 /// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
 /// answer along (#2061). Each answer's Context chip lists its receipt, each memory item by its
 /// words and each turn by its question, linked to the turn and never by id (#3687), and each

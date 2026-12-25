@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "UI-COMPOSER-CHAT-3742",
+      "area": "web ui",
+      "claim": "With Ask an agent empty at 1396x768 and 1440x900, the default composer takes at most 200 px and the feed at least 60% of the main pane. The box grows with the question, scrolls at the height limit and shrinks after sending. A dragged height survives reload until reset. A long error and the form that attaches a link show whole. Chat keeps named controls in keyboard order and Send in the footer at 390 and 1440 px.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
+      ],
+      "live": [
+        { "check": "e2e/tests/composer-layout.spec.mjs empty Ask an agent*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/composer-layout.spec.mjs Shift+Enter*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/composer-layout.spec.mjs a dragged height*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/composer-layout.spec.mjs Chat controls*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    },
+    {
+      "id": "UI-COMPOSER-MODES-3742",
+      "area": "web ui",
+      "claim": "Run task, Plan and Lead share a composer card with named controls, attachments and the send action on one footer row. At 390 px the toolbar takes at most two rows and at 1440 px one. Run task puts the provider, target, model, reasoning and folder in the toolbar. Plan keeps six rows, with its hint in help and tracking under Plan options, and shows a refused plan's errors, fixes and estimate under them. Lead keeps usage and the reason it cannot send together, wrapping a long reason with its link in view, and its error separate from the draft.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests",
+        "ui::set_up_more_says_whether_schedules_run_and_guides_to_schedule",
+        "ui::plan_mode_keeps_the_current_checks_problems_underlines_and_note",
+        "ui::markdown_and_plan_boxes_say_what_they_take_in_a_muted_hint",
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/composer-layout.spec.mjs Composer at 390 px*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/composer-layout.spec.mjs Composer at 1440 px*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

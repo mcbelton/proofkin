@@ -286,12 +286,12 @@
       </div>
 
       <div class="composer-bar">
-        <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the composer" tabindex="0"></div>
+        <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the composer" title="Drag or use the arrow keys to resize. Double-click or press Enter to reset the height." tabindex="0"></div>
         <button type="button" class="btn small composer-toggle" id="composer-toggle" aria-expanded="true" aria-controls="composer">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg><span>Composer</span>
         </button>
       </div>
-      <form class="composer" id="composer" autocomplete="off">
+      <form class="composer" id="composer" data-mode="chat" autocomplete="off">
         <div class="composer-top">
           <div class="segmented" role="radiogroup" aria-label="Send as">
             <button type="button" role="radio" data-mode="chat" aria-checked="true">Chat<span id="chat-unread" hidden> (new)</span></button>
@@ -300,34 +300,71 @@
             <button type="button" role="radio" data-mode="develop" aria-checked="false"
                     title="A lead reads a repository and your board, answers, and files issues and runs plans, asking you first">Lead<span id="develop-waiting" hidden> (needs you)</span></button>
           </div>
+          <div id="chat-options" class="chat-options">
+            <select id="chat-conversation" aria-label="Conversation">
+              <option value="all">All Peers</option>
+              <option value="new">New private chat</option>
+              <option value="ask">Ask an agent</option>
+            </select>
+            <fieldset id="chat-ask" aria-label="Ask an agent" hidden>
+              <select id="chat-responder" aria-label="Responder" aria-describedby="chat-workiq-hint chat-audience"></select>
+              <label class="chat-ask-field">
+                <span class="visually-hidden">Model</span>
+                <select id="chat-model"><option value="">Model</option></select>
+              </label>
+              <label class="chat-ask-field">
+                <span class="visually-hidden">Reasoning</span>
+                <select id="chat-effort"><option value="">Reasoning</option></select>
+              </label>
+            </fieldset>
+            <fieldset id="chat-recipients" aria-label="Private recipients" hidden>
+              <button type="button" class="btn small" id="chat-select-all" data-icon="select" title="Select the peers connected now that support private chat">Select All</button>
+              <div class="mcp-options" id="chat-recipient-options"></div>
+            </fieldset>
+          </div>
           <div class="task-opts" id="task-opts" hidden>
-            <label class="field-inline">
-              <span>Provider</span>
+            <label class="field-inline" title="Provider">
+              <span class="visually-hidden">Provider</span>
               <select id="provider"></select>
             </label>
-            <label class="field-inline">
-              <span>Run on</span>
+            <label class="field-inline" title="Run on">
+              <span class="visually-hidden">Run on</span>
               <select id="target"></select>
             </label>
             <label class="field-inline" id="model-field" hidden
                    title="The model it runs on: its default (selected), or one its agent lets you pick (the models its account offers, or the ones it allows)">
-              <span>Model</span>
+              <span class="visually-hidden">Model</span>
               <select id="model"></select>
             </label>
             <label class="field-inline" id="model-name-field" hidden
                    title="Another model, by name (e.g. claude-sonnet-5.5)">
-              <span>Name</span>
+              <span class="visually-hidden">Model name</span>
               <input id="model-name" type="text" class="mono model-name" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off">
             </label>
             <label class="field-inline" id="effort-field" hidden
                    title="How hard the model reasons: its default (selected), or a level its agent allows that the model supports">
-              <span>Reasoning</span>
+              <span class="visually-hidden">Reasoning</span>
               <select id="effort"></select>
             </label>
-            <label class="field-inline" id="share-field" hidden>
-              <span>Folder</span>
+            <label class="field-inline" id="share-field" title="Folder" hidden>
+              <span class="visually-hidden">Folder</span>
               <select id="share"></select>
             </label>
+          </div>
+          <div class="task-opts" id="playbook-opts" hidden>
+            <button type="button" class="btn small" id="playbook-pick" aria-haspopup="dialog"
+                    title="Ready-made plans for the lifecycle: see what each does, then fill in who and where" data-icon="book"><span><span>Start from a </span>playbook…</span></button>
+            <button type="button" class="btn small" id="plan-draft-open"
+                    title="Say what the plan should do, or name an issue or an Azure Boards work item: your profile's model writes the plan, for you to review and run" data-icon="sparkle"><span>Draft<span> with a model…</span></span></button>
+            <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
+                    title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text" data-icon="issue"><span><span>From an </span>issue…</span></button>
+            <button type="button" class="btn small" id="plan-expand"
+                    title="Edit the plan in a large editor, with peers, folders, skills and checks to insert" data-icon="edit"><span><span>Open </span>editor</span></button>
+            <button type="button" class="btn small" id="schedule-open"
+                    title="Run this plan on its own at set times on this agent" data-icon="schedule">Schedule…</button>
+          </div>
+        </div>
+        <div class="composer-help-text" id="task-tools" popover role="group" aria-label="Task tools and checks">
             <div class="field-inline" id="mcp-field" role="group" aria-labelledby="mcp-label" hidden
                  title="MCP servers the folder's owner lets your tasks use there; their results are treated as untrusted data">
               <span id="mcp-label">MCP</span>
@@ -346,22 +383,10 @@
                 </select>
               </label>
             </div>
-          </div>
-          <div class="task-opts" id="playbook-opts" hidden>
-            <button type="button" class="btn small" id="playbook-pick" aria-haspopup="dialog"
-                    title="Ready-made plans for the lifecycle: see what each does, then fill in who and where" data-icon="book">Start from a playbook…</button>
-            <button type="button" class="btn small" id="plan-draft-open"
-                    title="Say what the plan should do, or name an issue or an Azure Boards work item: your profile's model writes the plan, for you to review and run" data-icon="sparkle">Draft with a model…</button>
-            <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
-                    title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text" data-icon="issue">From an issue…</button>
-            <button type="button" class="btn small" id="plan-expand"
-                    title="Edit the plan in a large editor, with peers, folders, skills and checks to insert" data-icon="edit">Open editor</button>
-            <button type="button" class="btn small" id="schedule-open"
-                    title="Run this plan on its own at set times (e.g. weekdays 09:00)" data-icon="schedule">Schedule…</button>
-          </div>
         </div>
         <section id="develop-pane" class="develop-pane" aria-labelledby="develop-h" hidden>
           <h2 id="develop-h" class="visually-hidden">Lead</h2>
+          <div class="develop-controls">
           <div class="develop-head">
             <div class="develop-summary" id="develop-summary" hidden>
               <p class="small" id="develop-summary-text"></p>
@@ -565,55 +590,48 @@
             <p class="muted small" id="develop-drafting" role="status"></p>
             <div id="develop-turn-activity"></div>
           </div>
-          <p class="muted small" id="develop-usage"></p>
-          <p class="muted small" id="develop-why" aria-live="polite"></p>
-          <p class="small" id="develop-setup" hidden><a href="#settings/github">Set up GitHub</a></p>
+          </div>
+          <div class="develop-status muted small" role="group" aria-label="Lead status and usage">
+            <span id="develop-why" aria-live="polite"></span>
+            <span id="develop-setup" hidden><a href="#settings/github">Set up GitHub</a></span>
+            <span id="develop-usage"></span>
+          </div>
           <p class="form-error" id="develop-error" role="alert"></p>
         </section>
-        <div id="chat-options" class="chat-options">
-          <label for="chat-conversation">Conversation</label>
-          <select id="chat-conversation">
-            <option value="all">All Peers</option>
-            <option value="new">New private chat</option>
-            <option value="ask">Ask an agent</option>
-          </select>
-          <fieldset id="chat-recipients" hidden>
-            <legend>Private recipients</legend>
-            <button type="button" class="btn small" id="chat-select-all" data-icon="select">Select All</button>
-            <p class="muted small">Select All selects the peers connected now that support private chat.</p>
-            <div class="mcp-options" id="chat-recipient-options"></div>
-          </fieldset>
-          <fieldset id="chat-ask" hidden>
-            <legend>Ask an agent</legend>
-            <div class="task-opts chat-ask-options">
-              <div class="chat-ask-field">
-                <label for="chat-responder">Responder</label>
-                <select id="chat-responder" aria-describedby="chat-workiq-hint chat-audience"></select>
-              </div>
-              <div class="chat-ask-field">
-                <label for="chat-model">Model</label>
-                <select id="chat-model"></select>
-              </div>
-              <div class="chat-ask-field">
-                <label for="chat-effort">Reasoning</label>
-                <select id="chat-effort"></select>
-              </div>
-            </div>
-            <p class="muted small" id="chat-workiq-hint" aria-live="polite" hidden></p>
-          </fieldset>
-          <p class="muted small chat-audience" id="chat-audience" aria-live="polite">Public: you and all connected, allowlisted peers.</p>
-        </div>
         <div id="chat-context" class="chat-context" role="status" aria-live="polite" hidden></div>
-        <div id="plan-explain" class="plan-explain" role="region" aria-label="What this plan does" hidden></div>
-        <div class="input-row">
+        <div class="composer-card" id="chat-card">
           <label for="chat-input" class="visually-hidden" id="chat-label">Message</label>
-          <textarea id="chat-input" rows="2" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-lookup-preview chat-error"></textarea>
+          <textarea id="chat-input" rows="1" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-lookup-preview chat-error"></textarea>
           <label for="develop-input" class="visually-hidden" id="develop-label" hidden>Message to the lead</label>
-          <textarea id="develop-input" rows="2" placeholder="Ask about the code or the board, or say what to build…" aria-describedby="develop-why develop-error" hidden></textarea>
+          <textarea id="develop-input" rows="1" placeholder="Ask the lead or say what to build…" aria-describedby="develop-why develop-error" hidden></textarea>
           <label for="composer-input" class="visually-hidden" id="composer-label">Task prompt</label>
-          <textarea id="composer-input" rows="2" hidden></textarea>
-          <p class="muted small plan-hint" id="composer-plan-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
-          <div id="plan-problems" class="plan-problems" role="status" aria-live="polite" hidden></div>
+          <textarea id="composer-input" rows="1" aria-describedby="composer-hint" hidden></textarea>
+          <div id="composer-images" hidden></div>
+          <div class="composer-footer">
+            <div id="chat-lookup-options" hidden>
+              <label class="mcp-chip" title="Look up context in peers' shared notes">
+                <input type="checkbox" id="chat-lookup" checked aria-label="Look up context in peers' shared notes" aria-describedby="chat-lookup-preview chat-lookup-error">
+                <span><span class="lookup-verb">Look up </span>context<span class="lookup-detail"> in peers' shared notes</span></span>
+              </label>
+            </div>
+            <button type="button" class="btn small" popovertarget="task-tools">Tools and checks</button>
+            <button type="button" class="btn small" popovertarget="plan-options" title="Tracking, kind, model and reasoning">Plan options</button>
+            <button type="button" class="btn small composer-help" popovertarget="chat-help" aria-label="Composer help" title="Composer help">?</button>
+            <div class="composer-help-text small" id="chat-help" popover role="region" aria-label="Composer help" tabindex="0">
+              <p id="composer-hint">Enter to send · Shift+Enter for a new line</p>
+              <p class="muted small plan-hint" id="composer-plan-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
+              <div id="plan-explain" class="plan-explain" role="region" aria-label="What this plan does" hidden></div>
+              <p id="chat-help-audience"></p>
+              <p id="chat-help-lookup"></p>
+              <p class="muted small" id="chat-workiq-hint" aria-live="polite" hidden></p>
+            </div>
+            <button type="submit" class="btn primary" id="send-btn" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7-8-1z"></path></svg><span>Send</span>
+            </button>
+          </div>
+        </div>
+        <div id="plan-problems" class="plan-problems" role="status" aria-live="polite" hidden></div>
+        <div class="composer-help-text" id="plan-options" popover role="group" aria-label="Plan options">
           <div class="plan-track" id="plan-track" hidden></div>
           <div class="plan-kind small" id="plan-kind-choice" hidden>
             <label for="plan-kind">Kind
@@ -634,19 +652,14 @@
             <p class="muted small" id="plan-models-mixed" hidden></p>
             <p class="muted small" id="plan-models-note">Steps with their own <code>model=</code> or <code>effort=</code> keep their choices.</p>
           </div>
-          <button type="submit" class="btn primary" id="send-btn" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7-8-1z"></path></svg><span>Send</span>
-          </button>
         </div>
-        <div id="composer-images" hidden></div>
-        <div id="chat-lookup-options" hidden>
-          <label class="mcp-chip"><input type="checkbox" id="chat-lookup" checked aria-describedby="chat-lookup-preview"> Look up context in peers' shared notes</label>
+        <div class="chat-status muted small">
+          <p class="muted small chat-audience" id="chat-audience" aria-live="polite"></p>
+          <p class="chat-audience" id="chat-lookup-preview" aria-live="polite"></p>
           <span class="muted small chat-lookup-status" role="status">Updating…</span>
-          <p class="muted small chat-audience" id="chat-lookup-preview" aria-live="polite"></p>
-          <p class="form-error" id="chat-lookup-error" role="alert" hidden></p>
         </div>
+        <p class="form-error" id="chat-lookup-error" role="alert" hidden></p>
         <p class="form-error" id="chat-error" role="alert"></p>
-        <p class="hint keys-only" id="composer-hint">Enter to send · Shift+Enter for a new line</p>
       </form>
     </main>
     </div>
@@ -795,7 +808,7 @@
           <h2 id="schedules-h">Schedules</h2>
           <span class="count" id="schedules-count"></span>
         </div>
-        <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one. How plans resume after failures and who answers their sign-offs: <a href="#settings/agent">plan settings</a>.</p>
+        <p class="muted small">Plans this agent runs on its own at set times. Each run is an evidence run. If the previous run is still going, the agent skips the next one. How plans resume after failures and who answers their <span class="whole-word">sign-offs</span>: <a href="#settings/agent">plan settings</a>.</p>
         <div class="task-filter-host" id="schedules-filter-host" hidden></div>
         <ol class="task-list" id="schedule-list"></ol>
       </section>
@@ -2060,13 +2073,14 @@
   <template>
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
-      <p class="muted small" id="schedule-desc">This agent runs the plan on its own while it runs, in its local time. Each run is saved under Evidence runs, and a run never overlaps the previous one.</p>
+      <p class="muted small" id="schedule-desc">This agent saves each run under Evidence runs. It skips a run if the previous one is still going.</p>
       <label class="field">
         <span>Name</span>
         <input id="schedule-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. nightly-learn…">
       </label>
       <fieldset class="field when-picker">
-        <legend>When</legend>
+        <legend>When (agent time)</legend>
+        <span id="when-zone" class="muted small"></span>
         <div class="when-row">
           <label class="field-inline">
             <span>Repeat</span>
@@ -2081,7 +2095,7 @@
           </label>
           <label class="field-inline" id="when-time-field">
             <span>at</span>
-            <input id="when-time" type="time" value="09:00">
+            <input id="when-time" type="time" value="09:00" aria-describedby="when-zone">
           </label>
           <span class="field-inline" id="when-interval-field" hidden>
             <span>every</span>
@@ -2096,7 +2110,7 @@
         <div class="day-toggles" id="when-days" role="group" aria-label="Days" hidden></div>
         <div class="field" id="when-custom-field" hidden>
           <label for="when-custom">When, as text</label>
-          <input id="when-custom" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. mon,wed,fri 17:00…" aria-describedby="when-custom-hint">
+          <input id="when-custom" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. mon,wed,fri 17:00…" aria-describedby="when-zone when-custom-hint">
           <span class="muted small" id="when-custom-hint">every 30m · every 2h · daily 09:00 · weekdays 08:30 · mon,fri 17:00</span>
         </div>
         <p class="when-preview" id="when-preview" role="status" aria-live="polite"></p>
@@ -2105,6 +2119,7 @@
         <input id="schedule-replan" type="checkbox">
         <span>Also replace its plan with the one in the editor</span>
       </label>
+      <div class="warn-text small" id="schedule-warning" role="status"></div>
       <p class="form-error" id="schedule-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="schedule-cancel">Cancel</button>

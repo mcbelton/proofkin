@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "SCH-CHECK-3609",
+      "area": "squads",
+      "claim": "Saving a schedule warns, and doesn't refuse, when only an offline allowlisted peer keeps its pull request's branch or its folder's repository unknown. It still refuses a route that peer couldn't take, content the allowlist says it may not receive, and the privacy guard's other errors.",
+      "tests": [
+        "lib::plan::checking::a_schedule_waits_for_the_offline_peer_that_makes_its_pull_requests_branch",
+        "lib::plan::checking::a_schedule_refuses_content_its_offline_peer_or_squad_may_not_receive",
+        "lib::ui::ops::a_schedule_only_warns_of_a_repository_its_offline_peer_can_tell"
+      ]
+    },
+    {
+      "id": "SCH-CLI-3609",
+      "area": "squads",
+      "claim": "Schedule add works with a running agent of an older release by checking the saved profile, and the schedule counts from after its check. Without a web UI to tell the agent's time zone, the CLI says it is unknown. A POSIX TZ rule is never given as an IANA name, the order of weekdays doesn't matter, and on Windows the program doesn't need the ICU DLL to start.",
+      "tests": [
+        "ui::schedule_add_checks_the_saved_profile_when_the_running_agent_is_older",
+        "control::schedule_list_shows_the_latest_skipped_slot_and_why",
+        {"test": "control::the_program_starts_on_windows_without_icu", "os": "windows"},
+        "lib::schedule::a_posix_rule_that_looks_like_a_zone_isnt_named",
+        "lib::schedule::when_reads_intervals_times_and_days"
+      ]
+    },
+    {
+      "id": "SCH-DIALOG-3609",
+      "area": "squads",
+      "claim": "Changing 'Also replace its plan' while a schedule is being saved doesn't lose the save's result or its warnings, and the page waits up to 10 minutes for a schedule's plan check and save.",
+      "tests": [
+        "ui::the_schedule_dialog_keeps_refused_edits_and_shows_warnings_on_save",
+        "ui::a_request_cancelled_at_its_limit_says_what_waited_and_for_how_long"
+      ]
+    }
+  ]
+}

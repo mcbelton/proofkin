@@ -107,12 +107,13 @@ class Element extends Node {
     this.setAttribute("class", v);
   }
   get classList() {
-    return { toggle: (k, on) => {
+    const toggle = (k, on) => {
       const classes = new Set(this.className.split(/\s+/).filter(Boolean));
       if (on) classes.add(k);
       else classes.delete(k);
       this.className = [...classes].join(" ");
-    } };
+    };
+    return { toggle, add: (...names) => names.forEach((name) => toggle(name, true)) };
   }
   set tabIndex(n) {
     this.setAttribute("tabindex", n);

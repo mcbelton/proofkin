@@ -229,7 +229,7 @@ function layoutCases() {
   // sits on an inset of its own; no text under 12 px, and no style attributes.
   assert.match(css, /\.chat-action\[data-state="drafting"\] \{ border-inline-start-color: var\(--accent\); \}/);
   assert.match(css, /\.chat-action-result \{[^}]*border: 1px dashed var\(--border\);/);
-  const rules = css.slice(css.indexOf("/* The next steps in Microsoft 365"), css.indexOf(".chat-options > label"));
+  const rules = css.match(/\.chat-action[^{]*\{[^}]*\}/g).join("\n");
   for (const size of rules.matchAll(/font-size: ([\d.]+)px/g)) assert.ok(Number(size[1]) >= 12, `font-size ${size[1]}px`);
   assert.ok(!/style=/.test(read(path.join("app", "22-chat-actions.js"))), "no style attributes");
 }

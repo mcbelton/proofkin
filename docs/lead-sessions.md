@@ -135,8 +135,10 @@ where the provider reports them), then:
 
 See [what each turn cost](develop-sessions.md#what-each-turn-cost). The text box has **@** and **#**
 suggestions and **Write / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
-line. The first message starts the session with the lead you chose. Send waits, saying why,
-while a turn runs, a request waits for your answer, or this agent makes a change you approved.
+line. The first message starts the session with the lead you chose. The line above the box
+shows usage and, first, why Send is unavailable while a turn runs, a request waits for
+your answer, or this agent makes a change you approved. Scroll sideways to read the rest
+on a narrow screen. Errors appear separately.
 
 Each change the lead asks for is a card in the conversation saying what it is: an issue's
 title, kind, parent, labels and body (for one offered instead of a review whose pull

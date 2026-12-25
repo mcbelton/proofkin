@@ -54,7 +54,7 @@ const sandbox = {
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   state: { mode: "task", me: { providers: ["copilot"] }, peers: [], tasks: [], runs: [] },
-  chat: { active: "all", lookup: null },
+  chat: { active: "all", lookup: null, m365: { account: null } },
   taskModelPicker: { selected: () => ({ model: "gpt-5.5", effort: null }) },
   planTrack: { ready: () => true, sync() {} },
   markdownShown: { chat: (t) => sandbox.el("div", { class: "md", text: t }) },
@@ -115,7 +115,7 @@ async function openMenu() {
 async function menuCases() {
   sandbox.state.mode = "task";
   sandbox.updateComposer();
-  // The + button sits beside the text box, reached by Tab: a button with a name that opens a
+  // The + button sits in the footer, reached by Tab: a button with a name that opens a
   // menu.
   const button = plus();
   assert.equal(button.localName, "button");
@@ -123,7 +123,8 @@ async function menuCases() {
   assert.equal(button.getAttribute("aria-label"), "Attach to the message");
   assert.equal(button.getAttribute("aria-haspopup"), "menu");
   assert.equal(button.getAttribute("aria-controls"), "composer-images-add-menu");
-  assert.equal(button.closest(".input-row"), $("#composer-input").closest(".input-row"));
+  assert.ok($(".composer-footer").contains(button));
+  assert.ok($(".composer-card").contains(attached()));
   assert.equal(button.hasAttribute("tabindex"), false);
   assert.deepEqual(requests, [], "nothing is asked before the menu opens");
 
@@ -186,7 +187,17 @@ async function documentCases() {
   assert.equal(picker.value, "", "the same file can be picked again");
 
   // Dropped and pasted, documents go with the documents and images with the images.
-  await fire($("#composer-input"), "drop", { dataTransfer: { types: ["Files"], files: [new File("notes.md", markdown)] } });
+  sandbox.state.mode = "chat";
+  sandbox.chat.active = "ask";
+  sandbox.updateComposer();
+  assert.ok($("#chat-card .composer-footer").contains(plus()));
+  assert.ok($("#chat-card").contains(attached()));
+  await fire($("#chat-input"), "drop", { dataTransfer: { types: ["Files"], files: [new File("notes.md", markdown)] } });
+  assert.deepEqual(shown(), [["Document", "spec.pdf"], ["Document", "notes.md"]]);
+  sandbox.state.mode = "task";
+  sandbox.chat.active = "all";
+  sandbox.updateComposer();
+  assert.ok($(".composer-footer").contains(plus()));
   const pasted = await fire($("#composer-input"), "paste", {
     clipboardData: { files: [], items: [{ kind: "file", getAsFile: () => new File("todo.txt", text, "text/plain") }] },
   });
@@ -585,7 +596,6 @@ async function standinTryCases() {
 function wiringCases() {
   // The other boxes have the + menu and send what is attached; each sent message shows it.
   assert.match(take("composerImages"), /imageAttacher\("composer-images", \{ attach: true \}\)/);
-  assert.match(take("composerImages"), /\$\("#composer \.input-row"\)\.prepend\(box\.plus\)/);
   assert.match(take("planDraftImages"), /imageAttacher\("plan-draft-images", \{ attach: true \}\)/);
   assert.match(read("idea.js"), /imageAttacher\("idea-images", \{ attach: true \}\)/);
   const submit = take("submitComposer");

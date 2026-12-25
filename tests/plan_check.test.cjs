@@ -9,10 +9,7 @@ const { loadApp, statement } = require("./app-loader.cjs");
 
 const read = (file) => fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8");
 const index = read("index.html");
-mount(index, "textarea", 'id="composer-input"');
-mount(index, "div", 'id="plan-problems"');
-mount(index, "button", 'type="submit" class="btn primary" id="send-btn"');
-mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Send as"');
+mount(index, "form", 'class="composer" id="composer"');
 mount(index, "section", 'class="plan-editor-page" id="plan-editor-page"');
 
 // The parts of the DOM the colors and the builder use beyond the fake page.
@@ -47,6 +44,12 @@ async function check(view) {
   const building = view === "builder";
   const input = $(composer ? "#composer-input" : "#plan-editor-text");
   const box = $(composer ? "#plan-problems" : "#plan-editor-check");
+  if (composer) {
+    assert.ok($(".composer-card").contains(input));
+    assert.ok($(".composer-footer").contains($("#send-btn")));
+    assert.ok($("#chat-help").contains($("#composer-plan-hint")));
+    assert.ok(!box.closest("[popover]"), "problems stay in view with help closed");
+  }
   $("#plan-editor-body").dataset.view = view;
   input.addEventListener("input", composer ? sandbox.schedulePlanCheck : sandbox.onPlanEditorInput);
   if (building) {

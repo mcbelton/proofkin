@@ -337,6 +337,8 @@ function layoutCases() {
   assert.equal($("#chat-memory-h").getAttribute("tabindex"), "-1");
   assert.equal($("#chat-memory-items").getAttribute("aria-labelledby"), "chat-memory-h");
   assert.ok($("#feed-bar").contains(toggle()));
+  assert.ok($("#chat-card").contains($("#chat-input")));
+  assert.ok(!$("#composer").contains(panel()), "memory stays with the feed, outside the growing composer");
   assert.equal(toggle().textContent, "What it remembers");
   assert.equal(toggle().getAttribute("aria-controls"), "chat-memory");
   assert.equal($("#chat-memory-status").getAttribute("role"), "status");
