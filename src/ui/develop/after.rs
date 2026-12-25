@@ -267,6 +267,15 @@ fn load(s: &Shared) -> Result<Vec<WaitingPlan>> {
     read(&path(s))
 }
 
+/// The session's entries still listed under Waiting to start in Tasks.
+pub(super) fn waiting_ids(s: &Shared, session: &str) -> Result<std::collections::HashSet<String>> {
+    Ok(load(s)?
+        .into_iter()
+        .filter(|plan| plan.origin.session == session)
+        .map(|plan| plan.id)
+        .collect())
+}
+
 /// Changes the waiting plans under their lock.
 fn update<T>(s: &Shared, change: impl FnOnce(&mut Vec<WaitingPlan>) -> T) -> Result<T> {
     let path = path(s);
@@ -672,14 +681,13 @@ fn not_started(s: &AppState, plan: &WaitingPlan, why: &str, recorded: bool) {
 }
 
 fn tell(s: &AppState, plan: &WaitingPlan, kind: EventKind, text: &str) {
-    let key = Some(format!("after:{}", plan.id));
-    follow::happened(
-        s,
-        std::slice::from_ref(&plan.origin.session),
-        kind,
-        text,
-        key,
-    );
+    let event = develop::Event {
+        waiting: Some(plan.id.clone()),
+        ..develop::Event::new(kind, text, now())
+    };
+    let key = format!("after:{}", plan.id);
+    let session = std::slice::from_ref(&plan.origin.session);
+    follow::tell_event(s, session, &event, Some(&key));
 }
 
 /// Checks the waiting plans sooner: issues closed.

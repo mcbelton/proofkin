@@ -19,7 +19,7 @@
     {
       "id": "DEVELOP-KEPT-PLAN-SHOW-IN-TASKS-2332",
       "area": "develop",
-      "claim": "An approved run_plan_after card (issue #2332) says \"You approved it · <when> · Show in Tasks\", its Show in Tasks described by the card's heading, as the change's result on the owner's answer says where the plan is: while Tasks › Waiting to start lists the kept plan, Show in Tasks focuses its entry there; once the plan ran, its plan's card, whether it ran at once (its issue had closed already) or later, as the session's Waiting plan started event names the plan for the same issue. When the waiting list changes, the card is drawn again: a plan that no longer waits and whose start the session hasn't heard of has no Show in Tasks, nor have two plans kept in one session for the same issue once they started, nor a rejected request.",
+      "claim": "An approved run_plan_after card (issue #2332) says \"You approved it · <when> · Show in Tasks\", its Show in Tasks described by the card's heading, as the change's result on the owner's answer says where the plan is: while Tasks › Waiting to start lists the kept plan, Show in Tasks focuses its entry there; once the plan ran, its plan's card, whether it ran at once (its issue had closed already) or later, as the session's Waiting plan started event names the plan for the same issue. When the waiting list changes, the card is drawn again: a plan that no longer waits and whose start the session hasn't heard of has no Show in Tasks, nor have two plans kept in one session for the same issue once they started, when the start events an older version saved don't say which is which, nor a rejected request.",
       "tests": [
         "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
       ]
