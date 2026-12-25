@@ -12,6 +12,7 @@ use super::parsing::{TODO_CLAIM, TODO_TASK, is_option, with_agent, without_code_
 use super::pull_requests::{PullRequestRoutes, reviewer_problems};
 use super::{ANY_SQUAD, ClaimDef, Plan, Recipients, SquadStore, Step, Target, ancestors};
 use crate::agent::{PauseSource, PeerInfo, PeerPaused};
+use crate::device::Management;
 use crate::knowledge::{KnowledgeBase, check_topics, union_labels};
 use crate::llm::Provider;
 use crate::shares::ShareInfo;
@@ -637,6 +638,31 @@ pub(crate) fn work_folders<'a>(
     found
 }
 
+/// Whether `folder`, which no connected member reports (see [`WorkFolders::unreported`]), may be
+/// reported once an allowlisted peer connects: a step of `plan` that works in it is pinned to
+/// one that isn't connected, or goes to a squad with such a member.
+pub(crate) fn awaits_offline_peer(
+    plan: &Plan,
+    folder: &str,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> bool {
+    let offline = |name: &str| {
+        recipients.trust.get_by_name(name).is_some() && !peers.iter().any(|p| p.name == name)
+    };
+    plan.steps
+        .iter()
+        .filter(|s| s.share.as_deref() == Some(folder) && !s.approve && s.team.is_none())
+        .any(|step| match &step.target {
+            Target::Peer(name) => offline(name),
+            Target::Squad(name) => squad_receivers(name, peers, squads, recipients)
+                .iter()
+                .any(|(name, _)| offline(name)),
+            Target::Workiq => false,
+        })
+}
+
 /// Who `step` goes to, by name: the connected peer it names, or the members of its squad (also
 /// those that are offline, as they may be sent it later).
 fn receivers_of(
@@ -880,6 +906,17 @@ pub(crate) fn preflight_for(
 ) -> Vec<Problem> {
     let marked = plan.marked(kb);
     let routes = PullRequestRoutes::new(&marked, squads);
+    // A scheduled step goes to the peer it is pinned to once that peer connects.
+    let goes_to = |step: &Step| {
+        let found = receivers_of(step, peers, squads, recipients);
+        match &step.target {
+            Target::Peer(name) if scheduling && found.is_empty() && step.availability.is_none() => {
+                let peer = recipients.trust.get_by_name(name);
+                peer.map(|p| (p.name.clone(), p.id)).into_iter().collect()
+            }
+            _ => found,
+        }
+    };
     // What the steps with `workiq=` bring: the labels a granted peer's grant allows are
     // known now; what an own worker's results hold is known only when the step runs.
     let workiq_steps: HashSet<String> = plan
@@ -892,7 +929,7 @@ pub(crate) fn preflight_for(
     let mut pending: HashSet<String> = HashSet::new();
     for step in plan.steps.iter().filter(|s| s.brings_m365()) {
         let mut granted: Vec<String> = Vec::new();
-        for (_, id) in receivers_of(step, peers, squads, recipients) {
+        for (_, id) in goes_to(step) {
             match recipients.audience_of(&id) {
                 Some(Audience::Peer { labels }) => granted = union_labels(&granted, &labels),
                 Some(Audience::Local) => {
@@ -1150,6 +1187,9 @@ pub(crate) fn preflight_for(
         {
             report(Some(step), true, format!("base={base}: {e:#}"));
         }
+        // Whether a scheduled step only waits for an offline peer. What the allowlist says of
+        // that peer still counts below; its folders and offers aren't known until it connects.
+        let mut waits = false;
         let candidates: Vec<&PeerInfo> = match &step.target {
             Target::Workiq => continue,
             Target::Peer(name) if name == "me" => {
@@ -1203,6 +1243,7 @@ pub(crate) fn preflight_for(
                 if found.is_empty() {
                     if scheduling {
                         report(Some(step), false, offline(name));
+                        waits = true;
                     } else if !step.approve
                         && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
                     {
@@ -1238,7 +1279,9 @@ pub(crate) fn preflight_for(
                     } else {
                         report(Some(step), true, format!("{name} is not connected"));
                     }
-                    continue;
+                    if !waits {
+                        continue;
+                    }
                 }
                 found
             }
@@ -1271,10 +1314,11 @@ pub(crate) fn preflight_for(
                                 false,
                                 format!("{message}: each run waits up to an hour for a member."),
                             );
+                            waits = true;
                         } else {
                             report(Some(step), true, message);
+                            continue;
                         }
-                        continue;
                     }
                     online
                 }
@@ -1285,7 +1329,7 @@ pub(crate) fn preflight_for(
                 .iter()
                 .any(|a| workiq_steps.contains(a));
         if step.m365.is_some() || via_workiq {
-            let receivers = receivers_of(step, peers, squads, recipients);
+            let receivers = goes_to(step);
             let labels = if step.workiq.is_empty() {
                 seeded
                     .steps
@@ -1366,6 +1410,28 @@ pub(crate) fn preflight_for(
                 }
             }
         }
+        if waits {
+            // Refused only when no peer it waits for may have it. A machine no hello told of yet
+            // may turn out to be company-managed.
+            let receivers = goes_to(step);
+            let refused: Vec<String> = receivers
+                .iter()
+                .filter_map(|(name, id)| {
+                    super::own_peer::pinned_off(step, name, id, recipients, squads).or_else(|| {
+                        let why = if recipients.trust.management_by_id(id) == Management::Unknown {
+                            super::managed::not_own(id, recipients, &carries)
+                        } else {
+                            super::managed::offline_refusal(step, id, peers, recipients, &carries)
+                        };
+                        why.map(|why| format!("{name} is {why}"))
+                    })
+                })
+                .collect();
+            if !refused.is_empty() && refused.len() == receivers.len() {
+                report(Some(step), true, refused.join("; "));
+            }
+            continue;
+        }
         if step.approve {
             continue;
         }
@@ -1384,6 +1450,14 @@ pub(crate) fn preflight_for(
             }
         }
         if able.is_empty() {
+            let but_for_branch = candidates.iter().any(|p| unable(step, p).is_none());
+            if scheduling
+                && let Some(name) =
+                    routes.offline_holder(step, &recipients.trust, peers, but_for_branch)
+            {
+                report(Some(step), false, offline(name));
+                continue;
+            }
             let reasons = reasons.join("; ");
             // Only the agent's MCP servers stand in the way: say so.
             let message = match &step.agent {
@@ -1862,7 +1936,6 @@ fn checks_own_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Management;
     use crate::knowledge::with_mark;
     use crate::llm::Access;
     use crate::plan::testing::{
@@ -2998,6 +3071,24 @@ ship after build pr #any:app",
 
     /// As [`checked_while_w1_is_away`], but with w1 connected as `w1` says, if it is `Some`.
     fn checked_with_w1(text: &str, w1: Option<PeerInfo>) -> Vec<String> {
+        checked_for_w1(text, w1, false, |_, _| {})
+    }
+
+    /// As [`checked_while_w1_is_away`], for saving a schedule, with what `told` keeps in the
+    /// allowlist of w1.
+    fn scheduled_while_w1_is_away(
+        text: &str,
+        told: impl FnOnce(&mut TrustStore, &EndpointId),
+    ) -> Vec<String> {
+        checked_for_w1(text, None, true, told)
+    }
+
+    fn checked_for_w1(
+        text: &str,
+        w1: Option<PeerInfo>,
+        scheduling: bool,
+        told: impl FnOnce(&mut TrustStore, &EndpointId),
+    ) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
         let skills = Skills::new(dir.path().join("skills"));
@@ -3006,6 +3097,9 @@ ship after build pr #any:app",
         squads.set("devboxes", devboxes).unwrap();
         squads.set("pair", vec!["w2".into(), "w3".into()]).unwrap();
         squads.set("qa", vec!["w4".into()]).unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let hr = with_mark("Pay bands", &["HR".into()]);
+        kb.write("hr", &hr, "").unwrap();
         let mut peers = checked_peers(&["w2", "w3", "w4"]);
         for peer in &mut peers[..2] {
             peer.shares[0].pull_requests = true;
@@ -3031,15 +3125,89 @@ ship after build pr #any:app",
             github: None,
             agents: Vec::new(),
         });
+        told(&mut trust, &id);
         let recipients = Recipients::new(trust, Vec::new());
         let plan = Plan::parse(text).unwrap();
-        preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
-            .into_iter()
-            .map(|p| {
-                let kind = if p.error { "E" } else { "W" };
-                format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
-            })
-            .collect()
+        preflight_for(
+            &plan,
+            &peers,
+            &squads,
+            &kb,
+            &skills,
+            &recipients,
+            scheduling,
+        )
+        .into_iter()
+        .map(|p| {
+            let kind = if p.error { "E" } else { "W" };
+            format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+        })
+        .collect()
+    }
+
+    /// A schedule can wait for the offline peer that makes its pull request's branch, unless
+    /// that peer couldn't open the pull request once it is back either.
+    #[test]
+    fn a_schedule_waits_for_the_offline_peer_that_makes_its_pull_requests_branch() {
+        let plan = |squad: &str| {
+            format!("review @w1:app pin=strict Review it\nship after review pr #{squad}:app")
+        };
+        let waits = |step: &str| {
+            format!("W {step}: w1 isn't connected now: each run waits up to an hour for it.")
+        };
+        assert_eq!(
+            scheduled_while_w1_is_away(&plan("devboxes"), |_, _| {}),
+            [waits("review"), waits("ship")]
+        );
+        assert_eq!(
+            scheduled_while_w1_is_away(&plan("pair"), |_, _| {}),
+            [
+                waits("review"),
+                "E ship: w2 can't make the branch in step review; w3 can't make the branch in \
+                 step review"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// What the allowlist says an offline peer may not have refuses a schedule: that peer
+    /// connecting wouldn't help.
+    #[test]
+    fn a_schedule_refuses_content_its_offline_peer_or_squad_may_not_receive() {
+        let told = |label: &'static str, management: Management| {
+            move |trust: &mut TrustStore, id: &EndpointId| {
+                trust.peers[0].m365 = Some(crate::trust::M365Grant {
+                    labels: vec![label.to_owned()],
+                    tools: false,
+                });
+                told_machine(trust, id, management);
+            }
+        };
+        let errors = |found: &[String]| -> Vec<String> {
+            let errors = found.iter().filter(|p| p.starts_with("E "));
+            errors.cloned().collect()
+        };
+        for step in ["a @w1:app pin=strict", "a #solo:app"] {
+            let plan = format!("{step} context=hr Do it");
+            let found = scheduled_while_w1_is_away(&plan, told("HR", Management::Managed));
+            assert!(errors(&found).is_empty(), "{found:?}");
+            assert!(
+                found[0].contains("each run waits up to an hour"),
+                "{found:?}"
+            );
+
+            let found = scheduled_while_w1_is_away(&plan, told("General", Management::Managed));
+            assert_eq!(errors(&found).len(), 1, "{found:?}");
+            assert!(errors(&found)[0].contains("may not receive"), "{found:?}");
+
+            let found = scheduled_while_w1_is_away(&plan, told("HR", Management::Personal));
+            assert!(
+                errors(&found)
+                    .iter()
+                    .any(|p| p.contains("w1 is a personal machine")),
+                "{found:?}"
+            );
+        }
     }
 
     /// Issue #2063: a pull request step on #devboxes whose branch is made by a step pinned to

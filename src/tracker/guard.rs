@@ -241,7 +241,7 @@ enum Unsafe {
 
 /// The plan check's code for a run that isn't tracked as the repositories of some of its
 /// folders are unknown.
-const UNRESOLVED: &str = "tracker_repo_unknown";
+pub(crate) const UNRESOLVED: &str = "tracker_repo_unknown";
 
 /// `repo` as `proofkin tracker link --repo` takes it.
 fn repo_arg(repo: &RepoRef) -> String {

@@ -1163,7 +1163,7 @@ function init() {
   onDialogReady("#schedule-dialog", () => {
     $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
     $("#schedule-form").addEventListener("submit", submitSchedule);
-    $("#schedule-replan").addEventListener("change", checkSchedulePlan);
+    $("#schedule-replan").addEventListener("change", scheduleReplanChanged);
     $("#when-repeat").addEventListener("change", syncWhenPicker);
     for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
     $("#when-days").addEventListener("change", previewWhen);

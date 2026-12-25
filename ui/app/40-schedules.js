@@ -305,6 +305,13 @@ async function checkSchedulePlan() {
   }
 }
 
+/// Checks the plan "Also replace its plan" picks. A save under way, or done with warnings to
+/// acknowledge, keeps the dialog: its own check covers the plan it sent.
+function scheduleReplanChanged() {
+  if ($("#schedule-dialog").planCheck?.saving || $("#schedule-form").dataset.saved) return;
+  return checkSchedulePlan();
+}
+
 /// Schedules the plan in the composer, or (`edit`) changes an existing schedule.
 function openScheduleDialog(edit = null) {
   const text = $("#composer-input").value.trim();
@@ -367,7 +374,7 @@ async function submitSchedule(e) {
   warning.textContent = "";
   const plan = $("#composer-input").value;
   const restore = markBusy(button, "Saving…");
-  const saving = {};
+  const saving = { saving: true };
   dialog.planCheck = saving;
   const current = () => dialog.planCheck === saving && dialog.open;
   try {
@@ -420,6 +427,7 @@ async function submitSchedule(e) {
     error.textContent = err.message;
     warning.textContent = (err.body?.warnings ?? []).join("\n");
   } finally {
+    saving.saving = false;
     restore();
   }
 }

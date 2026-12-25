@@ -1417,6 +1417,20 @@ fn schedule_add_help_distinguishes_an_overlap_from_agent_downtime() {
     }
 }
 
+/// Windows before 10 1903 has no ICU DLL: a program that imports it doesn't start there.
+#[cfg(windows)]
+#[test]
+fn the_program_starts_on_windows_without_icu() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_proofkin")).unwrap();
+    let imports = |dll: &str| {
+        program
+            .split(|b| *b == 0)
+            .any(|name| name.eq_ignore_ascii_case(dll.as_bytes()))
+    };
+    assert!(imports("kernel32.dll"), "import names are found");
+    assert!(!imports("icu.dll"));
+}
+
 #[tokio::test]
 async fn schedule_list_shows_the_latest_skipped_slot_and_why() {
     let home = tempfile::tempdir().unwrap();
@@ -1444,8 +1458,12 @@ async fn schedule_list_shows_the_latest_skipped_slot_and_why() {
     );
     let list = String::from_utf8(out.stdout).unwrap();
     let zone = proofkin::schedule::local_zone_name().unwrap_or_else(|| "local".into());
+    // No web UI told the agent's zone: the shell's isn't shown as the agent's.
     assert!(
-        list.contains(&format!("Agent time: {zone} (now UTC")),
+        list.contains(&format!(
+            "Agent time: unknown (no web UI told it); times are in this shell's zone, {zone} \
+             (now UTC"
+        )),
         "{list}"
     );
     assert!(

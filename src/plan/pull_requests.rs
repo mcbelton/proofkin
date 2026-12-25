@@ -12,6 +12,7 @@ use super::{
 };
 use crate::agent::{ApprovalSteps, PeerInfo};
 use crate::check_history::CheckHistory;
+use crate::trust::TrustStore;
 
 /// Earlier results and the work the approval was asked about, in plan order.
 pub(super) fn signoff_steps(
@@ -289,20 +290,62 @@ impl<'a> PullRequestRoutes<'a> {
     /// Whether `peer` may run `step`: it is the peer the step is pinned to, or a member of its
     /// squad, or of the squad a step making a branch goes to while its peer is away.
     pub(super) fn includes(&self, step: &Step, peer: &PeerInfo) -> bool {
+        self.includes_name(step, &peer.name)
+    }
+
+    /// [`Self::includes`] for the peer named `peer`, connected or not.
+    fn includes_name(&self, step: &Step, peer: &str) -> bool {
         let member = |squad: &str| {
             self.squads.is_any(squad)
                 || self
                     .squads
                     .get(squad)
-                    .is_some_and(|squad| squad.members.contains(&peer.name))
+                    .is_some_and(|squad| squad.members.iter().any(|member| member == peer))
         };
         match &step.target {
             Target::Peer(name) => {
-                *name == peer.name || self.away.get(&step.id).is_some_and(|squad| member(squad))
+                name == peer || self.away.get(&step.id).is_some_and(|squad| member(squad))
             }
             Target::Squad(name) => member(name),
             Target::Workiq => false,
         }
+    }
+
+    /// The allowlisted peer in `trust`, not among the connected `peers`, that could both make
+    /// the branch and open its pull request once it connects, for squad step `step` that no
+    /// connected member can take. Only when the branch is what stands in the way: the branch is
+    /// pinned to that peer, or a connected member could do `step` but for its branch (`able`).
+    pub(super) fn offline_holder<'t>(
+        &self,
+        step: &Step,
+        trust: &'t TrustStore,
+        peers: &[PeerInfo],
+        able: bool,
+    ) -> Option<&'t str> {
+        if !matches!(step.target, Target::Squad(_)) {
+            return None;
+        }
+        let pairs: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(pr, source)| pr.id == step.id || source.id == step.id)
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        trust
+            .peers
+            .iter()
+            .map(|peer| peer.name.as_str())
+            .filter(|name| !peers.iter().any(|peer| peer.name == *name))
+            .find(|name| {
+                pairs.iter().all(|(pr, source)| {
+                    let pinned = matches!(&source.target, Target::Peer(peer) if peer == name);
+                    (able || pinned)
+                        && self.includes_name(pr, name)
+                        && self.includes_name(source, name)
+                })
+            })
     }
 
     pub(super) fn refusal(

@@ -43,6 +43,9 @@ impl ScheduleZone {
 #[derive(Deserialize)]
 pub struct ScheduleListing {
     time_zone: ScheduleZone,
+    /// The zone is this process's, as no web UI told the agent's.
+    #[serde(skip)]
+    assumed: bool,
     pub schedules: Vec<ScheduleLine>,
 }
 
@@ -78,15 +81,22 @@ impl ScheduleListing {
         }
         Ok(Self {
             time_zone,
+            assumed: true,
             schedules,
         })
     }
 
+    /// The agent's zone, or that it is unknown and which zone the times are in.
     pub fn zone(&self) -> Result<String> {
         let name = self.time_zone.name.as_deref().unwrap_or("local");
         let offset = chrono::FixedOffset::east_opt(self.time_zone.offset_seconds)
             .context("invalid schedule offset")?;
-        Ok(format!("{name} (now UTC{offset})"))
+        let zone = format!("{name} (now UTC{offset})");
+        Ok(if self.assumed {
+            format!("unknown (no web UI told it); times are in this shell's zone, {zone}")
+        } else {
+            zone
+        })
     }
 
     pub fn time(&self, unix: i64) -> Result<String> {
@@ -300,9 +310,11 @@ pub(super) async fn add_schedule(
     };
     // Its steps' peers by their real names (#1890).
     let plan = s.shown_names().real_targets(&body.plan);
-    let schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
+    let mut schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let answer = checked_plan(&s, &schedule.plan).await?;
+    // The check can take minutes: a slot that passed meanwhile isn't due.
+    schedule.created_unix = chrono::Local::now().timestamp();
     let next = schedule.next_run();
     change_schedules(&s, |store| {
         if store.get(&schedule.name).is_some() {

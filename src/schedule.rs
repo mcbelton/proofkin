@@ -41,7 +41,7 @@ pub const MIN_INTERVAL_MINUTES: u64 = 5;
 pub const DISPLAY_TIME: &str = "%a %Y-%m-%d %H:%M UTC%:z";
 
 /// The agent's IANA zone, when the system names it. A copied zone file or a
-/// custom POSIX rule may have no name; the offsets still come from `Local`.
+/// custom POSIX rule has no name; the offsets still come from `Local`.
 #[cfg(unix)]
 pub fn local_zone_name() -> Option<String> {
     let zone = std::env::var("TZ").ok().or_else(|| {
@@ -50,30 +50,76 @@ pub fn local_zone_name() -> Option<String> {
             .and_then(|path| path.into_os_string().into_string().ok())
             .or_else(|| std::fs::read_to_string("/etc/timezone").ok())
     })?;
+    iana_name(&zone, |name| {
+        ["/usr/share/zoneinfo", "/lib/zoneinfo", "/etc/zoneinfo"]
+            .iter()
+            .any(|dir| Path::new(dir).join(name).is_file())
+    })
+}
+
+/// The IANA name in `zone`, a `TZ` value or a zone file's path, if the system's zone
+/// database `has` it. A POSIX rule can look like a name: `UTC-2` is two hours ahead of UTC.
+#[cfg(any(unix, test))]
+fn iana_name(zone: &str, has: impl Fn(&str) -> bool) -> Option<String> {
     let zone = zone.trim().trim_start_matches(':');
     let name = zone.rsplit("zoneinfo/").next()?;
     (!name.is_empty()
         && !name.starts_with('/')
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b)))
+            .all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b))
+        && has(name))
     .then(|| name.to_owned())
+}
+
+#[cfg(windows)]
+type HostTimeZone = unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32;
+
+/// ICU's `ucal_getHostTimeZone`. Windows has the DLL only since Windows 10 1903, so it is
+/// loaded when first needed: linking to it would keep every command from starting without it.
+#[cfg(windows)]
+fn host_time_zone() -> Option<HostTimeZone> {
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    static FOUND: OnceLock<Option<HostTimeZone>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // Windows adds the extension.
+        let dll: Vec<u16> = "icu\0".encode_utf16().collect();
+        // SAFETY: both names end in NUL. The library is never freed, so the function stays.
+        let found = unsafe {
+            let icu = LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if icu.is_null() {
+                return None;
+            }
+            GetProcAddress(icu, c"ucal_getHostTimeZone".as_ptr())
+        };
+        // SAFETY: ICU's function has this signature.
+        (!found.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, HostTimeZone>(found) })
+    })
 }
 
 /// Windows' ICU maps its time zone ID to an IANA name.
 #[cfg(windows)]
 pub fn local_zone_name() -> Option<String> {
-    #[link(name = "icu")]
-    unsafe extern "C" {
-        fn ucal_getHostTimeZone(result: *mut u16, capacity: i32, status: *mut i32) -> i32;
-    }
+    let host_time_zone = host_time_zone()?;
     let mut name = [0; 128];
     let mut status = 0;
     // ICU's host-zone detection is not thread safe.
     static DETECT: Mutex<()> = Mutex::new(());
     let _guard = DETECT.lock().unwrap();
     // SAFETY: ICU writes at most capacity UTF-16 units and sets the error code.
-    let len = unsafe { ucal_getHostTimeZone(name.as_mut_ptr(), name.len() as i32, &mut status) };
+    let len = unsafe { host_time_zone(name.as_mut_ptr(), name.len() as i32, &mut status) };
     if status > 0 || len <= 0 {
         return None;
     }
@@ -134,6 +180,8 @@ fn days(text: &str) -> Result<Vec<Weekday>> {
             if days.is_empty() {
                 bail!("no days in {list:?}; {HELP}");
             }
+            // The same days in another order are the same schedule.
+            days.sort_by_key(Weekday::num_days_from_monday);
             days
         }
     })
@@ -876,6 +924,26 @@ mod tests {
     }
 
     #[test]
+    fn a_posix_rule_that_looks_like_a_zone_isnt_named() {
+        let named = |zone: &str| {
+            iana_name(zone, |name| {
+                ["America/New_York", "Etc/GMT+5", "UTC"].contains(&name)
+            })
+        };
+        for (zone, name) in [
+            (":America/New_York", "America/New_York"),
+            ("/usr/share/zoneinfo/America/New_York", "America/New_York"),
+            ("Etc/GMT+5\n", "Etc/GMT+5"),
+            ("UTC", "UTC"),
+        ] {
+            assert_eq!(named(zone).as_deref(), Some(name), "{zone:?}");
+        }
+        for rule in ["UTC-2", "EST5EDT4", "", ":/etc/localtime"] {
+            assert_eq!(named(rule), None, "{rule:?}");
+        }
+    }
+
+    #[test]
     fn when_reads_intervals_times_and_days() {
         use Weekday::*;
         let nine = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
@@ -902,6 +970,11 @@ mod tests {
                 days: vec![Mon, Fri],
                 time: nine
             }
+        );
+        assert_eq!(
+            When::parse("fri,mon 09:00").unwrap(),
+            When::parse("mon,fri 09:00").unwrap(),
+            "the order the days are written in doesn't matter"
         );
         for bad in [
             "every 2m",

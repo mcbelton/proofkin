@@ -6889,6 +6889,70 @@ async fn schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders(
     boss.agent.shutdown().await;
 }
 
+/// An agent of an older release has no schedule check: `schedule add` checks against the saved
+/// profile instead, and the schedule counts from after the check, not before.
+#[tokio::test]
+async fn schedule_add_checks_the_saved_profile_when_the_running_agent_is_older() {
+    use std::sync::atomic::AtomicI64;
+
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use proofkin::schedule::ScheduleStore;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(&rig.home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &rig.worker_key, false));
+            Ok(())
+        })
+        .unwrap();
+    let answered = Arc::new(AtomicI64::new(0));
+    let at = answered.clone();
+    let check = move || async move {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        at.store(Utc::now().timestamp(), Ordering::SeqCst);
+        StatusCode::NOT_FOUND
+    };
+    let app = axum::Router::new()
+        .route("/api/state", get(|| async { "{}" }))
+        .route("/api/schedule-check", post(check));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!(
+        "http://{}/#t={}",
+        listener.local_addr().unwrap(),
+        "a".repeat(32)
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::fs::write(profile.ui_link_path(), link).unwrap();
+
+    let file = rig.home.path().join("nightly.plan");
+    std::fs::write(&file, "note @worker pin=strict Read README.md").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .env("PROOFKIN_HOME", rig.home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .args(["schedule", "add", "nightly", "--profile", "boss"])
+        .args(["--when", "every 1h", "--plan"])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("worker isn't connected now: each run waits up to an hour for it."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("in this shell's time zone"), "{stdout}");
+    let answered = answered.load(Ordering::SeqCst);
+    assert!(answered > 0, "the running agent was asked first");
+    let saved = ScheduleStore::load(&profile.schedules_path()).unwrap();
+    assert!(saved.get("nightly").unwrap().created_unix >= answered);
+}
+
 /// A scheduled plan run that goes on after its boss restarts stays its schedule's: Tasks and
 /// Schedules show the same run going on, Run now says it is already running, and a tick that
 /// finds the schedule due again starts nothing (its worker runs the step once, and the plan and

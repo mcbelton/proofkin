@@ -142,8 +142,11 @@ pub async fn pause_plan_in_running_ui(
     ))
 }
 
+const SCHEDULE_CHECK: &str = "/api/schedule-check";
+
 /// Check a CLI schedule against the running agent's peers and their offers when possible.
-/// Without a UI, check against the saved profile; no peer's offers are known then.
+/// Without a UI, or with one from before this check, check against the saved profile; no
+/// peer's offers are known then.
 pub async fn check_schedule_plan(
     profile: &Profile,
     schedule: &crate::schedule::Schedule,
@@ -151,9 +154,10 @@ pub async fn check_schedule_plan(
     let answer = ask_running_ui_json(
         profile,
         reqwest::Method::POST,
-        "/api/schedule-check",
+        SCHEDULE_CHECK,
         &json!({ "text": schedule.plan, "when": schedule.when }),
-        Duration::from_secs(60),
+        // As long as the web UI waits for a plan check, which may fetch repositories.
+        Duration::from_secs(10 * 60),
     )
     .await?;
     match answer {
@@ -260,7 +264,8 @@ pub async fn deps_take_in_running_ui(
 }
 
 /// Sends `body` to `path` of the profile's running web UI with `method`, waiting at most
-/// `timeout`: what it answers, its error, or `None` if no web UI is running.
+/// `timeout`: what it answers, its error, or `None` if no web UI is running, or the one running
+/// is of a release without [`SCHEDULE_CHECK`].
 async fn ask_running_ui_json(
     profile: &Profile,
     method: reqwest::Method,
@@ -289,6 +294,9 @@ async fn ask_running_ui_json(
     };
     let reply = request.send().await?;
     let status = reply.status();
+    if path == SCHEDULE_CHECK && status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     let result: Value =
         serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
     if !status.is_success() {

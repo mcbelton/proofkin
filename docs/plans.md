@@ -3087,7 +3087,9 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   in the same zone, that's the only label you need. In another zone, the preview, card
   and toast show the agent's time with its zone, for example `09:00 AM America/New_York`,
   not the browser's time. `proofkin schedule list` names the zone and shows the UTC
-  offset at each next or skipped run. `GET /api/schedules` and `POST /api/schedule-preview`
+  offset at each next or skipped run. The CLI asks the running web UI for the zone.
+  Without one, it says the agent's zone is unknown and shows times in the shell's zone.
+  `GET /api/schedules` and `POST /api/schedule-preview`
   return `time_zone` with the IANA name when available, the current `offset_seconds` and
   `offsets` for any listed times with a different offset. If the system has no name for
   the zone, the UTC offsets still identify the times.
@@ -3116,9 +3118,12 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   get past (an unknown peer, folder, skill or check, or a peer that isn't on the allowlist)
   refuses the schedule and says why, in the check's words. An allowlisted peer that's
   offline doesn't prevent saving: the dialog warns you, for example "alice isn't connected
-  now: each run waits up to an hour for it." `POST /api/schedules`,
+  now: each run waits up to an hour for it." It's still refused if the allowlist says the
+  peer may not have what the plan sends it, such as Microsoft 365 content outside its
+  grant. `POST /api/schedules`,
   `PUT /api/schedules/{name}` and `proofkin schedule add` use the same check. Without a
-  running web UI, the CLI uses the saved profile and allowlist. A peer's folders and
+  running web UI, or with one from an older release, the CLI uses the saved profile and
+  allowlist. A peer's folders and
   checks can only be verified when the peer is connected.
 - The plan is checked again before each run. If it can't start (say a peer it
   needs is still reconnecting after a restart), it is tried again every 2 minutes for an

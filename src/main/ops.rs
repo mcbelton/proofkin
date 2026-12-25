@@ -326,11 +326,12 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
                 schedule.created_unix = start.created_unix;
                 start.next
             } else {
-                schedule
-                    .next_run()
-                    .context("invalid first run time")?
-                    .format(proofkin::schedule::DISPLAY_TIME)
-                    .to_string()
+                schedule.created_unix = chrono::Local::now().timestamp();
+                let next = schedule.next_run().context("invalid first run time")?;
+                format!(
+                    "{} in this shell's time zone, as no web UI told the agent's",
+                    next.format(proofkin::schedule::DISPLAY_TIME)
+                )
             };
             ScheduleStore::update(&profile.schedules_path(), |store| {
                 store.add(schedule);

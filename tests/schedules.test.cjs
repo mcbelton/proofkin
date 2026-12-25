@@ -155,6 +155,37 @@ async function check() {
   await submit();
   assert.equal(calls.length, count, "acknowledging a saved warning cannot save twice");
   dialog.close();
+
+  // Changing "Also replace its plan" during a save doesn't take the dialog from the save.
+  app.openScheduleDialog(schedule);
+  await new Promise(setImmediate);
+  const answer = app.api;
+  let settle;
+  app.api = (url, init) => new Promise((resolve, reject) => {
+    calls.push([url, init.method, JSON.parse(init.body)]);
+    settle = { resolve, reject };
+  });
+  let saving = submit();
+  let sent = calls.length;
+  app.scheduleReplanChanged();
+  assert.equal(calls.length, sent, "no check during a save");
+  settle.reject(new Error(refusal));
+  await saving;
+  assert.equal($("#schedule-error").textContent, refusal);
+  app.scheduleReplanChanged();
+  assert.equal(calls.at(-1)[0], "/api/schedule-check", "a refused save lets the plan be checked again");
+  saving = submit();
+  sent = calls.length;
+  app.scheduleReplanChanged();
+  settle.resolve({ schedules: [schedule], warnings: [warning], time_zone: zone });
+  await saving;
+  assert.match($("#schedule-h").textContent, /^Saved 'daily'/);
+  assert.equal($("#schedule-warning").textContent, warning);
+  app.scheduleReplanChanged();
+  assert.equal(calls.length, sent, "nor once the save's warnings wait to be acknowledged");
+  assert.equal($("#schedule-warning").textContent, warning);
+  app.api = answer;
+  dialog.close();
   composer.value = schedule.plan;
   app.openScheduleDialog();
   assert.equal($("#schedule-warning").textContent, "");

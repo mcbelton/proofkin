@@ -165,6 +165,7 @@ use comments::{
     unmarked, with_model,
 };
 pub use filing::{Filed, IssueToFile};
+pub(crate) use guard::UNRESOLVED as REPO_UNKNOWN;
 pub use guard::{PrivacyRefusal, REFUSED_BY, Readers, problems as guard_problems, refused};
 pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
 pub use items::{
