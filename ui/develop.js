@@ -746,21 +746,32 @@ function developRefreshTargets(rows, targets) {
 async function developPage(id, cursor = null) {
   const current = developState.open;
   const held = !cursor && current?.id === id && current.limit ? current.messages.length : 0;
-  const path = `/api/develop/sessions/${encodeURIComponent(id)}?limit=${Math.max(DEVELOP_PAGE, Math.min(100, held))}`;
+  const session = `/api/develop/sessions/${encodeURIComponent(id)}`;
+  const path = `${session}?limit=${Math.max(DEVELOP_PAGE, Math.min(100, held))}`;
   const page = await api(cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path);
   if (page.limit != null || page.messages[0]?.at != null) page.messages = [...page.messages].reverse();
   // The server caps a refresh at 100. Keep earlier pages only where they still join
   // the refreshed one: dropping old messages from a session changes their indices.
   if (held && page.next && page.messages.length) {
+    const opened = (m) => {
+      const detail = developState.messageDetails.get(m.at);
+      return m.approval && (detail?.open || detail?.loading);
+    };
+    // The refresh can start after every message held. With a request open there, read the
+    // messages between, back to the last one held: only a message both have joins them.
+    const last = current.messages.at(-1);
+    while (page.next && page.messages[0].at > last.at && current.messages.some(opened)) {
+      const missing = Math.min(100, page.messages[0].at - last.at);
+      const between = await api(`${session}?limit=${missing}&cursor=${encodeURIComponent(page.next)}`);
+      if (!between.messages.length) break;
+      page.messages = [...[...between.messages].reverse(), ...page.messages];
+      page.next = between.next;
+    }
     const first = page.messages[0];
     const overlap = current.messages.findIndex((m) => m.at === first.at && m.at_ms === first.at_ms && m.role === first.role);
     if (overlap > 0) {
       const earlier = current.messages.slice(0, overlap);
-      const opening = earlier.some((m) => {
-        const detail = developState.messageDetails.get(m.at);
-        return m.approval && (detail?.open || detail?.loading);
-      });
-      if (held > DEVELOP_PAGE || opening) {
+      if (held > DEVELOP_PAGE || earlier.some(opened)) {
         page.messages = [...developRefreshTargets(earlier, page.earlier_tasks ?? {}), ...page.messages];
         page.next = current.next;
       }

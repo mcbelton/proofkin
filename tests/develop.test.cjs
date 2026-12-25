@@ -1375,6 +1375,42 @@ async function pagedKeptCases() {
     "/api/develop/sessions", "/api/develop/settings", `${path}?limit=21`);
   routes[`GET ${detail(0)}`] = () => ({ body: messages[0] });
 
+  // A whole page of messages can arrive between two reads (another tab was chosen).
+  // Only an open request reads the messages between, to join the page it is on.
+  const working = (first, end) => Array.from({ length: end - first },
+    (_, i) => lead("Working.", 600 + first + i, { at: first + i }));
+  const between = `${path}?limit=5&cursor=${Buffer.from("25").toString("base64url")}`;
+  routes[`GET ${between}`] = () => ({ body: page(5, 25) });
+  routes[`GET ${detail(1)}`] = () => ({ body: messages[1] });
+  const shownAts = () => vm.runInContext("developState.open.messages.map((m) => m.at).join()", sandbox);
+  const range = (first, end) => Array.from({ length: end - first }, (_, i) => first + i).join();
+  const away = async (expand, change = () => {}) => {
+    D.developShow(view({ id: "elsewhere" }));
+    messages = [...working(0, 1), ask(1, "away", { waiting: "w7" }), answer(2, "away", { waiting: "w7" }), ...working(3, 21)];
+    await D.developOpen("kept");
+    if (expand) await toggle(1);
+    messages[1] = ask(1, "away", { plan: 51 });
+    messages.push(start(21, "issue acme/api#5 closed as completed"), ...working(22, 45));
+    change();
+    await live({ session: "kept" });
+  };
+  await away(true);
+  await follow(plan51, 1);
+  assert.equal(shownAts(), range(1, 45));
+  reads(newest, detail(1), "/api/develop/sessions", "/api/develop/settings", newest, between);
+  await fire(button(feed, "Show earlier"), "click");
+  assert.equal(shownAts(), range(0, 45), "the earlier page's cursor is still the held one");
+  assert.equal(button(feed, "Show earlier"), undefined);
+  await follow(plan51, 1);
+  reads(earlier(1));
+  await away(false);
+  assert.equal(shownAts(), range(25, 45));
+  reads(newest, "/api/develop/sessions", "/api/develop/settings", newest);
+  await away(true, () => { messages[20] = { ...messages[20], at_ms: 1 }; });
+  assert.equal(shownAts(), range(20, 45), "another conversation's messages don't join the held ones");
+  assert.ok(!$("#develop-message-1"));
+  reads(newest, detail(1), "/api/develop/sessions", "/api/develop/settings", newest, between);
+
   // The session updates first on cancellation. Its null must win over both
   // the still-listed wait and the full message cached before the refresh.
   D.developShow(view({ id: "elsewhere" }));
