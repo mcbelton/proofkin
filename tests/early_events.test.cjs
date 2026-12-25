@@ -45,6 +45,7 @@ function earlyPage() {
   const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [] };
   const seen = { peerRenders: [], taskRenders: [], answer: null, timers: [] };
   let source;
+  const listeners = {};
   const noop = () => {};
   const context = {
     state, authLost: false, token: "test-session", reconcileList: plainReconcile,
@@ -57,7 +58,7 @@ function earlyPage() {
     EventSource: class {
       static CLOSED = 2;
       constructor() { source = this; }
-      addEventListener() {}
+      addEventListener(type, listener) { listeners[type] = listener; }
       close() {}
     },
     // Timers run only when a test runs them: the stream's open and silence watches don't fire
@@ -106,7 +107,8 @@ function earlyPage() {
     await new Promise((resolve) => setImmediate(resolve));
     page.flushRedraws();
   };
-  return { nodes, state, seen, send, answer, reload: () => page.loadState() };
+  const opened = (seq) => listeners.opened({ data: JSON.stringify({ type: "opened", seq }) });
+  return { nodes, state, seen, send, answer, opened, reload: () => page.loadState() };
 }
 
 async function earlyPeers() {
@@ -186,6 +188,23 @@ async function earlyTasks() {
   assert.equal(shown().length, 4);
 }
 
+/** The first state is older than the stream's `opened`, so the page reads it again. The events
+ * the stream sent meanwhile stay held: the second state may cover no more than `opened`. */
+async function openedAhead() {
+  const { seen, send, answer, opened, state } = earlyPage();
+  const task = (seq, id, status) => send({ type: "task", seq, task: { id, status } });
+  opened(6);
+  task(7, 1, "done");
+  task(8, 2, "running");
+  const first = seen.answer;
+  await answer(5, [{ id: 1, status: "queued" }]);
+  assert.notEqual(seen.answer, first, "a state older than the stream is read again");
+  task(9, 3, "running");
+  await answer(7, [{ id: 1, status: "done" }]);
+  assert.deepEqual(Array.from(state.tasks, (t) => `${t.id}:${t.status}`), ["1:done", "2:running", "3:running"],
+    "events held during the first read show, with those held during the second");
+}
+
 function cardsWithoutMe() {
   const nodes = { "#peer-list": list(), "#peer-count": list(), "#trust-list": list() };
   const state = { peers: [olderPeer], trusted: [] };
@@ -211,7 +230,8 @@ function cardsWithoutMe() {
 }
 
 const run = {
-  "early-peers": earlyPeers, "early-tasks": earlyTasks, "cards-without-me": cardsWithoutMe,
+  "early-peers": earlyPeers, "early-tasks": earlyTasks, "opened-ahead": openedAhead,
+  "cards-without-me": cardsWithoutMe,
 }[process.argv[3]];
 assert(run, `unknown case ${process.argv[3]}`);
 Promise.resolve().then(run).then(

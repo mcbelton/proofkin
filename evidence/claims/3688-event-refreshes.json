@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-EVENT-REFRESHES-3688",
+      "area": "ui",
+      "claim": "Live events refresh the page snapshot no sooner than 250 ms after its last refresh ended, and only while a page's stream is open or GET /api/state was read in the last minute. Otherwise they mark it stale, and the next read, action or page stream refreshes it. When the page's first state is older than its stream's opened watermark, the page reads the state again and still applies the events the stream sent meanwhile.",
+      "tests": [
+        "lib::ui::cached::frequent_changes_refresh_a_watched_state_once_per_gap_and_an_unwatched_one_on_a_read",
+        "lib::ui::live::events_refresh_the_page_state_only_while_a_page_follows_it",
+        "ui::events_held_while_a_state_older_than_the_stream_is_read_again_still_show"
+      ]
+    }
+  ]
+}

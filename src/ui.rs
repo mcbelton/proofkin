@@ -887,6 +887,7 @@ struct Shared {
     standin_versions: standin_versions::Versions,
     tasks: Mutex<Vec<TaskView>>,
     page_state: live::PageState,
+    page_watchers: live::Watchers,
     skills: cached::Cached<Arc<Value>>,
     workers: cached::Cached<Result<Arc<Value>, String>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
@@ -1309,9 +1310,7 @@ impl Shared {
         msg["seq"] = json!(*seq);
         let _ = self.tx.send(msg.to_string());
         // The page's watermark covers every published event, not just task changes.
-        if self.port.load(Ordering::Relaxed) != 0 {
-            self.page_state.changed();
-        }
+        self.page_event();
     }
 
     /// The profile as its files say now: sign-ins made while the agent runs (Work IQ, GitHub)
@@ -2213,6 +2212,7 @@ async fn start_inner(
         page_state: live::kept(me.clone(), &versions_dir, version)
             .with_clock(clock)
             .with_publication(),
+        page_watchers: Default::default(),
         skills,
         workers: workers::kept(me.clone())
             .with_clock(clock)
@@ -3828,6 +3828,7 @@ async fn start_inner(
         .await
         .context("binding the UI server")?;
     let port = listener.local_addr()?.port();
+    shared.port.store(port, Ordering::Relaxed);
     shared.system("info", "Agent started");
     // Existing accountless peers that already used account-backed access stay working once,
     // but only by acquiring an explicit ownership mark.
@@ -3898,7 +3899,6 @@ async fn start_inner(
             ),
         );
     }
-    shared.port.store(port, Ordering::Relaxed);
     live::warm(&shared).await?;
     let url = format!("http://127.0.0.1:{port}/#t={token}");
     let link_path = shared.info.profile.ui_link_path();

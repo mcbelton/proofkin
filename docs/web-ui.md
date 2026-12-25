@@ -1280,12 +1280,17 @@ Each answer in the table keeps every field it had, and adds two:
   wait for one. It still has every field, empty: `GET /api/ops` has no monitors, incidents,
   checks, people, knowledge or runs (counts of 0), and `GET /api/start` doesn't show, with no
   steps or accounts, empty facts and the scopes it needs.
-- `state_refreshing`: `true` while a refresh runs.
+- `state_refreshing`: `true` while a refresh runs, or is due for a change the answer doesn't
+  show yet.
 
 The agent prepares the first page, skills and worker snapshots before advertising the UI link
 ([#3688](https://github.com/mcbelton/proofkin/issues/3688)). A read after five seconds starts
-a background refresh, as does `?refresh=1`. Live events refresh the page snapshot, tool and
-factory changes refresh skills, and worker, peer, sign-in or folder changes refresh workers.
+a background refresh, as does `?refresh=1`. Tool and factory changes refresh skills, and
+worker, peer, sign-in or folder changes refresh workers. Live events refresh the page
+snapshot, at least 250 ms after its last refresh ended, while a page's stream is open or for
+a minute after a read of `GET /api/state`. Otherwise an event only marks the snapshot stale:
+the next read answers from it with `state_refreshing: true` and starts the refresh, so a
+script that needs the current state reads again until that is `false`.
 An edit that publishes changes gives the snapshots up to a second to catch up. Reads don't
 wait, except the New worker dialog's. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.

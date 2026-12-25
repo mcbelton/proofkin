@@ -26128,6 +26128,11 @@ fn held_task_events_only_apply_if_newer_than_the_page_state() {
     early_events_case("early-tasks");
 }
 
+#[test]
+fn events_held_while_a_state_older_than_the_stream_is_read_again_still_show() {
+    early_events_case("opened-ahead");
+}
+
 #[tokio::test]
 async fn the_state_watermark_separates_earlier_and_later_task_events() {
     let home = tempfile::tempdir().unwrap();

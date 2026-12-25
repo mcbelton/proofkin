@@ -495,9 +495,10 @@ function connectEvents() {
   events = source;
   watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
   // Reads again what the page shows: changes made while no stream was open show.
-  const reload = () => {
-    // A reconnect can be to a restarted agent whose sequence starts over.
-    heldEvents = [];
+  const reload = (opened) => {
+    // A reconnect can be to a restarted agent whose sequence starts over. Once the stream has
+    // said where it starts, keep what it sent since: the next state may cover only `opened`.
+    heldEvents = opened === undefined ? [] : (heldEvents ?? []).filter((msg) => msg.seq > opened);
     snapshotSeq = undefined;
     heardSeq = null;
     beginLoad();
@@ -536,7 +537,7 @@ function connectEvents() {
     const read = await stateRead;
     const known = Math.max(read ?? -Infinity, heard ?? -Infinity);
     if (events !== source) return;
-    if (!(known >= opened)) reload();
+    if (!(known >= opened)) reload(opened);
     else liveBack();
   });
   source.onmessage = (e) => {

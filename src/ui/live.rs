@@ -107,6 +107,46 @@ pub(super) type PageState = cached::Cached<Result<Arc<StateChanges>, String>>;
 /// A stuck refresh mustn't keep the action open.
 pub(super) const CATCH_UP: Duration = Duration::from_secs(1);
 
+/// The least time between the end of one refresh of the page state and the next that live
+/// events start: a busy agent has a steady flow of them, and each refresh reads the whole state.
+const EVENT_REFRESH_GAP: Duration = Duration::from_millis(250);
+
+/// How long after a read of the page state events still refresh it with no page stream open: a
+/// page whose stream a relay holds back reads it every 10 seconds, and scripts only read it.
+const READ_WATCH: Duration = Duration::from_secs(60);
+
+/// Who follows the page state, so that events refresh it only for them.
+#[derive(Default)]
+pub(super) struct Watchers {
+    /// Cloned by each open page stream.
+    streams: Arc<()>,
+    last_read: Mutex<Option<std::time::Instant>>,
+}
+
+impl Watchers {
+    fn read(&self) {
+        *self.last_read.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    fn any(&self) -> bool {
+        Arc::strong_count(&self.streams) > 1
+            || self
+                .last_read
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < READ_WATCH)
+    }
+}
+
+impl Shared {
+    /// A live event was published, which the page state must come to cover. Before [`warm`]
+    /// nobody watches, so events while the agent starts refresh nothing.
+    pub(super) fn page_event(&self) {
+        self.page_state
+            .changed_often(EVENT_REFRESH_GAP, self.page_watchers.any());
+    }
+}
+
 pub(super) async fn after_action(State(s): State<AppState>, req: Request, next: Next) -> Response {
     if matches!(
         *req.method(),
@@ -129,6 +169,7 @@ pub(super) async fn after_action(State(s): State<AppState>, req: Request, next: 
 /// Seed the first view before advertising the link. In particular the page needs a real
 /// identity, event watermark and collection version even on the very first request.
 pub(super) async fn warm(s: &AppState) -> Result<()> {
+    s.page_watchers.read();
     let (state, skills, workers) = tokio::join!(
         s.page_state.refreshed(),
         s.skills.refreshed(),
@@ -274,6 +315,7 @@ pub(super) async fn state(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let since = query.version()?;
+    s.page_watchers.read();
     let kept = s.page_state.read(&refresh);
     let page = kept
         .value
@@ -357,6 +399,7 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
 pub(super) async fn events_stream(
     State(s): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let watching = s.page_watchers.streams.clone();
     let chat = s.private_chat.lock().unwrap().subscribe();
     // Events are numbered as they are sent, under this lock (see `Shared::publish`): the
     // stream gets every event after `seq`, and none before.
@@ -366,12 +409,13 @@ pub(super) async fn events_stream(
     };
     // Subscribe first so later events queue while the snapshot catches up. Don't
     // hold up the response headers or the opening comment while we wait.
-    live_events(rx, chat, seq, async move {
+    let caught_up = async move {
         let state = s.page_state.settled_within(CATCH_UP).await;
         state
             .value
             .is_some_and(|page| page.is_ok_and(|page| page.now.fields["seq"].as_u64() >= Some(seq)))
-    })
+    };
+    live_events(rx, chat, seq, caught_up, watching)
 }
 
 /// A page's live stream: `opened`, with the number of the last event sent before it (`seq`),
@@ -380,11 +424,13 @@ pub(super) async fn events_stream(
 /// misses nothing, so it reads nothing again as the stream opens (#3182). A page too slow to
 /// keep up, which missed messages, gets the stream's `reopen` at once: it opens the stream again
 /// and reloads what it shows, so it misses no change no timer would read again (#3181).
+/// `watching` is dropped with the stream.
 fn live_events(
     rx: broadcast::Receiver<String>,
     chat: broadcast::Receiver<chat::Item>,
     seq: u64,
     caught_up: impl Future<Output = bool> + Send + 'static,
+    watching: impl Send + 'static,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let opened = SseEvent::default()
         .event("opened")
@@ -396,8 +442,11 @@ fn live_events(
     // A page reloads only once on `opened`. If the state still predates the
     // subscription, reopen instead of silently losing that gap.
     let ready = futures_util::stream::once(async move { caught_up.await.then_some(Ok(opened)) });
-    page_stream(ready.chain(stream.map(Some)).map_while(|event| event))
-        .keep_alive(page_keep_alive())
+    let events = ready.chain(stream.map(Some)).map_while(move |event| {
+        let _watching = &watching;
+        event
+    });
+    page_stream(events).keep_alive(page_keep_alive())
 }
 
 /// A page's stream says it is still open every 15 seconds while nothing else is sent, as a
@@ -845,6 +894,65 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
+    /// Events rebuild the page state on their own only while something follows it: with no page
+    /// stream open and no recent read they leave it alone, a stream that opens catches it up,
+    /// and from then on it follows them until the stream closes.
+    #[tokio::test]
+    async fn events_refresh_the_page_state_only_while_a_page_follows_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let sent = || *s.event_seq.lock().unwrap();
+        let shown = || {
+            let page = s.page_state.peek().value.unwrap().unwrap();
+            page.now.fields["seq"].as_u64().unwrap()
+        };
+        let unwatched = async || {
+            *s.page_watchers.last_read.lock().unwrap() = None;
+            // A refresh due from before that ends first.
+            tokio::time::sleep(EVENT_REFRESH_GAP * 2).await;
+            s.page_state.refreshed().await;
+            let before = shown();
+            for n in 0..5 {
+                s.system("info", format!("unwatched {n}"));
+            }
+            tokio::time::sleep(EVENT_REFRESH_GAP * 3).await;
+            assert_eq!(shown(), before, "nobody follows the state");
+            assert!(sent() >= before + 5);
+        };
+        unwatched().await;
+
+        let before = sent();
+        let stream = events_stream(State(s.clone())).await.into_response();
+        let mut body = stream.into_body().into_data_stream();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let chunk = futures_util::StreamExt::next(&mut body).await;
+                let chunk = chunk.expect("the stream is open").unwrap();
+                if String::from_utf8_lossy(&chunk).contains("event: opened") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the stream's opened");
+        assert!(shown() >= before, "opening the stream caught the state up");
+        s.system("info", "watched");
+        let wanted = sent();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while shown() < wanted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an event refreshes the state a page follows");
+
+        drop(body);
+        unwatched().await;
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// A page's live stream ends once its channels close rather than trying them again (#855),
     /// with the `reopen` that tells the page to open it again and reload what it shows (#1080);
     /// a page too slow to keep up gets that `reopen` at once, so it reads again what it missed
@@ -860,7 +968,7 @@ mod tests {
         drop(tx);
         let chat = broadcast::channel(1).1;
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(true))).await,
+            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(true), ())).await,
             format!(": open\nretry: 3000\n\n{opened}data: one\n\ndata: two\n\n{reopen}")
         );
 
@@ -870,7 +978,7 @@ mod tests {
         }
         let chat = broadcast::channel(1);
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat.1, 7, std::future::ready(true))).await,
+            sent_until_it_ends(live_events(rx, chat.1, 7, std::future::ready(true), ())).await,
             format!(": open\nretry: 3000\n\n{opened}{reopen}"),
             "missed one: reopen at once, though the channels are still open"
         );
@@ -879,7 +987,7 @@ mod tests {
         let rx = broadcast::channel(1).1;
         let chat = broadcast::channel(1).1;
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(false))).await,
+            sent_until_it_ends(live_events(rx, chat, 7, std::future::ready(false), ())).await,
             format!(": open\nretry: 3000\n\n{reopen}"),
             "don't announce a watermark the snapshot can't cover"
         );

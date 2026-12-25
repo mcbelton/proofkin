@@ -86,6 +86,12 @@ struct Slot<T> {
     refreshing: bool,
     /// A change came while a refresh ran: refresh again once it ends.
     again: bool,
+    /// A change no refresh has begun after yet (see [`Cached::changed_often`]).
+    dirty: bool,
+    /// A timer waits to refresh for `dirty`.
+    due: bool,
+    /// When the last refresh ended, whether or not it worked the state out.
+    ended_at: Option<Instant>,
 }
 
 /// What a request answers from: the last state, if there is one yet, and how fresh it is.
@@ -96,7 +102,7 @@ pub(super) struct Snapshot<T> {
     pub error: Option<String>,
     /// When the state was worked out, in ms since the Unix epoch.
     pub at_ms: Option<u128>,
-    /// Whether a refresh runs now.
+    /// Whether a refresh runs now, or is due for a change the state doesn't show yet.
     pub refreshing: bool,
 }
 
@@ -144,6 +150,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
                     at: None,
                     refreshing: false,
                     again: false,
+                    dirty: false,
+                    due: false,
+                    ended_at: None,
                 }),
                 on_change: OnceLock::new(),
                 ended: tokio::sync::watch::Sender::new(0),
@@ -204,11 +213,10 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
     }
 
     fn fetch_locked(&self, slot: &mut Slot<T>, force: bool) -> (Snapshot<T>, bool) {
-        let stale = slot.at.is_none_or(|at| at.elapsed() >= self.inner.max_age);
+        let stale = slot.dirty || slot.at.is_none_or(|at| at.elapsed() >= self.inner.max_age);
         let started = (force || stale) && !slot.refreshing;
         if started {
-            slot.refreshing = true;
-            start(self.inner.clone());
+            begin(&self.inner, slot);
         }
         (snapshot(slot), started)
     }
@@ -225,8 +233,23 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
         if slot.refreshing {
             slot.again = true;
         } else {
-            slot.refreshing = true;
-            start(self.inner.clone());
+            begin(&self.inner, slot);
+        }
+    }
+
+    /// [`Cached::changed`] for changes that come in a steady flow. The state is stale from now
+    /// on: the next read refreshes it, and so does an action that waits for it. While `watched`,
+    /// it is also refreshed on its own, but only once `gap` has passed since the last refresh
+    /// ended, however many changes come.
+    pub fn changed_often(&self, gap: Duration, watched: bool) {
+        let mut slot = self.inner.slot.lock().unwrap();
+        slot.dirty = true;
+        if watched
+            && !slot.due
+            && let Some(wait) = refresh_if_due(&self.inner, &mut slot, gap)
+        {
+            slot.due = true;
+            refresh_later(self.inner.clone(), wait, gap);
         }
     }
 
@@ -253,7 +276,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
     async fn wait_for_refresh(&self, wait: Duration, changed: bool) -> Snapshot<T> {
         let (target, mut ended) = {
             let mut slot = self.inner.slot.lock().unwrap();
-            if changed {
+            if changed || slot.dirty {
                 self.schedule_change(&mut slot);
             } else if !slot.refreshing {
                 return snapshot(&slot);
@@ -377,7 +400,71 @@ fn snapshot<T: Clone>(slot: &Slot<T>) -> Snapshot<T> {
         value: slot.value.clone(),
         error: slot.error.clone(),
         at_ms: slot.at_ms,
-        refreshing: slot.refreshing,
+        refreshing: slot.refreshing || slot.dirty,
+    }
+}
+
+/// Starts a refresh, with none running: it sees every change made until now.
+fn begin<T: Clone + PartialEq + Send + Sync + 'static>(inner: &Arc<Inner<T>>, slot: &mut Slot<T>) {
+    slot.refreshing = true;
+    slot.dirty = false;
+    start(inner.clone());
+}
+
+/// Starts the refresh a change waits for if `gap` has passed since the last one ended, else
+/// says how long to wait before asking again.
+fn refresh_if_due<T: Clone + PartialEq + Send + Sync + 'static>(
+    inner: &Arc<Inner<T>>,
+    slot: &mut Slot<T>,
+    gap: Duration,
+) -> Option<Duration> {
+    if !slot.dirty {
+        return None;
+    }
+    if slot.refreshing {
+        return Some(gap);
+    }
+    let left = slot
+        .ended_at
+        .and_then(|at| gap.checked_sub(at.elapsed()))
+        .filter(|left| !left.is_zero());
+    if left.is_none() {
+        begin(inner, slot);
+    }
+    left
+}
+
+/// Asks [`refresh_if_due`] after `wait`, and again until no change waits for a refresh.
+fn refresh_later<T: Clone + PartialEq + Send + Sync + 'static>(
+    inner: Arc<Inner<T>>,
+    mut wait: Duration,
+    gap: Duration,
+) {
+    let again = move || {
+        let mut slot = inner.slot.lock().unwrap();
+        let left = refresh_if_due(&inner, &mut slot, gap);
+        slot.due = left.is_some();
+        left
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(wait).await;
+                    let Some(left) = again() else { return };
+                    wait = left;
+                }
+            });
+        }
+        Err(_) => {
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(wait);
+                    let Some(left) = again() else { return };
+                    wait = left;
+                }
+            });
+        }
     }
 }
 
@@ -442,6 +529,10 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
         }
         let again = std::mem::take(&mut slot.again);
         slot.refreshing = again;
+        if again {
+            slot.dirty = false;
+        }
+        slot.ended_at = Some(Instant::now());
         inner.publish(&slot);
         inner.ended.send_modify(|ended| *ended += 1);
         drop(slot);
@@ -629,6 +720,54 @@ mod tests {
         until(&*cached, |_| runs.load(Ordering::SeqCst) == 3);
         tx.send(3).unwrap();
         assert_eq!(action.await.unwrap().value, Some(3));
+    }
+
+    /// Changes in a steady flow refresh a watched state once per gap, not once each. With nobody
+    /// watching they only mark it stale, for the next read or the next action to refresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frequent_changes_refresh_a_watched_state_once_per_gap_and_an_unwatched_one_on_a_read()
+    {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let cached = Cached::new(Duration::from_secs(3600), move || {
+            counted.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        let ran = || runs.load(Ordering::SeqCst);
+        cached.get();
+        until(&cached, |s| !s.refreshing);
+
+        let gap = Duration::from_millis(400);
+        for _ in 0..20 {
+            cached.changed_often(gap, false);
+        }
+        tokio::time::sleep(gap * 2).await;
+        assert_eq!(ran(), 1, "nobody watches: no refresh of its own");
+        let read = cached.get();
+        assert_eq!((read.value, read.refreshing), (Some(1), true));
+        assert_eq!(until(&cached, |s| !s.refreshing).value, Some(2));
+
+        let began = Instant::now();
+        while began.elapsed() < gap * 3 {
+            cached.changed_often(gap, true);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let most = 1 + began.elapsed().as_millis() / gap.as_millis();
+        let during = ran() - 2;
+        assert!(
+            during >= 1 && during as u128 <= most,
+            "{during} refreshes in {:?}",
+            began.elapsed()
+        );
+        until(&cached, |s| !s.refreshing);
+
+        // An action doesn't wait for the gap.
+        let before = ran();
+        cached.changed_often(Duration::from_secs(3600), true);
+        let settled = cached.settled_within(Duration::from_secs(30)).await;
+        assert_eq!(
+            (settled.value, settled.refreshing),
+            (Some(before + 1), false)
+        );
     }
 
     /// An action doesn't wait for ever on a refresh that hangs: it answers with the state as it
