@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-READ-AFTER-WRITE-3688",
+      "area": "ui",
+      "claim": "GET /api/state shows every change published before the read. When the page snapshot doesn't show one yet, the read waits for a refresh that began after that change, for up to five seconds, then answers from the last snapshot with state_refreshing true. It waits the same way when a shared folder's entry changed on disk, which no event says, such as when a linked repository gets its first CI workflow. A snapshot that is only old answers at once while its refresh runs.",
+      "tests": [
+        "lib::ui::cached::a_current_read_waits_for_known_changes_but_not_for_an_old_state_or_for_ever",
+        "lib::ui::page_load::state_and_workers_answer_while_the_peer_list_is_locked_then_show_the_changes",
+        "ui::enabling_delegated_sign_offs_in_the_profile_reviews_only_open_sign_offs",
+        "ui::a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_agents_checks"
+      ]
+    }
+  ]
+}

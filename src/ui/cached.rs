@@ -58,6 +58,17 @@ struct Published<T> {
     queued: AtomicU8,
 }
 
+/// Which refresh to wait for (see [`Cached::wait_for_refresh`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// One that begins after now.
+    New,
+    /// Any that runs or is due.
+    Any,
+    /// Only one that a change known now needs, not one for the state's age alone.
+    Changes,
+}
+
 const CHECK_AGE: u8 = 1;
 const FORCE_REFRESH: u8 = 2;
 
@@ -84,6 +95,8 @@ struct Slot<T> {
     at_ms: Option<u128>,
     at: Option<Instant>,
     refreshing: bool,
+    /// The refresh that runs began for a change the state doesn't show yet, not for its age.
+    catching_up: bool,
     /// A change came while a refresh ran: refresh again once it ends.
     again: bool,
     /// A change no refresh has begun after yet (see [`Cached::changed_often`]).
@@ -149,6 +162,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
                     at_ms: None,
                     at: None,
                     refreshing: false,
+                    catching_up: false,
                     again: false,
                     dirty: false,
                     due: false,
@@ -233,6 +247,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
         if slot.refreshing {
             slot.again = true;
         } else {
+            slot.dirty = true;
             begin(&self.inner, slot);
         }
     }
@@ -263,29 +278,49 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
     }
 
     pub async fn refreshed_within(&self, wait: Duration) -> Snapshot<T> {
-        self.wait_for_refresh(wait, true).await
+        self.wait_for_refresh(wait, Join::New).await
     }
 
     /// Join work already scheduled (including a change during the current refresh).
-    /// Later events don't extend the wait. Only writers and stream setup wait, never a GET
-    /// for the cached data.
+    /// Later events don't extend the wait. For writers and stream setup: a GET that must show
+    /// the changes made before it uses [`Cached::read_current`].
     pub async fn settled_within(&self, wait: Duration) -> Snapshot<T> {
-        self.wait_for_refresh(wait, false).await
+        self.wait_for_refresh(wait, Join::Any).await
     }
 
-    async fn wait_for_refresh(&self, wait: Duration, changed: bool) -> Snapshot<T> {
+    /// [`Cached::read`] that shows every change known before it: with one the state doesn't
+    /// show yet, it waits for the refresh that does, or answers with the state as it is after
+    /// `wait`. A state that is only old answers at once, while its refresh runs.
+    pub async fn read_current(&self, query: &Refresh, wait: Duration) -> Snapshot<T> {
+        let last = self.read(query);
+        if !last.refreshing {
+            return last;
+        }
+        self.wait_for_refresh(wait, Join::Changes).await
+    }
+
+    async fn wait_for_refresh(&self, wait: Duration, join: Join) -> Snapshot<T> {
         let (target, mut ended) = {
             let mut slot = self.inner.slot.lock().unwrap();
-            if changed || slot.dirty {
+            let joins = match join {
+                Join::Changes => slot.catching_up || slot.again,
+                Join::New | Join::Any => slot.refreshing,
+            };
+            if join == Join::New || slot.dirty {
                 self.schedule_change(&mut slot);
-            } else if !slot.refreshing {
+            } else if !joins {
                 return snapshot(&slot);
             }
             let ended = *self.inner.ended.borrow();
             let target = ended + 1 + u64::from(slot.again);
             (target, self.inner.ended.subscribe())
         };
-        let _ = tokio::time::timeout(wait, ended.wait_for(|ended| *ended >= target)).await;
+        let done = ended.wait_for(|ended| *ended >= target);
+        if join == Join::Changes {
+            within(wait, done).await;
+        } else {
+            let _ = tokio::time::timeout(wait, done).await;
+        }
         self.peek()
     }
 
@@ -407,7 +442,7 @@ fn snapshot<T: Clone>(slot: &Slot<T>) -> Snapshot<T> {
 /// Starts a refresh, with none running: it sees every change made until now.
 fn begin<T: Clone + PartialEq + Send + Sync + 'static>(inner: &Arc<Inner<T>>, slot: &mut Slot<T>) {
     slot.refreshing = true;
-    slot.dirty = false;
+    slot.catching_up = std::mem::take(&mut slot.dirty);
     start(inner.clone());
 }
 
@@ -465,6 +500,20 @@ fn refresh_later<T: Clone + PartialEq + Send + Sync + 'static>(
                 }
             });
         }
+    }
+}
+
+/// Waits for `done`, for `wait` at most, as timed by a blocking thread: the runtime's timers
+/// stop while one of its own threads is blocked, such as on the lock that a refresh also waits
+/// for. The thread ends with this wait.
+async fn within(wait: Duration, done: impl std::future::Future) {
+    let (_ended, waiting) = std::sync::mpsc::channel::<()>();
+    let limit = tokio::task::spawn_blocking(move || {
+        let _ = waiting.recv_timeout(wait);
+    });
+    tokio::select! {
+        _ = done => {}
+        _ = limit => {}
     }
 }
 
@@ -529,6 +578,7 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
         }
         let again = std::mem::take(&mut slot.again);
         slot.refreshing = again;
+        slot.catching_up = again;
         if again {
             slot.dirty = false;
         }
@@ -769,6 +819,40 @@ mod tests {
             (settled.value, settled.refreshing),
             (Some(before + 1), false)
         );
+    }
+
+    /// A read right after a change shows it, even when the refresh that runs began before the
+    /// change. It doesn't wait for a refresh of a state that is only old, nor for ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_current_read_waits_for_known_changes_but_not_for_an_old_state_or_for_ever() {
+        let (runs, tx, work) = gated();
+        let cached = Arc::new(Cached::new(Duration::ZERO, work).with_publication());
+        let long = Duration::from_secs(30);
+        let read = |wait| {
+            let cached = cached.clone();
+            tokio::spawn(async move { cached.read_current(&Refresh::default(), wait).await })
+        };
+        cached.set(1);
+        let old = tokio::time::timeout(long / 2, read(long)).await;
+        let old = old.expect("only old: no wait").unwrap();
+        assert_eq!((old.value, old.refreshing), (Some(1), true));
+        until(&*cached, |_| runs.load(Ordering::SeqCst) == 1);
+
+        cached.changed_often(Duration::from_secs(3600), false);
+        let bounded = read(Duration::from_millis(50)).await.unwrap();
+        assert_eq!((bounded.value, bounded.refreshing), (Some(1), true));
+        let current = read(long);
+        tx.send(2).unwrap();
+        until(&*cached, |_| runs.load(Ordering::SeqCst) == 2);
+        assert!(
+            !current.is_finished(),
+            "the refresh that ran began before the change"
+        );
+        // Another reader joins the refresh the change started.
+        let joined = read(long);
+        tx.send(3).unwrap();
+        assert_eq!(current.await.unwrap().value, Some(3));
+        assert_eq!(joined.await.unwrap().value, Some(3));
     }
 
     /// An action doesn't wait for ever on a refresh that hangs: it answers with the state as it

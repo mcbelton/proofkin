@@ -122,6 +122,11 @@ pub(super) type PageState = cached::Cached<Result<Arc<StateChanges>, String>>;
 /// A stuck refresh mustn't keep the action open.
 pub(super) const CATCH_UP: Duration = Duration::from_secs(1);
 
+/// How long a read of the page state waits for the refresh that shows the changes made before
+/// it. A refresh that hangs, such as on a slow peer's lock, doesn't hold the read longer: it
+/// answers from the last state, with `state_refreshing` true.
+const READ_WAIT: Duration = Duration::from_secs(5);
+
 /// The least time between the end of one refresh of the page state and the next that live
 /// events start: a busy agent has a steady flow of them, and each refresh reads the whole state.
 const EVENT_REFRESH_GAP: Duration = Duration::from_millis(250);
@@ -321,8 +326,32 @@ impl StateChanges {
     }
 }
 
+/// The page state with every change published before now, and this agent's shared folders as
+/// they are now, or the last one after [`READ_WAIT`]. No event says that a folder's files
+/// changed, such as when its repository gets its first CI workflow, so they are compared.
+async fn current(
+    s: &AppState,
+    refresh: &cached::Refresh,
+) -> cached::Snapshot<Result<Arc<StateChanges>, String>> {
+    let until = tokio::time::Instant::now() + READ_WAIT;
+    let shared = s.clone();
+    let shares = tokio::task::spawn_blocking(move || shared.shares_json());
+    let kept = s.page_state.read_current(refresh, READ_WAIT).await;
+    let Ok(Ok(shares)) = tokio::time::timeout_at(until, shares).await else {
+        return kept;
+    };
+    if let Some(Ok(page)) = &kept.value
+        && page.now.fields["me"]["shares"] != shares
+    {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        return s.page_state.refreshed_within(left).await;
+    }
+    kept
+}
+
 /// `GET /api/state` keeps the original `tasks` list; `?since=` uses the collection
-/// protocol with task summaries as items and current counts beside the delta.
+/// protocol with task summaries as items and current counts beside the delta. A read shows
+/// every change made before it (see [`current`]).
 pub(super) async fn state(
     State(s): State<AppState>,
     Query(query): Query<Since>,
@@ -331,7 +360,7 @@ pub(super) async fn state(
 ) -> Result<Response, ApiError> {
     let since = query.version()?;
     s.page_watchers.read();
-    let kept = s.page_state.read(&refresh);
+    let kept = current(&s, &refresh).await;
     let page = kept
         .value
         .as_ref()

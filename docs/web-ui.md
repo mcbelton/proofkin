@@ -1325,7 +1325,8 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker dialog adds `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed |
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
-without waiting for a lock, a peer or a disk scan, even while plans run (#3688). Session
+without waiting for a lock or a peer, even while plans run (#3688). The one exception:
+`GET /api/state` waits for a change its snapshot doesn't show yet (below). Session
 authentication still checks the signed-in devices file so revocation takes effect at once.
 The [performance check](#the-performance-check) includes authentication in the 100 ms
 budget for every API request during load.
@@ -1345,11 +1346,15 @@ The agent prepares the first page, skills and worker snapshots before advertisin
 a background refresh, as does `?refresh=1`. Tool and factory changes refresh skills, and
 worker, peer, sign-in or folder changes refresh workers. Live events refresh the page
 snapshot, at least 250 ms after its last refresh ended, while a page's stream is open or for
-a minute after a read of `GET /api/state`. Otherwise an event only marks the snapshot stale:
-the next read answers from it with `state_refreshing: true` and starts the refresh, so a
-script that needs the current state reads again until that is `false`.
-An edit that publishes changes gives the snapshots up to a second to catch up. Reads don't
-wait, except the New worker dialog's. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
+a minute after a read of `GET /api/state`. Otherwise an event only marks the snapshot stale,
+and the next read starts the refresh. A read of `GET /api/state` shows every change
+published before it: when the snapshot doesn't yet, the read waits for the refresh that does,
+for up to five seconds. The read also checks the few files the shared folders' entries come
+from, such as whether a linked repository has a CI workflow, and waits the same way when they
+changed. If that refresh takes longer, such as while a slow peer holds it up,
+the read answers from the last snapshot with `state_refreshing: true`.
+An edit that publishes changes gives the snapshots up to a second to catch up. Other reads
+don't wait, except the New worker dialog's. The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
 If a refresh finds a change without a live event, it notifies open pages. A page keeps
 newer live updates when a cached reply arrives late, and reads the state again, up to six

@@ -1903,7 +1903,7 @@ impl Shared {
             "models": self.agent.models(),
             "offers": offers,
             "model_lists": model_lists,
-            "shares": if self.info.serving { self.shares_json() } else { json!([]) },
+            "shares": self.shares_json(),
             "ticket": ticket,
             "ui_hosts": self.ui_hosts(),
             "ui_hosts_link_only": self.ui_hosts_link_only(),
@@ -1912,8 +1912,11 @@ impl Shared {
     }
 
     /// This agent's shared folders, each with what it can preview ("prototype" or
-    /// "review pack"), if anything.
+    /// "review pack"), if anything. None while it doesn't serve.
     fn shares_json(&self) -> Value {
+        if !self.info.serving {
+            return json!([]);
+        }
         let linked =
             crate::github::RepoStore::load(&self.info.profile.repos_path()).unwrap_or_default();
         let shares: Vec<Value> = self
@@ -2375,8 +2378,16 @@ async fn start_inner(
                     continue;
                 }
                 _ = peer_settings.tick() => {
-                    pump.publish_peers(true);
-                    pump.refresh_ui_hosts();
+                    // It may wait for the peers' lock. On a runtime thread, that would hold up
+                    // the timers and requests of everyone else, such as a state read's limit.
+                    let s = pump.clone();
+                    let looked = tokio::task::spawn_blocking(move || {
+                        s.publish_peers(true);
+                        s.refresh_ui_hosts();
+                    });
+                    if let Err(error) = looked.await {
+                        eprintln!("could not look for changed peer settings: {error}");
+                    }
                     continue;
                 }
             };

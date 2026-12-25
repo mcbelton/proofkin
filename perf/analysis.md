@@ -63,7 +63,9 @@ Where: `src/ui/live.rs` `state`, `StateChanges::read` and `snapshot`.
 
 Fix: Publish the state and delta history together. Serve the published state
 and skills without waiting for the refresh slot and serialize the shared rows
-directly. Session authentication still reads the authoritative device list.
+directly. Only a state read after a change the snapshot doesn't show yet waits,
+for the refresh that shows it; each state read checks the shared folders' few
+files for one. Session authentication still reads the authoritative device list.
 Check the slowest request per endpoint, including repeats, against 100 ms.
 
 ## F4: Check which first-draw work can wait
