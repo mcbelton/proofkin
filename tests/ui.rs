@@ -26748,7 +26748,8 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// the page's functions that ran it, by the whole heaviest path of them, with its script and
 /// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
 /// their mode says; and a missed long task budget names each kind of long task before a second
-/// of one kind. Both cold fixtures fail above 100 ms per endpoint or 200 ms per task (#3688).
+/// of one kind. Cold tasks over 200 ms fail on both fixtures. API answers over 100 ms fail
+/// on 1x but warn on 10x until #4152; one that failed or never finished fails on both.
 #[test]
 fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
     let cases =
@@ -46339,7 +46340,8 @@ async fn the_fit_report_of_a_linked_repository_is_served_and_printed_without_cha
 }
 
 /// Get started's Set up more reads whether a linked folder's repository keeps plan
-/// conventions from the agent's state: none, kept, or a file the drafter leaves out, with why.
+/// conventions from the agent's state: none, kept, with why each key left out is, or a file the
+/// drafter leaves out, with why.
 /// A shared folder that isn't a linked repository says nothing of them.
 #[tokio::test]
 async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions() {
@@ -46404,11 +46406,23 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
 
     let file = repo.path().join(".proofkin").join("plan-conventions.md");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "---\nverify: test, lint\n---\n- One area a step.\n").unwrap();
-    assert_eq!(
-        folder(&page, "app").await["plan_conventions"],
-        json!({ "kept": true })
-    );
+    std::fs::write(
+        &file,
+        "---\nverify: test, lint\ncolour: blue\nsquad: a b\n---\n- One area a step.\n",
+    )
+    .unwrap();
+    let kept = folder(&page, "app").await["plan_conventions"].clone();
+    assert_eq!(kept["kept"], true, "{kept}");
+    let skipped = kept["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{kept}");
+    for (note, why) in skipped.iter().zip([
+        "`colour:` isn't known to this agent",
+        "squad: \"a b\" isn't a squad's name",
+    ]) {
+        let note = note.as_str().unwrap();
+        assert!(note.starts_with(why), "{note}");
+        assert!(note.ends_with(": it is left out"), "{note}");
+    }
     // The conventions it keeps give the folder's defaults (#2551).
     assert_eq!(
         folder(&page, "app").await["conventions"],
@@ -46416,7 +46430,13 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
     );
     assert!(folder(&page, "notes").await.get("conventions").is_none());
 
-    std::fs::write(&file, "---\ncolour: blue\n---\n").unwrap();
+    std::fs::write(&file, "---\nverify: test, lint\n---\n").unwrap();
+    assert_eq!(
+        folder(&page, "app").await["plan_conventions"],
+        json!({ "kept": true })
+    );
+
+    std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();
     let left_out = folder(&page, "app").await["plan_conventions"].clone();
     assert_eq!(left_out["kept"], false, "{left_out}");
     assert!(folder(&page, "app").await.get("conventions").is_none());
@@ -46424,7 +46444,7 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
         left_out["error"]
             .as_str()
             .unwrap()
-            .contains("colour: isn't a plan convention"),
+            .contains("checks: takes local, ci or auto"),
         "{left_out}"
     );
     page.agent.shutdown().await;

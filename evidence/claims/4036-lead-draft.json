@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-DRAFT-INSTRUCTIONS-4036",
+      "area": "lead sessions",
+      "claim": "The lead's instructions defer to the folder's plan conventions, put issue= on the step doing the work and keep repository skills from replacing built-in implementation and review skills. They tell the lead to pass code findings to the drafter, give the owner the draft unchanged except for check errors, owner changes and answers to open questions, redraft with the owner's answers before asking to run it, and fix each check warning or name it to the owner (#4036).",
+      "tests": [
+        "lib::develop::the_lead_is_told_to_follow_the_folders_plan_conventions_not_its_own_example",
+        "lib::develop::the_lead_is_told_to_keep_the_draft_and_relay_questions_and_warnings_to_the_owner"
+      ]
+    }
+  ]
+}
