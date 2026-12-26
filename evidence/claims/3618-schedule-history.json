@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "SCH-HISTORY-3618",
+      "area": "web UI",
+      "claim": "A scheduled run records its schedule name with or without the web UI. GET /api/runs returns it in summaries and paged rows even after deletion. Evidence runs shows the name and filters by schedule before paging, together with the verdict.",
+      "tests": [
+        "control::a_due_schedule_runs_an_offline_plan",
+        "lib::ui::plan_runs::saved_runs_name_and_filter_by_their_schedule_even_after_deletion",
+        "lib::runs::search::scheduled_runs_filter_before_paging_and_combine_with_verdicts",
+        "ui::the_runs_and_audit_sections_search_on_the_server_and_load_older_pages"
+      ]
+    },
+    {
+      "id": "SCH-RECENT-3618",
+      "area": "web UI",
+      "claim": "A schedule keeps its five most recent saved runs once each, newest first. Schedule list shows earlier results below the last verdict. The card opens earlier results even during a new run, and All runs opens Evidence runs filtered by name.",
+      "tests": [
+        "control::schedule_list_reports_step_results_for_plans_without_claims",
+        "lib::schedule::a_schedule_keeps_its_five_latest_saved_runs_once_each",
+        "ui::running_schedules_show_agent_start_time_and_link_only_to_their_own_live_plan",
+        "ui::the_runs_and_audit_sections_search_on_the_server_and_load_older_pages"
+      ]
+    }
+  ]
+}

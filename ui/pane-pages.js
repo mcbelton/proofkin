@@ -3,7 +3,7 @@
 // button pages back to the first, as far as GET /api/runs and GET /api/audit go. Its toolbar
 // (ui/pane-filter.js, `server: true`) and the pane's find bar (ui/pane-find.js) are asked of
 // the server, not matched in the page: the chips that are on and what the find asks become
-// the request's parameters (q, verdict and plan; kind, by and from; since), and the list is
+// the request's parameters (q, verdict, schedule and plan; kind, by and from; since), and the list is
 // asked for again as they change, once the typing settles. A live update asks again for as
 // many as the list holds, so it keeps what Load older loaded. The section's count says how
 // many it holds of how many match ("20 of 57"), where the server says. What the find asks
@@ -51,6 +51,7 @@ function panePagesRunsAsk(parsed, on) {
     if (!verdicts.length) return none("No evidence run is both what the find's is: and the filters ask.");
   }
   if (verdicts.length) params.verdict = verdicts.join(",");
+  if (on.schedule?.length) params.schedule = on.schedule.join(",");
   const words = panePagesWords(parsed);
   if (words.length) params.q = words.join(" ");
   if (parsed.since !== null) params.since = String(Math.floor(parsed.since));
@@ -106,6 +107,16 @@ const PANE_PAGES_SPECS = {
     id: "runs", path: "/api/runs", page: 20, most: 200, one: "evidence run", many: "evidence runs",
     filter: {
       id: "runs", pane: "tasks", prefix: "runs-", label: "Evidence runs", server: true,
+      groups: [
+        { param: "verdict", label: "Show only" },
+        {
+          param: "schedule", label: "Schedule", any: "*",
+          values: (items) => [
+            { value: "*", label: "Started by a schedule" },
+            ...[...new Set(items.map((r) => r.schedule).filter(Boolean))].sort().map((value) => ({ value })),
+          ],
+        },
+      ],
       chips: [
         { param: "verdict", value: "pass", label: "Pass", title: "Runs whose every claim is proven" },
         { param: "verdict", value: "fail", label: "Fail", title: "Runs with a claim not proven" },
@@ -114,7 +125,10 @@ const PANE_PAGES_SPECS = {
       ],
     },
     ask: (parsed, on) => panePagesRunsAsk(parsed, on),
-    read: (res) => ({ items: res.runs ?? [], next: res.next ?? null, total: res.total ?? null }),
+    read: (res) => ({
+      items: res.runs ?? [], next: res.next ?? null, total: res.total ?? null,
+      offered: res.schedule_names?.map((schedule) => ({ schedule })),
+    }),
     card: (r) => runCard(r),
     empty: () => el("li", { class: "empty" }, "No runs yet. Run a ", el("strong", { text: "Plan" }),
       " with claim: lines and verify= checks to collect evidence."),
@@ -189,6 +203,7 @@ function panePages(spec, options = {}) {
   const host = part("filter-host");
 
   let items = [];
+  let offered = [];
   let next = null;
   let total = null;
   /** The newest request the list waits on: an answer to an older one is dropped. */
@@ -211,7 +226,7 @@ function panePages(spec, options = {}) {
     options.onItems?.(items);
     if (total === null) list.removeAttribute("data-total");
     else list.setAttribute("data-total", String(total));
-    const cards = bar.apply(items, { total }).map((item) => spec.card(item));
+    const cards = bar.apply(items, { total, server: true, offered }).map((item) => spec.card(item));
     if (!cards.length) {
       const filtered = paneFilterActive(bar.state) || paneFindActive(paneFindParse(query(), now()));
       cards.push(why ? el("li", { class: "empty", text: why })
@@ -260,6 +275,7 @@ function panePages(spec, options = {}) {
     const got = spec.read(res);
     spec.answered?.(got, doc);
     ({ items, next, total } = got);
+    offered = got.offered ?? [];
     draw(null);
   }
 
