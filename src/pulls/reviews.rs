@@ -44,6 +44,8 @@ pub(crate) const DECLINED_STATUS: &str =
 const CI_MARKER: &str = "<!-- proofkin-ci-round: ";
 const CI_REPEATS: &str = "<!-- proofkin-ci-repeats: ";
 const CI_EXTRA: &str = "<!-- proofkin-ci-extra -->";
+/// Comes before the other CI markers, so older agents still read those.
+const CI_NEXT: &str = "<!-- proofkin-ci-next: ";
 const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
 
 #[derive(Debug, Default)]
@@ -64,6 +66,8 @@ pub struct ReviewThreads {
     ci_heads: Vec<String>,
     ci_repeats: usize,
     ci_asked: Vec<String>,
+    /// The heads whose last CI fix stopped on a check deadline with another fix to follow.
+    ci_next: HashMap<String, CiNext>,
     ready: Vec<String>,
     /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
     /// (#1717).
@@ -1182,6 +1186,11 @@ impl ReviewThreads {
     fn read_ci_round(&mut self, body: &str) {
         if let Some(head) = commit_marker(body, CI_MARKER) {
             self.ci_heads.push(head.to_owned());
+            if let Some(next) = CiNext::from_comment(body) {
+                self.ci_next.insert(head.to_owned(), next);
+            } else {
+                self.ci_next.remove(head);
+            }
             let detail = body.lines().rev().nth(1);
             if detail == Some(CI_EXTRA) {
                 self.ci_asked.push(head.to_owned());
@@ -1440,6 +1449,7 @@ impl Actions {
             Some(Paused) => "the step is paused; resume it first",
             Some(Running) => "a CI fix is already running",
             Some(Automatic) => "the step runs its next CI fix by itself",
+            Some(Scheduled) => "the step tries its stopped round again by itself",
             Some(Used) => "this head's one asked round is used up; push a fix",
             Some(Fix) => "CI ran on this head and failed; use Try another round",
             Some(Disabled) => "this step leaves CI fixes to people (`ci=off`)",
@@ -1494,6 +1504,16 @@ impl MaintenanceRounds {
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ci_repeats = self.ci_repeats.max(snapshot.ci_repeats);
         self.ci_asked.extend(snapshot.ci_asked.iter().cloned());
+        for (head, next) in &snapshot.ci_next {
+            if self.ci_retries.contains_key(head) || self.ci_fixes_left(head) == 0 {
+                continue;
+            }
+            let mut retry = RetryRound::default();
+            retry.ci_repeat = self.ci_repeats + 1;
+            retry.failing_splits = next.failing_splits;
+            retry.timed_out.clone_from(&next.timed_out);
+            self.ci_retries.insert(head.clone(), retry);
+        }
         self.ready.extend(snapshot.ready.iter().cloned());
         self.cancelled.restore(&snapshot.reruns);
         for saved in &snapshot.flakes {
@@ -1672,7 +1692,7 @@ impl MaintenanceRounds {
         if let Some(previous) = self.ci_retries.get(head) {
             next.failing_splits = previous.failing_splits;
         }
-        if self.counts().fixes >= MAX_CI_ROUNDS {
+        if self.ci_fixes_left(head) == 0 {
             self.ci_asked.insert(head.to_owned());
         } else if self.ci_heads.contains(head) {
             next.ci_repeat = self.ci_repeats + 1;
@@ -1873,6 +1893,40 @@ pub(crate) fn ci_marker(head: &str, repeats: usize, extra: bool) -> String {
     } else {
         marker
     }
+}
+
+/// What a CI fix that stopped on a check deadline leaves to the next one on its head, kept in
+/// its comment for a restart.
+#[derive(Debug, Deserialize, Serialize)]
+struct CiNext {
+    failing_splits: usize,
+    timed_out: Vec<String>,
+}
+
+impl CiNext {
+    fn from_comment(body: &str) -> Option<Self> {
+        let encoded = body
+            .lines()
+            .rev()
+            .skip(1)
+            .take(2)
+            .find_map(|line| line.strip_prefix(CI_NEXT)?.strip_suffix(" -->"))?;
+        let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
+        let mut next: Self = serde_json::from_slice(&bytes).ok()?;
+        // Halving more often than this changes no batch.
+        next.failing_splits = next.failing_splits.min(usize::BITS as usize);
+        Some(next)
+    }
+}
+
+/// The line before [`ci_marker`] when another CI fix follows `retry` on the same head.
+pub(crate) fn ci_next_marker(retry: &RetryRound) -> String {
+    let next = CiNext {
+        failing_splits: retry.failing_splits,
+        timed_out: retry.timed_out.clone(),
+    };
+    let bytes = serde_json::to_vec(&next).expect("a CI fix's batches serialize");
+    format!("{CI_NEXT}{} -->", BASE64URL_NOPAD.encode(&bytes))
 }
 
 struct RoundCounts {
@@ -2635,6 +2689,89 @@ mod tests {
             rounds.ci_person_wait(&head, &test),
             "a person to push a fix: its rounds are used up (review rounds 3 of 3, CI fixes 2 of 2), \
              and `test` still fails on `bbbbbbb` after the CI fix Try another round started"
+        );
+    }
+
+    #[test]
+    fn a_review_heads_own_ci_fix_does_not_use_its_extra_retry() {
+        let head = "b".repeat(40);
+        let spent = ["a".repeat(40), "c".repeat(40)];
+        let thread = thread_by("fix", &[Some("writer")]);
+        let mut live = MaintenanceRounds::default();
+        live.sync(&ReviewThreads {
+            ci_heads: spent.to_vec(),
+            ..ReviewThreads::default()
+        });
+        let round = live.start(&[&thread], Some(head.clone()));
+        let stopped = live.ci_retries.entry(head.clone()).or_default();
+        (stopped.done, stopped.needs_person) = (true, true);
+        live.end_ci(&head, true);
+        assert_eq!(live.ci_fixes_left(&head), 1);
+
+        let retry = live.ask_ci(&head);
+        (retry.done, retry.needs_person) = (true, true);
+        live.end_ci(&head, false);
+        assert_eq!(live.ci_fixes_left(&head), 0);
+        assert!(live.can_ask_ci(&head));
+
+        let mut restored = MaintenanceRounds::default();
+        restored.sync(&ReviewThreads {
+            rounds: vec![round],
+            ci_heads: [&spent[..], std::slice::from_ref(&head)].concat(),
+            ..ReviewThreads::default()
+        });
+        assert_eq!(restored.budgets(), live.budgets());
+        assert!(restored.can_ask_ci(&head));
+
+        live.ask_ci(&head);
+        assert!(!live.can_ask_ci(&head));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_next_ci_fix_and_its_smaller_batches() {
+        let head = "b".repeat(40);
+        let mut live = MaintenanceRounds::default();
+        live.sync(&ReviewThreads::default());
+        let retry = live.ci_retries.entry(head.clone()).or_default();
+        retry.failing_splits = 2;
+        retry.timed_out = vec!["test".to_owned()];
+        let next = ci_next_marker(retry);
+        live.next_ci_fix(&head);
+
+        let mut history = ReviewThreads::default();
+        history.read_ci_round(&format!("{next}\n{}", ci_marker(&head, 0, false)));
+        let mut restored = MaintenanceRounds::default();
+        restored.sync(&history);
+        for rounds in [&live, &restored] {
+            assert!(rounds.can_fix_ci(&head) && !rounds.ci_needs_person(&head));
+            let retry = &rounds.ci_retries[&head];
+            assert_eq!((retry.ci_repeat, retry.failing_splits), (1, 2));
+            assert_eq!(retry.timed_out, ["test"]);
+        }
+
+        // Once that fix ended, its comment leaves none to follow.
+        history.read_ci_round(&ci_marker(&head, 1, false));
+        let mut ended = MaintenanceRounds::default();
+        ended.sync(&history);
+        assert!(!ended.can_fix_ci(&head) && ended.ci_needs_person(&head));
+
+        let mut repeated = ReviewThreads::default();
+        repeated.read_ci_round(&format!("{next}\n{}", ci_marker(&head, 1, false)));
+        assert_eq!(repeated.ci_repeats, 1);
+        assert!(repeated.ci_next.contains_key(&head));
+    }
+
+    #[test]
+    fn a_scheduled_round_says_why_retry_does_nothing_not_how_ci_stands() {
+        let actions = Actions {
+            ci: Some(Ci::Passing),
+            state: Some(PullRetryState::Scheduled),
+            ..Actions::default()
+        };
+        assert!(!actions.allows(Ask::Retry));
+        assert_eq!(
+            actions.reason(Ask::Retry),
+            "Retry does nothing here: the step tries its stopped round again by itself"
         );
     }
 

@@ -2420,7 +2420,10 @@ impl Inner {
         };
         retry.needs_person = head.is_none() && !next_fix;
         let extra = retry.requested && fixes_left == 0;
-        let marker = reviews::ci_marker(&tip.commit, retry.ci_repeat, extra);
+        let mut marker = reviews::ci_marker(&tip.commit, retry.ci_repeat, extra);
+        if next_fix {
+            marker = format!("{}\n{marker}", reviews::ci_next_marker(retry));
+        }
         let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
         let summary = format!("{summary}{}\n\n{basis}", retry.comments.followed());
         let body = format!("{summary}\n\n{marker}");
@@ -4909,7 +4912,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         && stopped.timed_out()
                         && failing_names.contains(&stopped.name)
                     {
-                        retry.failing_splits += 1;
+                        retry.split_failing(&failing_names);
                     }
                     return Err(self.check_stop(here, wt, (stopped, why), load, retry).await);
                 }

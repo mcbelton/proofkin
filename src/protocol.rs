@@ -2186,6 +2186,8 @@ pub enum PullRetryState {
     Used,
     Running,
     Automatic,
+    /// A review round or conflict update tries again by itself at a set time.
+    Scheduled,
     Disabled,
     Paused,
     Conflict,

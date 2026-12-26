@@ -370,6 +370,14 @@ impl RetryRound {
         self.needs_person = !has_round;
     }
 
+    /// Halves the next try's batches of the failing tests CI named, after one timed out. The
+    /// checks `names` then run other commands, so what they did without the change is stale.
+    pub(crate) fn split_failing(&mut self, names: &[String]) {
+        self.failing_splits += 1;
+        self.check_comparisons
+            .retain(|(name, _), _| !names.contains(name));
+    }
+
     /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
     /// for the next try to go on with (#1588).
     pub(crate) fn restart(&mut self) {
@@ -555,6 +563,23 @@ mod tests {
     };
     use crate::github::Transient;
     use crate::llm::Access;
+
+    #[test]
+    fn smaller_test_batches_are_compared_with_the_base_again() {
+        let mut retry = RetryRound::default();
+        for name in ["failing-tests", "failing-tests-2", "lint"] {
+            let compared = crate::evidence::CheckComparison {
+                fails_without_change: true,
+                note: String::new(),
+            };
+            let key = (name.to_owned(), Some("base".to_owned()));
+            retry.check_comparisons.insert(key, compared);
+        }
+        retry.split_failing(&["failing-tests", "failing-tests-2"].map(str::to_owned));
+        assert_eq!(retry.failing_splits, 1);
+        let kept: Vec<_> = retry.check_comparisons.keys().map(|key| &key.0).collect();
+        assert_eq!(kept, ["lint"]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn machine_stops_wait_ten_then_thirty_minutes_without_spending_an_attempt() {

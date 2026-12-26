@@ -95,6 +95,15 @@ struct RequestedReview {
     allow: Vec<String>,
     /// A round began with `allow`: only its own retries may use it again.
     started: bool,
+    /// A person's Retry asked for it, not only Address review comments.
+    asked: bool,
+}
+
+impl RequestedReview {
+    /// Whether a Retry waits for its round to begin.
+    fn unanswered(&self) -> bool {
+        self.asked && !self.started
+    }
 }
 
 /// A new attempt can wait for main even if the previous one needed a person. Don't
@@ -1315,7 +1324,11 @@ impl Inner {
         // before its CI starts when nothing requires checks, so it waits for them a while.
         let mut head_seen: Option<(String, tokio::time::Instant)> = None;
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
-        let notice = |note: &str| self.pull_notice(id, task_id, opened, note);
+        // Everything it says so answers the ask it took up last (#4022).
+        let notice = |note: &str| {
+            asks.answer();
+            self.pull_notice(id, task_id, opened, note);
+        };
         let mut statuses = PullStatuses {
             pulls,
             share: &share.name,
@@ -1325,13 +1338,11 @@ impl Inner {
             last: None,
         };
         let report_retry =
-            |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration, ci| {
+            |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration, state| {
                 let note = wait.message();
                 if *last_wait != note {
                     let mut progress = pull_request_wait(opened, &note, Waiting::Retry);
-                    if ci {
-                        progress.retry_state = Some(PullRetryState::Automatic);
-                    }
+                    progress.retry_state = Some(state);
                     self.send_progress(id, task_id, progress);
                     *last_wait = note;
                 }
@@ -1439,6 +1450,17 @@ impl Inner {
             if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
                 bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
             }
+            // An ask it still has to act on isn't answered yet, as when GitHub can't be read:
+            // if the step ends first, the boss says it wasn't confirmed.
+            if !retry_requested
+                && !run_ci_requested
+                && ci_retry.asked.is_none()
+                && !retrying_reviews
+                    .as_ref()
+                    .is_some_and(RequestedReview::unanswered)
+            {
+                asks.answer();
+            }
             // A round that waits to try again with checked work an earlier try kept still
             // holds it: only this step has that work (#1588).
             let keeps = round_watch
@@ -1461,7 +1483,7 @@ impl Inner {
                 // A delayed ask mustn't take a newer offer, even on the same head.
                 // Repeated delivery of the same ask only needs another acknowledgement.
                 last_wait.clear();
-                let repeated = number.is_some_and(|n| asks.answered.swap(n, Ordering::SeqCst) == n);
+                let repeated = number.is_some_and(|n| asks.taken.swap(n, Ordering::SeqCst) == n);
                 if number.is_some_and(|n| n != offer) && !repeated {
                     notice(match action {
                         Ask::Retry => "Retry didn't run: the step now offers a different action",
@@ -1843,11 +1865,14 @@ impl Inner {
                         if (retry_requested && retry.already_tried())
                             || (requested.is_some() && retry.done)
                         {
-                            retry_requested = false;
+                            if std::mem::take(&mut retry_requested) {
+                                asks.answer();
+                            }
                             *retry = RetryRound::default();
                         }
                         if let Some(wait) = retry.waiting() {
-                            report_retry(wait, &mut last_wait, &mut poll_after, false);
+                            let state = PullRetryState::Scheduled;
+                            report_retry(wait, &mut last_wait, &mut poll_after, state);
                             continue;
                         }
                         if !retry.done {
@@ -1901,7 +1926,7 @@ impl Inner {
                                     retry.scheduled(),
                                     &mut last_wait,
                                     &mut poll_after,
-                                    false,
+                                    PullRetryState::Scheduled,
                                 );
                                 continue;
                             }
@@ -1988,7 +2013,8 @@ impl Inner {
                     }
                     Ok(ReviewPoll::RefreshHead) => continue,
                     Err(wait) => {
-                        report_retry(&wait, &mut last_wait, &mut poll_after, false);
+                        let state = PullRetryState::Scheduled;
+                        report_retry(&wait, &mut last_wait, &mut poll_after, state);
                         continue;
                     }
                 }
@@ -2215,7 +2241,8 @@ impl Inner {
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         retry_requested = false;
                         if let Some(wait) = retry.waiting() {
-                            report_retry(wait, &mut last_wait, &mut poll_after, true);
+                            let state = PullRetryState::Automatic;
+                            report_retry(wait, &mut last_wait, &mut poll_after, state);
                             continue;
                         }
                         has_round |= retry.requested || retry.ci_repeat > 0;
@@ -2248,6 +2275,9 @@ impl Inner {
                                 &mut statuses,
                             )
                         });
+                        if ci_asked {
+                            asks.answer();
+                        }
                         asks.fixing_ci.store(true, Ordering::SeqCst);
                         let fixed = unless_paused(&mut paused, fixed).await;
                         asks.fixing_ci.store(false, Ordering::SeqCst);
@@ -2321,7 +2351,7 @@ impl Inner {
                                     retry.scheduled(),
                                     &mut last_wait,
                                     &mut poll_after,
-                                    true,
+                                    PullRetryState::Automatic,
                                 );
                                 continue;
                             }
@@ -3726,13 +3756,14 @@ impl Inner {
         if manual && (retrying.is_none() || addressing.is_some()) {
             // A person's ask goes on at once with the work a stopped try kept (#1588).
             retry.restart();
+            let unanswered = retrying.as_ref().is_some_and(RequestedReview::unanswered);
             *retrying = Some(RequestedReview {
                 head: tip.commit.clone(),
                 comments: reviews::review_key(&pending),
                 allow: addressing.unwrap_or_default(),
                 started: false,
+                asked: std::mem::take(retry_requested) || unanswered,
             });
-            *retry_requested = false;
         } else if moved_on {
             retry.restart();
         }
@@ -3761,6 +3792,11 @@ impl Inner {
                 return Ok(ReviewPoll::RefreshHead);
             }
         };
+        if retrying.as_ref().is_some_and(RequestedReview::unanswered)
+            && let Some(asks) = self.pull_asks(id, task_id)
+        {
+            asks.answer();
+        }
         report(
             &format!("{round}: addressing {} review comments", pending.len()),
             None,

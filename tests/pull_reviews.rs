@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -557,6 +557,8 @@ struct FastPulls(
 struct FakeActions {
     status: Mutex<Option<ActionsStatus>>,
     pause_poll: Mutex<Option<Arc<StatusPause>>>,
+    /// GitHub doesn't answer a step's polls.
+    fail_polls: AtomicBool,
     start_wait_ms: AtomicU64,
     check_timeout: OnceLock<Duration>,
 }
@@ -566,6 +568,7 @@ impl Default for FakeActions {
         Self {
             status: Mutex::new(Some(actions_reported(None))),
             pause_poll: Mutex::default(),
+            fail_polls: AtomicBool::new(false),
             start_wait_ms: AtomicU64::new(10 * 60 * 1000),
             check_timeout: OnceLock::new(),
         }
@@ -606,6 +609,9 @@ impl PullRequests for FastPulls {
     }
 
     async fn status(&self, share: &str, number: u64) -> Result<Status> {
+        if self.5.fail_polls.load(Ordering::SeqCst) {
+            bail!("the fake GitHub didn't answer");
+        }
         let current = self.0.status(share, number).await?;
         let pause = self
             .2
@@ -15866,6 +15872,36 @@ fn accepted_asks_report_when_ci_changes_before_the_worker_acts() {
             f.state["state"] = json!("CLOSED");
             f.save();
             run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4022: a poll that fails after the worker took up an accepted Retry doesn't answer it. The
+/// boss keeps it in flight until the worker acts on it or says why it can't.
+#[test]
+fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
+    with_fake_gh(
+        "an_accepted_retry_stays_unanswered_while_github_cant_be_read",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
+            run.says(&used_up_wait(&f)).await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry", "retry").await;
+            f.actions.fail_polls.store(true, Ordering::SeqCst);
+            pause.resume.notify_one();
+            run.says("waiting for GitHub to report the pull request's state")
+                .await;
+            api.refuses("/api/pr/retry", "hasn't answered the previous request yet")
+                .await;
+
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            f.actions.fail_polls.store(false, Ordering::SeqCst);
+            run.says("Retry didn't run: the pull request is no longer open")
+                .await;
+            run.finish().await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
             drop(api);
             f.shutdown().await;
         },

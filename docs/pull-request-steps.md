@@ -1120,7 +1120,8 @@ ship after ok pr @alice:shop
   machine stops it again. After three machine stops on the same fetched base, head or
   review round, it leaves that work to a person, except when a CI fix's last try
   stopped on a check timeout. That spends the current budgeted fix and starts the
-  next one on the same head if any remain. Checks that found a problem and conflict
+  next one on the same head if any remain. A restart keeps that next fix, with its
+  smaller test batches and the checks left to CI. Checks that found a problem and conflict
   markers left in the files still count as failed attempts.
 - <a id="a-review-round-whose-changed-timed-out"></a><a id="the-first-push-follows-the-rounds-rules"></a>**A `changed` timeout on the first push or a review round**
   (#3833, #3365) is a warning, not a machine stop, where the pull request's CI runs the

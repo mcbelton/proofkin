@@ -2296,8 +2296,8 @@ async fn run_connection(
                 Message::PullRetry { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                        && asks.ask(Ask::Retry, offer)
                     {
-                        *asks.action.lock().unwrap() = Some((Ask::Retry, offer));
                         signal.notify_one();
                     }
                 }
@@ -2323,8 +2323,8 @@ async fn run_connection(
                 Message::PullRunCi { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                        && asks.ask(Ask::RunCi, offer)
                     {
-                        *asks.action.lock().unwrap() = Some((Ask::RunCi, offer));
                         signal.notify_one();
                     }
                 }
