@@ -3,7 +3,7 @@
     {
       "id": "PR-CI-MAIN-COMPLETED-PUSH",
       "area": "pull-requests",
-      "claim": "The step waits for the matching P0s to close and each affected workflow's latest completed push run to pass. Newer pushes still running and re-runs of the pull request's jobs don't delay the checked branch update or spend either round budget (#3857).",
+      "claim": "The step waits for the matching P0s to close and, for each workflow whose push run failed, its latest completed push run that wasn't cancelled to pass. Newer pushes still running and re-runs of the pull request's jobs don't delay the checked branch update or spend either round budget (#3857).",
       "tests": [
         "pull_reviews::a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round",
         "pull_reviews::after_both_ci_fixes_the_same_lints_and_inherited_gate_wait_for_the_issues_run",

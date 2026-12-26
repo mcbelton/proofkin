@@ -2117,7 +2117,13 @@ impl Inner {
                     .failed_checks(&share.name, opened.number, &head, &ask.labels)
                     .await;
                 match failed {
-                    Ok(None) => continue, // The head moved during the read.
+                    // The head moved during the read: the next look answers the Retry.
+                    Ok(None) => {
+                        if ci_asked {
+                            ci_retry.asked = Some(head.clone());
+                        }
+                        continue;
+                    }
                     Ok(Some(failed)) if main_wait.is_none() && failed.iter().all(rerun_pending) => {
                         if ci_asked {
                             notice("Retry didn't start a CI fix: no failed check needs a fix now");

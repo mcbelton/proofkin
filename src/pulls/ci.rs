@@ -2610,8 +2610,9 @@ pub(crate) struct MainFailures {
     other: BTreeSet<String>,
     unknown: bool,
     waiting: Vec<FailedCheck>,
-    /// Only the workflows of matching failures, each with its most recent reported break.
-    workflows: BTreeMap<u64, u64>,
+    /// Only the workflows of matching failures, by whether a push started the run that broke,
+    /// each with its most recent reported break.
+    workflows: BTreeMap<(u64, bool), u64>,
     /// While the comparison is inconclusive, main may yet fail the same way.
     pending: Option<Box<MainCi>>,
 }
@@ -2964,12 +2965,14 @@ impl MainFailures {
                 }
             }
         }
-        for (&workflow, &failed) in &self.workflows {
+        for (&(workflow, push), &failed) in &self.workflows {
             let why = match crate::fix_main::completed_push(creds, repo, workflow).await? {
                 Some((run, true)) if run >= failed => continue,
                 Some((run, false)) if run >= failed => {
                     format!("main's latest completed push run {run} didn't pass")
                 }
+                // Its workflow may never run on a push: the issue's closing settles it.
+                _ if !push => continue,
                 _ => format!("no completed push run yet for the workflow of run {failed}"),
             };
             return Ok(Some(self.waiting_on(&why)));

@@ -238,6 +238,7 @@ mod tests {
             id,
             workflow_id: 5,
             workflow: "ux".into(),
+            event: "push".into(),
             branch: "main".into(),
             head_sha: sha.into(),
             status: "completed".into(),

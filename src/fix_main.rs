@@ -667,8 +667,9 @@ pub(crate) async fn flaky_tests(
 pub(crate) struct MainCi {
     /// Issue number to the reported run and its list of failing tests, if any.
     pub(crate) issues: BTreeMap<u64, (u64, Vec<String>)>,
-    /// Run to workflow, including runs named by issues on earlier pushes.
-    pub(crate) workflows: BTreeMap<u64, u64>,
+    /// Run to its workflow and whether a push started it, including runs named by issues on
+    /// earlier pushes.
+    pub(crate) workflows: BTreeMap<u64, (u64, bool)>,
     pub(crate) failed_runs: Vec<u64>,
     pub(crate) pending: bool,
 }
@@ -713,13 +714,14 @@ pub(crate) async fn main_ci(
             .into_iter()
             .flat_map(|(_, list)| failing_tests(list))
             .collect();
-        ci.workflows.insert(run.id, run.workflow_id);
+        ci.workflows
+            .insert(run.id, (run.workflow_id, run.event == "push"));
         ci.issues.insert(issue.number, (run.id, tests));
     }
     for run in gh.push_runs(&repo.slug, &repo.branch, None).await? {
         if run.failed() {
             ci.failed_runs.push(run.id);
-            ci.workflows.insert(run.id, run.workflow_id);
+            ci.workflows.insert(run.id, (run.workflow_id, true));
         }
         ci.pending |= !run.completed();
     }
@@ -740,7 +742,8 @@ pub(crate) async fn open_main_p0s(
         .collect())
 }
 
-/// The newest completed push of this workflow, even on a busy default branch.
+/// The newest completed push of this workflow that wasn't cancelled, even on a busy default
+/// branch, and whether it passed.
 pub(crate) async fn completed_push(
     creds: &crate::github::GithubCredentials,
     repo: &crate::github::Repo,

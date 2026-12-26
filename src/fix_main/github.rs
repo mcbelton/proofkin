@@ -46,6 +46,8 @@ pub(super) struct Run {
     pub(super) id: u64,
     pub(super) workflow_id: u64,
     pub(super) workflow: String,
+    /// What started it, such as `push` or `schedule`.
+    pub(super) event: String,
     pub(super) branch: String,
     pub(super) head_sha: String,
     pub(super) status: String,
@@ -68,6 +70,10 @@ impl Run {
         )
     }
 
+    fn cancelled(&self) -> bool {
+        self.completed() && self.conclusion.as_deref() == Some("cancelled")
+    }
+
     pub(super) fn passed(&self) -> bool {
         self.completed() && self.conclusion.as_deref() == Some("success")
     }
@@ -84,8 +90,7 @@ impl Run {
     /// [`Run::failed`], or, with `cancelled`, cancelled too: its issue says GitHub cancelled a
     /// job of this attempt after it ran past its time limit (#3120).
     pub(super) fn ended_failing(&self, cancelled: bool) -> bool {
-        self.failed()
-            || (cancelled && self.completed() && self.conclusion.as_deref() == Some("cancelled"))
+        self.failed() || (cancelled && self.cancelled())
     }
 
     fn of(v: &Value) -> Option<Run> {
@@ -94,6 +99,7 @@ impl Run {
             id: v["id"].as_u64()?,
             workflow_id: v["workflow_id"].as_u64().unwrap_or_default(),
             workflow: text("name"),
+            event: text("event"),
             branch: text("head_branch"),
             head_sha: text("head_sha"),
             status: text("status"),
@@ -253,7 +259,8 @@ impl Github {
     }
 
     /// The newest run of each workflow on the latest push, or, for a workflow a
-    /// PR waits for, its latest completed push run even on a busy branch.
+    /// PR waits for, its latest completed push run even on a busy branch, where newer pushes
+    /// can cancel the runs before them: a cancelled run doesn't count.
     pub(super) async fn push_runs(
         &self,
         repo: &str,
@@ -266,7 +273,7 @@ impl Github {
         );
         let path = match waiting_for {
             Some(id) => format!(
-                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page=1"
+                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page=20"
             ),
             None => format!("repos/{repo}/actions/runs?{filter}&per_page=100"),
         };
@@ -280,7 +287,7 @@ impl Github {
             .collect::<Result<Vec<_>>>()?;
         runs.sort_by_key(|run| std::cmp::Reverse(run.id));
         if let Some(id) = waiting_for {
-            runs.retain(|run| run.workflow_id == id && run.completed());
+            runs.retain(|run| run.workflow_id == id && run.completed() && !run.cancelled());
             runs.truncate(1);
         } else if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
             let mut workflows = std::collections::BTreeSet::new();

@@ -846,7 +846,9 @@ ship after ok pr @alice:shop
   the wait ends. That is once the `P0` issues it came from are closed and the latest
   completed push run of each workflow that failed on main passed. A newer push's run still
   in progress doesn't hold it, so main taking more merges doesn't keep the step waiting; a
-  latest completed run that still fails does. The step then updates the branch with main
+  latest completed run that still fails does. Cancelled runs don't count. For a break in a
+  run that no push started, such as a nightly, closing the issue is enough, unless a newer
+  push run of that workflow failed. The step then updates the branch with main
   at once: it checks and pushes just the merge of the newer main as below, with no model
   run, then waits for CI on that head. The card and a comment say so. Neither the wait nor
   the update uses a round, even if the step has already spent both CI fixes or all its

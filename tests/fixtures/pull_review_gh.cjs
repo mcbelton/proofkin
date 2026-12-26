@@ -730,11 +730,11 @@ if (completedPush) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   const workflow = Number(completedPush.split("/")[5]);
   assert.equal(completedPush,
-    `repos/acme/app/actions/workflows/${workflow}/runs?branch=main&event=push&status=completed&per_page=1`);
+    `repos/acme/app/actions/workflows/${workflow}/runs?branch=main&event=push&status=completed&per_page=20`);
   const runs = (state.runs ?? []).filter((r) => r.workflow_id === workflow && r.event === "push"
     && r.head_branch === "main" && r.status === "completed").sort((a, b) => b.id - a.id);
   record({ op: "CompletedPush", variables: { workflow, run: runs[0]?.id } });
-  console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs.slice(0, 1) }));
+  console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs.slice(0, 20) }));
   process.exit(0);
 }
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";

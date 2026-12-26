@@ -11099,6 +11099,86 @@ fn rerun_failures_wait_for_each_main_workflows_latest_completed_push_to_pass() {
     );
 }
 
+/// With `cancel-in-progress`, a busy main's newest completed push run is often cancelled.
+#[test]
+fn a_cancelled_run_on_main_does_not_decide_whether_its_fix_is_in() {
+    with_fake_gh(
+        "a_cancelled_run_on_main_does_not_decide_whether_its_fix_is_in",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_named("test");
+            f.state["p0"] = json!([main_test_issue("agents::shared")]);
+            f.state["runs"] = json!([main_push(123, 1, &f.reviewer.initial, Some("failure"))]);
+            f.state["jobLog"] = json!("TEST FAILED agents::shared");
+            let run = f.start();
+            let (seen, _) = f
+                .says_after(0, "waiting for main's fix: #3604 is open")
+                .await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["runs"].as_array_mut().unwrap().extend([
+                main_push(124, 1, &main, Some("failure")),
+                main_push(125, 1, &main, Some("cancelled")),
+            ]);
+            f.save();
+            f.says_after(seen, "push run 124 didn't pass").await;
+            assert_eq!(f.head(), f.signed);
+            f.state["runs"].as_array_mut().unwrap().extend([
+                main_push(126, 1, &main, Some("success")),
+                main_push(127, 1, &main, Some("cancelled")),
+            ]);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_ne!(f.head(), f.signed);
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A nightly's workflow may have no `push` trigger, or have lost it after a push run failed.
+#[test]
+fn a_nightly_break_on_main_needs_no_push_run_once_its_issue_closes() {
+    with_fake_gh(
+        "a_nightly_break_on_main_needs_no_push_run_once_its_issue_closes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_named("test");
+            f.state["p0"] = json!([main_test_issue("agents::shared")]);
+            let mut nightly = main_push(123, 1, &f.reviewer.initial, Some("failure"));
+            nightly["event"] = json!("schedule");
+            f.state["runs"] = json!([
+                main_push(122, 1, &f.reviewer.initial, Some("failure")),
+                nightly
+            ]);
+            f.state["jobLog"] = json!("TEST FAILED agents::shared");
+            let run = f.start();
+            let (seen, _) = f
+                .says_after(0, "waiting for main's fix: #3604 is open")
+                .await;
+            f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            f.says_after(seen, "main's fix is in: updating the branch")
+                .await;
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_ne!(f.head(), f.signed);
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_green_rerun_cannot_make_the_old_merge_ready_during_a_main_wait() {
     with_fake_gh(
@@ -16568,6 +16648,44 @@ fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
                 .await;
             run.finish().await;
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4022: a head that moves while the step reads its failed checks doesn't drop the Retry it
+/// took up: the next look says why no CI fix started.
+#[test]
+fn an_accepted_retry_says_when_the_head_moved_while_its_checks_were_read() {
+    with_fake_gh(
+        "an_accepted_retry_says_when_the_head_moved_while_its_checks_were_read",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
+            run.says(&used_up_wait(&f)).await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry").await;
+            // The boss's message takes a moment to reach the worker, which doesn't report it.
+            sleep(Duration::from_secs(1)).await;
+            // Polls still give the old head, but the failed checks are of another.
+            f.state["checkCommitOverride"] = json!(f.reviewer.initial);
+            f.save();
+            let before = f.calls("PullRequestFailedChecks").len();
+            pause.resume.notify_one();
+            wait_for("looks that take up the Retry", || {
+                f.calls("PullRequestFailedChecks").len() >= before + 3
+            })
+            .await;
+            api.refuses("/api/pr/retry", "hasn't answered the previous request yet")
+                .await;
+            f.merge_main_as_contributor();
+            f.state["checkCommitOverride"] = Value::Null;
+            f.save();
+            run.says("Retry didn't start a CI fix: the pull request's head changed")
+                .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            run.finish().await;
             drop(api);
             f.shutdown().await;
         },
