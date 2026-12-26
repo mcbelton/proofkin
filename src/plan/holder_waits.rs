@@ -242,18 +242,14 @@ impl From<Duration> for Patience {
 }
 
 impl Patience {
-    /// How long the member has been away and since when (Unix seconds), once a step gave up on
-    /// it: since it was seen to leave, or for as long as the step waited, as for one that didn't
-    /// go offline to install an upgrade.
-    pub(super) fn away_for(&self) -> (Duration, u64) {
-        let now = unix_now();
-        let (limit, since) = match &self.absence {
-            Some(absence) => (STAYS_AWAY, absence.since),
-            None => (self.grace, None),
-        };
-        let waited = now.saturating_sub(limit.as_secs());
-        let since = since.map_or(waited, |since| since.min(waited));
-        (Duration::from_secs(now.saturating_sub(since)), since)
+    /// How long the member has been away and since when (Unix seconds), once a step that waited
+    /// since `waited` gave up on it: since it was seen to leave, or since the step began to wait,
+    /// as for one that didn't go offline to install an upgrade.
+    pub(super) fn away_for(&self, waited: u64) -> (Duration, u64) {
+        let left = self.absence.as_ref().and_then(|absence| absence.since);
+        let since = left.unwrap_or(waited);
+        let away = unix_now().saturating_sub(since);
+        (Duration::from_secs(away), since)
     }
 }
 
@@ -381,9 +377,9 @@ pub(super) enum Look {
     /// It waits, its card saying this.
     Wait(String),
     /// The member wasn't back in time (see [`Patience`]), or was removed from the allowlist
-    /// while the step waited for it: the step fails, or goes on as its placement says (see
-    /// [`fails`]).
-    GaveUp,
+    /// while the step waited for it, since when (Unix seconds): the step fails, or goes on as
+    /// its placement says (see [`fails`]).
+    GaveUp { since: u64 },
 }
 
 /// A step's wait for the member that holds its branch, since when (Unix seconds): its timer
@@ -399,10 +395,9 @@ impl Wait {
     fn over(&self, patience: &Patience) -> bool {
         self.timer.is_finished()
             && patience.absence.as_ref().is_none_or(|absence| {
-                let since = absence
-                    .since
-                    .map_or(self.since, |left| left.min(self.since));
-                unix_now() >= gives_up_at(since, &absence.usual, &chrono::Local)
+                // It may have come back and left again between two looks: its last absence counts.
+                let left = absence.since.unwrap_or(self.since);
+                unix_now() >= gives_up_at(left, &absence.usual, &chrono::Local)
             })
     }
 }
@@ -469,11 +464,9 @@ impl HolderWaits {
             Presence::Upgrading => placed.is_none_or(|peer| peer == holder.peer),
         });
         let Some((holder, presence)) = waits else {
-            let waited = self.waits.remove(id).is_some();
-            return if waited && gone {
-                Look::GaveUp
-            } else {
-                Look::Go
+            return match self.waits.remove(id) {
+                Some(wait) if gone => Look::GaveUp { since: wait.since },
+                _ => Look::Go,
             };
         };
         if self.waits.get(id).is_none_or(|wait| wait.holder != holder) {
@@ -484,9 +477,11 @@ impl HolderWaits {
             };
             self.waits.insert(id.to_owned(), wait);
         }
-        if self.waits[id].over(&patience) {
+        let wait = &self.waits[id];
+        if wait.over(&patience) {
+            let since = wait.since;
             self.waits.remove(id);
-            return Look::GaveUp;
+            return Look::GaveUp { since };
         }
         Look::Wait(holder.waiting(presence))
     }
@@ -585,6 +580,10 @@ mod tests {
         }
     }
 
+    fn gave_up(look: Look) -> bool {
+        matches!(look, Look::GaveUp { .. })
+    }
+
     /// Issue #2111: a pull request step's branch is held by the member that committed the work
     /// it opens, when only that member can take the step where it goes: a member of its squad
     /// (or #any), or the peer it is pinned to. Work that isn't committed or done holds none.
@@ -644,14 +643,13 @@ mod tests {
             "a grace of its own"
         );
         tokio::time::sleep(grace / 2).await;
-        assert_eq!(waits.look("ship", away(), None, grace), Look::GaveUp);
+        assert!(gave_up(waits.look("ship", away(), None, grace)));
         let gone = || Some((w1(), Presence::Gone));
         assert_eq!(waits.look("ship", gone(), None, grace), Look::Go);
         assert_eq!(waits.look("ship", None, None, grace), Look::Go);
         assert_eq!(waits.look("ship", away(), None, grace), card);
-        assert_eq!(
-            waits.look("ship", gone(), None, grace),
-            Look::GaveUp,
+        assert!(
+            gave_up(waits.look("ship", gone(), None, grace)),
             "removed while it waited"
         );
         assert_eq!(waits.look("ship", gone(), None, grace), Look::Go);
@@ -681,10 +679,43 @@ mod tests {
             "its grace over, not its limit"
         );
         // As after this machine slept: no more awake time went by.
-        assert_eq!(look(2), Look::GaveUp);
-        let (time, since) = away(3).away_for();
+        assert!(gave_up(look(2)));
+        let (time, since) = away(3).away_for(unix_now());
         assert!(time >= Duration::from_secs(3 * hour), "{time:?}");
         assert!(since <= unix_now() - 3 * hour);
+    }
+
+    /// Issue #4013: a member that came back and left again between two looks at a step waiting
+    /// for it is away since it last left: its step doesn't give up by when it began to wait. One
+    /// not seen to leave, as while it installs an upgrade, counts, and is said to be, away since
+    /// the step began to wait, however late the boss gives up on it.
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_resumes_step_counts_its_branchs_members_last_absence_or_its_own_wait() {
+        let hour = 60 * 60;
+        let grace = Duration::from_secs(60);
+        let away = |since: Option<u64>| Patience {
+            grace,
+            absence: Some(Absence {
+                since,
+                usual: Vec::new(),
+            }),
+        };
+        let holder = || Some((w1(), Presence::Upgrading));
+        let mut waits = HolderWaits::default();
+        let first = waits.look("ship", holder(), None, away(None));
+        assert!(matches!(first, Look::Wait(_)));
+        tokio::time::sleep(grace + Duration::from_secs(1)).await;
+        // As after this machine slept past the limit.
+        let began = unix_now() - 5 * hour;
+        waits.waits.get_mut("ship").unwrap().since = began;
+        let left_again = away(Some(unix_now() - 2 * 60));
+        let look = waits.look("ship", holder(), None, left_again);
+        assert!(matches!(look, Look::Wait(_)), "{look:?}");
+        let look = waits.look("ship", holder(), None, away(None));
+        assert_eq!(look, Look::GaveUp { since: began });
+        let (time, since) = away(None).away_for(began);
+        assert_eq!(since, began);
+        assert!(time >= Duration::from_secs(5 * hour), "{time:?}");
     }
 
     /// Issue #4013: an automatic resume gives up on a member by when it is usually away, not by
@@ -755,7 +786,7 @@ mod tests {
         // Restarting, it isn't connected: the same wait goes on.
         assert_eq!(waits.look("ship", upgrading(), None, grace), card);
         tokio::time::sleep(grace / 2 + Duration::from_secs(1)).await;
-        assert_eq!(waits.look("ship", upgrading(), None, grace), Look::GaveUp);
+        assert!(gave_up(waits.look("ship", upgrading(), None, grace)));
         let away = Some((w1(), Presence::Away));
         assert_eq!(waits.look("ship", away, Some("w2"), grace), Look::Go);
     }

@@ -1266,6 +1266,9 @@ fn preflight_when(
         // Whether a scheduled step only waits for an offline peer. What the allowlist says of
         // that peer still counts below; its folders and offers aren't known until it connects.
         let mut waits = false;
+        // The offline member a resumed step waits for, as no member that can take it is online:
+        // accepted below, if it may have the step.
+        let mut waited: Option<Holder> = None;
         let candidates: Vec<&PeerInfo> = match &step.target {
             Target::Workiq => continue,
             Target::Peer(name) if name == "me" => {
@@ -1338,7 +1341,7 @@ fn preflight_when(
                         // It can be started by an online step even when it has no connection yet.
                         report(Some(step), false, format!("{name} is not connected"));
                     } else if let Some(holder) = away_holder(own) {
-                        holder_notes.push(waits_for_holder(own, &holder));
+                        waited = Some(holder);
                     } else if super::away::follows_squad(step)
                         && recipients.trust.get_by_name(name).is_some()
                     {
@@ -1357,7 +1360,7 @@ fn preflight_when(
                     } else {
                         report(Some(step), true, format!("{name} is not connected"));
                     }
-                    if !waits {
+                    if !waits && waited.is_none() {
                         continue;
                     }
                 }
@@ -1394,8 +1397,7 @@ fn preflight_when(
                             );
                             waits = true;
                         } else if let Some(holder) = away_holder(own) {
-                            holder_notes.push(waits_for_holder(own, &holder));
-                            waits = true;
+                            waited = Some(holder);
                         } else {
                             report(Some(step), true, message);
                             continue;
@@ -1409,39 +1411,47 @@ fn preflight_when(
             || ancestors(plan, &step.id)
                 .iter()
                 .any(|a| workiq_steps.contains(a));
-        if step.m365.is_some() || via_workiq {
-            let receivers = goes_to(step);
-            let labels = if step.workiq.is_empty() {
-                seeded
+        let holds_m365 = step.m365.is_some() || via_workiq;
+        let labels = if !holds_m365 {
+            Vec::new()
+        } else if step.workiq.is_empty() {
+            seeded
+                .steps
+                .iter()
+                .find(|s| s.id == step.id)
+                .and_then(|s| s.m365.clone())
+                .unwrap_or_default()
+        } else {
+            // Its own results can't be outside its receiver's grant: only what it
+            // gets from the steps before it counts.
+            let mut labels = step.m365.clone().unwrap_or_default();
+            for before in ancestors(plan, &step.id) {
+                if let Some(found) = seeded
                     .steps
                     .iter()
-                    .find(|s| s.id == step.id)
-                    .and_then(|s| s.m365.clone())
-                    .unwrap_or_default()
-            } else {
-                // Its own results can't be outside its receiver's grant: only what it
-                // gets from the steps before it counts.
-                let mut labels = step.m365.clone().unwrap_or_default();
-                for before in ancestors(plan, &step.id) {
-                    if let Some(found) = seeded
-                        .steps
-                        .iter()
-                        .find(|s| s.id == before)
-                        .and_then(|s| s.m365.as_ref())
-                    {
-                        labels = union_labels(&labels, found);
-                    }
+                    .find(|s| s.id == before)
+                    .and_then(|s| s.m365.as_ref())
+                {
+                    labels = union_labels(&labels, found);
                 }
-                labels
-            };
+            }
+            labels
+        };
+        // Why a member may not have the Microsoft 365 content the step holds.
+        let m365_refusal = |name: &str, id: &EndpointId| {
+            if via_workiq {
+                recipients.m365_refusal_for_labels(step, &labels, name, id)
+            } else if holds_m365 {
+                recipients.m365_refusal(step, name, id)
+            } else {
+                None
+            }
+        };
+        if holds_m365 {
+            let receivers = goes_to(step);
             let mut warned = false;
             for (name, id) in receivers {
-                let refused = if via_workiq {
-                    recipients.m365_refusal_for_labels(step, &labels, &name, &id)
-                } else {
-                    recipients.m365_refusal(step, &name, &id)
-                };
-                if let Some(refused) = refused {
+                if let Some(refused) = m365_refusal(&name, &id) {
                     m365_refused.push((step.id.clone(), name.clone(), id, refused));
                 }
                 let own_worker = matches!(recipients.audience_of(&id), Some(Audience::Local));
@@ -1472,7 +1482,7 @@ fn preflight_when(
         let kept_own = super::own_peer::kept(plan, step);
         let carries = super::managed::Carries {
             own: kept_own,
-            m365: step.m365.is_some() || via_workiq || kept_own,
+            m365: holds_m365 || kept_own,
             work: super::managed::work_before(plan, step, peers, recipients),
         };
         if matches!(step.target, Target::Peer(_)) {
@@ -1507,9 +1517,34 @@ fn preflight_when(
         let allowed_holder = || {
             away_holder(own).filter(|holder| {
                 let peer = recipients.trust.get_by_name(&holder.peer);
-                peer.is_some_and(|peer| refused_offline(&peer.name, &peer.id).is_none())
+                peer.is_some_and(|peer| {
+                    refused_offline(&peer.name, &peer.id).is_none()
+                        && m365_refusal(&peer.name, &peer.id).is_none()
+                })
             })
         };
+        // The step waits for `holder`, the only member it goes to: what the others may not
+        // receive doesn't stop it. One that makes the branch again is checked when it is sent.
+        let mut wait_for = |holder: &Holder| {
+            m365_refused.retain(|(refused, ..)| refused != &step.id);
+            holder_notes.push(waits_for_holder(own, holder));
+        };
+        if let Some(holder) = &waited {
+            if allowed_holder().is_some() {
+                wait_for(holder);
+            } else if let Some(peer) = recipients.trust.get_by_name(&holder.peer) {
+                if let Some(why) = refused_offline(&peer.name, &peer.id) {
+                    report(Some(step), true, why);
+                }
+                // The members of a squad had theirs above.
+                if matches!(step.target, Target::Peer(_))
+                    && let Some(refused) = m365_refusal(&peer.name, &peer.id)
+                {
+                    m365_refused.push((step.id.clone(), peer.name.clone(), peer.id, refused));
+                }
+            }
+            continue;
+        }
         if waits {
             // Refused only when no peer it waits for may have it.
             let receivers = goes_to(step);
@@ -1549,7 +1584,7 @@ fn preflight_when(
                 continue;
             }
             if let Some(holder) = allowed_holder() {
-                holder_notes.push(waits_for_holder(own, &holder));
+                wait_for(&holder);
                 continue;
             }
             let reasons = reasons.join("; ");
@@ -1579,7 +1614,7 @@ fn preflight_when(
                 .collect();
             if !kept.is_empty() && kept.len() == able.len() {
                 if let Some(holder) = allowed_holder() {
-                    holder_notes.push(waits_for_holder(own, &holder));
+                    wait_for(&holder);
                     continue;
                 }
                 let is = match kept_own {
@@ -3199,6 +3234,8 @@ ship after build pr #any:app",
         squads.set("pair", vec!["w2".into(), "w3".into()]).unwrap();
         squads.set("qa", vec!["w4".into()]).unwrap();
         squads.set("solo", vec!["w1".into()]).unwrap();
+        let asleep = vec!["w1".into(), "w5".into()];
+        squads.set("asleep", asleep).unwrap();
         let hr = with_mark("Pay bands", &["HR".into()]);
         kb.write("hr", &hr, "").unwrap();
         let mut peers = checked_peers(&["w2", "w3", "w4"]);
@@ -3297,6 +3334,97 @@ ship after build pr #any:app",
                 found[0].starts_with("E ship: no online member of #devboxes that can run it"),
                 "{found:?}"
             );
+        }
+    }
+
+    /// Issue #4013: a resumed pull request step pinned to the offline member holding its branch,
+    /// or on a squad with no member online, waits for that member only if it may have the step
+    /// once it is back. Another offline member that may (w5) doesn't make up for it.
+    #[test]
+    fn a_resumed_pull_request_step_is_refused_if_its_branchs_member_may_not_have_it() {
+        let made = reviewed_on_w1(true);
+        let ship = |target: &str, own: bool, management: Management| -> Vec<String> {
+            let text = format!(
+                "look @w1 pin=own Look at it\n\
+                 review after look @w1:app pin=strict Review it\n\
+                 ship after review pr {target}:app"
+            );
+            let when = When::Resumed { finished: &made };
+            checked_for_w1(&text, None, when, |trust, id| {
+                trust.peers[0].own = own;
+                told_machine(trust, id, management);
+                let mut w5 = trust.peers[0].clone();
+                w5.name = "w5".into();
+                w5.id = iroh::SecretKey::generate().public();
+                w5.own = true;
+                let id = w5.id;
+                trust.allow(w5);
+                told_machine(trust, &id, Management::Managed);
+            })
+            .into_iter()
+            .filter(|problem| problem[2..].starts_with("ship: "))
+            .collect()
+        };
+        for target in ["@w1", "#asleep"] {
+            assert_eq!(
+                ship(target, true, Management::Managed),
+                ["W ship: waiting for w1 to reconnect: it holds the branch from step review"],
+                "{target}"
+            );
+            for (own, management) in [(false, Management::Managed), (true, Management::Personal)] {
+                let found = ship(target, own, management);
+                assert_eq!(found.len(), 1, "{target}: {found:?}");
+                assert!(
+                    found[0].starts_with("E ship: w1 is "),
+                    "{target}: {found:?}"
+                );
+            }
+        }
+    }
+
+    /// Issue #4013: while a resumed pull request step waits for the member holding its branch,
+    /// only that member's grant counts for the Microsoft 365 content it gets from the step
+    /// before: the resume is refused if that member has none for it, not if only members that
+    /// can't make the branch have none.
+    #[test]
+    fn a_resumed_pull_request_step_waits_by_the_grant_of_its_branchs_member_alone() {
+        let made = reviewed_on_w1(true);
+        let ship = |target: &str, label: &str| -> Vec<String> {
+            let text = format!(
+                "review @w1:app pin=strict context=hr Review it\n\
+                 ship after review pr {target}:app"
+            );
+            let when = When::Resumed { finished: &made };
+            checked_for_w1(&text, None, when, |trust, id| {
+                let mut w5 = trust.peers[0].clone();
+                w5.name = "w5".into();
+                w5.id = iroh::SecretKey::generate().public();
+                trust.allow(w5);
+                let w1 = trust.peers.iter_mut().find(|peer| peer.id == *id).unwrap();
+                w1.m365 = Some(crate::trust::M365Grant {
+                    labels: vec![label.to_owned()],
+                    tools: false,
+                });
+                told_machine(trust, id, Management::Managed);
+            })
+            .into_iter()
+            .filter(|problem| problem.contains("ship: ") || problem.contains("may not receive"))
+            .collect()
+        };
+        for target in ["#devboxes", "#asleep", "@w1"] {
+            assert_eq!(
+                ship(target, "HR"),
+                ["W ship: waiting for w1 to reconnect: it holds the branch from step review"],
+                "{target}"
+            );
+            let found = ship(target, "General");
+            assert!(
+                found
+                    .iter()
+                    .any(|problem| problem.starts_with("E ") && problem.contains("may not receive")),
+                "{target}: {found:?}"
+            );
+            assert!(!found.iter().any(|p| p.starts_with("W ")), "{found:?}");
         }
     }
 

@@ -249,15 +249,9 @@ impl Automatic {
         let mut first = None;
         let mut avoid = BTreeMap::new();
         let ended: Vec<_> = ended.into_iter().collect();
-        let stayed_away = ended.iter().find_map(|(step, state)| match state {
-            StepState::Failed {
-                peer: None,
-                error,
-                machine_stop: None,
-                ..
-            } if step.pr && plan::gave_up_on_holder(error) => Some(error),
-            _ => None,
-        });
+        let stayed_away = ended
+            .iter()
+            .find_map(|(step, state)| Self::stayed_away(step, state));
         if earlier.is_some()
             && let Some(reason) = stayed_away
         {
@@ -318,6 +312,20 @@ impl Automatic {
             escalated: BTreeMap::new(),
         };
         Ok(Some((automatic, reason)))
+    }
+
+    /// Why pull request step `step`, now `state`, gave up on the member holding its branch, if
+    /// it did (#4013).
+    fn stayed_away<'a>(step: &Step, state: &'a StepState) -> Option<&'a str> {
+        match state {
+            StepState::Failed {
+                peer: None,
+                error,
+                machine_stop: None,
+                ..
+            } if step.pr && plan::gave_up_on_holder(error) => Some(error),
+            _ => None,
+        }
     }
 
     /// What the automatic resume of stopped run `run` asks: each step its timeout cancelled
@@ -2205,6 +2213,8 @@ pub struct ReadyResume {
     pub work: Option<Arc<dyn WorkContext>>,
     pub notices: Option<Arc<Notifier>>,
     pub(crate) automatic: Option<Automatic>,
+    /// What launches it, if the boss resumes the run by itself: told of its steps as it runs.
+    pub(crate) retrier: Option<automatic::Retrier>,
     /// What its owner pauses of it as it runs (see [`plan::Paused`]): it starts with the holds
     /// it carries over (`carried`).
     pub pauses: plan::RunPauses,
@@ -2303,6 +2313,7 @@ pub(crate) fn ready_with(
         work,
         notices,
         automatic,
+        retrier: None,
         pauses: plan::RunPauses::new(carried.paused.clone()),
         carried,
     })
@@ -2435,6 +2446,12 @@ impl ReadyResume {
                 && !ended_before.contains(step)
             {
                 t.update(step, state);
+            }
+            if let (Some(retrier), Some(automatic)) = (&self.retrier, &self.automatic)
+                && let Some(step) = resumed.plan.steps.iter().find(|s| s.id == step)
+            {
+                let text = &resumed.earlier.plan_text;
+                retrier.step_changed(text, &run_id, step, state, automatic);
             }
             on_update(step, state);
         })

@@ -86,7 +86,8 @@ If the step itself stopped on that member, an automatic resume, which keeps a sq
 the member it stopped on, still sends it back there: no other member has the branch.
 
 The resume is still refused if that member is no longer on the allowlist, or no longer in the
-step's squad.
+step's squad. It is refused too if the step would wait for that member and that member may not
+have the step's work or its Microsoft 365 labels, even though another member may.
 
 ## How long an automatic resume waits
 
@@ -103,8 +104,10 @@ A usual absence at another time of day doesn't count, however long. A member usu
 23:00–07:00 that leaves at 21:00 is waited for until 07:30; one that crashes at 10:00, until
 12:00.
 
-The time counts from when the boss saw the member leave, not from the resume, and by the clock:
-time the boss's machine slept counts too, so the step may be given up on soon after it wakes.
+The time counts from when the boss last saw the member leave, not from the resume, and by the
+clock: time the boss's machine slept counts too, so the step may be given up on soon after it
+wakes. If the boss didn't see it leave, as when it is still connected and installing an upgrade,
+the time counts from when the step began to wait.
 The step waits at least 15 minutes of the boss's awake time, though: the member may be about to
 connect when the boss itself was down. Until then the run goes
 on: no other automatic resume is used up, you aren't alerted, and Tasks lists the step under
@@ -112,8 +115,9 @@ on: no other automatic resume is used up, you aren't alerted, and Tasks lists th
 up to an hour either: the new run starts, and the step waits there. That is also so for a resume
 the boss picks up over an hour late, as when it was down.
 
-Past that limit the run is yours. The step fails, and the feed says `run <id> needs the
-owner:` with the same reason, which names the member and since when it has been away:
+Past that limit the run is yours. The step fails, and the feed says so at once, while the run's
+other steps go on: `run <id> needs the owner:` with the same reason, which names the member and
+since when it has been away:
 
 > belton-devbox2 has been offline for 2 h 5 min (since 01:35): it holds the branch from step
 > review; resume once belton-devbox2 is back

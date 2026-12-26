@@ -2448,16 +2448,17 @@ pub(crate) async fn run_plan_reporting(
                         };
                         let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
                         let look = holder_waits.look(&step.id, holder, placed, patience.clone());
-                        let gave_up = match look {
-                            Look::Go => false,
+                        let waited = match look {
+                            Look::Go => None,
                             Look::Wait(text) => {
                                 line.look(step, squads, &agent.peers(), None);
                                 let hint = held.and_then(|(holder, at)| holder.hint(at));
                                 wait_for_holder(&step.id, &mut states, text, hint, &mut on_update);
                                 continue;
                             }
-                            Look::GaveUp => true,
+                            Look::GaveUp { since } => Some(since),
                         };
+                        let gave_up = waited.is_some();
                         // Its branch's member didn't come back in time, or is no longer on the
                         // allowlist, and no member can take it: it fails, on a squad saying how
                         // a resume ships it from the kept work on another member (#2176), and in
@@ -2472,8 +2473,8 @@ pub(crate) async fn run_plan_reporting(
                                 Err(error) => StepState::from_error(None, error),
                                 Ok(_) => StepState::failed(None, String::new()),
                             };
-                            let stayed_away = automatic && gave_up && !gone;
-                            if (squad || stayed_away)
+                            let stayed_away = waited.filter(|_| automatic && !gone);
+                            if (squad || stayed_away.is_some())
                                 && let Some((held, presence)) = &held
                                 && let StepState::Failed {
                                     error,
@@ -2506,10 +2507,10 @@ pub(crate) async fn run_plan_reporting(
                                 } else {
                                     Elsewhere::CantMake
                                 };
-                                *error = if stayed_away {
+                                *error = if let Some(since) = stayed_away {
                                     // It is its owner's now, not another automatic resume's.
                                     *machine_stop = None;
-                                    let away = patience.away_for();
+                                    let away = patience.away_for(since);
                                     held.stayed_away(&step.id, *presence, elsewhere, away)
                                 } else {
                                     held.stopped(&step.id, *presence, elsewhere)

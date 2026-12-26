@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "PR-BRANCH-HOLDER-ALERT-4013",
+      "area": "plans",
+      "claim": "In a run the boss resumed by itself, the owner is alerted as soon as a pull request step gives up on the offline member holding its branch, while the run's other steps go on, and isn't alerted again once the run ends (issue #4013).",
+      "tests": [
+        "upgrade::an_automatic_resume_alerts_the_owner_as_it_gives_up_on_its_branchs_member_while_other_steps_run"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-ELIGIBLE-4013",
+      "area": "plans",
+      "claim": "A resume that would wait for the offline member holding a pull request step's branch is checked against that member alone: it is refused if that member may not have the step's work or its Microsoft 365 labels, though another member may, and isn't refused for the labels another member may not receive (issue #4013).",
+      "tests": [
+        "lib::plan::checking::a_resumed_pull_request_step_is_refused_if_its_branchs_member_may_not_have_it",
+        "lib::plan::checking::a_resumed_pull_request_step_waits_by_the_grant_of_its_branchs_member_alone"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-LAST-ABSENCE-4013",
+      "area": "plans",
+      "claim": "How long the member holding a pull request step's branch has been away counts from when the boss last saw it leave, also if it was back in between, and from when the step began to wait if it didn't leave. The step's error says that time (issue #4013).",
+      "tests": [
+        "lib::plan::holder_waits::an_automatic_resumes_step_counts_its_branchs_members_last_absence_or_its_own_wait"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-RUN-HINT-4013",
+      "area": "plans",
+      "claim": "While a step waits for the offline member holding its branch, the run's card says what its owner can do meanwhile, also with its Steps closed (issue #4013).",
+      "tests": [
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when"
+      ]
+    }
+  ]
+}

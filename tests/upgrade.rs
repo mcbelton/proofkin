@@ -3153,17 +3153,21 @@ async fn resumed_by_itself(
     alerts: Arc<Mutex<Vec<String>>>,
 ) -> proofkin::resume::ReadyResume {
     let run = run.clone();
-    launched_by_itself(boss, profile, alerts, move |retrier| retrier.saved(&run)).await
+    let hears = move |retrier: &proofkin::resume::automatic::Retrier| retrier.saved(&run);
+    launched_by_itself(boss, profile, alerts, hears).await.1
 }
 
 /// The resume the boss launches by itself of the run it hears of as `hears` says, as in
-/// [`resumed_by_itself`].
+/// [`resumed_by_itself`], after what launched it.
 async fn launched_by_itself(
     boss: &Agent,
     profile: &Profile,
     alerts: Arc<Mutex<Vec<String>>>,
     hears: impl FnOnce(&proofkin::resume::automatic::Retrier) + Send + 'static,
-) -> proofkin::resume::ReadyResume {
+) -> (
+    proofkin::resume::automatic::Retrier,
+    proofkin::resume::ReadyResume,
+) {
     let (launch, mut launched) = tokio::sync::mpsc::unbounded_channel();
     let retrier = proofkin::resume::automatic::Retrier::new(
         boss.clone(),
@@ -3178,6 +3182,7 @@ async fn launched_by_itself(
             move |why| alerts.lock().unwrap().push(why)
         },
     );
+    let launcher = retrier.clone();
     let ready = tokio::task::spawn_blocking(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -3185,7 +3190,7 @@ async fn launched_by_itself(
             .build()
             .unwrap()
             .block_on(async {
-                hears(&retrier);
+                hears(&launcher);
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_secs(5 * 60)).await;
                 tokio::time::timeout(Duration::from_secs(3), launched.recv()).await
@@ -3194,7 +3199,7 @@ async fn launched_by_itself(
     .await
     .unwrap();
     match ready {
-        Ok(Some(ready)) => ready,
+        Ok(Some(ready)) => (retrier, ready),
         _ => panic!("the run wasn't resumed: {:?}", alerts.lock().unwrap()),
     }
 }
@@ -3401,6 +3406,8 @@ struct AwayRun {
     key: SecretKey,
     /// Since when the boss saw worker away (Unix seconds).
     since: u64,
+    /// What launched the resumed run.
+    retrier: proofkin::resume::automatic::Retrier,
     run: tokio::task::JoinHandle<proofkin::runs::RunRecord>,
     /// What ship's card said each time it waited.
     cards: tokio::sync::mpsc::UnboundedReceiver<proofkin::protocol::Progress>,
@@ -3505,20 +3512,26 @@ impl AwayRun {
             record.finished_unix = now - ago;
             *record = record.clone().sign(REVIEWED, &key);
         }
-        let states = std::collections::BTreeMap::from([
+        let mut states = std::collections::BTreeMap::from([
             ("review".to_owned(), review),
             ("ship".to_owned(), stopped),
         ]);
+        for step in Plan::parse(text).unwrap().steps {
+            states.entry(step.id).or_insert(StepState::Skipped {
+                reason: "the run stopped".into(),
+            });
+        }
         let mut first = saved_run_of(&boss, &profile, text, &states);
         let alerts = Arc::new(Mutex::new(Vec::new()));
-        let ready = if let Stopped::Before(ago) = how {
+        let (retrier, ready) = if let Stopped::Before(ago) = how {
             first.finished_unix = now - ago;
             first.save(&profile.runs_dir()).unwrap();
             let ticket = profile.runs_dir().join(&first.id);
             fs::write(ticket.join("auto-resume.pending"), "").unwrap();
             launched_by_itself(&boss, &profile, alerts.clone(), |boss| boss.restore()).await
         } else {
-            resumed_by_itself(&boss, &profile, &first, alerts.clone()).await
+            let hears = move |boss: &proofkin::resume::automatic::Retrier| boss.saved(&first);
+            launched_by_itself(&boss, &profile, alerts.clone(), hears).await
         };
         let (seen, cards) = tokio::sync::mpsc::unbounded_channel();
         let run = tokio::spawn({
@@ -3539,6 +3552,7 @@ impl AwayRun {
             boss,
             key,
             since,
+            retrier,
             run,
             cards,
             alerts,
@@ -3583,14 +3597,7 @@ impl AwayRun {
             .await
             .expect("the resumed run ended")
             .unwrap();
-        let alerts = self.alerts.clone();
-        proofkin::resume::automatic::Retrier::new(
-            self.boss.clone(),
-            self.profile.clone(),
-            |_, _| Ok(()),
-            move |why| alerts.lock().unwrap().push(why),
-        )
-        .saved(&run);
+        self.retrier.saved(&run);
         let again = proofkin::resume::automatic::waiting(&self.profile, &[])
             .iter()
             .any(|pending| pending.run == run.id);
@@ -3741,6 +3748,49 @@ async fn an_automatic_resume_is_the_owners_once_the_member_holding_its_branch_is
         let away = AwayRun::start(ship, 2 * HOUR + 5 * 60, None).await;
         away.ends_as_the_owners("2 h 5 min").await;
     }
+}
+
+/// Issue #4013: the owner is alerted as soon as an automatic resume's pull request step gives up
+/// on the offline member holding its branch, while another step still runs on other, and that
+/// step goes on. They aren't alerted again once the run ends.
+#[tokio::test]
+async fn an_automatic_resume_alerts_the_owner_as_it_gives_up_on_its_branchs_member_while_other_steps_run()
+ {
+    let text = format!("{STRICT_REVIEW}\n{SHIP_ON_SQUAD}\ndocs @other:app Write the docs");
+    let mut away =
+        AwayRun::start_beside(&text, 2 * HOUR + 5 * 60, None, worktree_share(), false).await;
+    let is_task = |message: &Message| matches!(message, Message::TaskRequest { .. });
+    let Message::TaskRequest {
+        task_id, origin, ..
+    } = away._other.next(is_task).await
+    else {
+        unreachable!("a task");
+    };
+    assert_eq!(origin.and_then(|o| o.step).as_deref(), Some("docs"));
+    tokio::time::timeout(PEER_WAIT, async {
+        while away.alerts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the owner is alerted while docs runs");
+    assert!(!away.run.is_finished(), "docs was stopped");
+
+    away._other
+        .answer(task_id, true, "Wrote the docs", None)
+        .await;
+    let (run, alerts, again) = away.ended().await;
+    let state = |id: &str| &run.steps.iter().find(|s| s.step.id == id).unwrap().state;
+    assert!(
+        matches!(state("docs"), StepState::Done { .. }),
+        "{:?}",
+        state("docs")
+    );
+    let StepState::Failed { error, .. } = state("ship") else {
+        panic!("{:?}", state("ship"));
+    };
+    assert_eq!(alerts, [format!("run {} needs the owner: {error}", run.id)]);
+    assert!(!again, "the boss resumes it again");
 }
 
 /// Issue #4013: a member the boss learned is usually away for 8 hours from this time of day on
