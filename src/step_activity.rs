@@ -66,6 +66,10 @@ pub struct LogLine {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain: Option<crate::toolchain::Versions>,
+    /// The pull request's head a failed push was made on: history once the step follows
+    /// another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// One attempt's log: of a step, or of a pull request step's round.
@@ -133,6 +137,7 @@ impl RoundLog {
             ok,
             text: clean(text, MAX_TEXT),
             toolchain: None,
+            head: None,
         });
         self.cap();
     }
@@ -157,6 +162,10 @@ impl RoundLog {
         }
         for line in &mut self.lines {
             line.text = clean(&line.text, MAX_TEXT);
+            line.head = line
+                .head
+                .take()
+                .filter(|head| crate::repo_lessons::full_commit(head));
             if let Some(tools) = &mut line.toolchain {
                 tools.rustc = tools.rustc.take().filter(|v| crate::toolchain::version(v));
                 tools.clippy = tools.clippy.take().filter(|v| crate::toolchain::version(v));
@@ -241,6 +250,15 @@ impl AttemptLog {
         }
     }
 
+    /// Logs that a push on the pull request's head `head` failed, saying `why`.
+    pub(crate) fn failed_push(&self, head: &str, why: &str) {
+        let mut log = self.0.lock().unwrap();
+        log.push(EventKind::Push, Some(false), why);
+        if let Some(line) = log.lines.last_mut() {
+            line.head = Some(head.to_owned());
+        }
+    }
+
     /// The log of a new attempt, of the pull request step's `round` if it is one.
     pub fn new(round: Option<String>, attempt: Option<u32>) -> Self {
         Self(Arc::new(Mutex::new(RoundLog::new(round, attempt))))
@@ -273,6 +291,9 @@ pub struct StepLog {
     /// How many older attempt logs it left out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds_left_out: u64,
+    /// The pull request's head the step last said it follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// What `runs/<run>/activity.json` keeps.
@@ -328,6 +349,9 @@ pub struct ActivityView {
     /// How many older attempt logs were left out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds_left_out: u64,
+    /// See [`StepLog::head`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 impl StepLog {
@@ -387,6 +411,7 @@ impl StepLog {
                 })
                 .collect(),
             rounds_left_out: self.rounds_left_out,
+            head: self.head.clone(),
         }
     }
 }
@@ -488,10 +513,26 @@ impl RunActivity {
         }
     }
 
+    /// Keeps `head`, the pull request's head step `step` says it follows.
+    fn follows(&self, step: &str, head: &str) {
+        let Some(kept) = &self.0 else {
+            return;
+        };
+        if !crate::repo_lessons::full_commit(head) {
+            return;
+        }
+        let mut kept = kept.lock().unwrap();
+        let log = kept.file.steps.entry(step.to_owned()).or_default();
+        if log.head.as_deref() != Some(head) {
+            log.head = Some(head.to_owned());
+            kept.write();
+        }
+    }
+
     /// `report`, keeping first the activity log in what `peer`, which runs step `step`, reports
     /// of it, with `peer`, and leaving it out of what goes on: kept as it comes, even when the
     /// run takes in the step's end before its last progress. What `peer` sent only to carry its
-    /// log goes no further.
+    /// log goes no further. The pull request's head it follows is kept too.
     pub(crate) fn keeping<F>(
         &self,
         step: &str,
@@ -505,6 +546,9 @@ impl RunActivity {
         move |mut progress| {
             if let Some(log) = progress.log.take() {
                 activity.saw(&step, Some(&peer), *log);
+            }
+            if let Some(head) = &progress.head {
+                activity.follows(&step, head);
             }
             if !progress.log_only {
                 report(progress);
@@ -564,6 +608,31 @@ mod tests {
         assert_eq!(texts(&activity, "build"), want);
         let reopened = RunActivity::open(runs.path(), "run-1", None);
         assert_eq!(texts(&reopened, "build"), want);
+    }
+
+    /// A failed push keeps the head it was made on, and the step the head it follows, also once
+    /// its worker logs nothing more and the boss restarted.
+    #[test]
+    fn a_failed_push_and_its_step_keep_their_heads() {
+        let runs = tempfile::tempdir().unwrap();
+        let activity = RunActivity::open(runs.path(), "run-1", None);
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let log = AttemptLog::new(Some("review round 1 of 3".into()), Some(1));
+        log.failed_push(&old, "git push failed: rejected");
+        let mut report = activity.keeping("ship", "worker", |_: Progress| {});
+        for (head, log) in [(&old, Some(Box::new(log.snapshot()))), (&new, None)] {
+            report(Progress {
+                log,
+                head: Some(head.as_str().into()),
+                ..Progress::new(Phase::PullRequest, "following")
+            });
+        }
+        drop(report);
+        let view = RunActivity::open(runs.path(), "run-1", None)
+            .view("ship")
+            .unwrap();
+        assert_eq!(view.latest[0].head.as_ref(), Some(&old));
+        assert_eq!(view.head, Some(new));
     }
 
     /// Issue #2783: a run that resumes another keeps the logs it took up as its own at once,

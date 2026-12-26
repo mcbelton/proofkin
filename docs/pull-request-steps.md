@@ -697,7 +697,10 @@ ship after ok pr @alice:shop
   Anything else that needs you, such as a failed check, follows in the same line. If one more
   round can act on it, **Try another round** is among the actions.
   Earlier push failures and placement notes stay in the activity list, not in the current wait.
-  The card keeps a failed push in its latest activity until a later push or a new assignment.
+  The card keeps a failed push in its latest activity until a later push, a new assignment or
+  a head someone else pushed. An older worker doesn't say which head its push was for, so its
+  failed push stays until one of the first two.
+  What the worker's older release can't do, such as asking Copilot to review, stays on the card.
   **Pause step** and **Hold merge** stay on the card, so you can hold the merge before you
   answer.
   - **Mark handled…** lets the owner pick one listed thread or all of them and add an
@@ -709,6 +712,9 @@ ship after ok pr @alice:shop
     The API also accepts a number as a string, or `pr` in the query instead of the body.
     It refuses an empty `threads` list. If a thread has a newer comment, it refuses the whole
     request and posts nothing: read the comment, then use **Mark handled** again.
+    The boss looks at each thread again right before its reply and before resolving it. If a
+    comment came meanwhile, it stops there: that thread stays open, perhaps with the boss's
+    reply on it, the ones before it stay resolved and those after it aren't touched.
 
     The run records the owner, head, selected threads and note. The boss posts
     *Handled by &lt;owner&gt;* with the optional *: &lt;note&gt;* and Proofkin's resolving

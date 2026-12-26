@@ -1392,14 +1392,17 @@ impl Inner {
         );
     }
 
-    pub(super) fn log_failed_push(&self, peer: &EndpointId, task_id: u64, error: &anyhow::Error) {
-        self.log_event(
-            peer,
-            task_id,
-            crate::step_activity::EventKind::Push,
-            Some(false),
-            &format!("{error:#}"),
-        );
+    /// Logs that task `task_id`'s round couldn't push its work on the pull request's `head`.
+    pub(super) fn log_failed_push(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        head: &str,
+        error: &anyhow::Error,
+    ) {
+        self.with_log(peer, task_id, |log| {
+            log.failed_push(head, &format!("{error:#}"));
+        });
     }
 
     /// Says task `task_id`'s pull request step, whose asks are `asks`, read that its CI ran

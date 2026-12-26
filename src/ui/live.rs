@@ -45,6 +45,7 @@ impl TaskView {
                     use crate::step_activity::{ActivityView, EventKind, RoundView};
                     let mut view = ActivityView {
                         latest: log.latest.clone(),
+                        head: log.head.clone(),
                         ..ActivityView::default()
                     };
                     if let Some(round) = log.rounds.last().filter(|r| r.ci_rustc.is_some()) {

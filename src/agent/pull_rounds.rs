@@ -2289,7 +2289,7 @@ impl Inner {
                 creds
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, commit, late)
                     .await
-                    .inspect_err(|error| self.log_failed_push(id, task_id, error))?;
+                    .inspect_err(|error| self.log_failed_push(id, task_id, &tip.commit, error))?;
                 kept.pushed = true;
                 self.log_push(id, task_id, &pushed, &tip.branch);
             }
@@ -2948,7 +2948,9 @@ impl Inner {
                     late.commit.as_deref(),
                 )
                 .await
-                .inspect_err(|error| self.log_failed_push(id, task_id, error))?;
+                .inspect_err(|error| {
+                    self.log_failed_push(id, task_id, &conflict.head_commit, error);
+                })?;
             let commit = late.commit.unwrap_or(commit);
             self.log_push(id, task_id, &commit, branch);
             if let Some(late) = late.note {

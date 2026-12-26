@@ -15278,6 +15278,64 @@ fn mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them() 
     );
 }
 
+#[test]
+fn mark_handled_stops_at_a_thread_someone_comments_on_meanwhile() {
+    with_fake_gh(
+        "mark_handled_stops_at_a_thread_someone_comments_on_meanwhile",
+        async |gh| {
+            let late = |id: &str, after: &str| {
+                let mut thread = thread(id, "writer", "User");
+                let said = comment(&format!("{id}-late"), "writer", "User", "Wait, not yet.");
+                thread["late"] = json!({"after": after, "comment": said});
+                thread
+            };
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![
+                    late("raced", "raced"),
+                    thread("other", "writer", "User"),
+                    late("third", "other"),
+                ],
+            )
+            .await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["conversation"] = three_earlier_rounds();
+            f.state["permissions"]["boss"] = json!("admin");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("review rounds are used up").await;
+            let api = UiApi::start(&mut f, &profile).await;
+            let seen = |id: &str| json!({"id": id, "comment": format!("{id}-initial")});
+            // Between the reply and the resolve, then before a later thread's reply.
+            for (threads, replied, resolved) in [
+                (["raced", "other"], vec!["raced"], vec![]),
+                (["other", "third"], vec!["raced", "other"], vec!["other"]),
+            ] {
+                let ask = json!({"pr": "7", "threads": threads.map(seen)});
+                let (status, body) = api.post("/api/pr/mark-handled", ask).await;
+                assert_eq!(status, 400, "{body}");
+                assert!(
+                    body.to_string()
+                        .contains("a newer comment than the one you saw"),
+                    "{body}"
+                );
+                let ids = |op: &str| -> Vec<Value> {
+                    f.calls(op).into_iter().map(|c| c["id"].clone()).collect()
+                };
+                assert_eq!(ids("BossReplyToReviewThread"), replied);
+                assert_eq!(ids("BossResolveReviewThread"), resolved);
+            }
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A challenge to a decline of the step's that the boss, with its own account, upheld (#3974).
 fn challenged_uphold(resolved_by: &str) -> Value {
     let mut upheld = challenged_decline("Worker");
@@ -17045,6 +17103,14 @@ async fn leaves_reviews_to_people(gh: &Path, mode: Mode) {
         }
         _ => unreachable!(),
     };
+    if matches!(mode, Mode::MovedHead) {
+        // Its log names the head it was made on, which the card compares (#3976).
+        let logs = progress.iter().filter_map(|p| p.log.as_ref());
+        assert!(
+            logs.flat_map(|log| &log.lines)
+                .any(|line| line.ok == Some(false) && line.head.as_ref() == Some(&f.signed))
+        );
+    }
     assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), expected_calls);
     f.shutdown().await;
 }

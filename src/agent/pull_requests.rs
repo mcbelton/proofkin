@@ -4021,7 +4021,7 @@ impl Inner {
                 creds
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit, late)
                     .await
-                    .inspect_err(|error| self.log_failed_push(id, task_id, error))?;
+                    .inspect_err(|error| self.log_failed_push(id, task_id, &tip.commit, error))?;
                 kept.pushed = true;
                 let pushed = kept.tip().cloned().unwrap_or_else(|| commit.clone());
                 self.log_push(id, task_id, &pushed, &tip.branch);

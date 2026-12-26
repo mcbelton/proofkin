@@ -3402,13 +3402,15 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
 
-    /// Post the owner's marked answer before resolving the thread, as for an upheld decline.
-    async fn resolve_with_reply(&self, thread: &str, body: &str) -> Result<()> {
-        let github = self
-            .github()
-            .context("no GitHub account for review replies")?;
-        reviews::resolve_with_reply(&crate::tracker::GhApi::new(github.clone()), thread, body).await
-    }
+    /// The IDs of review thread `thread`'s comments, in order, as the host has them now.
+    async fn thread_comments(&self, thread: &str) -> Result<Vec<String>>;
+
+    /// Posts the owner's answer `body` on review thread `thread`, marked as the one that
+    /// resolves it, and leaves it open: the ID of its comment.
+    async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String>;
+
+    /// Resolves review thread `thread`.
+    async fn resolve_thread(&self, thread: &str) -> Result<()>;
 
     /// The review threads of pull request `id` of repository `slug` someone commented on after
     /// a reply of a round resolved them, which the boss reads right before it merges (#3363):
@@ -3621,6 +3623,18 @@ impl MergeHost for GithubCredentials {
 
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()> {
         reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
+    }
+
+    async fn thread_comments(&self, thread: &str) -> Result<Vec<String>> {
+        reviews::comment_ids(&crate::tracker::GhApi::new(self.clone()), thread).await
+    }
+
+    async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String> {
+        reviews::reply_resolving(&crate::tracker::GhApi::new(self.clone()), thread, body).await
+    }
+
+    async fn resolve_thread(&self, thread: &str) -> Result<()> {
+        reviews::resolve(&crate::tracker::GhApi::new(self.clone()), thread).await
     }
 
     async fn reopened_threads(&self, slug: &str, id: &str) -> Result<Vec<reviews::Reopened>> {

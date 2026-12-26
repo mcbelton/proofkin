@@ -980,6 +980,12 @@ const comments = (thread) => {
     const before = resolvedAt < 0 ? 0 : own.filter(({ at }) => at < resolvedAt).length;
     return [...thread.comments, ...replies.slice(0, before), thread.bossComment, ...replies.slice(before)];
   }
+  // `thread.late.comment` shows once the boss replied to thread `late.after`, just before any
+  // reply on its own thread.
+  if (thread.late && prior.some((c) => c.op === "BossReplyToReviewThread"
+    && c.variables.id === thread.late.after)) {
+    return [...thread.comments, thread.late.comment, ...replies];
+  }
   return thread.followUp
     ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
     : [...thread.comments, ...replies];
@@ -1209,7 +1215,8 @@ switch (op) {
         .map((c) => ({ author: user("Worker"), body: c.variables.body })),
     ]) } });
     break;
-  case "ReplyToReviewThread":
+  case "ReplyToReviewThread": {
+    const earlier = prior.filter((c) => replyOps.includes(c.op) && c.variables.id === variables.id);
     assert.ok(query.includes("addPullRequestReviewThreadReply"));
     assert.ok(known(variables.id));
     if (boss && variables.body.startsWith("The boss disagrees: ")) {
@@ -1223,8 +1230,10 @@ switch (op) {
     if (variables.body.startsWith("Fixed in")) {
       assert.ok(variables.body.startsWith("Fixed in `" + head().slice(0, 7) + "`: "));
     }
-    data({ addPullRequestReviewThreadReply: { comment: { id: "reply" } } });
+    data({ addPullRequestReviewThreadReply: {
+      comment: { id: `${variables.id}-own-${earlier.length}` } } });
     break;
+  }
   case "ResolveReviewThread":
     assert.ok(query.includes("resolveReviewThread"));
     assert.ok(prior.some((c) => c.op === (boss ? "BossReplyToReviewThread" : "ReplyToReviewThread")

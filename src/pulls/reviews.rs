@@ -991,6 +991,13 @@ async fn all_comments(
     Ok(comments)
 }
 
+/// The IDs of all of review thread `thread`'s comments, in order.
+pub(super) async fn comment_ids(api: &GhApi, thread: &str) -> Result<Vec<String>> {
+    let first = page(api, thread, None, THREAD_COMMENTS, "comments").await?;
+    let comments = all_comments(api, thread, first).await?;
+    Ok(comments.into_iter().map(|comment| comment.id).collect())
+}
+
 /// The worker's poll and the boss's final check must see the same conversation, including
 /// replies beyond the first page. Only the worker restricts its poll to prospective rounds.
 async fn dispute(
@@ -1248,7 +1255,7 @@ pub(super) async fn read_threads(
 }
 
 pub(super) async fn reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
-    post_reply(api, thread, &reply_body(body)).await
+    post_reply(api, thread, &reply_body(body)).await.map(drop)
 }
 
 /// A reply of a review round, marked as Proofkin's own.
@@ -1399,29 +1406,34 @@ pub(super) fn handled_reply(owner: &str, note: Option<&str>) -> String {
     crate::outbound::filtered(&body)
 }
 
-pub(super) async fn resolve_with_reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
-    reply(api, thread, &resolving_body(body)).await?;
-    resolve(api, thread).await
+/// Posts the reply `body` that resolves `thread`, marked so, without resolving it yet: the
+/// reply's comment ID.
+pub(super) async fn reply_resolving(api: &GhApi, thread: &str, body: &str) -> Result<String> {
+    post_reply(api, thread, &reply_body(&resolving_body(body))).await
 }
 
 pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
     let thread = &answer.thread_id;
     let body = decline_reply(answer);
     match answer.decision {
-        DeclineDecision::Uphold => resolve_with_reply(api, thread, &body).await,
-        DeclineDecision::Redo => post_reply(api, thread, &body).await,
+        DeclineDecision::Uphold => {
+            reply_resolving(api, thread, &body).await?;
+            resolve(api, thread).await
+        }
+        DeclineDecision::Redo => post_reply(api, thread, &body).await.map(drop),
     }
 }
 
-async fn post_reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
+/// Adds comment `body` to review thread `thread`, as it is: its ID.
+async fn post_reply(api: &GhApi, thread: &str, body: &str) -> Result<String> {
     let data = confirmed(api.graphql(
         "mutation ReplyToReviewThread($id: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }",
         json!({ "id": thread, "body": body }),
     ).await?)?;
-    if !data["addPullRequestReviewThreadReply"]["comment"]["id"].is_string() {
-        bail!("GitHub didn't confirm that it replied to the review thread");
-    }
-    Ok(())
+    data["addPullRequestReviewThreadReply"]["comment"]["id"]
+        .as_str()
+        .map(str::to_owned)
+        .context("GitHub didn't confirm that it replied to the review thread")
 }
 
 pub(super) async fn resolve(api: &GhApi, thread: &str) -> Result<()> {

@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PULL-MARK-HANDLED-RACE-3976",
+      "area": "pull-requests",
+      "claim": "Mark handled reads each thread's comments again right before the boss's reply and before it resolves the thread. If someone commented meanwhile, it leaves that thread open, stops there and says how many it completed.",
+      "tests": [
+        "pull_reviews::mark_handled_stops_at_a_thread_someone_comments_on_meanwhile"
+      ]
+    },
+    {
+      "id": "PULL-CARD-OLD-RELEASE-NOTES-3976",
+      "area": "pull-requests",
+      "claim": "While a step follows its pull request, its card keeps saying what the worker's older release skipped, such as asking Copilot to review, though it drops why the step was sent there.",
+      "tests": [
+        "pull_reviews::a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot_was_not_asked"
+      ]
+    },
+    {
+      "id": "PULL-CARD-PUSH-HEAD-3976",
+      "area": "ui",
+      "claim": "A failed push is logged with the pull request head it was made on. The step's card hides it once the step follows another head, also after the step ended, and keeps one made on the current head.",
+      "tests": [
+        "lib::step_activity::a_failed_push_and_its_step_keep_their_heads",
+        "pull_reviews::a_moved_head_leaves_review_threads_to_people",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

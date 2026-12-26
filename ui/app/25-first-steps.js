@@ -1271,13 +1271,15 @@ function activityLineNode(line) {
 function stepLogNode(t) {
   const latest = t.card?.activity?.latest;
   if (!latest?.length) return null;
-  // The full log keeps placements, and pushes that failed before a later push or placement.
-  // The current try's own failed push stays on the card.
+  // The full log keeps placements, and pushes that failed before a later push or placement or on
+  // another head than the one it follows. The current try's own failed push stays on the card.
   const movedOn = latest.findLastIndex((line) =>
     line.kind === "placement" || (line.kind === "push" && line.ok !== false));
+  const head = t.progress?.head ?? t.card.activity.head;
   const shown = pullPastPlacement(t)
     ? latest.filter((line, at) => line.kind !== "placement"
-      && !(line.kind === "push" && line.ok === false && at < movedOn))
+      && !(line.kind === "push" && line.ok === false
+        && (at < movedOn || (head && line.head && line.head !== head))))
     : latest;
   const name = activityTaskName(t);
   return el("div", { class: "step-log" },

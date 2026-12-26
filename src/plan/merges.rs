@@ -6165,6 +6165,18 @@ mod tests {
             bail!("not asked of a batch")
         }
 
+        async fn thread_comments(&self, _thread: &str) -> Result<Vec<String>> {
+            bail!("not asked of a batch")
+        }
+
+        async fn reply_resolving(&self, _thread: &str, _body: &str) -> Result<String> {
+            bail!("not asked of a batch")
+        }
+
+        async fn resolve_thread(&self, _thread: &str) -> Result<()> {
+            bail!("not asked of a batch")
+        }
+
         async fn clear_decline_status(
             &self,
             _slug: &str,

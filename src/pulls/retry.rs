@@ -425,6 +425,20 @@ pub(crate) struct ReviewWait {
     pub decisions: Arc<tokio::sync::Mutex<crate::plan::RunPauses>>,
 }
 
+const NEWER_COMMENT: &str = "a review thread has a newer comment than the one you saw; read it on \
+                             the pull request, then use Mark handled again from the step's \
+                             updated card";
+
+/// Whether `comments`, a review thread's comment IDs in order, go past the one the owner saw,
+/// `seen`, other than with the boss's own `reply`.
+fn moved_past(comments: &[String], seen: &str, reply: Option<&str>) -> bool {
+    comments.iter().rposition(|id| id == seen).is_none_or(|at| {
+        comments[at + 1..]
+            .iter()
+            .any(|id| Some(id.as_str()) != reply)
+    })
+}
+
 /// Mark handled (#3976) is the boss's reply, not a request to run another round.
 /// The live receipt binds the worker's progress to the delegated folder and branch.
 pub(crate) async fn mark_handled(
@@ -477,11 +491,7 @@ pub(crate) async fn mark_handled(
         let latest = open.get(id.as_str()).context(
             "a listed thread is no longer open on this pull request; check the step again",
         )?;
-        ensure!(
-            *latest == Some(seen[id].as_str()),
-            "a review thread has a newer comment than the one you saw; read it on the pull \
-             request, then use Mark handled again from the step's updated card"
-        );
+        ensure!(*latest == Some(seen[id].as_str()), NEWER_COMMENT);
     }
     ensure!(
         initial.same_revision(&revision().await?),
@@ -492,6 +502,18 @@ pub(crate) async fn mark_handled(
         .filter(|note| !note.is_empty());
     let body = super::reviews::handled_reply(owner, note.as_deref());
     for (index, thread) in threads.iter().enumerate() {
+        let failed = || format!("couldn't mark thread {thread} handled after {index} completed");
+        // A comment from before the resolving reply never reopens the thread, so look right
+        // before the reply, and again before resolving.
+        let still_seen = async |reply: Option<&str>| -> Result<()> {
+            let comments = creds.thread_comments(thread).await.with_context(failed)?;
+            ensure!(
+                !moved_past(&comments, &seen[thread], reply),
+                "{NEWER_COMMENT}; {index} completed before it"
+            );
+            Ok(())
+        };
+        still_seen(None).await?;
         let fresh = profile.reload()?;
         creds.confirm_account(&fresh, slug)?;
         ensure!(
@@ -517,12 +539,12 @@ pub(crate) async fn mark_handled(
                 note: note.clone(),
             });
         }
-        creds
-            .resolve_with_reply(thread, &body)
+        let reply = creds
+            .reply_resolving(thread, &body)
             .await
-            .with_context(|| {
-                format!("couldn't mark thread {thread} handled after {index} completed")
-            })?;
+            .with_context(failed)?;
+        still_seen(Some(&reply)).await?;
+        creds.resolve_thread(thread).await.with_context(failed)?;
     }
     Ok(threads.len())
 }

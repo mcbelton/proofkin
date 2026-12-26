@@ -244,7 +244,8 @@ section is the source.
   listed review threads handled, not a stand-in, a peer or a remote link session. The boss
   checks that the step is live, the head still matches, and the selected threads are open
   on that pull request with no newer comment than the owner saw. It records the decision in the run, posts a marked "Handled by
-  `<owner>`" reply with the optional note on each selected thread and resolves it.
+  `<owner>`" reply with the optional note on each selected thread and resolves it. It looks for
+  a newer comment again before each reply and each resolve, and stops at the first one.
   There is no button to skip the review and merge or to switch off the
   workspace policy, so review comments still can't steer agents
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300)) and credential files stay out

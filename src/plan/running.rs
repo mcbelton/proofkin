@@ -1329,6 +1329,9 @@ pub(crate) async fn run_plan_reporting(
     let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
+    // What a pull request step's peer runs too old a release to do, kept apart from why the
+    // step was sent there: it still holds once the peer follows the pull request.
+    let mut skips: Box<HashMap<String, Vec<String>>> = Box::default();
     // What the work each step this run sent started from was made on (#2309), until its state
     // keeps it once it is done (#2480): a fan-in merges only work made on the versions there.
     // A restarted or resumed run's steps keep what they had (see [`fan_in::kept`]).
@@ -1919,6 +1922,8 @@ pub(crate) async fn run_plan_reporting(
                 let mut again: Option<String> = None;
                 // Where it runs, when that needs saying (see [`Choice`]).
                 let mut note: Option<String> = None;
+                // What its peer's release can't do of what it asks (see `skips`).
+                let mut skipped: Vec<String> = Vec::new();
                 // Why it went to the squad member it did, when that needs saying.
                 let mut reason: Option<String> = None;
                 // Its timeout's clock (#1629): work the boss does itself counts from its start;
@@ -3032,12 +3037,7 @@ pub(crate) async fn run_plan_reporting(
                                         &agent.id(),
                                         &fresh_recipients(agent, ctx),
                                     );
-                                    if let Some(old) = labels_warning(&ask.labels, &[&*peer]) {
-                                        note = Some(match note.take() {
-                                            Some(note) => format!("{note}; {old}"),
-                                            None => old,
-                                        });
-                                    }
+                                    skipped.extend(labels_warning(&ask.labels, &[&*peer]));
                                     task.prompt = format!(
                                         "Open a pull request from {}: {}",
                                         ask.branch, ask.title
@@ -3076,35 +3076,26 @@ pub(crate) async fn run_plan_reporting(
                                             .reload()
                                             .is_ok_and(|profile| profile.config.copilot_review)
                                     });
-                                if let Some(old) =
-                                    copilot_version_note(&peer).filter(|_| ask.copilot_review)
-                                {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
-                                }
+                                skipped.extend(
+                                    copilot_version_note(&peer).filter(|_| ask.copilot_review),
+                                );
                                 // A run tracked in Azure Boards: its pull request links the
                                 // step's Task, else the run's work item (#1891); an older peer
                                 // ignores it, and the card says so.
                                 ask.work_item = ctx.issues.work_item(&step.id);
-                                if let Some(old) = work_item_version_note(&peer)
-                                    .filter(|_| ask.work_item.is_some())
-                                {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
-                                }
+                                skipped.extend(
+                                    work_item_version_note(&peer)
+                                        .filter(|_| ask.work_item.is_some()),
+                                );
                                 // A plan that supersedes pull requests: its own names them
                                 // (#2529); an older peer doesn't, and the card says so.
-                                if let Some(old) = supersedes_version_note(&peer).filter(|_| {
+                                skipped.extend(supersedes_version_note(&peer).filter(|_| {
                                     ask.takeover.is_none() && !ask.supersedes.is_empty()
-                                }) {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
+                                }));
+                                if !skipped.is_empty() {
+                                    let said: Vec<String> =
+                                        note.take().into_iter().chain(skipped.clone()).collect();
+                                    note = Some(said.join("; "));
                                 }
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
@@ -3310,6 +3301,7 @@ pub(crate) async fn run_plan_reporting(
                     Some(note) => notes.insert(step.id.clone(), note),
                     None => notes.remove(&step.id),
                 };
+                skips.insert(step.id.clone(), skipped);
                 // A squad step sent to a member waits there until its model starts (#1286):
                 // its card doesn't say it runs before.
                 let squad = matches!(step.target, Target::Squad(_));
@@ -4611,11 +4603,15 @@ pub(crate) async fn run_plan_reporting(
                             }
                         }
                         // Once it follows the pull request, the reason it was sent here is
-                        // history. Where its branch lives is still relevant (#3938).
+                        // history. Where its branch lives (#3938) and what its peer skipped are
+                        // still relevant.
                         if progress.head.is_none() && progress.waiting.is_none() {
                             add_note(&mut progress.text, note);
                         } else if note.starts_with(BRANCH_HERE) {
                             add_note(&mut progress.text, BRANCH_HERE);
+                        }
+                        for skipped in skips.get(&id).into_iter().flatten() {
+                            add_note(&mut progress.text, skipped);
                         }
                     }
                     merges.observe(&id, &progress);

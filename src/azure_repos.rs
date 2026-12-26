@@ -1086,20 +1086,7 @@ impl AzureRepos {
             let Some(id) = thread["id"].as_u64() else {
                 continue;
             };
-            let comments: Vec<HostComment> = thread["comments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|c| {
-                    c["isDeleted"].as_bool() != Some(true)
-                        && c["commentType"].as_str().is_none_or(|kind| kind == "text")
-                })
-                .map(|c| HostComment {
-                    id: format!("{id}/{}", c["id"].as_u64().unwrap_or_default()),
-                    author: c["author"]["uniqueName"].as_str().map(str::to_owned),
-                    body: c["content"].as_str().unwrap_or_default().to_owned(),
-                })
-                .collect();
+            let comments = written_comments(id, thread);
             // A thread of the host's own (a vote, a push) has no comment of a person's.
             if comments.is_empty() {
                 continue;
@@ -1155,10 +1142,12 @@ impl AzureRepos {
     pub async fn reply_to_review(&self, thread: &str, body: &str) -> Result<()> {
         self.post_reply(thread, &crate::pulls::reviews::reply_body(body))
             .await
+            .map(drop)
     }
 
-    /// Adds comment `content` to review thread `thread`, as it is.
-    async fn post_reply(&self, thread: &str, content: &str) -> Result<()> {
+    /// Adds comment `content` to review thread `thread`, as it is: the comment, as Azure
+    /// DevOps answers.
+    async fn post_reply(&self, thread: &str, content: &str) -> Result<Value> {
         let body = json!({ "parentCommentId": 1, "content": content, "commentType": "text" });
         self.invoke(
             "pullRequestThreadComments",
@@ -1167,7 +1156,6 @@ impl AzureRepos {
             Some(&body),
         )
         .await
-        .map(drop)
     }
 
     /// Answers the declined review thread the boss's `answer` is for (#1894), as on GitHub
@@ -1181,7 +1169,7 @@ impl AzureRepos {
                 self.reply_to_review(&answer.thread_id, &body).await?;
                 self.resolve_review(&answer.thread_id).await
             }
-            DeclineDecision::Redo => self.post_reply(&answer.thread_id, &body).await,
+            DeclineDecision::Redo => self.post_reply(&answer.thread_id, &body).await.map(drop),
         }
     }
 
@@ -2144,9 +2132,35 @@ impl MergeHost for AzureRepos {
         self.reply_to_decline(answer).await
     }
 
-    async fn resolve_with_reply(&self, thread: &str, body: &str) -> Result<()> {
-        self.reply_to_review(thread, &crate::pulls::reviews::resolving_body(body))
+    async fn thread_comments(&self, thread: &str) -> Result<Vec<String>> {
+        let [pull, (_, id)] = thread_route(thread)?;
+        let id: u64 = id.parse()?;
+        let reply = self
+            .invoke("pullRequestThreads", &[pull], "GET", None)
             .await?;
+        let found = reply["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["id"].as_u64() == Some(id) && t["isDeleted"].as_bool() != Some(true))
+            .context("Azure DevOps no longer lists the review thread")?;
+        let comments = written_comments(id, found);
+        Ok(comments.into_iter().map(|comment| comment.id).collect())
+    }
+
+    async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String> {
+        use crate::pulls::reviews::{reply_body, resolving_body};
+        let [_, (_, id)] = thread_route(thread)?;
+        let posted = self
+            .post_reply(thread, &reply_body(&resolving_body(body)))
+            .await?;
+        let comment = posted["id"]
+            .as_u64()
+            .context("Azure DevOps didn't confirm that it replied to the review thread")?;
+        Ok(format!("{id}/{comment}"))
+    }
+
+    async fn resolve_thread(&self, thread: &str) -> Result<()> {
         self.resolve_review(thread).await
     }
 
@@ -2914,6 +2928,25 @@ fn thread_route(thread: &str) -> Result<[(&'static str, String); 2]> {
         ("pullRequestId", number.to_string()),
         ("threadId", id.to_string()),
     ])
+}
+
+/// The comments people wrote on `thread`, a pull request's thread `id` as Azure DevOps lists
+/// it, in order.
+fn written_comments(id: u64, thread: &Value) -> Vec<HostComment> {
+    thread["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c["isDeleted"].as_bool() != Some(true)
+                && c["commentType"].as_str().is_none_or(|kind| kind == "text")
+        })
+        .map(|c| HostComment {
+            id: format!("{id}/{}", c["id"].as_u64().unwrap_or_default()),
+            author: c["author"]["uniqueName"].as_str().map(str::to_owned),
+            body: c["content"].as_str().unwrap_or_default().to_owned(),
+        })
+        .collect()
 }
 
 /// Whether `commit` is a full commit ID.
