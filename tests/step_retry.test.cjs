@@ -29,15 +29,18 @@ async function cases() {
     assert.equal(choice(live, { phase, pull }, []), null);
   }
   const person = { phase: "pull_request", waiting: "person", pull };
-  // The agent offers a review or CI retry only after both budgets are spent. The extra
-  // fix doesn't spend a CI fix, and a head that already had its retry gets no second one.
+  // The agent offers a CI retry independently of the two counts, including when
+  // fixes remain. Only it knows if the head already had its extra retry.
   for (const counts of [
     "review rounds 3 of 3, CI fixes 0 of 2",
     "review rounds 2 of 3, CI fixes 2 of 2",
     "review rounds 3 of 3, CI fixes 1 of 2, and 1 for a review round's head",
     "review rounds 3 of 3, CI fixes 2 of 2",
   ]) {
-    assert.equal(choice(live, { ...person, text: `waiting for a person to fix CI on \`abc1234\`: \`test\` (${counts})` }, []), null);
+    const text = `waiting for a person to fix CI on \`abc1234\`: \`test\` (${counts})`;
+    assert.equal(choice(live, { ...person, text }, []), null);
+    const retry = stepRetryChoice(live, { ...person, text, retry: true }, []);
+    assert.equal(stepRetryNode(live, retry).children[0].children[0], "Try another round");
   }
   const waiting = { ...person, retry: true,
     text: "waiting for a person: its rounds are used up (review rounds 3 of 3, CI fixes 2 of 2) and `test` failed on `abc1234`" };

@@ -23,6 +23,7 @@ use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
 use crate::llm::{LlmTask, Usage};
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
+use crate::pulls::reviews::Ask;
 
 #[cfg(doc)]
 use super::{Agent, AgentConfig};
@@ -1492,6 +1493,10 @@ impl Inner {
                 if progress.ci.is_none() {
                     progress.ci = *asks.ci.lock().unwrap();
                 }
+                if asks.fixing_ci.load(Ordering::SeqCst) && progress.waiting.is_none() {
+                    progress.retry_state = Some(crate::protocol::PullRetryState::Running);
+                }
+                progress.pull_answer = Some(asks.answered.load(Ordering::SeqCst));
                 // And its pull request's head, as of its last poll, never an older one's.
                 if let Some(head) = asks.head.lock().unwrap().clone() {
                     progress.head = Some(head);
@@ -2293,9 +2298,10 @@ async fn run_connection(
                 }
                 // Its requester changed where its task waits in the queue (#1839).
                 Message::TaskRank { task_id, rank } => inner.rerank((peer_id, task_id), rank),
-                Message::PullRetry { task_id } => {
-                    if let Some((_, signal, _)) =
+                Message::PullRetry { task_id, offer } => {
+                    if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                        && asks.ask(Ask::Retry, offer)
                     {
                         signal.notify_one();
                     }
@@ -2312,18 +2318,18 @@ async fn run_connection(
                     }
                 }
                 Message::PullUpdate { task_id } => {
-                    if let Some((_, signal, asks)) =
+                    if let Some((_, _, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
                     {
                         asks.update.store(true, Ordering::SeqCst);
-                        signal.notify_one();
+                        asks.wake.notify_one();
                     }
                 }
-                Message::PullRunCi { task_id } => {
+                Message::PullRunCi { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                        && asks.ask(Ask::RunCi, offer)
                     {
-                        asks.run_ci.store(true, Ordering::SeqCst);
                         signal.notify_one();
                     }
                 }

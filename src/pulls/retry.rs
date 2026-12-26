@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::Opened;
+use super::reviews::{Actions, Ask};
 use crate::Profile;
 use crate::plan::StepState;
 use crate::repo_account::{AZURE_HOST, AzureRepo, RepoHost};
@@ -99,6 +100,8 @@ pub(crate) struct Receipt {
     pub work: Option<PullWork>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_only: bool,
+    #[serde(default)]
+    actions: Option<Actions>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -154,6 +157,9 @@ fn receipt_path(dir: &Path, task: u64) -> PathBuf {
 pub(crate) struct Watching {
     _lock: File,
     request: PathBuf,
+    receipt: Receipt,
+    in_flight: Option<(Ask, u64)>,
+    kept: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Watching {
@@ -206,14 +212,6 @@ impl Watching {
                 repo.slug
             );
         }
-        let receipt = Receipt {
-            run: run.to_owned(),
-            step: step.to_owned(),
-            task,
-            pull: pull.clone(),
-            work: Some(work),
-            merge_only,
-        };
         std::fs::create_dir_all(dir)?;
         let path = receipt_path(dir, task);
         let lock = OpenOptions::new()
@@ -222,18 +220,137 @@ impl Watching {
             .write(true)
             .open(path.with_extension("live"))?;
         lock.try_lock()?;
+        // An accepted ask the step hadn't answered when this agent stopped: it goes again.
+        let in_flight = [(Ask::Retry, "retry"), (Ask::RunCi, "ci")]
+            .into_iter()
+            .filter(|_| !merge_only)
+            .find_map(|(ask, kind)| {
+                let offer = asked_offer(&path.with_extension(kind)).ok()??;
+                Some((ask, offer))
+            });
+        let receipt = Receipt {
+            run: run.to_owned(),
+            step: step.to_owned(),
+            task,
+            pull: pull.clone(),
+            work: Some(work),
+            merge_only,
+            actions: in_flight.is_none().then(Actions::default),
+        };
         crate::store::write_atomic(&path, &serde_json::to_vec(&receipt)?)?;
         Ok(Self {
             _lock: lock,
             request: path.with_extension("retry"),
+            receipt,
+            in_flight,
+            kept: None,
         })
     }
 
-    pub(crate) fn asked(&self) -> bool {
+    /// Dropped while `kept` says the step goes on without this agent, it leaves an ask the
+    /// step hasn't answered for the agent that takes the step up again.
+    pub(crate) fn keep_asks_if(&mut self, kept: impl Fn() -> bool + Send + Sync + 'static) {
+        self.kept = Some(Box::new(kept));
+    }
+
+    /// Publish only changes in the step's offers. The CLI and the web UI may be
+    /// in different processes from the one holding this live step.
+    pub(crate) fn observe(&mut self, progress: &crate::protocol::Progress) -> Result<()> {
+        self.answered(progress);
+        if self.in_flight.is_none() && !progress.log_only && progress.retro.is_none() {
+            self.publish(Some(Actions::of(progress)))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn answered(&mut self, progress: &crate::protocol::Progress) {
+        if !progress.log_only
+            && progress.retro.is_none()
+            && let Some((ask, offer)) = self.in_flight
+            && progress.pull_answer == Some(offer)
+        {
+            self.in_flight = None;
+            match ask {
+                Ask::Retry => self.clear(),
+                Ask::RunCi => self.clear_ci(),
+            }
+        }
+    }
+
+    fn publish(&mut self, actions: Option<Actions>) -> Result<()> {
+        if actions == self.receipt.actions {
+            return Ok(());
+        }
+        let path = self.request.with_extension("json");
+        let _lock = FileLock::acquire(&path)?;
+        let previous = std::mem::replace(&mut self.receipt.actions, actions);
+        if let Err(error) = crate::store::write_atomic(&path, &serde_json::to_vec(&self.receipt)?) {
+            self.receipt.actions = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Don't accept a second ask on the same offer between dispatch and the
+    /// worker's answer. A send only queues the message on the connection, so
+    /// repeat numbered asks until the worker acknowledges them, even on reconnect. Their
+    /// files stay until then, for an agent that restarts meanwhile.
+    pub(crate) fn send(&mut self, send: impl FnOnce(Ask, Option<u64>) -> bool) -> Result<()> {
+        if let Some((ask, offer)) = self.in_flight {
+            send(ask, Some(offer));
+            return Ok(());
+        }
+        let (ask, path) = if self.asked() {
+            (Ask::Retry, self.request.clone())
+        } else if self.ci_asked() {
+            (Ask::RunCi, self.request.with_extension("ci"))
+        } else {
+            return Ok(());
+        };
+        let offer = asked_offer(&path)?;
+        // An older worker answers no ask, so its step's offers stay as they are.
+        if offer.is_some() {
+            self.publish(None)?;
+        }
+        if send(ask, offer) {
+            self.in_flight = offer.map(|id| (ask, id));
+            if offer.is_none() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop accepting asks before checking for one queued just as the step ended.
+    pub(crate) fn finish(&mut self) -> Result<Option<crate::protocol::Progress>> {
+        self.kept = None;
+        self.publish(None)?;
+        let why = if let Some((ask, _)) = self.in_flight {
+            let action = match ask {
+                Ask::Retry => "Retry",
+                Ask::RunCi => "Run CI again",
+            };
+            format!("the step ended before confirming {action}")
+        } else if self.asked() {
+            "Retry didn't run: the step ended before the ask was sent".to_owned()
+        } else if self.ci_asked() {
+            "Run CI again didn't run: the step ended before the ask was sent".to_owned()
+        } else {
+            return Ok(None);
+        };
+        let text = format!("pull request #{}: {why}", self.receipt.pull.number);
+        Ok(Some(crate::protocol::Progress {
+            notice: Some(text.clone()),
+            pull: Some(self.receipt.pull.clone()),
+            ..crate::protocol::Progress::new(crate::protocol::Phase::PullRequest, text)
+        }))
+    }
+
+    fn asked(&self) -> bool {
         self.request.is_file()
     }
 
-    pub(crate) fn clear(&self) {
+    fn clear(&self) {
         if let Err(error) = std::fs::remove_file(&self.request)
             && error.kind() != ErrorKind::NotFound
         {
@@ -242,11 +359,11 @@ impl Watching {
     }
 
     /// Its owner asked the step to start its CI again (#1367; see [`request_ci`]).
-    pub(crate) fn ci_asked(&self) -> bool {
+    fn ci_asked(&self) -> bool {
         self.request.with_extension("ci").is_file()
     }
 
-    pub(crate) fn clear_ci(&self) {
+    fn clear_ci(&self) {
         if let Err(error) = std::fs::remove_file(self.request.with_extension("ci"))
             && error.kind() != ErrorKind::NotFound
         {
@@ -289,15 +406,68 @@ impl Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        self.clear();
-        self.clear_ci();
+        if !self.kept.as_ref().is_some_and(|kept| kept()) {
+            self.clear();
+            self.clear_ci();
+        }
         self.clear_reviews();
     }
+}
+
+/// The offer the ask kept at `path` was accepted for: none on a step whose older worker
+/// numbers no offers.
+fn asked_offer(path: &Path) -> Result<Option<u64>> {
+    let bytes = std::fs::read(path)?;
+    if bytes == b"retry" || bytes == b"ci" {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 pub enum Requested {
     Live(PullRef),
     Stopped { run: String, pull: PullRef },
+}
+
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn queue(profile: &Profile, receipt: &Receipt, ask: Ask) -> Result<()> {
+    let path = receipt_path(&profile.pull_retries_dir(), receipt.task);
+    let _lock = FileLock::acquire(&path)?;
+    let current: Receipt = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if current.pull != receipt.pull || current.merge_only || !live(&path)? {
+        bail!(Refused(
+            "the pull request step changed; check its card again".into()
+        ));
+    }
+    let Some(actions) = current.actions else {
+        bail!(Refused(
+            "the step hasn't answered the previous request yet".into()
+        ));
+    };
+    if !actions.allows(ask) {
+        bail!(Refused(actions.reason(ask)));
+    }
+    if path.with_extension("retry").try_exists()? || path.with_extension("ci").try_exists()? {
+        bail!(Refused("the step already has a request pending".into()));
+    }
+    let action = match ask {
+        Ask::Retry => "retry",
+        Ask::RunCi => "ci",
+    };
+    let request = actions
+        .offer
+        .map_or_else(|| action.to_owned(), |id| id.to_string());
+    crate::store::write_atomic(&path.with_extension(action), request.as_bytes())
 }
 
 /// Send a live step a retry, or find the stopped run to resume. Pull request numbers
@@ -307,12 +477,11 @@ pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
     let number = receipt.pull.number;
     if live {
         if receipt.merge_only {
-            bail!(
+            bail!(Refused(format!(
                 "the boss is watching pull request #{number} for merging only; stop the run and resume it on a peer to do maintenance"
-            );
+            )));
         }
-        let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("retry");
-        crate::store::write_atomic(&path, b"retry")?;
+        queue(profile, &receipt, Ask::Retry)?;
         return Ok(Requested::Live(receipt.pull));
     }
     let run = RunRecord::load(&profile.runs_dir(), &receipt.run).with_context(|| {
@@ -347,12 +516,11 @@ pub fn request_ci(profile: &Profile, pr: &str) -> Result<PullRef> {
         bail!("the pull request step for #{number} isn't running: resume its run first");
     }
     if receipt.merge_only {
-        bail!(
+        bail!(Refused(format!(
             "the boss is watching pull request #{number} for merging only: no peer holds its branch to start CI again"
-        );
+        )));
     }
-    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("ci");
-    crate::store::write_atomic(&path, b"ci")?;
+    queue(profile, &receipt, Ask::RunCi)?;
     Ok(receipt.pull)
 }
 
@@ -626,15 +794,7 @@ fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
             continue;
         }
         urls.insert(saved.to_string());
-        let lock = OpenOptions::new()
-            .write(true)
-            .open(path.with_extension("live"))?;
-        let live = match lock.try_lock() {
-            Ok(()) => false,
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Error(error)) => return Err(error).context("checking the live step"),
-        };
-        matches.push((live, receipt));
+        matches.push((live(&path)?, receipt));
     }
     if urls.len() > 1 {
         let urls: Vec<_> = urls.into_iter().collect();
@@ -647,4 +807,137 @@ fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
         .into_iter()
         .max_by_key(|(live, receipt)| (*live, receipt.task))
         .ok_or_else(missing)
+}
+
+fn live(path: &Path) -> Result<bool> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(path.with_extension("live"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error).context("checking the live step"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Ci, Phase, Progress};
+
+    #[test]
+    fn a_live_step_on_an_older_worker_takes_a_retry_whatever_its_ci_says() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let work = PullWork {
+            peer: "worker".into(),
+            branch: "feature".into(),
+            commit: "a".repeat(40),
+            repo: Some(PullRepo {
+                host: "github.com".into(),
+                slug: "acme/app".into(),
+            }),
+            workers: Vec::new(),
+        };
+        let dir = profile.pull_retries_dir();
+        let mut watch = Watching::keep(&dir, "run", "ship", 7, &pull, work).unwrap();
+        assert!(request(&profile, "7").is_err(), "nothing reported yet");
+
+        let older = Progress {
+            pull: Some(pull),
+            ci: Some(Ci::Passing),
+            ..Progress::new(Phase::PullRequest, "waiting for a person")
+        };
+        watch.observe(&older).unwrap();
+        // The worker confirms no ask, and may report nothing new between them.
+        for _ in 0..2 {
+            assert!(matches!(request(&profile, "7"), Ok(Requested::Live(_))));
+            let mut sent = None;
+            watch
+                .send(|ask, offer| {
+                    sent = Some((ask, offer));
+                    true
+                })
+                .unwrap();
+            assert_eq!(sent, Some((Ask::Retry, None)));
+        }
+        assert!(request_ci(&profile, "7").is_err());
+
+        let current = Progress {
+            pull_answer: Some(0),
+            ..older
+        };
+        watch.observe(&current).unwrap();
+        let Err(refused) = request(&profile, "7") else {
+            panic!("a current worker says what a Retry would do");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Retry does nothing here: CI passed on this head"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_ask_goes_again_after_its_agent_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let dir = profile.pull_retries_dir();
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let keep = || {
+            let work = PullWork {
+                peer: "worker".into(),
+                branch: "feature".into(),
+                commit: "a".repeat(40),
+                repo: Some(PullRepo {
+                    host: "github.com".into(),
+                    slug: "acme/app".into(),
+                }),
+                workers: Vec::new(),
+            };
+            Watching::keep(&dir, "run", "ship", 7, &pull, work).unwrap()
+        };
+        let offers = |answered| Progress {
+            pull: Some(pull.clone()),
+            pull_offer: Some(3),
+            retry: true,
+            pull_answer: Some(answered),
+            ..Progress::new(Phase::PullRequest, "waiting for a person")
+        };
+        let sent = |watch: &mut Watching| {
+            let mut sent = None;
+            watch
+                .send(|ask, offer| {
+                    sent = Some((ask, offer));
+                    true
+                })
+                .unwrap();
+            sent
+        };
+
+        let mut watch = keep();
+        watch.observe(&offers(0)).unwrap();
+        request(&profile, "7").unwrap();
+        assert_eq!(sent(&mut watch), Some((Ask::Retry, Some(3))));
+        watch.keep_asks_if(|| true);
+        drop(watch);
+
+        let mut watch = keep();
+        watch.observe(&offers(0)).unwrap();
+        assert!(request(&profile, "7").is_err(), "one ask at a time");
+        assert_eq!(sent(&mut watch), Some((Ask::Retry, Some(3))));
+        watch.observe(&offers(3)).unwrap();
+        assert_eq!(sent(&mut watch), None);
+        request(&profile, "7").unwrap();
+
+        // Its step isn't left running: the ask goes with it.
+        drop(watch);
+        assert_eq!(sent(&mut keep()), None);
+    }
 }

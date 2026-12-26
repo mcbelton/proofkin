@@ -1,6 +1,15 @@
 {
   "claims": [
     {
+      "id": "PR-CI-RETRY-FAILING-TESTS-4022",
+      "area": "plans",
+      "claim": "A CI fix whose failing-tests check times out on a loaded worker waits without using a try and checks the same work without the model. On an idle worker it retries with smaller, separately timed batches. If the last try times out and another CI fix remains it takes that fix on the same head without asking a person.",
+      "tests": [
+        "pull_reviews::a_loaded_failing_tests_timeout_waits_without_spending_a_try_or_rerunning_the_model",
+        "pull_reviews::an_idle_failing_tests_timeout_splits_the_batches_and_uses_the_next_fix_before_asking"
+      ]
+    },
+    {
       "id": "ROUND-CHECK-TIMEOUT-ON-LOADED-WORKER-WAITS-3365",
       "area": "pull-requests",
       "claim": "A pull request's review round or CI fix whose check times out while its worker is loaded (all its task slots in use with other tasks, its memory or disk space under its floor, or its machine's task budget full) doesn't spend one of its three tries: it keeps what its model changed and its answer, the step's card says it is waiting for the machine without using a try, and its next try checks the same work again without running the model. It waits so three times at most, after which such a timeout counts as a machine stop again. The same timeout on an idle worker counts as a try and keeps nothing, as before (issue #3365).",

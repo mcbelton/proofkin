@@ -47,6 +47,10 @@ head, as after any push.
 - **Run CI again** on the step's card, or `POST /api/pr/run-ci` with `{"pr": "1363"}` (a
   number or the pull request's URL), pushes the empty commit at once, whatever the status
   page says and however many the step pushed. It counts as one of the two.
+  The step must have confirmed that CI didn't start. Otherwise the API returns `409`
+  and says why. If CI ran and failed and the step needs a person, use **Try another
+  round** instead. If CI starts between your request and the step's next look, the
+  step reports that in its progress and pushes nothing.
 
 None of this is a CI failure: no CI fix round runs and no attempt is spent.
 

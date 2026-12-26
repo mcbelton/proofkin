@@ -119,6 +119,12 @@ impl Inner {
         restarts: &mut CiRestarts,
     ) -> CiStart {
         let redact = |text: &str| crate::redact::redact(text).0;
+        // Its notice of the CI it started answers its owner's ask.
+        let answer = || {
+            if asked && let Some(asks) = self.pull_asks(id, task_id) {
+                asks.answer();
+            }
+        };
         let unread = restarts
             .read_back(pulls, &share.name, &ask.branch, &tip.commit, opened.number)
             .await;
@@ -164,6 +170,7 @@ impl Inner {
                     if let Err(error) = recorded.await {
                         note += &format!(" (couldn't record it in the folder's clone: {error:#})");
                     }
+                    answer();
                     self.pull_notice(id, task_id, opened, &redact(&note));
                     return CiStart::Queued;
                 }
@@ -230,6 +237,7 @@ impl Inner {
                         note +=
                             &format!(" (couldn't record it in the folder's clone: {unrecorded})");
                     }
+                    answer();
                     self.pull_notice(id, task_id, opened, &redact(&note));
                     CiStart::Pushed(commit)
                 }
@@ -284,7 +292,7 @@ impl Inner {
     }
 
     /// Tells the step's card, and its requester's owner in the feed, `text` (#1367).
-    fn pull_notice(&self, id: &EndpointId, task_id: u64, opened: &Opened, text: &str) {
+    pub(super) fn pull_notice(&self, id: &EndpointId, task_id: u64, opened: &Opened, text: &str) {
         self.send_progress(
             id,
             task_id,

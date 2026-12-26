@@ -483,7 +483,6 @@ function stepRetryChoice(task, progress, runs) {
     // A review wait lists its own actions: Address review comments, and a retry of anything
     // else it waits for.
     if (progress?.needs?.threads?.length) return null;
-    // For reviews and CI the agent sets retry only after both budgets are spent.
     // Counts alone can't say whether this head has a retry left, or a cancelled job needs one.
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }
