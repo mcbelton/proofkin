@@ -907,7 +907,7 @@ struct Shared {
     tasks: Mutex<Vec<TaskView>>,
     page_state: live::PageState,
     page_watchers: live::Watchers,
-    skills: cached::Cached<Arc<Value>>,
+    skills: cached::Cached<Arc<playbooks::SkillListing>>,
     workers: cached::Cached<Result<Arc<Value>, String>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
