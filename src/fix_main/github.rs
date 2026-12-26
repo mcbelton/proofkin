@@ -14,6 +14,11 @@ use crate::tracker::GhApi;
 /// The most pages of an issue's comments read, 100 a page.
 const COMMENT_PAGES: u32 = 10;
 
+/// The completed push runs of a workflow read at a time, and the most pages of them: GitHub
+/// lists at most 1,000 runs of a filtered search.
+const PUSH_RUNS_PER_PAGE: usize = 20;
+const PUSH_RUN_PAGES: u32 = 50;
+
 /// An issue as GitHub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OpenIssue {
@@ -46,6 +51,8 @@ pub(super) struct Run {
     pub(super) id: u64,
     pub(super) workflow_id: u64,
     pub(super) workflow: String,
+    /// What started it, such as `push` or `schedule`.
+    pub(super) event: String,
     pub(super) branch: String,
     pub(super) head_sha: String,
     pub(super) status: String,
@@ -68,6 +75,10 @@ impl Run {
         )
     }
 
+    fn cancelled(&self) -> bool {
+        self.completed() && self.conclusion.as_deref() == Some("cancelled")
+    }
+
     pub(super) fn passed(&self) -> bool {
         self.completed() && self.conclusion.as_deref() == Some("success")
     }
@@ -84,8 +95,7 @@ impl Run {
     /// [`Run::failed`], or, with `cancelled`, cancelled too: its issue says GitHub cancelled a
     /// job of this attempt after it ran past its time limit (#3120).
     pub(super) fn ended_failing(&self, cancelled: bool) -> bool {
-        self.failed()
-            || (cancelled && self.completed() && self.conclusion.as_deref() == Some("cancelled"))
+        self.failed() || (cancelled && self.cancelled())
     }
 
     fn of(v: &Value) -> Option<Run> {
@@ -94,6 +104,7 @@ impl Run {
             id: v["id"].as_u64()?,
             workflow_id: v["workflow_id"].as_u64().unwrap_or_default(),
             workflow: text("name"),
+            event: text("event"),
             branch: text("head_branch"),
             head_sha: text("head_sha"),
             status: text("status"),
@@ -252,28 +263,55 @@ impl Github {
         Ok(runs)
     }
 
-    /// The newest run of each workflow on the latest push, not the latest *failure*
-    /// (which could be on a commit the branch has long since fixed).
-    pub(super) async fn latest_push(&self, repo: &str, branch: &str) -> Result<Vec<Run>> {
-        let listed = self
-            .get(&format!(
-                "repos/{repo}/actions/runs?branch={}&event=push&per_page=100",
-                crate::repo_account::percent_encode(branch)
-            ))
-            .await?;
-        let mut runs = listed["workflow_runs"]
-            .as_array()
-            .context("GitHub didn't list the branch's push runs")?
-            .iter()
-            .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
-            .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
-            .collect::<Result<Vec<_>>>()?;
-        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
-        if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
-            let mut workflows = std::collections::BTreeSet::new();
-            runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
+    /// The newest run of each workflow on the latest push, or, for a workflow a
+    /// PR waits for, its latest completed push run even on a busy branch, where newer pushes
+    /// can cancel the runs before them: a cancelled run doesn't count.
+    pub(super) async fn push_runs(
+        &self,
+        repo: &str,
+        branch: &str,
+        waiting_for: Option<u64>,
+    ) -> Result<Vec<Run>> {
+        let filter = format!(
+            "branch={}&event=push",
+            crate::repo_account::percent_encode(branch)
+        );
+        let path = match waiting_for {
+            Some(id) => format!(
+                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page={PUSH_RUNS_PER_PAGE}"
+            ),
+            None => format!("repos/{repo}/actions/runs?{filter}&per_page=100"),
+        };
+        for page in 1..=PUSH_RUN_PAGES {
+            let endpoint = if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let listed = self.get(&endpoint).await?;
+            let rows = listed["workflow_runs"]
+                .as_array()
+                .context("GitHub didn't list the branch's push runs")?;
+            let mut runs = rows
+                .iter()
+                .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
+                .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
+                .collect::<Result<Vec<_>>>()?;
+            runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+            let Some(id) = waiting_for else {
+                if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
+                    let mut workflows = std::collections::BTreeSet::new();
+                    runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
+                }
+                return Ok(runs);
+            };
+            runs.retain(|run| run.workflow_id == id && run.completed() && !run.cancelled());
+            runs.truncate(1);
+            if !runs.is_empty() || rows.len() < PUSH_RUNS_PER_PAGE {
+                return Ok(runs);
+            }
         }
-        Ok(runs)
+        Ok(Vec::new())
     }
 
     /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them

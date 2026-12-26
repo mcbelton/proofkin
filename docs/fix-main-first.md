@@ -344,8 +344,23 @@ on main is the pull request's own failure.
 If every failure matches, the card and a pull request comment name the
 issue or push run and say the step is waiting for main's fix. This works even after
 both CI fixes are spent: neither the wait nor the update uses a round.
-Once the matching issues close and no run on the latest push is pending or failing,
-the step takes the newer main and lets CI run again. If only some tests match,
+The wait ends once the issues it came from are closed and the latest completed push run
+of each workflow that failed on main passed
+([#3857](https://github.com/mcbelton/proofkin/issues/3857)). A newer push's run still in
+progress doesn't hold it, so later merges to main don't keep the step waiting; a latest
+completed run that still fails does. Cancelled runs don't count. A break in a run that no
+push started, such as a nightly, needs no later push run, since its workflow may never run
+on one: closing its issue is enough, unless a newer push run of that workflow failed.
+The step then updates the branch with main at once,
+with no model run and no round used, and lets CI run again. The card and a comment say so.
+Re-running the failed jobs can't pick up main's fix, because GitHub re-runs reuse the old
+merge commit. A re-run while the step waits doesn't end the wait or spend a CI fix: if
+main's fix is in, the step updates the branch at once, and if not it goes on waiting.
+While it waits, the card says what for, as in *waiting for main's fix: #3839 is open*, and
+once the fix is in, *main's fix is in: updating the branch*. While something else fails on
+main's latest commit, it says so and goes on waiting. A new failure that main doesn't share
+ends the wait.
+If only some tests match,
 the model gets the other failures to fix and is told to leave the matching tests to main,
 or the step asks a person if it has no CI fix left.
 This is separate from the merge hold, which starts only after the triage finds a real break.

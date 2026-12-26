@@ -122,6 +122,9 @@ pub(crate) struct RetryRound {
     pub(crate) kept: Option<KeptRound>,
     /// A CI fix leaves these tests to main, without counting a round if it waits.
     pub(crate) main: super::ci::MainFailures,
+    /// The update with main's fix failed, so its head still builds the merge without it: a
+    /// green re-run there isn't readiness to merge.
+    pub(crate) lacks_main: bool,
     /// The failed attempts already considered on this head, not later jobs or re-runs.
     pub(crate) compared: Vec<super::FailedCheck>,
     /// Known flakes of its head, which a CI fix leaves alone.
@@ -393,6 +396,7 @@ impl RetryRound {
             self.ci_instructions = CiInstructions::Initial;
         }
         self.main = super::ci::MainFailures::default();
+        self.lacks_main = false;
         self.done = !has_round;
         self.needs_person = !has_round;
     }

@@ -667,6 +667,9 @@ pub(crate) async fn flaky_tests(
 pub(crate) struct MainCi {
     /// Issue number to the reported run and its list of failing tests, if any.
     pub(crate) issues: BTreeMap<u64, (u64, Vec<String>)>,
+    /// Run to its workflow and whether a push started it, including runs named by issues on
+    /// earlier pushes.
+    pub(crate) workflows: BTreeMap<u64, (u64, bool)>,
     pub(crate) failed_runs: Vec<u64>,
     pub(crate) pending: bool,
 }
@@ -681,29 +684,23 @@ pub(crate) async fn main_ci(
     let gh = Github::new(creds.clone());
     let mut ci = MainCi::default();
     for issue in gh.open_with(&repo.slug, P0).await? {
-        let Some(run) = run_of_repo_named(&issue.body, &repo.slug) else {
+        let Some(id) = run_of_repo_named(&issue.body, &repo.slug) else {
             continue;
         };
         if has_label(&issue.labels, FLAKY) {
             continue;
         }
-        if issue.bot {
+        let run = if issue.bot {
             // The reporting workflow itself may still be running.
-            if gh
-                .run_if_any(&repo.slug, run)
-                .await?
-                .is_none_or(|r| r.branch != repo.branch)
-            {
-                continue;
-            }
-        } else if !gh.can_push(&repo.slug, &issue.author).await?
-            || gh
-                .failed_run(&repo.slug, &repo.branch, &issue.body)
-                .await?
-                .is_none()
-        {
+            gh.run_if_any(&repo.slug, id).await?
+        } else if gh.can_push(&repo.slug, &issue.author).await? {
+            gh.failed_run(&repo.slug, &repo.branch, &issue.body).await?
+        } else {
+            None
+        };
+        let Some(run) = run.filter(|r| r.branch == repo.branch) else {
             continue;
-        }
+        };
         // As for the merge hold, the pull request fixing main mustn't wait for itself.
         if closes
             .iter()
@@ -717,15 +714,46 @@ pub(crate) async fn main_ci(
             .into_iter()
             .flat_map(|(_, list)| failing_tests(list))
             .collect();
-        ci.issues.insert(issue.number, (run, tests));
+        ci.workflows
+            .insert(run.id, (run.workflow_id, run.event == "push"));
+        ci.issues.insert(issue.number, (run.id, tests));
     }
-    for run in gh.latest_push(&repo.slug, &repo.branch).await? {
+    for run in gh.push_runs(&repo.slug, &repo.branch, None).await? {
         if run.failed() {
             ci.failed_runs.push(run.id);
+            ci.workflows.insert(run.id, (run.workflow_id, true));
         }
         ci.pending |= !run.completed();
     }
     Ok(ci)
+}
+
+/// Once a break is matched, an edit to its report or an expired run isn't a closure.
+pub(crate) async fn open_main_p0s(
+    creds: &crate::github::GithubCredentials,
+    repo: &crate::github::Repo,
+) -> Result<BTreeSet<u64>> {
+    Ok(Github::new(creds.clone())
+        .open_with(&repo.slug, P0)
+        .await?
+        .into_iter()
+        .filter(|issue| !has_label(&issue.labels, FLAKY))
+        .map(|issue| issue.number)
+        .collect())
+}
+
+/// The newest completed push of this workflow that wasn't cancelled, even on a busy default
+/// branch, and whether it passed.
+pub(crate) async fn completed_push(
+    creds: &crate::github::GithubCredentials,
+    repo: &crate::github::Repo,
+    workflow: u64,
+) -> Result<Option<(u64, bool)>> {
+    Ok(Github::new(creds.clone())
+        .push_runs(&repo.slug, &repo.branch, Some(workflow))
+        .await?
+        .first()
+        .map(|run| (run.id, run.passed())))
 }
 
 pub(crate) async fn failed_run_jobs(
@@ -1139,7 +1167,11 @@ impl Intake<'_> {
                 }
                 Source::Person {
                     login: issue.author.clone(),
-                    run: self.gh.failed_run(repo, branch, &issue.body).await?,
+                    run: self
+                        .gh
+                        .failed_run(repo, branch, &issue.body)
+                        .await?
+                        .map(|r| r.id),
                 }
             }
         };
@@ -1203,7 +1235,7 @@ impl Github {
     /// default branch: the break the issue shows, also once its failed jobs were re-run since
     /// (see [`Github::failed_attempt`]). None when it names none, or one GitHub doesn't have or
     /// that didn't fail there.
-    async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<u64>> {
+    async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<Run>> {
         let Some(id) = run_of_repo_named(body, repo) else {
             return Ok(None);
         };
@@ -1217,7 +1249,7 @@ impl Github {
         Ok(self
             .failed_attempt(repo, &run, &cancelled_jobs(body))
             .await?
-            .map(|_| run.id))
+            .map(|_| run))
     }
 }
 
