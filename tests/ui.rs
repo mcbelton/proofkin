@@ -26731,7 +26731,8 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// the page's functions that ran it, by the whole heaviest path of them, with its script and
 /// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
 /// their mode says; and a missed long task budget names each kind of long task before a second
-/// of one kind. Both cold fixtures fail above 100 ms per endpoint or 200 ms per task (#3688).
+/// of one kind. Cold tasks over 200 ms fail on both fixtures. API answers over 100 ms fail
+/// on 1x but warn on 10x until #4152; one that failed or never finished fails on both.
 #[test]
 fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
     let cases =
