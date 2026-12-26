@@ -29,9 +29,9 @@
 //! drops is a problem of the draft. A draft with no claims or with a placeholder goes back to
 //! the model once, with those problems named. Then, without the model, option-shaped words in
 //! its steps' text go in backticks, and any placeholder left is taken out of its text and asked
-//! of the owner instead ([`tidy`]). The plan conventions come from each linked repository's
-//! branch as its clone fetched it, not from a working copy that may be behind, and the draft's
-//! first lines name that commit ([`Linked::load_fetched`]). The owner's drafts in the Plan box
+//! of the owner instead ([`tidy`]). The plan conventions and maps of tracked paths come from
+//! each linked repository's branch as its clone fetched it, not from a working copy that may
+//! be behind ([`Linked::load_for_draft`]). The owner's drafts in the Plan box
 //! are told the tracker's other open issues that no running plan works on, to take in those
 //! that touch the same work ([`related`], #2309), and drafts lay out independent steps in
 //! parallel, joined by a fan-in step before the review.
@@ -42,6 +42,7 @@
 //! repositories or permissions the owner didn't ask for, and the plan's description says that it
 //! came from the Inbox.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -504,7 +505,7 @@ impl Available {
         // Read at each repository's branch as the clone just fetched it, not its working copy
         // (#2277).
         let conventions = match RepoStore::load(&profile.repos_path()) {
-            Ok(store) => Linked::load_fetched(&store).await,
+            Ok(store) => Linked::load_for_draft(&store, &peers).await,
             Err(e) => Linked {
                 left_out: vec![format!("the linked repositories: {e:#}")],
                 ..Linked::default()
@@ -1036,10 +1037,61 @@ fn with_label_priority(plan: String, request: &Request) -> String {
     }
 }
 
+/// Keep one line per entry, including when a tracked name contains a newline.
+pub(crate) fn file_map(repo: &crate::github::Repo, commit: &str, files: &[&str]) -> String {
+    const LIMIT: usize = 2_000;
+    let mut text = format!(
+        "Folder {} ({}/{} at {:.7}):\n",
+        repo.name, repo.host, repo.slug, commit
+    );
+    let mut entries = files.len();
+    let mut folded = BTreeSet::new();
+    if entries > LIMIT {
+        text += &format!("Map folded: the repository tracks {entries} paths.\n");
+        // A directory always covers at least as many paths as any of its descendants.
+        let mut counts = BTreeMap::new();
+        for file in files {
+            if let Some((dir, _)) = file.split_once('/') {
+                *counts.entry(dir).or_insert(0) += 1;
+            }
+        }
+        let mut dirs: Vec<_> = counts.into_iter().collect();
+        dirs.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        for (dir, count) in dirs.into_iter().take(LIMIT - 1) {
+            if entries <= LIMIT || count == 1 {
+                break;
+            }
+            text += &format!("{}/ ({count} tracked paths)\n", dir.escape_debug());
+            folded.insert(dir);
+            entries -= count - 1;
+        }
+    }
+    // Even after folding, a very flat tree may have more than LIMIT root entries.
+    let keep = LIMIT - folded.len() - usize::from(entries > LIMIT);
+    let visible = files.iter().filter(|file| match file.split_once('/') {
+        Some((dir, _)) => !folded.contains(dir),
+        None => true,
+    });
+    for file in visible.take(keep) {
+        if file.chars().any(char::is_control) {
+            text += &file.escape_debug().to_string();
+        } else {
+            text += file;
+        }
+        text.push('\n');
+    }
+    if entries > LIMIT {
+        text += &format!("./ ({} more tracked paths)\n", entries - LIMIT + 1);
+    }
+    text
+}
+
 /// What the prompt asks of a step's text about files (#1171): what the step changes, apart
 /// from what it reads, as the overlap warnings count only the files a step's sentences say it
 /// changes (#2346).
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
+    When a repository map is given, name only paths listed in that repository's map or paths \
+    a step creates. Don't guess paths inside folded directories.\n\n\
     In a step's text, name the files the step changes apart from those it only reads: say \
     what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
     its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
@@ -1103,7 +1155,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "You write plans for Proofkin, which runs them: each step is a task for an agent's \
          model, a sign-off, a team step or a pull request, on the peers and folders listed \
          below, and checks prove the work. Write the plan the owner asks for. Don't do the \
-         work yourself: this folder is empty, and you need nothing from it.\n\n",
+         work yourself: this folder is empty, and any repository maps are given in this prompt.\n\n",
     );
     let goal = redacted(&request.goal);
     if !goal.is_empty() {
@@ -1261,6 +1313,13 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  connected peer that can run it there), unless the owner's goal names a peer \
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
+    }
+    if !available.conventions.file_maps.is_empty() {
+        text += "\n\n## Repository maps (tracked paths only)";
+        for map in available.conventions.file_maps.values() {
+            text += "\n\n";
+            text += &wrap("repository map", &redacted(map));
+        }
     }
     let policy = crate::models::policy::Policy::default();
     let menus = crate::models::policy::menus_text(&available.peers, &available.squads, &policy);
@@ -2083,7 +2142,6 @@ pub async fn draft_offline(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use super::*;
@@ -3972,6 +4030,143 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
+    fn map_repo(f: &Fixture) -> crate::github::Repo {
+        let path = f.dir.path().join("app");
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q"]);
+        git(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        }
+    }
+
+    async fn draft_with_map(f: &mut Fixture, repo: crate::github::Repo) -> (Drafted, String) {
+        let store = RepoStore { repos: vec![repo] };
+        f.available.conventions = Linked::load_for_draft(&store, &f.available.peers).await;
+        let model = Scripted::new(&[fenced(GOOD)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        (drafted, model.asked().remove(0).0.prompt)
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_only_tracked_paths_at_the_conventions_commit_once_per_repository() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        let shares = &mut f.available.peers[0].shares;
+        shares[0].repo = Some(repo.slug.clone());
+        shares.push(ShareInfo {
+            name: "other".into(),
+            repo: Some("Acme/App".into()),
+            ..Default::default()
+        });
+        let root = &repo.path;
+        std::fs::create_dir(root.join(".proofkin")).unwrap();
+        std::fs::write(
+            root.join(crate::plan::conventions::FILE),
+            "Use small steps.\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/line reader.rs"), "PRIVATE-PARSER-CONTENTS").unwrap();
+        std::fs::write(root.join("parser.toml"), "PRIVATE-SETTINGS").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "Draft from here"]);
+        let commit = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["update-ref", "refs/remotes/origin/main", &commit]);
+        git(root, &["mv", "parser.toml", "later.toml"]);
+        git(root, &["commit", "-qm", "Working copy is ahead"]);
+        std::fs::write(root.join("untracked.toml"), "UNTRACKED-CONTENTS").unwrap();
+
+        let (drafted, asked) = draft_with_map(&mut f, repo).await;
+        let at = format!("acme/app at {:.7}", commit);
+        assert!(drafted.plan.contains(&format!("{at} (origin/main)")));
+        let rule = "name only paths listed in that repository's map or paths a step creates";
+        assert!(asked.contains(rule));
+        assert!(asked.contains(&format!(
+            "<external_content source=\"repository map\">\nFolder app (github.com/{at}):\n\
+             .proofkin/plan-conventions.md\nparser.toml\nsrc/line reader.rs\n</external_content>"
+        )));
+        assert_eq!(asked.matches("src/line reader.rs").count(), 1);
+        for absent in [
+            "later.toml",
+            "untracked.toml",
+            "PRIVATE-PARSER-CONTENTS",
+            "PRIVATE-SETTINGS",
+            "UNTRACKED-CONTENTS",
+        ] {
+            assert!(!asked.contains(absent), "{absent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_the_largest_directories_folded_until_the_map_fits() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        // No conventions file. Folding the two largest leaves exactly 2,000 entries.
+        for (dir, count) in [("a", 999), ("aa", 999), ("b", 1000), ("c/nested", 1001)] {
+            let path = repo.path.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            for n in 0..count {
+                std::fs::write(path.join(format!("{n}.txt")), "").unwrap();
+            }
+        }
+        git(&repo.path, &["add", "-A"]);
+        git(&repo.path, &["commit", "-qm", "Large tree"]);
+
+        let (_, asked) = draft_with_map(&mut f, repo).await;
+        let (_, paths) = asked
+            .split_once("Map folded: the repository tracks 3999 paths.\n")
+            .unwrap();
+        let (paths, _) = paths.split_once("\n</external_content>").unwrap();
+        assert_eq!(paths.lines().count(), 2000);
+        assert!(paths.contains("c/ (1001 tracked paths)"));
+        assert!(paths.contains("b/ (1000 tracked paths)"));
+        for prefix in ["a/", "aa/"] {
+            assert_eq!(paths.lines().filter(|l| l.starts_with(prefix)).count(), 999);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_a_capped_flat_map_even_when_conventions_are_invalid() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        let root = &repo.path;
+        for n in 0..2000 {
+            std::fs::write(root.join(format!("{n:04}.txt")), "").unwrap();
+        }
+        std::fs::create_dir(root.join(".proofkin")).unwrap();
+        std::fs::write(
+            root.join(crate::plan::conventions::FILE),
+            "---\nwait: invalid\n---\nUNUSABLE-CONVENTIONS\n",
+        )
+        .unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "Too many root entries"]);
+
+        let (_, asked) = draft_with_map(&mut f, repo).await;
+        assert!(asked.contains("wait: takes overlapping or off"));
+        assert!(!asked.contains("UNUSABLE-CONVENTIONS"));
+        let (_, paths) = asked
+            .split_once("Map folded: the repository tracks 2001 paths.\n")
+            .unwrap();
+        let (paths, _) = paths.split_once("\n</external_content>").unwrap();
+        assert_eq!(paths.lines().count(), 2000);
+        assert!(paths.starts_with(".proofkin/plan-conventions.md\n0000.txt\n"));
+        assert!(paths.ends_with("1997.txt\n./ (2 more tracked paths)"));
+    }
+
     /// Issue #2277: the drafter reads a linked repository's plan conventions as origin's
     /// default branch has them, not from the clone's working copy, which is a commit behind
     /// here; and the draft's first lines name that commit. Fetching fails (the profile has no
@@ -4066,6 +4261,9 @@ mod tests {
             asked.contains("NEW-CONVENTIONS-TEXT") && !asked.contains("OLD-CONVENTIONS-TEXT"),
             "{asked}"
         );
+        assert!(asked.contains(&format!(
+            "Folder app (github.com/acme/app at {commit}):\n{FILE}\n</external_content>"
+        )));
         let header = format!(
             "// Drafted by copilot (gpt-6-sol): Fix the parser\n\
              // Drafted with the plan conventions of acme/app at {commit} (origin/main)\n"

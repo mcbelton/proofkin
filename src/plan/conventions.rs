@@ -495,6 +495,9 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .args(["-c", "core.quotepath=off"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Even a partial clone must answer from local objects or not at all.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     for var in crate::profile::INHERITED_CREDENTIAL_VARS {
@@ -632,28 +635,33 @@ fn missing_docs(conventions: &Conventions, files: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The shared docs of `conventions` (see [`missing_docs`]) that `repo`'s branch doesn't have
-/// at `commit`; none where its files can't be listed: the drafter and the plan check then
-/// take them all for files the branch has.
-async fn missing_at(
-    repo: &crate::github::Repo,
-    conventions: &Conventions,
-    commit: &str,
-) -> Vec<String> {
+/// One listing for both the drafter's map and its check for missing shared docs. If it
+/// fails, omit the map and don't assume any doc is missing.
+async fn tracked_at(repo: &crate::github::Repo, commit: &str) -> Option<String> {
     let args = ["ls-tree", "-r", "-z", "--name-only", commit];
     match git(&repo.path, &args).await {
-        Ok(listed) => {
-            let files: Vec<&str> = listed.split('\0').filter(|f| !f.is_empty()).collect();
-            missing_docs(conventions, &files)
-        }
+        Ok(listed) => Some(listed),
         Err(e) => {
             eprintln!(
                 "could not list the files of {} at {commit}: {e:#}",
                 repo.slug
             );
-            Vec::new()
+            None
         }
     }
+}
+
+/// As for step conventions, prefer the repository the peer reports to the folder name.
+fn shared_for_steps(repo: &crate::github::Repo, peers: &[PeerInfo]) -> bool {
+    peers
+        .iter()
+        .flat_map(|p| &p.shares)
+        .any(|share| match share.repo_parts() {
+            Some((host, slug)) => {
+                host.eq_ignore_ascii_case(&repo.host) && slug.eq_ignore_ascii_case(&repo.slug)
+            }
+            None => share.repo.is_none() && share.name == repo.name,
+        })
 }
 
 /// Whether `sentence`, which says a step changes `file`, tells it to create the file (#2487):
@@ -708,6 +716,8 @@ pub struct Linked {
     /// Where each of [`Self::repos`] was read, when it was read at a commit of its
     /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
     pub read_at: Vec<ReadAt>,
+    /// Bounded tracked paths for step folders, once per repository (lowercase host/slug).
+    pub file_maps: BTreeMap<String, String>,
     pub running: Vec<Running>,
     /// The plans of [`Self::running`] that haven't started: their waits hold them, and they
     /// haven't passed the check at their start ([`Self::overlap_waits`]). They hold no other
@@ -796,6 +806,12 @@ impl Linked {
     /// was read at, and [`RepoConventions::missing_docs`] the shared docs that commit doesn't
     /// have (#2487).
     pub async fn load_fetched(store: &RepoStore) -> Self {
+        Self::load_for_draft(store, &[]).await
+    }
+
+    /// Like [`Self::load_fetched`], also mapping the repositories of folders `peers` share,
+    /// even those without usable conventions.
+    pub(crate) async fn load_for_draft(store: &RepoStore, peers: &[PeerInfo]) -> Self {
         let mut linked = Self::default();
         for repo in &store.repos {
             let at = branch_head(repo).await;
@@ -803,12 +819,26 @@ impl Linked {
                 Some((_, commit)) => Conventions::read_at(&repo.path, commit).await,
                 None => Conventions::read(&repo.path),
             };
+            let mut missing = Vec::new();
+            if let Some((_, commit)) = &at {
+                let key = format!("{}/{}", repo.host, repo.slug).to_ascii_lowercase();
+                let map = !linked.file_maps.contains_key(&key) && shared_for_steps(repo, peers);
+                if (map || matches!(read, Ok(Some(_))))
+                    && let Some(listed) = tracked_at(repo, commit).await
+                {
+                    let files: Vec<_> = listed.split_terminator('\0').collect();
+                    if let Ok(Some(conventions)) = &read {
+                        missing = missing_docs(conventions, &files);
+                    }
+                    if map {
+                        linked
+                            .file_maps
+                            .insert(key, crate::plan_draft::file_map(repo, commit, &files));
+                    }
+                }
+            }
             match read {
                 Ok(Some(conventions)) => {
-                    let missing = match &at {
-                        Some((_, commit)) => missing_at(repo, &conventions, commit).await,
-                        None => Vec::new(),
-                    };
                     if let Some((branch, commit)) = at {
                         linked.read_at.push(ReadAt {
                             repo: repo.slug.clone(),
@@ -847,7 +877,13 @@ impl Linked {
                 continue;
             };
             if let Some((_, commit)) = branch_head(repo).await {
-                linked.missing_docs = missing_at(repo, &linked.conventions, &commit).await;
+                linked.missing_docs = tracked_at(repo, &commit)
+                    .await
+                    .map(|listed| {
+                        let files: Vec<_> = listed.split_terminator('\0').collect();
+                        missing_docs(&linked.conventions, &files)
+                    })
+                    .unwrap_or_default();
             }
         }
     }
