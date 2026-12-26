@@ -1464,6 +1464,7 @@ async fn start_plan_for(s: &AppState, text: &str, via: &'static str) -> Result<W
         let result = done.await.unwrap_or_else(|_| crate::schedule::Outcome {
             verdict: "cancelled: the run was stopped".to_owned(),
             run_id: None,
+            all_steps_done: None,
         });
         *slot.lock().unwrap() = Some(result);
         shared.changed.notify_waiters();

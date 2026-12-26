@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SCH-RESUME-3618",
+      "area": "web UI",
+      "claim": "A run that resumes a scheduled run, by hand or automatically, is saved with that schedule's name unless it has its own, so the schedule's All runs filter lists it too.",
+      "tests": [
+        "lib::resume::a_resumed_run_keeps_the_name_of_the_schedule_that_launched_it"
+      ]
+    }
+  ]
+}

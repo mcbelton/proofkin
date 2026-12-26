@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SCH-UPGRADE-3618",
+      "area": "web UI",
+      "claim": "A schedule saved by an older release, with only its last run's id, keeps that run in its history with its start time and result when the next run starts or can't start. When a later slot's failed start had already replaced the result, it is kept as unknown.",
+      "tests": [
+        "lib::schedule::a_schedule_from_an_older_release_keeps_its_last_run_when_the_next_one_starts"
+      ]
+    }
+  ]
+}

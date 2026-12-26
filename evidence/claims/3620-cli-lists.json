@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CLI-LISTS-3620",
+      "area": "cli",
+      "claim": "When there is nothing to show, schedule list and monitor list name the profile and the command to add one, and ops incidents names the profile and the requested time window. Monitor help describes list, remove and how --check selects a named folder check.",
+      "tests": [
+        "bin::ops::empty_schedule_list_names_the_profile_and_how_to_add_a_schedule",
+        "bin::ops::empty_monitor_list_names_the_profile_and_how_to_add_a_monitor",
+        "bin::ops::empty_incident_list_names_the_profile_and_requested_time_window",
+        "bin::ops::monitor_help_explains_list_remove_and_the_folder_check_name"
+      ]
+    }
+  ]
+}
