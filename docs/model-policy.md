@@ -129,8 +129,8 @@ the peer running the round offers: those its account lists (Copilot), or its own
 - **The repository's `models:`** ([The owner's models](#the-owners-models)), as the round's
   checkout of the pull request has them, hold over the policy for the round's kind of work:
   their model where the peer offers it, else the policy's pick, and their effort as the
-  model takes it. Conventions that can't be read count as none, and the round's report says
-  why. A plan's `model:` and `effort:` don't apply to a pull request step, nor to its rounds.
+  model takes it. Conventions that can't be read, or a `models:` that is left out for a bad
+  value, count as none, and the round's report says why. A plan's `model:` and `effort:` don't apply to a pull request step, nor to its rounds.
 - **Where the peer doesn't offer the usual pick**, the round takes the nearest it offers, as a
   step does ([How a pick is made](#how-a-pick-is-made)). Where the peer lists no model to pick
   among, as Claude and Codex list none, it runs the model the policy or `models:` names where

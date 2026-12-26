@@ -2963,7 +2963,7 @@ mod tests {
         std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
         std::fs::write(
             clone.join(crate::plan::conventions::FILE),
-            "---\nsquad: devs\nchecks: ci\nverify: test, lint\nwait: overlapping\n---\n\
+            "---\nsquad: devs\nchecks: ci\nfuture: on\nverify: test, lint\nwait: overlapping\n---\n\
              A change gets a step for each area it changes, then its pull request.\n",
         )
         .unwrap();
@@ -3028,6 +3028,19 @@ mod tests {
             assert_eq!(step.share.as_deref(), Some("app"));
         }
         assert_eq!(plan.steps[0].checks, ["test", "lint"]);
+        let warnings: Vec<_> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("plan_conventions"))
+            .map(|p| p.message.as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            [format!(
+                "plan conventions: `future:` isn't known to this agent (v{}): it is left out",
+                env!("CARGO_PKG_VERSION")
+            )]
+        );
         let asked = &model.asked()[0].0.prompt;
         for said in [
             "## Plan conventions",
