@@ -32,7 +32,7 @@ const sandbox = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), stat
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   showAuthError: () => assert.fail("the agent refused the page's token"),
   fetch: async (p, options = {}) => {
-    requests.push({ method: options.method ?? "GET", path: p, body: options.body });
+    requests.push({ method: options.method ?? "GET", path: p, body: options.body, signal: options.signal });
     const { status = 200, body } = await answer();
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
@@ -315,7 +315,88 @@ async function cancelledAndFailedCases() {
   });
 }
 
-dialogCases().then(cancelledAndFailedCases).then(() => {
+async function placementCases() {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  async function start(run = preview) {
+    const before = requests.length;
+    let finish;
+    const placements = new Promise((resolve) => { finish = resolve; });
+    const body = { ...run, placements_pending: true, failed: run.failed.map(({ places, ...f }) => f) };
+    answer = () => requests.at(-1).path.endsWith("/placements") ? placements : { body };
+    sandbox.openResumeDialog("r1", opener);
+    await settle();
+    assert.ok($("#resume-loading").hidden && !$("#resume-submit").hasAttribute("aria-disabled"));
+    assert.deepEqual(requests.slice(before).map((r) => [r.method, r.path]), [
+      ["GET", "/api/runs/r1/resume-preview"], ["GET", "/api/runs/r1/resume-preview/placements"],
+    ]);
+    assert.match($('#resume-failed [role="status"]').textContent, /peers and folders/);
+    assert.doesNotMatch($("#resume-failed").textContent, /no other peer/);
+    assert.equal($("#resume-failed select"), null);
+    return finish;
+  }
+
+  const finish = await start();
+  assert.match($("#resume-lists").textContent, /Reused \(1\).*impl.*Runs \(3\).*docs.*review.*ship/);
+  const back = fieldset("review").querySelector('input[value="send_back"]');
+  back.checked = true;
+  await fire(back, "change");
+  await type($("#resume-note"), "Check this again");
+  const timeout = field();
+  timeout.focus();
+  await type(timeout, "3h");
+  finish({ body: { failed: [
+    { step: "review", places: ["@w3:app"] }, { step: "docs", places: ["@w2:app"] },
+  ] } });
+  await settle();
+  assert.equal($('#resume-failed [role="status"]'), null);
+  assert.equal(document.activeElement, timeout);
+  assert.equal(field(), timeout);
+  assert.equal(field().value, "3h");
+  assert.ok(back.checked && $("#resume-on-review").disabled);
+  assert.match($("#resume-lists").textContent, /Reused \(0\).*Runs \(4\)/);
+  const where = $("#resume-on-docs");
+  where.value = "@w2:app";
+  await fire(where, "change");
+  assert.match($("#resume-lists").textContent, /runs again on @w2:app/);
+  assert.deepEqual(await resume(), {
+    steps: { docs: { how: "again", on: "@w2:app", timeout: "3h" }, review: { how: "send_back" } },
+    note: "Check this again",
+  });
+
+  const none = await start(stopped);
+  assert.match($("#resume-lists").textContent, /Reused \(0\).*Runs \(4\).*fix.*lint.*wait.*notes/);
+  none({ body: { failed: stopped.failed.map(({ step }) => ({ step, places: [] })) } });
+  await settle();
+  assert.match(fieldset("fix", "was cancelled").textContent, /no other peer or folder/);
+  await fire($("#resume-cancel"), "click");
+
+  const incomplete = await start();
+  incomplete({ body: { failed: [{ step: "docs", places: ["@w2:app"] }] } });
+  await settle();
+  assert.match($('#resume-failed .form-error[role="alert"]').textContent, /didn't return the placement choices/);
+  assert.equal($("#resume-on-docs"), null, "don't offer a partial set of placements");
+  await fire($("#resume-cancel"), "click");
+
+  const late = await start();
+  const pending = requests.at(-1);
+  assert.deepEqual(await resume(), { steps: { docs: { how: "again", timeout: "2h" } } });
+  assert.ok(pending.signal.aborted);
+  const fail = await start();
+  late({ body: preview });
+  await settle();
+  assert.ok($('#resume-failed [role="status"]'), "an earlier reply can't settle this opening's request");
+  assert.equal($("#resume-on-docs"), null);
+  await type(field(), "4h");
+  fail({ status: 503, body: { error: "The plan check failed." } });
+  await settle();
+  assert.equal($('#resume-failed [role="status"]'), null);
+  assert.match($('#resume-failed .form-error[role="alert"]').textContent, /The plan check failed\./);
+  assert.equal($("#resume-error").textContent, "");
+  assert.equal(field().value, "4h");
+  assert.deepEqual(await resume(), { steps: { docs: { how: "again", timeout: "4h" } } });
+}
+
+dialogCases().then(cancelledAndFailedCases).then(placementCases).then(() => {
   console.log("ok: a step's card says what it used of its timeout, and Resume… gives each step that runs again a timeout");
 }, (err) => {
   console.error(err);

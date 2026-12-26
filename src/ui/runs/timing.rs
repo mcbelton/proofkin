@@ -1,4 +1,4 @@
-//! #3887: measure a warm detail read, not profile creation, peer startup or index building.
+//! #3887, #3965: measure HTTP reads, not profile creation, peer startup or index building.
 
 use std::fs;
 use std::time::{Duration, Instant};
@@ -12,6 +12,18 @@ use crate::test_peers::TestPeers;
 use crate::ui::images::tests::Boss;
 
 const HISTORY: usize = 927;
+
+type PreviewTimes = BTreeMap<String, Duration>;
+static PREVIEWS: Mutex<BTreeMap<PathBuf, PreviewTimes>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn record(profile: &Profile, part: &str, elapsed: Duration) {
+    if let Some(times) = PREVIEWS.lock().unwrap().get_mut(&profile.runs_dir()) {
+        assert!(
+            times.insert(part.to_owned(), elapsed).is_none(),
+            "repeated {part}"
+        );
+    }
+}
 
 async fn setup(s: &Shared) -> TestPeers {
     let profile = &s.info.profile;
@@ -228,6 +240,66 @@ async fn timed_get(boss: &Boss, path: &str) -> (Value, Duration) {
     (body, elapsed)
 }
 
+async fn measured(boss: &Boss, path: &str) -> (Value, Duration, PreviewTimes) {
+    let dir = boss.server.shared.info.profile.runs_dir();
+    PREVIEWS
+        .lock()
+        .unwrap()
+        .insert(dir.clone(), PreviewTimes::new());
+    let (body, elapsed) = timed_get(boss, path).await;
+    let times = PREVIEWS.lock().unwrap().remove(&dir).unwrap();
+    eprintln!("GET {path} {elapsed:?}: {times:#?}");
+    (body, elapsed, times)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without_preflight() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_runs(s, &peers);
+    save_receipts(&s.info.profile);
+    let path = "/api/runs/unstarted/resume-preview";
+    let (preview, elapsed, times) = measured(&boss, path).await;
+    assert_eq!(preview["reused"], json!([]));
+    assert_eq!(preview["runs"], json!(["work1", "work2", "work3", "work4"]));
+    assert_eq!(
+        times.keys().collect::<Vec<_>>(),
+        ["ledger", "load and checks"]
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "preview took {elapsed:?}"
+    );
+    assert_eq!(preview["placements_pending"], true);
+    let cancelled = preview["failed"].as_array().unwrap();
+    assert_eq!(cancelled.len(), 4);
+    for (step, id) in cancelled.iter().zip(preview["runs"].as_array().unwrap()) {
+        assert_eq!(&step["step"], id);
+        assert_eq!(step["cancelled"], true);
+        assert_eq!(step["movable"], true);
+        assert!(step.get("places").is_none());
+    }
+    let (placements, _, times) = measured(&boss, &format!("{path}/placements")).await;
+    assert!(times.contains_key("load and checks"));
+    assert!(times.contains_key("preflight base"));
+    assert!(!times.contains_key("ledger"));
+    let mut expected: Vec<_> = (1..=11).map(|i| format!("@worker{i}:app")).collect();
+    expected.sort();
+    expected.extend(["#any:app".into(), "#reviewers:app".into()]);
+    let failed = placements["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 4);
+    for (i, step) in failed.iter().enumerate() {
+        assert_eq!(step["step"], format!("work{}", i + 1));
+        assert_eq!(step["places"], json!(expected));
+        for place in &expected {
+            let label = format!("preflight work{} {place}", i + 1);
+            assert!(times.contains_key(&label), "no timing for {label}");
+        }
+    }
+    boss.agent.shutdown().await;
+}
+
 // Keep the standalone receipt scan as a control even when the preview skips it.
 // The last two columns measure separate requests, not sums of overlapping probes.
 async fn sample(boss: &Boss, id: &str, signed: usize) -> [Duration; 8] {
@@ -275,7 +347,11 @@ async fn sample(boss: &Boss, id: &str, signed: usize) -> [Duration; 8] {
         assert_eq!(preview["reused"].as_array().unwrap().len(), signed);
         let failed = preview["failed"].as_array().unwrap();
         assert_eq!(failed.len(), 4 - signed);
-        for step in failed {
+        let (placements, _) = timed_get(boss, &format!("{path}/resume-preview/placements")).await;
+        let choices = placements["failed"].as_array().unwrap();
+        assert_eq!(choices.len(), failed.len());
+        for (step, summary) in choices.iter().zip(failed) {
+            assert_eq!(step["step"], summary["step"]);
             let places = step["places"].as_array().unwrap();
             assert_eq!(
                 places
@@ -338,6 +414,21 @@ async fn warm_run_details_among_930_runs_verify_patches_and_offer_other_placemen
     let path = "/api/runs/older-1/resume-preview";
     let (preview, _) = timed_get(&boss, path).await;
     assert_eq!(preview["failed"][0]["pull_request"], 1);
+    assert!(preview["failed"][0].get("original_online").is_none());
+    let (placements, _) = timed_get(&boss, &format!("{path}/placements")).await;
+    let prepared = crate::resume::prepare_profile(
+        &s.info.profile,
+        "older-1",
+        &s.agent.id().to_string(),
+        &crate::resume::Ask::default(),
+    )
+    .unwrap();
+    let combined = prepared.preview(&s.agent.peers(), &s.squads.lock().unwrap(), None, |_| {
+        Vec::new()
+    });
+    for key in ["step", "places", "original_online"] {
+        assert_eq!(placements["failed"][0][key], combined["failed"][0][key]);
+    }
     let receipt = s.info.profile.pull_retries_dir().join("1.json");
     fs::write(receipt, "{").unwrap();
     let (preview, _) = timed_get(&boss, path).await;

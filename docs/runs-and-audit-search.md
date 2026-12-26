@@ -71,8 +71,10 @@ is a hint for the **Resume…** button, not a placement check. For a run with un
 `resume_refused` says why it can't be resumed while it is still going, is being resumed or is
 another agent's; otherwise it is null. Opening **Resume…** reads
 `GET /api/runs/{id}/resume-preview` separately, which follows the runs folder for a run that
-resumed this one, even if another process saved or removed it. The report, the uncached
-preview and the actual resume each check the run's signatures afresh.
+resumed this one, even if another process saved or removed it. When `placements_pending`
+is true, the dialog reads `GET /api/runs/{id}/resume-preview/placements` for other peers
+and folders. The report, both uncached preview reads and the actual resume each check
+the run's signatures afresh.
 
 `proofkin runs show <id> --profile <name>` and the API's `report` list each wait released
 by hand, with the time in UTC, who released it and where from. `GET /api/runs/{id}` also
