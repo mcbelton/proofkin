@@ -509,14 +509,18 @@ pub(super) async fn resume_preview(
     .await
 }
 
+/// A cancelled HTTP read doesn't stop spawn_blocking. Each read keeps its permit with the work
+/// so reopening a dialog can't start another 16 workers while those are still busy.
+static PLACEMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 pub(super) async fn resume_placements(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // A cancelled HTTP read doesn't stop spawn_blocking. Keep the permit with the work
-    // so reopening a dialog can't start another 16 workers while those are still busy.
-    static PLACEMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = PLACEMENTS.acquire().await.map_err(internal)?;
+    // Dropped with this future when the client goes away, which closes `request`: the work
+    // then starts no other check, so the next read waits only for those already running.
+    let (request, _open) = tokio::sync::oneshot::channel::<()>();
     read_resume_preview(s, id, move |s, id, resumed| {
         let _permit = permit;
         let peers = s.agent.peers();
@@ -524,7 +528,7 @@ pub(super) async fn resume_placements(
         let profile = s.profile_now();
         let (kb, skills) = (profile.knowledge(), profile.skills());
         let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-        let rows = resumed.placements(&peers, &squads, |plan, placement| {
+        let check = |plan: &Plan, placement: Option<(&str, &str)>| {
             let label = match placement {
                 Some((step, place)) => format!("preflight {step} {place}"),
                 None => "preflight base".into(),
@@ -532,7 +536,10 @@ pub(super) async fn resume_placements(
             timed_preview(s, id, &label, || {
                 crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
             })
-        });
+        };
+        let Some(rows) = resumed.placements(&peers, &squads, check, || request.is_closed()) else {
+            return Value::Null;
+        };
         let failed: Vec<_> = rows
             .into_iter()
             .map(|(step, places)| {

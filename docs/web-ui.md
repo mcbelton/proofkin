@@ -1063,7 +1063,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the steps it reuses and those that run, each with why. You can edit the choices or start
   the run while **Checking other peers and folders…** is shown. **Runs on** choices appear
   in place as `GET /api/runs/{id}/resume-preview/placements` answers, without disturbing
-  your edits or focus. If the choices can't load, the dialog says why beside them and
+  your edits or focus, and the line then says **Finished checking other peers and
+  folders.** Closing the dialog stops the checks that haven't started. While **Resume run**
+  starts the run, the choices and the note can't be edited; if the start fails, you can
+  edit them again. If the choices can't load, the dialog says why beside them and
   you can still resume without moving a step. If the agent finds the run can no longer
   resume (for example, another tab already resumed it), the dialog explains why and
   disables **Resume run**.

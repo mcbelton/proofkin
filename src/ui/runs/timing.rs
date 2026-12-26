@@ -300,6 +300,69 @@ async fn a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without
     boss.agent.shutdown().await;
 }
 
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_placements_read_checks_no_more_places_and_lets_the_next_one_in() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let dir = s.info.profile.runs_dir();
+    let text = "work @worker Do it";
+    let cancelled = StepState::Cancelled {
+        peer: Some("worker".into()),
+        by: "boss".into(),
+        why: None,
+    };
+    let mut run = RunRecord::new(
+        "boss",
+        &s.agent.id().to_string(),
+        text,
+        &Plan::parse(text).unwrap(),
+        &BTreeMap::from([("work".to_owned(), cancelled)]),
+        0,
+    );
+    run.id = "run-1".into();
+    run.save(&dir).unwrap();
+    s.squads
+        .lock()
+        .unwrap()
+        .set("devs", vec!["worker".into()])
+        .unwrap();
+    let path = "/api/runs/run-1/resume-preview/placements";
+    let (_, _, times) = measured(&boss, path).await;
+    assert!(times.contains_key("preflight base"), "{times:?}");
+    assert!(times.contains_key("preflight work #devs"), "{times:?}");
+
+    PREVIEWS
+        .lock()
+        .unwrap()
+        .insert(dir.clone(), PreviewTimes::new());
+    {
+        // The read needs the squads for its checks, so it can't start them until it is gone.
+        let _squads = s.squads.lock().unwrap();
+        let read = tokio::spawn(resume_placements(State(s.clone()), Path("run-1".into())));
+        wait_until("the read loads the run", || {
+            PREVIEWS.lock().unwrap()[&dir].contains_key("load and checks")
+        });
+        read.abort();
+        wait_until("the read is dropped", || read.is_finished());
+    }
+    // Its work keeps the permit until it ends.
+    drop(PLACEMENTS.acquire().await.unwrap());
+    let times = PREVIEWS.lock().unwrap().remove(&dir).unwrap();
+    assert_eq!(times.keys().collect::<Vec<_>>(), ["load and checks"]);
+
+    let (_, _, times) = measured(&boss, path).await;
+    assert!(times.contains_key("preflight work #devs"), "{times:?}");
+    boss.agent.shutdown().await;
+}
+
 // Keep the standalone receipt scan as a control even when the preview skips it.
 // The last two columns measure separate requests, not sums of overlapping probes.
 async fn sample(boss: &Boss, id: &str, signed: usize) -> [Duration; 8] {

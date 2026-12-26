@@ -234,6 +234,30 @@ async function resumePreview() {
   assert.equal(calls.length, last);
   await fire($("#resume-cancel"), "click");
 
+  // The start has the choices as they were: none can be edited until it fails, not even the
+  // places that arrive meanwhile.
+  const held = open();
+  calls.at(-1).resolve(split);
+  await held;
+  const places = calls.at(-1);
+  const edited = $("#resume-timeout-ship");
+  edited.focus();
+  const posting = fire($("#resume-form"), "submit");
+  const post = calls.at(-1);
+  assert.equal(post.url, "/api/runs/r1/resume");
+  assert.equal(document.activeElement, submit, "the focus isn't left on a disabled field");
+  places.resolve({ failed: [{ step: "ship", places: ["@new:app"] }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok($("#resume-on-ship").closest("fieldset").disabled);
+  assert.ok($("#resume-note").readOnly);
+  post.reject(new Error("The start timed out."));
+  await posting;
+  assert.equal($("#resume-error").textContent, "The start timed out.");
+  assert.ok(!$("#resume-on-ship").closest("fieldset").disabled);
+  assert.ok(!$("#resume-note").readOnly);
+  assert.equal(document.activeElement, edited);
+  await fire($("#resume-cancel"), "click");
+
   const pull = open();
   calls.at(-1).resolve({ ...split, failed: [{ ...split.failed[0], pull_request: 7 }] });
   await pull;

@@ -394,6 +394,13 @@ function focusResumePlace(step) {
   }
 }
 
+/** Holds the steps' choices and the note as they are, or lets them be edited again. The note is
+ * read-only, not disabled, so that it keeps the focus. */
+function holdResumeFields(held) {
+  for (const field of $("#resume-failed").querySelectorAll("fieldset")) field.disabled = held;
+  $("#resume-note").readOnly = held;
+}
+
 /** Fill only the places: the owner may already be editing a timeout or sending work back. */
 async function loadResumePlacements(path, request, loading, moveStep) {
   const { failed } = resumeDialog.preview;
@@ -409,8 +416,7 @@ async function loadResumePlacements(path, request, loading, moveStep) {
     loading.remove();
     $("#resume-lists").replaceChildren();
     $("#resume-intro").hidden = true;
-    for (const field of $("#resume-failed").querySelectorAll("fieldset")) field.disabled = true;
-    $("#resume-note").readOnly = true;
+    holdResumeFields(true);
     $("#resume-submit").setAttribute("aria-disabled", "true");
     $("#resume-submit").setAttribute("aria-describedby", "resume-error");
     $("#resume-error").textContent = answer.refused;
@@ -437,7 +443,8 @@ async function loadResumePlacements(path, request, loading, moveStep) {
     const field = resumePlace({ ...f, places, original_online });
     document.getElementById(`resume-place-${f.step}`).replaceWith(field);
   }
-  loading.remove();
+  // The same live region says it: the new choices may be above where a screen reader is.
+  loading.textContent = "Finished checking other peers and folders.";
   focusResumePlace(moveStep);
 }
 
@@ -707,7 +714,7 @@ function onResumeTimeout(e) {
 }
 
 /** Starts the run that resumes the dialog's run, as the choices and the note say, with Resume
- * run busy meanwhile (#2670). */
+ * run busy (#2670) and the fields held meanwhile: the start already has what they say. */
 async function submitResume(e) {
   e.preventDefault();
   if (resumeDialog.queue) return submitQueuedResume();
@@ -718,6 +725,10 @@ async function submitResume(e) {
   const button = $("#resume-submit");
   if (buttonBusy(button)) return;
   $("#resume-error").textContent = "";
+  // A disabled field loses the focus: the busy button has it until the start ends.
+  const field = document.activeElement?.closest("#resume-failed") ? document.activeElement : null;
+  if (field) button.focus();
+  holdResumeFields(true);
   try {
     const started = await busyButton(button, "Resuming…",
       () => api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) }));
@@ -734,8 +745,13 @@ async function submitResume(e) {
     if (resumeDialog.request !== request) return;
     // A placement refusal during the POST invalidated this preview. busyButton just
     // restored the old enabled state; keep the refusal and don't offer another start.
-    if (!resumeDialog.preview) button.setAttribute("aria-disabled", "true");
-    else $("#resume-error").textContent = err.message;
+    if (!resumeDialog.preview) {
+      button.setAttribute("aria-disabled", "true");
+      return;
+    }
+    holdResumeFields(false);
+    if (document.activeElement === button) field?.focus();
+    $("#resume-error").textContent = err.message;
   }
 }
 

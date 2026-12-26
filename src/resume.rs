@@ -1684,12 +1684,17 @@ impl Resumed {
 
     /// Check independent moves against the unchanged plan, not against one another.
     /// Pull request takeovers have their own repository and signer checks.
+    /// Once `abandoned`, it starts no other check, waits for those running and returns None.
     pub(crate) fn placements(
         &self,
         peers: &[PeerInfo],
         squads: &SquadStore,
         check: impl Fn(&Plan, Option<(&str, &str)>) -> Vec<Problem> + Sync,
-    ) -> Vec<(&Step, Vec<String>)> {
+        abandoned: impl Fn() -> bool + Sync,
+    ) -> Option<Vec<(&Step, Vec<String>)>> {
+        if abandoned() {
+            return None;
+        }
         let mut rows = self.placement_rows(peers, squads);
         // Bound the number of plan clones and workers even with many steps and folders.
         // Fill the existing slots so completion order never changes the menu order.
@@ -1711,7 +1716,7 @@ impl Resumed {
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| {
-                        loop {
+                        while !abandoned() {
                             let Some((id, place)) = pending.lock().unwrap().next() else {
                                 break;
                             };
@@ -1723,10 +1728,14 @@ impl Resumed {
                 }
             });
         }
+        // The places left unchecked must not pass for accepted ones.
+        if abandoned() {
+            return None;
+        }
         for (_, places) in &mut rows {
             places.retain(|p| !p.is_empty());
         }
-        rows
+        Some(rows)
     }
 
     /// The other places failed step `step` could run on again: each folder of `peers`
@@ -3094,7 +3103,7 @@ review after impl @w:app apply=impl check it";
         // The first choice can't finish until a later choice is being checked.
         let (send, receive) = std::sync::mpsc::channel();
         let receive = std::sync::Mutex::new(receive);
-        let placements = resumed.placements(&peers, &squads, |plan, _| {
+        let overlapping = |plan: &Plan, _: Option<(&str, &str)>| {
             match place_of(&plan.steps[1]).as_str() {
                 "@w1:app" => receive
                     .lock()
@@ -3105,7 +3114,10 @@ review after impl @w:app apply=impl check it";
                 _ => {}
             }
             check(plan)
-        });
+        };
+        let placements = resumed
+            .placements(&peers, &squads, overlapping, || false)
+            .unwrap();
         assert_eq!(placements[0].0.id, "review");
         assert_eq!(json!(placements[0].1), preview["failed"][0]["places"]);
         assert_eq!(
@@ -3113,6 +3125,20 @@ review after impl @w:app apply=impl check it";
             json!(["@w1:app", "@w3:app", "@w2:app"]),
             "w2 made impl's work: {preview}"
         );
+
+        // Abandoned at the first of 40 moves, each worker finishes at most the one it has.
+        let many: Vec<_> = (0..40).map(|n| peer(&format!("p{n}"))).collect();
+        let moves = std::sync::atomic::AtomicUsize::new(0);
+        let count = |_: &Plan, placement: Option<(&str, &str)>| {
+            if placement.is_some() {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Vec::new()
+        };
+        let checked = || moves.load(std::sync::atomic::Ordering::SeqCst);
+        let abandoned = resumed.placements(&many, &squads, count, || checked() > 0);
+        assert!(abandoned.is_none(), "unchecked places aren't offered");
+        assert!((1..=16).contains(&checked()), "{} moves checked", checked());
     }
 
     /// Issue #1629: resuming a step its timeout cancelled with `{"how":"again","timeout":"2h"}`

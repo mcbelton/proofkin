@@ -344,11 +344,13 @@ async function placementCases() {
   const timeout = field();
   timeout.focus();
   await type(timeout, "3h");
+  const status = $('#resume-failed [role="status"]');
   finish({ body: { failed: [
     { step: "review", places: ["@w3:app"] }, { step: "docs", places: ["@w2:app"] },
   ] } });
   await settle();
-  assert.equal($('#resume-failed [role="status"]'), null);
+  assert.equal($('#resume-failed [role="status"]'), status, "the live region that said it was checking says it is done");
+  assert.equal(status.textContent, "Finished checking other peers and folders.");
   assert.equal(document.activeElement, timeout);
   assert.equal(field(), timeout);
   assert.equal(field().value, "3h");
