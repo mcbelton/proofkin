@@ -764,6 +764,7 @@ pub(super) async fn open_run_pull_request(
         squad: None,
         note: None,
         resumes: None,
+        carried_from: None,
         shape: StepShape::default(),
         paused: StepPauses::default(),
         card: StepCard::default(),

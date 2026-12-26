@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MAP-TRAILING-WHITESPACE",
+      "area": "plans",
+      "claim": "A tracked path that ends in whitespace is quoted in the drafter's repository map, so trimming the end of the map doesn't change it into another path, even as the last entry.",
+      "tests": [
+        "lib::plan_draft::a_mapped_name_that_ends_in_whitespace_is_quoted_so_the_prompt_keeps_it"
+      ]
+    }
+  ]
+}

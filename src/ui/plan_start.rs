@@ -123,10 +123,64 @@ pub(super) fn step_target(t: &TaskView, peer: &str) -> String {
     }
 }
 
+/// The run record gives `apply_state` the result, but only the earlier task knows when
+/// the step ran. Keep the new plan's own start and its link to the immediate predecessor.
+pub(super) fn carry_steps(
+    shared: &Shared,
+    resumed: &crate::resume::Resumed,
+    views: &mut [TaskView],
+) {
+    let tasks = shared.tasks.lock().unwrap();
+    let earlier: HashMap<_, _> = tasks
+        .iter()
+        .filter(|t| {
+            t.plan.is_some()
+                && t.plan == resumed.earlier.plan
+                && t.status == "done"
+                && t.run.as_ref().is_none_or(|run| run == &resumed.earlier.id)
+        })
+        .filter_map(|t| Some((t.step.as_deref()?, t)))
+        .collect();
+    for view in views.iter_mut().filter(|t| t.status == "done") {
+        let source = view.step.as_deref().and_then(|step| earlier.get(step));
+        view.carried_from = source
+            .and_then(|t| t.carried_from.clone())
+            .or_else(|| resumed.carried_from(source.map(|t| t.id)));
+        if let Some(t) = source {
+            view.started_ms = t.started_ms;
+            view.finished_ms = t.finished_ms.or(view.finished_ms);
+            view.card.started_ms = t.card.started_ms;
+            view.card.waits.clone_from(&t.card.waits);
+            view.card.attempt = t.card.attempt;
+            view.card.attempts = t.card.attempts;
+            if let Some(peer) = &t.card.peer {
+                view.target = step_target(view, peer);
+                view.card.peer = Some(peer.clone());
+            }
+        }
+    }
+}
+
+/// A later review can send a reused step back to run in this plan after all.
+pub(super) fn clear_carried(t: &mut TaskView) {
+    if t.carried_from.take().is_some() {
+        t.started_ms = t.plan_run.started_ms.unwrap_or(t.started_ms);
+        t.finished_ms = None;
+        t.card.peer = None;
+        t.card.started_ms = None;
+        t.card.waits.clear();
+        t.card.attempt = None;
+        t.card.attempts = None;
+    }
+}
+
 /// Shows plan step `state` on its task `t` (a step of a plan run here, or of a team
 /// run this agent leads): its peer, what it is doing, and its result and evidence.
 pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
     let now = shared.clock.ms();
+    if !matches!(state, StepState::Done { .. }) {
+        clear_carried(t);
+    }
     if state.finished() {
         t.clear_review();
     }
@@ -326,6 +380,7 @@ pub(super) fn show_review_round(
     review: &crate::plan::ReviewRound,
     signoff_task: u64,
 ) {
+    clear_carried(task);
     task.status = "waiting";
     task.progress = None;
     if task.id == signoff_task {
@@ -453,6 +508,7 @@ pub(super) fn step_view_at(
         squad: None,
         note: None,
         resumes: None,
+        carried_from: None,
         shape: StepShape::of(step, None),
         paused: StepPauses::default(),
         card: StepCard::of(step, target),

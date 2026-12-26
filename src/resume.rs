@@ -438,6 +438,14 @@ pub fn reused_workiq(
         .collect()
 }
 
+/// The plan that actually ran a reused step. Its task may already have been cleared.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CarriedFrom {
+    pub plan: u64,
+    pub run: String,
+    pub task: Option<u64>,
+}
+
 /// A stopped run made ready to resume (see [`prepare`]).
 #[derive(Debug, Clone)]
 pub struct Resumed {
@@ -1593,6 +1601,15 @@ impl Resumed {
         self.models = other_models(&plan, &written);
         self.plan = plan;
         Ok(())
+    }
+
+    /// Where a reused step ran, unless its task already names an earlier origin.
+    pub(crate) fn carried_from(&self, task: Option<u64>) -> Option<CarriedFrom> {
+        Some(CarriedFrom {
+            plan: self.earlier.plan?,
+            run: self.earlier.id.clone(),
+            task,
+        })
     }
 
     /// What the new run is kept with while it goes (see [`Resuming`]).

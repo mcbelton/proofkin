@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MAP-NAMED-PATHS",
+      "area": "plans",
+      "claim": "A drafter's folded repository map lists the paths the goal or the issue names that are tracked at the drafted commit, even in a folded directory, in up to half of the map and with exact counts. A path they name that isn't tracked there stays out.",
+      "tests": [
+        "lib::plan_draft::the_drafters_map_lists_a_tracked_path_the_issue_names_in_a_folded_folder_not_a_stale_one",
+        "lib::plan_draft::maps::the_paths_the_goal_or_issue_names_are_listed_from_folded_directories_if_tracked",
+        "lib::plan_draft::maps::named_paths_keep_a_folded_map_within_its_limits_and_its_counts_exact"
+      ]
+    }
+  ]
+}
