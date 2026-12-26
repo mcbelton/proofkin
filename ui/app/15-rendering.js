@@ -186,10 +186,11 @@ function renderMeSettings() {
   }
 }
 
-/** Whether a linked folder's repository keeps plan conventions, or why its file is left out. */
+/** Whether a linked folder's repository keeps plan conventions, and why its file or any key of it is left out. */
 function planConventionsLine(conventions) {
   if (conventions.error) return `Plan conventions: .proofkin/plan-conventions.md is left out: ${conventions.error}`;
-  return conventions.kept ? "Plan conventions: kept in .proofkin/plan-conventions.md" : "Plan conventions: none (.proofkin/plan-conventions.md)";
+  if (!conventions.kept) return "Plan conventions: none (.proofkin/plan-conventions.md)";
+  return ["Plan conventions: kept in .proofkin/plan-conventions.md", ...(conventions.skipped ?? [])].join("; ");
 }
 
 /** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull

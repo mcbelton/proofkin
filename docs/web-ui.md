@@ -78,8 +78,8 @@ isn't on its page yet (Schedule… before Plan mode) waits for the step before i
 steps are ticked. **Back to Get started** returns to the list. Plan conventions come from each
 linked repository's `.proofkin/plan-conventions.md`
 ([docs/plan-conventions.md](plan-conventions.md)): a linked folder in `/api/state` says
-`plan_conventions` (`{"kept": true}`, or why the file is left out), and Settings › Shared
-folders shows it on the folder's line.
+`plan_conventions` (`{"kept": true}`, with why each key left out is in `skipped`, or why the
+file is left out), and Settings › Shared folders shows it on the folder's line.
 
 In a terminal, `proofkin start --profile me` shows the same steps and asks for what's
 missing. `proofkin start --profile me --repo owner/repo [--as NAME] [--check NAME=COMMAND …]`
