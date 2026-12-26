@@ -1177,14 +1177,15 @@ async fn gather_each(
         };
         // Gathering precedes the normal tend. A decline since the last look must
         // count before we decide whether this new lesson fits or simply waits.
-        match proposals::check_decline(github, profile, repo, now).await {
-            Ok(Some(said)) => notice(said),
-            Ok(None) => {}
-            Err(error) => notice(format!(
+        let mut said = Vec::new();
+        let checked = proposals::check_decline(github, profile, repo, now, &mut said).await;
+        said.into_iter().for_each(notice);
+        if let Err(error) = checked {
+            notice(format!(
                 "{}: couldn't check its development skill compaction: {}",
                 repo.slug,
                 line(&format!("{error:#}"))
-            )),
+            ));
         }
         let number = pull.pull.number;
         match gather(executor, github, profile, repo, pull, run, now).await {
@@ -1999,6 +2000,11 @@ async fn ensure_commit(github: &dyn Github, repo: &Repo, commit: &str) -> Result
 
 /// `git -C dir <args>`, without prompts or inherited credentials.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_stdout(git_output(dir, args).await?, args)
+}
+
+/// What [`git`] ran as, for a command whose exit code says more than whether it worked.
+async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -2010,7 +2016,10 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     for var in INHERITED_CREDENTIAL_VARS {
         cmd.env_remove(var);
     }
-    let out = cmd.output().await.context("running git")?;
+    cmd.output().await.context("running git")
+}
+
+fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",

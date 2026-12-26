@@ -724,7 +724,7 @@ function declineLessonsCompaction(p) {
     request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/decline`, {
       method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ url }),
     }],
-    done: `Closed lessons compaction ${name} without merging`,
+    done: ({ notice }) => notice,
   });
 }
 

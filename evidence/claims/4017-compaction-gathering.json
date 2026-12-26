@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4017-10",
+      "area": "pull-requests",
+      "claim": "A lost lessons compaction whose branch shares no history with the linked branch gets a Decline row instead of failing each look, and an earlier pull request reopened from its branch doesn't hide that it was declined (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lost_compaction_with_no_common_ancestor_can_be_declined",
+        "lib::repo_lessons::proposals::a_reopened_earlier_pull_does_not_hide_that_the_lost_compaction_was_declined"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-11",
+      "area": "pull-requests",
+      "claim": "Before it fits new lessons, the boss finds a foreign compaction opened since its last look, also after a lost one closed, and new lessons wait for a merged one until the boss has followed the merge, however old it is (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::gathering_finds_a_foreign_compaction_opened_since_the_last_tending",
+        "lib::repo_lessons::proposals::an_open_foreign_compaction_holds_lessons_after_the_lost_one_closed",
+        "lib::repo_lessons::proposals::a_lost_compaction_merged_before_recovery_flushes_the_lessons_it_held"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-12",
+      "area": "pull-requests",
+      "claim": "Gathering lessons in one repository doesn't wait for the tending of another (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::gathering_does_not_wait_for_another_repositorys_tending"
+      ]
+    }
+  ]
+}

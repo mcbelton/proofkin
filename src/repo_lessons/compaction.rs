@@ -34,11 +34,18 @@ impl LessonsPull {
     /// Whether new lessons wait for this compaction instead of being fitted to the skill.
     pub(super) fn holds_fitting(&self, now: u64) -> bool {
         self.compaction
-            && (!self.foreign_compaction() || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
+            && (!self.foreign_compaction()
+                || self.following.merged
+                || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
     }
 
     /// What the row of a foreign compaction says at `now`.
     pub(super) fn foreign_notice(&self, now: u64) -> String {
+        if self.following.merged {
+            return "A compaction from another boss, or one this boss lost track of, merged: new \
+                    lessons wait until the boss checks the merge"
+                .into();
+        }
         let lessons = if self.holds_fitting(now) {
             "New lessons wait until it is merged, closed or declined, for at most 24 hours from \
              its creation"
@@ -210,7 +217,9 @@ async fn checked_base(
     if skill_entry(repo, head, &opening.file).await?.as_ref() != Some(&opening.rewrite) {
         return Ok(None);
     }
-    let fork = merge::merge_base(repo, head, base).await?;
+    let Some(fork) = merge::common_ancestor(repo, head, base).await? else {
+        return Ok(None);
+    };
     let before = file_at(&repo.path, &fork, &opening.file).await?;
     Ok((input == Some(digest(&before).as_str())).then_some(fork))
 }
@@ -259,11 +268,15 @@ async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(
         {
             continue;
         }
+        let number = pr["number"].as_u64().context(missing)?;
+        // An earlier attempt's says nothing of this one, even reopened.
+        if number <= opening.after {
+            continue;
+        }
         if pr["state"].as_str().context(missing)? == "OPEN" {
             return Ok(None);
         }
-        let number = pr["number"].as_u64().context(missing)?;
-        if newest.is_none() && number > opening.after {
+        if newest.is_none() {
             newest = Some((
                 number,
                 crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?,
@@ -295,24 +308,21 @@ fn local_candidate(repo: &Repo) -> Option<String> {
     })
 }
 
-/// Recover a lost create reply only for the rewrite we checked. Otherwise just watch
-/// the open pull request, which may have been reopened or proposed by another boss. A lost one
-/// that already closed or merged is recorded too: the next look settles it.
-pub(super) async fn existing(
-    github: &dyn Github,
-    profile: &Profile,
-    repo: &Repo,
-    skill: &Skill,
-    base: &str,
-) -> Result<Option<String>> {
-    let api = github.api();
+/// A compaction open on GitHub into the linked branch.
+pub(super) struct OpenCompaction {
+    number: u64,
+    branch: String,
+    /// When it was created.
+    at_unix: u64,
+}
+
+/// The compactions open on GitHub into the linked branch, whoever opened them.
+pub(super) async fn open_compactions(api: &dyn Api, repo: &Repo) -> Result<Vec<OpenCompaction>> {
     let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
     let prefix = format!("{BRANCH}compact-");
-    let state = Store::read(&profile.dir, repo)?.compaction;
-    let mut found = None;
-    let mut verified = false;
+    let mut open = Vec::new();
     let mut after = None;
-    'pages: loop {
+    loop {
         let data = crate::pulls::reviews::confirmed(
             api.graphql(
                 "query OpenCompactions($owner: String!, $name: String!, $after: String) {
@@ -331,41 +341,21 @@ pub(super) async fn existing(
         let missing = "GitHub didn't list open pull requests completely";
         for pr in pulls["nodes"].as_array().context(missing)? {
             let branch = pr["headRefName"].as_str().context(missing)?;
-            let Some(suffix) = branch.strip_prefix(&prefix) else {
-                continue;
-            };
-            if pr["isCrossRepository"].as_bool().context(missing)?
+            if !branch.starts_with(&prefix)
+                || pr["isCrossRepository"].as_bool().context(missing)?
                 || pr["baseRefName"].as_str().context(missing)? != repo.branch
             {
                 continue;
             }
-            let number = pr["number"].as_u64().context(missing)?;
-            let at_unix = crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?;
-            let checked = if let Some(opening) = state.opening_for(suffix, &skill.file) {
-                let head = github.fetch_branch(repo, branch).await?;
-                checked_base(repo, &head, base, opening, state.local.as_deref())
-                    .await?
-                    .map(|fork| (head, fork))
-            } else {
-                None
-            };
-            // Another pull can hold the same rewrite. Prefer the branch we recorded, then the
-            // first checked one, then the first foreign one.
-            let done = match &state.opening {
-                Some(opening) => checked.is_some() && opening.branch == branch,
-                None => true,
-            };
-            if done || found.is_none() || (checked.is_some() && !verified) {
-                verified = checked.is_some();
-                found = Some((number, branch.to_owned(), at_unix, checked));
-            }
-            if done {
-                break 'pages;
-            }
+            open.push(OpenCompaction {
+                number: pr["number"].as_u64().context(missing)?,
+                branch: branch.to_owned(),
+                at_unix: crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?,
+            });
         }
         let page = &pulls["pageInfo"];
         if !page["hasNextPage"].as_bool().context(missing)? {
-            break;
+            return Ok(open);
         }
         let cursor = page["endCursor"].as_str().context(missing)?;
         ensure!(
@@ -373,6 +363,56 @@ pub(super) async fn existing(
             "{missing}"
         );
         after = Some(cursor.to_owned());
+    }
+}
+
+/// Recover a lost create reply only for the rewrite we checked. Otherwise just watch
+/// the open pull request, which may have been reopened or proposed by another boss. A lost one
+/// that already closed or merged is recorded too: the next look settles it.
+pub(super) async fn existing(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    skill: &Skill,
+    base: &str,
+) -> Result<Option<String>> {
+    let api = github.api();
+    let prefix = format!("{BRANCH}compact-");
+    let state = Store::read(&profile.dir, repo)?.compaction;
+    let mut found = None;
+    let mut verified = false;
+    for open in open_compactions(api, repo).await? {
+        let OpenCompaction {
+            number,
+            branch,
+            at_unix,
+        } = open;
+        // One numbered before this attempt is an earlier one, reopened.
+        let opening = branch
+            .strip_prefix(&prefix)
+            .and_then(|suffix| state.opening_for(suffix, &skill.file))
+            .filter(|opening| number > opening.after);
+        let checked = if let Some(opening) = opening {
+            let head = github.fetch_branch(repo, &branch).await?;
+            checked_base(repo, &head, base, opening, state.local.as_deref())
+                .await?
+                .map(|fork| (head, fork))
+        } else {
+            None
+        };
+        // Another pull can hold the same rewrite. Prefer the branch we recorded, then the
+        // first checked one, then the first foreign one.
+        let done = match &state.opening {
+            Some(opening) => checked.is_some() && opening.branch == branch,
+            None => true,
+        };
+        if done || found.is_none() || (checked.is_some() && !verified) {
+            verified = checked.is_some();
+            found = Some((number, branch, at_unix, checked));
+        }
+        if done {
+            break;
+        }
     }
     let mut file = &skill.file;
     let mut over = false;

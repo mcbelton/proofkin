@@ -246,9 +246,12 @@ pub(super) async fn decline_lessons(
                 Json(json!({ "error": "This compaction is no longer available to decline." })),
             )
         })?;
-    s.system("info", notice);
+    s.system("info", notice.clone());
     s.send(json!({ "type": "lessons" }));
-    shown(&s, &profile, &repo)
+    let Json(mut answer) = shown(&s, &profile, &repo)?;
+    // One retargeted meanwhile is left open: the page says what happened.
+    answer["notice"] = json!(notice);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

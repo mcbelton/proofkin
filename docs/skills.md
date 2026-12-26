@@ -426,7 +426,8 @@ if fewer than five lessons are waiting.
 
 **If the boss loses GitHub's reply** when opening a compaction
 ([#4017](https://github.com/mcbelton/proofkin/issues/4017)), it looks for the open pull
-request into the linked branch before it gathers or proposes more lessons. The digest in
+request into the linked branch before it gathers or proposes more lessons. Whenever it follows no
+lessons pull request, it also looks then for a compaction another boss opened. The digest in
 `proofkin/lessons-compact-<digest>-…` must match the boss's local record of the skill
 **before** compaction. The skill file at the branch head must also match the **rewrite** the
 boss checked, by content hash and file mode, and the skill where the branch forked must still
@@ -440,8 +441,9 @@ the same branch before this attempt doesn't count.
 from another boss, or one this boss lost track of: review it on GitHub, or decline it here".
 New lessons wait in the queue for at most 24 hours from the pull request's creation on GitHub.
 After that, the boss fits them while space remains in the skill and refuses those that don't
-fit, and the row says so. No second lessons pull request opens until this one is merged, closed
-or declined. If the pull request is retargeted to another branch, the boss stops following it,
+fit, and the row says so. Once GitHub says it merged, new lessons wait however old it is, until
+the boss has followed the merge. No second lessons pull request opens until this one is merged,
+closed or declined. If the pull request is retargeted to another branch, the boss stops following it,
 leaves it on GitHub and keeps the queue.
 
 **To decline**, close the pull request without merging it on GitHub. For an unverified

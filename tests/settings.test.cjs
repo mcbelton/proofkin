@@ -2510,7 +2510,7 @@ async function lessonsCases() {
 
   answer("POST /api/repos/app/lessons/decline", () => {
     pulls = [];
-    return {};
+    return { notice: "Lessons compaction #42 no longer merges into main: left on GitHub" };
   });
   decline().focus();
   const declining = writes(() => fire(decline(), "click"));
@@ -2518,6 +2518,7 @@ async function lessonsCases() {
   confirmWith(true);
   assert.deepEqual(await declining, [{ method: "POST", path: "/api/repos/app/lessons/decline",
     body: { url: "https://github.com/ada/app/pull/42" } }]);
+  assert.equal(toasts.at(-1).text, "Lessons compaction #42 no longer merges into main: left on GitHub");
   assert.equal(words(list), "None open.");
   assert.equal(document.activeElement, $("#lessons-pulls-h"));
 

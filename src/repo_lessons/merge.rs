@@ -44,7 +44,10 @@ use super::proposals::{
     file_at, headings, label_pull, lesson_said, number_of, paired, plural, pr_labels, size_warning,
     with_lessons,
 };
-use super::{Github, Lesson, MAX_SKILL_BYTES, Store, development_skill, git, lf_bytes, line};
+use super::{
+    Github, Lesson, MAX_SKILL_BYTES, Store, development_skill, git, git_output, git_stdout,
+    lf_bytes, line,
+};
 use crate::Profile;
 use crate::github::Repo;
 use crate::worktree::Worktree;
@@ -288,6 +291,10 @@ pub struct Following {
     /// says that, it needs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repairing: Option<String>,
+    /// GitHub says a compaction this boss didn't check merged, and the boss hasn't followed
+    /// that up yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
 }
 
 impl Following {
@@ -510,10 +517,21 @@ pub(super) async fn follow(
 }
 
 pub(super) async fn merge_base(repo: &Repo, head: &str, base: &str) -> Result<String> {
-    Ok(git(&repo.path, &["merge-base", head, base])
+    common_ancestor(repo, head, base)
         .await?
-        .trim()
-        .to_owned())
+        .with_context(|| format!("{head} and {base} have no common ancestor"))
+}
+
+/// The commit `head` forked from `base` at, or None when their histories are unrelated, as
+/// after a force-push.
+pub(super) async fn common_ancestor(repo: &Repo, head: &str, base: &str) -> Result<Option<String>> {
+    let args = ["merge-base", head, base];
+    let out = git_output(&repo.path, &args).await?;
+    // Git exits with 1 and says nothing then; an unknown commit or another failure is 128.
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(git_stdout(out, &args)?.trim().to_owned()))
 }
 
 /// The files that differ between commits `from` and `to`.

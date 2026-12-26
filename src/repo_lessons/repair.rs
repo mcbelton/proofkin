@@ -1422,7 +1422,7 @@ mod tests {
 
     use super::super::merge::{GRACE, MergeMode, approve, hold};
     use super::super::proposals::{
-        By, REMOVED, TENDING, Tend, commit_file, repair_now_with, tend_scoped, tend_with,
+        By, REMOVED, Tend, commit_file, repair_now_with, tend_scoped, tend_with, tending,
     };
     use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
     use super::super::{Cited, Lesson};
@@ -2745,7 +2745,7 @@ mod tests {
         github.ready(32, "failing");
         let workers = FakeWorkers::with(&["laptop"]);
         assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
-        let tending = TENDING.lock().await;
+        let tending = tending(&g.profile, &g.repo).await;
         let gathered = &g;
         let replacing = async move {
             // The ask waits for the tending that holds the lock.
