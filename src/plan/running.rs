@@ -82,6 +82,7 @@ use crate::workiq::notice::{Notifier, SignOff};
 /// A plan checked and ready to run as `profile`'s agent (see [`start`]).
 pub struct ReadyRun {
     text: String,
+    schedule: Option<String>,
     plan: Plan,
     ready: Plan,
     squads: SquadStore,
@@ -118,6 +119,7 @@ pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Re
     let notices = notices(profile, &plan);
     Ok(ReadyRun {
         text: text.to_owned(),
+        schedule: None,
         plan,
         ready,
         squads,
@@ -130,6 +132,17 @@ pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Re
 }
 
 impl ReadyRun {
+    /// Prepare a scheduled run without the web UI, keeping its origin for the evidence record.
+    pub fn for_schedule(
+        agent: &Agent,
+        profile: &crate::profile::Profile,
+        schedule: &crate::schedule::Schedule,
+    ) -> Result<Self> {
+        let mut ready = start(agent, profile, &schedule.plan)?;
+        ready.schedule = Some(schedule.name.clone());
+        Ok(ready)
+    }
+
     /// Runs it (tracked on GitHub if the profile has a tracker), then saves its
     /// evidence record and the knowledge its verified steps produced. Returns the run
     /// (saved unless saving failed, which is printed, like tracking problems).
@@ -228,6 +241,10 @@ impl ReadyRun {
             started,
         );
         run.id = run_id;
+        if let Some(name) = self.schedule {
+            run.via = Some(crate::schedule::VIA.into());
+            run.schedule = Some(name);
+        }
         run.peer_ids = crate::runs::peer_ids(agent);
         run.workiq = ctx.work_log.records();
         // Kept even when nothing is held, so its resume doesn't fall back to the audit log.

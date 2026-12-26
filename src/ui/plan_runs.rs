@@ -1645,6 +1645,7 @@ async fn run_plan_here(
     run.holds = Some(crate::plan::RunHolds::of(&paused));
     run.released_waits = paused.released_waits;
     run.via = via;
+    run.schedule = schedule.as_ref().map(|link| link.name.clone());
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
         (Some(r), None) => run.resumes = Some(r.run.clone()),
@@ -1673,14 +1674,11 @@ async fn run_plan_here(
         }
     };
     // The schedule that started it has its verdict before the file kept for a restart goes: the
-    // agent may stop while its lessons are drawn, and nothing else ties the two together then.
+    // agent may stop while its lessons are drawn, and the name alone doesn't identify a launch.
+    let outcome = crate::schedule::Outcome::from_run(&run);
     let on_schedule = |run: &RunRecord| {
         let Some(link) = &schedule else {
             return true;
-        };
-        let outcome = crate::schedule::Outcome {
-            verdict: run.verdict_line(),
-            run_id: Some(run.id.clone()),
         };
         link.record(&shared.info.profile.schedules_path(), &outcome)
             .inspect_err(|e| {
@@ -1790,8 +1788,8 @@ async fn run_plan_here(
         let_go();
     }
     crate::schedule::Outcome {
-        verdict: run.verdict_line(),
         run_id: saved_run.ok(),
+        ..outcome
     }
 }
 
@@ -2056,12 +2054,12 @@ fn scheduled_outcome(
         done.await.unwrap_or_else(|_| crate::schedule::Outcome {
             verdict: "cancelled: the run was stopped".to_owned(),
             run_id: None,
+            all_steps_done: None,
         })
     })
 }
 
-/// How the plans a schedule starts say who started them: Tasks can show and filter them.
-pub(super) const SCHEDULE_VIA: &str = "Schedule";
+pub(super) use crate::schedule::VIA as SCHEDULE_VIA;
 
 /// Runs the profile's scheduled plans like plans started here, so their steps show
 /// up as tasks. Checks every 30 seconds (`PROOFKIN_SCHEDULE_TICK_SECS` overrides it). The
@@ -2659,10 +2657,12 @@ mod tests {
         let stale = Outcome {
             verdict: "FAIL: earlier run".into(),
             run_id: Some("run-a".into()),
+            all_steps_done: None,
         };
         let live = Outcome {
             verdict: "PASS: current run".into(),
             run_id: Some("run-b".into()),
+            all_steps_done: None,
         };
         for (plan, run) in [(1, "run-a"), (2, "run-b")] {
             let mut checkpoint = PlanProgress {
@@ -2696,6 +2696,7 @@ mod tests {
                     Ok(Box::pin(std::future::ready(Outcome {
                         verdict: "PASS: next run".into(),
                         run_id: s.active_run_id,
+                        all_steps_done: None,
                     })))
                 }),
             );
@@ -2766,6 +2767,81 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn saved_runs_name_and_filter_by_their_schedule_even_after_deletion() {
+        use super::super::images::tests::{boss, model};
+        use crate::llm::{Executor, LlmTask, Ran, TaskContext};
+
+        struct SmokeCheck;
+
+        #[async_trait::async_trait]
+        impl Executor for SmokeCheck {
+            fn providers(&self) -> Vec<Provider> {
+                vec![Provider::Copilot]
+            }
+
+            async fn execute(&self, task: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+                if task.prompt.contains("Fail this check") {
+                    bail!("smoke check failed");
+                }
+                Ok(Ran::new("ok", None))
+            }
+        }
+
+        let boss = boss().await;
+        let worker = boss
+            .peer("worker", Arc::new(SmokeCheck), vec![model("sees", false)])
+            .await;
+        let s = &boss.server.shared;
+        let scheduler = s.scheduler.get().unwrap();
+        for (name, prompt) in [("smoke", "Fail this check"), ("smoke-long", "Say hello")] {
+            let body = json!({
+                "name": name, "when": "every 1h", "plan": format!("check @worker model=sees {prompt}"),
+            });
+            let (status, added) = boss.post("/api/schedules", body).await;
+            assert_eq!(status, 200, "{added}");
+            scheduler.trigger(name).unwrap();
+            until("the schedule finishes", || !scheduler.is_running(name)).await;
+        }
+        let (_, schedules) = boss.get("/api/schedules").await;
+        let cli: ScheduleListing = serde_json::from_value(schedules.clone()).unwrap();
+        for (i, status, count) in [(0, "failed", "0/1"), (1, "passed", "1/1")] {
+            let row = &schedules["schedules"][i];
+            let verdict =
+                format!("NO CLAIMS: {count} steps done (add claim: lines to prove something)");
+            assert_eq!(row["last_status"], status, "{row}");
+            assert_eq!(row["last_result"], verdict);
+            assert_eq!(row["recent_runs"][0]["status"], status);
+            assert_eq!(
+                cli.schedules[i].result().unwrap(),
+                format!("{status} - {verdict}")
+            );
+            assert!(cli.schedules[i].earlier_results().is_empty());
+        }
+        let smoke = &schedules["schedules"][0];
+        let id = smoke["last_run_id"].as_str().unwrap();
+        assert_eq!(smoke["recent_runs"][0]["id"], id);
+        let (status, removed) = boss
+            .call(reqwest::Method::DELETE, "/api/schedules/smoke", Value::Null)
+            .await;
+        assert_eq!(status, 200, "{removed}");
+        let saved = RunRecord::load(&s.info.profile.runs_dir(), id).unwrap();
+        assert_eq!(saved.schedule.as_deref(), Some("smoke"));
+        assert!(matches!(saved.steps[0].state, StepState::Failed { .. }));
+        let (_, all) = boss.get("/api/runs").await;
+        let rows = all["runs"].as_array().unwrap();
+        let row = rows.iter().find(|run| run["id"] == id).unwrap();
+        assert_eq!(row["schedule"], "smoke");
+        let (_, page) = boss.get("/api/runs?limit=1&schedule=smoke").await;
+        assert_eq!(page["schedule_names"], json!(["smoke", "smoke-long"]));
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["runs"][0]["id"], id);
+        assert_eq!(page["runs"][0]["schedule"], "smoke");
+        assert!(page["next"].is_null());
+        worker.agent.shutdown().await;
+        boss.agent.shutdown().await;
+    }
+
     /// A scheduled run's verdict and evidence run are on its schedule before the file kept for
     /// a restart goes, while its retrospective is still drawn: an agent that stops then keeps
     /// them at its next start, instead of saying the run didn't go on. The schedule is held
@@ -2819,6 +2895,10 @@ mod tests {
         assert_eq!(ended.last_result, Some(run.verdict_line()));
         let scheduler = s.scheduler.get().unwrap();
         assert!(scheduler.is_running_schedule(&ended), "held until it ends");
+        let (_, schedules) = boss.get("/api/schedules").await;
+        let cli: ScheduleListing = serde_json::from_value(schedules).unwrap();
+        assert_eq!(cli.schedules[0].result().as_deref(), Some("running"));
+        assert!(cli.schedules[0].earlier_results().is_empty());
 
         // The next start, after the agent stopped here.
         let launch: Launch = Arc::new(|_| bail!("nothing is due"));

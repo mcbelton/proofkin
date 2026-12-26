@@ -1254,15 +1254,13 @@ async fn a_due_schedule_runs_an_offline_plan() {
     })
     .unwrap();
     let agent = mesh.boss.clone();
+    let runs = boss.runs_dir();
     let launch: Launch = Arc::new(move |schedule| {
-        let ready = plan::start(&agent, &boss, &schedule.plan)?;
+        let ready = plan::ReadyRun::for_schedule(&agent, &boss, &schedule)?;
         let agent = agent.clone();
         Ok(Box::pin(async move {
             let run = ready.run(&agent, |_, _| {}).await;
-            Outcome {
-                verdict: run.verdict_line(),
-                run_id: Some(run.id),
-            }
+            Outcome::from_run(&run)
         }))
     });
     let scheduler = Scheduler::new(path.clone(), launch);
@@ -1282,6 +1280,14 @@ async fn a_due_schedule_runs_an_offline_plan() {
             .is_some()
     })
     .await;
+    let saved = ScheduleStore::load(&path).unwrap();
+    let night = saved.get("night").unwrap();
+    assert_eq!(night.last_status(), Some("passed"));
+    let run =
+        proofkin::runs::RunRecord::load(&runs, night.last_run_id.as_deref().unwrap()).unwrap();
+    assert_eq!(run.schedule.as_deref(), Some("night"));
+    assert_eq!(run.via.as_deref(), Some("Schedule"));
+    assert_eq!(night.recent_runs[0].id, run.id);
     assert!(mesh.worker.standby());
     mesh.stop().await;
 }
@@ -1304,6 +1310,7 @@ fn test_scheduler(
                 Outcome {
                     verdict: "PASS: checked".into(),
                     run_id: Some("run-1".into()),
+                    all_steps_done: None,
                 }
             }))
         }),
@@ -1429,6 +1436,59 @@ fn the_program_starts_on_windows_without_icu() {
     };
     assert!(imports("kernel32.dll"), "import names are found");
     assert!(!imports("icu.dll"));
+}
+
+#[test]
+fn schedule_list_reports_step_results_for_plans_without_claims() {
+    use proofkin::schedule::ScheduleLink;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let mut store = ScheduleStore::default();
+    for (name, result) in [
+        ("morning", "NO CLAIMS: 1/1 steps done"),
+        ("active", "running"),
+        ("stopped", "CANCELLED: 0/0 claims proven, 0/1 steps done"),
+    ] {
+        let mut schedule = Schedule::new(name, "every 1h", "check @worker Check", "").unwrap();
+        schedule.last_result = Some(result.into());
+        store.add(schedule);
+    }
+    let path = profile.schedules_path();
+    store.add(Schedule::new("night", "every 1h", "check @worker Check", "").unwrap());
+    store.save(&path).unwrap();
+    for (id, done) in [("first", false), ("second", true), ("third", false)] {
+        let link = ScheduleStore::update(&path, |store| {
+            let s = store.get_mut("night").unwrap();
+            s.last_run_unix = Some(s.created_unix);
+            s.last_result = Some("running".into());
+            Ok(ScheduleLink::of(s))
+        })
+        .unwrap();
+        let outcome = Outcome {
+            run_id: Some(id.into()),
+            verdict: format!("NO CLAIMS: {}/1 steps done", u8::from(done)),
+            all_steps_done: Some(done),
+        };
+        link.record(&path, &outcome).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["schedule", "list", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let list = String::from_utf8(out.stdout).unwrap();
+    assert!(list.contains("last: failed - NO CLAIMS: 0/1"), "{list}");
+    assert!(list.contains("last: passed - NO CLAIMS: 1/1"), "{list}");
+    assert!(list.contains("last: running"), "{list}");
+    assert!(list.contains("last: CANCELLED: 0/0"), "{list}");
+    assert!(
+        list.lines()
+            .any(|line| line.ends_with("earlier (newest first): passed, failed")),
+        "{list}"
+    );
 }
 
 #[tokio::test]

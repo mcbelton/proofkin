@@ -2000,6 +2000,7 @@ impl Resumed {
 /// keys of the peers that did the reused steps, as that run knew them. It carries the session
 /// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]), and
 /// where `earlier` was started, unless it says where it was (#2435, see [`RunRecord::via`]).
+/// Likewise the name of the schedule that launched `earlier` (see [`RunRecord::schedule`]).
 pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.resumes = Some(earlier.id.clone());
     run.resumes_plan = earlier.plan;
@@ -2007,6 +2008,9 @@ pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.by_watch |= earlier.by_watch;
     if run.via.is_none() {
         run.via.clone_from(&earlier.via);
+    }
+    if run.schedule.is_none() {
+        run.schedule.clone_from(&earlier.schedule);
     }
     let reused: BTreeSet<&str> = earlier
         .steps
@@ -2898,6 +2902,24 @@ mod tests {
         earlier.holds = Some(holds);
         earlier.save(runs).unwrap();
         prepare(runs, "run-1", "boss-id", &Ask::default()).unwrap()
+    }
+
+    /// A run that resumes a scheduled one is listed under that schedule's name too, unless it
+    /// has a schedule of its own.
+    #[test]
+    fn a_resumed_run_keeps_the_name_of_the_schedule_that_launched_it() {
+        let runs = tempfile::tempdir().unwrap();
+        let mut resumed = held_resume(runs.path(), plan::RunHolds::default());
+        let mut run = resumed.earlier.clone();
+        run.id = "run-2".into();
+        resumed.mark(&mut run);
+        assert_eq!(run.schedule, None);
+        resumed.earlier.schedule = Some("smoke".into());
+        resumed.mark(&mut run);
+        assert_eq!(run.schedule.as_deref(), Some("smoke"));
+        run.schedule = Some("nightly".into());
+        resumed.mark(&mut run);
+        assert_eq!(run.schedule.as_deref(), Some("nightly"));
     }
 
     /// Issue #2454: a resumed run holds again each merge hold and step hold of the run it

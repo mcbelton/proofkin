@@ -44,16 +44,16 @@ test.describe("Schedule this plan", () => {
     await page.locator("#schedule-open").click();
     await expect(page.locator("#when-time")).toHaveValue("09:00");
     await expect(page.locator("#when-zone")).toContainText("America/New_York");
-    const time = "09:00 AM America/New_York";
+    const time = "9:00 AM America/New_York";
     await expect(page.locator("#when-preview")).toContainText("Next runs:");
     const preview = await page.locator("#when-preview").innerText();
-    expect(preview.replace(/\s+/g, " ").split(time)).toHaveLength(5);
+    expect(preview.match(/\b9:00\sAM America\/New_York/g)).toHaveLength(4);
     await page.locator("#schedule-name").fill("morning");
     await page.locator("#schedule-submit").click();
     await expect(page.locator("#toasts")).toContainText(time);
     const card = page.locator('[data-schedule="morning"]');
     await expect(card).toContainText(`Every day at ${time}`);
-    await expect(card).toContainText(/Next run .*09:00\sAM America\/New_York/);
+    await expect(card).toContainText(/Next run .*\b9:00\sAM America\/New_York/);
   });
 });
 

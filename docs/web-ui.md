@@ -977,9 +977,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   to the old plan. If live updates are paused and the plan hasn't appeared yet, resume
   them to see it. A skipped slot stays visible beside the running plan. When the run ends,
   the card replaces **Show in Tasks** with the verdict and **Open run**, which opens that
-  run's saved evidence. Times are in the agent's zone, named beside the times if yours
-  differs. The dialog checks the plan
-  before saving it. See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
+  run's saved evidence. **Pause** and **Resume** keep focus on the same button. **Delete**
+  moves focus to the next card (the previous one if you deleted the last), or to the
+  **Schedules** heading when none remain. Times use your browser's format (for example,
+  **9:00 AM**) in the agent's zone, named beside the times if yours differs.
+  The dialog checks the plan before saving it and focuses the field that needs correcting.
+  **Custom (as text)** accepts day lists with or without spaces, like `mon, wed 17:00`.
+  See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
   While the card is in view or **Get started** is open, the list refreshes when a run
   starts, retries or finishes. Only one read runs at a time. All changes announced during
   that read share one follow-up. If both views are hidden, the refresh waits until either
