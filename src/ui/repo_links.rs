@@ -333,7 +333,7 @@ async fn check_link_grant(
         .github()
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let (host, slug) =
-        crate::github::parse_repo(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
+        crate::github::parse_link(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
     let folder = match name {
         Some(name) => name.to_owned(),
         None => crate::github::default_name(&slug).map_err(|e| bad_request(format!("{e:#}")))?,

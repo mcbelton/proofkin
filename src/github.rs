@@ -160,6 +160,25 @@ pub fn parse_repo(input: &str, default_host: &str) -> Result<(String, String)> {
     Ok((host.to_owned(), format!("{owner}/{repo}")))
 }
 
+/// [`parse_repo`] for a repository to link: its host in lower case, `www.github.com` as
+/// github.com, and any spelling of `profile_host` as the profile has it.
+pub(crate) fn parse_link(input: &str, profile_host: &str) -> Result<(String, String)> {
+    let canonical = |host: &str| {
+        let host = host.to_ascii_lowercase();
+        if host == "www.github.com" {
+            DEFAULT_GITHUB_HOST.to_owned()
+        } else {
+            host
+        }
+    };
+    let (host, slug) = parse_repo(input, profile_host)?;
+    let host = canonical(&host);
+    if host == canonical(profile_host) {
+        return Ok((profile_host.to_owned(), slug));
+    }
+    Ok((host, slug))
+}
+
 /// GitHub CLI accounts signed in on this machine, with their token's scopes.
 pub fn gh_accounts() -> Vec<crate::gh_auth::GhAccount> {
     let out = std::process::Command::new(gh_program())
@@ -258,7 +277,7 @@ pub async fn link(
     checks: std::collections::BTreeMap<String, String>,
 ) -> Result<(Repo, crate::shares::ShareStore)> {
     let creds = profile.github()?;
-    let (host, slug) = parse_repo(input, &creds.host)?;
+    let (host, slug) = parse_link(input, &creds.host)?;
     if host != creds.host {
         bail!(
             "{slug} is on {host}, but profile '{}' is signed in to {}",

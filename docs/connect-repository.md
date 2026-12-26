@@ -166,7 +166,8 @@ running ([From the command line](#from-the-command-line)).
 
 On **Settings › GitHub and the tracker**, **Link repo** uses the profile's GitHub account
 on its own host only. Get started's **Link repository** works the same way. In both,
-`owner/repo` means a repository on that host. **Connect a repository** takes any GitHub
+`owner/repo` means a repository on that host. The case of a URL's host doesn't matter, and
+`www.github.com` counts as github.com. **Connect a repository** takes any GitHub
 host, with a GitHub CLI account for that host or a token.
 
 If you try to link a repository on another GitHub host, such as `corp.ghe.com/acme/app`

@@ -400,7 +400,7 @@ pub(crate) async fn check_link_host(
     let Some(profile_host) = profile.github_host() else {
         return Ok(());
     };
-    let (host, slug) = crate::github::parse_repo(input, &profile_host)?;
+    let (host, slug) = crate::github::parse_link(input, &profile_host)?;
     if host == profile_host {
         return Ok(());
     }
@@ -522,7 +522,7 @@ async fn link(
         .as_ref()
         .map(|GithubAuth::Gh { host, .. }| host);
     let default_host = signed_in.map_or(crate::github::default_host(), String::as_str);
-    let (host, slug) = crate::github::parse_repo(repo, default_host)?;
+    let (host, slug) = crate::github::parse_link(repo, default_host)?;
     if signed_in.is_none() && profile.config.owner.is_none() {
         let account = pick_account(accounts, &host, None).with_context(|| {
             format!(
@@ -740,6 +740,60 @@ pub(crate) mod tests {
                 assert_eq!(repo.slug, "acme/app");
                 assert_eq!(repo.branch, "main");
                 assert!(profile.shares().unwrap().get("app").is_some());
+            },
+        );
+    }
+
+    #[test]
+    fn another_spelling_of_the_profiles_host_links_as_its_own() {
+        with_fake_gh(
+            "start::tests::another_spelling_of_the_profiles_host_links_as_its_own",
+            async |dir| {
+                let hosts = json!({"github.com": [{"state":"success", "login":"alice"}]});
+                fs::write(
+                    dir.join("auth-status.json"),
+                    json!({"hosts": hosts}).to_string(),
+                )
+                .unwrap();
+                let args = |repo: &str| StartArgs {
+                    repo: Some(repo.into()),
+                    ..StartArgs::default()
+                };
+                let alice = Profile::open("alice").unwrap();
+                for repo in [
+                    "https://www.github.com/acme/app",
+                    "https://GitHub.com/acme/app",
+                    "https://GitHub.com/acme/web",
+                    "WWW.GitHub.com/acme/api",
+                ] {
+                    run("alice", args(repo)).await.expect(repo);
+                }
+                assert_eq!(alice.reload().unwrap().github_host().unwrap(), "github.com");
+                let repos = crate::github::RepoStore::load(&alice.repos_path()).unwrap();
+                let linked: Vec<_> = repos
+                    .repos
+                    .iter()
+                    .map(|r| (r.host.as_str(), r.slug.as_str()))
+                    .collect();
+                assert_eq!(
+                    linked,
+                    [
+                        ("github.com", "acme/app"),
+                        ("github.com", "acme/web"),
+                        ("github.com", "acme/api")
+                    ]
+                );
+
+                let bob = Profile::open("bob").unwrap();
+                bob.set_github("bob-corp", "corp.ghe.com").unwrap();
+                let error = run("bob", args("https://www.github.com/acme/app"))
+                    .await
+                    .unwrap_err();
+                let connect = error.downcast_ref::<ConnectInstead>().unwrap();
+                assert_eq!(connect.host, "github.com");
+                assert_eq!(connect.url, "https://github.com/acme/app");
+                assert_eq!(connect.account.as_deref(), Some("alice"));
+                assert!(!connect.work);
             },
         );
     }
