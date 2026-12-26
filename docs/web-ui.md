@@ -1367,7 +1367,8 @@ changed. If that refresh takes longer, such as while a slow peer holds it up,
 the read answers from the last snapshot with `state_refreshing: true`.
 An edit that publishes changes gives the snapshots up to a second to catch up.
 `GET /api/skills` checks the modification times and sizes of the folders and files the
-listing depends on, including sharing scopes, agents and plugins. Unless they changed,
+listing depends on, including sharing scopes, agents, the active releases of factory
+agents, and plugins. Unless they changed,
 it reuses the listing without scanning folders or reading file contents. If they changed,
 it waits up to five seconds for the updated listing. Opening **Skills** or **Plugins & tools**
 reads the list again, so a skill saved from a terminal shows without a page reload.
@@ -2940,7 +2941,7 @@ Now the live stream says what changed, and the page reads only that.
   As the page opens, and each time it loads again, its parts read what they show together:
   two parts that need the same endpoint share one request. A change the page makes, or an
   event that makes it read something again, ends the sharing, so what is read after it is
-  new. The stream's first message, `opened`, gives the number of the last event sent before
+  new. Opening **Skills** ends it for the skills list alone. The stream's first message, `opened`, gives the number of the last event sent before
   it (`seq`). A page whose state is as new as that number (the `seq` of `GET /api/state`, or
   the last event it heard) missed nothing, and reads nothing again as the stream opens, but
   the private chat's catch-up; a "Reconnecting…" banner and the "Last seen" stamps of a lost

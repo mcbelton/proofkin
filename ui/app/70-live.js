@@ -1152,7 +1152,10 @@ function init() {
   });
   // The summary may already have loaded before a terminal save, which sends no event.
   $("#skills-box").addEventListener("toggle", (event) => {
-    if (event.currentTarget.open) return loadSkills().catch((err) => toast(err.message, "error"));
+    if (!event.currentTarget.open) return;
+    // A load still under way would share the skills it read before the save.
+    currentLoad()?.reads.delete("/api/skills");
+    return loadSkills().catch((err) => toast(err.message, "error"));
   });
   $("#kb-import-btn").addEventListener("click", openKbImport);
   onDialogReady("#kb-import-dialog", () => {

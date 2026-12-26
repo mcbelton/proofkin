@@ -38,6 +38,20 @@ async function run() {
   await page.liveSkills();
   assert.match(list.querySelector('[data-skill="from-terminal"]').textContent, /Check the tests too/);
   assert.deepEqual(reads, Array(3).fill(["/api/skills", undefined]));
+
+  // The page's load is still waiting for another read, such as /api/state.
+  box.open = false;
+  await fire(box, "toggle");
+  const load = page.beginLoad();
+  await page.liveSkills();
+  assert.equal(reads.length, 4);
+  fs.writeFileSync(path.join(skills, "during-load.md"), "Saved during the load.", { flag: "wx" });
+  box.open = true;
+  await fire(box, "toggle");
+  assert.ok(list.querySelector('[data-skill="during-load"]'), "opening Skills reads again during a load");
+  await page.liveSkills();
+  assert.equal(reads.length, 5, "the load's other parts share the new read");
+  page.endLoad(load);
   console.log("ok: the same Skills list shows the terminal save on open and an edit on its next read");
 }
 

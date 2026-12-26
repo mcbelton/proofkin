@@ -17,9 +17,10 @@
     {
       "id": "UI-SKILLS-READ-4055",
       "area": "ui",
-      "claim": "Page reads of GET /api/skills reuse the warm listing even after five seconds. A skill file touch, an in-place edit that changes the size or modification time, or a skill folder added or removed causes one scan on the next read, even with concurrent readers. An explicit refresh still works. Opening Skills on the same page shows a skill saved directly in the profile, and the open list shows an edit on its next read.",
+      "claim": "Page reads of GET /api/skills reuse the warm listing even after five seconds. A skill file touch, an in-place edit that changes the size or modification time, or a skill folder added or removed causes one scan on the next read, even with concurrent readers. An explicit refresh still works. Opening Skills on the same page shows a skill saved directly in the profile, even while the page is still loading, and the open list shows an edit on its next read. A factory agent leaves the listing on the next read after a file of its active release is edited, deleted or added, and comes back once the release verifies again.",
       "tests": [
         "lib::ui::page_load::page_reads_scan_skills_once_per_file_or_folder_change",
+        "lib::ui::page_load::changing_an_active_releases_files_updates_the_listed_agents",
         "ui::the_open_skills_list_shows_a_skill_written_from_a_terminal_on_its_next_read"
       ]
     }

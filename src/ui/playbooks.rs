@@ -29,6 +29,7 @@ fn skill_files(profile: &Profile) -> FileStamps {
         let stamp = file_stamp(&path);
         files.insert(path, stamp);
     };
+    let factory = crate::factory::FactoryStore::of(profile);
     record(profile.dir.join("plugins.json"));
     for folder in ["skills", "agents", "factory/agents"] {
         let dir = profile.dir.join(folder);
@@ -40,6 +41,9 @@ fn skill_files(profile: &Profile) -> FileStamps {
             let path = entry.path();
             if folder == "factory/agents" {
                 record(path.join("state.json"));
+                if let Some(release) = active_release_dir(&factory, &entry.file_name()) {
+                    record_tree(release, &mut record);
+                }
             } else if folder == "skills" && entry.file_type().is_ok_and(|ty| ty.is_dir()) {
                 record(path.join("SKILL.md"));
                 record(path);
@@ -77,6 +81,36 @@ fn skill_files(profile: &Profile) -> FileStamps {
         }
     }
     files
+}
+
+/// The folder of the release plans use of factory agent `name`: listing the agent verifies
+/// every file in it.
+fn active_release_dir(
+    store: &crate::factory::FactoryStore,
+    name: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    let name = name.to_str()?;
+    let version = store.state(name).ok()??.active_version?;
+    version
+        .parse::<crate::factory::release::Version>()
+        .is_ok()
+        .then(|| store.release_dir(name, &version))
+}
+
+/// Records `dir`, even when it is missing, and everything under it. Links aren't followed: a
+/// release with one doesn't verify.
+fn record_tree(dir: PathBuf, record: &mut impl FnMut(PathBuf)) {
+    let mut folders = vec![dir];
+    while let Some(folder) = folders.pop() {
+        record(folder.clone());
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                folders.push(entry.path());
+            } else {
+                record(entry.path());
+            }
+        }
+    }
 }
 
 pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<SkillListing>> {

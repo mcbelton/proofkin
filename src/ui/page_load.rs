@@ -310,6 +310,63 @@ async fn page_reads_scan_skills_once_per_file_or_folder_change() {
     agent.shutdown().await;
 }
 
+/// A factory agent is listed only while its active release verifies, so a change to any of the
+/// release's files shows on the next read, without an event.
+#[tokio::test]
+async fn changing_an_active_releases_files_updates_the_listed_agents() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let listed = async || {
+        let reply = get(port, "/api/skills", &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(answer["state_refreshing"], false);
+        answer["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "fin-analyst")
+    };
+    let store = crate::factory::FactoryStore::of(&s.info.profile);
+    let factory = crate::factory::release::tests::Fixture::in_store(store.clone());
+    // Nothing in it needs a sign-off, so it is released at once.
+    let plain = |v: &mut Value| {
+        v["approvers"] = json!([]);
+        v["capabilities"]["mcp"] = json!([]);
+        v["model"]["needs_mcp"] = json!(false);
+    };
+    let passed = factory.evaluated(plain, false);
+    factory.release(&passed.id, None).unwrap();
+    assert!(listed().await);
+    let scans = s.skills.refresh_count();
+    assert!(listed().await);
+    assert_eq!(s.skills.refresh_count(), scans, "nothing changed");
+
+    let release = store.release_dir("fin-analyst", "1.0.0");
+    for file in ["files/agent.md", "release.json"] {
+        let path = release.join(file);
+        let before = fs::read(&path).unwrap();
+        fs::write(&path, [&before[..], b"changed"].concat()).unwrap();
+        assert!(!listed().await, "{file} was edited");
+        fs::write(&path, &before).unwrap();
+        assert!(listed().await, "{file} was put back");
+        fs::remove_file(&path).unwrap();
+        assert!(!listed().await, "{file} was deleted");
+        fs::write(&path, &before).unwrap();
+        assert!(listed().await, "{file} was restored");
+    }
+    let extra = release.join("files/extra.md");
+    fs::write(&extra, "more").unwrap();
+    assert!(!listed().await, "a file was added");
+    fs::remove_file(&extra).unwrap();
+    assert!(listed().await);
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn tools_and_factory_events_refresh_skills_before_the_next_read() {
     let root = tempfile::tempdir().unwrap();
