@@ -130,16 +130,17 @@ function behind(results, b) {
  * measure, unit, limit, margin and mode; `value`, what was measured; `allowed`, its limit plus
  * its margin; `missed`, whether the value passed what is allowed (or wasn't measured, with
  * `error` saying so); `over` and `over_percent`, by how much it passed the limit itself; and
- * `behind`, what is behind a missed one.
+ * `behind`, what is behind a missed one. A budget's `fixture_modes` apply only to a measured
+ * value: one that wasn't measured keeps the budget's own mode.
  */
 export function judge(results, budgets) {
   // Keep the original 10x paths for saved reports. Both cold loads are required, even
   // when a fixture is absent from the input to the command that rejudges the report.
   const checks = budgets.flatMap((b) => !b.per_fixture ? [b] : [
-    { ...b, title: `10x: ${b.title}`, mode: b.fixture_modes?.["10x"] ?? b.mode },
+    { ...b, title: `10x: ${b.title}`, measured_mode: b.fixture_modes?.["10x"] },
     {
       ...b, id: `live-shaped-${b.id}`, title: `Live-shaped (1x): ${b.title}`, measure: `live_shaped.${b.measure}`,
-      mode: b.fixture_modes?.["1x"] ?? b.mode,
+      measured_mode: b.fixture_modes?.["1x"],
       behind: b.behind.map((source) => ({ ...source, from: `live_shaped.${source.from}` })),
     },
   ]);
@@ -157,7 +158,7 @@ export function judge(results, budgets) {
     if (!Number.isFinite(value)) return { ...verdict, error: `${b.measure} was not measured`, behind: behind(results, b) };
     const missed = value > allowed;
     return {
-      ...verdict, value, missed,
+      ...verdict, mode: b.measured_mode ?? b.mode, value, missed,
       over: missed ? value - b.limit : 0,
       over_percent: missed && b.limit > 0 ? Math.round(((value - b.limit) / b.limit) * 1000) / 10 : null,
       behind: missed ? behind(results, b) : [],

@@ -136,32 +136,32 @@ test("the shipped check warns for a slow 10x API answer but fails for a slow 1x 
   }
 });
 
-test("cold loads time stream setup on Chromium's clock and report missing or pending answers as misses", async () => {
+test("cold loads time stream setup on Chromium's clock and fail on missing, pending or failed answers", async () => {
   const { NetworkLog } = await load("measure.mjs");
   const { describeMissed, judge, loadBudgets } = await load("report.mjs");
   const net = new NetworkLog(ORIGIN, () => 0);
   const endpoints = loadBudgets().filter((b) => b.id === "cold-slowest-endpoint");
   const misses = () => describeMissed(judge({ cold: net.usage(0, 30000) }, endpoints));
-  assert.match(misses(), /\[warn\] 10x: .*cold.endpoints was not measured/);
+  assert.match(misses(), /\[fail\] 10x: .*cold.endpoints was not measured/);
   assert.match(misses(), /\[fail\] Live-shaped \(1x\): .*live_shaped.cold.endpoints was not measured/);
   net.handle("Network.requestWillBeSent", {
     requestId: "stream", timestamp: 1, request: { url: `${ORIGIN}/api/events`, method: "GET" }, type: "EventSource",
   });
   assert.equal(net.inFlight(), 1);
-  assert.match(misses(), /GET \/api\/events: still waiting after 30,000 ms/);
+  assert.match(misses(), /\[fail\] 10x: .*was not measured\n +GET \/api\/events: still waiting after 30,000 ms/);
   net.handle("Network.responseReceived", {
     requestId: "stream", timestamp: 1.101, response: { status: 200, mimeType: "text/event-stream" },
   });
   net.handle("Network.dataReceived", { requestId: "stream", timestamp: 16, encodedDataLength: 50 });
   assert.equal(net.inFlight(), 0);
-  assert.match(misses(), /GET \/api\/events: 101 ms/);
+  assert.match(misses(), /\[warn\] 10x: .*\n +GET \/api\/events: 101 ms/);
   const failed = new NetworkLog(ORIGIN, () => 0);
   failed.handle("Network.requestWillBeSent", {
     requestId: "skills", timestamp: 1, request: { url: `${ORIGIN}/api/skills`, method: "GET" },
   });
   failed.handle("Network.loadingFailed", { requestId: "skills", timestamp: 1.002 });
   const results = { cold: failed.usage(0, 1000) };
-  assert.match(describeMissed(judge(results, endpoints)), /GET \/api\/skills: request failed/);
+  assert.match(describeMissed(judge(results, endpoints)), /\[fail\] 10x: .*was not measured\n +GET \/api\/skills: request failed/);
 });
 
 test("the report's command exits 1 only when a budget whose mode is fail is missed", async () => {

@@ -2556,15 +2556,15 @@ into script, style, layout, paint and other.
 
 [e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two cold-load limits on each
 fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. There is
-no margin; exactly the limit passes. Missing measurements count as misses, including
-a request still waiting at the 30-second cap.
+no margin; exactly the limit passes. Missing measurements fail the check on both fixtures,
+including a request that failed or is still waiting at the 30-second cap.
 
 Until #4152 makes the measurement steady, only the **10x** fixture's "Cold load: slowest
-API answer" budget (`cold-slowest-endpoint`) warns instead of failing (#4153). An answer
-over 100 ms still appears in the job summary and a warning annotation with the fixture,
-budget, endpoint and measured time. #4152 switches it back to `fail`. The live-shaped (1x)
-slowest-answer budget and `cold-longest-task` on **both** fixtures still fail the job
-when missed.
+API answer" budget (`cold-slowest-endpoint`) warns instead of failing (#4153), and only for
+a measured answer over the limit. An answer over 100 ms still appears in the job summary
+and a warning annotation with the fixture, budget, endpoint and measured time. #4152
+switches it back to `fail`. The live-shaped (1x) slowest-answer budget and
+`cold-longest-task` on **both** fixtures still fail the job when missed.
 
 The other budgets keep their 10% margin and `warn` mode: cold-load
 requests, API data and time to first interaction; API data a minute with nothing new;
