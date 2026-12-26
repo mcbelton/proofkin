@@ -784,8 +784,7 @@ pub struct Approval {
     pub arguments: Value,
     pub summary: String,
     pub state: Decision,
-    /// Why it asks in a session that acts on its own (a plan that runs on another person's
-    /// peers, #1213).
+    /// Why it asks even in a session that acts on its own, and any plan check warnings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The owner's note with their answer.
@@ -991,14 +990,25 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
-    /// A change can end midway through a large steps map or list of filing problems.
+    /// A change can end midway through a large steps map, filing problems or plan warnings.
     /// Read only the complete leading fields of a cut result, never the prose in `done`.
     pub(crate) fn change_result(&self) -> Option<Value> {
         if let Ok(answer) = serde_json::from_str(&self.result) {
             return Some(answer);
         }
         let (text, _) = self.result.split_once("\n[... cut: ")?;
-        let result = text.split_once("\"result\":").map_or(text, |(_, v)| v);
+        if !text.starts_with('{') {
+            return None;
+        }
+        let result = if let Some((_, result)) = text.split_once("\"result\":") {
+            // A cut in the warnings leaves the entire change (including a wait's ID) intact.
+            if let Ok(value) = Value::deserialize(&mut serde_json::Deserializer::from_str(result)) {
+                return Some(serde_json::json!({ "result": value }));
+            }
+            result
+        } else {
+            text
+        };
         // Filed starts with repo and number, a started plan with plan and run.
         let (fields, _) = result
             .split_once("\"url\":")
@@ -1515,10 +1525,21 @@ fn shown(message: &Message) -> String {
             images_note(message, false),
             attachments_note(message, false)
         ),
-        (Role::Lead, None) if message.approval.is_some() => format!(
-            "### You asked the owner to approve a change\n\n{}",
-            boundary::wrap("your earlier request", &message.text)
-        ),
+        (Role::Lead, None) if message.approval.is_some() => {
+            // Asking ends the turn before the model can reliably read the tool's reply.
+            let mut request = message.text.clone();
+            if let Some(approval) = &message.approval
+                && matches!(approval.tool.as_str(), "run_plan" | "run_plan_after")
+                && let Some(why) = &approval.why
+            {
+                request.push_str("\n\n");
+                request.push_str(&cut(why, MAX_ANSWER_CHARS));
+            }
+            format!(
+                "### You asked the owner to approve a change\n\n{}",
+                boundary::wrap("your earlier request", &request)
+            )
+        }
         (Role::Lead, None) => format!(
             "### You answered\n\n{}",
             boundary::wrap("your earlier answer", &message.text)
@@ -2375,6 +2396,53 @@ mod tests {
             "pinned peer unless the plan needs one machine",
             "Stagger heavy steps",
             "Say in the plan's `about:` why work goes where it does",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+    }
+
+    fn instructions_without_line_breaks() -> String {
+        instructions()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_lead_is_told_to_follow_the_folders_plan_conventions_not_its_own_example() {
+        let text = instructions_without_line_breaks();
+        assert!(!text.contains("verify=fmt,clippy,claims"));
+        assert!(!text.contains("Put `issue=#N` only on the last step"));
+        assert!(!text.contains("skill=proofkin-dev"));
+        for said in [
+            "The folder's plan conventions decide `checks:`, `verify=`, squads and models.",
+            "including its terse format, only when the repository has no plan conventions",
+            "Put `issue=#N` on the step that does the work",
+            "Never name a repository skill in place of `implement-change` or `code-review`",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_lead_is_told_to_keep_the_draft_and_relay_questions_and_warnings_to_the_owner() {
+        let text = instructions_without_line_breaks();
+        for said in [
+            "Before drafting, put what you learned from the code in the issue you file or in \
+             `draft_plan`'s `goal`",
+            "Give the owner the plan as drafted.",
+            "Ask the owner the drafter's open questions",
+            "draft the plan again with their answers in the `note` before asking to run it",
+            "only for the check's errors, the owner's changes or the answers to those questions",
+            "`draft_plan` with the plan and a `note`",
+            "edit only the affected lines",
+            "Keep every other line word for word, including test cases, guards and **Not included**",
+            "Call `check_plan` on every plan before you run it",
+            "fix each warning, or keep it and give `note` to `run_plan` or `run_plan_after`",
+            "put the reasons in `note`",
+            "name it rather than rewriting the draft",
+            "`run_plan` and `run_plan_after` return the check's warnings",
+            "The approval request lists them too",
         ] {
             assert!(text.contains(said), "{said}");
         }
