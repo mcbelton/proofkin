@@ -96,8 +96,10 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
 
 function scheduleRefresh() {
   return scheduleRefresh.state ??= {
-    latest: 0, drawn: 0, pending: null, reads: null, deferred: null, changes: 0,
+    pending: null, reads: null, deferred: null, changes: 0,
     again: false, skipped: false, reconcile: false,
+    // For each request in flight, what changed on screen since it started.
+    waiting: new Set(),
   };
 }
 
@@ -109,35 +111,98 @@ async function loadSchedules() {
   return liveSchedules(false);
 }
 
-/** An out-of-order reply can be older or newer than the list on screen. Take only the rows
- * that list left as they were `before` the request: the reply can't undo a change there. */
-function mergeSchedules(before, drawn, reply) {
+/** The fields of a schedule that change together. Pause, a save and a run change different parts. */
+function scheduleParts() {
+  return Object.entries({
+    enabled: ["enabled"],
+    when: ["when", "when_parts"],
+    plan: ["plan", "steps", "source"],
+    run: ["running", "live_plan_id", "last_run_unix", "last_result", "last_status", "last_run_id",
+      "last_skip", "retry_unix"],
+    next: ["next_unix", "next_runs"],
+  });
+}
+
+/** What drawing `list` in `zone` changes on screen: "part name" for each part of a schedule,
+ * and "zone". */
+function scheduleChanges(list, zone) {
+  const shown = state.schedules ?? [];
+  const differs = (a, b, fields) => fields.some((f) => JSON.stringify(a?.[f]) !== JSON.stringify(b?.[f]));
+  const changes = differs(state.scheduleZone, zone, ["name", "offset_seconds"]) ? ["zone"] : [];
+  for (const name of new Set([...shown, ...list].map((s) => s.name))) {
+    const [was, is] = [shown, list].map((rows) => rows.find((s) => s.name === name));
+    for (const [part, fields] of scheduleParts()) {
+      if (!was || !is || differs(was, is, fields)) changes.push(`${part} ${name}`);
+    }
+  }
+  return changes;
+}
+
+/** The reply's schedule, keeping the parts `changed` on screen since its request started. */
+function mergeSchedule(shown, reply, changed) {
+  const merged = { ...reply };
+  for (const [part, fields] of scheduleParts()) {
+    if (changed.has(`${part} ${shown.name}`)) for (const f of fields) merged[f] = shown[f];
+  }
+  if (!merged.enabled) return { ...merged, next_unix: null, next_runs: [], retry_unix: null };
+  // The next runs follow from these. If neither list has this mix, leave them to the next read.
+  const basis = (s) => JSON.stringify([s.enabled, s.when, s.last_run_unix, s.last_skip]);
+  const known = [shown, reply].filter((s) => basis(s) === basis(merged));
+  if (known.length < 2) {
+    merged.next_unix = known[0]?.next_unix ?? null;
+    merged.next_runs = known[0]?.next_runs ?? [];
+  }
+  return merged;
+}
+
+/** An out-of-order reply can be older or newer than the list on screen. Take only what that
+ * list left unchanged since the request started: the reply can't undo a change there. */
+function mergeSchedules(shown, reply, changed) {
   const row = (list, name) => list.find((s) => s.name === name);
-  const same = (name) => JSON.stringify(row(drawn, name)) === JSON.stringify(row(before, name));
+  const touched = (name) => scheduleParts().some(([part]) => changed.has(`${part} ${name}`));
   return [
-    ...drawn.flatMap((s) => (same(s.name) ? row(reply, s.name) ?? [] : s)),
-    ...reply.filter((s) => !row(drawn, s.name) && !row(before, s.name)),
+    ...shown.flatMap((s) => {
+      const other = row(reply, s.name);
+      return other ? mergeSchedule(s, other, changed) : touched(s.name) ? s : [];
+    }),
+    ...reply.filter((s) => !row(shown, s.name) && !touched(s.name)),
   ];
 }
 
-/** Draws a reply whole if nothing was drawn since its request started, or if it answers a
- * change started after the request last drawn. Any other reply is merged. */
-function drawSchedules(res, request, before, change) {
-  const refresh = scheduleRefresh();
-  if (state.schedules === before || (change && request > refresh.drawn)) {
-    refresh.drawn = Math.max(refresh.drawn, request);
-    renderSchedules(res.schedules, res.time_zone);
-  } else {
-    renderSchedules(mergeSchedules(before ?? [], state.schedules, res.schedules));
+/** The zone on screen, with the offsets of both lists' times. A time without its own entry is
+ * at its list's current offset, which can differ between the two around a clock change. */
+function mergeScheduleZones(shown, reply) {
+  const zone = state.scheduleZone;
+  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return zone;
+  const offsets = {};
+  for (const [from, list] of [[reply.time_zone, reply.schedules], [zone, shown]]) {
+    for (const s of list) {
+      for (const unix of [s.next_unix, ...(s.next_runs ?? []), s.retry_unix, s.last_run_unix, s.last_skip?.due_unix]) {
+        if (unix != null) offsets[unix] = from.offsets?.[unix] ?? from.offset_seconds;
+      }
+    }
   }
+  return { ...zone, offsets };
+}
+
+/** Draws a reply whole if nothing changed on screen since its request started, else merged. */
+function drawSchedules(res, changed) {
+  let { schedules, time_zone: zone = state.scheduleZone } = res;
+  if (changed.size) {
+    zone = mergeScheduleZones(state.schedules, res);
+    schedules = mergeSchedules(state.schedules, schedules, changed);
+  }
+  const changes = scheduleChanges(schedules, zone);
+  for (const request of scheduleRefresh().waiting) for (const change of changes) request.add(change);
+  renderSchedules(schedules, zone);
 }
 
 /** Reads and changes both return the whole list. Overlapping requests need a final read:
  * the agent can apply changes in either order. */
 async function scheduleRequest(path, init) {
   const refresh = scheduleRefresh();
-  const request = ++refresh.latest;
-  const before = state.schedules;
+  const changed = new Set();
+  refresh.waiting.add(changed);
   if (refresh.changes || refresh.pending) refresh.reconcile = true;
   if (init) refresh.changes++;
   try {
@@ -146,13 +211,14 @@ async function scheduleRequest(path, init) {
     // steady events would otherwise keep the list from ever changing.
     const skip = !init && refresh.again && !refresh.skipped;
     if (!init) refresh.skipped = skip;
-    if (!res.error && !skip) drawSchedules(res, request, before, Boolean(init));
+    if (!res.error && !skip) drawSchedules(res, changed);
     return res;
   } catch (err) {
     // loadRead also shares failures. Let the next refresh try this endpoint again.
     if (!init) currentLoad()?.reads.delete(path);
     throw err;
   } finally {
+    refresh.waiting.delete(changed);
     if (init) refresh.changes--;
     else {
       refresh.pending = null;

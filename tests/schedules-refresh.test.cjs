@@ -375,10 +375,119 @@ test("overlapping actions reconcile in server order after both settle", async ()
   assert.equal(reads(), from);
   await pause(paused);
   assert.equal(state().schedules[0].when, "daily 11:00");
-  assert.ok(button("Pause"));
+  checkPaused();
   await reply(list({ ...edited, enabled: false }));
   checkPaused();
   assert.equal(state().schedules[0].when, "daily 11:00");
+});
+
+async function startSave() {
+  answer("POST /api/schedule-check", {});
+  button("Edit").click();
+  await settle();
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+}
+
+test("a late Pause reply shows with the same schedule's newer verdict", async () => {
+  answer(get, running);
+  events();
+  await settle();
+  const pause = hold(`PATCH ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  await settle();
+  events();
+  await settle();
+  await reply(finished);
+  checkFinished();
+  await pause(list({ enabled: false, running: true, last_status: "running" }, "UTC"));
+  checkPaused();
+  assert.equal(card().querySelector(".last-run .tag")?.textContent, "Passed");
+  await checkOpenRun();
+  await reply(list({ enabled: false, last_status: "passed", last_run_id: "run-42" }));
+  checkPaused();
+});
+
+test("a save started after a read cannot hide the verdict that read showed", async () => {
+  answer(get, running);
+  events();
+  await settle();
+  const reply = hold();
+  events();
+  await settle();
+  const save = hold(`PUT ${path}/daily`);
+  await startSave();
+  await reply(finished);
+  checkFinished();
+  await save(list({ when: "daily 11:00", running: true, last_status: "running" }));
+  checkFinished();
+  assert.equal(state().schedules[0].when, "daily 11:00");
+  await reply(list({ when: "daily 11:00", last_status: "passed", last_run_id: "run-42" }));
+});
+
+test("a save started after Pause cannot undo it or keep the next run", async () => {
+  const pause = hold(`PATCH ${path}/daily`);
+  const save = hold(`PUT ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  await startSave();
+  await pause(paused);
+  checkPaused();
+  await save(list({ when: "daily 11:00", next_unix: 1735725600, next_runs: [1735725600] }));
+  checkPaused();
+  assert.equal(state().schedules[0].when, "daily 11:00");
+  assert.equal(state().schedules[0].next_unix, null);
+  await reply(list({ when: "daily 11:00", enabled: false }));
+});
+
+test("a late Pause reply cannot undo a later Resume", async () => {
+  const pause = hold(`PATCH ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  await settle();
+  events();
+  await settle();
+  await reply(paused);
+  checkPaused();
+  answer(`PATCH ${path}/daily`, list({}));
+  button("Resume").click();
+  await settle();
+  assert.ok(button("Pause"));
+  await pause(paused);
+  assert.ok(button("Pause"), "the switch looks as it did at first, but changed twice since");
+  await reply(list({}));
+});
+
+test("a merged next run keeps its offset across a clock change", async () => {
+  const at = (iso) => Date.parse(iso) / 1000;
+  const next = at("2025-03-31T07:00Z");
+  const last = at("2024-12-31T08:00Z");
+  const time = (unix) => card().querySelectorAll("time")
+    .find((t) => t.getAttribute("datetime") === new Date(unix * 1000).toISOString());
+  const zone = (offset_seconds, offsets) => ({ name: "Europe/Paris", offset_seconds, offsets });
+  for (const [then, now] of [
+    [zone(3600, { [next]: 7200 }), zone(3600, {})],
+    // The clocks changed between the replies, so the late one's current offset isn't the shown one.
+    [zone(7200, { [last]: 3600 }), zone(3600, {})],
+  ]) {
+    answer(get, running);
+    events();
+    await settle();
+    const save = hold(`PUT ${path}/daily`);
+    const reply = hold();
+    await startSave();
+    events();
+    await settle();
+    await reply({ ...list({ last_status: "passed", last_run_id: "run-42", last_run_unix: last }), time_zone: now });
+    const saved = { when: "mon 09:00", when_parts: { days: ["mon"], time: "09:00" }, next_unix: next, last_run_unix: last };
+    await save({ ...list({ ...saved, running: true, last_status: "running" }), time_zone: then });
+    checkFinished();
+    assert.match(time(next).textContent, /09:00/);
+    assert.match(time(last).getAttribute("title"), /09:00/);
+    assert.equal(state().scheduleZone.offset_seconds, 3600);
+    await reply({ ...list({ ...saved, last_status: "passed", last_run_id: "run-42" }), time_zone: then });
+  }
 });
 
 test("a refused edit releases both buttons and still reconciles an earlier Pause", async () => {
