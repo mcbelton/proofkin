@@ -11957,6 +11957,89 @@ fn a_new_limit_before_a_merge_only_ci_push_stops_the_round() {
     );
 }
 
+/// The pull request's base changes during the last comments read, after the round's last
+/// status read still named `main`: the merge of `main` isn't pushed.
+#[test]
+fn a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push() {
+    with_fake_gh(
+        "a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_here();
+            f.advance_main("from-main.txt", "New work on main");
+            f.state["retargetBeforePush"] = json!("release");
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("the pull request's base changed while fixing CI"),
+                "{comments:?}"
+            );
+            assert_eq!(f.calls("CiFixComments").len(), 2);
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A check hangs on the fix the model revised for a new comment, on a worker that isn't
+/// loaded: the next try's model goes on from the revised fix, not from the failed head. So it
+/// does when the comment came while the checked fix waited for GitHub to take its push.
+#[test]
+fn a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try() {
+    with_fake_github(
+        "a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try",
+        true,
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: this test runs alone in its own process, before its agents start.
+            unsafe { std::env::set_var("PROOFKIN_HOME", home.path()) };
+            for push_failed in [false, true] {
+                let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+                f.actions.check_timeout.set(Duration::from_secs(5)).unwrap();
+                let script = f.dir.path().join("round-check.cjs");
+                let mut check = fs::read_to_string(&script).unwrap();
+                check +=
+                    "\nif (run.readme === 'valid CI fix 1 revised') setTimeout(() => {}, 60000);";
+                fs::write(&script, check).unwrap();
+                f.fail_ci_here();
+                let late = json!([ci_instruction("writer", LATE_CI_COMMENT)]);
+                let run = if push_failed {
+                    f.push_fails(Some(PUSH_TLS_TIMEOUT));
+                    let run = f.start();
+                    f.says_after(0, "waiting for GitHub: trying again at ")
+                        .await;
+                    f.state["conversation"] = late;
+                    f.push_fails(None);
+                    run
+                } else {
+                    f.state["afterChecks"] = json!({ "valid CI fix 1": late });
+                    f.start()
+                };
+                let (at, stopped) = f
+                    .says_after(0, "the next try goes on from its 1 changed file")
+                    .await;
+                assert_eq!(stopped.waiting, Some(Waiting::Retry), "{stopped:?}");
+                assert!(stopped.text.contains("timed out"), "{}", stopped.text);
+                f.says_after(at, "waiting for GitHub checks on").await;
+                assert_eq!(
+                    f.parent_and_readme(&f.head()),
+                    (
+                        f.signed.clone(),
+                        "valid CI fix 1 revised revised".to_owned()
+                    )
+                );
+                let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+                assert_eq!(prompts.len(), 3);
+                assert!(prompts[2].contains("Continue from the checked edits"));
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
 #[test]
 fn a_ci_fix_without_edits_pushes_only_the_newer_main_and_waits_for_ci() {
     with_fake_gh(

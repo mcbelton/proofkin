@@ -140,6 +140,22 @@ impl Inner {
         Some(Arc::clone(asks))
     }
 
+    /// Has `wt` hand on the CI fix of `check` on `head` whose checked work an earlier try kept,
+    /// now that its model revises it (#4047): only a try that began with the model's run has
+    /// its worktree do so ([`Self::carry_round`]).
+    pub(super) fn carry_checked_fix(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        wt: &mut Worktree,
+        head: &str,
+        check: &str,
+    ) {
+        if let Some(asks) = self.pull_asks(id, task_id) {
+            wt.hand_on(asks.begin_round(head, Some(check), Vec::new()));
+        }
+    }
+
     /// Readies `wt` for pull request step `task_id`'s round (`round`, as its card names it) on
     /// `head` (#1600): the CI fix of `check`, or a review round of the threads whose latest
     /// comments are `threads`. If its requester stops the step to move it while the round

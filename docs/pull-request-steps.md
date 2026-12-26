@@ -961,7 +961,9 @@ ship after ok pr @alice:shop
   revised fix is pushed, the card and pull request comment say “The pull request's comments
   changed while the CI fix ran. The model continued from the checked fix with the new
   comments and ran the checks again. This round used no CI fix.” If it stopped instead,
-  both say why it didn't push.
+    both say why it didn't push. If a check times out on the revised fix, the next try's model
+    goes on from the revised edits, not from the failed head. A push of only the newer main
+    also stops if the pull request's base changed by that read.
 - <a id="known-flakes"></a>**Known flakes** (#3617). Before a CI fix, if known flaky
   tests account for every failure in the GitHub Actions logs, the step waits for the
   workflow to finish and re-runs its failed jobs once, without a model or a round.

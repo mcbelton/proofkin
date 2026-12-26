@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-COMMENT-CONTINUATION-KEPT",
+      "area": "pull-requests",
+      "claim": "When a check times out on a CI fix that its model revised for a new comment, the round's next try goes on from the revised edits instead of the failed head. This also holds when the comment came while the checked fix waited for GitHub to take its push.",
+      "tests": [
+        "pull_reviews::a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try"
+      ]
+    },
+    {
+      "id": "PR-CI-MERGE-ONLY-BASE-UNCHANGED",
+      "area": "pull-requests",
+      "claim": "A CI round with only a merge of the base to push reads the pull request's base with its comments just before the push, and doesn't push if the base changed.",
+      "tests": [
+        "pull_reviews::a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push"
+      ]
+    }
+  ]
+}

@@ -1980,9 +1980,9 @@ impl Inner {
                 retry.take_ci_work();
             }
             let (access, active) = self.pull_update_access(id, share)?;
-            let comments = || CiComments::read(&repo, &creds, &tip.id, &tip.commit);
+            let comments = |base| CiComments::read(&repo, &creds, &tip.id, &tip.commit, base);
             if retry.kept.is_none() {
-                let latest = retry_transient(Repeat::Safe, comments).await?;
+                let latest = retry_transient(Repeat::Safe, || comments(None)).await?;
                 if retry.ci_comments_changed() && latest != retry.comments {
                     bail!(CI_CHANGED_AGAIN);
                 }
@@ -2176,6 +2176,7 @@ impl Inner {
             } else {
                 None
             };
+            let carried = model.is_some();
             loop {
                 let changed = retry.ci_comments_changed();
                 if let Some((failures, caused, merged, mut handed)) = model.take() {
@@ -2342,7 +2343,10 @@ impl Inner {
                 if kept.pushed {
                     break;
                 }
-                let latest = retry_transient(Repeat::Safe, comments).await?;
+                // This read can wait for GitHub too, and the push leases only the head: a merge
+                // of the base alone goes only to a pull request that still has that base.
+                let merged_base = base.filter(|_| kept.commit.is_none());
+                let latest = retry_transient(Repeat::Safe, || comments(merged_base)).await?;
                 if latest == retry.comments {
                     break;
                 }
@@ -2374,6 +2378,9 @@ impl Inner {
                 let commit = kept.commit.as_deref().expect("a checked CI fix");
                 wt.reset_to(commit).await?;
                 wt.continue_from(kept.merged.as_deref().unwrap_or(&tip.commit)).await?;
+                if !carried {
+                    self.carry_checked_fix(id, task_id, &mut wt, &tip.commit, &checks);
+                }
                 model = Some((failures, caused, kept.merged.take(), None));
                 retry.kept = None;
                 retry.comments = latest;
@@ -3991,7 +3998,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
 
     /// A timeout on a loaded machine waits without spending a try ([`RetryRound::loaded`]).
     /// A review round or CI fix (`here`) keeps the model's work and answer; the first push
-    /// already has its signed commit, so it only needs to retry the merge.
+    /// already has its signed commit, so it only needs to retry the merge. A CI fix its model
+    /// revises for new comments (#4047) keeps its edits after any timeout, for the next try's
+    /// model to go on from.
     async fn check_stop(
         &self,
         here: Option<&PullAsks>,
@@ -4017,6 +4026,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 "{why} while the machine was loaded ({load}); {next}"
             ))
             .into();
+        }
+        if let Some(here) = here
+            && retry.ci_comments_changed()
+        {
+            // The checked fix is now only edits in this worktree.
+            here.round_answered(None);
+            let files = left_count(wt, true).await;
+            return MachineStop(kept_for_next_try(Some(here), &why, files)).into();
         }
         MachineStop(why).into()
     }
@@ -4474,7 +4491,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .collect();
                 let mut guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers)
                     + &retry.flakes.guidance();
-                if retry.ci_comments_changed() {
+                // A later try has no edits to go on from if they no longer applied.
+                if retry.ci_comments_changed() && left_count(wt, true).await != Some(0) {
                     guidance += "\nThe pull request's comments changed. Continue from the checked \
                                  edits in this worktree, revising them only as needed under the \
                                  current limits. Keep the fix if it already meets them.";
