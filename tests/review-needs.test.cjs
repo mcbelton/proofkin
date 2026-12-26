@@ -6,9 +6,11 @@ const { $, Event, answer, context, document, load, pageErrors, requests, settle,
 const pull = { number: 7, url: "https://github.com/acme/app/pull/7" };
 const file = ".proofkin/plan-conventions.md";
 const threads = [
-  { id: "T1", path: file, line: 12, url: `${pull.url}#discussion_r1`, why: "The workspace refused this edit." },
-  { id: "T2", path: "src/lib.rs", line: null, url: `${pull.url}#discussion_r2`, why: "A comment followed the reply." },
+  { id: "T1", path: file, line: 12, url: `${pull.url}#discussion_r1`, why: "The workspace refused this edit.", comment: "C1" },
+  { id: "T2", path: "src/lib.rs", line: null, url: `${pull.url}#discussion_r2`, why: "A comment followed the reply.", comment: "C2" },
 ];
+// Beside what the wait asks for: the owner can still hold the merge before answering (#3976).
+const holds = ["Pause step", "Hold merge"];
 const mark = { action: "mark_handled", what: "Reply and resolve the threads you handled." };
 const actions = [
   mark,
@@ -72,7 +74,7 @@ async function progress(update, head = "780f682f") {
   assert.deepEqual(listed.map((n) => n.querySelector("a").getAttribute("href")), threads.map((t) => t.url));
   for (const [i, thread] of threads.entries()) assert.ok(words(listed[i]).includes(thread.why));
   assert.deepEqual(buttons().map(words),
-    ["Mark handled…", "Address review comments", `Let a round change ${file}`, "Move to…", "Cancel plan"]);
+    ["Mark handled…", "Address review comments", `Let a round change ${file}`, "Move to…", "Cancel plan", ...holds]);
   for (const [i, action] of actions.entries()) assert.ok(words(buttons()[i].parentElement).includes(action.what));
   assert.ok(words(buttons()[0].parentElement).includes(unclear));
   assert.equal(words(card()).split(unclear).length, 2);
@@ -93,10 +95,10 @@ async function progress(update, head = "780f682f") {
   assert.ok($("#cancel-plan-dialog").open);
   $("#cancel-plan-back").click();
   await progress({ ...waiting, needs: { ...needs, actions: [actions[1]] } });
-  assert.deepEqual(buttons().map(words), ["Address review comments"]);
+  assert.deepEqual(buttons().map(words), ["Address review comments", ...holds]);
   assert.ok(!words(card()).includes(unclear), "the ambiguity belongs to Mark handled");
   await progress({ ...waiting, needs: { ...needs, actions: [mark] } });
-  assert.deepEqual(buttons().map(words), ["Mark handled…"], "legacy flags don't add actions");
+  assert.deepEqual(buttons().map(words), ["Mark handled…", ...holds], "legacy flags don't add actions");
   await click("Mark handled…");
   assert.equal(document.activeElement, $("#mark-handled-cancel"));
   $("#mark-handled-dialog").dispatchEvent(new Event("keydown", { key: "Escape", bubbles: true }));
@@ -112,7 +114,8 @@ async function progress(update, head = "780f682f") {
   $("#mark-handled-note").value = "Fixed in 780f682f";
   $("#mark-handled-submit").click();
   await settle();
-  assert.deepEqual(posts().at(-1).body, { pr: pull.url, threads: ["T2"], note: "Fixed in 780f682f" });
+  assert.deepEqual(posts().at(-1).body,
+    { pr: pull.url, threads: [{ id: "T2", comment: "C2" }], note: "Fixed in 780f682f" });
   assert.equal(words($("#mark-handled-error")), "Only the plan owner can do this.");
   assert.ok($("#mark-handled-dialog").open);
   assert.equal($("#mark-handled-note").value, "Fixed in 780f682f");
@@ -121,7 +124,7 @@ async function progress(update, head = "780f682f") {
   // A successful request is not itself a new snapshot. Only drop what the agent resolved.
   const open = new Set(threads.map((t) => t.id));
   answer(route, ({ threads }) => {
-    for (const id of threads) open.delete(id);
+    for (const { id } of threads) open.delete(id);
     return { message: "Marked handled." };
   });
   $("#mark-handled-submit").click();
@@ -133,23 +136,25 @@ async function progress(update, head = "780f682f") {
   assert.equal($("#needs-you-list .needs-you-why").textContent, "1 review thread needs you");
   assert.deepEqual(card().querySelectorAll(".review-threads a").map(words), [`${file}:12`]);
 
-  // All means exactly the threads shown when the owner opened the dialog.
-  const more = [{ ...threads[1], id: "T3" }, { ...threads[1], id: "T4" }];
+  // All means exactly the threads, and their comments, shown when the owner opened the dialog.
+  const more = [{ ...threads[1], id: "T3", comment: "C3" }, { ...threads[1], id: "T4", comment: "C4" }];
   open.add("T3");
   await progress({ ...waiting, needs: { ...needs, threads: [...remaining, more[0]] } });
   await click("Mark handled…");
   assert.equal($("#mark-handled-note").value, "");
   open.add("T4");
-  await progress({ ...waiting, needs: { ...needs, threads: [...remaining, ...more] } });
+  const commented = remaining.map((t) => ({ ...t, comment: "newer" }));
+  await progress({ ...waiting, needs: { ...needs, threads: [...commented, ...more] } });
   $("#mark-handled-submit").click();
   await settle();
-  assert.deepEqual(posts().at(-1).body, { pr: pull.url, threads: ["T1", "T3"], note: "" });
+  assert.deepEqual(posts().at(-1).body,
+    { pr: pull.url, threads: [{ id: "T1", comment: "C1" }, { id: "T3", comment: "C3" }], note: "" });
   assert.deepEqual([...open], ["T4"]);
   await progress({ ...waiting, needs: { cause: "1 review thread needs you", threads: [more[1]], actions: [mark] } });
   await click("Mark handled…");
   $("#mark-handled-submit").click();
   await settle();
-  assert.deepEqual(posts().at(-1).body, { pr: pull.url, threads: ["T4"], note: "" });
+  assert.deepEqual(posts().at(-1).body, { pr: pull.url, threads: [{ id: "T4", comment: "C4" }], note: "" });
   assert.equal(open.size, 0);
   await progress({ phase: "pull_request", waiting: "github", text: "Waiting for CI on 780f682f" });
   assert.ok($("#needs-you").hidden);
@@ -165,6 +170,14 @@ async function progress(update, head = "780f682f") {
     assert.ok(buttons().some((b) => words(b) === label), label);
     assert.doesNotMatch(words(card()), /Mark handled|Address review comments|Let a round/);
   }
+  // Something else it waits for keeps its retry beside the threads. A newer worker's action is skipped.
+  const retry = { action: "retry", what: "Ask for one more try at the failed check." };
+  await progress({ ...waiting, needs: { ...needs, actions: [mark, retry, { action: "other" }] } });
+  assert.deepEqual(buttons().map(words), ["Mark handled…", "Try another round", ...holds]);
+  assert.ok(words(buttons()[1].parentElement).includes(retry.what));
+  answer("POST /api/pr/retry", { message: "Asked for another round." });
+  await click("Try another round");
+  assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/pr/retry", { pr: pull.url }]);
   await progress({ ...waiting, needs });
   answer("POST /api/pr/address-reviews", { status: 400, body: { error: "This head changed." } });
   await click(`Let a round change ${file}`);

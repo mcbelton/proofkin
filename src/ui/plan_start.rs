@@ -174,6 +174,16 @@ pub(super) fn clear_carried(t: &mut TaskView) {
     }
 }
 
+/// The note an ended step's card keeps: a pull request step's without why it was asked to
+/// follow an open pull request.
+fn ended_note(t: &TaskView, note: Option<&str>) -> Option<String> {
+    if t.pull_request {
+        note.and_then(crate::pulls::without_takeover)
+    } else {
+        note.map(str::to_owned)
+    }
+}
+
 /// Shows plan step `state` on its task `t` (a step of a plan run here, or of a team
 /// run this agent leads): its peer, what it is doing, and its result and evidence.
 pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
@@ -289,13 +299,13 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.last_round = None;
             t.rerun = None;
             t.model = model.clone();
-            t.note = note.clone();
+            t.note = ended_note(t, note.as_deref());
             if t.pull_request
                 && let Some(warning) = evidence
                     .as_ref()
                     .and_then(|e| crate::evidence::timed_out_note(&e.checks))
             {
-                t.note = Some(match note {
+                t.note = Some(match &t.note {
                     Some(note) => format!("{note} {warning}"),
                     None => warning,
                 });
@@ -333,7 +343,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.last_round = None;
             t.rerun = None;
             t.model = model.clone();
-            t.note = note.clone();
+            t.note = ended_note(t, note.as_deref());
             t.evidence = evidence
                 .as_ref()
                 .map(|_| if *verified { "verified" } else { "unverified" });

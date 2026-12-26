@@ -79,15 +79,20 @@ pub struct ReviewThreads {
 }
 
 impl ReviewThreads {
-    /// A peer's thread IDs alone aren't authority to post as the owner. Check them
-    /// against the open threads the boss itself read on this pull request.
-    pub(super) fn open_ids(&self) -> HashSet<&str> {
+    /// A peer's thread IDs alone aren't authority to post as the owner. Check them, and the
+    /// latest comment the owner saw on each, against the open threads the boss itself read on
+    /// this pull request.
+    pub(super) fn open_comments(&self) -> HashMap<&str, Option<&str>> {
         self.candidates
             .iter()
             .chain(&self.replied)
             .chain(&self.outside_rounds)
-            .map(|t| t.id.as_str())
-            .chain(self.ignored_open.iter().map(|t| t.id.as_str()))
+            .map(|t| (t.id.as_str(), t.comments.last().map(|c| c.id.as_str())))
+            .chain(
+                self.ignored_open
+                    .iter()
+                    .map(|t| (t.id.as_str(), t.comment.as_deref())),
+            )
             .collect()
     }
 
@@ -150,6 +155,7 @@ impl ReviewThreads {
         comments_off: bool,
         require_all: bool,
         can_grant: bool,
+        others: &OtherWaits,
     ) {
         let Some(needs) = &mut progress.needs else {
             return;
@@ -221,6 +227,7 @@ impl ReviewThreads {
                     line: thread.line,
                     url: url.filter(|url| url.starts_with("https://")),
                     why: why.into(),
+                    comment: thread.comments.last().map(|c| c.id.clone()),
                 });
             }
         }
@@ -250,6 +257,10 @@ impl ReviewThreads {
             1 => format!("1 review thread needs you: {reason}"),
             n => format!("{n} review threads need you: {reason}"),
         };
+        for why in &others.why {
+            needs.cause.push_str("; ");
+            needs.cause.push_str(&crate::runs::one_line(why));
+        }
         let unclear = match (shared, disputed) {
             (true, true) => Some("who resolved a thread or whether a later comment agrees"),
             (true, false) => {
@@ -277,9 +288,22 @@ impl ReviewThreads {
                 },
             );
         }
+        if others.retry {
+            actions.push(PullAction::Retry {
+                what: "Ask for one more try at what else it waits for, besides the review threads."
+                    .into(),
+            });
+        }
         actions.append(&mut needs.actions);
         needs.actions = actions;
     }
+}
+
+/// What a step that waits for a person on review threads needs one for besides them.
+pub(crate) struct OtherWaits {
+    pub(crate) why: Vec<String>,
+    /// Try another round acts on one of them.
+    pub(crate) retry: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1123,17 +1147,17 @@ pub(super) async fn read_threads(
                     reviews
                         .open
                         .push(conversation(&thread.comments.nodes, false));
+                    let comments = all_comments(&api, &thread.id, thread.comments).await?;
                     reviews.ignored_open.push(NeededThread {
                         id: thread.id,
                         path: thread.path,
                         line: thread.line,
-                        url: thread
-                            .comments
-                            .nodes
+                        url: comments
                             .first()
                             .and_then(|c| c.url.clone())
                             .filter(|url| url.starts_with("https://")),
                         why: "The base branch requires every conversation resolved.".into(),
+                        comment: comments.last().map(|c| c.id.clone()),
                     });
                     reviews.ignored += 1;
                     continue;

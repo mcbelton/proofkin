@@ -1735,6 +1735,10 @@ impl Inner {
             let mut pushed = None;
             let mut waiting: Vec<(String, Waiting)> = Vec::new();
             let mut can_retry = false;
+            // Whether a retry acts on something other than the review threads, and the waits
+            // that only say those threads are open.
+            let mut other_retry = false;
+            let mut thread_waits: Vec<String> = Vec::new();
             // Whether the review poll is what offers another round (#3188): its open threads
             // the rounds act on were each tried, and a round asked for tries them again.
             let mut review_retry = false;
@@ -1865,6 +1869,7 @@ impl Inner {
                             asks.update.store(false, Ordering::SeqCst);
                         }
                         can_retry = retry.needs_person;
+                        other_retry = can_retry;
                         // A round that pushed nothing took its time: the pull request may have
                         // merged or moved meanwhile. It reads it again at once, and never
                         // reports it ready, or waiting for a person, from what it read before
@@ -1893,6 +1898,7 @@ impl Inner {
                     address_requested.get_or_insert_default();
                 }
                 let before = review_note.clone();
+                let waits_before = waiting.len();
                 let polled = self.poll_pull_reviews(
                     pulls,
                     id,
@@ -1947,6 +1953,7 @@ impl Inner {
                         continue;
                     }
                 }
+                thread_waits.extend(waiting[waits_before..].iter().map(|(why, _)| why.clone()));
                 if before != review_note {
                     last_wait.clear();
                 }
@@ -2281,6 +2288,7 @@ impl Inner {
                 && (ask.lessons.is_some() || (!ci_waits_for_person && rounds.exhausted()));
             if let Some(why) = ci_needs_person {
                 can_retry |= ci_names_retry || ask.lessons.is_some();
+                other_retry |= ci_names_retry;
                 waiting.push((why, Waiting::Person));
             }
             // A person's ask for another round no round above took.
@@ -2452,13 +2460,14 @@ impl Inner {
             } else {
                 match snapshot.as_ref().map(|snapshot| snapshot.unresolved) {
                     Some(0) => (),
-                    Some(1) => {
-                        threads_named = true;
-                        waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person))
-                    }
                     Some(n) => {
                         threads_named = true;
-                        waiting.push((format!("{n} unresolved review threads"), Waiting::Person))
+                        let why = match n {
+                            1 => "1 unresolved review thread".to_owned(),
+                            n => format!("{n} unresolved review threads"),
+                        };
+                        thread_waits.push(why.clone());
+                        waiting.push((why, Waiting::Person));
                     }
                     None => waiting.push((
                         "GitHub to confirm which review threads are unresolved".to_owned(),
@@ -2677,6 +2686,7 @@ impl Inner {
                     Some(Err(why)) => {
                         merge_wait = None;
                         can_retry = true;
+                        other_retry = true;
                         waiting.push((why.clone(), Waiting::Person));
                     }
                     None => {}
@@ -2837,6 +2847,39 @@ impl Inner {
                 let run_ci = ci_wait.is_some();
                 // What it says of a cancelled check names the card's button (#1717, #2979).
                 let cancelled_retry = cancelled.as_ref().is_some_and(|found| found.retry);
+                // What else needs a person beside the review threads. The card lists the
+                // approvals and merge rules by themselves.
+                let missing = approvals.as_ref().map(|a| a.missing()).unwrap_or_default();
+                let blockers: Vec<&str> = waiting
+                    .iter()
+                    .filter(|(why, kind)| {
+                        *kind == Waiting::Person
+                            && !thread_waits.contains(why)
+                            && !missing.contains(why)
+                            && !rule_items.iter().any(|rule| rule.text == *why)
+                    })
+                    .map(|(why, _)| why.as_str())
+                    .collect();
+                let mut others = reviews::OtherWaits {
+                    why: ci_wait
+                        .iter()
+                        .filter(|(_, kind)| *kind == Waiting::Person)
+                        .map(|(note, _)| note.clone())
+                        .chain(stalled.clone())
+                        .chain(
+                            cancelled
+                                .iter()
+                                .filter(|found| found.waiting == Waiting::Person)
+                                .map(|found| found.note.clone()),
+                        )
+                        .collect(),
+                    retry: other_retry || cancelled_retry,
+                };
+                if !blockers.is_empty() {
+                    others
+                        .why
+                        .push(format!("waiting for {}", blockers.join("; ")));
+                }
                 let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
                 let mut notes: Vec<String> = ci_wait
                     .map(|(note, _)| note)
@@ -2957,6 +3000,7 @@ impl Inner {
                         ask.comments_off,
                         conversations.is_some(),
                         can_grant,
+                        &others,
                     );
                 }
                 if last_wait != note

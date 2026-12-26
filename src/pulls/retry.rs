@@ -411,6 +411,14 @@ pub(crate) fn request_reviews_with(
     Ok(receipt.pull)
 }
 
+/// A review thread the owner marks handled, with the latest comment they saw on it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeenThread {
+    id: String,
+    comment: String,
+}
+
 pub(crate) struct ReviewWait {
     pub head: String,
     pub threads: Arc<[String]>,
@@ -423,7 +431,7 @@ pub(crate) async fn mark_handled(
     profile: &Profile,
     agent: &crate::agent::Agent,
     pr: &str,
-    requested: Vec<String>,
+    requested: Vec<SeenThread>,
     note: Option<String>,
     owner: &str,
 ) -> Result<usize> {
@@ -442,19 +450,19 @@ pub(crate) async fn mark_handled(
         .decisions
         .try_lock()
         .context("already marking review threads handled for this step")?;
-    let mut wanted: BTreeSet<_> = if requested.is_empty() {
-        wait.threads.iter().cloned().collect()
-    } else {
-        requested.into_iter().collect()
-    };
+    ensure!(
+        !requested.is_empty(),
+        "name the review threads to mark handled"
+    );
+    let seen: BTreeMap<_, _> = requested.into_iter().map(|t| (t.id, t.comment)).collect();
     let threads: Vec<_> = wait
         .threads
         .iter()
-        .filter(|id| wanted.remove(*id))
+        .filter(|id| seen.contains_key(*id))
         .cloned()
         .collect();
     ensure!(
-        wanted.is_empty() && !threads.is_empty(),
+        threads.len() == seen.len(),
         "only the review threads listed by this step can be marked handled"
     );
     let slug = &repo.slug;
@@ -464,11 +472,17 @@ pub(crate) async fn mark_handled(
     ensure!(initial.head == wait.head, "the pull request's head changed");
     creds.may_resolve(slug).await?;
     let snapshot = creds.decline_threads(slug, &initial).await?;
-    let open = snapshot.open_ids();
-    ensure!(
-        threads.iter().all(|id| open.contains(id.as_str())),
-        "a listed thread is no longer open on this pull request; check the step again"
-    );
+    let open = snapshot.open_comments();
+    for id in &threads {
+        let latest = open.get(id.as_str()).context(
+            "a listed thread is no longer open on this pull request; check the step again",
+        )?;
+        ensure!(
+            *latest == Some(seen[id].as_str()),
+            "a review thread has a newer comment than the one you saw; read it on the pull \
+             request, then use Mark handled again from the step's updated card"
+        );
+    }
     ensure!(
         initial.same_revision(&revision().await?),
         "the pull request changed while checking its threads"

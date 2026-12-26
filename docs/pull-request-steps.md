@@ -694,15 +694,21 @@ ship after ok pr @alice:shop
   supplies a link, says why it waits and explains each available action.
   If Proofkin can't tell who resolved a thread with a shared account, or whether a later
   comment agrees with a round's reply, it says so once and points to **Mark handled**.
+  Anything else that needs you, such as a failed check, follows in the same line. If one more
+  round can act on it, **Try another round** is among the actions.
   Earlier push failures and placement notes stay in the activity list, not in the current wait.
+  The card keeps a failed push in its latest activity until a later push or a new assignment.
+  **Pause step** and **Hold merge** stay on the card, so you can hold the merge before you
+  answer.
   - **Mark handled…** lets the owner pick one listed thread or all of them and add an
     optional note. Only the plan owner can do this, from this computer or signed in with
     their own GitHub account. The card sends `POST /api/pr/mark-handled` with the pull
-    request's HTTPS URL and the IDs you saw when you opened the dialog, for example
-    `{"pr":"https://github.com/acme/app/pull/7","threads":["thread-id"],"note":"Fixed by hand."}`.
+    request's HTTPS URL and, for each thread, its ID and that of the latest comment on it when
+    you opened the dialog, for example
+    `{"pr":"https://github.com/acme/app/pull/7","threads":[{"id":"thread-id","comment":"comment-id"}],"note":"Fixed by hand."}`.
     The API also accepts a number as a string, or `pr` in the query instead of the body.
-    `{"threads":[]}` with `?pr=7` selects all threads the step currently lists, not every
-    conversation on the pull request.
+    It refuses an empty `threads` list. If a thread has a newer comment, it refuses the whole
+    request and posts nothing: read the comment, then use **Mark handled** again.
 
     The run records the owner, head, selected threads and note. The boss posts
     *Handled by &lt;owner&gt;* with the optional *: &lt;note&gt;* and Proofkin's resolving

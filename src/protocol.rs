@@ -2106,16 +2106,38 @@ pub struct NeededThread {
     pub line: Option<u64>,
     pub url: Option<String>,
     pub why: String,
+    /// Its latest comment, whoever wrote it: Mark handled resolves the thread only while the
+    /// boss still reads this one last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum PullAction {
-    MarkHandled { what: String },
-    AddressComments { what: String },
-    GrantFile { file: String, what: String },
-    Move { what: String },
-    Cancel { what: String },
+    MarkHandled {
+        what: String,
+    },
+    AddressComments {
+        what: String,
+    },
+    GrantFile {
+        file: String,
+        what: String,
+    },
+    /// Another round for what the step waits for besides its review threads.
+    Retry {
+        what: String,
+    },
+    Move {
+        what: String,
+    },
+    Cancel {
+        what: String,
+    },
+    /// An action from a newer peer, which the card leaves out.
+    #[serde(other)]
+    Other,
 }
 
 impl PullNeeds {
@@ -2987,6 +3009,30 @@ mod tests {
             ..older
         };
         assert_eq!(serde_json::to_value(&passing).unwrap()["ci"], "passing");
+    }
+
+    /// An action only a newer worker offers doesn't fail its progress line, which would end
+    /// the boss's connection to it.
+    #[test]
+    fn a_newer_workers_pull_action_still_reads() {
+        let line = r#"{"type":"task_progress","task_id":3,"progress":{
+            "phase":"pull_request","text":"waiting for a person",
+            "needs":{"cause":"c","threads":[],"actions":[
+                {"action":"teleport","what":"New.","to":["mars"]},
+                {"action":"cancel","what":"Stop."}
+            ]}}}"#;
+        let Message::TaskProgress { progress, .. } = serde_json::from_str(line).unwrap() else {
+            panic!("a progress message");
+        };
+        assert_eq!(
+            progress.needs.unwrap().actions,
+            [
+                PullAction::Other,
+                PullAction::Cancel {
+                    what: "Stop.".into()
+                }
+            ]
+        );
     }
 
     /// Progress, load, origins and models are new: older peers skip them (an unknown

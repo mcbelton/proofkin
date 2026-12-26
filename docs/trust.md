@@ -242,8 +242,8 @@ section is the source.
 - <a id="mark-handled"></a>**Mark handled…**
   ([#3976](https://github.com/mcbelton/proofkin/issues/3976)). Only the plan owner can mark
   listed review threads handled, not a stand-in, a peer or a remote link session. The boss
-  checks that the step is live, the head still matches and the selected threads are open
-  on that pull request. It records the decision in the run, posts a marked "Handled by
+  checks that the step is live, the head still matches, and the selected threads are open
+  on that pull request with no newer comment than the owner saw. It records the decision in the run, posts a marked "Handled by
   `<owner>`" reply with the optional note on each selected thread and resolves it.
   There is no button to skip the review and merge or to switch off the
   workspace policy, so review comments still can't steer agents

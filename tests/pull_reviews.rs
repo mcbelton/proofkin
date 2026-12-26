@@ -14943,7 +14943,8 @@ fn used_up_review_rounds_report_the_waiting_threads_and_applicable_actions() {
                 needs["threads"],
                 json!([{
                     "id": "fix", "path": "README.md", "line": 1, "url": DISPUTE_URL,
-                    "why": "The automatic review rounds are used up."
+                    "why": "The automatic review rounds are used up.",
+                    "comment": "fix-initial"
                 }])
             );
             assert!(needs.get("unclear").is_none());
@@ -15158,16 +15159,47 @@ fn mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them() 
             run.says("review rounds are used up").await;
             let api = UiApi::start(&mut f, &profile).await;
             let route = "/api/pr/mark-handled";
-            let ask = json!({"pr":"7", "threads":["challenged", "unlisted"]});
-            let (status, body) = api.post(route, ask).await;
-            assert_eq!(status, 400, "{body}");
+            // The step's reply as it reopened the thread is its latest comment.
+            let latest = "challenged-own-0";
+            wait_for("the card to list the thread's latest comment", || {
+                run.updates.lock().unwrap().last().is_some_and(|p| {
+                    p.needs.as_ref().is_some_and(|n| {
+                        n.threads
+                            .iter()
+                            .any(|t| t.comment.as_deref() == Some(latest))
+                    })
+                })
+            })
+            .await;
+            let challenged = json!({"id": "challenged", "comment": latest});
+            for (threads, why) in [
+                (json!([]), "name the review threads"),
+                (
+                    json!([challenged, {"id": "unlisted", "comment": "any"}]),
+                    "only the review threads listed",
+                ),
+                // The owner's dialog opened before the latest comment.
+                (
+                    json!([
+                        {"id": "other", "comment": "other-initial"},
+                        {"id": "challenged", "comment": "challenge"}
+                    ]),
+                    "a newer comment than the one you saw",
+                ),
+            ] {
+                let (status, body) = api
+                    .post(route, json!({"pr": "7", "threads": threads}))
+                    .await;
+                assert_eq!(status, 400, "{body}");
+                assert!(body.to_string().contains(why), "{body}");
+            }
             assert!(f.calls("BossReplyToReviewThread").is_empty());
             assert!(pauses.now().marked_handled.is_empty());
 
             let note = "Fixed by hand.";
             let ask = json!({
                 "pr": "https://github.com/acme/app/pull/7",
-                "threads": ["challenged"],
+                "threads": [challenged],
                 "note": note,
             });
             let (status, body) = api.post(route, ask).await;
@@ -15188,7 +15220,13 @@ fn mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them() 
             })
             .await;
             let (status, body) = api
-                .post("/api/pr/mark-handled?pr=7", json!({"threads":[]}))
+                .post(
+                    "/api/pr/mark-handled?pr=7",
+                    json!({"threads": [
+                        {"id": "other", "comment": "other-initial"},
+                        {"id": "third", "comment": "third-initial"}
+                    ]}),
+                )
                 .await;
             assert_eq!(status, 200, "{body}");
             let marked = proofkin::plan::RunHolds::of(&pauses.now()).marked_handled;
@@ -16041,6 +16079,18 @@ fn retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up() {
                 })
             })
             .await;
+            {
+                // The open thread doesn't hide the failed check, nor the retry that fixes it.
+                let updates = run.updates.lock().unwrap();
+                let card = updates.iter().rfind(|p| p.address_reviews).unwrap();
+                let needs = serde_json::to_value(&card.needs).unwrap();
+                let cause = needs["cause"].as_str().unwrap();
+                assert!(cause.starts_with("1 review thread needs you"), "{cause}");
+                assert!(cause.contains(&format!("`{JOB}` failed")), "{cause}");
+                assert!(cause.contains("starts one more CI fix"), "{cause}");
+                let actions = needs["actions"].as_array().unwrap();
+                assert!(actions.iter().any(|a| a["action"] == "retry"), "{needs}");
+            }
             let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
             assert_eq!(status, 200, "{body}");
             wait_for("the requested round", || {

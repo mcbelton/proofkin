@@ -89,6 +89,16 @@ const followingCard = sandbox.taskNode(following);
 assert.doesNotMatch(followingCard.textContent, /rejected/);
 assert.ok(followingCard.querySelector("button[data-activity]"));
 assert.match(sandbox.activityRoundNode(previous, true).textContent, /git push failed: rejected/);
+// The current try's failed push stays on the card until a later push.
+const failedPush = previous.lines[0];
+for (const [events, hidden] of [
+  [[line(4, "following again", { kind: "placement" }), failedPush], false],
+  [[failedPush, line(6, "pushed 780f682f", { kind: "push" })], true],
+]) {
+  const current = ship(previous, events);
+  current.progress = following.progress;
+  assert.equal(!/git push failed/.test(sandbox.taskNode(current).textContent), hidden);
+}
 const mismatch = ship(fix);
 const card = sandbox.taskNode(mismatch);
 assert.equal(card.querySelector(".activity-line").textContent,

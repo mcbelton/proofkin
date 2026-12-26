@@ -833,6 +833,28 @@ mod tests {
         assert_eq!(row["card"]["checks"][0]["timed_out_to_ci"], true);
         assert_eq!(row["card"]["checks"][0]["toolchain"]["rustc"], "1.100.1");
         assert!(row.get("output").is_none());
+        // An earlier try's rejected push is history once it ended; the rest of its note stays.
+        let moved = "moved by you from w1: w1 is busy";
+        let unasked = "Copilot wasn't asked to review on your setting: w runs v0.1.0 (v0.2.0 asks)";
+        let refused = "asked to follow the open pull request again: git push failed; rejected";
+        let mut state = merged;
+        for (said, shown) in [
+            (refused.to_owned(), warning.to_owned()),
+            (
+                format!("{moved}; {refused}; {unasked}"),
+                format!("{moved}; {unasked} {warning}"),
+            ),
+            (
+                "took over the pull request from w1: git push failed".to_owned(),
+                warning.to_owned(),
+            ),
+        ] {
+            if let StepState::Done { note, .. } = &mut state {
+                *note = Some(said);
+            }
+            apply_state(&server.shared, &mut restored, &state);
+            assert_eq!(restored.summary()["note"], shown);
+        }
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

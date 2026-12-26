@@ -472,21 +472,57 @@ impl PullRequestAsk {
     }
 }
 
+/// How a step's note says its peer runs a release that doesn't do what the boss asked of its
+/// pull request. It can come after a takeover's note ([`without_takeover`]).
+pub(crate) const COPILOT_NOT_ASKED: &str = "Copilot wasn't asked to review on your setting";
+pub(crate) const WORK_ITEM_NOT_LINKED: &str =
+    "its pull request won't be linked to its Azure Boards work item";
+
+const FOLLOWS_AGAIN: &str = "following the open pull request again";
+const TOOK_OVER: &str = "took over the pull request from";
+const ASKED_AGAIN: &str = "asked to follow the open pull request again";
+const ASKED_TO_FOLLOW: &str = "asked to follow the pull request from";
+
+/// An ended pull request step's `note` as its card shows it: without why it was asked to
+/// follow an open pull request, such as an earlier try's rejected push, which is history by
+/// then. The step's record and its activity log keep it.
+pub(crate) fn without_takeover(note: &str) -> Option<String> {
+    let starts = [FOLLOWS_AGAIN, TOOK_OVER, ASKED_AGAIN, ASKED_TO_FOLLOW];
+    let start = std::iter::once(0)
+        .chain(note.match_indices("; ").map(|(at, _)| at + 2))
+        .find(|&at| starts.iter().any(|start| note[at..].starts_with(start)));
+    let Some(start) = start else {
+        return Some(note.to_owned());
+    };
+    let before = note[..start].trim_end_matches("; ");
+    // Its reason can have any words, but the notes after it are known.
+    let after = [COPILOT_NOT_ASKED, WORK_ITEM_NOT_LINKED]
+        .iter()
+        .filter_map(|known| note[start..].find(&format!("; {known}: ")))
+        .min()
+        .map_or("", |at| &note[start + at + 2..]);
+    let kept: Vec<&str> = [before, after]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
 impl PullTakeover {
     pub(crate) fn note(&self, peer: &str) -> String {
         if peer == self.from {
             // The assignment and activity log keep the earlier try's failure.
-            "following the open pull request again".to_owned()
+            FOLLOWS_AGAIN.to_owned()
         } else {
-            self.describe("took over the pull request from", Some(&self.from))
+            self.describe(TOOK_OVER, Some(&self.from))
         }
     }
 
     pub(crate) fn assignment_note(&self, peer: &str) -> String {
         if peer == self.from {
-            self.describe("asked to follow the open pull request again", None)
+            self.describe(ASKED_AGAIN, None)
         } else {
-            self.describe("asked to follow the pull request from", Some(&self.from))
+            self.describe(ASKED_TO_FOLLOW, Some(&self.from))
         }
     }
 

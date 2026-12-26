@@ -116,7 +116,7 @@ pub(super) async fn address_pull_request_reviews(
 #[serde(deny_unknown_fields)]
 pub(super) struct MarkHandled {
     pr: Option<String>,
-    threads: Vec<String>,
+    threads: Vec<crate::pulls::retry::SeenThread>,
     note: Option<String>,
 }
 
@@ -132,7 +132,8 @@ fn review_owner(asker: &plan_controls::OwnerAsker, profile: &Profile) -> Result<
 }
 
 /// Like Address review comments, accepts `pr` in the body. It may instead be in
-/// the query so the body names just the threads and optional note.
+/// the query so the body names just the threads, each with the latest comment the owner saw
+/// on it, and the optional note.
 pub(super) async fn mark_handled(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,

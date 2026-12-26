@@ -480,7 +480,8 @@ function stepRetryChoice(task, progress, runs) {
     }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
-    // A review wait lists its own actions, including Address review comments.
+    // A review wait lists its own actions: Address review comments, and a retry of anything
+    // else it waits for.
     if (progress?.needs?.threads?.length) return null;
     // For reviews and CI the agent sets retry only after both budgets are spent.
     // Counts alone can't say whether this head has a retry left, or a cancelled job needs one.
@@ -723,8 +724,9 @@ function reviewThreadLocation(thread) {
   return thread.line == null ? thread.path : `${thread.path}:${thread.line}`;
 }
 
-/** Keep the selection bound to the threads shown when the dialog opened, even if another
- * thread arrives while the owner writes a note. The step's live updates clear Needs you. */
+/** Keep the selection bound to the threads, and the latest comment of each, shown when the
+ * dialog opened, even if another arrives while the owner writes a note. The step's live
+ * updates clear Needs you. */
 function openMarkHandled(t, pr, threads, opener) {
   const dialog = prepareDialog("#mark-handled-dialog");
   const form = $("#mark-handled-form");
@@ -746,8 +748,9 @@ function openMarkHandled(t, pr, threads, opener) {
     event.preventDefault();
     if (buttonBusy(button)) return;
     error.textContent = "";
-    const ids = select.value ? [select.value] : threads.map((thread) => thread.id);
-    const body = JSON.stringify({ pr, threads: ids, note: note.value.trim() });
+    const seen = threads.filter((thread) => !select.value || thread.id === select.value)
+      .map(({ id, comment }) => ({ id, comment }));
+    const body = JSON.stringify({ pr, threads: seen, note: note.value.trim() });
     if (previous !== body) button.removeAttribute("data-idempotency-key");
     previous = body;
     try {
@@ -793,6 +796,8 @@ function reviewNeedsNode(t, needs) {
     if (action.action === "address_comments" || action.action === "grant_file") {
       row = stepRetryNode(t, addressReviewsChoice(t, t.progress, action));
       if (!row) continue;
+    } else if (action.action === "retry" && pr) {
+      row = stepRetryNode(t, { kind: "round", url: "/api/pr/retry", body: { pr } });
     } else {
       let button;
       if (action.action === "mark_handled" && pr && threads.length) {
@@ -1266,9 +1271,13 @@ function activityLineNode(line) {
 function stepLogNode(t) {
   const latest = t.card?.activity?.latest;
   if (!latest?.length) return null;
-  // The full log keeps placement and failed pushes even after the step has moved on.
+  // The full log keeps placements, and pushes that failed before a later push or placement.
+  // The current try's own failed push stays on the card.
+  const movedOn = latest.findLastIndex((line) =>
+    line.kind === "placement" || (line.kind === "push" && line.ok !== false));
   const shown = pullPastPlacement(t)
-    ? latest.filter((line) => line.kind !== "placement" && !(line.kind === "push" && line.ok === false))
+    ? latest.filter((line, at) => line.kind !== "placement"
+      && !(line.kind === "push" && line.ok === false && at < movedOn))
     : latest;
   const name = activityTaskName(t);
   return el("div", { class: "step-log" },
@@ -1842,7 +1851,7 @@ function taskNode(t, planGoing = false) {
       ? "It makes no review, conflict or CI round and doesn't merge until you resume it."
       : "It doesn't start until you resume it; the steps after it wait."));
   }
-  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms || (needs && !stepPause) ? null
+  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
     : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
     : pullRounds && pullRoundRunning(t) ? { pause: true, label: "Pause step", busy: "Pausing…", title: "Stop the round in progress; no other round and no merge until you resume it", round: t.progress.text }
     : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
@@ -1880,7 +1889,8 @@ function taskNode(t, planGoing = false) {
       el("span", { class: "badge paused", text: "All merges held" }),
       ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
   }
-  const holdOffer = !mergeGoing || mergeHeld || needs ? null
+  // Offered while it needs a person too: once they answer, the boss may merge it at once.
+  const holdOffer = !mergeGoing || mergeHeld ? null
     : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
   // A step moves to another peer or squad (#1050); a running one stops on its peer first, and
   // a pull request step takes its pull request over there (#1309).
