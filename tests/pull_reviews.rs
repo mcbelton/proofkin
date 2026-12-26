@@ -11126,10 +11126,10 @@ fn a_cancelled_run_on_main_does_not_decide_whether_its_fix_is_in() {
             f.save();
             f.says_after(seen, "push run 124 didn't pass").await;
             assert_eq!(f.head(), f.signed);
-            f.state["runs"].as_array_mut().unwrap().extend([
-                main_push(126, 1, &main, Some("success")),
-                main_push(127, 1, &main, Some("cancelled")),
-            ]);
+            // The cancelled pushes after the fix fill the first page.
+            let runs = f.state["runs"].as_array_mut().unwrap();
+            runs.push(main_push(126, 1, &main, Some("success")));
+            runs.extend((127..147).map(|id| main_push(id, 1, &main, Some("cancelled"))));
             f.state["mergeStateStatus"] = json!("CLEAN");
             f.save();
             wait_for("CI on the updated branch", || {

@@ -14,6 +14,11 @@ use crate::tracker::GhApi;
 /// The most pages of an issue's comments read, 100 a page.
 const COMMENT_PAGES: u32 = 10;
 
+/// The completed push runs of a workflow read at a time, and the most pages of them: GitHub
+/// lists at most 1,000 runs of a filtered search.
+const PUSH_RUNS_PER_PAGE: usize = 20;
+const PUSH_RUN_PAGES: u32 = 50;
+
 /// An issue as GitHub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OpenIssue {
@@ -273,27 +278,40 @@ impl Github {
         );
         let path = match waiting_for {
             Some(id) => format!(
-                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page=20"
+                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page={PUSH_RUNS_PER_PAGE}"
             ),
             None => format!("repos/{repo}/actions/runs?{filter}&per_page=100"),
         };
-        let listed = self.get(&path).await?;
-        let mut runs = listed["workflow_runs"]
-            .as_array()
-            .context("GitHub didn't list the branch's push runs")?
-            .iter()
-            .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
-            .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
-            .collect::<Result<Vec<_>>>()?;
-        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
-        if let Some(id) = waiting_for {
+        for page in 1..=PUSH_RUN_PAGES {
+            let endpoint = if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let listed = self.get(&endpoint).await?;
+            let rows = listed["workflow_runs"]
+                .as_array()
+                .context("GitHub didn't list the branch's push runs")?;
+            let mut runs = rows
+                .iter()
+                .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
+                .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
+                .collect::<Result<Vec<_>>>()?;
+            runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+            let Some(id) = waiting_for else {
+                if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
+                    let mut workflows = std::collections::BTreeSet::new();
+                    runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
+                }
+                return Ok(runs);
+            };
             runs.retain(|run| run.workflow_id == id && run.completed() && !run.cancelled());
             runs.truncate(1);
-        } else if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
-            let mut workflows = std::collections::BTreeSet::new();
-            runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
+            if !runs.is_empty() || rows.len() < PUSH_RUNS_PER_PAGE {
+                return Ok(runs);
+            }
         }
-        Ok(runs)
+        Ok(Vec::new())
     }
 
     /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them
