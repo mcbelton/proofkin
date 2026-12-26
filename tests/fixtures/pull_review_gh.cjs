@@ -469,7 +469,8 @@ const flakyIssues = args.includes("repos/acme/app/issues?labels=flaky&state=open
 if (flakyIssues || args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(process.env.GH_TOKEN, "fake-token");
-  record({ op: flakyIssues ? "OpenFlaky" : "OpenP0", variables: {} });
+  record({ op: flakyIssues ? "OpenFlaky" : "OpenP0",
+    variables: flakyIssues ? {} : { open: (state.p0 ?? []).map((issue) => issue.number) } });
   if (!flakyIssues && state.p0Refusal) {
     fs.writeSync(2, state.p0Refusal);
     process.exit(1);
@@ -723,6 +724,19 @@ if (checkRunEndpoint) {
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 // The boss lists them too, to tell which workflow each check run on a head is from (#1646).
+const completedPush = args.find((arg) => arg.startsWith("repos/acme/app/actions/workflows/"));
+if (completedPush) {
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  const workflow = Number(completedPush.split("/")[5]);
+  assert.equal(completedPush,
+    `repos/acme/app/actions/workflows/${workflow}/runs?branch=main&event=push&status=completed&per_page=1`);
+  const runs = (state.runs ?? []).filter((r) => r.workflow_id === workflow && r.event === "push"
+    && r.head_branch === "main" && r.status === "completed").sort((a, b) => b.id - a.id);
+  record({ op: "CompletedPush", variables: { workflow, run: runs[0]?.id } });
+  console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs.slice(0, 1) }));
+  process.exit(0);
+}
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
 if (runsEndpoint === "repos/acme/app/actions/runs?branch=main&event=push&per_page=100") {
   assert.equal(process.env.GH_TOKEN, "fake-token");

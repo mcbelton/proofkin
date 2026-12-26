@@ -252,15 +252,25 @@ impl Github {
         Ok(runs)
     }
 
-    /// The newest run of each workflow on the latest push, not the latest *failure*
-    /// (which could be on a commit the branch has long since fixed).
-    pub(super) async fn latest_push(&self, repo: &str, branch: &str) -> Result<Vec<Run>> {
-        let listed = self
-            .get(&format!(
-                "repos/{repo}/actions/runs?branch={}&event=push&per_page=100",
-                crate::repo_account::percent_encode(branch)
-            ))
-            .await?;
+    /// The newest run of each workflow on the latest push, or, for a workflow a
+    /// PR waits for, its latest completed push run even on a busy branch.
+    pub(super) async fn push_runs(
+        &self,
+        repo: &str,
+        branch: &str,
+        waiting_for: Option<u64>,
+    ) -> Result<Vec<Run>> {
+        let filter = format!(
+            "branch={}&event=push",
+            crate::repo_account::percent_encode(branch)
+        );
+        let path = match waiting_for {
+            Some(id) => format!(
+                "repos/{repo}/actions/workflows/{id}/runs?{filter}&status=completed&per_page=1"
+            ),
+            None => format!("repos/{repo}/actions/runs?{filter}&per_page=100"),
+        };
+        let listed = self.get(&path).await?;
         let mut runs = listed["workflow_runs"]
             .as_array()
             .context("GitHub didn't list the branch's push runs")?
@@ -269,7 +279,10 @@ impl Github {
             .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
             .collect::<Result<Vec<_>>>()?;
         runs.sort_by_key(|run| std::cmp::Reverse(run.id));
-        if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
+        if let Some(id) = waiting_for {
+            runs.retain(|run| run.workflow_id == id && run.completed());
+            runs.truncate(1);
+        } else if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
             let mut workflows = std::collections::BTreeSet::new();
             runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
         }

@@ -2600,8 +2600,8 @@ enum MainSource {
     Push(u64),
 }
 
-/// Main's share of this head's failures. Keep the attempts we waited on so that
-/// closing an issue never bypasses a fix for a different job or a new attempt.
+/// Main's share of this head's failures. Keep the jobs and the workflows that
+/// explained them even after their issues close and newer pushes overtake them.
 #[derive(Default)]
 pub(crate) struct MainFailures {
     sources: BTreeSet<MainSource>,
@@ -2610,9 +2610,10 @@ pub(crate) struct MainFailures {
     other: BTreeSet<String>,
     unknown: bool,
     waiting: Vec<FailedCheck>,
-    /// Main's CI as compared, while a run on its latest push went on: main may yet fail the
-    /// same way.
-    pending: Option<MainCi>,
+    /// Only the workflows of matching failures, each with its most recent reported break.
+    workflows: BTreeMap<u64, u64>,
+    /// While the comparison is inconclusive, main may yet fail the same way.
+    pending: Option<Box<MainCi>>,
 }
 
 /// What a step whose CI fixes are spent keeps between its looks to compare its failed checks
@@ -2623,7 +2624,7 @@ pub(crate) struct StalledCi {
     /// The looks that found no log of a failed check.
     looks: u32,
     /// Main's CI as last compared with `failures`, while it was pending.
-    seen: Option<MainCi>,
+    seen: Option<Box<MainCi>>,
 }
 
 /// What a look of a step whose CI fixes are spent found ([`StalledCi::compare`]).
@@ -2678,7 +2679,7 @@ impl StalledCi {
             self.seen = None;
         }
         self.looks = 0;
-        let seen = self.seen.as_ref();
+        let seen = self.seen.as_deref();
         let read = MainFailures::read_since(repo, creds, closes, &self.failures, seen).await?;
         let Some(main) = read else {
             return Ok(StalledLook::NotYet);
@@ -2737,28 +2738,29 @@ impl MainFailures {
         if seen == Some(&ci) {
             return Ok(None);
         }
-        let pending = ci.pending.then(|| ci.clone());
         let mut runs: BTreeMap<_, _> = ci
             .failed_runs
             .iter()
-            .map(|&id| (id, MainSource::Push(id)))
+            .map(|&id| (id, BTreeSet::from([MainSource::Push(id)])))
             .collect();
         if !errors.is_empty() {
             for (&issue, &(run, _)) in &ci.issues {
-                runs.insert(run, MainSource::Issue(issue));
+                let sources = runs.entry(run).or_default();
+                sources.remove(&MainSource::Push(run));
+                sources.insert(MainSource::Issue(issue));
             }
         }
         let mut open: BTreeMap<_, _> = ci
             .issues
-            .into_iter()
-            .map(|(id, (_, tests))| {
-                let tests: Vec<_> = tests.into_iter().map(|test| (test, true)).collect();
+            .iter()
+            .map(|(&id, (_, tests))| {
+                let tests: Vec<_> = tests.iter().map(|test| (test.clone(), true)).collect();
                 (MainSource::Issue(id), tests)
             })
             .collect();
         let known = Self::compare(actions_logs(failures), &open);
         if runs.is_empty() || known.all() {
-            return Ok(Some(Self { pending, ..known }));
+            return Ok(Some(known.with_ci(ci)));
         }
         let calls = if errors
             .iter()
@@ -2789,8 +2791,8 @@ impl MainFailures {
                 });
             }
         }
-        let mut matched = BTreeMap::new();
-        for (run, source) in runs {
+        let mut matched = BTreeMap::<usize, BTreeSet<MainSource>>::new();
+        for (run, sources) in runs {
             let tests = named && ci.failed_runs.contains(&run);
             if !tests && jobs.is_empty() {
                 continue;
@@ -2832,19 +2834,35 @@ impl MainFailures {
                 }
             }
             for compared in jobs.iter().filter(|compared| compared.matches(&main)) {
-                matched.insert(compared.index, source);
+                matched.entry(compared.index).or_default().extend(&sources);
             }
         }
         let remaining = actions_logs(failures)
             .enumerate()
             .filter_map(|(i, log)| (!matched.contains_key(&i)).then_some(log));
         let mut result = Self::compare(remaining, &open);
-        for (i, source) in matched {
-            result.sources.insert(source);
+        for (i, sources) in matched {
+            result.sources.extend(sources);
             result.checks.insert(failures[i].0.name.clone());
         }
-        result.pending = pending;
-        Ok(Some(result))
+        Ok(Some(result.with_ci(ci)))
+    }
+
+    fn with_ci(mut self, ci: MainCi) -> Self {
+        for &source in &self.sources {
+            let run = match source {
+                MainSource::Issue(id) => ci.issues[&id].0,
+                MainSource::Push(id) => id,
+            };
+            self.workflows
+                .entry(ci.workflows[&run])
+                .and_modify(|latest| *latest = (*latest).max(run))
+                .or_insert(run);
+        }
+        if ci.pending && !self.all() {
+            self.pending = Some(Box::new(ci));
+        }
+        self
     }
 
     fn compare<'a>(
@@ -2892,25 +2910,71 @@ impl MainFailures {
     }
 
     pub(crate) fn waited_for(&self, checks: &[FailedCheck]) -> bool {
-        same_attempts(checks, &self.waiting)
+        // Re-running a workflow replaces job IDs, not its run or the merge commit it builds.
+        // Its jobs can also finish one at a time.
+        checks.iter().any(|check| {
+            self.waiting.iter().any(|old| {
+                old.same_attempt(check)
+                    || (old.name == check.name
+                        && old.job.zip(check.job).is_some_and(|(a, b)| a.0 == b.0))
+            })
+        })
     }
 
     pub(crate) fn waiting(&self) -> bool {
         !self.waiting.is_empty()
     }
 
+    pub(crate) fn waiting_checks(&self) -> &[FailedCheck] {
+        &self.waiting
+    }
+
+    pub(crate) fn wait_note(&self) -> String {
+        let why = match self.sources.first() {
+            Some(MainSource::Issue(id)) => format!("#{id} is open"),
+            Some(MainSource::Push(id)) => format!("push run {id} failed"),
+            None => unreachable!("a wait for main has a source"),
+        };
+        self.waiting_on(&why)
+    }
+
+    fn waiting_on(&self, why: &str) -> String {
+        format!(
+            "{}: waiting for main's fix: {why}. Re-running the jobs can't pick up main's fix.",
+            self.reason()
+        )
+    }
+
     pub(crate) async fn still_open(
         &self,
         repo: &Repo,
         creds: &GithubCredentials,
-        closes: &[String],
-    ) -> Result<bool> {
-        let ci = crate::fix_main::main_ci(creds, repo, closes).await?;
-        Ok(ci.pending
-            || !ci.failed_runs.is_empty()
-            || self.sources.iter().any(
-                |source| matches!(source, MainSource::Issue(id) if ci.issues.contains_key(id)),
-            ))
+    ) -> Result<Option<String>> {
+        if self
+            .sources
+            .iter()
+            .any(|s| matches!(s, MainSource::Issue(_)))
+        {
+            let open = crate::fix_main::open_main_p0s(creds, repo).await?;
+            for &source in &self.sources {
+                if let MainSource::Issue(id) = source
+                    && open.contains(&id)
+                {
+                    return Ok(Some(self.waiting_on(&format!("#{id} is open"))));
+                }
+            }
+        }
+        for (&workflow, &failed) in &self.workflows {
+            let why = match crate::fix_main::completed_push(creds, repo, workflow).await? {
+                Some((run, true)) if run >= failed => continue,
+                Some((run, false)) if run >= failed => {
+                    format!("main's latest completed push run {run} didn't pass")
+                }
+                _ => format!("no completed push run yet for the workflow of run {failed}"),
+            };
+            return Ok(Some(self.waiting_on(&why)));
+        }
+        Ok(None)
     }
 
     pub(crate) fn reason(&self) -> String {

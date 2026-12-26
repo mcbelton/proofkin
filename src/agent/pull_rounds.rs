@@ -97,6 +97,7 @@ pub(super) enum Push<'a> {
     Opening(&'a mut Option<String>),
     Review(&'a Opened, &'a str, &'a mut Option<String>),
     Ci(&'a Opened, &'a str, &'a mut Option<String>, &'a mut bool),
+    MainFix(&'a Opened, &'a str, &'a mut Option<String>, &'a mut bool),
     Strict(&'a Opened, &'a str),
 }
 
@@ -1725,12 +1726,10 @@ impl Inner {
             };
             // Poll a held head without taking a slot or downloading its logs again.
             if default_base && retry.main.waited_for(queued) {
-                match retry.main.still_open(&repo, &creds, closes).await {
-                    Ok(true) => return Ok(CiWork::Waiting(format!(
-                        "{}: waiting for main's fix", retry.main.reason()
-                    ))),
+                match retry.main.still_open(&repo, &creds).await {
+                    Ok(Some(note)) => return Ok(CiWork::Waiting(note)),
                     Err(error) => return Ok(unread(error)),
-                    Ok(false) => {}
+                    Ok(None) => {}
                 }
             } else if retry.main.waiting() {
                 retry.end_main_wait(has_round);
@@ -1767,14 +1766,17 @@ impl Inner {
                     Err(error) => CiWork::Waiting(format!("{why}; couldn't recheck CI: {error:#}")),
                 }
             };
-            report(&format!("{round}: {}", fixing_words(&fixing)));
-            statuses
-                .set(
-                    &tip.commit,
-                    CommitStatus::Pending,
-                    &format!("Fixing CI: {}", fixing.join(", ")),
-                )
-                .await;
+            let status = if retry.main.waiting() {
+                report(
+                    "main's fix is in: updating the branch. Re-running the jobs can't pick up \
+                     main's fix.",
+                );
+                "Updating the branch with main's fix".to_owned()
+            } else {
+                report(&format!("{round}: {}", fixing_words(&fixing)));
+                format!("Fixing CI: {}", fixing.join(", "))
+            };
+            statuses.set(&tip.commit, CommitStatus::Pending, &status).await;
             // A try that a failure stopped after the model's checked fix of these checks goes
             // on with that fix, without reading the job's log or running the model again
             // (#1588).
@@ -1882,9 +1884,16 @@ impl Inner {
                 names
             };
             let (_slot, failing) = loop {
-                let slot = self.take_round_slot(id, task_id, &share.name, round).await;
+                let work = if retry.main.waiting() {
+                    "update with main's fix"
+                } else {
+                    round
+                };
+                let slot = self.take_round_slot(id, task_id, &share.name, work).await;
                 // CI may have changed while the round waited for its slot (#2086).
                 let failing = match current_checks().await? {
+                    // A re-run can start between the poll and this recheck.
+                    AtSlot::Dropped(_, true) if retry.main.waiting() => queued.to_vec(),
                     AtSlot::Failing(failing) => failing,
                     AtSlot::Dropped(note, same_head) => {
                         return Ok(CiWork::Dropped(note, same_head));
@@ -2063,7 +2072,7 @@ impl Inner {
                 };
                 if retry.main.all() {
                     drop(_slot);
-                    let mut note = redact(&format!("{}: waiting for main's fix", retry.main.reason()));
+                    let mut note = redact(&retry.main.wait_note());
                     note += &retry.comments.followed();
                     retry.main.wait_for(failed);
                     if let Err(error) = retry_transient(Repeat::IfUnsent, || {
@@ -2256,10 +2265,15 @@ impl Inner {
                 let (checks, work) = adjusted
                     .as_ref()
                     .map_or((&active, signed), |(share, signed)| (share, signed));
+                let push = if retry.main.waiting() {
+                    Push::MainFix(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                } else {
+                    Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                };
                 let late = Box::pin(self.merge_base_before_push(
                     id,
                     task_id,
-                    Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout),
+                    push,
                     kept.access,
                     checks,
                     &mut wt,
@@ -2447,6 +2461,10 @@ impl Inner {
         };
         // The round's report goes with the step's wait: for the pushed fix's checks, or a person.
         let (note, waiting) = match &head {
+            Some(commit) if retry.main.waiting() => (
+                pushed_wait(commit, "Updated the branch with main's fix"),
+                Waiting::Github,
+            ),
             Some(commit) => (
                 pushed_wait(commit, &format!("Fix CI: {named}")),
                 Waiting::Github,
@@ -3366,15 +3384,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let Some(base) = base else {
             return Ok(LateMerge::default());
         };
+        let main_fix = matches!(push, Push::MainFix(..));
         let on_timeout = match &push {
             Push::Opening(..) | Push::Review(..) => MergeTimeout::LeaveToCi,
-            Push::Ci(..) => MergeTimeout::WaitForLoad,
+            Push::Ci(..) | Push::MainFix(..) => MergeTimeout::WaitForLoad,
             Push::Strict(..) => MergeTimeout::Stop,
         };
         let (opened, loaded, ci_timeout) = match push {
             Push::Opening(load) => (None, Some(load), None),
             Push::Review(pr, original, load) => (Some((pr, original)), Some(load), None),
-            Push::Ci(pr, original, load, timed_out) => {
+            Push::Ci(pr, original, load, timed_out)
+            | Push::MainFix(pr, original, load, timed_out) => {
                 (Some((pr, original)), Some(load), Some(timed_out))
             }
             Push::Strict(pr, original) => (Some((pr, original)), None, None),
@@ -3414,6 +3434,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Ok(BaseMerge::Has) => return Ok(LateMerge::default()),
                 Ok(BaseMerge::Merged(merged)) => Ok(merged),
                 Ok(BaseMerge::Conflicts(files)) => match opened {
+                    Some(_) if main_fix => {
+                        return Ok(left_out(format!(
+                            "Taking main's fix conflicts in {}.",
+                            conflicts_named(&files)
+                        )));
+                    }
                     Some(_)
                         if comments.is_some_and(|limits| {
                             limits.wait() || files.iter().any(|file| limits.protects(file))

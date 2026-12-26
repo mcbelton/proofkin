@@ -137,7 +137,7 @@ fn stalled_ci_wait(
         return None;
     }
     retry.compared = checks.to_vec();
-    let note = format!("{}: waiting for main's fix", main.reason());
+    let note = main.wait_note();
     main.wait_for(checks.to_vec());
     retry.main = main;
     Some(crate::redact::redact(&note).0)
@@ -2094,11 +2094,15 @@ impl Inner {
             }
             // What failed checks wait for, when they wait for a person.
             let mut ci_needs_person: Option<String> = None;
+            let main_wait = rounds
+                .ci_retries
+                .get(&head)
+                .filter(|retry| !retry.done && retry.main.waiting());
             // While the head conflicts, resolving that comes first: CI runs again on the result.
             if pushed.is_none()
                 && !ask.ci_off
                 && conflicting.is_none()
-                && now.checks_pending_or_failed
+                && (now.checks_pending_or_failed || main_wait.is_some())
                 && (rounds.can_fix_ci(&head) || ci_stalled)
             {
                 // A job the step re-ran runs again until GitHub reports its
@@ -2111,10 +2115,10 @@ impl Inner {
                 };
                 let failed = pulls
                     .failed_checks(&share.name, opened.number, &head, &ask.labels)
-                    .await
-                    .map(Option::unwrap_or_default);
+                    .await;
                 match failed {
-                    Ok(failed) if failed.iter().all(rerun_pending) => {
+                    Ok(None) => continue, // The head moved during the read.
+                    Ok(Some(failed)) if main_wait.is_none() && failed.iter().all(rerun_pending) => {
                         if ci_asked {
                             notice("Retry didn't start a CI fix: no failed check needs a fix now");
                         }
@@ -2122,7 +2126,7 @@ impl Inner {
                     }
                     // A particular failed check can need a person even while other checks run.
                     // Known flakes still get their one re-run, which takes no round (#3617).
-                    Ok(failed) if ci_stalled && !ci_asked => {
+                    Ok(Some(failed)) if ci_stalled && !ci_asked => {
                         let names: Vec<String> =
                             failed.iter().map(|check| check.name.clone()).collect();
                         let queued: Vec<_> = failed
@@ -2261,16 +2265,23 @@ impl Inner {
                             }
                         });
                     }
-                    Ok(failed) => {
+                    Ok(Some(failed)) => {
                         if retry_requested && !ci_asked && ask.lessons.is_none() {
                             let actions = rounds.actions(&head, &now, ask.ci_off, true);
                             notice(&actions.reason(Ask::Retry));
                         }
                         // The checks its round is queued for, the one to look at first first.
-                        let queued: Vec<_> = failed
+                        let mut queued: Vec<_> = failed
                             .into_iter()
                             .filter(|check| !rerun_pending(check))
                             .collect();
+                        // While the jobs run again there may be no failed checks at all.
+                        // The wait is for main, not for another result on the old merge.
+                        if queued.is_empty()
+                            && let Some(retry) = main_wait
+                        {
+                            queued.extend_from_slice(retry.main.waiting_checks());
+                        }
                         let names: Vec<String> =
                             queued.iter().map(|check| check.name.clone()).collect();
                         if ci_stalled {
@@ -2404,7 +2415,11 @@ impl Inner {
                         };
                         if let Some(fixing) = fixing {
                             if let Some(commit) = &pushed {
-                                let what = format!("Fix CI: {}", conflicts_named(&fixing));
+                                let what = if retry.main.waiting() {
+                                    "Updated the branch with main's fix".to_owned()
+                                } else {
+                                    format!("Fix CI: {}", conflicts_named(&fixing))
+                                };
                                 pushed_round = Some((commit.clone(), what));
                             }
                             if !retry.done {
@@ -2447,6 +2462,10 @@ impl Inner {
                             last_wait.clear();
                         }
                         report(&mut ci_note, &note, Waiting::Github);
+                        if main_wait.is_some() {
+                            // A green re-run on the old merge isn't readiness to merge.
+                            continue;
+                        }
                     }
                 }
             }
@@ -4386,7 +4405,10 @@ mod tests {
         let checks = [check];
         assert_eq!(
             stalled_ci_wait(retry, main, &checks).as_deref(),
-            Some("`agents::shared` fails on main too (#3604): waiting for main's fix")
+            Some(
+                "`agents::shared` fails on main too (#3604): waiting for main's fix: #3604 is open. \
+                 Re-running the jobs can't pick up main's fix."
+            )
         );
         assert!(retry.main.waited_for(&checks));
         assert!(!retry.requested);

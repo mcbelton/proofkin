@@ -1,6 +1,18 @@
 {
   "claims": [
     {
+      "id": "PR-CI-MAIN-COMPLETED-PUSH",
+      "area": "pull-requests",
+      "claim": "The step waits for the matching P0s to close and each affected workflow's latest completed push run to pass. Newer pushes still running and re-runs of the pull request's jobs don't delay the checked branch update or spend either round budget (#3857).",
+      "tests": [
+        "pull_reviews::a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round",
+        "pull_reviews::after_both_ci_fixes_the_same_lints_and_inherited_gate_wait_for_the_issues_run",
+        "pull_reviews::a_green_rerun_cannot_make_the_old_merge_ready_during_a_main_wait",
+        "pull_reviews::rerun_failures_wait_for_each_main_workflows_latest_completed_push_to_pass",
+        "pull_reviews::main_recovered_during_a_rerun_updates_the_branch_without_waiting_for_the_jobs"
+      ]
+    },
+    {
       "id": "PR-CI-MAIN-WAIT-OUTLASTS-ROUNDS",
       "area": "pull-requests",
       "claim": "A pull request head that waits for main's fix keeps waiting, and takes the checked newer main once main recovers, after review rounds without a push used up its review budget (#3643). If its failed checks change meanwhile, its independent CI budget still allows a fix.",
