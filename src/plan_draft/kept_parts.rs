@@ -1,5 +1,7 @@
 //! What changed between the plan the owner read and the final redraft (#4030).
 
+use serde::Deserialize;
+
 use crate::plan::{Plan, Problem, parse_timeout, timeout_text};
 
 /// Only exempt explicit requests. Mentioning a step while changing its wording, or asking
@@ -28,7 +30,7 @@ impl Requested {
                         list = Some(&mut asked.removals);
                         rest
                     }
-                    "set" | "change" | "lower" | "reduce" | "shorten" | "cut" => {
+                    "add" | "set" | "change" | "lower" | "reduce" | "shorten" | "cut" => {
                         list = Some(&mut asked.limits);
                         rest
                     }
@@ -56,7 +58,9 @@ impl Requested {
             let target = target.strip_prefix("step ").unwrap_or(target);
             let words: Vec<_> = target.split_whitespace().collect();
             let (step, key, value) = match words.as_slice() {
-                [step, key, value]
+                [key @ ("timeout" | "attempts"), value, "to", step]
+                | [key @ ("timeout" | "attempts"), value, "to", "step", step]
+                | [step, key, value]
                 | [step, key, "to", value]
                 | [step, "to", key, value]
                 | [step, key, "from", _, "to", value]
@@ -89,49 +93,105 @@ fn warning(message: String) -> Problem {
     }
 }
 
+/// A part of the previous plan the revised one lacks, or a limit it lowers: which one, to find
+/// the same loss again after an edit, and what the owner is told.
+struct Loss {
+    part: (&'static str, String),
+    message: String,
+}
+
 /// Compare parsed options, not words in the task text. A note can ask for any of these
 /// changes, so report them to the owner without sending the plan back to the model.
 pub(crate) fn dropped_parts(previous: &Plan, revised: &Plan, note: &str) -> Vec<Problem> {
+    losses(previous, revised, note)
+        .into_iter()
+        .map(|loss| warning(loss.message))
+        .collect()
+}
+
+/// The revision the plan in the editor came from, which the page sends with each check of it.
+#[derive(Deserialize)]
+pub(crate) struct Revision {
+    /// The plan the note was about.
+    pub(crate) previous: String,
+    /// The redraft as the model wrote it.
+    pub(crate) drafted: String,
+    #[serde(default)]
+    pub(crate) note: String,
+}
+
+/// The redraft's losses that `text`, the redraft as the owner edited it, still has. What the
+/// owner removed or lowered themselves is no loss of the redraft's.
+pub(crate) fn still_dropped(revision: &Revision, text: &str) -> Vec<Problem> {
+    let parsed = |text: &str| Plan::parse_lines(text).0;
+    let previous = parsed(&super::redacted(&revision.previous));
+    let drafted = losses(&previous, &parsed(&revision.drafted), &revision.note);
+    losses(&previous, &parsed(text), &revision.note)
+        .into_iter()
+        .filter(|loss| drafted.iter().any(|first| first.part == loss.part))
+        .map(|loss| warning(loss.message))
+        .collect()
+}
+
+fn losses(previous: &Plan, revised: &Plan, note: &str) -> Vec<Loss> {
     let asked = Requested::from_note(note);
-    let mut problems = Vec::new();
+    let mut losses = Vec::new();
+    let mut lost = |kind, id: &str, message| {
+        losses.push(Loss {
+            part: (kind, id.to_owned()),
+            message,
+        });
+    };
     for step in &previous.steps {
         let id = &step.id;
         let Some(now) = revised.steps.iter().find(|s| &s.id == id) else {
             if !asked.removes("step", id) {
-                problems.push(warning(format!("The redraft dropped step {id}.")));
+                lost("step", id, format!("The redraft dropped step {id}."));
             }
             continue;
         };
         let before = step.task_attempts().unwrap_or(1);
         let after = now.task_attempts().unwrap_or(1);
         if after < before && !asked.lowers(id, "attempts", after.into()) {
-            problems.push(warning(format!(
+            let message = format!(
                 "The redraft lowered the limit for step {id} from attempts={before} to attempts={after}."
-            )));
+            );
+            lost("attempts", id, message);
         }
-        if let (Some(before), Some(after)) = (step.effective_timeout(), now.effective_timeout())
-            && after < before
+        // A step with neither its own timeout nor a model's default has no limit.
+        let before = step.effective_timeout();
+        if let Some(after) = now.effective_timeout()
+            && before.is_none_or(|before| after < before)
             && !asked.lowers(id, "timeout", after)
         {
-            problems.push(warning(format!(
-                "The redraft shortened the limit for step {id} from timeout={} to timeout={}.",
-                timeout_text(before),
+            let before = before.map_or("no time limit".to_owned(), |secs| {
+                format!("timeout={}", timeout_text(secs))
+            });
+            let message = format!(
+                "The redraft shortened the limit for step {id} from {before} to timeout={}.",
                 timeout_text(after)
-            )));
+            );
+            lost("timeout", id, message);
         }
     }
     for claim in &previous.claims {
-        if !revised.claims.iter().any(|c| c.id == claim.id) && !asked.removes("claim", &claim.id) {
-            problems.push(warning(format!("The redraft dropped claim {}.", claim.id)));
+        let id = &claim.id;
+        if !revised.claims.iter().any(|c| &c.id == id) && !asked.removes("claim", id) {
+            lost("claim", id, format!("The redraft dropped claim {id}."));
         }
     }
     for wait in &previous.waits {
-        if !revised.waits.contains(wait) && !asked.removes("wait:", &wait.to_string()) {
-            problems.push(warning(format!("The redraft dropped `wait: {wait}`.")));
+        let text = wait.to_string();
+        if !revised.waits.contains(wait) && !asked.removes("wait:", &text) {
+            lost(
+                "wait",
+                &text,
+                format!("The redraft dropped `wait: {text}`."),
+            );
         }
     }
     if previous.wait_off && !revised.wait_off && !asked.removes("wait:", "off") {
-        problems.push(warning("The redraft dropped `wait: off`.".into()));
+        lost("wait", "off", "The redraft dropped `wait: off`.".into());
     }
-    problems
+    losses
 }

@@ -80,7 +80,7 @@ mod tidy;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
-pub(crate) use kept_parts::dropped_parts;
+pub(crate) use kept_parts::{Revision, dropped_parts, still_dropped};
 pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
@@ -4813,6 +4813,88 @@ mod tests {
                 "{change}: {warnings:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_redraft_that_limits_an_unlimited_step_warns_unless_the_note_asks_for_that_limit() {
+        let plan = |options: &str| {
+            Plan::parse(&format!("review @alice:app {options} Review the parser")).unwrap()
+        };
+        let (unlimited, limited) = (plan("using claude"), plan("using claude timeout=30m"));
+        let warned = |note: &str| -> Vec<String> {
+            let problems = dropped_parts(&unlimited, &limited, note);
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        let warning = "The redraft shortened the limit for step review from no time limit to \
+                       timeout=30m.";
+        assert_eq!(warned("Mention CSV"), [warning]);
+        assert_eq!(warned("Add timeout=45m to review"), [warning]);
+        for note in [
+            "Set review timeout=30m",
+            "Add timeout=30m to review",
+            "Add timeout=30m to step review",
+        ] {
+            assert!(warned(note).is_empty(), "{note}");
+        }
+        assert!(dropped_parts(&limited, &unlimited, "").is_empty());
+    }
+
+    #[test]
+    fn an_edited_redraft_keeps_each_warning_until_that_part_is_restored() {
+        let revision = Revision {
+            previous: BEFORE_NOTE.into(),
+            drafted: SHORTER.into(),
+            note: "Mention CSV in the fix".into(),
+        };
+        let left = |text: &str| -> Vec<String> {
+            let problems = still_dropped(&revision, text);
+            assert!(problems.iter().all(|p| !p.error && !p.info));
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        let all = left(SHORTER);
+        assert_eq!(all.len(), 5, "{all:?}");
+        assert_eq!(
+            left(&SHORTER.replace("the CSV parser", "how CSV is read")),
+            all
+        );
+
+        // Each part put back clears its own warning only.
+        for (from, to, cleared) in [
+            ("claim: C-1", "wait: plan 42\nclaim: C-1", "wait: plan 42"),
+            (
+                "claim: C-1",
+                "claim: C-2 The guide\nclaim: C-1",
+                "claim C-2",
+            ),
+            (
+                "\nok ",
+                "\ndocs @alice:app Update the guide\nok ",
+                "step docs",
+            ),
+            (
+                "verify=spec:api",
+                "verify=spec:api attempts=3",
+                "attempts=3",
+            ),
+            ("timeout=45m", "timeout=2h", "timeout=1h"),
+        ] {
+            let rest: Vec<_> = all.iter().filter(|m| !m.contains(cleared)).collect();
+            assert_eq!(rest.len(), 4, "{cleared}: {all:?}");
+            let now = left(&SHORTER.replacen(from, to, 1));
+            assert_eq!(now.iter().collect::<Vec<_>>(), rest, "{cleared}");
+        }
+
+        // A limit raised only part of the way is still lower, and says what it is now.
+        let raised = left(&SHORTER.replace("verify=spec:api", "verify=spec:api attempts=2"));
+        assert!(
+            raised
+                .iter()
+                .any(|m| m.contains("from attempts=3 to attempts=2")),
+            "{raised:?}"
+        );
+        // The owner's own later removal is no loss of the redraft's.
+        let removed = left(&SHORTER.replace("claim: C-1 Empty lines are kept\n", ""));
+        assert_eq!(removed, all);
     }
 
     #[tokio::test]

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-WARNING-RECHECKS-4030",
+      "area": "plans",
+      "claim": "A redraft that gives a time limit to a step that had none warns of it, unless the note asks for that limit. The plan editor sends the revision with each check of a redraft that dropped parts, and the check compares the edited plan again: each warning stays through unrelated edits until its own step, claim, wait or limit is restored, and what the owner removes adds none.",
+      "tests": [
+        "lib::plan_draft::a_redraft_that_limits_an_unlimited_step_warns_unless_the_note_asks_for_that_limit",
+        "lib::plan_draft::an_edited_redraft_keeps_each_warning_until_that_part_is_restored",
+        "lib::ui::ops::the_plan_check_warns_of_what_a_redraft_dropped_until_the_plan_has_it_again",
+        "ui::plan_draft_sends_every_answer_of_the_session_and_forgets_them_when_the_editor_closes"
+      ]
+    }
+  ]
+}

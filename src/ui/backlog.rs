@@ -331,9 +331,9 @@ pub(super) async fn save_plan(
     let (profile, config) = selected(&s, query)?;
     let Json(answer) = check_plan(
         State(s),
-        Json(PlanBody {
+        Json(super::ops::CheckPlanBody {
             text: text.clone(),
-            images: Default::default(),
+            revision: None,
         }),
     )
     .await;
