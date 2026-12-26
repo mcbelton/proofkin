@@ -92,12 +92,16 @@ step's squad.
 
 Until #4013, a run the boss resumed by itself gave up on the member after 15 minutes, and
 became yours to resume, though the member was only asleep or its machine off. Now its pull
-request step, on a squad or pinned to the member, waits until the member has been away for
-the longer of:
+request step, on a squad or pinned to the member, waits until the later of:
 
-- 2 hours;
-- the member's [usual absence](usual-absences.md), if the boss has learned one: a night's
-  sleep, say. With several, the longest counts.
+- 2 hours after the member left;
+- half an hour after the member's usual return, if it left during one of the
+  [usual absences](usual-absences.md) the boss has learned, a night's sleep say, or up to
+  2 hours before one. The usual return is a typical time: some days the member is back later.
+
+A usual absence at another time of day doesn't count, however long. A member usually away
+23:00–07:00 that leaves at 21:00 is waited for until 07:30; one that crashes at 10:00, until
+12:00.
 
 The time counts from when the boss saw the member leave, not from the resume, and by the clock:
 time the boss's machine slept counts too, so the step may be given up on soon after it wakes.
@@ -331,6 +335,7 @@ Waiting for the only member that can ship it (#4013, claims in
 - `upgrade::an_automatic_resume_waits_for_the_member_holding_its_branch_past_the_grace_and_goes_on_once_it_is_back`
 - `upgrade::an_automatic_resume_is_the_owners_once_the_member_holding_its_branch_is_away_for_over_2_hours`
 - `upgrade::an_automatic_resume_gives_a_member_usually_away_for_longer_than_2_hours_its_usual_absence`
+- `lib::plan::holder_waits::an_automatic_resume_gives_up_on_a_member_by_the_time_of_day_it_is_usually_away`
 - `ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top`
 - `ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it`
 - the tests that the claims in `evidence/claims/4013-holder-wait-review.json` name.

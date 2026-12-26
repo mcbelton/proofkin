@@ -1132,7 +1132,10 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   While it waits, the branch stays on that peer and the steps that made it aren't run again.
   The step runs once the peer is connected. On a squad, it doesn't wait if another online
   member can take the work the run kept of the step that made the branch: the pull request
-  [ships from that work](pull-request-branch-holder.md#shipping-from-the-kept-work) there. For
+  [ships from that work](pull-request-branch-holder.md#shipping-from-the-kept-work) there. In a
+  run you resume, the step waits only when no other online member can make the branch: if one
+  can but can't take the kept work (its folder isn't shared with `--worktrees`, say), the step
+  fails saying why. Only a run the boss resumes by itself waits for the peer then too. For
   a branch only that peer may make, give the step that makes it `pin=strict`. The run's card says what to do meanwhile (*belton-devbox2 is offline:
   it holds this step's branch; start its machine, or Resume later*). How long the peer may
   stay away before the run needs you is under
@@ -1287,8 +1290,9 @@ member can make that branch or take its kept work, or the step is pinned to that
 new run starts, its other steps run, and that step waits for the member there. Meanwhile the
 branch isn't moved and its steps aren't run again. The automatic resume isn't spent while the member is away, and its
 card says to start that member's machine or Resume later. The run is yours only once the
-member has been away for 2 hours, or for as long as it [usually is](usual-absences.md) if that
-is longer ([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits), #4013).
+member has been away for 2 hours, or past its usual return if it is
+[usually away](usual-absences.md) then
+([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits), #4013).
 The feed then names the member and since when.
 Time a step or a pull request round spends merging main into its work or resolving the
 conflicts that brings counts apart from its `timeout=`, as queue time does, up to as long as

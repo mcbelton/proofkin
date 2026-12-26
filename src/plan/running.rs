@@ -2447,7 +2447,8 @@ pub(crate) async fn run_plan_reporting(
                             _ => Patience::from(agent.step_task_grace()),
                         };
                         let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
-                        let gave_up = match holder_waits.look(&step.id, holder, placed, patience) {
+                        let look = holder_waits.look(&step.id, holder, placed, patience.clone());
+                        let gave_up = match look {
                             Look::Go => false,
                             Look::Wait(text) => {
                                 line.look(step, squads, &agent.peers(), None);

@@ -8,7 +8,7 @@
 //! isn't back in time, or is no longer on the allowlist, the step fails, on a squad saying how
 //! a resume ships it from the kept work on another member (#2176, see [`super::remakes`]).
 //! In a run the boss resumed by itself, the step waits longer (#4013): until the member has been
-//! away for 2 hours, or for as long as it usually is (#1943) if that is longer, by the clock,
+//! away for 2 hours, or past its usual return if it is usually away then (#1943), by the clock,
 //! the time this machine slept too, and never for less than that grace (see [`patience`]). Only
 //! then is the run its owner's: the step fails saying since when the member has been away (see
 //! [`gave_up_on_holder`]). Meanwhile, the boss asks none of the members holding a branch one of
@@ -18,6 +18,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use chrono::TimeZone;
+
 use super::checking::unable;
 use super::controls::Moves;
 use super::pull_requests::{PullRequestRoutes, committed_branch};
@@ -25,11 +27,16 @@ use super::remakes::Remakes;
 use super::routing::routed;
 use super::{Plan, SquadStore, Step, StepState, Target};
 use crate::agent::{Agent, BranchHold, BranchHolds, PeerInfo};
+use crate::presence::UsualAbsence;
 use crate::runs::unix_now;
 
 /// How long the member holding a step's branch stays away, at least, before an automatic resume
-/// gives up on it (#4013): longer for one usually away for longer (see [`patience`]).
+/// gives up on it (#4013): longer for one usually away then (see [`gives_up_at`]).
 const STAYS_AWAY: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How long past its usual return a member may still come back: that is a typical time, so some
+/// days it is back later.
+const LATE_BACK: Duration = Duration::from_secs(30 * 60);
 
 /// The member that holds the branch a pull request step opens its pull request from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +215,7 @@ pub(super) fn disconnected(agent: &Agent, holder: &Holder, presence: Presence) -
 }
 
 /// How long a step waits for the member that holds its branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Patience {
     /// From when it began to wait, awake time, at least.
     grace: Duration,
@@ -216,12 +223,13 @@ pub(super) struct Patience {
     absence: Option<Absence>,
 }
 
-/// How long a member may stay away before a step gives up on it, by the clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A member's absence, by which a step gives up on it by the clock (see [`gives_up_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Absence {
-    limit: Duration,
     /// Since when it has been away (Unix seconds), if it was seen to leave.
     since: Option<u64>,
+    /// When it is usually away: none if it wasn't seen to leave.
+    usual: Vec<UsualAbsence>,
 }
 
 impl From<Duration> for Patience {
@@ -239,8 +247,8 @@ impl Patience {
     /// go offline to install an upgrade.
     pub(super) fn away_for(&self) -> (Duration, u64) {
         let now = unix_now();
-        let (limit, since) = match self.absence {
-            Some(absence) => (absence.limit, absence.since),
+        let (limit, since) = match &self.absence {
+            Some(absence) => (STAYS_AWAY, absence.since),
             None => (self.grace, None),
         };
         let waited = now.saturating_sub(limit.as_secs());
@@ -249,29 +257,39 @@ impl Patience {
     }
 }
 
-/// How long a step of an automatic resume waits for `holder` (#4013): until it has been away
-/// for 2 hours, or for as long as it usually is, as `agent` learned it (#1943), if that is
-/// longer. That is by the clock: the time this machine slept counts too. At least the grace
-/// every step's peer has to come back: a member away for longer already as the wait starts, as
-/// when the boss was down, may be about to connect.
+/// When a step of an automatic resume gives up on a member away since `left` (both Unix
+/// seconds), usually away at the times `usual` in `tz` (#4013): once it has been away for
+/// [`STAYS_AWAY`], or, if a usual absence is going on when it leaves or starts by then,
+/// [`LATE_BACK`] past that absence's end if that is later. One at another time of day doesn't
+/// count.
+fn gives_up_at<Tz: TimeZone>(left: u64, usual: &[UsualAbsence], tz: &Tz) -> u64 {
+    let limit = left + STAYS_AWAY.as_secs();
+    usual
+        .iter()
+        .filter_map(|absence| absence.next(left, tz))
+        .filter(|(start, _)| *start <= limit)
+        .map(|(_, end)| end + LATE_BACK.as_secs())
+        .fold(limit, u64::max)
+}
+
+/// How long a step of an automatic resume waits for `holder` (#4013): until [`gives_up_at`]
+/// says, by when it left and when it is usually away, as `agent` learned it (#1943). That is by
+/// the clock: the time this machine slept counts too. At least the grace every step's peer has
+/// to come back: a member away for longer already as the wait starts, as when the boss was
+/// down, may be about to connect.
 pub(super) fn patience(agent: &Agent, holder: &Holder) -> Patience {
     let id = agent
         .trusted()
         .get_by_name(&holder.peer)
         .map(|peer| peer.id);
+    let since = id.and_then(|id| agent.away_since(&id));
     let usual = id
+        .filter(|_| since.is_some())
         .and_then(|id| agent.usual_absences().remove(&id.to_string()))
-        .into_iter()
-        .flatten()
-        .map(|absence| Duration::from_secs(u64::from(absence.minutes()) * 60))
-        .max()
         .unwrap_or_default();
     Patience {
         grace: agent.step_task_grace(),
-        absence: Some(Absence {
-            limit: STAYS_AWAY.max(usual),
-            since: id.and_then(|id| agent.away_since(&id)),
-        }),
+        absence: Some(Absence { since, usual }),
     }
 }
 
@@ -378,13 +396,13 @@ struct Wait {
 
 impl Wait {
     /// Whether the step waited for as long as `patience` says.
-    fn over(&self, patience: Patience) -> bool {
+    fn over(&self, patience: &Patience) -> bool {
         self.timer.is_finished()
-            && patience.absence.is_none_or(|absence| {
+            && patience.absence.as_ref().is_none_or(|absence| {
                 let since = absence
                     .since
                     .map_or(self.since, |left| left.min(self.since));
-                unix_now().saturating_sub(since) >= absence.limit.as_secs()
+                unix_now() >= gives_up_at(since, &absence.usual, &chrono::Local)
             })
     }
 }
@@ -466,7 +484,7 @@ impl HolderWaits {
             };
             self.waits.insert(id.to_owned(), wait);
         }
-        if self.waits[id].over(patience) {
+        if self.waits[id].over(&patience) {
             self.waits.remove(id);
             return Look::GaveUp;
         }
@@ -649,8 +667,8 @@ mod tests {
         let away = |hours: u64| Patience {
             grace,
             absence: Some(Absence {
-                limit: STAYS_AWAY,
                 since: Some(unix_now() - hours * hour),
+                usual: Vec::new(),
             }),
         };
         let mut waits = HolderWaits::default();
@@ -667,6 +685,37 @@ mod tests {
         let (time, since) = away(3).away_for();
         assert!(time >= Duration::from_secs(3 * hour), "{time:?}");
         assert!(since <= unix_now() - 3 * hour);
+    }
+
+    /// Issue #4013: an automatic resume gives up on a member by when it is usually away, not by
+    /// how long: half an hour past its usual return if it leaves during a usual absence or up to
+    /// 2 hours before one, else after 2 hours, whatever it does at another time of day.
+    #[test]
+    fn an_automatic_resume_gives_up_on_a_member_by_the_time_of_day_it_is_usually_away() {
+        let tz = chrono::FixedOffset::west_opt(5 * 60 * 60).unwrap();
+        let at = |day: u32, hour: u32, minute: u32| {
+            let at = tz.with_ymd_and_hms(2026, 12, day, hour, minute, 0).unwrap();
+            u64::try_from(at.timestamp()).unwrap()
+        };
+        let usually = |from: u32, to: u32| UsualAbsence {
+            start_minute: from * 60,
+            end_minute: to * 60,
+            days: 6,
+            of: 7,
+        };
+        let gives_up = |left: u64, usual: &[UsualAbsence]| gives_up_at(left, usual, &tz);
+        let night = [usually(23, 7)];
+        assert_eq!(gives_up(at(10, 21, 0), &night), at(11, 7, 30), "early");
+        assert_eq!(gives_up(at(11, 2, 0), &night), at(11, 7, 30), "during it");
+        assert_eq!(gives_up(at(11, 6, 50), &night), at(11, 8, 50), "2 h later");
+        assert_eq!(gives_up(at(10, 20, 0), &night), at(10, 22, 0), "too early");
+        // A 12-hour night doesn't hold off the owner of a crash in the morning.
+        let long_night = [usually(20, 8)];
+        assert_eq!(gives_up(at(10, 10, 0), &long_night), at(10, 12, 0));
+        // With several, only the one it leaves for counts.
+        let two = [usually(12, 13), usually(20, 8)];
+        assert_eq!(gives_up(at(10, 11, 30), &two), at(10, 13, 30));
+        assert_eq!(gives_up(at(10, 19, 0), &two), at(11, 8, 30));
     }
 
     /// Issue #4013: a step that gave up on the member holding its branch fails when no member

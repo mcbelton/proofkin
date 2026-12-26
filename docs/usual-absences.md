@@ -58,9 +58,10 @@ the plan graph still says why it went there (its card's `placed`, see
 ## Waiting for the member that holds a branch
 
 A run the boss resumed by itself waits for the offline member that holds a pull request
-step's branch until it has been away for 2 hours, or for the length of its usual absence if
-that is longer ([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits),
-#4013).
+step's branch until it has been away for 2 hours. If it left during a usual absence, or up to
+2 hours before one, the run waits until half an hour after that absence usually ends, if that
+is later. An absence at another time of day doesn't count
+([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits), #4013).
 
 ## In the Peers pane
 
