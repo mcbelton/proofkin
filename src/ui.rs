@@ -3147,6 +3147,10 @@ async fn start_inner(
             post(repo_lessons::approve_lessons),
         )
         .route(
+            "/api/repos/{name}/lessons/decline",
+            post(repo_lessons::decline_lessons),
+        )
+        .route(
             "/api/repos/{name}/lessons/hold",
             put(repo_lessons::hold_lessons),
         )

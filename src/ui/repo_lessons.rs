@@ -226,6 +226,34 @@ pub(super) async fn approve_lessons(
     shown(&s, &profile, &repo)
 }
 
+pub(super) async fn decline_lessons(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let url = body["url"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| bad_request("say which lessons compaction to decline in url"))?;
+    let profile = s.profile_now();
+    let repo = super::repo_skill::linked(&profile, &name)?;
+    let notice = repo_lessons::decline_compaction(&profile, &repo, url, &owner(&s))
+        .await
+        .map_err(|e| internal(repo_lessons::error_line(&format!("{e:#}"))))?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "This compaction is no longer available to decline." })),
+            )
+        })?;
+    s.system("info", notice.clone());
+    s.send(json!({ "type": "lessons" }));
+    let Json(mut answer) = shown(&s, &profile, &repo)?;
+    // One retargeted meanwhile is left open: the page says what happened.
+    answer["notice"] = json!(notice);
+    Ok(Json(answer))
+}
+
 #[derive(Deserialize)]
 struct HoldBody {
     held: bool,

@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4017-3",
+      "area": "pull-requests",
+      "claim": "A lost lessons compaction rebased on GitHub is adopted only if it still holds the checked rewrite and the skill it was made from didn't change on the base (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_rebased_lost_compaction_is_adopted_only_if_its_input_skill_did_not_change"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-4",
+      "area": "pull-requests",
+      "claim": "After a lost create reply, the boss looks for the compaction before gathering, without waiting to retry, and refuses no new lesson for lack of space meanwhile. One closed first counts as declined from its close on GitHub, and one merged first lets the lessons it held be proposed (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lost_compaction_reply_holds_new_lessons_during_the_retry_wait",
+        "lib::repo_lessons::proposals::a_lost_compaction_closed_before_recovery_still_counts_as_declined",
+        "lib::repo_lessons::proposals::a_lost_compaction_merged_before_recovery_flushes_the_lessons_it_held"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-5",
+      "area": "pull-requests",
+      "claim": "The boss neither follows nor closes a lessons compaction that merges into another branch than the linked one (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_compaction_into_another_branch_does_not_hold_lessons",
+        "lib::repo_lessons::a_foreign_compaction_is_closed_only_while_open_into_the_linked_branch"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-6",
+      "area": "pull-requests",
+      "claim": "Declining a compaction again after GitHub's reply to the close was lost settles it from its close on GitHub, without closing it twice (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::declining_again_after_a_lost_close_reply_settles_the_closed_compaction"
+      ]
+    }
+  ]
+}

@@ -341,8 +341,8 @@ It considers up to 20 waiting lessons at a time. The boss counts the whole skill
 bytes with LF line ends, including front matter, the Lessons heading and each line's
 evidence, as [the rules for repository skills](#rules-for-repository-skills) say. If the
 current or proposed skill exceeds 90% of the limit (58,983 bytes or more), the boss warns
-in its notices, audit and pull request. Unless a compaction is open, the boss refuses a
-new line that would put the skill over the limit and suggests merging or dropping old
+in its notices, audit and pull request. Except while waiting for a compaction, the boss
+refuses a new line that would put the skill over the limit and suggests merging or dropping old
 lessons to make room. It checks again against the latest branch before opening a pull
 request. A waiting lesson that no longer fits stays in the queue. If none fit, it opens
 no pull request to add them. To make room, the boss can
@@ -419,13 +419,38 @@ your approval. With `off`, merge it yourself on GitHub. If the proposal needs ed
 the skill changed on the base, the boss leaves it to you rather than repairing or
 replacing the pull request.
 
-While a compaction is open, no second lessons pull request opens. New lessons that pass
-the other checks join the queue even if they wouldn't fit the old skill. After the merge,
-the next draft proposes what fits, even if fewer than five lessons are waiting.
+While a compaction is open, no second lessons pull request opens. The boss defers
+checking whether new lessons fit: those that pass the other checks join the queue even if
+they wouldn't fit the old skill. After the merge, the next draft proposes what fits, even
+if fewer than five lessons are waiting.
 
-**To decline**, close the pull request without merging it on GitHub. This keeps the queue
-intact. Lessons that fit can still be proposed as usual. Another compaction requires both
-a new lesson refused for lack of space after the close and seven days since the close.
+**If the boss loses GitHub's reply** when opening a compaction
+([#4017](https://github.com/mcbelton/proofkin/issues/4017)), it looks for the open pull
+request into the linked branch before it gathers or proposes more lessons. Whenever it follows no
+lessons pull request, it also looks then for a compaction another boss opened. The digest in
+`proofkin/lessons-compact-<digest>-…` must match the boss's local record of the skill
+**before** compaction. The skill file at the branch head must also match the **rewrite** the
+boss checked, by content hash and file mode, and the skill where the branch forked must still
+be the one the boss compacted, as after a rebase over other work. Only then does the boss adopt
+that head and ask you to approve that commit once it's ready, as above. If you closed or merged
+the pull request first, that counts as usual: a close is a decline. A pull request opened from
+the same branch before this attempt doesn't count.
+
+**If the boss can't verify the compaction**, it doesn't ask for approval. Its row under
+**Settings › GitHub and the tracker › Merging › Lessons pull requests** says "A compaction
+from another boss, or one this boss lost track of: review it on GitHub, or decline it here".
+New lessons wait in the queue for at most 24 hours from the pull request's creation on GitHub.
+After that, the boss fits them while space remains in the skill and refuses those that don't
+fit, and the row says so. Once GitHub says it merged, new lessons wait however old it is, until
+the boss has followed the merge. No second lessons pull request opens until this one is merged,
+closed or declined. If the pull request is retargeted to another branch, the boss stops following it,
+leaves it on GitHub and keeps the queue.
+
+**To decline**, close the pull request without merging it on GitHub. For an unverified
+compaction, you can also choose **Decline…** in the row. The boss comments on the pull
+request and closes it on GitHub. Either way, the queue stays intact and fitting resumes
+immediately. Another compaction requires both a new lesson refused for lack of space after
+the close and seven days since the close.
 A refusal during that week counts, but the timer alone and old queued lessons don't.
 The feed gives the earliest possible date and time in UTC when the boss sees the close
 and when a lesson won't fit during the wait.
@@ -844,8 +869,11 @@ request, the round and the commit) and when each was kept:
 **Settings › GitHub and the tracker › Merging** lists each linked repository's open lessons
 pull request under **Lessons pull requests**, with who merges it, why it waits from the moment
 it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
-**Check now** starts a check or joins one in progress. The row updates when it finishes. **Approve
-merge…** shows when the boss asks for your approval, with the commit it asks about: your
+**Check now** starts a check or joins one in progress. The row updates when it finishes.
+For a compaction the boss can't verify as its own, the row offers **Decline…** instead of
+**Hold**, and says whether new lessons wait for it or, 24 hours after its creation, are fitted.
+
+**Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops
 the boss merging one until you **Release…** it, even while it is following it. While a repair
 is needed and none runs, the row says what needs it and why no worker takes it, and offers
@@ -859,6 +887,8 @@ closes. The page uses
 `{"on": false}`, `{"merge": "auto"}` (`ask`, `off`) or `{"repairs": "ask"}` (`automatic`,
 `off`), `POST /api/repos/{name}/lessons/approve`
 with `{"head": "<the commit asked about>"}`,
+`POST /api/repos/{name}/lessons/decline` with `{"url": "<the pull request URL>"}` when
+`pull_request.can_decline` is true,
 `PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,
 `GET /api/lessons/pulls`, `POST /api/lessons/pulls/check` with `{"repo":"owner/name"}` to
 check that repository's open pull request now (202, `started: false` if already checking),

@@ -1,6 +1,29 @@
 {
   "claims": [
     {
+      "id": "REPO-LESSONS-4017-1",
+      "area": "pull-requests",
+      "claim": "After a lost create reply, the boss asks its owner to approve the recovered lessons compaction head only when the branch digest matches the local skill and the head still contains the checked rewrite (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lost_compaction_reply_recovers_the_checked_head_for_owner_approval",
+        "lib::repo_lessons::proposals::a_stale_checkout_does_not_lose_the_compaction_of_the_fetched_skill",
+        "lib::repo_lessons::proposals::recovery_asks_for_the_matching_head_even_when_a_foreign_compaction_is_listed_first",
+        "lib::repo_lessons::proposals::a_matching_compaction_branch_does_not_adopt_a_different_rewrite",
+        "lib::repo_lessons::proposals::a_checked_rewrite_on_a_different_compaction_digest_stays_foreign"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-2",
+      "area": "pull-requests",
+      "claim": "A foreign compaction holds back fitting new lessons for at most 24 hours from its creation on GitHub. After that they are fitted while space remains in the skill, but no second lessons pull request opens while it is open. Its row says which applies and offers Decline, which closes that pull request, preserves the queue and resumes proposing and fitting (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_foreign_compaction_holds_fitting_only_until_24_hours_from_its_creation",
+        "lib::repo_lessons::proposals::an_old_foreign_compaction_fits_new_lessons_but_opens_no_second_pull_request",
+        "lib::repo_lessons::proposals::declining_a_foreign_compaction_closes_it_and_resumes_fitting",
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
+      ]
+    },
+    {
       "id": "REPO-LESSONS-3682-2",
       "area": "pull-requests",
       "claim": "A lessons compaction the boss finds on GitHub without having validated it counts as one only if its merge changed nothing but the development skill's Lessons section and made the file smaller. Otherwise the skill can still get its compaction and the queue isn't flushed early (#3682).",
