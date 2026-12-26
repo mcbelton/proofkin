@@ -1151,8 +1151,9 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
   sent back to, what would run then, its timeout as it ran (`timeout_secs`), whether it
-  can take another model (`takes_model`), the `provider`, `model` and `effort` it ran with
-  (null where it named none), and, when its timeout cancelled it, how long it ran and had
+  can take another model (`takes_model`), its `provider`, the `model` and `effort` it runs
+  with unless you choose others (its own, else the plan's, else its agent's model; null for
+  its peer's default), and, when its timeout cancelled it, how long it ran and had
   waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run didn't say); or
   why it can't be resumed (`refused`).
   If `placements_pending` is true,

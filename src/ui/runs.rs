@@ -505,7 +505,7 @@ pub(super) async fn resume_preview(
         let ledger = timed_preview(s, id, "ledger", || {
             crate::run_ledger::RunLedger::load(&s.info.profile.runs_dir(), id)
         });
-        resumed.preview_summary(ledger.as_ref())
+        resumed.preview_summary(ledger.as_ref(), &s.profile_now().skills())
     })
     .await
 }

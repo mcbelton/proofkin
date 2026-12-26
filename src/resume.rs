@@ -37,6 +37,7 @@ use crate::pulls::{PullRequestAsk, PullTakeover};
 use crate::run_ledger::RunLedger;
 use crate::runs::{RunRecord, context_path};
 use crate::shares::ShareInfo;
+use crate::skills::Skills;
 use crate::tracker::TrackedRun;
 use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
@@ -1691,16 +1692,18 @@ impl Resumed {
     /// The combined preview adds placement choices to the summary, running the caller's
     /// plan check on this thread. Each failed step says whether it takes a model and an
     /// effort (`takes_model`: it runs a model), the `provider` whose models it runs, and the
-    /// `model` and `effort` it ran with, its own or the plan's (null: its member's default), for
-    /// the dialog to offer others (#3830).
+    /// `model` and `effort` it runs with unless its resume names others: its own, else the
+    /// plan's, else the model of the agent it acts as, from `skills` (null: its member's
+    /// default), for the dialog to offer others (#3830).
     pub fn preview(
         &self,
         peers: &[PeerInfo],
         squads: &SquadStore,
         ledger: Option<&RunLedger>,
+        skills: &Skills,
         check: impl Fn(&Plan) -> Vec<Problem>,
     ) -> Value {
-        let mut summary = self.preview_summary(ledger);
+        let mut summary = self.preview_summary(ledger, skills);
         summary
             .as_object_mut()
             .unwrap()
@@ -1755,7 +1758,7 @@ impl Resumed {
     /// (`timed_out`, in seconds; null where its run didn't say), and what it took the last time
     /// it ran, from the run's ledger `ledger` (`last_run`, see [`last_run`]), for the dialog to
     /// offer it another timeout (#1629, #2535).
-    pub(crate) fn preview_summary(&self, ledger: Option<&RunLedger>) -> Value {
+    pub(crate) fn preview_summary(&self, ledger: Option<&RunLedger>, skills: &Skills) -> Value {
         let steps: Vec<Value> = self
             .plan
             .steps
@@ -1802,6 +1805,12 @@ impl Resumed {
                 let as_ran = |own: &Option<String>, plans: &Option<String>| {
                     own.clone().or(plans.clone()).filter(|_| takes_model)
                 };
+                // As Plan::prepare resolves it. An agent that can't be read now is the plan
+                // check's to report.
+                let model = as_ran(&step.model, &self.plan.model).or_else(|| {
+                    let agented = plan::with_agent(step, &self.plan, skills).ok()?;
+                    agented.model.filter(|_| takes_model)
+                });
                 json!({
                     "step": step.id,
                     "cancelled": failed.error.is_none(),
@@ -1818,7 +1827,7 @@ impl Resumed {
                     "takes_timeout": step.availability.is_none(),
                     "takes_model": takes_model,
                     "provider": step.provider,
-                    "model": as_ran(&step.model, &self.plan.model),
+                    "model": model,
                     "effort": as_ran(&step.effort, &self.plan.effort),
                     "timed_out": timed_out.map(|t| {
                         json!({ "ran_secs": t.ran, "waited_secs": t.waited })
@@ -2839,6 +2848,11 @@ mod tests {
         assert_eq!(still_going(dir.path(), "run-3"), None);
     }
 
+    /// For previews of plans that use no agents.
+    fn no_skills() -> Skills {
+        Skills::new("no-such-folder/skills")
+    }
+
     /// A run of `text` whose steps ended as `states` says, saved as run-1 of the boss `boss`
     /// in `runs`.
     fn saved(runs: &Path, boss: &str, text: &str, states: &[(&str, StepState)]) {
@@ -3350,7 +3364,7 @@ review after impl @w:app apply=impl check it";
             }]
         };
         let checked = std::cell::RefCell::new(Vec::new());
-        let preview = resumed.preview(&peers, &squads, None, |plan| {
+        let preview = resumed.preview(&peers, &squads, None, &no_skills(), |plan| {
             checked.borrow_mut().push(place_of(&plan.steps[1]));
             check(plan)
         });
@@ -3419,7 +3433,7 @@ review after impl @w:app apply=impl check it";
         let ended = [("docs", failed), ("ship", skipped)];
         saved(runs.path(), "boss-id", text, &ended);
         let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
-        let preview = plain.preview(&[], &SquadStore::default(), None, |_| Vec::new());
+        let preview = plain.preview_summary(None, &no_skills());
         let docs = &preview["failed"][0];
         assert_eq!(docs["step"], "docs");
         assert_eq!(docs["timeout_secs"], 3600);
@@ -3650,7 +3664,7 @@ review after impl @w:app apply=impl check it";
         // The Resume… dialog learns what it ran with: its own, or else the plan's.
         let ran_with = |id: &str| -> Value {
             let resumed = prepare(runs.path(), id, "boss-id", &Ask::default()).unwrap();
-            let preview = resumed.preview(&[], &SquadStore::default(), None, |_| Vec::new());
+            let preview = resumed.preview_summary(None, &skills);
             let review = &preview["failed"][0];
             assert_eq!(review["takes_model"], true);
             json!([review["model"], review["effort"]])
@@ -3676,6 +3690,51 @@ review after impl @w:app apply=impl check it";
                 "{refused}"
             );
         }
+    }
+
+    /// Issue #3830: the Resume… dialog learns the model a failed step runs on when its resume
+    /// names none, as [`Plan::prepare`] resolves it: its own, else the plan's, else that of the
+    /// agent it acts as; null, its peer's default, when none names one or its agent is gone.
+    /// A model its resume names, such as that default, runs instead of its agent's.
+    #[test]
+    fn a_resume_preview_names_the_model_of_the_agent_a_failed_step_acts_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let agent = "---\ndescription: Checks work\nmodel: big\n---\nCheck it.";
+        skills.add_agent("checker", agent).unwrap();
+        let failed = StepState::failed(Some("w".into()), "it gave up".into());
+        let ended = ["agents", "own", "none"].map(|step| (step, failed.clone()));
+        let steps = "agents @w:app agent=checker Check it\n\
+                     own @w:app agent=checker model=mine Check it\nnone @w:app Check it";
+        for (plans, expected) in [
+            ("", [json!("big"), json!("mine"), Value::Null]),
+            (
+                "model: plans\n",
+                ["plans", "mine", "plans"].map(Value::from),
+            ),
+        ] {
+            saved(&runs, "boss-id", &format!("{plans}{steps}"), &ended);
+            let resumed = prepare(&runs, "run-1", "boss-id", &Ask::default()).unwrap();
+            let preview = resumed.preview_summary(None, &skills);
+            let shown = [0, 1, 2].map(|n| preview["failed"][n]["model"].clone());
+            assert_eq!(shown, expected);
+            let ready = resumed.plan.prepare(&kb, &skills).unwrap();
+            let run_on: Vec<Value> = ready.steps.iter().map(|s| json!(s.model)).collect();
+            assert_eq!(run_on, expected, "what it runs on");
+        }
+
+        saved(&runs, "boss-id", steps, &ended);
+        let ask = json!({ "steps": { "agents": { "how": "again", "model": "light" } } });
+        let ask: Ask = serde_json::from_value(ask).unwrap();
+        let resumed = prepare(&runs, "run-1", "boss-id", &ask).unwrap();
+        let ready = resumed.plan.prepare(&kb, &skills).unwrap();
+        assert_eq!(ready.steps[0].model.as_deref(), Some("light"));
+
+        let resumed = prepare(&runs, "run-1", "boss-id", &Ask::default()).unwrap();
+        let preview = resumed.preview_summary(None, &no_skills());
+        assert_eq!(preview["failed"][0]["model"], Value::Null);
     }
 
     /// Issue #2535: a step its owner cancelled, and one that failed for another reason than its
@@ -3732,7 +3791,7 @@ review after impl @w:app apply=impl check it";
             },
         );
         let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
-        let preview = plain.preview(&[], &SquadStore::default(), Some(&ledger), |_| Vec::new());
+        let preview = plain.preview_summary(Some(&ledger), &no_skills());
         let (fix, docs) = (&preview["failed"][0], &preview["failed"][1]);
         assert_eq!(
             (&fix["step"], &fix["cancelled"], &fix["timeout_secs"]),

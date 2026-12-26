@@ -564,9 +564,9 @@ async fn warm_run_details_among_930_runs_verify_patches_and_offer_other_placemen
         &crate::resume::Ask::default(),
     )
     .unwrap();
-    let combined = prepared.preview(&s.agent.peers(), &s.squads.lock().unwrap(), None, |_| {
-        Vec::new()
-    });
+    let (peers, squads) = (s.agent.peers(), s.squads.lock().unwrap().clone());
+    let skills = s.info.profile.skills();
+    let combined = prepared.preview(&peers, &squads, None, &skills, |_| Vec::new());
     for key in ["step", "places", "original_online"] {
         assert_eq!(placements["failed"][0][key], combined["failed"][0][key]);
     }
