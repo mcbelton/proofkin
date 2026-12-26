@@ -45336,6 +45336,20 @@ fn the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #4019: live schedule refreshes and actions on the whole page, with held replies.
+#[test]
+fn live_schedule_reads_coalesce_and_late_replies_preserve_pauses_and_finished_runs() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/schedules-refresh.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's schedule refresh tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+}
+
 // Noon UTC, 31 January 2025, as in tests/task_groups.test.cjs (#3612).
 const PAGE_NOW: u64 = 1_738_324_800_000;
 

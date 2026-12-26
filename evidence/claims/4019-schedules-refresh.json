@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-SCHEDULES-4019",
+      "area": "web ui",
+      "claim": "Schedules shares one live read and one fresh follow-up for changes announced during it, without reusing an invalidated page read. Hidden changes wait for Schedules or Get started, even when visibility changes during a read. Failed reads report the error without blocking a later refresh. Late reads and actions cannot undo Pause on screen, remove a replacement schedule, replace the time zone or hide a finished run's verdict and evidence link. Until the list is read again, a late reply adds only what hasn't changed on screen since its request, so Pause, a save and a finished run show together, with each next run at its own UTC offset. Overlapping actions reconcile with the agent without dropping save warnings.",
+      "tests": [
+        "ui::live_schedule_reads_coalesce_and_late_replies_preserve_pauses_and_finished_runs"
+      ]
+    }
+  ]
+}

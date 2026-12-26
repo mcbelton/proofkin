@@ -94,29 +94,143 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
   return `${andList.format(days.map((d) => dayName(d, "long")))} at ${at}`;
 }
 
-// A slow list or Run now reply must not put a live link back after a newer
-// schedules event has already shown the verdict or a replacement schedule.
-// Returns whether the reply was shown.
-function scheduleSnapshot() {
-  const request = (state.scheduleRequest ?? 0) + 1;
-  state.scheduleRequest = request;
-  return (res) => {
-    if (request < (state.scheduleShown ?? 0)) return false;
-    state.scheduleShown = request;
-    renderSchedules(res.schedules, res.time_zone);
-    return true;
+function scheduleRefresh() {
+  return scheduleRefresh.state ??= {
+    pending: null, reads: null, deferred: null, changes: 0,
+    again: false, skipped: false, reconcile: false,
+    // For each request in flight, what changed on screen since it started.
+    waiting: new Set(),
   };
 }
 
-// The newer list on show may have been read before this change was saved.
-function showScheduleChange(show, res) {
-  if (show(res)) return;
-  loadSchedules().catch((err) => toast(`Couldn't refresh the schedules: ${err.message}`, "error"));
+/** Only share a pending read within the same load. loadChanged replaces its reads,
+ * and a standalone refresh also needs a fresh list. */
+async function loadSchedules() {
+  const refresh = scheduleRefresh();
+  if (refresh.pending && refresh.reads && refresh.reads === currentLoad()?.reads) return refresh.pending;
+  return liveSchedules(false);
 }
 
-async function loadSchedules() {
-  const show = scheduleSnapshot();
-  show(await api("/api/schedules"));
+/** The fields of a schedule that change together. Pause, a save and a run change different parts. */
+function scheduleParts() {
+  return Object.entries({
+    enabled: ["enabled"],
+    when: ["when", "when_parts"],
+    plan: ["plan", "steps", "source"],
+    run: ["running", "live_plan_id", "last_run_unix", "last_result", "last_status", "last_run_id",
+      "last_skip", "retry_unix"],
+    next: ["next_unix", "next_runs"],
+  });
+}
+
+/** What drawing `list` in `zone` changes on screen: "part name" for each part of a schedule,
+ * and "zone". */
+function scheduleChanges(list, zone) {
+  const shown = state.schedules ?? [];
+  const differs = (a, b, fields) => fields.some((f) => JSON.stringify(a?.[f]) !== JSON.stringify(b?.[f]));
+  const changes = differs(state.scheduleZone, zone, ["name", "offset_seconds"]) ? ["zone"] : [];
+  for (const name of new Set([...shown, ...list].map((s) => s.name))) {
+    const [was, is] = [shown, list].map((rows) => rows.find((s) => s.name === name));
+    for (const [part, fields] of scheduleParts()) {
+      if (!was || !is || differs(was, is, fields)) changes.push(`${part} ${name}`);
+    }
+  }
+  return changes;
+}
+
+/** The reply's schedule, keeping the parts `changed` on screen since its request started. */
+function mergeSchedule(shown, reply, changed) {
+  const merged = { ...reply };
+  for (const [part, fields] of scheduleParts()) {
+    if (changed.has(`${part} ${shown.name}`)) for (const f of fields) merged[f] = shown[f];
+  }
+  if (!merged.enabled) return { ...merged, next_unix: null, next_runs: [], retry_unix: null };
+  // The next runs follow from these. If neither list has this mix, leave them to the next read.
+  const basis = (s) => JSON.stringify([s.enabled, s.when, s.last_run_unix, s.last_skip]);
+  const known = [shown, reply].filter((s) => basis(s) === basis(merged));
+  if (known.length < 2) {
+    merged.next_unix = known[0]?.next_unix ?? null;
+    merged.next_runs = known[0]?.next_runs ?? [];
+  }
+  return merged;
+}
+
+/** An out-of-order reply can be older or newer than the list on screen. Take only what that
+ * list left unchanged since the request started: the reply can't undo a change there. */
+function mergeSchedules(shown, reply, changed) {
+  const row = (list, name) => list.find((s) => s.name === name);
+  const touched = (name) => scheduleParts().some(([part]) => changed.has(`${part} ${name}`));
+  return [
+    ...shown.flatMap((s) => {
+      const other = row(reply, s.name);
+      return other ? mergeSchedule(s, other, changed) : touched(s.name) ? s : [];
+    }),
+    ...reply.filter((s) => !row(shown, s.name) && !touched(s.name)),
+  ];
+}
+
+/** The zone on screen, with the offsets of both lists' times. A time without its own entry is
+ * at its list's current offset, which can differ between the two around a clock change. */
+function mergeScheduleZones(shown, reply) {
+  const zone = state.scheduleZone;
+  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return zone;
+  const offsets = {};
+  for (const [from, list] of [[reply.time_zone, reply.schedules], [zone, shown]]) {
+    for (const s of list) {
+      for (const unix of [s.next_unix, ...(s.next_runs ?? []), s.retry_unix, s.last_run_unix, s.last_skip?.due_unix]) {
+        if (unix != null) offsets[unix] = from.offsets?.[unix] ?? from.offset_seconds;
+      }
+    }
+  }
+  return { ...zone, offsets };
+}
+
+/** Draws a reply whole if nothing changed on screen since its request started, else merged. */
+function drawSchedules(res, changed) {
+  let { schedules, time_zone: zone = state.scheduleZone } = res;
+  if (changed.size) {
+    zone = mergeScheduleZones(state.schedules, res);
+    schedules = mergeSchedules(state.schedules, schedules, changed);
+  }
+  const changes = scheduleChanges(schedules, zone);
+  for (const request of scheduleRefresh().waiting) for (const change of changes) request.add(change);
+  renderSchedules(schedules, zone);
+}
+
+/** Reads and changes both return the whole list. Overlapping requests need a final read:
+ * the agent can apply changes in either order. */
+async function scheduleRequest(path, init) {
+  const refresh = scheduleRefresh();
+  const changed = new Set();
+  refresh.waiting.add(changed);
+  if (refresh.changes || refresh.pending) refresh.reconcile = true;
+  if (init) refresh.changes++;
+  try {
+    const res = await api(path, init);
+    // A read with a follow-up due leaves the drawing to it, but never twice in a row:
+    // steady events would otherwise keep the list from ever changing.
+    const skip = !init && refresh.again && !refresh.skipped;
+    if (!init) refresh.skipped = skip;
+    if (!res.error && !skip) drawSchedules(res, changed);
+    return res;
+  } catch (err) {
+    // loadRead also shares failures. Let the next refresh try this endpoint again.
+    if (!init) currentLoad()?.reads.delete(path);
+    throw err;
+  } finally {
+    refresh.waiting.delete(changed);
+    if (init) refresh.changes--;
+    else {
+      refresh.pending = null;
+      refresh.reads = null;
+    }
+    // Events needn't wait for a slow action reply. Reconcile once all changes settle.
+    if (!refresh.pending && (refresh.again || (refresh.reconcile && !refresh.changes))) {
+      refresh.again = false;
+      refresh.reconcile = false;
+      Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
+    }
+  }
 }
 
 function showSchedulePlan(plan) {
@@ -149,14 +263,13 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
   const act = async (button, path, init, done) => {
     if (buttonBusy(button)) return;
     const restore = markBusy(button);
-    const show = scheduleSnapshot();
     try {
-      const res = await api(path, init);
-      showScheduleChange(show, res);
+      await scheduleRequest(path, init);
       if (done) toast(done);
     } catch (err) {
-      restore();
       toast(err.message, "error");
+    } finally {
+      restore();
     }
   };
   for (const s of shown) {
@@ -420,15 +533,14 @@ async function submitSchedule(e) {
   const current = () => dialog.planCheck === saving && dialog.open;
   try {
     const editing = scheduleEditing;
-    const show = scheduleSnapshot();
     let res;
     if (editing) {
       const body = { when: at };
       if ($("#schedule-replan").checked) body.plan = plan;
-      res = await api(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
+      res = await scheduleRequest(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
     } else {
       const book = state.playbook;
-      res = await api("/api/schedules", {
+      res = await scheduleRequest("/api/schedules", {
         method: "POST",
         body: JSON.stringify({ name, when: at, plan, source: book ? `playbook ${book}` : "" }),
       });
@@ -443,11 +555,11 @@ async function submitSchedule(e) {
       error.textContent = res.error;
       return;
     }
-    showScheduleChange(show, res);
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
     if (!editing) planDraftDone(plan);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
-    const message = `${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`;
+    const next = saved?.next_unix ? `; next run ${when(saved.next_unix, res.time_zone)}` : "";
+    const message = `${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${next}`;
     // A late answer must not close a newly opened dialog or replace its check.
     if (!current()) {
       toast([message, warnings].filter(Boolean).join("\n"));

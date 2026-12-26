@@ -334,7 +334,7 @@ async function loadState() {
     // The first view reads only what it shows (#3182): the Tasks pane's cards as they come into
     // view, the Inbox once its page shows (#3523), with only what Needs you lists of it before,
     // and the agent's settings once a page of them shows (settingRead).
-    await Promise.all([liveAudit(), runs, liveOps(), liveSchedules(), readSettings(), loadWorkers(),
+    await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadWorkers(),
       loadChats(), loadChatMemory(),
       typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
       typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
@@ -451,16 +451,32 @@ function liveSkills() {
 
 /** The schedules, read while they are in view, or once Get started shows, whose Set up more
  * says whether any is set up (#3182). Null while the read waits. */
-function liveSchedules() {
+function liveSchedules(fresh = true) {
+  const refresh = scheduleRefresh();
+  if (refresh.pending) {
+    refresh.again = true;
+    return null;
+  }
   const places = [["schedules", $("#schedules-h")?.closest("section"), true]];
   const start = $("#start");
   if (start) places.push(["schedules-start", start]);
-  const read = () => {
-    for (const [key] of places) listReads().delete(key);
-    return loadSchedules();
+  // readsShown can queue both callbacks together. Only the latest one still waiting is due.
+  const resume = () => {
+    if (refresh.deferred === resume) return liveSchedules();
   };
-  const shows = places.map(([key, node, inView]) => readWhenShown(key, node, read, inView));
-  return shows.some(Boolean) ? read() : null;
+  const shows = places.map(([key, node, inView]) => readWhenShown(key, node, resume, inView));
+  if (!shows.some(Boolean)) {
+    refresh.deferred = resume;
+    return null;
+  }
+  for (const [key] of places) listReads().delete(key);
+  // Replace only this endpoint's pre-change answer, keeping normal page-load sharing.
+  const path = "/api/schedules";
+  refresh.reads = currentLoad()?.reads;
+  if (fresh || refresh.deferred) refresh.reads?.delete(path);
+  refresh.deferred = null;
+  refresh.pending = scheduleRequest(path);
+  return refresh.pending;
 }
 
 let events = null;
