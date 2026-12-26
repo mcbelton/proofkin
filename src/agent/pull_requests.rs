@@ -2897,6 +2897,19 @@ impl Inner {
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
                 let mut note = notes.join("; ");
+                // Before what its owner can ask for, which a lessons repair's reason ends with.
+                if kind == Waiting::Person
+                    && !ask.comments_off
+                    && let Some(reviews) = &snapshot
+                    && reviews.unresolved != 0
+                {
+                    let (ignored, held) = other_threads(reviews);
+                    let count = match reviews.unresolved {
+                        1 => "1 review thread needs you".to_owned(),
+                        n => format!("{n} review threads need you"),
+                    };
+                    note.push_str(&format!("; {count}{ignored}{held}"));
+                }
                 // What its owner can ask a lessons repair for (#3188): its row offers another
                 // round only where one acts on something, and otherwise says why not. Threads a
                 // round left untried only because the rounds are used up aren't tried.
@@ -2956,14 +2969,6 @@ impl Inner {
                     && !ask.comments_off
                     && let Some(reviews) = &snapshot
                 {
-                    if reviews.unresolved != 0 {
-                        let (ignored, held) = other_threads(reviews);
-                        let count = match reviews.unresolved {
-                            1 => "1 review thread needs you".to_owned(),
-                            n => format!("{n} review threads need you"),
-                        };
-                        note.push_str(&format!("; {count}{ignored}{held}"));
-                    }
                     declines = reviews
                         .replied
                         .iter()
