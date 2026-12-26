@@ -18,17 +18,6 @@
       ]
     },
     {
-      "id": "UI-PLAN-TIMELINE-CARRIED-4010",
-      "area": "ui",
-      "claim": "A resumed plan saves the original task's peer, start, end, waits, attempts and plan, run and task IDs on each reused step, even across a further resume without the original tasks; steps that run again start without that history. On resume (#4010), parallel carried steps keep their overlapping bars and striped waits before the resume line. Timeline, Graph and Table name the plan that did the work. Without a start time the row links to that plan's Timeline instead of drawing a bar.",
-      "tests": [
-        "lib::ui::live::resumed_steps_keep_their_original_tasks_times_waits_and_attempts_across_resumes",
-        "lib::ui::live::older_resumes_name_the_original_plan_only_for_steps_that_never_started_here",
-        "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work",
-        "ui::the_plan_timeline_says_what_the_steps_not_started_wait_for"
-      ]
-    },
-    {
       "id": "UI-PLAN-TIMELINE-NOW-1399",
       "area": "ui",
       "claim": "While a plan runs, its Timeline (issue #1399) has a line for now in every row, where the running steps' bars end, and keeps up as time passes; once the plan ended there is none, and the Timeline ends when the plan did.",
