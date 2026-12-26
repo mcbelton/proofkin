@@ -17,7 +17,7 @@ use crate::tracker::{Api, GhApi};
 
 const COMMENTS: &str = "query CiFixComments($id: ID!, $after: String) {
     node(id: $id) { ... on PullRequest {
-        headRefOid
+        headRefOid baseRefName
         commits(last: 1) { nodes { commit { oid committedDate } } }
         comments(first: 100, after: $after) {
             pageInfo { hasNextPage endCursor }
@@ -87,12 +87,14 @@ pub(crate) struct CiComments {
 
 impl CiComments {
     /// Limits on files last as long as their comment is visible: the push that kept to one
-    /// must not end it. A request to wait for main ends with the next push.
+    /// must not end it. A request to wait for main ends with the next push. With `base`, fails
+    /// if the pull request now targets another branch.
     pub(crate) async fn read(
         repo: &Repo,
         creds: &GithubCredentials,
         id: &str,
         head: &str,
+        base: Option<&str>,
     ) -> Result<Self> {
         let mut limits = Self::default();
         if RepoHost::of_host(&repo.host) == RepoHost::AzureRepos {
@@ -111,6 +113,10 @@ impl CiComments {
             ensure!(
                 pr["headRefOid"] == head && commit["oid"] == head,
                 "the pull request head changed while reading its comments"
+            );
+            ensure!(
+                base.is_none_or(|base| pr["baseRefName"] == base),
+                "the pull request's base changed while fixing CI"
             );
             let since = DateTime::parse_from_rfc3339(
                 commit["committedDate"]
