@@ -170,6 +170,11 @@ async function progress(update, head = "780f682f") {
     assert.ok(buttons().some((b) => words(b) === label), label);
     assert.doesNotMatch(words(card()), /Mark handled|Address review comments|Let a round/);
   }
+  // What the boss says beside the wait stays on the card, without the text's older failures.
+  const warnings = ["Copilot wasn't asked to review", "the boss left the declined comments to you"];
+  await progress({ ...waiting, needs, warnings });
+  for (const warning of warnings) assert.equal(words(card()).split(warning).length, 2, warning);
+  assert.doesNotMatch(words(card()), /rejected|git push failed/);
   // Something else it waits for keeps its retry beside the threads. A newer worker's action is skipped.
   const retry = { action: "retry", what: "Ask for one more try at the failed check." };
   await progress({ ...waiting, needs: { ...needs, actions: [mark, retry, { action: "other" }] } });

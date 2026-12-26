@@ -3260,6 +3260,13 @@ fn invalid_decline_verdicts_leave_all_threads_open_for_a_person() {
                 let profile = f.decline_profile(true);
                 let run = f.decline_plan(&profile, "", "", RunContext::default());
                 run.says("the boss left the declined comments to you").await;
+                // Its card shows what it waits for, not its text: the failure is beside that.
+                wait_for("the failed judgment beside what it waits for", || {
+                    run.updates.lock().unwrap().iter().any(|p| {
+                        p.needs.is_some() && p.warnings.iter().any(|said| said.contains(error))
+                    })
+                })
+                .await;
                 f.waits_for_owner(run, error).await;
                 assert_eq!(model.calls(), 2);
                 assert!(f.calls("BossReplyToReviewThread").is_empty());
@@ -17540,6 +17547,11 @@ impl Fixture {
     /// whose **Ask Copilot to review each pull request** is `boss_switch`. GitHub accepts a
     /// Copilot request and reports the pull request clean.
     fn copilot_plan(&mut self, boss_switch: bool) -> MergePlan {
+        self.copilot_plan_in(boss_switch, RunContext::default())
+    }
+
+    /// Runs that plan in `ctx`.
+    fn copilot_plan_in(&mut self, boss_switch: bool, ctx: RunContext) -> MergePlan {
         let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
         profile.config.github = Some(GithubAuth::Gh {
             user: "boss".into(),
@@ -17556,7 +17568,7 @@ impl Fixture {
             owner_profile: Some(profile),
             run_id: Some("copilot-test".into()),
             merge_checks: self.merge_checks,
-            ..RunContext::default()
+            ..ctx
         };
         self.run_merge_plan(
             &[
@@ -17688,6 +17700,57 @@ fn a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot
             );
             assert!(f.calls("RequestCopilot").is_empty());
             f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_restarted_boss_still_says_its_older_worker_did_not_ask_copilot() {
+    with_fake_gh(
+        "a_restarted_boss_still_says_its_older_worker_did_not_ask_copilot",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.55.0").await;
+            let (journal, sent) = decline_journal();
+            let run = f.copilot_plan_in(
+                true,
+                RunContext {
+                    journal: Some(journal.clone()),
+                    ..RunContext::default()
+                },
+            );
+            run.says("ready for you to merge").await;
+            let kept = serde_json::to_string(&*sent.lock().unwrap()).unwrap();
+            f.boss.shutdown().await;
+            // Dropped only after the shutdown, the old run doesn't cancel the worker's task.
+            run.task.abort();
+            assert!(run.task.await.unwrap_err().is_cancelled());
+            f.rebind_plain_boss().await;
+            let mut ctx = RunContext {
+                journal: Some(journal),
+                ..RunContext::default()
+            };
+            ctx.resume
+                .sent
+                .insert("ship".into(), serde_json::from_str(&kept).unwrap());
+            let resumed = f.copilot_plan_in(true, ctx);
+            resumed.says("ready for you to merge").await;
+            let note = format!("runs v0.55.0 (v{COPILOT_ASK_SINCE} asks)");
+            {
+                let updates = resumed.updates.lock().unwrap();
+                let ready = updates
+                    .iter()
+                    .find(|p| p.text.contains("ready for you to merge"))
+                    .unwrap();
+                assert!(ready.head.is_some());
+                assert!(ready.text.contains(&note), "{}", ready.text);
+                assert!(
+                    ready.warnings.iter().any(|said| said.contains(&note)),
+                    "{:?}",
+                    ready.warnings
+                );
+            }
+            f.waits_for_owner(resumed, "ready for you to merge").await;
             f.shutdown().await;
         },
     );

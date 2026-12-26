@@ -2190,6 +2190,7 @@ impl StoppedPull<'_> {
                 peer_id: Some(replacement.id().to_string()),
                 task_id: self.boss.new_task_id(),
                 pr_note: None,
+                skipped: Vec::new(),
                 merge_attempts: Default::default(),
                 reviewed_declines: Default::default(),
                 work: SentWork::Task {

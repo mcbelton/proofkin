@@ -700,7 +700,9 @@ ship after ok pr @alice:shop
   The card keeps a failed push in its latest activity until a later push, a new assignment or
   a head someone else pushed. An older worker doesn't say which head its push was for, so its
   failed push stays until one of the first two.
-  What the worker's older release can't do, such as asking Copilot to review, stays on the card.
+  What the worker's older release can't do, such as asking Copilot to review, stays on the card,
+  also after the boss restarts. So do the boss's current notes on the pull request, such as why
+  its judgment of a decline failed.
   **Pause step** and **Hold merge** stay on the card, so you can hold the merge before you
   answer.
   - **Mark handled…** lets the owner pick one listed thread or all of them and add an

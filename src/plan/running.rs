@@ -1674,6 +1674,7 @@ pub(crate) async fn run_plan_reporting(
                         peer_id: None,
                         task_id: agent.new_task_id(),
                         pr_note: None,
+                        skipped: Vec::new(),
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
                         built_on: None,
@@ -1752,6 +1753,7 @@ pub(crate) async fn run_plan_reporting(
                     merges.watch(ctx, step, &sent);
                     let maker = checked_work_maker(plan, step, &states);
                     let pr_note = sent.pr_note.take();
+                    skips.insert(step.id.clone(), std::mem::take(&mut sent.skipped));
                     let (mut approval_steps, mut review) = (None, None);
                     if let SentWork::Approval {
                         text,
@@ -2061,6 +2063,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer_id: approver.map(|id| id.to_string()),
                                         task_id,
                                         pr_note: None,
+                                        skipped: Vec::new(),
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
@@ -2181,6 +2184,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer_id: None,
                                         task_id: agent.new_task_id(),
                                         pr_note: None,
+                                        skipped: Vec::new(),
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
@@ -3199,6 +3203,7 @@ pub(crate) async fn run_plan_reporting(
                             peer_id: Some(peer.id.to_string()),
                             task_id: delegation.task_id(),
                             pr_note: note.clone().filter(|_| step.pr),
+                            skipped: skipped.clone(),
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
                             built_on: built_on.get(&step.id).cloned(),
@@ -4592,6 +4597,8 @@ pub(crate) async fn run_plan_reporting(
                             keep_handover(&ctx.moves, &mut handovers, &id, handover);
                         }
                     }
+                    // Only this boss says these, anew with each report.
+                    progress.warnings.clear();
                     if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
                     {
@@ -4607,11 +4614,12 @@ pub(crate) async fn run_plan_reporting(
                         // still relevant.
                         if progress.head.is_none() && progress.waiting.is_none() {
                             add_note(&mut progress.text, note);
-                        } else if note.starts_with(BRANCH_HERE) {
-                            add_note(&mut progress.text, BRANCH_HERE);
                         }
-                        for skipped in skips.get(&id).into_iter().flatten() {
-                            add_note(&mut progress.text, skipped);
+                        let here = note.starts_with(BRANCH_HERE).then_some(BRANCH_HERE);
+                        let skipped = skips.get(&id).into_iter().flatten();
+                        for said in here.into_iter().chain(skipped.map(String::as_str)) {
+                            add_note(&mut progress.text, said);
+                            progress.warnings.push(said.to_owned());
                         }
                     }
                     merges.observe(&id, &progress);

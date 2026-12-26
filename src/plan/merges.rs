@@ -106,6 +106,8 @@ struct Pull {
     stopped: RunCancellation,
     checking: bool,
     review_note: Option<(PullRef, Option<Box<str>>, String)>,
+    /// The notes its card's [`Progress::warnings`] last got from here, which newer ones replace.
+    warned: Vec<String>,
     /// While its ready pull request is in its repository's merge queue.
     queued: Option<Queued>,
     /// The note of a merge the boss left to its owner that its card shows, and what the
@@ -802,6 +804,7 @@ impl Merges {
                     stopped: RunCancellation::default(),
                     checking: false,
                     review_note: None,
+                    warned: Vec::new(),
                     queued: None,
                     left_shown: None,
                     conflicted: None,
@@ -1768,22 +1771,28 @@ impl Merges {
             .as_ref()
             .filter(|held| ready(progress).is_some_and(|ready| ready.head == held.head))
             .map(|held| held.hold.note());
-        for note in [
+        let warnings: Vec<String> = [
             review_note,
             rerun_note,
             labeled_note,
             unread_note,
             threads_note,
-            merge_note.as_ref(),
         ]
         .into_iter()
         .flatten()
-        {
-            if !note.is_empty() && !progress.text.contains(note.as_str()) {
+        .filter(|note| !note.is_empty())
+        .cloned()
+        .collect();
+        // `needs` gives a merge left to its owner as its cause.
+        for note in warnings.iter().chain(merge_note.as_ref()) {
+            if !progress.text.contains(note.as_str()) {
                 progress.text.push_str("; ");
                 progress.text.push_str(note);
             }
         }
+        progress.warnings.retain(|said| !pull.warned.contains(said));
+        progress.warnings.extend_from_slice(&warnings);
+        pull.warned = warnings;
     }
 
     pub(super) fn complete(
@@ -2115,6 +2124,7 @@ impl Merges {
             let shown = format!("; {note}");
             let was = progress.text.contains(&shown);
             progress.text = progress.text.replacen(&shown, "", 1);
+            progress.warnings.retain(|said| *said != note);
             was
         });
         if !applies && !unread_gone {
@@ -5689,6 +5699,7 @@ mod tests {
                 peer_id: None,
                 task_id: 1,
                 pr_note: None,
+                skipped: Vec::new(),
                 merge_attempts: BTreeMap::new(),
                 reviewed_declines: BTreeMap::new(),
                 built_on: None,
@@ -5699,6 +5710,7 @@ mod tests {
                 stopped: RunCancellation::default(),
                 checking: false,
                 review_note: None,
+                warned: Vec::new(),
                 queued: Some(Queued::default()),
                 left_shown: None,
                 conflicted: None,

@@ -2441,6 +2441,7 @@ mod tests {
             peer_id: Some(worker.to_string()),
             task_id,
             pr_note: None,
+            skipped: Vec::new(),
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             built_on: None,

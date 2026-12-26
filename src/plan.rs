@@ -2027,6 +2027,10 @@ pub struct SentStep {
     /// The version warning or reason for the squad's pick, kept for the resumed PR card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_note: Option<String>,
+    /// What a pull request step's peer runs too old a release to do, which `pr_note` says too:
+    /// the resumed card still says it once the peer follows the pull request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// Ready heads the boss has already tried to merge: empty note on success.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merge_attempts: BTreeMap<String, String>,

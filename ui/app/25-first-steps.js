@@ -1735,8 +1735,10 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && (needs || t.progress?.text)) {
-    if (needs) node.append(reviewNeedsNode(t, needs));
-    else {
+    if (needs) {
+      node.append(reviewNeedsNode(t, needs),
+        ...(t.progress.warnings ?? []).map((text) => el("p", { class: "task-meta warn-text", text })));
+    } else {
       const line = stepStatusLine(t.progress.text, stepRunsOn(t));
       const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
       node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));

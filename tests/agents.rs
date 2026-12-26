@@ -3970,6 +3970,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
             peer_id: Some(worker.id().to_string()),
             task_id,
             pr_note: None,
+            skipped: Vec::new(),
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             work: SentWork::Task {
@@ -15806,6 +15807,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
             peer_id: Some(alice.id().to_string()),
             task_id: boss.new_task_id(),
             pr_note: None,
+            skipped: Vec::new(),
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             work: SentWork::Approval {

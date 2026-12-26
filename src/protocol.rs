@@ -1880,6 +1880,10 @@ pub struct Progress {
     /// The current reason a pull request step needs a person, apart from its progress history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Box<PullNeeds>>,
+    /// For a pull request step: what the boss says of it that holds now, which its text says
+    /// too: a card that shows `needs` instead of the text shows these beside it. Set by the boss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// For a pull request step: what its requester's owner should hear in the feed, as well
     /// as on its card (#1367). Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
