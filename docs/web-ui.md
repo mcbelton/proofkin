@@ -78,8 +78,8 @@ isn't on its page yet (Schedule… before Plan mode) waits for the step before i
 steps are ticked. **Back to Get started** returns to the list. Plan conventions come from each
 linked repository's `.proofkin/plan-conventions.md`
 ([docs/plan-conventions.md](plan-conventions.md)): a linked folder in `/api/state` says
-`plan_conventions` (`{"kept": true}`, or why the file is left out), and Settings › Shared
-folders shows it on the folder's line.
+`plan_conventions` (`{"kept": true}`, with why each key left out is in `skipped`, or why the
+file is left out), and Settings › Shared folders shows it on the folder's line.
 
 In a terminal, `proofkin start --profile me` shows the same steps and asks for what's
 missing. `proofkin start --profile me --repo owner/repo [--as NAME] [--check NAME=COMMAND …]`
@@ -1344,8 +1344,8 @@ requests beside them never wait for the slow work (#3180):
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock or a peer, even while plans run (#3688). The exceptions:
-`GET /api/state` waits for a change its snapshot doesn't show yet, and `GET /api/skills`
-with `Cache-Control: no-cache` waits for a refresh (both below). Session
+`GET /api/state` and `GET /api/skills` can wait for changes their snapshots don't show
+yet (both below). Session
 authentication still checks the signed-in devices file so revocation takes effect at once.
 The [performance check](#the-performance-check) includes authentication in the 100 ms
 budget for every API request during load.
@@ -1362,7 +1362,8 @@ Each answer in the table keeps every field it had, and adds two:
 
 The agent prepares the first page, skills and worker snapshots before advertising the UI link
 ([#3688](https://github.com/mcbelton/proofkin/issues/3688)). A read after five seconds starts
-a background refresh, as does `?refresh=1`. Tool and factory changes refresh skills, and
+a background refresh for the page and workers, but not for skills. `?refresh=1` starts
+a refresh for any of the three. Tool and factory changes refresh skills, and
 worker, peer, sign-in or folder changes refresh workers. Live events refresh the page
 snapshot, at least 250 ms after its last refresh ended, while a page's stream is open or for
 a minute after a read of `GET /api/state`. Otherwise an event only marks the snapshot stale,
@@ -1373,9 +1374,17 @@ from, such as whether a linked repository has a CI workflow, and the saved peer 
 which commands such as `proofkin peers ignore` change, and waits the same way when they
 changed. If that refresh takes longer, such as while a slow peer holds it up,
 the read answers from the last snapshot with `state_refreshing: true`.
-An edit that publishes changes gives the snapshots up to a second to catch up. The page reads
-`GET /api/skills` with `Cache-Control: no-cache`, which waits up to five seconds for a refresh,
-so it shows a skill edited outside it. Other reads don't wait, except the New worker dialog's.
+An edit that publishes changes gives the snapshots up to a second to catch up.
+`GET /api/skills` checks the modification times and sizes of the folders and files the
+listing depends on, including sharing scopes, agents, the active releases of factory
+agents, and plugins. Unless they changed,
+it reuses the listing without scanning folders or reading file contents. If they changed,
+it waits up to five seconds for the updated listing. If one was modified within two seconds
+of the scan, the first read at least two seconds after the scan scans once more: on a
+filesystem with coarse times, a later edit of the same size could have kept the same time.
+Opening **Skills** or **Plugins & tools**
+reads the list again, so a skill saved from a terminal shows without a page reload.
+Other reads don't wait, except the New worker dialog's.
 The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
 If a refresh finds a change without a live event, it notifies open pages. A page keeps
@@ -2554,11 +2563,19 @@ A long task is a main-thread task over 50 ms. The check names it by the page's f
 ran it, from the trace's CPU profile, such as `onEvent › renderTasks › el`, and splits its time
 into script, style, layout, paint and other.
 
-[e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two hard cold-load limits on **each**
-fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. Equality
-passes. There is no margin on these two limits. A miss names the fixture, endpoint or
-task and duration. Missing measurements also fail, including a request still waiting at
-the 30-second cap. The other budgets keep their 10% margin and `warn` mode: cold-load
+[e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two cold-load limits on each
+fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. There is
+no margin; exactly the limit passes. Missing measurements fail the check on both fixtures,
+including a request that failed or is still waiting at the 30-second cap.
+
+Until #4152 makes the measurement steady, only the **10x** fixture's "Cold load: slowest
+API answer" budget (`cold-slowest-endpoint`) warns instead of failing (#4153), and only for
+a measured answer over the limit. An answer over 100 ms still appears in the job summary
+and a warning annotation with the fixture, budget, endpoint and measured time. #4152
+switches it back to `fail`. The live-shaped (1x) slowest-answer budget and
+`cold-longest-task` on **both** fixtures still fail the job when missed.
+
+The other budgets keep their 10% margin and `warn` mode: cold-load
 requests, API data and time to first interaction; API data a minute with nothing new;
 longest task during live updates; elements; and uncompressed or uncached static files.
 
@@ -2588,7 +2605,7 @@ but not on the merge queue's batch branches. It builds the test agent on the bun
 serves, runs the check (its project `perf`), and adds its report to the job's summary. Each
 missed budget shows as an annotation on the run, and the report's `results.json` and
 `summary.md` are uploaded as the `perf-report` artifact, even when a step fails. A missed
-`fail` budget or a failed measurement fails the pull request's workflow. Warnings alone
+`fail` budget or a failure to run the check fails the pull request's workflow. Warnings alone
 do not. On other events `continue-on-error` keeps a failure of this job out of the workflow's
 result. It runs apart from the UX check's jobs, so it neither waits for them nor holds them up. Nightly and by
 hand, the job also runs the check's own tests (its project `regressions`, below). A failure
@@ -2944,7 +2961,7 @@ Now the live stream says what changed, and the page reads only that.
   As the page opens, and each time it loads again, its parts read what they show together:
   two parts that need the same endpoint share one request. A change the page makes, or an
   event that makes it read something again, ends the sharing, so what is read after it is
-  new. The stream's first message, `opened`, gives the number of the last event sent before
+  new. Opening **Skills** ends it for the skills list alone. The stream's first message, `opened`, gives the number of the last event sent before
   it (`seq`). A page whose state is as new as that number (the `seq` of `GET /api/state`, or
   the last event it heard) missed nothing, and reads nothing again as the stream opens, but
   the private chat's catch-up; a "Reconnecting…" banner and the "Last seen" stamps of a lost

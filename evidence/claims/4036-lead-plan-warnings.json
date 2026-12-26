@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-PLAN-WARNINGS-4036",
+      "area": "lead sessions",
+      "claim": "run_plan and run_plan_after refuse plans with check errors. Otherwise the lead sees the check's warnings, each naming the step or the whole plan, whether it asks first or acts on its own. The approval card lists the same warnings with the lead's optional note on why they remain, and the next turn sees them as external content. A cut in the saved warnings keeps the waiting plan's ID. With no warnings, the request and result stay unchanged.",
+      "tests": [
+        "lib::ui::develop::changes::running_or_keeping_a_plan_shows_its_warnings_to_the_lead_and_owner",
+        "lib::ui::develop::changes::a_lead_acting_on_its_own_gets_warnings_with_the_kept_and_started_plans",
+        "lib::ui::develop::changes::a_long_warning_list_keeps_the_waiting_plan_id_in_the_saved_result",
+        "lib::ui::develop::changes::a_plan_refused_by_its_check_is_fixed_approved_and_run"
+      ]
+    }
+  ]
+}
