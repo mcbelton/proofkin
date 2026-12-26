@@ -1302,7 +1302,9 @@ impl Linked {
                 edits.insert(&step.id, edit);
             }
         }
-        applied.notes.extend(skipped_notes(&used));
+        applied
+            .notes
+            .extend(self.skipped_notes(&plan, peers, squads));
         let mut headers = Vec::new();
         let modes: BTreeSet<&str> = used
             .iter()
@@ -1591,7 +1593,7 @@ impl Linked {
             return Vec::new();
         };
         let mut found = self.departures_marked(&plan, peers, squads, skills, checks_in);
-        for message in skipped_notes(&self.used(&plan, peers, squads)) {
+        for message in self.skipped_notes(&plan, peers, squads) {
             let warning = Problem {
                 step: None,
                 claim: None,
@@ -1807,6 +1809,20 @@ impl Linked {
             }
         }
         used
+    }
+
+    /// The notes on the keys left out of the conventions `plan`'s steps follow, each distinct
+    /// note once, in the order of its steps. Unlike [`Self::used`], this looks at every step's
+    /// conventions: two folders linked to one repository can hold different ones.
+    fn skipped_notes(&self, plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        plan.steps
+            .iter()
+            .filter_map(|step| self.of_step(step, peers, squads))
+            .flat_map(|repo| repo.conventions.skipped.values())
+            .filter(|note| seen.insert(*note))
+            .cloned()
+            .collect()
     }
 
     /// The plan check's warnings (it runs anyway) for model steps of `plan`, as plan `text`
@@ -2462,17 +2478,6 @@ fn shared_note(overlaps: &[&Overlap], waiting: &[&RepoConventions]) -> Option<Pr
     })
 }
 
-/// Report identical notes once, without hiding different bad values of the same key.
-fn skipped_notes(repos: &[&RepoConventions]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    repos
-        .iter()
-        .flat_map(|repo| repo.conventions.skipped.values())
-        .filter(|note| seen.insert(*note))
-        .cloned()
-        .collect()
-}
-
 /// "the plan conventions of app (acme/app)", for each of `repos`.
 fn of_all(repos: &[&RepoConventions]) -> String {
     let named: Vec<String> = repos
@@ -2929,6 +2934,25 @@ mod tests {
             missing_docs: Vec::new(),
         });
         let text = "a @w1:app Do it\nb @w1:web Do it";
+        let notes = linked
+            .apply(text, "", &[], &SquadStore::default(), None)
+            .notes;
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for part in ["`future:`", "\"few\"", "\"many\""] {
+            assert_eq!(notes.iter().filter(|n| n.contains(part)).count(), 1);
+        }
+        assert_eq!(convention_warnings(&linked, text), notes);
+    }
+
+    #[test]
+    fn two_folders_of_one_repository_report_each_distinct_skipped_note_once() {
+        let mut linked = app_with("---\nfuture: on\nsteps: few\n---\n");
+        linked.repos.push(RepoConventions {
+            folder: "app-next".into(),
+            conventions: Conventions::parse("---\nfuture: off\nsteps: many\n---\n").unwrap(),
+            ..linked.repos[0].clone()
+        });
+        let text = "a @w1:app Do it\nb @w1:app-next Do it";
         let notes = linked
             .apply(text, "", &[], &SquadStore::default(), None)
             .notes;

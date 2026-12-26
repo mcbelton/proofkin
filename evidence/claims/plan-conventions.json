@@ -10,6 +10,7 @@
         "lib::plan::conventions::an_unknown_convention_is_reported_once_and_the_rest_still_apply",
         "lib::plan::conventions::an_unusable_convention_value_leaves_out_only_that_key_and_says_why_once",
         "lib::plan::conventions::plans_using_two_repositories_report_each_distinct_skipped_note_once",
+        "lib::plan::conventions::two_folders_of_one_repository_report_each_distinct_skipped_note_once",
         "lib::plan::conventions::invalid_checks_still_leave_out_the_whole_conventions_file_with_the_reason",
         "lib::plan::conventions::this_repositorys_plan_conventions_read_as_its_owner_plans",
         "lib::plan_draft::a_plan_drafted_for_an_issue_follows_its_folders_plan_conventions"
