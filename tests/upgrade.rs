@@ -1922,13 +1922,24 @@ impl StepPeer {
 
     /// A worker the boss knows as `name`, on `version`, sharing `shares` with it, that lets it
     /// ask it to upgrade if `can_upgrade`.
-    async fn connect_with(
+    fn connect_with(
         boss: &Agent,
         key: &SecretKey,
         name: &str,
         version: &str,
         shares: serde_json::Value,
         can_upgrade: bool,
+    ) -> impl Future<Output = Self> {
+        let says = json!({"version": version, "shares": shares, "can_upgrade": can_upgrade});
+        Self::connect_saying(boss, key, name, says)
+    }
+
+    /// A worker the boss knows as `name`, whose hello says `says` too.
+    async fn connect_saying(
+        boss: &Agent,
+        key: &SecretKey,
+        name: &str,
+        says: serde_json::Value,
     ) -> Self {
         let endpoint = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(key.clone())
@@ -1948,17 +1959,19 @@ impl StepPeer {
             let mut reader = BufReader::new(recv).lines();
             let hello = reader.next_line().await.unwrap().expect("the boss's hello");
             assert!(hello.contains(r#""type":"hello""#), "{hello}");
-            let hello = json!({
-                "type": "hello", "name": name, "addr": addr, "version": version,
-                "capabilities": ["copilot"], "shares": shares, "can_upgrade": can_upgrade,
+            let mut hello = json!({
+                "type": "hello", "name": name, "addr": addr, "capabilities": ["copilot"],
             });
+            for (key, value) in says.as_object().unwrap() {
+                hello[key] = value.clone();
+            }
             let hello: Message = serde_json::from_value(hello).unwrap();
             write_message(&mut writer, &hello).await.unwrap();
             (connection, writer, reader)
         })
         .await
         .expect("the boss connected to the worker");
-        peer_listed(boss, name, Some(version)).await;
+        peer_listed(boss, name, says["version"].as_str()).await;
         Self {
             name: name.to_owned(),
             endpoint,
@@ -3049,6 +3062,83 @@ async fn a_resumed_pull_request_step_waiting_for_its_branchs_member_ships_on_ano
         ]
     );
     shipped_from_kept_work(&second, "is offline");
+    boss.shutdown().await;
+}
+
+/// Issue #4013: a member that connects once the resume was checked isn't sent the kept work if it
+/// has no grant for the Microsoft 365 content of the step that made the branch, here its labeled
+/// knowledge, though the kept result names no label: the pull request step goes on waiting for
+/// the member holding its branch, and opens its pull request there.
+#[tokio::test]
+async fn a_resumed_pull_request_step_isnt_remade_where_its_source_steps_content_may_not_go() {
+    use proofkin::device::{DeviceFact, Facts, Management, Source};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let hr = proofkin::knowledge::with_mark("Pay bands", &["HR".into()]);
+    profile.knowledge().write("hr", &hr, "").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let mut config = holder_config(&key, &other_key, None);
+    let mut worker = allow("worker", key.public(), false);
+    worker.m365 = Some(proofkin::M365Grant {
+        labels: vec!["HR".into()],
+        tools: false,
+    });
+    config.trust.allow(worker);
+    let facts = Facts {
+        device: Some(DeviceFact {
+            management: Management::Managed,
+            source: Source::Found,
+        }),
+        devbox: None,
+    };
+    config.trust.remember_device(&key.public(), facts);
+    let (boss, _events) = Agent::bind(config).await.unwrap();
+    let states = std::collections::BTreeMap::from([
+        ("review".to_owned(), reviewed(&boss, &key, true)),
+        (
+            "ship".to_owned(),
+            StepState::failed(None, "worker is offline".into()),
+        ),
+    ]);
+    let review = "review @worker:app context=hr Review the change";
+    let text = format!("{review}\n{SHIP_ON_SQUAD}");
+    let first = saved_run_of(&boss, &profile, &text, &states);
+    // On a managed machine, so only the grant keeps the content from a member.
+    let says = |version: &str| {
+        json!({
+            "version": version, "shares": worktree_share(),
+            "device": {"management": "managed", "source": "found"},
+        })
+    };
+    // Kept past the peers' future: dropped with it, worker would leave before its answer arrives.
+    let mut back = None;
+    // Boxed: the run's future and the peers' are too large together for a test's stack.
+    let peers = Box::pin(async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let current = says(proofkin::llm::KEPT_WORK_SINCE);
+        let mut other = StepPeer::connect_saying(&boss, &other_key, "other", current).await;
+        let asked = other.next(|message| matches!(message, Message::TaskRequest { .. }));
+        let asked = tokio::time::timeout(Duration::from_secs(3), asked).await;
+        assert!(asked.is_err(), "other was sent the kept work: {asked:?}");
+        let worker = StepPeer::connect_saying(&boss, &key, "worker", says(PEER_CURRENT)).await;
+        let worker = back.insert(worker);
+        let task = pull_request_task(worker).await;
+        worker
+            .answer(task, true, "pull request #7 opened", None)
+            .await;
+    });
+    let (second, cards) = Box::pin(resume_ship(&boss, &profile, &first.id, peers)).await;
+    let waits = "waiting for worker to reconnect: it holds the branch from step review";
+    assert!(
+        !cards.is_empty() && cards.iter().all(|card| card == waits),
+        "{cards:?}"
+    );
+    let ship = second.steps.iter().find(|s| s.step.id == "ship").unwrap();
+    assert!(
+        matches!(&ship.state, StepState::Done { peer, .. } if peer == "worker"),
+        "{:?}",
+        ship.state
+    );
     boss.shutdown().await;
 }
 

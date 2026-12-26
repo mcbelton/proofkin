@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::holder_waits::{Holder, Presence, holder_of, presence};
-use super::m365::{m365_refusal, result_labels};
+use super::m365::{m365_refusal, result_labels, sent_labels};
 use super::routing::fresh_recipients;
 use super::{Plan, RunContext, SquadStore, Step, StepState, Target};
 use crate::agent::{Agent, PeerInfo};
@@ -186,8 +186,9 @@ pub(super) fn away_holder(
 }
 
 /// The connected members that may not receive the kept work of `step`, which ended as `kept`,
-/// for the Microsoft 365 labels of that result: sent it to make its branch again, the step
-/// would be refused there.
+/// for the Microsoft 365 content its task would hold (see [`sent_labels`]): the labels of that
+/// result, those the step is marked with and what it gets from the steps before it. Sent it to
+/// make its branch again, the step would be refused there.
 pub(super) fn may_not_receive(
     agent: &Agent,
     ctx: &RunContext,
@@ -196,9 +197,10 @@ pub(super) fn may_not_receive(
     step: &Step,
     kept: &StepState,
 ) -> Vec<String> {
-    let Some(labels) = result_labels(kept) else {
+    let labels = result_labels(kept).unwrap_or_default();
+    if sent_labels(ctx, plan, states, step, &labels).is_none() {
         return Vec::new();
-    };
+    }
     let recipients = fresh_recipients(agent, ctx);
     let carries = super::managed::Carries {
         own: false,
