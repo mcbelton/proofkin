@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "pull-request-retry-answered-once-acted-on",
+      "area": "plans",
+      "claim": "A pull request step answers an accepted Retry only once it acts on it or says why it can't, not when a poll of GitHub fails first. While a stopped review round or conflict update waits to try again, a refused Retry says so instead of how CI stands.",
+      "tests": [
+        "pull_reviews::an_accepted_retry_stays_unanswered_while_github_cant_be_read",
+        "lib::pulls::reviews::a_scheduled_round_says_why_retry_does_nothing_not_how_ci_stands"
+      ]
+    },
+    {
+      "id": "pull-request-next-ci-fix-kept",
+      "area": "plans",
+      "claim": "After a CI fix's check timed out, the next CI fix and its smaller test batches survive a restart, and those batches are compared with the base again. A review-pushed head's own CI fix doesn't use up that head's extra Retry.",
+      "tests": [
+        "lib::pulls::reviews::a_restart_keeps_the_next_ci_fix_and_its_smaller_batches",
+        "lib::pulls::maintenance::smaller_test_batches_are_compared_with_the_base_again",
+        "lib::pulls::reviews::a_review_heads_own_ci_fix_does_not_use_its_extra_retry"
+      ]
+    }
+  ]
+}

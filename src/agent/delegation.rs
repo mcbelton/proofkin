@@ -14,6 +14,7 @@ use super::{
 };
 use crate::llm::LlmTask;
 use crate::protocol::{Message, Origin, Progress, Rank};
+use crate::pulls::reviews::Ask;
 use crate::shares::ShareInfo;
 
 /// How a task sent to a peer counts as this agent's work while a restart waits (#1800): a
@@ -88,16 +89,18 @@ impl CancelOnDrop {
         None
     }
 
-    fn send_pull_retry(&self) -> bool {
+    fn send_pull_retry(&self, offer: Option<u64>) -> bool {
         self.send_to_peer(Message::PullRetry {
             task_id: self.task_id,
+            offer,
         })
     }
 
     /// Asks the peer to start this pull request step's CI again now (#1367).
-    fn send_pull_run_ci(&self) -> bool {
+    fn send_pull_run_ci(&self, offer: Option<u64>) -> bool {
         self.send_to_peer(Message::PullRunCi {
             task_id: self.task_id,
+            offer,
         })
     }
 
@@ -202,6 +205,14 @@ impl CancelOnDrop {
         if let Some(task) = self.inner.pending.lock().unwrap().get_mut(&self.task_id) {
             task.pull.handed = true;
         }
+    }
+}
+
+impl Inner {
+    /// Whether this agent is stopping and leaves task `task_id` running (see
+    /// [`Agent::keep_on_exit`]).
+    fn leaves_running(&self, task_id: u64) -> bool {
+        *self.shutdown.borrow() && self.kept.lock().unwrap().contains(&task_id)
     }
 }
 
@@ -449,7 +460,11 @@ impl Delegation {
                 work.repo = latest.repo;
             }
             match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull, work) {
-                Ok(watch) => Some(watch),
+                Ok(mut watch) => {
+                    let inner = self.guard.inner.clone();
+                    watch.keep_asks_if(move || inner.leaves_running(task));
+                    Some(watch)
+                }
                 Err(error) => {
                     eprintln!(
                         "could not keep the pull request for run {run}, step {step}: {error:#}"
@@ -476,6 +491,11 @@ impl Delegation {
                 Some(progress) = self.progress.recv() => {
                     observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
+                    if let Some(watch) = &mut watch
+                        && let Err(error) = watch.observe(&progress)
+                    {
+                        eprintln!("could not update the pull request's actions: {error:#}");
+                    }
                     match &relay {
                         Some(relay) => relay.saw(&progress),
                         None => {
@@ -492,14 +512,13 @@ impl Delegation {
                     }
                 }
                 _ = retry.tick(), if watch.is_some() => {
-                    if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
-                        watch.clear();
-                    }
-                    if let Some(watch) = &watch
-                        && watch.ci_asked()
-                        && self.guard.send_pull_run_ci()
+                    if let Some(watch) = &mut watch
+                        && let Err(error) = watch.send(|ask, offer| match ask {
+                            Ask::Retry => self.guard.send_pull_retry(offer),
+                            Ask::RunCi => self.guard.send_pull_run_ci(offer),
+                        })
                     {
-                        watch.clear_ci();
+                        eprintln!("could not update the pull request's actions: {error:#}");
                     }
                     if let Some(watch) = &watch
                         && let Err(error) = watch.send_reviews(|grant| {
@@ -568,9 +587,22 @@ impl Delegation {
         while let Ok(progress) = self.progress.try_recv() {
             observe_ci(&progress);
             watch = watch.or_else(|| keep(&progress));
+            if let Some(watch) = &mut watch {
+                watch.answered(&progress);
+            }
             self.guard.pull_notice(&progress);
             if logs || !progress.log_only {
                 on_progress(progress);
+            }
+        }
+        if let Some(mut watch) = watch {
+            match watch.finish() {
+                Ok(Some(progress)) => {
+                    self.guard.pull_notice(&progress);
+                    on_progress(progress);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("could not close the pull request's actions: {error:#}"),
             }
         }
         self.guard.armed = false;

@@ -96,13 +96,22 @@ struct CleanMergeChecks {
 pub(super) enum Push<'a> {
     Opening(&'a mut Option<String>),
     Review(&'a Opened, &'a str, &'a mut Option<String>),
+    Ci(&'a Opened, &'a str, &'a mut Option<String>, &'a mut bool),
     Strict(&'a Opened, &'a str),
+}
+
+enum MergeTimeout {
+    LeaveToCi,
+    WaitForLoad,
+    Stop,
 }
 
 /// What a CI-fix round did.
 pub(super) enum CiRound {
     /// The model's round ran on the failed checks named, and pushed its fix if it has one.
     Fixed(Option<String>, Vec<String>),
+    /// A check timed out on the last try and another budgeted fix remains.
+    NextFix,
     /// The failed jobs run again instead of spending a round.
     Reran(Vec<(String, CiRerun)>),
     /// Known flakes re-run once their run completes, which only a person can bring about.
@@ -1010,16 +1019,14 @@ fn declared_symbols(text: &str) -> HashSet<String> {
 /// [`crate::profile::validate_name`] takes, as the checks tool serves only such names (#3052).
 const FAILING_TESTS: &str = "failing-tests";
 
-/// The name a CI fix's round gives its run of the tests CI's log says failed:
-/// [`FAILING_TESTS`], or, where the folder or the round has a check of that name, the first
-/// `failing-tests-N` neither has, so that its checks tool, its checks and its results never
-/// take one for the other.
-fn failing_tests_name(share: &Share, names: &[String]) -> String {
+/// Give each batch a name neither the folder nor the round has (#3052).
+fn failing_tests_names(share: &Share, names: &[String], count: usize) -> Vec<String> {
     let taken = |name: &str| share.checks.contains_key(name) || names.iter().any(|n| n == name);
     std::iter::once(FAILING_TESTS.to_owned())
         .chain((2..).map(|n| format!("{FAILING_TESTS}-{n}")))
-        .find(|name| !taken(name))
-        .expect("the folder has finitely many checks")
+        .filter(|name| !taken(name))
+        .take(count)
+        .collect()
 }
 
 /// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
@@ -1306,7 +1313,7 @@ fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
 
 /// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
 /// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
-/// (its check of them, `failing` ([`failing_tests_name`]), passed), a check whose `cargo test`
+/// (all batches of `failing` passed), a check whose `cargo test`
 /// output names every failure it reports (see [`cargo_test_failures`]) doesn't stop the round
 /// when none of those tests is
 /// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
@@ -1316,17 +1323,21 @@ async fn passed_in_ci(
     wt: &Worktree,
     head: &str,
     log: &str,
-    failing: &str,
+    failing: &[String],
     results: &[CheckResult],
 ) -> Vec<(String, Vec<String>)> {
-    let failing_passed = results.iter().any(|r| r.name == failing && r.passed);
-    if !failing_passed || !ci_ran_every_test(log) {
+    if failing.is_empty()
+        || !failing
+            .iter()
+            .all(|name| results.iter().any(|r| r.name == *name && r.passed))
+        || !ci_ran_every_test(log)
+    {
         return Vec::new();
     }
     let ci_failing = failing_tests(log).cargo;
     let mut waived = Vec::new();
     for result in results.iter().filter(|r| !r.passed) {
-        if result.name == failing || result.stop_reason().is_some() {
+        if failing.contains(&result.name) || result.stop_reason().is_some() {
             return Vec::new();
         }
         let Some(tests) = cargo_test_failures(&result.output) else {
@@ -1353,8 +1364,21 @@ fn failing_tests_check(log: &str, share: &Share, narrows: bool) -> Option<String
     if !narrows {
         return None;
     }
+    let commands = failing_tests_batches(log, share, 0);
+    (!commands.is_empty()).then(|| commands.join(" && "))
+}
+
+/// After a timeout give each smaller batch its own check deadline, not one deadline
+/// for a shell command chaining them all together.
+fn failing_tests_batches(log: &str, share: &Share, splits: usize) -> Vec<String> {
     let failing = failing_tests(log);
     let mut commands = Vec::new();
+    let mut add = |command: &str, tests: &[String]| {
+        let size = (0..splits).fold(tests.len(), |n, _| n.div_ceil(2));
+        for batch in tests.chunks(size.max(1)) {
+            commands.push(format!("{command} {}", batch.join(" ")));
+        }
+    };
     let cargo_test = share
         .checks
         .values()
@@ -1366,12 +1390,10 @@ fn failing_tests_check(log: &str, share: &Share, narrows: bool) -> Option<String
         if !command.split_whitespace().any(|word| word == "--") {
             command += " --";
         }
-        commands.push(format!("{command} {}", failing.cargo.join(" ")));
+        add(&command, &failing.cargo);
     }
-    if !failing.node.is_empty() {
-        commands.push(format!("node --test {}", failing.node.join(" ")));
-    }
-    (!commands.is_empty()).then(|| commands.join(" && "))
+    add("node --test", &failing.node);
+    commands
 }
 
 /// Splits a step's checks into those it leaves to the pull request's CI and those it runs.
@@ -1655,6 +1677,7 @@ impl Inner {
         reruns: &[(String, CiRerun)],
         round: &str,
         has_round: bool,
+        fixes_left: usize,
         merger: Option<&str>,
         retry: &mut RetryRound,
         flakes: &mut FlakeReruns,
@@ -1679,6 +1702,7 @@ impl Inner {
             .iter()
             .filter_map(|name| Some((name.clone(), rerun_of(name)?.tried(name))))
             .collect();
+        retry.check_timeout = false;
         let mut waiting_on_comment = false;
         let leftovers = statuses.leftovers;
         let result = async {
@@ -2234,7 +2258,7 @@ impl Inner {
                 let late = Box::pin(self.merge_base_before_push(
                     id,
                     task_id,
-                    Push::Strict(opened, original),
+                    Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout),
                     kept.access,
                     checks,
                     &mut wt,
@@ -2349,6 +2373,10 @@ impl Inner {
         }
         retry.done = true;
         flakes.settle(queued);
+        let next_fix = fixes_left > 1
+            && retry.check_timeout
+            && retry.stops_exhausted()
+            && !retry.main.waiting();
         let kept = retry.kept.take();
         // A fix whose last try GitHub's connection stopped says so on the step's card.
         let gave_up = result
@@ -2357,7 +2385,9 @@ impl Inner {
             .and_then(Stop::of)
             .and_then(Stop::gave_up);
         let named = conflicts_named(&fixing);
-        let mut needs_person = if waiting_on_comment {
+        let mut needs_person = if next_fix {
+            format!("Trying the next CI fix for {named}")
+        } else if waiting_on_comment {
             "CI needs a person: a comment asks to wait for main".to_owned()
         } else {
             format!("CI needs a person: {named}")
@@ -2380,18 +2410,24 @@ impl Inner {
                 }
                 // Keep the baseline note in the round report, not the commit status.
                 let description = summary.lines().next().unwrap_or(&summary);
-                statuses
-                    .set(&tip.commit, CommitStatus::Failure, description)
-                    .await;
+                if !next_fix {
+                    statuses
+                        .set(&tip.commit, CommitStatus::Failure, description)
+                        .await;
+                }
                 (None, summary, None)
             }
         };
-        retry.needs_person = head.is_none();
-        let marker = reviews::ci_marker(&tip.commit);
+        retry.needs_person = head.is_none() && !next_fix;
+        let extra = retry.requested && fixes_left == 0;
+        let mut marker = reviews::ci_marker(&tip.commit, retry.ci_repeat, extra);
+        if next_fix {
+            marker = format!("{}\n{marker}", reviews::ci_next_marker(retry));
+        }
         let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
         let summary = format!("{summary}{}\n\n{basis}", retry.comments.followed());
         let body = format!("{summary}\n\n{marker}");
-        let comment = if retry.stops_exhausted() || retry.main.waiting() {
+        let comment = if retry.ci_stopped(fixes_left) || retry.main.waiting() {
             &summary
         } else {
             &body
@@ -2413,6 +2449,7 @@ impl Inner {
                 pushed_wait(commit, &format!("Fix CI: {named}")),
                 Waiting::Github,
             ),
+            None if next_fix => (needs_person, Waiting::Retry),
             None => {
                 let mut note = needs_person;
                 if let Some(gave_up) = &gave_up {
@@ -2427,7 +2464,11 @@ impl Inner {
             crate::retro::PullRound::ci(fixing.clone(), head.is_some())
         };
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round, fact);
-        CiRound::Fixed(head, fixing)
+        if next_fix {
+            CiRound::NextFix
+        } else {
+            CiRound::Fixed(head, fixing)
+        }
     }
 
     pub(super) async fn record_pull_update(
@@ -2709,7 +2750,7 @@ impl Inner {
                             &fetched,
                             retry,
                             pulls.maintenance_check_timeout(),
-                            false,
+                            MergeTimeout::Stop,
                         ))
                         .await?,
                     )
@@ -3133,7 +3174,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// this worker: one that fails there too is this worker's failure, not the merge's, which
     /// the round reports and leaves to the pull request's CI. Returns the merge's failures for
     /// a fix commit, as a resolution whose checks failed does, and what the round says of its
-    /// checks. With `timeouts_to_ci`, opening and review pushes leave a check changed that
+    /// checks. With `LeaveToCi`, opening and review pushes leave a check changed that
     /// times out to the pull request's CI, as a review round's own checks do (#3365, #3833).
     #[allow(clippy::too_many_arguments)]
     async fn check_clean_merge(
@@ -3147,8 +3188,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         base: &str,
         retry: &mut RetryRound,
         timeout: Duration,
-        timeouts_to_ci: bool,
+        on_timeout: MergeTimeout,
     ) -> Result<CleanMergeChecks> {
+        let timeouts_to_ci = matches!(on_timeout, MergeTimeout::LeaveToCi);
         let pull_request_ci = ci_runs_tests(share, &wt.path, &signed.left_to_ci);
         let (run, mut left) = update_round_checks(signed, share, access, pull_request_ci);
         let checks: Vec<(&String, Option<&String>)> = run
@@ -3170,7 +3212,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             });
         }
         let ctx = TaskContext::new(access, &wt.path);
-        let loaded = timeouts_to_ci.then(|| self.machine_busy()).flatten();
+        let watch_load = !matches!(on_timeout, MergeTimeout::Stop);
+        let loaded = watch_load.then(|| self.machine_busy()).flatten();
         let (results, notes) = self
             .run_task_checks(
                 id,
@@ -3202,10 +3245,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 .iter()
                 .any(|r| r.blocks(true) && r.stop_reason().is_none())
         {
-            let load = timeouts_to_ci
+            let load = watch_load
                 .then(|| self.check_load(stopped, loaded))
                 .flatten();
-            return Err(self.check_stop(None, wt, why, load, retry).await);
+            return Err(self.check_stop(None, wt, (stopped, why), load, retry).await);
         }
         let timed_out: Vec<_> = results
             .iter()
@@ -3318,12 +3361,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let Some(base) = base else {
             return Ok(LateMerge::default());
         };
-        let (opened, loaded) = match push {
-            Push::Opening(load) => (None, Some(load)),
-            Push::Review(pr, original, load) => (Some((pr, original)), Some(load)),
-            Push::Strict(pr, original) => (Some((pr, original)), None),
+        let on_timeout = match &push {
+            Push::Opening(..) | Push::Review(..) => MergeTimeout::LeaveToCi,
+            Push::Ci(..) => MergeTimeout::WaitForLoad,
+            Push::Strict(..) => MergeTimeout::Stop,
         };
-        let timeouts_to_ci = loaded.is_some();
+        let (opened, loaded, ci_timeout) = match push {
+            Push::Opening(load) => (None, Some(load), None),
+            Push::Review(pr, original, load) => (Some((pr, original)), Some(load), None),
+            Push::Ci(pr, original, load, timed_out) => {
+                (Some((pr, original)), Some(load), Some(timed_out))
+            }
+            Push::Strict(pr, original) => (Some((pr, original)), None, None),
+        };
         let left_out = |why: String| LateMerge {
             commit: None,
             note: Some(why),
@@ -3446,7 +3496,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         on,
                         files,
                         timeout,
-                        timeouts_to_ci,
+                        on_timeout,
                     )
                 })
                 .await;
@@ -3469,12 +3519,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             &fetched,
             &mut scratch,
             timeout,
-            timeouts_to_ci,
+            on_timeout,
         ))
         .await;
         drop(slot);
         if let Some(load) = loaded {
             *load = scratch.loaded;
+        }
+        if let Some(timed_out) = ci_timeout {
+            *timed_out = scratch.check_timeout;
         }
         let checked = checked?;
         if opened.is_none()
@@ -3529,7 +3582,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// leaves the base out, and says why, when the model can't resolve them or may not change
     /// their files, or when the checks fail or change files, or the resolution changes other
     /// files: the step's conflict round merges it next. The worktree is at `on` then. With
-    /// `timeouts_to_ci`, a settled merge's checks leave a check changed that times out to the
+    /// `LeaveToCi`, a settled merge's checks leave a check changed that times out to the
     /// pull request's CI, as [`Self::merge_base_before_push`]'s do.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_base_before_push(
@@ -3545,7 +3598,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         on: &str,
         files: &[String],
         timeout: Duration,
-        timeouts_to_ci: bool,
+        on_timeout: MergeTimeout,
     ) -> Result<LateMerge> {
         let short: String = fetched.chars().take(7).collect();
         let named = conflicts_named(files);
@@ -3596,16 +3649,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let retry = &mut scratch;
                 let checked = on_heap(move || {
                     self.check_clean_merge(
-                        id,
-                        task_id,
-                        access,
-                        share,
-                        held,
-                        signed,
-                        fetched,
-                        retry,
-                        timeout,
-                        timeouts_to_ci,
+                        id, task_id, access, share, held, signed, fetched, retry, timeout,
+                        on_timeout,
                     )
                 })
                 .await?;
@@ -3855,10 +3900,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         &self,
         here: Option<&PullAsks>,
         wt: &Worktree,
-        why: String,
+        (stopped, why): (&CheckResult, String),
         loaded: Option<String>,
         retry: &mut RetryRound,
     ) -> anyhow::Error {
+        retry.check_timeout = stopped.timed_out();
         if let Some(load) = loaded {
             let next = if let Some(here) = here {
                 if left_count(wt, true).await == Some(0) {
@@ -4095,17 +4141,22 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
         }
         // A CI fix runs the tests CI's logs name first, before any check that runs them too.
-        let failing_command = match work {
-            PullTask::Ci(..) if access >= Access::Full && claims_fix.is_none() => {
-                failing_tests_check(
-                    &fix_logs,
-                    share,
-                    !left_to_ci.is_empty() || !broad.is_empty(),
-                )
+        let failing_commands = if matches!(work, PullTask::Ci(..))
+            && access >= Access::Full
+            && claims_fix.is_none()
+            && (!left_to_ci.is_empty() || !broad.is_empty())
+        {
+            if retry.failing_splits == 0 {
+                failing_tests_check(&fix_logs, share, true)
+                    .into_iter()
+                    .collect()
+            } else {
+                failing_tests_batches(&fix_logs, share, retry.failing_splits)
             }
-            _ => None,
+        } else {
+            Vec::new()
         };
-        let failing_name = failing_tests_name(share, &names);
+        let failing_names = failing_tests_names(share, &names, failing_commands.len());
         let mut checks = names
             .iter()
             .map(|name| {
@@ -4124,8 +4175,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        if let Some(command) = &failing_command {
-            checks.insert(0, (&failing_name, Some(command)));
+        for (name, command) in failing_names.iter().zip(&failing_commands).rev() {
+            checks.insert(0, (name, Some(command)));
         }
         let chosen_commands;
         if let PullTask::Ci(failures, ..) = work {
@@ -4139,7 +4190,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         || access >= Access::Full && self.controls.ci_rust_allowed(),
                         check_timeout,
                         |name, log| {
-                            name == failing_name && !failing_tests(&log.text).cargo.is_empty()
+                            failing_names.iter().any(|n| n == name)
+                                && !failing_tests(&log.text).cargo.is_empty()
                         },
                     )
                 })
@@ -4170,7 +4222,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // plainly fail because of the pull request's change.
         let caused = match work {
             PullTask::Ci(_, Some(why), _) => {
-                let mut names = vec![failing_name.clone()];
+                let mut names = failing_names.clone();
                 names.extend(broad.iter().map(|name| (*name).to_owned()));
                 Some((names, why.to_owned()))
             }
@@ -4744,7 +4796,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     // other checks do below (#3365).
                     let here = here.as_deref();
                     let load = here.and_then(|_| self.check_load(stopped, loaded.clone()));
-                    return Err(self.check_stop(here, wt, why, load, retry).await);
+                    return Err(self.check_stop(here, wt, (stopped, why), load, retry).await);
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
                 let compares = is_ci || matches!(work, PullTask::Reviews(..)) || update.is_some();
@@ -4766,12 +4818,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let timeouts_to_ci = matches!(work, PullTask::Reviews(..)) && tests_in_ci;
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
-                let failing_first = usize::from(
-                    failing_command.is_some()
-                        && checks
-                            .first()
-                            .is_some_and(|(name, _)| **name == failing_name),
-                );
+                let failing_first = checks
+                    .iter()
+                    .take_while(|(name, _)| failing_names.contains(name))
+                    .count();
                 let (first, rest) = checks.split_at(failing_first);
                 let checked_in: &Path = &ctx.workspace;
                 let baseline = compares.then(|| CheckBaseline {
@@ -4858,13 +4908,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     }
                     let here = here.as_deref();
                     let load = here.and_then(|_| self.check_load(stopped, loaded.clone()));
-                    return Err(self.check_stop(here, wt, why, load, retry).await);
+                    if load.is_none()
+                        && stopped.timed_out()
+                        && failing_names.contains(&stopped.name)
+                    {
+                        retry.split_failing(&failing_names);
+                    }
+                    return Err(self.check_stop(here, wt, (stopped, why), load, retry).await);
                 }
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
                 let waived = match work {
                     PullTask::Ci(_, _, head) => {
-                        passed_in_ci(wt, head, &ci_logs, &failing_name, &results).await
+                        passed_in_ci(wt, head, &ci_logs, &failing_names, &results).await
                     }
                     _ => Vec::new(),
                 };
@@ -5207,6 +5263,15 @@ mod tests {
             ))
         );
         assert_eq!(failing_tests_check(log, &plain, false), None);
+        assert_eq!(
+            failing_tests_batches(log, &share, 1),
+            [
+                "cargo test --locked -- shares::tests::keeps_ci_checks plan::tests::parses",
+                "cargo test --locked -- the_tasks_checks_setting_persists",
+                "node --test tests/plan_text.test.cjs",
+                "node --test tests/menu.test.cjs",
+            ]
+        );
         assert_eq!(
             failing_tests_check("error: could not compile", &share, true),
             None
@@ -7548,7 +7613,7 @@ mod tests {
     /// Issue #3365: a review round's merge of its base right before its push leaves a check
     /// changed that times out on this worker to the pull request's CI that runs the folder's
     /// tests, as the round's own checks do, and says so; the merge of a CI fix or an update
-    /// round (`timeouts_to_ci` false) stops its try on it, as before.
+    /// round stops its try on it, as before.
     #[tokio::test]
     async fn a_review_rounds_merge_before_its_push_leaves_a_changed_timeout_to_ci() {
         let repo = crate::worktree::tests::repo().await;
@@ -7608,7 +7673,7 @@ mod tests {
                 &head,
                 &mut retry,
                 short,
-                true,
+                MergeTimeout::LeaveToCi,
             )
             .await
             .unwrap();
@@ -7630,11 +7695,12 @@ mod tests {
                 &head,
                 &mut retry,
                 short,
-                false,
+                MergeTimeout::WaitForLoad,
             )
             .await
             .map(|checked| checked.ran)
             .unwrap_err();
+        assert!(retry.check_timeout);
         let why = stopped
             .downcast_ref::<MachineStop>()
             .map(|stop| stop.0.clone())
@@ -8255,6 +8321,7 @@ mod tests {
             &["CI / fmt-clippy".to_owned()],
             &fx.share,
             &fx.signed,
+            false,
         );
         let prompt = fx.model.seen.lock().unwrap()[0].0.clone();
         assert!(prompt.contains("error: new lint"), "{prompt}");

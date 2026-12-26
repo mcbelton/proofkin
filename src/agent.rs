@@ -1205,8 +1205,12 @@ struct ServedTasks {
 struct PullAsks {
     /// Merge the base branch in, though GitHub reports no conflict.
     update: AtomicBool,
-    /// Start CI again now with an empty commit, as its CI didn't start (#1367).
-    run_ci: AtomicBool,
+    /// Retry or Run CI again, with the offer the boss accepted (#4022).
+    action: Mutex<Option<(crate::pulls::reviews::Ask, Option<u64>)>>,
+    /// The offer of the last ask the step took up, and of the last one it acted on or said it
+    /// can't: each progress it reports says the latter.
+    taken: AtomicU64,
+    answered: AtomicU64,
     /// Run a review round now on every open thread, the declined ones included (#1388).
     /// `Some` holds that round's grants (empty for an ordinary ask).
     address_reviews: Mutex<Option<Vec<String>>>,
@@ -1217,14 +1221,15 @@ struct PullAsks {
     grants_restored: AtomicBool,
     /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
     ci: Mutex<Option<crate::protocol::Ci>>,
+    /// Includes waiting for the slot for this CI fix.
+    fixing_ci: AtomicBool,
     /// Its pull request's head as of its last poll: each progress it reports says so, for the
     /// boss that relays its events (#2803).
     head: Mutex<Option<Box<str>>>,
     /// The rustc release its CI last reported, in a CI fix or on a head with none left: each
     /// progress it reports says so, for the boss's CI history (#3935).
     ci_rustc: Mutex<Option<Box<str>>>,
-    /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
-    /// the retry signal is.
+    /// Wakes the step's poll for an update or an ask to address reviews.
     wake: Notify,
     /// The review or CI-fix round it runs now, which hands on its work if its requester stops
     /// the step to move it meanwhile (#1600).
@@ -1258,6 +1263,25 @@ struct PullAsks {
 }
 
 impl PullAsks {
+    /// Takes in Retry or Run CI again for the step's next look. False when the step already
+    /// has this ask and hasn't answered it: the boss repeats it until it does.
+    fn ask(&self, ask: crate::pulls::reviews::Ask, offer: Option<u64>) -> bool {
+        let has = offer.is_some_and(|offer| {
+            offer == self.taken.load(Ordering::SeqCst)
+                && offer != self.answered.load(Ordering::SeqCst)
+        });
+        if !has {
+            *self.action.lock().unwrap() = Some((ask, offer));
+        }
+        !has
+    }
+
+    /// The step acted on the ask it took up last, or says why it can't.
+    fn answer(&self) {
+        let taken = self.taken.load(Ordering::SeqCst);
+        self.answered.store(taken, Ordering::SeqCst);
+    }
+
     /// Adds what `earlier` says of the grants of the rounds before this step, once.
     fn restore_grants(&self, earlier: impl FnOnce() -> Vec<String>) {
         if self.grants_restored.swap(true, Ordering::SeqCst) {

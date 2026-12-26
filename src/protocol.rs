@@ -343,9 +343,11 @@ pub enum Message {
         #[serde(default)]
         rank: Rank,
     },
-    /// Ask this pull request step to try its conflict update again.
+    /// Ask for the action its card offered. Older peers send no offer number.
     PullRetry {
         task_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<u64>,
     },
     /// Pause this pull request step (no review, conflict or CI round, no merge) or resume
     /// it (#1035). Older peers ignore it.
@@ -362,6 +364,8 @@ pub enum Message {
     /// with an empty commit of the head's tree (#1367). Older peers ignore it.
     PullRunCi {
         task_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<u64>,
     },
     /// Ask this pull request step to run a review round now on every open review thread its
     /// rounds act on, the ones it declined included (#1388). Older peers ignore it.
@@ -1869,6 +1873,17 @@ pub struct Progress {
     /// The pull request step needs a person after an unsuccessful maintenance round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
+    /// What a live Retry would do, or why it can't run. A failed job can need a
+    /// person even while the overall CI rollup still says pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_state: Option<PullRetryState>,
+    /// Identifies the actions on this card, so a delayed CI Retry can't start a review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_offer: Option<u64>,
+    /// Last offer the worker answered, including one it couldn't act on; 0 before the first.
+    /// A pull request step always sends it, except from workers older than #4022.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_answer: Option<u64>,
     /// The pull request step's CI didn't start on its head: its owner may ask it to start
     /// it again now (#1367).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2166,6 +2181,25 @@ impl<'de> Deserialize<'de> for Waiting {
             _ => Waiting::Other,
         })
     }
+}
+
+/// Maintenance state the boss can't infer from the CI rollup alone (#4022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRetryState {
+    Fix,
+    Used,
+    Running,
+    Automatic,
+    /// A review round or conflict update tries again by itself at a set time.
+    Scheduled,
+    Disabled,
+    Paused,
+    Conflict,
+    Cancelled,
+    RecheckStatus,
+    #[serde(other)]
+    Other,
 }
 
 /// How CI stands on a pull request's head (see [`Progress::ci`]).

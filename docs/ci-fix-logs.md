@@ -118,8 +118,8 @@ So once the round has its slot, it reads the pull request's head and its checks 
 A round that doesn't run uses none of the pull request's rounds: the next CI fix is still
 `CI fix (review rounds 0 of 3, CI fixes 1 of 2)` in these examples. A CI fix a person's
 **Try another round** started stays requested on its head when it doesn't run: it runs
-once a check fails on that head again, and it is still the one fix the button starts
-on that head once both budgets are used up. What the round's model
+once a check fails on that head again. It uses a remaining CI fix or, once both CI
+fixes are spent, that head's one extra retry. What the round's model
 reads of CI, such as which tests failed, or whether CI reached the tests at all, comes from the
 latest attempt's log, never from an earlier attempt's.
 
