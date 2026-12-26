@@ -1869,7 +1869,8 @@ pub(crate) async fn write(
     };
     if let Some(change) = &request.change {
         let (previous, _) = Plan::parse_lines(&redacted(&change.plan));
-        let compare = |revised: &Plan| dropped_parts(&previous, revised, &change.note);
+        let asked = kept_parts::asked_for(&change.note, &request.answers);
+        let compare = |revised: &Plan| dropped_parts(&previous, revised, &asked);
         warning.extend(match &parsed {
             Ok(revised) => compare(revised),
             Err(_) => compare(&Plan::parse_lines(&plan).0),
@@ -4938,6 +4939,7 @@ mod tests {
             previous: BEFORE_NOTE.into(),
             drafted: SHORTER.into(),
             note: "Mention CSV in the fix".into(),
+            answers: Vec::new(),
         };
         let left = |text: &str| -> Vec<String> {
             let problems = still_dropped(&revision, text);
@@ -5016,6 +5018,68 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|p| p.message.contains("step docs")));
         assert!(warnings.iter().any(|p| p.message.contains("attempts=1")));
+    }
+
+    /// The draft and each check of it in the editor take the owner's answers as asked for, alone
+    /// or beside a note, and still warn of every other loss.
+    #[tokio::test]
+    async fn a_redraft_exempts_what_the_owners_answers_ask_to_drop_and_warns_of_the_rest() {
+        let which = "What should change in the docs?";
+        let drop = "The fix covers it. Should I drop step docs?";
+        let all = [
+            "step docs",
+            "claim C-2",
+            "`wait: plan 42`",
+            "attempts=1",
+            "timeout=45m",
+        ];
+        for (note, question, answer, asked) in [
+            ("", which, "Drop step docs", &["step docs"][..]),
+            ("Mention CSV", which, "Drop step docs", &["step docs"]),
+            (
+                "Mention CSV. Drop claim C-2",
+                which,
+                "Drop step docs and `wait: plan 42`. Set fix attempts=1, lower ok's timeout to 45m.",
+                &all,
+            ),
+            ("Drop claim C-2", which, "step docs", &["claim C-2"]),
+            ("", drop, "Yes.", &["step docs"]),
+            ("", drop, "No, keep it", &[]),
+            ("", "Drop step docs or claim C-2?", "Yes", &[]),
+            ("", "Should I keep step docs?", "Yes", &[]),
+            ("Mention CSV", drop, " ", &[]),
+        ] {
+            let case = format!("{note:?}, {question:?}: {answer:?}");
+            let answers = serde_json::json!([{ "question": question, "answer": answer }]);
+            let (drafted, _) = redrafted(
+                serde_json::json!({ "plan": BEFORE_NOTE, "note": note, "answers": answers }),
+                SHORTER,
+            )
+            .await;
+            let warned: Vec<_> = (drafted.problems.iter())
+                .filter(|p| p.code == Some("dropped_part"))
+                .map(|p| p.message.clone())
+                .collect();
+            let left: Vec<_> = all.iter().filter(|part| !asked.contains(part)).collect();
+            assert_eq!(warned.len(), left.len(), "{case}: {warned:?}");
+            for part in left {
+                assert!(warned.iter().any(|m| m.contains(part)), "{case}: {part}");
+            }
+
+            let revision: Revision = serde_json::from_value(serde_json::json!({
+                "previous": BEFORE_NOTE,
+                "drafted": drafted.plan,
+                "note": note,
+                "answers": answers,
+            }))
+            .unwrap();
+            let edited = drafted.plan.replace("the CSV parser", "how CSV is read");
+            let rechecked: Vec<_> = still_dropped(&revision, &edited)
+                .into_iter()
+                .map(|p| p.message)
+                .collect();
+            assert_eq!(rechecked, warned, "{case}");
+        }
     }
 
     #[tokio::test]

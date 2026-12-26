@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 
+use super::questions::{self, Answer};
 use crate::plan::{Plan, Problem, parse_timeout, timeout_text};
 
 /// Only exempt explicit requests. Mentioning a step while changing its wording, or asking
@@ -136,6 +137,50 @@ impl Requested {
     }
 }
 
+/// What the owner asked a redraft to change: their `note`, then each of their `answers`, on
+/// lines of their own so that no list runs from one into the next. A plain yes asks for what its
+/// question says; any other answer speaks for itself, so "No" to "Drop step docs?" asks nothing.
+pub(super) fn asked_for(note: &str, answers: &[Answer]) -> String {
+    let mut asked = note.to_owned();
+    for one in answers {
+        let said = one.answer.trim().trim_end_matches(['.', '!']);
+        let agreed = ["yes", "yes please", "yes, please"]
+            .iter()
+            .any(|yes| said.eq_ignore_ascii_case(yes));
+        let request = if agreed {
+            proposed(&one.question)
+        } else {
+            Some(one.answer.as_str())
+        };
+        if let Some(request) = request {
+            asked.push('\n');
+            asked.push_str(request);
+        }
+    }
+    asked
+}
+
+/// The change `question` proposes, without its "Should I": none for one that asks several things
+/// or offers a choice, which a yes doesn't settle.
+fn proposed(question: &str) -> Option<&str> {
+    let question = question.trim().strip_suffix('?')?;
+    if question.contains('?') || question.split_whitespace().any(|word| word == "or") {
+        return None;
+    }
+    let question = question.rsplit(". ").next()?;
+    let asking = [
+        "Should I ",
+        "Should we ",
+        "Should the plan ",
+        "Shall I ",
+        "Can I ",
+        "May I ",
+        "Do you want me to ",
+    ];
+    let change = asking.iter().find_map(|words| question.strip_prefix(words));
+    Some(change.unwrap_or(question))
+}
+
 fn warning(message: String) -> Problem {
     Problem {
         step: None,
@@ -156,8 +201,9 @@ struct Loss {
     message: String,
 }
 
-/// Compare parsed options, not words in the task text. A note can ask for any of these
-/// changes, so report them to the owner without sending the plan back to the model.
+/// Compare parsed options, not words in the task text. A note (with the owner's answers, see
+/// [`asked_for`]) can ask for any of these changes, so report them to the owner without sending
+/// the plan back to the model.
 pub(crate) fn dropped_parts(previous: &Plan, revised: &Plan, note: &str) -> Vec<Problem> {
     losses(previous, revised, note)
         .into_iter()
@@ -174,6 +220,9 @@ pub(crate) struct Revision {
     pub(crate) drafted: String,
     #[serde(default)]
     pub(crate) note: String,
+    /// The owner's answers to the questions of that plan's draft, which went with the note.
+    #[serde(default)]
+    pub(crate) answers: Vec<Answer>,
 }
 
 /// The redraft's losses that `text`, the redraft as the owner edited it, still has. What the
@@ -181,8 +230,9 @@ pub(crate) struct Revision {
 pub(crate) fn still_dropped(revision: &Revision, text: &str) -> Vec<Problem> {
     let parsed = |text: &str| Plan::parse_lines(text).0;
     let previous = parsed(&super::redacted(&revision.previous));
-    let drafted = losses(&previous, &parsed(&revision.drafted), &revision.note);
-    losses(&previous, &parsed(text), &revision.note)
+    let asked = asked_for(&revision.note, &questions::answered(&revision.answers));
+    let drafted = losses(&previous, &parsed(&revision.drafted), &asked);
+    losses(&previous, &parsed(text), &asked)
         .into_iter()
         .filter(|loss| drafted.iter().any(|first| first.part == loss.part))
         .map(|loss| warning(loss.message))

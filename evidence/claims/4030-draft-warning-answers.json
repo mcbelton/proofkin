@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-WARNING-ANSWERS-4030",
+      "area": "plans",
+      "claim": "A redraft's warnings for dropped parts and lowered limits exempt what the owner's answers ask for, alone or beside a note, and still name every other loss. A plain yes asks for the one change its question proposes; a no, an unanswered question or a choice between changes asks for none. The plan editor sends the answers with the revision, so each check of the edited draft exempts the same changes.",
+      "tests": [
+        "lib::plan_draft::a_redraft_exempts_what_the_owners_answers_ask_to_drop_and_warns_of_the_rest",
+        "ui::plan_draft_sends_every_answer_of_the_session_and_forgets_them_when_the_editor_closes"
+      ]
+    }
+  ]
+}

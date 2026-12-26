@@ -1415,7 +1415,7 @@ function planDraftFlag(drafted, body) {
   planDraftFlag.kept = {
     problems: problems.filter((p) => p.code === "dropped_decision"),
     revision: body.plan && problems.some((p) => p.code === "dropped_part")
-      ? { previous: body.plan, drafted: drafted.plan, note: body.note ?? "" } : null,
+      ? { previous: body.plan, drafted: drafted.plan, note: body.note ?? "", answers: body.answers ?? [] } : null,
   };
 }
 

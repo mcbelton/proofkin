@@ -2337,7 +2337,9 @@ count: it is on each attempt, not the whole step.
 
 To ask for one of these changes, name it directly, for example: “Drop step docs,
 claim C-2 and `wait: plan 42`. Set fix attempts=2. Lower review's timeout to 45m.”
-Those changes alone add no warning. Parts you say to keep still warn if they are
+Those changes alone add no warning. Your answers to the model's questions count as your
+note does, and a plain “Yes” asks for the one change its question proposes, as in “Should
+I drop step docs?” Parts you say to keep still warn if they are
 missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
 `dropped_part` warning stays until you restore that step, claim, `wait:` line or limit.
