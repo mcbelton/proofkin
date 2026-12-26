@@ -31,17 +31,24 @@ const peers = [
   peer("w3", "docs", {}, [{ id: "elsewhere", efforts: ["high"] }]),
   // An older peer: it lists no models.
   { name: "old", capabilities: ["copilot"], shares: [{ name: "app" }] },
+  // One runs big at low only; the other allows every level, but not big.
+  peer("x1", "app", { efforts: ["low"] }, [light, big]),
+  peer("x2", "app", { allowed: ["light"] }, [{ ...light, efforts: ["low", "medium", "high"] }, big]),
 ];
-const squads = [{ name: "devs", members: ["w1", "w2", "w3"].map((name) => ({ name, online: true })) }];
+const squad = (name, ...members) => ({ name, members: members.map((m) => ({ name: m, online: true })) });
+const squads = [squad("devs", "w1", "w2", "w3"), squad("mix", "x1", "x2")];
 
 const requests = [];
 let answer;
+// Plays the reads of the places, when set: from the query, their answer or a promise of it.
+let placements = null;
 const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element, signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
-    requests.push({ path: p, body: options.body });
-    const { status = 200, body } = answer;
+    requests.push({ path: p, body: options.body, signal: options.signal });
+    const query = p.split("/resume-preview/placements")[1];
+    const { status = 200, body } = query === undefined ? answer : await placements(query);
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   toast: () => {}, openRun: () => {}, state: { tasks: [], runs: [], peers, squads },
@@ -63,6 +70,7 @@ const failed = (step, more = {}) => ({
 });
 async function open(...steps) {
   answer = { body: {
+    placements_pending: placements ? true : undefined,
     steps: [{ step: "impl", status: "done", after: [] }, ...steps.map((f) => ({ step: f.step, status: "failed", after: ["impl"] }))],
     reused: ["impl"], runs: steps.map((f) => f.step), failed: steps,
   } };
@@ -172,6 +180,93 @@ async function cases() {
   assert.equal(part("effort", "ship"), null);
   await pick(part("model", "other"), "big");
   assert.deepEqual(await resume(), { other: { how: "again", model: "big" } });
+
+  // A squad's levels are those its members that take the model run it at, not those of others.
+  await open(failed("join", { on: "#mix:app", effort: null }));
+  assert.ok(texts(part("effort")).includes("high"));
+  await pick(part("model"), "big");
+  assert.ok(!texts(part("effort")).some((t) => /^(medium|high)/.test(t)), texts(part("effort")).join());
+
+  await placeCases();
+}
+
+// The places of a chosen model or effort (#3830): asked for that step alone, and shown instead.
+async function placeCases() {
+  const settle = () => new Promise((done) => { setImmediate(done); });
+  const asked = () => requests.map((r) => r.path.split("/resume-preview/placements")[1]).filter((q) => q !== undefined);
+  const row = (...places) => ({ body: { failed: [{ step: "join", places }] } });
+  const places = () => part("on").querySelectorAll("option").map((o) => o.getAttribute("value"));
+  const note = () => part("placing").textContent;
+  const all = ["@w2:app", "@old:app", "#devs:app"];
+  const step = () => failed("join", { places: undefined });
+  const start = async (answers) => {
+    requests.length = 0;
+    placements = (query) => answers[query];
+    await open(step());
+    await settle();
+  };
+
+  // A place that takes the model stays chosen; one that doesn't is no longer offered.
+  await start({
+    "": row(...all), "?step=join&model=big": row("@old:app", "#devs:app"), "?step=join&model=big&effort=high": row("#devs:app"),
+  });
+  assert.deepEqual(places(), ["", ...all]);
+  assert.equal(note(), "");
+  await pick(part("on"), "#devs:app");
+  assert.deepEqual(asked(), [""], "a place alone changes no other place");
+  await pick(part("model"), "big");
+  await settle();
+  assert.deepEqual(places(), ["", "@old:app", "#devs:app"]);
+  assert.equal(part("on").value, "#devs:app");
+  await pick(part("effort"), "high");
+  await settle();
+  assert.deepEqual(places(), ["", "#devs:app"]);
+  assert.deepEqual(asked(), ["", "?step=join&model=big", "?step=join&model=big&effort=high"]);
+  assert.match(note(), /^Finished checking/);
+  assert.deepEqual(await resume(), { join: { how: "again", on: "#devs:app", model: "big", effort: "high" } });
+
+  // One that can't take a typed model goes, with that model, which only it let be typed: the
+  // places are again those of the step as it ran, and the step still says why.
+  await start({ "": row(...all), "?step=join&model=o%2F9": row("#devs:app"), "?step=join": row(...all) });
+  await pick(part("on"), "@old:app");
+  await pick(part("model"), "*other*");
+  part("named-model").value = "o/9";
+  await fire(part("named-model"), "input");
+  assert.deepEqual(asked(), [""], "not while it's typed");
+  await fire(part("named-model"), "change");
+  await settle();
+  await settle();
+  assert.deepEqual(asked(), ["", "?step=join&model=o%2F9", "?step=join"]);
+  assert.equal(part("on").value, "");
+  assert.deepEqual(places(), ["", ...all]);
+  assert.match(note(), /^@old:app can't take step join/);
+  assert.deepEqual(await resume(), {});
+
+  // The latest choice's answer counts, whichever comes last, the first read's too.
+  const held = {};
+  requests.length = 0;
+  placements = (query) => new Promise((done) => { held[query] = done; });
+  await open(step());
+  await pick(part("model"), "big");
+  await settle();
+  await pick(part("effort"), "high");
+  await settle();
+  assert.ok(requests.find((r) => r.path.endsWith("model=big")).signal.aborted);
+  held["?step=join&model=big&effort=high"](row("#devs:app"));
+  await settle();
+  held["?step=join&model=big"](row("@w2:app"));
+  held[""](row(...all));
+  await settle();
+  assert.deepEqual(places(), ["", "#devs:app"]);
+  await resume();
+
+  // A failed check says so, and leaves the places and the choice as they were.
+  await start({ "": row(...all), "?step=join&model=big": { body: { refused: "no such step" } } });
+  await pick(part("model"), "big");
+  await settle();
+  assert.match(note(), /^Couldn't check where step join can run .*: no such step$/);
+  assert.deepEqual(places(), ["", ...all]);
+  assert.deepEqual(await resume(), { join: { how: "again", model: "big" } });
 }
 
 cases().then(() => {

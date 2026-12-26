@@ -1088,6 +1088,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Model** and a **Reasoning** list: what its peer allows, or its squad's members, where you
   have it run, with **Another model…** to type a name. Each starts with what the step ran
   with (*light (as it ran)*), which keeps it; choosing another place shows that place's lists.
+  For a squad, **Reasoning** has the levels of its members that take the chosen model.
+  Choosing a model or level checks the step's places again, and **Runs on** then lists those
+  that take it. A place chosen before that can't is dropped, and the dialog says so.
   **Resume run** checks the signed work and placement again, without relying on the
   preview, and starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, a record it would reuse doesn't check

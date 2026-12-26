@@ -875,16 +875,11 @@ pub(crate) fn prepare_preview(
     profile: &Profile,
     id: &str,
     boss_id: &str,
+    ask: &Ask,
     report: &Reverified,
 ) -> Result<Resumed> {
-    prepare_with(
-        &profile.runs_dir(),
-        id,
-        boss_id,
-        &Ask::default(),
-        Some(profile),
-        Some(report),
-    )
+    let runs_dir = profile.runs_dir();
+    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), Some(report))
 }
 
 fn prepare_with(
@@ -1883,10 +1878,12 @@ impl Resumed {
     }
 
     /// Check independent moves against the unchanged plan, not against one another.
-    /// Pull request takeovers have their own repository and signer checks.
+    /// Pull request takeovers have their own repository and signer checks. With `only`, just
+    /// that step's moves are checked.
     /// Once `abandoned`, it starts no other check, waits for those running and returns None.
     pub(crate) fn placements(
         &self,
+        only: Option<&str>,
         peers: &[PeerInfo],
         squads: &SquadStore,
         check: impl Fn(&Plan, Option<(&str, &str)>) -> Vec<Problem> + Sync,
@@ -1896,6 +1893,7 @@ impl Resumed {
             return None;
         }
         let mut rows = self.placement_rows(peers, squads);
+        rows.retain(|(step, _)| only.is_none_or(|id| step.id == id));
         // Bound the number of plan clones and workers even with many steps and folders.
         // Fill the existing slots so completion order never changes the menu order.
         let jobs: Vec<_> = rows
@@ -3376,7 +3374,7 @@ review after impl @w:app apply=impl check it";
             check(plan)
         };
         let placements = resumed
-            .placements(&peers, &squads, overlapping, || false)
+            .placements(None, &peers, &squads, overlapping, || false)
             .unwrap();
         assert_eq!(placements[0].0.id, "review");
         assert_eq!(json!(placements[0].1), preview["failed"][0]["places"]);
@@ -3396,7 +3394,7 @@ review after impl @w:app apply=impl check it";
             Vec::new()
         };
         let checked = || moves.load(std::sync::atomic::Ordering::SeqCst);
-        let abandoned = resumed.placements(&many, &squads, count, || checked() > 0);
+        let abandoned = resumed.placements(None, &many, &squads, count, || checked() > 0);
         assert!(abandoned.is_none(), "unchecked places aren't offered");
         assert!((1..=16).contains(&checked()), "{} moves checked", checked());
     }
@@ -3508,11 +3506,14 @@ review after impl @w:app apply=impl check it";
         let mut squads = SquadStore::default();
         squads.set("devs", vec!["w".into()]).unwrap();
         let mut plan = resumed.plan.clone();
+        let (peers, recipients) = ([takeover_peer("w", false)], Recipients::default());
+        let (kb, skills) = (profile.knowledge(), profile.skills());
         let escalated = resumed.escalations(&profile).unwrap().unwrap().apply(
             &mut plan,
-            &[takeover_peer("w", false)],
+            &peers,
             &squads,
-            &Recipients::default(),
+            &recipients,
+            |plan| plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients),
         );
         assert_eq!(
             escalated["join"].line("join"),

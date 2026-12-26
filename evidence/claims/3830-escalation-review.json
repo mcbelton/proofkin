@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-TIMEOUT-SETTINGS-3830",
+      "area": "plans",
+      "claim": "Issue #3830: a fan-in that timed out moves to the plan's code model unless the model and effort it ran at, its peer's defaults included, are the code model's already; the same model at another effort counts as a move, and the step's line names both efforts. Where the code model names no effort, the plan's `effort:` counts as its effort, and only a member that allows it takes the step.",
+      "tests": [
+        "lib::plan::escalation::a_late_fan_in_on_the_code_model_goes_on_only_at_another_effort_than_it_ran_at",
+        "lib::plan::escalation::a_late_fan_in_takes_the_plans_effort_when_the_code_model_names_none"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-TIMEOUT-MEMBERS-3830",
+      "area": "plans",
+      "claim": "Issue #3830: a fan-in that timed out moves only where its resume is then accepted: to a member that offers the MCP servers its agent needs, and not where the plan check refuses the move, as for Microsoft 365 content on a peer without the grant; it then stays on its light model and says why. It waits for a paused member when only that one offers the code model. The step that opens its pull request on the same peer moves with it.",
+      "tests": [
+        "lib::plan::escalation::a_late_fan_in_moves_only_to_a_member_with_its_agents_mcp_servers",
+        "lib::plan::escalation::a_late_fan_in_waits_for_a_paused_member_that_alone_offers_the_code_model",
+        "lib::plan::escalation::the_pull_request_step_of_a_late_fan_in_goes_where_the_fan_in_goes",
+        "lib::plan::escalation::a_late_fan_in_on_microsoft_365_content_stays_where_the_plan_check_refuses_its_move"
+      ]
+    },
+    {
+      "id": "RESUME-MODEL-PLACES-3830",
+      "area": "resume",
+      "claim": "Issue #3830: in the Resume… dialog, a squad's Reasoning list has only the levels at which a member that takes the chosen model can run it. Choosing a model or effort checks the step's places again on it, with GET /api/runs/{id}/resume-preview/placements?step=…&model=…&effort=…, and Runs on then lists those that take it. A place chosen before that can't is dropped and the dialog says so; only the latest choice's answer counts.",
+      "tests": [
+        "ui::resume_offers_a_failed_step_the_models_and_efforts_of_its_peer_or_squad",
+        "lib::ui::runs::timing::a_failed_steps_places_are_checked_with_the_model_and_effort_chosen_for_it"
+      ]
+    }
+  ]
+}

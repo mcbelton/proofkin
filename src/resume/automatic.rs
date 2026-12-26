@@ -15,8 +15,8 @@ use super::{
 };
 use crate::Agent;
 use crate::plan::{
-    Plan, Recipients, SquadStore, Step, StepState, Target, admits_step, choose_peer, model_wait,
-    pause_wait,
+    self, Plan, Recipients, SquadStore, Step, StepState, Target, admits_step, choose_peer,
+    model_wait, pause_wait,
 };
 use crate::profile::Profile;
 use crate::runs::{RunLinks, RunRecord, unix_now};
@@ -340,7 +340,11 @@ impl Retrier {
             if let Some(escalations) = &escalations {
                 let mut plan = resumed.plan.clone();
                 let recipients = Recipients::of(&self.agent, &profile);
-                automatic.escalated = escalations.apply(&mut plan, &peers, &squads, &recipients);
+                let (kb, skills) = (profile.knowledge(), profile.skills());
+                let check =
+                    |plan: &Plan| plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients);
+                automatic.escalated =
+                    escalations.apply(&mut plan, &peers, &squads, &recipients, check);
                 running = running_plan(&plan, &resumed.reused);
                 escalated_plan = Some(plan);
             }

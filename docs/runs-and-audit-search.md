@@ -73,7 +73,8 @@ another agent's; otherwise it is null. Opening **Resume…** reads
 `GET /api/runs/{id}/resume-preview` separately, which follows the runs folder for a run that
 resumed this one, even if another process saved or removed it. When `placements_pending`
 is true, the dialog reads `GET /api/runs/{id}/resume-preview/placements` for other peers
-and folders. The report, both uncached preview reads and the actual resume each check
+and folders, and again for one step (`?step=…&model=…&effort=…`) when you choose another
+model or effort for it. The report, both uncached preview reads and the actual resume each check
 the run's signatures afresh.
 
 `proofkin runs show <id> --profile <name>` and the API's `report` list each wait released

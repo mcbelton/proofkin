@@ -67,19 +67,24 @@ async fn setup(s: &Shared) -> TestPeers {
             })
         })
         .collect();
+    connect(s, peers).await
+}
+
+async fn connect(s: &Shared, peers: Vec<Value>) -> TestPeers {
+    let count = peers.len();
     let peers: TestPeers = serde_json::from_value(json!({ "peers": peers })).unwrap();
-    peers.allow(profile).unwrap();
+    peers.allow(&s.info.profile).unwrap();
     for peer in peers.trusted().unwrap() {
         s.agent.allow(peer);
     }
     peers.connect(&s.agent).await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
-        while s.agent.peers().len() != names.len() {
+        while s.agent.peers().len() != count {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("all eleven workers connected");
+    .expect("every worker connected");
     peers
 }
 
@@ -300,6 +305,75 @@ async fn a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without
     boss.agent.shutdown().await;
 }
 
+/// Issue #3830: the Resume… dialog asks for one failed step's places again with the model and
+/// effort chosen for it: those that take it on them, not those that take it as it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_steps_places_are_checked_with_the_model_and_effort_chosen_for_it() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let worker = |name: &str, allowed: Value, efforts: Value| {
+        json!({
+            "name": name, "trust": { "own": true, "can_delegate": true },
+            "hello": {
+                "capabilities": ["copilot"],
+                "shares": [{ "name": "app", "access": "workspace-write" }],
+                "models": { "copilot": { "allowed": allowed, "efforts": efforts } }
+            }
+        })
+    };
+    let workers = vec![
+        worker("w1", json!(["old", "new"]), json!([])),
+        worker("w2", json!(["old"]), json!([])),
+        worker("w3", json!(["new"]), json!(["high"])),
+    ];
+    let _peers = connect(s, workers).await;
+    let text = "work @w1:app model=old Do it\nother @w1:app model=old Do more";
+    let failed = |id: &str| {
+        let state = StepState::failed(Some("w1".into()), "it gave up".into());
+        (id.to_owned(), state)
+    };
+    let mut run = RunRecord::new(
+        "boss",
+        &s.agent.id().to_string(),
+        text,
+        &Plan::parse(text).unwrap(),
+        &BTreeMap::from([failed("work"), failed("other")]),
+        0,
+    );
+    run.id = "run-1".into();
+    run.save(&s.info.profile.runs_dir()).unwrap();
+
+    let path = "/api/runs/run-1/resume-preview/placements";
+    let mut found = Vec::new();
+    for query in [
+        "",
+        "?step=work&model=new",
+        "?step=work&model=new&effort=high",
+        "?step=work&model=new&effort=low",
+    ] {
+        let (answer, _) = timed_get(&boss, &format!("{path}{query}")).await;
+        let rows = answer["failed"].as_array().unwrap();
+        assert_eq!(rows[0]["step"], "work", "{answer}");
+        let places = rows[0]["places"].as_array().unwrap();
+        let takes = ["@w2:app", "@w3:app"].map(|place| places.contains(&json!(place)));
+        found.push((rows.len(), takes));
+    }
+    assert_eq!(
+        found,
+        [
+            (2, [true, false]),
+            (1, [false, true]),
+            (1, [false, true]),
+            (1, [false, false]),
+        ]
+    );
+    let (unknown, _) = timed_get(&boss, &format!("{path}?step=nope")).await;
+    assert_eq!(unknown["refused"], "run run-1 has no step nope");
+    let (status, _) = boss.get(&format!("{path}?model=new")).await;
+    assert_eq!(status, 400);
+    boss.agent.shutdown().await;
+}
+
 fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let start = Instant::now();
     while !ready() {
@@ -346,7 +420,11 @@ async fn an_abandoned_placements_read_checks_no_more_places_and_lets_the_next_on
     {
         // The read needs the squads for its checks, so it can't start them until it is gone.
         let _squads = s.squads.lock().unwrap();
-        let read = tokio::spawn(resume_placements(State(s.clone()), Path("run-1".into())));
+        let read = tokio::spawn(resume_placements(
+            State(s.clone()),
+            Path("run-1".into()),
+            Query(PlacementsQuery::default()),
+        ));
         wait_until("the read loads the run", || {
             PREVIEWS.lock().unwrap()[&dir].contains_key("load and checks")
         });

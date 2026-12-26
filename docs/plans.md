@@ -1160,6 +1160,8 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
   For a step continuing an open pull request, the placement row also says whether its
   previous peer is available (`original_online`), checked alongside the alternatives.
+  With `?step=review&model=big&effort=high` it lists only that step's places, on that model
+  and effort (each optional; they need `step`), or says why it can't (`refused`).
   Both reads check the saved work independently and return 404 for a missing run.
   Starting the run checks the saved work and the chosen placements again, without using
   either preview response.
@@ -1289,7 +1291,12 @@ named a peer) that offers that model, on another machine than its first try's wh
 take it. With `pin=strict` it never moves: it runs on the code model on its own peer if that
 peer offers it. Its card and record say `join ran out of time on <light model>; trying again
 on <code model>`. When no member offers the code model, or the peer it is pinned to doesn't,
-it stays on its light model and the line says why. A fan-in that a resume gave a model or
+it stays on its light model and the line says why; so it does when the plan check refuses
+the move, as for Microsoft 365 content on a peer without the grant. A paused member that
+offers the code model counts: the step waits for it if no other does. When the code model
+names no effort, the plan's `effort:` applies. A fan-in that ran on the code model already
+moves only to another effort, and the line names both. The step that opens its pull request
+on the same peer moves with it. A fan-in that a resume gave a model or
 effort keeps it when it runs out of time. Its card in **Tasks** and on the plan graph also counts the files its merge left conflicted (*Its merge left 3 conflicted files for
 its model*), once its member says so.
 A resume places steps as a run does: a squad or `#any` step doesn't go to a

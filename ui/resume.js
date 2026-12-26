@@ -78,10 +78,29 @@ function resumeModelAgents(f, on) {
   return agents.filter((p) => p.shares?.some((s) => s.name === place.slice(at + 1)));
 }
 
+/** Those of `agents` that failed step `f` can go to on `model`: the ones that list it or allow
+ * any. All of them when no model is named, or none of them offers it. */
+function resumeModelTakers(agents, provider, model) {
+  const takers = agents.filter((agent) => {
+    const menu = modelMenu([agent], provider);
+    return !model || menu.other || menu.models.some((m) => sameModel(m.id, model));
+  });
+  return takers.length ? takers : agents;
+}
+
+/** effortChoices for a task on `model` that goes to one of `agents`: a level is one that some
+ * single agent both allows and has the model support. */
+function resumeEffortChoices(agents, provider, menu, model) {
+  const pick = effortChoices(menu, model);
+  if (agents.length < 2) return pick;
+  const each = agents.map((agent) => effortChoices(modelMenu([agent], provider), model).levels);
+  return { ...pick, levels: pick.levels.filter((e) => each.some((levels) => levels.includes(e))) };
+}
+
 /** The Model and Reasoning lists of failed step `f` with `choice` (#3830), from what the peer or
- * squad it runs on then offers. The first choice of each keeps what it ran with, else its peer's
- * default; a model or effort chosen before that isn't offered now is dropped. A kept effort shows
- * as the model takes it. `named`: the models offered; `other`: one may be typed. */
+ * squad it runs on then offers: a squad's levels are those of its members that take the model.
+ * The first choice of each keeps what it ran with, else its peer's default; a model or effort
+ * chosen before that isn't offered now is dropped. A kept effort shows as the model takes it. `named`: the models offered; `other`: one may be typed. */
 function resumeModelPick(f, choice) {
   const agents = resumeModelAgents(f, choice.on);
   const menu = modelMenu(agents, f.provider);
@@ -97,11 +116,14 @@ function resumeModelPick(f, choice) {
   ];
   const model = choice.model === OTHER_MODEL && menu.other ? OTHER_MODEL
     : rest.find((m) => choice.model && sameModel(m.id, choice.model))?.id ?? "";
-  const pick = effortChoices(menu, namedModel(model, choice.name ?? "") || f.model);
+  const onModel = namedModel(model, choice.name ?? "") || f.model;
+  const takers = resumeModelTakers(agents, f.provider, onModel);
+  const theirMenu = modelMenu(takers, f.provider);
+  const pick = resumeEffortChoices(takers, f.provider, theirMenu, onModel);
   const ran = f.effort?.toLowerCase() ?? null;
-  const allowed = !ran || menu.efforts.includes(ran);
+  const allowed = !ran || theirMenu.efforts.includes(ran);
   const fits = ran && allowed && !pick.fixed && !pick.levels.includes(ran) ? fitEffort(ran, pick.levels) : null;
-  const first = pick.fixed ? "None for this model" : !ran ? effortDefaultText(agents, f.provider, pick, false)
+  const first = pick.fixed ? "None for this model" : !ran ? effortDefaultText(takers, f.provider, pick, false)
     : fits ? `${fits} (nearest to ${ran}, as it ran)` : asRan(ran, allowed);
   const levels = pick.levels.filter((e) => e !== (ran ? fits ?? ran : pick.fitted));
   return {
@@ -320,9 +342,10 @@ function resumeQueueAsk(s, choices = {}) {
 
 // ---------- the links, the Resume… buttons and the dialog ----------
 /** The Resume… dialog: the run, what resuming it would do (null: it can't be resumed), how
- * each failed step goes on, and what opened it. In queue mode (`queue`, #2961) it queues a
+ * each failed step goes on, the latest check of each step's places on another model or effort
+ * (`placing`, by step), and what opened it. In queue mode (`queue`, #2961) it queues a
  * resume of a run still going instead: { url, plan, steps }, the failed steps it offers. */
-const resumeDialog = { run: null, preview: null, request: null, choices: {}, opener: null, queue: null };
+const resumeDialog = { run: null, preview: null, request: null, choices: {}, placing: {}, opener: null, queue: null };
 
 /** A button opening evidence run `id`, read as its id. */
 function resumeRunLink(id) {
@@ -400,7 +423,7 @@ function renderRunResume(id, run) {
 async function openResumeDialog(runId, opener, moveStep = null) {
   const dialog = prepareDialog("#resume-dialog");
   const request = new AbortController();
-  Object.assign(resumeDialog, { run: runId, preview: null, request, choices: {}, opener, queue: null });
+  Object.assign(resumeDialog, { run: runId, preview: null, request, choices: {}, placing: {}, opener, queue: null });
   $("#resume-form").reset();
   $("#resume-note").readOnly = false;
   $("#resume-h").textContent = `Resume run ${runId}`;
@@ -497,13 +520,79 @@ async function loadResumePlacements(path, request, loading, moveStep) {
     return;
   }
   for (const f of movable) {
-    const { places, original_online } = byStep.get(f.step);
-    const field = resumePlace({ ...f, places, original_online });
-    document.getElementById(`resume-place-${f.step}`).replaceWith(field);
+    // A model or effort chosen meanwhile has its own check, which says where it runs.
+    if (resumeDialog.placing[f.step]) continue;
+    showResumePlaces(f, byStep.get(f.step));
   }
   // The same live region says it: the new choices may be above where a screen reader is.
   loading.textContent = "Finished checking other peers and folders.";
   focusResumePlace(moveStep);
+}
+
+/** Shows the places failed step `f` can go to as `row` (of the placements) has them, keeping the
+ * one chosen, and the focus on the list, if they are still there. */
+function showResumePlaces(f, { places, original_online }) {
+  const old = document.getElementById(`resume-place-${f.step}`);
+  const focused = document.activeElement?.id === `resume-on-${f.step}`;
+  const field = resumePlace({ ...f, places, original_online });
+  old.replaceWith(field);
+  const list = document.getElementById(`resume-on-${f.step}`);
+  if (list) list.value = resumeChoice(resumeDialog.choices, f.step).on;
+  if (focused) (list ?? document.getElementById(`resume-model-${f.step}`))?.focus();
+}
+
+/** Checks anew where failed step `step` can go once the model or effort chosen for it changed
+ * (#3830): the places offered are those that take it on them. A place chosen before that doesn't
+ * any more is dropped, and the step's status says so (`said`: of one dropped just before, which
+ * took the model chosen with it). */
+async function checkResumePlaces(step, said = "") {
+  const { preview, run } = resumeDialog;
+  const f = preview.failed.find((x) => x.step === step);
+  // An older agent's preview has its places from the start, and no check of others.
+  if (!preview.placements_pending || !f?.takes_model || !f.movable || f.pull_request) return;
+  const asked = resumeModelAsk(f, resumeChoice(resumeDialog.choices, step));
+  // Another model… without its name yet.
+  if (asked.model === "") return;
+  const settings = Object.entries(asked).map(([name, value]) => `&${name}=${encodeURIComponent(value)}`).join("");
+  const last = resumeDialog.placing[step];
+  if ((last?.settings ?? "") === settings) return;
+  last?.request.abort();
+  const check = { settings, request: new AbortController() };
+  resumeDialog.placing[step] = check;
+  const status = document.getElementById(`resume-placing-${step}`);
+  status.textContent = `Checking where step ${step} can run with this model and reasoning…`;
+  let answer;
+  try {
+    answer = await api(`/api/runs/${encodeURIComponent(run)}/resume-preview/placements?step=${encodeURIComponent(step)}${settings}`, {
+      cache: "no-store", answered: {}, signal: check.request.signal,
+    });
+  } catch (err) {
+    answer = { refused: err.message };
+  }
+  if (resumeDialog.placing[step] !== check || resumeDialog.preview !== preview || !$("#resume-dialog").open) return;
+  const row = Array.isArray(answer?.failed) ? answer.failed.find((r) => r?.step === step) : null;
+  if (!Array.isArray(row?.places) || !row.places.every((p) => typeof p === "string")) {
+    const why = answer?.refused || "The agent didn't return the placement choices.";
+    status.textContent = `Couldn't check where step ${step} can run with this model and reasoning: ${why}`;
+    return;
+  }
+  const { on } = resumeChoice(resumeDialog.choices, step);
+  const dropped = on && !row.places.includes(on);
+  if (dropped) resumeDialog.choices[step].on = "";
+  showResumePlaces(f, row);
+  status.textContent = dropped
+    ? `${on} can't take step ${step} with this model and reasoning: it runs on ${f.on}, or choose another place.`
+    : said || `Finished checking where step ${step} can run with this model and reasoning.`;
+  if (!dropped) return;
+  redrawResumeModels(step, true);
+  renderResumeLists();
+  checkResumePlaces(step, status.textContent);
+}
+
+/** Ends the checks of places still going. */
+function stopResumePlacing() {
+  for (const { request } of Object.values(resumeDialog.placing)) request.abort();
+  resumeDialog.placing = {};
 }
 
 /** The words of the dialog that differ in queue mode (#2961): its intro and its button. */
@@ -639,12 +728,13 @@ async function submitQueuedResume() {
 }
 
 function resumePlace(f) {
-  if (!f.places?.length) return el("p", { class: "muted small", text: resumeStaysText(f) });
+  const id = `resume-place-${f.step}`;
+  if (!f.places?.length) return el("p", { id, class: "muted small", text: resumeStaysText(f) });
   const defaultPlace = f.pull_request && !f.original_online
     ? "Let Proofkin choose a peer in the same repository"
     : `${f.on} (where it ran)`;
   const labelPlace = (p) => f.pull_request ? `go on from ${p.slice(1)} (same repository)` : p;
-  return el("label", { class: "field" },
+  return el("label", { id, class: "field" },
     el("span", { text: "Runs on" }),
     el("select", {
       id: `resume-on-${f.step}`, "data-step": f.step, "aria-describedby": `resume-on-${f.step}-hint`,
@@ -679,7 +769,9 @@ function renderResumeSteps(loading = null) {
       lastRun ? el("p", { class: "muted small resume-last-run", text: lastRun }) : null,
     ];
     const timeout = resumeTakesTimeout(f) ? resumeTimeoutField(f) : null;
-    const models = f.takes_model ? resumeModelFields(f) : null;
+    const models = f.takes_model ? [
+      ...resumeModelFields(f), el("p", { id: `resume-placing-${f.step}`, class: "muted small resume-placing", role: "status" }),
+    ] : null;
     const status = f.cancelled ? "was cancelled" : "failed";
     const legend = el("legend", { text: `Step ${f.step} ${status}${f.peer ? ` on ${f.peer}` : ""}` });
     if (!f.send_back.length) {
@@ -809,11 +901,16 @@ function renderResumeLists() {
 }
 
 /** A failed step's choice changed: its place, model, effort and new timeout are picked only
- * while it runs again, and the lists follow. Another place offers its own models. */
+ * while it runs again, and the lists follow. Another place offers its own models, and another
+ * model or effort, once its name is typed, its own places. */
 function onResumeChoice(e) {
   if (resumeDialog.queue) return onQueueChoice(e);
   const step = e.target.dataset.step;
   if (!step || !resumeDialog.preview) return;
+  if (e.target.id === `resume-named-model-${step}`) {
+    checkResumePlaces(step);
+    return;
+  }
   const choice = resumeChoice(resumeDialog.choices, step);
   const setting = ["on", "model", "effort"].find((name) => e.target.id === `resume-${name}-${step}`);
   if (e.target.type === "radio") choice.how = e.target.value;
@@ -827,6 +924,7 @@ function onResumeChoice(e) {
     if (field) field.disabled = choice.how === "send_back";
   }
   renderResumeLists();
+  if (setting) checkResumePlaces(step);
 }
 
 /** A failed step's timeout (#1629, #2535) or model's name (#3830), as it is typed. The reused
@@ -893,6 +991,7 @@ function initResumeDialog() {
     if (dialog.open) return;
     resumeDialog.request?.abort();
     resumeDialog.request = null;
+    stopResumePlacing();
     const opener = resumeDialog.opener;
     const label = opener?.getAttribute("aria-label");
     const shown = (b) => b?.isConnected && !b.closest("dialog:not([open])");
