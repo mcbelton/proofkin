@@ -237,7 +237,7 @@ to do.
 - After pre-merge awaits in `src/plan/merges.rs`, recheck `has_turn`, `unless_stopped` and `may_merge` immediately before merging. (evidence: #3427 review-1 e0b09b173dad)
 - Trust hidden Proofkin markers in GitHub comments only from repo writers verified by `Author::counts` or `collaborator_can_write`; anyone can copy markers. (evidence: #3427 review-2 44d1feeef2b2)
 - Periodically recheck GitHub-dependent merge holds even at unchanged heads. Keep failed writes like `unresolve_thread` retryable; never report success. (evidence: #3427 review-1 e0b09b173dad)
-- Defer review check timeouts on every `src/agent/pull_rounds.rs` rerun path, including `merge_base_before_push` into `check_clean_merge` and early `deps` returns. Report warnings; keep CI-fix rounds strict. (evidence: #3431 review-1 63d9b5655176)
+- In `src/agent/pull_rounds.rs`, when a review round defers check timeouts, apply it on every rerun path (`merge_base_before_push` into `check_clean_merge`, the built-in `deps` early return); keep CI-fix rounds strict and report the warning. (evidence: #3431 review-1 63d9b5655176)
 - Preserve and parse `run_check_command` timeout output before warning; earlier Cargo test failures must still fail the round. Test this case. (evidence: #3431 review-1 63d9b5655176)
 - Allow generous background-process startup waits in `src/evidence.rs` tests for busy Windows workers. (evidence: #3431 check-1 4bdcb151384a)
 - Lock factory agent deletes and moves in `src/factory/store.rs` with the same per-agent lock as release and draft writes. (evidence: #3430 review-1 d893c2f01b22)
