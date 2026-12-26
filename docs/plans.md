@@ -2227,6 +2227,22 @@ lists those that make it wait first, then the shared docs, apart.
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](plan-conventions.md)).
+- **Repository maps** for step folders: one per linked repository, even when several
+  folders share it. Each map lists tracked paths, never file contents, at the
+  [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
+  even if the repository has no usable conventions. A plan in a project gets only the maps
+  of that project's repositories. A map has at most 2,000 entries, and all the maps
+  together at most 60,000 characters: what the smaller maps leave goes to the larger ones.
+  When a map doesn't fit, a note gives its total, and the directories with the most
+  entries, at any depth, are folded into counts. If the root still has too many entries,
+  one count covers the rest. A folded map first lists, under **Named by the goal or issue**,
+  the paths your request or the issue names that are tracked at that commit, even those in a
+  folded directory, in up to half of the map. A path they name that isn't tracked there
+  stays out. A path that ends in whitespace, or has a control character, a hidden character,
+  a backslash or a quote, is shown in quotes, with those characters escaped.
+  The model is told to name only listed paths or paths a step creates, so the plan check and
+  `wait: overlapping` can find work on the same files. If the linked clone has no
+  branch commit or local Git can't list its paths, drafting continues without that map.
 - **Your decisions** ([`owner-decisions`](owner-decisions.md)): the last of them that fit
   in 6,000 characters, as external content, ahead of the lessons; the model is told they
   outrank any lesson, and not to copy them into the plan. A plan a lead drafts in a
