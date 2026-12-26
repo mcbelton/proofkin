@@ -1,9 +1,10 @@
 //! The boss's pending automatic resumes. A ticket outlives the agent, but the normal
 //! resume checkpoint owns the run once it has started.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -99,7 +100,8 @@ fn by_plan<'a>(
 pub struct PendingResume {
     /// The run that stopped.
     pub run: String,
-    /// When the resume is due; it may then wait up to an hour for the peers its steps need.
+    /// When the resume is due; it may then wait up to an hour for the peers its steps need. One
+    /// that holds a pull request step's branch, the resumed run itself waits for (#4013).
     pub due_unix: u64,
     /// Which automatic try it is, of how many.
     pub try_number: usize,
@@ -183,6 +185,9 @@ pub struct Retrier {
     launch: Arc<Launch>,
     warn: Arc<Warn>,
     tickets_changed: Arc<Changed>,
+    /// The runs still going whose owner was told that they need them, each by its step that
+    /// said so (see [`Self::step_changed`]).
+    told: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Retrier {
@@ -198,6 +203,7 @@ impl Retrier {
             launch: Arc::new(launch),
             warn: Arc::new(warn),
             tickets_changed: Arc::new(|| {}),
+            told: Arc::default(),
         }
     }
 
@@ -246,7 +252,43 @@ impl Retrier {
         self.queue(run, Duration::ZERO, false);
     }
 
+    /// Step `step` of run `id` of plan `text`, which the automatic resume `automatic` made, is
+    /// now `state`, the run still going. Once it gave up on the member holding its branch, the
+    /// run is its owner's, told so at once: other steps may run for hours yet (#4013).
+    /// [`Self::saved`] doesn't tell them again, unless the step was tried again meanwhile.
+    pub(crate) fn step_changed(
+        &self,
+        text: &str,
+        id: &str,
+        step: &Step,
+        state: &StepState,
+        automatic: &Automatic,
+    ) {
+        if !state.finished() {
+            let mut told = self.told.lock().unwrap();
+            if told.get(id) == Some(&step.id) {
+                told.remove(id);
+            }
+            return;
+        }
+        if Automatic::stayed_away(step, state).is_none()
+            || self.told.lock().unwrap().contains_key(id)
+        {
+            return;
+        }
+        let Ok(profile) = self.profile.reload() else {
+            return; // Told once the run is saved.
+        };
+        if let Err(why) = follows(&profile, text, id, [(step, state)], Some(automatic)) {
+            let mut told = self.told.lock().unwrap();
+            told.insert(id.to_owned(), step.id.clone());
+            drop(told);
+            (self.warn)(why.to_string());
+        }
+    }
+
     fn queue(&self, run: &RunRecord, elapsed: Duration, restoring: bool) {
+        let told = self.told.lock().unwrap().remove(&run.id).is_some();
         let decision = self
             .profile
             .reload()
@@ -260,7 +302,9 @@ impl Retrier {
                 return;
             }
             Err(err) => {
-                (self.warn)(err.to_string());
+                if !told {
+                    (self.warn)(err.to_string());
+                }
                 if restoring {
                     self.clear(&run.id);
                 }
@@ -358,6 +402,14 @@ impl Retrier {
                         )
                     });
                 }
+                // Only that member can open its pull request: while it is away, the resumed run
+                // waits for it, its card saying so, until it stays away too long (#4013).
+                let holder = plan::holds_branch(&resumed.plan, step, &resumed.finished, &squads);
+                if let Some(holder) = &holder
+                    && !peers.iter().any(|peer| &peer.name == holder)
+                {
+                    return None;
+                }
                 match &step.target {
                     Target::Peer(name) if name != "me" => {
                         match peers.iter().find(|peer| &peer.name == name) {
@@ -372,9 +424,12 @@ impl Retrier {
                         }
                     }
                     Target::Squad(_) => {
-                        // The member that stopped can't unblock this retry by itself.
+                        // The member that stopped can't unblock this retry by itself, unless it
+                        // holds the step's branch: the step goes back to it.
                         let candidates;
-                        let peers = if let Some(stopped) = automatic.avoid.get(&step.id) {
+                        let avoid = automatic.avoid.get(&step.id);
+                        let avoid = avoid.filter(|stopped| holder.as_ref() != Some(*stopped));
+                        let peers = if let Some(stopped) = avoid {
                             candidates = peers
                                 .iter()
                                 .filter(|peer| &peer.name != stopped && admits_step(peer, step))
@@ -398,7 +453,16 @@ impl Retrier {
                     _ => None,
                 }
             });
-            if waited && (unavailable.is_some() || resumed.pulls.is_empty()) {
+            // Past the hour, as when this boss was down, the resumed run still waits for a member
+            // holding its branch for as long as that may stay away, then is its owner's (#4013).
+            let held = || {
+                running.steps.iter().any(|step| {
+                    !resumed.pulls.contains_key(&step.id)
+                        && plan::holds_branch(&resumed.plan, step, &resumed.finished, &squads)
+                            .is_some()
+                })
+            };
+            if waited && (unavailable.is_some() || (resumed.pulls.is_empty() && !held())) {
                 bail!(
                     "{}",
                     unavailable.unwrap_or_else(|| "the time to resume passed".into())
@@ -414,7 +478,8 @@ impl Retrier {
         }
         let profile = self.profile.reload()?;
         let squads = SquadStore::load(&profile.squads_path())?;
-        let ready = ready_with(&self.agent, &profile, squads, resumed, Some(automatic))?;
+        let mut ready = ready_with(&self.agent, &profile, squads, resumed, Some(automatic))?;
+        ready.retrier = Some(self.clone());
         (self.launch)(self.clone(), ready).context("starting the resumed run")
     }
 

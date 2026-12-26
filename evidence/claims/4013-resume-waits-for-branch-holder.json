@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "PR-BRANCH-HOLDER-RESUME-4013",
+      "area": "plans",
+      "claim": "A run resumed, by the boss itself or by hand, while the member holding a pull request step's branch is offline isn't refused because no other online member can make that branch (the step that made it has pin=strict, say) or no member is online: the new run starts and its other steps run, while that step waits for the member, its card saying \"waiting for worker to reconnect: it holds the branch from step review\". Once the member reconnects, the step opens its pull request there, from that branch, with no alert to the owner. A branch made with pin=strict stays on its member: the step that made it isn't run again, though the run kept its work. A step on a squad that an automatic resume keeps off the member it stopped on still goes back to the member holding its branch. The resume is still refused if that member is no longer on the allowlist or in the step's squad, or committed no branch. So the step waits, on a squad or pinned to that member, and also when the member leaves only once the resume was checked: a branch made with pin=strict is never made again on another member (issue #4013).",
+      "tests": [
+        "upgrade::a_resumed_pull_request_step_waits_for_its_strictly_pinned_branchs_member_that_leaves_as_the_run_starts",
+        "upgrade::an_automatic_resume_waits_for_the_offline_member_holding_a_pull_requests_branch_as_other_steps_run",
+        "lib::plan::checking::a_resumed_pull_request_step_waits_for_the_offline_member_holding_its_branch"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-ONLY-4013",
+      "area": "plans",
+      "claim": "A pull request step on a squad whose branch's member stays away past its grace, where no other online member can make that branch, fails saying \"worker holds the branch from step review and is offline, and no other online member can make that branch: resume once worker is back\", not that a resume ships it from the kept work on another member (issue #4013).",
+      "tests": [
+        "upgrade::a_resumed_pull_request_step_only_its_offline_member_can_ship_fails_saying_to_resume_once_it_is_back"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-PATIENCE-4013",
+      "area": "plans",
+      "claim": "While the pull request step of a run the boss resumed by itself waits for the offline member that holds its branch, past the grace a step's peer has to come back, no other automatic resume is spent and the owner isn't alerted. The step's card says \"worker is offline: it holds this step's branch; start its machine, or Resume later\", and Tasks lists it under Waiting, not Needs you. Once the member is back, the step opens its pull request there and the run is done. So it is for a step on a squad and one pinned to that member, and while another member that may make the branch again can't take its kept work, as one that is paused or whose folder has no worktrees (issue #4013).",
+      "tests": [
+        "upgrade::an_automatic_resume_waits_for_its_branchs_member_while_the_other_member_cant_take_the_kept_work",
+        "upgrade::an_automatic_resume_waits_for_the_member_holding_its_branch_past_the_grace_and_goes_on_once_it_is_back",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top",
+        "ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-AWAY-4013",
+      "area": "plans",
+      "claim": "A run the boss resumed by itself is its owner's once the member holding its pull request step's branch has been away for 2 hours, or until half an hour past its usual return as the boss learned it (#1943) if that is later and it left during that usual absence or up to 2 hours before it: the step fails and the owner is alerted, both saying \"worker has been offline for 2 h 5 min (since 01:35): it holds the branch from step review\" and how to go on, and the boss doesn't resume the run again. A member usually away for 8 hours from when it left is still waited for after 3, and given up on after 9. One usually away 23:00-07:00 that leaves at 21:00 is waited for until 07:30, and one usually away 20:00-08:00 that leaves at 10:00 until 12:00 (issue #4013).",
+      "tests": [
+        "lib::plan::holder_waits::an_automatic_resume_gives_up_on_a_member_by_the_time_of_day_it_is_usually_away",
+        "upgrade::an_automatic_resume_is_the_owners_once_the_member_holding_its_branch_is_away_for_over_2_hours",
+        "upgrade::an_automatic_resume_gives_a_member_usually_away_for_longer_than_2_hours_its_usual_absence"
+      ]
+    }
+  ]
+}

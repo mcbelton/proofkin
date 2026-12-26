@@ -1779,7 +1779,11 @@ function taskNode(t, planGoing = false) {
     } else {
       const line = stepStatusLine(t.progress.text, stepRunsOn(t));
       const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
-      node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
+      // A wait for the peer holding its branch isn't a pause (#4013): it goes on by itself.
+      const phase = t.progress.waiting === "holder" ? "holder" : t.progress.phase ?? "";
+      node.append(el("p", { class: `task-progress ${phase}` }, ...parts, progressTimeNode(t.progress)));
+      // What its owner can do while it waits for the peer holding its branch (#4013).
+      if (t.progress.hint) node.append(el("p", { class: "task-meta step-hint", text: t.progress.hint }));
     }
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as
@@ -2262,6 +2266,10 @@ function planNode(planId, steps, plans = null) {
     stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.reason ?? stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
+    // What its owner can do while a step waits for the peer holding its branch (#4013), its
+    // steps closed too: on a family's outer card, of its newest run.
+    ...(child ? [] : barSteps.filter((s) => s.status === "waiting" && s.progress?.waiting === "holder" && s.progress.hint)
+      .map((s) => el("p", { class: "task-meta plan-hint", text: `Step ${s.step}: ${s.progress.hint}` }))),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
     typeof planPullGroups === "function" ? planPullGroups(steps) : null, details, children);
 }

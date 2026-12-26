@@ -1847,6 +1847,11 @@ pub struct Progress {
     pub phase: Phase,
     /// In words, for people, e.g. "waiting for a free slot (1 task ahead)".
     pub text: String,
+    /// What its owner can do meanwhile, for a step that goes on without them (#4013): its card
+    /// says so, and it doesn't count as waiting for its owner. Set by the boss. Boxed, as
+    /// `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Box<str>>,
     /// The model attempt it is on, and how many it may make.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
@@ -2238,6 +2243,9 @@ pub enum Waiting {
     Peer,
     /// A free folder: the step's folder runs as many tasks as it may (#1286).
     Folder,
+    /// The member holding the branch a pull request step opens, which is offline or upgrades:
+    /// the step goes on by itself once it is back (#4013).
+    Holder,
     /// Something else: a check's member other than the one that did the work it checks, when
     /// the only others are on the boss's machine, where work is kept off (#1671); or a wait
     /// from a newer version.
@@ -2254,6 +2262,7 @@ impl<'de> Deserialize<'de> for Waiting {
             "retry" => Waiting::Retry,
             "peer" => Waiting::Peer,
             "folder" => Waiting::Folder,
+            "holder" => Waiting::Holder,
             _ => Waiting::Other,
         })
     }

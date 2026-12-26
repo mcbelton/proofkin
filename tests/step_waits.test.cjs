@@ -24,11 +24,12 @@ class Node {
   setAttribute(name, value) { this.attrs[name] = value; }
   addEventListener() {}
 }
+const openPlans = new Map();
 const { taskNode: card, planNode } = Object.assign(
   loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
     "const openRounds = new Set();", "const openResults = new Map();"), {
     Node,
-    state: { tasks: [], runs: [] }, openPlans: new Map(), pauseRequests: new Map(),
+    state: { tasks: [], runs: [] }, openPlans, pauseRequests: new Map(),
     document: {
       createElement: (tag) => new Node(tag),
       createTextNode: (text) => new Node(null, text),
@@ -150,6 +151,19 @@ waitingStep(step({ phase: "queued", text: "waiting for a free slot on belton-dev
 waitingStep(step({ phase: "queued", waiting: "folder",
   text: "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)" }),
   "waiting", "Waiting for a folder", "Waiting for a free folder: it runs as many tasks as it may");
+
+// What its owner can do while a step waits for the peer holding its branch shows on the run's
+// card too, its Steps closed (#4013).
+const hint = "worker is offline: it holds this step's branch; start its machine, or Resume later";
+const held = step({ phase: "peer_paused", waiting: "holder", hint,
+  text: "waiting for worker to reconnect: it holds the branch from step review" }, { status: "waiting" });
+openPlans.set(held.plan, false);
+const closed = planNode(held.plan, [held]);
+assert.equal(byClass(closed, "task"), undefined, "its steps aren't drawn");
+assert.equal(byClass(closed, "plan-hint").textContent, `Step open-pr: ${hint}`);
+assert.equal(byClass(planNode(held.plan, [{ ...held, status: "done" }]), "plan-hint"), undefined,
+  "only while the step waits");
+openPlans.delete(held.plan);
 
 // A wait for a person is the owner's: Needs you. A sign-off its peer waits for is that peer's
 // owner's, and one the asked reviewer gives, theirs: Waiting, with whom it waits for.

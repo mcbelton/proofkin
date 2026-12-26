@@ -4423,6 +4423,7 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            automatic: self.resumes.as_ref().is_some_and(|r| r.automatic.is_some()),
             pulls: self
                 .resumes
                 .as_ref()
@@ -4449,6 +4450,11 @@ impl PlanProgress {
                 .resumes
                 .as_ref()
                 .map(|r| r.kept_branches.clone())
+                .unwrap_or_default(),
+            held_branches: self
+                .resumes
+                .as_ref()
+                .map(|r| r.held_branches.clone())
                 .unwrap_or_default(),
         }
     }

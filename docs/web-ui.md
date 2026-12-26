@@ -2559,7 +2559,10 @@ limit on both. The other measurements are on 10x. The page reports that it is sh
 updates run as they do in a tab someone is looking at. Through the DevTools protocol
 ([e2e/perf/measure.mjs](../e2e/perf/measure.mjs)) it measures:
 
-- **Cold load**: the page opened from its link with nothing cached. It counts the API requests
+- **Cold load**: the page opened from its link with nothing cached. Before each load, and not
+  measured, a separate page draws a few lines in the web UI's fonts and closes, so the first
+  load doesn't also pay for a newly started browser finding the system's fonts. That page asks
+  the agent for nothing. The check counts the API requests
   and their bytes on the wire, by endpoint, waiting for a second of API quiet and at least
   five seconds after the page shows who you are. It times each request through completion,
   or through the response headers for an event stream that stays open. The time

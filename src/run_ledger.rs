@@ -1044,6 +1044,7 @@ fn classify(
             Some(Waiting::Github | Waiting::Merge | Waiting::Person | Waiting::Retry) => Part::Ci,
             Some(Waiting::Signoff) => Part::PlanWaits,
             Some(Waiting::Folder) => Part::Slot,
+            Some(Waiting::Holder) => Part::Member,
             // An availability step waits for its peer to finish its work before it changes it
             // (offline when idle): the peer is there and working, not away.
             Some(Waiting::Peer | Waiting::Other) => Part::Other,

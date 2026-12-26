@@ -3,7 +3,7 @@
     {
       "id": "PR-BRANCH-HOLDER-WAIT-2111",
       "area": "plans",
-      "claim": "A pull request step whose branch is held by a member that isn't connected (it went away to restart, say) waits for it rather than failing at once, as a running step waits for its peer to reconnect, though another member of its squad is connected: its card says \"waiting for worker, which has the branch from step review, to come back\". The holder is the member that committed the work the step opens, when only it can take the step where it goes: a member of its squad (or #any), or the peer it is pinned to. Once the member is back, the step opens its pull request there, from that branch; a member that comes back ends the wait, and its next absence gets a grace of its own (issue #2111).",
+      "claim": "A pull request step whose branch is held by a member that isn't connected (it went away to restart, say) waits for it rather than failing at once, as a running step waits for its peer to reconnect, though another member of its squad is connected: its card says \"waiting for worker to reconnect: it holds the branch from step review\". The holder is the member that committed the work the step opens, when only it can take the step where it goes: a member of its squad (or #any), or the peer it is pinned to. Once the member is back, the step opens its pull request there, from that branch; a member that comes back ends the wait, and its next absence gets a grace of its own (issue #2111).",
       "tests": [
         "upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_it_there_once_back",
         "lib::plan::holder_waits::a_pull_request_steps_branch_is_held_by_the_member_that_committed_it",

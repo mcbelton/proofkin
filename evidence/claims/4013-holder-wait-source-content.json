@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-BRANCH-HOLDER-SOURCE-CONTENT-4013",
+      "area": "plans",
+      "claim": "While a resumed pull request step waits for the offline member holding its branch, another member that connects isn't sent the kept work to make the branch again if it may not receive the Microsoft 365 content of the step that made it, also when the kept result names no label: the step goes on waiting, and opens its pull request on the member holding the branch once it is back (issue #4013).",
+      "tests": [
+        "upgrade::a_resumed_pull_request_step_isnt_remade_where_its_source_steps_content_may_not_go"
+      ]
+    }
+  ]
+}

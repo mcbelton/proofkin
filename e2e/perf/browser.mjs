@@ -2,6 +2,7 @@
 // (perf.spec.mjs, regressions.spec.mjs): the page told it is shown, a Chromium trace started
 // and read back through the DevTools protocol, the Tasks pane shown, and a window of live
 // updates measured.
+import fs from "node:fs";
 import { expect } from "@playwright/test";
 import { runStream } from "./stream.mjs";
 import { NetworkLog, TRACE_CATEGORIES, analyzeTrace, interactiveAt, staticSummary, windowResult } from "./measure.mjs";
@@ -44,9 +45,36 @@ export async function stopTrace(cdp, warnings, what) {
   return Array.isArray(parsed) ? parsed : parsed.traceEvents ?? [];
 }
 
+/** A page of text alone in the web UI's fonts (ui/app.css's --font and --mono), in the weights
+ * it uses, with symbols that may come from another font. */
+function fontSample() {
+  const css = fs.readFileSync(new URL("../../ui/app.css", import.meta.url), "utf8");
+  const samples = ["font", "mono"].map((name) => {
+    const family = css.match(new RegExp(`^\\s*--${name}:\\s*([^;]+);`, "m"))?.[1];
+    if (!family) throw new Error(`ui/app.css sets no --${name}`);
+    return [400, 600, 700].map((weight) => `<p style='font: ${weight} 14px ${family}'>Proofkin 0123 … · › ▾ ▸ ✓ →</p>`).join("");
+  });
+  return `<!doctype html><meta charset="utf-8">${samples.join("")}`;
+}
+
+/** Has `browser` find and load the fonts, once in its life, before a load is measured: else the
+ * first page it lays out pays for that, whatever is on it, and later ones don't. It draws in a
+ * context of its own and asks the agent for nothing, so the measured page still starts cold. */
+async function loadFonts(browser) {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.setContent(fontSample());
+    await page.evaluate(() => document.body.getBoundingClientRect().height);
+  } finally {
+    await context.close();
+  }
+}
+
 /** From the link in a fresh context through the first draw and its quiet window.
  * Wait for late API calls too, including ones started during the five seconds. */
 export async function coldLoad(page, agent, warnings, label) {
+  await loadFonts(page.context().browser());
   await page.clock.setFixedTime(agent.nowMs);
   await page.addInitScript(shown);
   const cdp = await page.context().newCDPSession(page);

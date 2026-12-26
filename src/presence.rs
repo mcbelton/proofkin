@@ -201,7 +201,7 @@ impl UsualAbsence {
     }
 
     /// How long it lasts, in minutes.
-    fn minutes(&self) -> u32 {
+    pub(crate) fn minutes(&self) -> u32 {
         (self.end_minute + MINUTES - self.start_minute) % MINUTES
     }
 
@@ -494,6 +494,13 @@ impl PresenceBook {
             Ok(()) => *written = version,
             Err(error) => eprintln!("could not save when peers were away: {error:#}"),
         }
+    }
+
+    /// Since when peer `id` has been away (Unix seconds), if it is (see
+    /// [`PeerPresence::away_since`]).
+    pub(crate) fn away_since(&self, id: &str) -> Option<u64> {
+        let book = self.book.lock().unwrap();
+        book.log.peers.get(id)?.away_since
     }
 
     /// The times each peer is usually away (see [`usual_absences`]), by endpoint ID, in this

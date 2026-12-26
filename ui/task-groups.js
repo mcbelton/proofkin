@@ -53,11 +53,13 @@ const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
 
 /** Whether step or task `s`, still going, waits for its owner: paused (by its owner, or by its
  * peer), its merge held, a sign-off or question for the owner, a .proofkin/ change for the owner
- * to approve, or its plan's start held by a wait that failed or an overlap. */
+ * to approve, or its plan's start held by a wait that failed or an overlap. A step that goes on
+ * by itself once the peer holding its branch is back (its progress `waiting` for `holder`,
+ * #4013) doesn't. */
 function taskGroupWaitsForYou(s) {
   if (!taskGroupGoing(s)) return false;
   if (s.paused?.step || s.paused?.plan || s.paused?.merge) return true;
-  if (s.status === "waiting" && s.progress?.phase === "peer_paused") return true;
+  if (s.status === "waiting" && s.progress?.phase === "peer_paused" && s.progress.waiting !== "holder") return true;
   if (s.approval_wait?.kind === "answer" && s.approval_wait.owner) return true;
   if (s.status === "running" && s.progress?.needs) return true;
   // A .proofkin/ change left to its owner to approve: Merge as owner… on its card (#3040).

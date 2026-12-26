@@ -1654,6 +1654,13 @@ async fn run_plan_here(
                     shared.runs_changed();
                 }
             }
+            if review.is_none()
+                && let Some(automatic) = resuming.as_ref().and_then(|r| r.automatic.as_ref())
+                && let Some(retries) = shared.auto_resumes.get()
+                && let Some(step) = plan.steps.iter().find(|s| s.id == step)
+            {
+                retries.step_changed(&text, &run_id, step, state, automatic);
+            }
         },
     )
     .await;
