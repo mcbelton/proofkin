@@ -833,7 +833,9 @@ model if none of them names one, not the light model the conventions give the jo
 retry may change what the failure names, such as a missing field or a renamed function, but
 nothing unrelated. A fan-in whose checks pass keeps one attempt on its light model, and its
 report names the checks it ran: it never says a target compiles without having run a check
-that builds it.
+that builds it. A fan-in that runs out of time moves to the code model too, in the boss's
+automatic resume, which picks the model most of the applied steps use
+([more](plans.md#what-the-boss-does-by-itself), #3830).
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's

@@ -297,7 +297,21 @@ impl Change {
                     )
                 })?;
                 for (step, go_on) in &ask.steps {
-                    if let crate::resume::GoOn::Again { on, timeout } = go_on {
+                    if let crate::resume::GoOn::Again {
+                        on,
+                        timeout,
+                        model,
+                        effort,
+                    } = go_on
+                    {
+                        // The owner's approval card doesn't show these.
+                        if model.is_some() || effort.is_some() {
+                            bail!(
+                                "step {step}: resume_run takes no model or effort: the owner \
+                                 picks them in Resume…, or with `proofkin runs resume --model` \
+                                 and `--effort`"
+                            );
+                        }
                         if let Some(on) = on {
                             crate::resume::parse_on(on).with_context(|| format!("step {step}"))?;
                         }
@@ -361,7 +375,7 @@ impl Change {
                     .steps
                     .iter()
                     .map(|(step, go_on)| match go_on {
-                        crate::resume::GoOn::Again { on, timeout } => {
+                        crate::resume::GoOn::Again { on, timeout, .. } => {
                             let on = on.as_ref().map(|on| format!(" on {on}"));
                             let timeout = timeout.as_ref().map(|t| format!(" with timeout={t}"));
                             format!(
@@ -1573,13 +1587,17 @@ mod tests {
                     json!({ "run": run, "steps": { "ok": { "how": "again", "on": "@zed" } } }),
                 ),
                 ("resume_run", json!({ "run": run })),
+                (
+                    "resume_run",
+                    json!({ "run": run, "steps": { "ok": { "how": "again", "model": "o9" } } }),
+                ),
             ],
             vec![],
         ]);
         let _ = f.ask(&id, "Run it again here").await.unwrap();
         let session = f.messages(&id, 2).await;
         let tools = session["messages"][1]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6, "{session}");
+        assert_eq!(tools.len(), 7, "{session}");
         let result = |i: usize| tools[i]["result"].as_str().unwrap().to_owned();
         assert_eq!(tools[0]["error"], false, "{}", tools[0]);
         assert!(!ticket.exists(), "the automatic resume is cancelled");
@@ -1599,6 +1617,13 @@ mod tests {
         );
         assert_eq!(tools[4]["error"], true, "{}", tools[4]);
         assert_eq!(tools[5]["error"], false, "{}", tools[5]);
+        // The owner's approval wouldn't show a model (#3830).
+        assert_eq!(tools[6]["error"], true, "{}", tools[6]);
+        assert!(
+            result(6).contains("step ok: resume_run takes no model or effort"),
+            "{}",
+            result(6)
+        );
         let resumed: Value = serde_json::from_str(&result(5)).unwrap();
         let plan = resumed["result"]["plan"].as_u64().unwrap();
         let new_run = resumed["result"]["run"].as_str().unwrap();

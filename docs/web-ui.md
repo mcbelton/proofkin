@@ -1088,11 +1088,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   offers an optional **Timeout**, written as in the plan (such as `90m`, `2h` or `1d`; at
   most 7d), filled in with the one it ran with; for a step its timeout cancelled, with twice
   that, beside the one it ran with (*instead of 1h*). Left empty, the step keeps the one it
-  ran with. An availability step takes none.
+  ran with. An availability step takes none. A failed step that runs a model also has a
+  **Model** and a **Reasoning** list: what its peer allows, or its squad's members, where you
+  have it run, with **Another model…** to type a name. Each starts with what the step ran
+  with (*light (as it ran)*), which keeps it; choosing another place shows that place's lists.
+  For a squad, **Reasoning** has the levels of its members that take the chosen model.
+  Choosing a model or level checks the step's places again, and **Runs on** then lists those
+  that take it. A place chosen before that can't is dropped, and the dialog says so.
   **Resume run** checks the signed work and placement again, without relying on the
   preview, and starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, a record it would reuse doesn't check
-  out, or a new timeout is over 7 days), the dialog says why in the agent's words,
+  out, a new timeout is over 7 days, or no peer that can run the step allows its new
+  model), the dialog says why in the agent's words,
   naming the step. A run and the runs that
   resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
   resumes (a second resume inside the first), titled with how it started, such as

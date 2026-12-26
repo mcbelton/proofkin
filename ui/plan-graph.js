@@ -382,6 +382,8 @@ const planGraph = (() => {
         waited: card.waits ?? [],
         placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),
         restart: restartOf(t),
+        // How many files a fan-in's merge left with conflicts (#3830), as its card in Tasks says.
+        conflicts: typeof stepConflictsText === "function" ? stepConflictsText(t) : null,
         // What its pull request left to CI as it opened (#3833); once it ends, its checks say so.
         openingWarning: ["running", "waiting"].includes(t.status) ? progress.opening_warning || null : null,
       };
@@ -402,7 +404,8 @@ const planGraph = (() => {
   function placedOf(placed, ...shown) {
     if (!placed) return null;
     const said = shown.filter(Boolean);
-    const parts = String(placed).split("; ").filter((part) => part && !said.some((text) => text.includes(part)));
+    const all = typeof placedParts === "function" ? placedParts(placed) : String(placed).split("; ").filter(Boolean);
+    const parts = all.filter((part) => !said.some((text) => text.includes(part)));
     return parts.length ? parts.join("; ") : null;
   }
 
@@ -681,8 +684,8 @@ const planGraph = (() => {
 
   /// What node `n`'s card says under its name, title, kind and status: what it is doing now
   /// (under its status's words), why the boss sent it there and what became of it when the boss
-  /// restarted, what its pull request left to CI as it opened (while it is under way), the
-  /// change a model suggests (`mark`), the plan check's
+  /// restarted, how many files its merge left with conflicts, what its pull request left to CI
+  /// as it opened (while it is under way), the change a model suggests (`mark`), the plan check's
   /// `problems` with it, the steps it joins as a fan-in (`fan.joins`) and those it runs in
   /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, those
   /// its change didn't affect on a line of their own, its model and effort, and its issue and
@@ -695,6 +698,7 @@ const planGraph = (() => {
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
       n.status && n.status !== "resumed" && n.placed ? { role: "placed", text: n.placed, indent: true } : null,
       n.status && n.status !== "resumed" && n.restart ? { role: "restart", text: n.restart, indent: true } : null,
+      n.status && n.status !== "resumed" && n.conflicts ? { role: "conflicts", text: n.conflicts, indent: true } : null,
       n.status && n.status !== "resumed" && n.openingWarning ? { role: "warning", text: `Warning: ${n.openingWarning}` } : null,
       mark ? { role: "mark", text: MARKS[mark].line } : null,
       ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
@@ -1142,6 +1146,7 @@ const planGraph = (() => {
     now: "pg-line pg-now",
     placed: "pg-line pg-placed",
     restart: "pg-line pg-restart",
+    conflicts: "pg-line pg-conflicts",
     "fan-in": "pg-line pg-fan-in",
     parallel: "pg-line pg-parallel",
     checks: "pg-line pg-checks",

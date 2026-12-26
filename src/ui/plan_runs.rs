@@ -1944,12 +1944,13 @@ fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan,
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, String> {
     let profile = &shared.info.profile;
     let mut plan = Plan::parse(&progress.text).map_err(|e| format!("{e:#}"))?;
-    // A run that resumes a stopped one: its steps run where it moved them, with the timeouts
-    // it gave them, and only those that run need Work IQ.
+    // A run that resumes a stopped one: its steps run where it moved them, with the timeouts,
+    // models and efforts it gave them, and only those that run need Work IQ.
     let running = match &progress.resumes {
         Some(r) => {
             crate::resume::move_steps(&mut plan, &r.moved).map_err(|e| format!("{e:#}"))?;
             crate::resume::set_timeouts(&mut plan, &r.timeouts);
+            crate::resume::set_models(&mut plan, &r.models);
             crate::resume::running_plan(&plan, &r.reused)
         }
         None => plan.clone(),

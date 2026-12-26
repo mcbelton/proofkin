@@ -13413,6 +13413,106 @@ async fn a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists() {
     other.shutdown().await;
 }
 
+/// A provider whose model `fake-old` gives up on every task, and whose others do it.
+struct OldModelGivesUp;
+
+#[async_trait]
+impl Executor for OldModelGivesUp {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        if task.model.as_deref() == Some("fake-old") {
+            anyhow::bail!("this is too hard")
+        }
+        Ok(Ran::new("done", task.model.clone()).with_effort(task.effort.clone()))
+    }
+}
+
+/// Issue #3830: `POST /api/runs/{id}/resume` runs a failed step again on the model and at the
+/// effort it gives, and so a step after it that it names, even one that starts after the boss
+/// restarted. A model or effort the worker doesn't allow is refused with 400, naming the step
+/// and the model, and the run can still be resumed.
+#[tokio::test]
+async fn the_api_resumes_a_failed_step_on_another_model_and_effort_and_a_restart_keeps_them() {
+    use proofkin::models::{set_allowed, set_efforts};
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _worker_events) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), OldModelGivesUp).await;
+    let mut models = worker.models();
+    let allowed = ["fake-old".to_owned(), "fake-new".to_owned()];
+    set_allowed(&mut models, Provider::Copilot, &allowed).unwrap();
+    let efforts = ["low".to_owned(), "high".to_owned()];
+    set_efforts(&mut models, Provider::Copilot, &efforts).unwrap();
+    worker.set_models(models);
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(
+        &page,
+        "resume: off\nmodel: fake-old\neffort: low\nwork @worker:app Do it\n\
+         ok after work approve @me Fine?\ndocs after ok @worker:app Write the docs",
+    )
+    .await;
+    let first = saved_resume_run(&page, 1).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/api/runs/{first}/resume");
+    for (given, why) in [
+        (
+            json!({ "how": "again", "model": "fake-other" }),
+            "step work: model=fake-other would be refused for copilot: worker allows only \
+             fake-old, fake-new",
+        ),
+        (
+            json!({ "how": "again", "effort": "max" }),
+            "step work: effort=max with model=fake-old would be refused for copilot: worker \
+             allows only low, high",
+        ),
+    ] {
+        let ask = json!({ "steps": { "work": given } });
+        let refused = page.call("POST", &path, Some(ask)).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(
+            refused.json()["error"],
+            format!("run {first} was not resumed: {why}")
+        );
+    }
+
+    let again = json!({ "how": "again", "model": "fake-new", "effort": "high" });
+    let ask = json!({ "steps": { "work": again, "docs": again } });
+    let resumed = page.call("POST", &path, Some(ask)).await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    open_signoff(&page).await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    let signoff = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &signoff, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let runs = saved_resume_run(&page, 2).await;
+    let next = runs.iter().find(|r| r["resumes"] == first.as_str());
+    let next = next.unwrap()["id"].as_str().unwrap();
+    let next = RunRecord::load(&profile.runs_dir(), next).unwrap();
+    for id in ["work", "docs"] {
+        let ran = next.steps.iter().find(|s| s.step.id == id).unwrap();
+        assert_eq!(ran.state.model(), Some("fake-new (high reasoning)"), "{id}");
+        assert_eq!(ran.step.model.as_deref(), Some("fake-new"), "{id}");
+        assert_eq!(ran.step.effort.as_deref(), Some("high"), "{id}");
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
 /// Fails as a stopped provider does until its provider is back, then does the work.
 struct ProviderBackLater(Arc<std::sync::atomic::AtomicBool>);
 
@@ -13569,7 +13669,19 @@ async fn queued_resume_runs_when_last_step_ends() {
         )
         .await;
     assert_eq!(missing.status, 404, "{}", missing.body);
-    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "2h" } } });
+    let refused = run
+        .queue(json!({ "steps": { "work": { "how": "again", "effort": "huge" } } }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("isn't a reasoning effort"),
+        "{}",
+        refused.body
+    );
+    let again = json!({
+        "how": "again", "timeout": "2h", "model": "fake-new", "effort": "high",
+    });
+    let ask = json!({ "steps": { "work": again } });
     let queued = run.queue(ask.clone()).await;
     assert_eq!(queued.status, 200, "{}", queued.body);
     let queued = queued.json()["queued"].clone();
@@ -13581,6 +13693,8 @@ async fn queued_resume_runs_when_last_step_ends() {
     let resumed = run.resumed().await;
     let work = resumed.steps.iter().find(|s| s.step.id == "work").unwrap();
     assert_eq!(work.step.timeout, Some(2 * 60 * 60));
+    assert_eq!(work.step.model.as_deref(), Some("fake-new"));
+    assert_eq!(work.step.effort.as_deref(), Some("high"));
     assert!(!run.stored().exists());
     let late = run.queue(ask).await;
     assert_eq!(late.status, 409, "{}", late.body);
@@ -13892,6 +14006,225 @@ async fn timed_out_step_resumes_automatically_when_independent_step_ends() {
         record.verdict_line()
     );
     run.stop().await;
+}
+
+/// A worker's provider that writes what a step asks of `shared.md`, and joins two steps' work
+/// there: at once on another model than "light", which waits until `back` is set (#3830). It
+/// keeps the model of each join.
+#[derive(Default)]
+struct LateJoin {
+    back: std::sync::atomic::AtomicBool,
+    joins: Mutex<Vec<(Option<String>, Option<String>)>>,
+}
+
+#[async_trait]
+impl Executor for LateJoin {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let text = if task.prompt.contains("Join them") {
+            let asked = (task.model.clone(), task.effort.clone());
+            self.joins.lock().unwrap().push(asked);
+            while task.model.as_deref() == Some("light") && !self.back.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            "one\ntwo\n"
+        } else if task.prompt.contains("Write one") {
+            "one\n"
+        } else {
+            "two\n"
+        };
+        std::fs::write(ctx.workspace.join("shared.md"), text)?;
+        Ok(Ran::new("wrote shared.md", task.model.clone()))
+    }
+}
+
+/// What a boss's plan did whose fan-in `join`, on model light at w1 as `pin` says, ran out of
+/// time there, once the boss resumed it by itself.
+struct JoinedLate {
+    /// The count of conflicted files the join's card had as its light try ran.
+    conflicts: Value,
+    /// The join's card in the run that resumed it.
+    card: Value,
+    record: proofkin::runs::RunRecord,
+    /// The model and effort each try of the join asked w1 and w2 for.
+    w1: Vec<(Option<String>, Option<String>)>,
+    w2: Vec<(Option<String>, Option<String>)>,
+}
+
+impl JoinedLate {
+    /// The join's step in the record of the run that resumed it, and its note.
+    fn join(&self) -> (&proofkin::plan::Step, &str) {
+        let join = (self.record.steps.iter())
+            .find(|s| s.step.id == "join")
+            .unwrap();
+        match &join.state {
+            proofkin::plan::StepState::Done { note, .. } => {
+                (&join.step, note.as_deref().unwrap_or_default())
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Runs a plan whose steps `one` and `two`, on model big, change the same lines and whose
+/// `join` applies both on model light at w1, `pin` its other options, where it runs out of
+/// time, until the automatic resume of its run ends. Only w2 offers model big.
+async fn join_late(pin: &str) -> JoinedLate {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut squads = proofkin::plan::SquadStore::default();
+    squads.set("devs", vec!["w1".into(), "w2".into()]).unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    let boss = profile.identity().unwrap().public();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let mut workers = Vec::new();
+    for (name, models) in [("w1", vec!["light"]), ("w2", vec!["light", "big"])] {
+        let (repo, model) = (git_repo(), Arc::new(LateJoin::default()));
+        let mut config = AgentConfig::new(name, SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+            .trust
+            .allow(signoff_peer_with("boss", boss, Access::WorkspaceWrite));
+        config.executor = Some(model.clone());
+        config
+            .shares
+            .add_with(
+                "app",
+                repo.path(),
+                Access::WorkspaceWrite,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let offered = models.into_iter().map(|id| Offered {
+            id: id.into(),
+            name: id.into(),
+            efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        });
+        agent.set_offers(Provider::Copilot, offered.collect());
+        connect_resume_worker(&page, name, &agent).await;
+        workers.push((agent, events, model, repo));
+    }
+    wait_until("the boss knows each worker's models", || {
+        let peers = page.agent.peers();
+        peers.len() == 2 && peers.iter().all(|p| !p.offers.is_empty())
+    })
+    .await;
+    let text = format!(
+        "retro: off\none @w2:app model=big effort=high Write one\n\
+         two #devs:app model=big effort=high Write two\n\
+         join after one,two @w1:app {pin} apply=one,two model=light effort=low timeout=15s \
+         Join them"
+    );
+    let answer = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+
+    // The light model's try runs until its timeout; its card says what its merge left.
+    let light = &workers[0].2;
+    wait_until("the light model joins", || {
+        !light.joins.lock().unwrap().is_empty()
+    })
+    .await;
+    let mut conflicts = Value::Null;
+    for _ in 0..100 {
+        conflicts = join_card(&page).await["conflicts"].clone();
+        if !conflicts.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let first = saved_resume_run(&page, 1).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    light.back.store(true, Ordering::SeqCst);
+    let ticket = profile.runs_dir().join(&first).join("auto-resume.pending");
+    wait_until("the automatic resume is pending", || ticket.is_file()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_resume_wait(301).await;
+    let runs = saved_resume_run(&page, 2).await;
+    let resumed = runs.iter().find(|r| r["resumes"] == first.as_str());
+    let id = resumed.unwrap_or_else(|| panic!("{runs:?}"))["id"].clone();
+    let record =
+        proofkin::runs::RunRecord::load(&profile.runs_dir(), id.as_str().unwrap()).unwrap();
+    let card = join_card(&page).await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    let mut asked = Vec::new();
+    for (agent, _events, model, _repo) in workers {
+        agent.shutdown().await;
+        asked.push(model.joins.lock().unwrap().clone());
+    }
+    let w2 = asked.pop().unwrap();
+    JoinedLate {
+        conflicts,
+        card,
+        record,
+        w1: asked.pop().unwrap(),
+        w2,
+    }
+}
+
+/// The card of the newest run's step `join` in `GET /api/state`.
+async fn join_card(page: &ChatPage) -> Value {
+    let state = page.call("GET", "/api/state", None).await.json();
+    let tasks = state["tasks"].as_array().unwrap();
+    tasks
+        .iter()
+        .filter(|t| t["step"] == "join")
+        .max_by_key(|t| t["plan"].as_u64())
+        .unwrap()["card"]
+        .clone()
+}
+
+/// Issue #3830: a fan-in that times out on its light model runs again in the automatic resume
+/// on the code model of the steps it applies, at their effort, on the member of its plan's
+/// squad that offers it, though its plan named w1. The run's record and its card say so. While
+/// its light try ran, its card had the count of files its merge left conflicted.
+#[tokio::test]
+async fn a_fan_in_that_times_out_resumes_on_the_code_model_and_its_card_says_so() {
+    let late = join_late("").await;
+    let asked = |model: &str, effort: &str| (Some(model.to_owned()), Some(effort.to_owned()));
+    assert_eq!(late.conflicts, 1);
+    assert_eq!(late.w1, [asked("light", "low")]);
+    assert_eq!(late.w2, [asked("big", "high")]);
+    let line = "join ran out of time on light; trying again on big";
+    let (step, note) = late.join();
+    assert_eq!(step.model.as_deref(), Some("big"));
+    assert_eq!(step.effort.as_deref(), Some("high"));
+    assert_eq!(step.timeout, Some(30));
+    assert!(note.starts_with(line), "{note}");
+    let placed = late.card["placed"].as_str().unwrap_or_default();
+    assert!(placed.starts_with(line), "{}", late.card);
+    assert_eq!(late.card["model"]["name"], "big");
+    let escalated = &late.record.automatic_resume.as_ref().unwrap().escalated["join"];
+    assert_eq!(escalated.line("join"), line);
+}
+
+/// Issue #3830: a fan-in with `pin=strict` whose peer doesn't offer the code model runs again
+/// there on its light model, though another member of the squad offers it, and its record and
+/// card say its peer has no code model.
+#[tokio::test]
+async fn a_strictly_pinned_fan_in_that_times_out_stays_on_its_peer_and_says_why() {
+    let late = join_late("pin=strict").await;
+    let light = (Some("light".to_owned()), Some("low".to_owned()));
+    assert_eq!(late.w1, [light.clone(), light]);
+    assert_eq!(late.w2, []);
+    let line = "join ran out of time on light; trying again on light: its peer w1 has no code \
+                model (it doesn't offer big)";
+    let (step, note) = late.join();
+    assert_eq!(step.model.as_deref(), Some("light"));
+    assert!(note.starts_with(line), "{note}");
+    let placed = late.card["placed"].as_str().unwrap_or_default();
+    assert!(placed.starts_with(line), "{}", late.card);
 }
 
 /// Issue #2961: when no automatic resume follows, here as the owner turned automatic resumes
@@ -25037,6 +25370,28 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Resume… dialog offers a failed step that runs a model another model and reasoning effort
+/// (#3830), from those its peer allows, or its squad's members, and another place offers its
+/// own. Resuming asks {"how":"again","model":…,"effort":…} for what was picked and nothing for
+/// what was left as it ran. Sending its work back takes neither, a step that runs no model is
+/// offered neither, and a refusal shows in the agent's words keeping what was picked. The cases
+/// (tests/resume_model.test.cjs) run in node on the small fake page of tests/fake-page.cjs.
+#[test]
+fn resume_offers_a_failed_step_the_models_and_efforts_of_its_peer_or_squad() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/resume_model.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the resume model tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A step's activity log (#2783): its card shows its latest 3 events, newest last, while it
 /// runs and once it ended, with an Activity… button; the dialog shows the log by round and
 /// attempt, newest first and only it open, with its newest 20 lines and the earlier ones folded
@@ -25130,7 +25485,9 @@ fn the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away() {
 /// ran (#1943), once its peer's progress says other things: a queued step moved off a member
 /// whose connection dropped, a pinned step moved to a squad after its grace, a member skipped
 /// before its usual absence, and a step run again with more time after its timeout cancelled
-/// it while it merged; never what its progress or note says already. A running step's progress
+/// it while it merged; never what its progress or note says already. A fan-in that timed out
+/// (#3830) says on a line of its own which model it runs again on, or why it stays on its light
+/// one, and how many files its merge left conflicted. A running step's progress
 /// line says each fact once (#2783): #2704's CI fix 3 after its move says moved by you once,
 /// with its round, attempt, checks in short and peer in one line. The cases
 /// (tests/step_placed.test.cjs) run in node on the small fake page of tests/fake-page.cjs.

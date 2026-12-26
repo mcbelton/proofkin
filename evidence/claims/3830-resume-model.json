@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-MODEL-3830",
+      "area": "resume",
+      "claim": "Resuming a stopped run can give a step that didn't finish another model and reasoning effort for the resumed run (issue #3830): `proofkin runs resume <id> --model STEP=MODEL --effort STEP=EFFORT`, two separate options, each repeatable and given once per step, together with `--on` but not with `--send-back` for the same step; and `POST /api/runs/{id}/resume` (and a queued resume) with {\"how\":\"again\",\"model\":…,\"effort\":…}. The step's task runs on them, over the plan's own, as its signed result and the new run's record say; the other steps keep theirs. They are kept when the boss restarts and by a later resume of that run. The plan check refuses a model or effort the step's worker doesn't allow, and no task is sent: \"step review: model=X would be refused for copilot: worker allows only …\", and an effort's refusal names the model it was to run with. A name that is no model or effort, and a step that runs no model, are refused too. A lead session's resume_run takes neither, since the owner's approval of it wouldn't show them. The Resume… dialog offers each failed step that runs a model a Model and a Reasoning list, from what its peer, or its squad's members, allow where it would run, starting with what it ran with, and sends what was picked through the same API; a refusal shows in the agent's words and keeps the picks.",
+      "tests": [
+        "ui::resume_offers_a_failed_step_the_models_and_efforts_of_its_peer_or_squad",
+        "lib::resume::a_failed_step_runs_again_on_the_model_and_effort_its_resume_gives",
+        "lib::resume::the_cli_asks_what_the_api_asks_and_each_step_goes_on_one_way",
+        "lib::ui::develop::changes::a_lead_cancels_an_automatic_resume_and_resumes_the_run_as_resume_does",
+        "agents::the_cli_resumes_a_failed_step_on_another_model_and_effort",
+        "ui::the_api_resumes_a_failed_step_on_another_model_and_effort_and_a_restart_keeps_them",
+        "ui::queued_resume_runs_when_last_step_ends"
+      ]
+    }
+  ]
+}

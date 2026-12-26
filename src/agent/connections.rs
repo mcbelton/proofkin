@@ -975,6 +975,7 @@ impl Inner {
                 work: peer_upgrade::WorkSlot::default(),
                 checks_tool: None,
                 opening_warning: None,
+                conflicts: None,
                 log: None,
             },
         );
@@ -1522,6 +1523,13 @@ impl Inner {
                     .running
                     .get(&(*peer, task_id))
                     .and_then(|task| task.opening_warning.clone());
+            }
+            // And how many files a fan-in's merge left conflicted (#3830).
+            if progress.conflicts.is_none() {
+                progress.conflicts = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.conflicts);
             }
             // And the activity log of its attempt or round, as it is now (#2783).
             if progress.log.is_none() {
@@ -3997,6 +4005,37 @@ pub(super) mod tests {
         }
         let kept = inner.last_progress.lock().unwrap()[&(boss, 9)].clone();
         assert_eq!(kept.opening_warning.as_deref(), Some(warning));
+    }
+
+    /// Issue #3830: once a fan-in's merge left files conflicted, each progress its step reports
+    /// says how many, as what a reconnected requester gets does.
+    #[tokio::test]
+    async fn every_progress_after_a_fan_ins_merge_says_how_many_files_it_left_conflicted() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "join");
+        let _stop = inner.begin_serving(1, (boss, 9), &task, None).unwrap();
+        let mut said = |text: &str| {
+            inner.send_progress(&boss, 9, Progress::new(Phase::Running, text));
+            match sent.try_recv() {
+                Ok(Message::TaskProgress { progress, .. }) => progress.conflicts,
+                _ => panic!("no progress"),
+            }
+        };
+        assert_eq!(said("starting"), None);
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get_mut(&(boss, 9))
+            .unwrap()
+            .conflicts = Some(3);
+        assert_eq!(said("working"), Some(3));
+        let kept = inner.last_progress.lock().unwrap()[&(boss, 9)].clone();
+        assert_eq!(kept.conflicts, Some(3));
     }
 
     #[tokio::test]

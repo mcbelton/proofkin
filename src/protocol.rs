@@ -1933,6 +1933,10 @@ pub struct Progress {
     /// progress of the step says it again, and the claims of the work it ships wait for CI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_warning: Option<Box<str>>,
+    /// For a fan-in (`apply=a,b`): how many files the merge of the work it applies left
+    /// conflicted for its model as it started, 0 for none (#3830). Older agents don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts: Option<u32>,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

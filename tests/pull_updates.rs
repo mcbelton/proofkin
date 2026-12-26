@@ -1910,7 +1910,8 @@ impl StoppedPull<'_> {
         let ask = Ask::default();
         let prepared =
             resume::prepare_profile(self.profile, RUN, &self.boss.id().to_string(), &ask).unwrap();
-        let preview = prepared.preview(&self.boss.peers(), &SquadStore::default(), None, |_| {
+        let (peers, skills) = (self.boss.peers(), self.profile.skills());
+        let preview = prepared.preview(&peers, &SquadStore::default(), None, &skills, |_| {
             Vec::new()
         });
         let ship = &preview["failed"][0];
@@ -1923,7 +1924,8 @@ impl StoppedPull<'_> {
                 .unwrap()
                 .contains(blocker)
         );
-        let moved = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+        let moved =
+            Ask::of_cli(&[], &["ship=@replacement:checkout".into()], &[], &[], None).unwrap();
         let error = resume::start(self.boss, self.profile, RUN, &moved)
             .err()
             .expect("an unverified pull request must not move to a new peer");
@@ -2871,14 +2873,15 @@ impl StoppedPull<'_> {
             no_prs.name = "no-prs".into();
             no_prs.pull_requests = false;
             candidates[0].shares.extend([wrong_repo, read_only, no_prs]);
-            let preview =
-                resumed.preview(&candidates, &SquadStore::default(), None, |_| Vec::new());
+            let (squads, skills) = (SquadStore::default(), self.profile.skills());
+            let preview = resumed.preview(&candidates, &squads, None, &skills, |_| Vec::new());
             let ship = &preview["failed"][0];
             assert_eq!(ship["step"], "ship");
             assert_eq!(ship["pull_request"], 7);
             assert_eq!(ship["places"], json!(["@replacement:checkout"]), "{ship}");
             if self.case != Case::AutomaticTakeover {
-                ask = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+                ask = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], &[], &[], None)
+                    .unwrap();
             }
         }
 
