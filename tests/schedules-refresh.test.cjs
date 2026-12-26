@@ -483,8 +483,8 @@ test("a merged next run keeps its offset across a clock change", async () => {
     const saved = { when: "mon 09:00", when_parts: { days: ["mon"], time: "09:00" }, next_unix: next, last_run_unix: last };
     await save({ ...list({ ...saved, running: true, last_status: "running" }), time_zone: then });
     checkFinished();
-    assert.match(time(next).textContent, /09:00/);
-    assert.match(time(last).getAttribute("title"), /09:00/);
+    assert.match(time(next).textContent, /\b0?9:00\b/);
+    assert.match(time(last).getAttribute("title"), /\b0?9:00\b/);
     assert.equal(state().scheduleZone.offset_seconds, 3600);
     await reply({ ...list({ ...saved, last_status: "passed", last_run_id: "run-42" }), time_zone: then });
   }

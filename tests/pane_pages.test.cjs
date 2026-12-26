@@ -448,9 +448,33 @@ async function findCases() {
   assert.equal(pageWin.flush(), 1);
   assert.equal(pageWin.delays.at(-1), P.PANE_PAGES_FIND_MS);
   assert.deepEqual(server.urls().slice(sent), ["/api/runs?limit=20"]);
-  server.last().resolve({ runs: runs(3, 1), total: 3, next: null });
+  server.last().resolve({ runs: runs(3, 1), total: 3, next: null, schedule_names: ["smoke", "night"] });
   await settle();
   assert.equal($("#runs-count").textContent, "3");
+
+  // A schedule's name is offered even if none of its runs are on the page.
+  assert.doesNotMatch($("#runs-list").textContent, /Scheduled:/);
+  await fire($('#runs-filter [data-chip="night"]'), "click");
+  assert.equal(server.last().url, "/api/runs?schedule=night&limit=20");
+  sandbox.showScheduleRuns("smoke");
+  assert.equal(document.activeElement, $("#runs-h"));
+  assert.equal(server.last().url, "/api/runs?schedule=smoke&limit=20");
+  assert.equal(pageWin.location.hash, "#tasks?runs-schedule=smoke");
+  const saved = { ...runs(3, 3)[0], schedule: "smoke" };
+  server.last().resolve({ runs: [saved], total: 2, next: "r3", schedule_names: ["night", "smoke"] });
+  await settle();
+  assert.match($("#runs-list").textContent, /Scheduled: smoke · Plan 12/);
+  assert.equal($('#runs-filter [data-chip="smoke"]').getAttribute("aria-pressed"), "true");
+  const older = onPage.older();
+  assert.equal(server.last().url, "/api/runs?schedule=smoke&limit=20&cursor=r3");
+  server.last().resolve({ runs: [{ ...saved, id: "r1" }], total: 2, next: null });
+  await older;
+  assert.deepEqual(ids("#runs-list"), ["run-r3", "run-r1"]);
+  await fire($('#runs-filter [data-chip="*"]'), "click");
+  assert.equal(server.last().url, "/api/runs?schedule=*&limit=20");
+  await fire($('#runs-filter [data-chip="night"]'), "click");
+  assert.equal(server.last().url, "/api/runs?schedule=night&limit=20");
+  assert.equal($('#runs-filter [data-chip="*"]').getAttribute("aria-pressed"), "false");
 
   // The page loads the script after the toolbar and the find it uses.
   const at = (name) => index.indexOf(`<script src="/${name}?v={{version}}" defer></script>`);

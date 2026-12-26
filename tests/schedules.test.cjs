@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const { document, Node, $, fire, mount } = require("./fake-page.cjs");
 const { loadApp, statement } = require("./app-loader.cjs");
 
@@ -21,6 +22,7 @@ const app = loadApp({
   Date: class extends Date {
     // Already Saturday in New York, still Friday in Los Angeles.
     static now() { return Date.parse("2026-03-07T06:00:00Z"); }
+    toLocaleTimeString(_, options) { return super.toLocaleTimeString("en-US", options); }
   },
 }, ...["const relative", "const andList", "const DAY_KEYS", "const LAST_STATUS",
   "let scheduleEditing", "let whenTimer"].map(statement));
@@ -46,10 +48,10 @@ async function times() {
   };
   await app.loadSchedules();
   const card = $("#schedule-list").firstElementChild;
-  const at = /09:00(?:\sAM)? America\/New_York/g;
+  const at = /\b9:00\sAM America\/New_York/g;
   assert.equal(card.textContent.match(at).length, 4, card.textContent);
-  assert.match(card.textContent, /today 09:00/);
-  assert.match(card.querySelector(".last-run").textContent, /Skipped.*Mar 6.*09:00.*: the run before was still going/);
+  assert.match(card.textContent, /today 9:00/);
+  assert.match(card.querySelector(".last-run").textContent, /Skipped.*Mar 6.*\b9:00.*: the run before was still going/);
   assert.match(card.textContent, /Previous runPassed.*Open run/);
   for (const time of card.querySelectorAll("time")) assert.match(time.getAttribute("title"), /America\/New_York/);
   app.renderSchedules([{ ...saved, running: true, last_status: "running" }]);
@@ -65,7 +67,7 @@ async function times() {
   name.value = schedule.name;
   await submit();
   assert.equal(dialog.open, false);
-  assert.match(toasts[0], /next run today 09:00.*America\/New_York/);
+  assert.match(toasts[0], /next run today 9:00.*America\/New_York/);
   assert.deepEqual(drafts, [schedule.plan]);
 
   const local = { name: "America/Los_Angeles", offset_seconds: -28800 };
@@ -77,10 +79,10 @@ async function times() {
   await preview();
   assert.match($("#when-zone").textContent, /America\/Los_Angeles/);
   assert.doesNotMatch($("#when-preview").textContent, /Los_Angeles|UTC|today/);
-  assert.match($("#when-preview").textContent, /Mar 7.*09:00/);
+  assert.match($("#when-preview").textContent, /Mar 7.*\b9:00/);
   await submit();
   assert.equal(dialog.open, false);
-  assert.match(toasts.at(-1), /next run .*09:00/);
+  assert.match(toasts.at(-1), /next run .*\b9:00/);
   assert.doesNotMatch(toasts.at(-1), /Los_Angeles|UTC/);
   assert.doesNotMatch($("#schedule-list").textContent, /Los_Angeles|UTC/);
 
@@ -92,7 +94,7 @@ async function times() {
   };
   app.openScheduleDialog(interval);
   await preview();
-  assert.match($("#when-preview").textContent, /^Every hour\. Next runs: today 09:00.*America\/New_York/);
+  assert.match($("#when-preview").textContent, /^Every hour\. Next runs: today 9:00.*America\/New_York/);
   dialog.close();
 }
 
@@ -116,7 +118,7 @@ async function live() {
   const list = $("#schedule-list");
   const button = (card, label) => card.querySelectorAll("button").find((b) => b.textContent === label);
   for (const card of list.children) {
-    assert.match(card.textContent, /Started .*Mar 5.*09:00.*America\/New_York/);
+    assert.match(card.textContent, /Started .*Mar 5.*\b9:00.*America\/New_York/);
     assert.match(card.textContent, /Skipped.*Mar 6.*the run before was still going/);
     assert.ok(!button(card, "Open run"));
     await fire(button(card, "Show in Tasks"), "click");
@@ -137,6 +139,32 @@ async function live() {
   assert.match(list.textContent, /Passed/);
   await fire(button(list, "Open run"), "click");
   assert.deepEqual(opened, [["saved72", "daily", "Passed"]]);
+
+  const history = [
+    { id: "saved72", started_unix: running.last_run_unix, status: "passed" },
+    { id: "saved60", started_unix: unix("2026-03-04T14:00Z"), status: "failed" },
+    { id: "saved50", started_unix: unix("2026-03-03T14:00Z"), status: "cancelled" },
+  ];
+  const all = [];
+  app.showScheduleRuns = (name) => all.push(name);
+  app.renderSchedules([{ ...schedule, last_run_id: "saved72", last_status: "passed", recent_runs: history }], zone);
+  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Passed").length, 0);
+  assert.match(button(list, "Failed").getAttribute("title"), /Mar 4.*\b9:00.*America\/New_York/);
+  await fire(button(list, "Failed"), "click");
+  await fire(button(list, "Cancelled"), "click");
+  await fire(button(list, "All runs"), "click");
+  assert.deepEqual(all, ["daily"]);
+  // The agent has saved this run but is still working on its retrospective.
+  app.renderSchedules([{ ...running, last_run_id: "saved72", recent_runs: history }], zone);
+  assert.ok(!button(list, "Open run"));
+  assert.ok(!button(list, "Passed"));
+  assert.ok(button(list, "Failed"));
+  app.renderSchedules([{ ...running, recent_runs: history }], zone);
+  assert.ok(!button(list, "Open run"));
+  await fire(button(list, "Passed"), "click");
+  assert.deepEqual(opened.slice(1), [
+    ["saved60", "daily", "Failed"], ["saved50", "daily", "Cancelled"], ["saved72", "daily", "Passed"],
+  ]);
 
   // A list read while a change is still being checked can finish first, without the change.
   // The change's own late reply shows until the list is read again.
@@ -169,14 +197,170 @@ async function live() {
 
   // Same name, plan and start second, but no known live plan for this schedule.
   app.renderSchedules([{ ...running, live_plan_id: null }]);
-  assert.match(list.textContent, /Started .*Mar 5.*09:00.*America\/New_York/);
+  assert.match(list.textContent, /Started .*Mar 5.*\b9:00.*America\/New_York/);
   assert.ok(!button(list, "Show in Tasks"));
   assert.ok(!button(list, "Open run"));
 
   // In the agent's zone, too, show the actual clock time without needing a hover.
   app.renderSchedules([running], { name: "America/Los_Angeles", offset_seconds: -28800 });
-  assert.match(list.textContent, /Started .*Mar 5.*06:00/);
+  assert.match(list.textContent, /Started .*Mar 5.*\b6:00/);
   assert.doesNotMatch(list.textContent, /Los_Angeles/);
+}
+
+async function claimless() {
+  app.URLSearchParams = URLSearchParams;
+  for (const file of ["pane-filter.js", "pane-sections.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8"), app, { filename: file });
+  }
+  const win = {
+    location: { hash: "#tasks" }, history: { replaceState() {} },
+    addEventListener() {}, setTimeout() {}, clearTimeout() {},
+  };
+  app.paneSectionsInit({ win });
+  // Six schedules make the toolbar visible.
+  app.renderSchedules([
+    { ...schedule, name: "backup", last_status: "failed", last_result: "NO CLAIMS: 0/1 steps done" },
+    { ...schedule, name: "sync", last_status: "passed", last_result: "NO CLAIMS: 1/1 steps done" },
+    ...["a", "b", "c", "d"].map((name) => ({ ...schedule, name })),
+  ], zone);
+  const last = (value) => $(`#schedules-filter [data-param="last"][data-chip="${value}"]`);
+  assert.equal($("#schedules-filter-host").hidden, false);
+  assert.equal(last("no-claims"), null);
+  for (const [status, label, cls, name, count] of [
+    ["failed", "Failed", "failed", "backup", "0/1"],
+    ["passed", "Passed", "done", "sync", "1/1"],
+  ]) {
+    assert.equal(last(status).textContent, label);
+    await fire(last(status), "click");
+    const list = $("#schedule-list");
+    assert.deepEqual(list.children.map((card) => card.getAttribute("data-schedule")), [name]);
+    const tag = list.querySelector(".last-run .tag");
+    assert.equal(tag.textContent, label);
+    assert.ok(tag.className.split(/\s+/).includes(cls));
+    assert.ok(list.textContent.includes(`NO CLAIMS: ${count} steps done`));
+    await fire(last(status), "click");
+  }
+}
+
+async function focus() {
+  const card = (key) => $(`[data-schedule="${key}"]`);
+  const button = (key, label) => card(key).querySelectorAll("button").find((b) => b.textContent === label);
+  const press = async (key, label) => {
+    const action = button(key, label);
+    action.focus();
+    await fire(action, "click");
+  };
+  let rows = ["one", "two", "three"].map((name) => ({ ...schedule, name }));
+  app.confirmDialog = async () => true;
+  app.api = async (url, init) => {
+    const key = url.split("/").at(-1);
+    if (init?.method === "PATCH") {
+      rows = rows.map((s) => s.name === key ? { ...s, ...JSON.parse(init.body) } : s).reverse();
+    } else if (init?.method === "DELETE") {
+      rows = rows.filter((s) => s.name !== key);
+    }
+    return { schedules: rows, time_zone: zone };
+  };
+  await app.loadSchedules();
+  await press("one", "Pause");
+  assert.equal(document.activeElement, button("one", "Resume"));
+  await app.loadSchedules();
+  assert.equal(document.activeElement, button("one", "Resume"));
+  await press("one", "Resume");
+  assert.equal(document.activeElement, button("one", "Pause"));
+  await press("two", "Delete");
+  assert.equal(document.activeElement, card("three"));
+  assert.equal(card("three").getAttribute("tabindex"), "-1");
+  await press("three", "Delete");
+  assert.equal(document.activeElement, card("one"));
+  await press("one", "Delete");
+  assert.equal(document.activeElement, $("#schedules-h"));
+  assert.equal($("#schedules-h").getAttribute("tabindex"), "-1");
+
+  app.renderSchedules([schedule]);
+  const pending = press("daily", "Pause");
+  composer.focus();
+  await pending;
+  assert.equal(document.activeElement, composer, "a late reply doesn't take focus back");
+}
+
+async function fields() {
+  const error = $("#schedule-error");
+  const time = $("#when-time");
+  const repeat = $("#when-repeat");
+  const custom = $("#when-custom");
+  const invalid = (field) => {
+    assert.equal(document.activeElement, field);
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    assert.ok(field.getAttribute("aria-describedby").split(" ").includes(error.id));
+  };
+  const badName = "Use letters, digits, '-', '_' or '.' in the schedule's name.";
+  const spaced = "mon, wed 17:00";
+  const sent = [];
+  app.api = async (url, init) => {
+    if (url === "/api/schedule-check") return {};
+    const body = JSON.parse(init.body);
+    if (url === "/api/schedule-preview") {
+      if (body.when !== spaced) return { ok: false, error: "Not a day." };
+      return { ok: true, parts: { days: ["mon", "wed"], time: "17:00" }, next: [], time_zone: zone };
+    }
+    if (body.name === "qa bad name") throw Object.assign(new Error(badName), { body: { field: "name" } });
+    if (body.when !== spaced) throw Object.assign(new Error("Not a day."), { body: { field: "when" } });
+    sent.push(body);
+    return { schedules: [{ ...schedule, ...body }], time_zone: zone };
+  };
+  composer.value = schedule.plan;
+  name.value = "";
+  repeat.value = "daily";
+  app.openScheduleDialog();
+  assert.equal(dialog.getAttribute("aria-describedby"), "schedule-desc");
+  assert.ok($("#schedule-desc").textContent);
+  assert.equal(time.closest("label").textContent.trim(), "Time");
+  await submit();
+  invalid(name);
+  assert.equal(error.textContent, "Give the schedule a name.");
+  name.value = "qa bad name";
+  await fire(name, "input");
+  assert.ok(!name.hasAttribute("aria-invalid"));
+  $("#schedule-submit").focus();
+  await submit();
+  invalid(name);
+  assert.equal(error.textContent, badName);
+  assert.equal(name.value, "qa bad name");
+
+  name.value = "qa";
+  time.value = "";
+  await submit();
+  invalid(time);
+  assert.ok(!name.hasAttribute("aria-describedby"));
+  assert.match(time.getAttribute("aria-describedby"), /when-zone/);
+  repeat.value = "days";
+  app.syncWhenPicker();
+  await submit();
+  invalid($("#when-days input"));
+  assert.equal(time.getAttribute("aria-describedby"), "when-zone");
+  repeat.value = "interval";
+  $("#when-every").value = "";
+  app.syncWhenPicker();
+  await submit();
+  invalid($("#when-every"));
+  repeat.value = "custom";
+  custom.value = "never";
+  app.syncWhenPicker();
+  await preview();
+  assert.match(custom.getAttribute("aria-describedby"), /when-preview/);
+  await submit();
+  invalid(custom);
+  assert.equal(custom.getAttribute("aria-describedby"), "when-zone when-custom-hint schedule-error");
+  custom.value = spaced;
+  app.previewWhen();
+  await preview();
+  assert.equal(custom.getAttribute("aria-describedby"), "when-zone when-custom-hint");
+  assert.ok(!custom.hasAttribute("aria-invalid"));
+  assert.match($("#when-preview").textContent, /Monday and Wednesday at 5:00\sPM/);
+  await submit();
+  assert.equal(sent[0].when, spaced);
+  assert.equal(dialog.open, false);
 }
 
 async function check() {
@@ -207,6 +391,7 @@ async function check() {
   assert.ok(dialog.open);
   assert.equal(name.value, "daily");
   assert.equal($("#schedule-error").textContent, refusal);
+  assert.ok(!dialog.querySelector('[aria-invalid="true"]'), "plan errors don't blame schedule fields");
   assert.equal($("#schedule-warning").textContent, warning);
   assert.deepEqual(drafts, []);
   assert.deepEqual(toasts, []);
@@ -277,8 +462,8 @@ async function check() {
 }
 
 (async () => {
-  for (const section of process.argv[2] ? [process.argv[2]] : ["times", "live", "check"]) {
-    await ({ times, live, check })[section]();
+  for (const section of process.argv[2] ? [process.argv[2]] : ["times", "live", "focus", "fields", "check", "claimless"]) {
+    await ({ times, live, focus, fields, check, claimless })[section]();
     console.log(`ok: ${section}`);
   }
 })();

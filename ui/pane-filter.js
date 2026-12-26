@@ -426,7 +426,10 @@ function paneFilterBar(spec, options = {}) {
 
   function toggle(param, value) {
     const values = state.on[param] ?? [];
-    const next = values.includes(value) ? values.filter((v) => v !== value) : [...values, value];
+    // A group's "any" chip replaces specific choices, and vice versa.
+    const any = paneFilterGroup(spec, param)?.any;
+    const next = values.includes(value) ? values.filter((v) => v !== value)
+      : value === any ? [value] : [...values.filter((v) => v !== any), value];
     change({ on: { ...state.on, [param]: next }, sort: state.sort });
   }
 
@@ -441,6 +444,10 @@ function paneFilterBar(spec, options = {}) {
 
   const bar = {
     node,
+    /** Follow a link to this section with just these filters. */
+    setFilters(on) {
+      change({ on });
+    },
     get state() {
       return state;
     },

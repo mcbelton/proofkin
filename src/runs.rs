@@ -183,6 +183,9 @@ pub struct RunRecord {
     /// [`RunRecord::plan`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The schedule that launched this run, kept even if the schedule is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -199,6 +202,8 @@ pub struct ClaimResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunSummary {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     /// What the run was about, in a line (see [`RunRecord::title`]).
     pub title: String,
     pub started_unix: u64,
@@ -497,6 +502,7 @@ impl RunRecord {
             holds: None,
             released_waits: Vec::new(),
             via: None,
+            schedule: None,
             steps: plan
                 .steps
                 .iter()
@@ -737,6 +743,7 @@ impl RunRecord {
         let results = self.claim_results();
         RunSummary {
             id: self.id.clone(),
+            schedule: self.schedule.clone(),
             title: self.title(),
             started_unix: self.started_unix,
             passed: self.passed(),

@@ -3106,7 +3106,7 @@ run is an ordinary [evidence run](evidence-driven-development.md).
 ```powershell
 proofkin schedule add nightly-learn --when "daily 02:00" --playbook learn --set peer=alice --profile boss
 proofkin schedule add smoke --when "every 1h" --plan smoke.plan --profile boss
-proofkin schedule list --profile boss          # next run and the last verdict
+proofkin schedule list --profile boss          # next run, last verdict and earlier results
 proofkin schedule pause smoke --profile boss   # resume / remove
 ```
 
@@ -3132,7 +3132,7 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
 - **Time zone.** The **Schedule this plan** dialog names the agent's time zone and
   current UTC offset, for example `America/New_York (now UTC−05:00)`. If your browser is
   in the same zone, that's the only label you need. In another zone, the preview, card
-  and toast show the agent's time with its zone, for example `09:00 AM America/New_York`,
+  and toast show the agent's time with its zone, for example `9:00 AM America/New_York`,
   not the browser's time. `proofkin schedule list` names the zone and shows the UTC
   offset at each next or skipped run. The CLI asks the running web UI for the zone.
   Without one, it says the agent's zone is unknown and shows times in the shell's zone.
@@ -3186,6 +3186,27 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs
   appear as tasks, like any plan.
+- **Last run.** For a plan without `claim:` lines, the result comes from its steps:
+
+  | The run ended with | The card shows | `proofkin schedule list` shows |
+  | --- | --- | --- |
+  | every step done | **Passed**, in green | `passed` |
+  | a step failed or was skipped | **Failed**, in red | `failed` |
+  | cancelled | **Cancelled** | the cancellation verdict |
+
+  **Last run › Failed** finds failed plans even when the verdict still says
+  `NO CLAIMS: 0/1 steps done (add claim: lines to prove something)`. A plan with claims
+  is shown by its claims, as before.
+
+- **Past runs.** The card links to the five most recent saved runs, newest first. Choose
+  **Open run** for the latest result or an earlier result to open its evidence. **All runs**
+  opens **Evidence runs** filtered by the schedule's name. There, choose **Started by a
+  schedule** for all scheduled runs or a name such as `smoke` to see just its runs. You can
+  combine that filter with a verdict or a find such as `since:1w`.
+  Each new scheduled run keeps its name (**Scheduled: smoke**) even after deletion.
+  Reusing a name includes both schedules in that name's filter. Older evidence saved
+  without a schedule name stays available in the unfiltered list. `proofkin schedule list`
+  shows the earlier results newest first, below the last verdict.
 - **A running schedule.** Its card shows when the run started, in the agent's zone, and
   **Show in Tasks**, which opens that schedule's own plan in Tasks: the card is focused even
   in a collapsed group, and if the filters or the find hide it, the usual **Clear** prompt
