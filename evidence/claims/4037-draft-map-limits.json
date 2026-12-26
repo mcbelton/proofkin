@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MAP-FOLDS-AT-ANY-DEPTH",
+      "area": "plans",
+      "claim": "A drafter's repository map that doesn't fit folds the directories with the most entries, at any depth, and lists the paths in the others, so a large code or evidence folder doesn't hide the rest of what is in it.",
+      "tests": [
+        "lib::plan_draft::maps::a_map_folds_only_the_directories_that_do_not_fit_at_any_depth"
+      ]
+    },
+    {
+      "id": "DRAFT-MAPS-BUDGET",
+      "area": "plans",
+      "claim": "The drafter's repository maps hold at most 60,000 characters together: small maps stay whole and leave the rest of their share to larger ones, which are folded or cut with a note and counts. A plan in a project gets only the maps of that project's repositories.",
+      "tests": [
+        "lib::plan_draft::maps::the_maps_share_one_character_budget_that_small_maps_leave_to_large_ones",
+        "lib::plan_draft::maps::a_plan_in_a_project_gets_only_the_maps_of_its_repositories"
+      ]
+    }
+  ]
+}

@@ -124,16 +124,34 @@ impl WorkAccounts {
     /// connected with a token, which names no account, is one once an account on its host is
     /// marked as work, as its token may be that account's. None for a personal repository.
     pub fn reason(&self, host: &str, slug: &str) -> Option<WorkReason> {
+        let connected = self.connected.iter().find(|c| {
+            c.repo.host.eq_ignore_ascii_case(host) && c.repo.slug.eq_ignore_ascii_case(slug)
+        });
+        self.reason_with_account(host, connected.map(|c| &c.account))
+    }
+
+    /// The account Connect keeps for `repo`, matched exactly as [`RepoAccounts::get`] does;
+    /// [`Self::reason`] ignores case.
+    pub(crate) fn kept_account(&self, repo: &RepoRef) -> Option<&RepoAccount> {
+        self.connected
+            .iter()
+            .find(|c| &c.repo == repo)
+            .map(|c| &c.account)
+    }
+
+    /// The same check for an account Connect offers, without saving a connection.
+    pub(crate) fn reason_with_account(
+        &self,
+        host: &str,
+        account: Option<&RepoAccount>,
+    ) -> Option<WorkReason> {
         if let Some(reason) = host_reason(host) {
             return Some(reason);
         }
         if let Some(why) = &self.unreadable {
             return Some(WorkReason::Unreadable(why.clone()));
         }
-        let connected = self.connected.iter().find(|c| {
-            c.repo.host.eq_ignore_ascii_case(host) && c.repo.slug.eq_ignore_ascii_case(slug)
-        });
-        let login = match connected.map(|c| &c.account) {
+        let login = match account {
             Some(RepoAccount::GhAuth { user }) => user,
             Some(_) => {
                 return self

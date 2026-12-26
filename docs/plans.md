@@ -1137,12 +1137,17 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   to run it with a new timeout), answering as `POST /api/plans` does.
   `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
-  sent back to, what would run then, the other peers and folders the plan check accepts for
-  it, and its timeout as it ran (`timeout_secs`) and, when its timeout cancelled it, how long
-  it ran and had waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run
-  didn't say); or why it can't be resumed (`refused`). A missing run returns 404. Each
-  preview checks the saved work and current placements anew. Starting the run checks them
-  again, without using the preview.
+  sent back to, what would run then, its timeout as it ran (`timeout_secs`) and, when its
+  timeout cancelled it, how long it ran and had waited (`timed_out`: `ran_secs` and
+  `waited_secs`, null where its run didn't say); or why it can't be resumed (`refused`).
+  If `placements_pending` is true,
+  `GET /api/runs/{id}/resume-preview/placements` lists the other peers and folders each
+  step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
+  For a step continuing an open pull request, the placement row also says whether its
+  previous peer is available (`original_online`), checked alongside the alternatives.
+  Both reads check the saved work independently and return 404 for a missing run.
+  Starting the run checks the saved work and the chosen placements again, without using
+  either preview response.
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.
@@ -2222,6 +2227,22 @@ lists those that make it wait first, then the shared docs, apart.
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](plan-conventions.md)).
+- **Repository maps** for step folders: one per linked repository, even when several
+  folders share it. Each map lists tracked paths, never file contents, at the
+  [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
+  even if the repository has no usable conventions. A plan in a project gets only the maps
+  of that project's repositories. A map has at most 2,000 entries, and all the maps
+  together at most 60,000 characters: what the smaller maps leave goes to the larger ones.
+  When a map doesn't fit, a note gives its total, and the directories with the most
+  entries, at any depth, are folded into counts. If the root still has too many entries,
+  one count covers the rest. A folded map first lists, under **Named by the goal or issue**,
+  the paths your request or the issue names that are tracked at that commit, even those in a
+  folded directory, in up to half of the map. A path they name that isn't tracked there
+  stays out. A path that ends in whitespace, or has a control character, a hidden character,
+  a backslash or a quote, is shown in quotes, with those characters escaped.
+  The model is told to name only listed paths or paths a step creates, so the plan check and
+  `wait: overlapping` can find work on the same files. If the linked clone has no
+  branch commit or local Git can't list its paths, drafting continues without that map.
 - **Your decisions** ([`owner-decisions`](owner-decisions.md)): the last of them that fit
   in 6,000 characters, as external content, ahead of the lessons; the model is told they
   outrank any lesson, and not to copy them into the plan. A plan a lead drafts in a

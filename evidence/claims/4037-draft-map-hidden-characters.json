@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MAP-HIDDEN-CHARACTERS",
+      "area": "plans",
+      "claim": "A drafter's repository map       quotes and escapes tracked names, folded directories' too, that have a control character, a hidden character, a backslash or a quote, so the prompt doesn't drop a character and name another file, and no two paths look the same.",
+      "tests": [
+              "lib::plan_draft::maps::hidden_characters_in_mapped_names_are_escaped_so_the_prompt_keeps_them",
+              "lib::plan_draft::maps::mapped_names_the_prompt_would_change_are_quoted_so_no_two_paths_look_the_same"
+      ]
+    }
+  ]
+}

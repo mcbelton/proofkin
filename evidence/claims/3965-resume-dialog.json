@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-DIALOG-PLACEMENTS",
+      "area": "web ui",
+      "claim": "Resume… shows what it reuses and runs and accepts a submission while the placement check is still pending. Other peers and folders fill in by step without losing timeouts, send-back choices, the note or focus. Only Move step takes focus from Cancel to the new selector. Closing cancels the read, late answers cannot change a reopened dialog, and a failed or incomplete placement read shows beside the choices without blocking resume. A refusal to resume disables the form even if an outstanding start then fails.",
+      "tests": [
+        "ui::an_evidence_run_shows_loading_at_once_and_shares_a_pending_read",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    }
+  ]
+}

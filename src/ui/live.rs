@@ -941,6 +941,145 @@ mod tests {
         cancelled["run"].as_str().unwrap().to_owned()
     }
 
+    #[tokio::test]
+    async fn older_resumes_name_the_original_plan_only_for_steps_that_never_started_here() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let text = "build @one Build";
+        let done = serde_json::from_value(json!({
+            "status": "done", "peer": "one", "output": "done"
+        }))
+        .unwrap();
+        let run = super::super::tests::record("first", text, vec![("build", done)], 1);
+        run.save(&profile.runs_dir()).unwrap();
+        let task = |id, plan, run: &str, resumes: &str, step: &str| {
+            json!({
+                "id": id, "plan": plan, "run": run, "resumes": resumes, "step": step,
+                "status": "done", "provider": Provider::Copilot, "prompt": step,
+                "target": "one", "started_ms": 100, "finished_ms": 101, "card": {"peer": "one"}
+            })
+        };
+        // The first plan's tasks are gone. The second did its own review.
+        let mut review = task(5, 3, "second", "first", "review");
+        review["card"]["started_ms"] = json!(100);
+        let saved = json!({ "tasks": [
+            task(4, 3, "second", "first", "build"), review,
+            task(7, 6, "third", "second", "build"), task(8, 6, "third", "second", "review")
+        ] });
+        std::fs::write(profile.tasks_path(), saved.to_string()).unwrap();
+        let (agent, server, _) = serve(root.path()).await;
+        {
+            let tasks = server.shared.tasks.lock().unwrap();
+            let origin = json!({ "plan": 1, "run": "first", "task": null });
+            for build in [&tasks[0], &tasks[2]] {
+                assert_eq!(build.summary()["carried_from"], origin);
+                assert!(build.card.started_ms.is_none());
+            }
+            assert!(tasks[1].carried_from.is_none());
+            assert_eq!(
+                tasks[3].summary()["carried_from"],
+                json!({ "plan": 3, "run": "second", "task": 5 })
+            );
+        }
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_steps_keep_their_original_tasks_times_waits_and_attempts_across_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let text = "track: off\nretro: off\ncode @one Code\ndocs @two Docs\n\
+                    join after code,docs @three Join\nok after join approve @me Ready?";
+        let mut states = Vec::new();
+        let mut tasks = Vec::new();
+        for (id, step, peer, start, end) in [
+            (11, "code", "one", 100, 400),
+            (12, "docs", "two", 150, 300),
+            (13, "join", "three", 410, 600),
+            (14, "ok", "you", 620, 700),
+        ] {
+            let status = if step == "ok" { "cancelled" } else { "done" };
+            let state = json!({ "status": status, "peer": peer, "output": step, "by": "boss" });
+            states.push((step, serde_json::from_value(state).unwrap()));
+            tasks.push(json!({
+                "id": id, "plan": 10, "run": "original", "step": step, "status": status,
+                "provider": Provider::Copilot, "prompt": step, "target": peer,
+                "started_ms": start + 1, "finished_ms": end,
+                "card": {
+                    "peer": peer, "started_ms": start, "attempt": 2, "attempts": 3,
+                    "waits": [{ "kind": "slot", "since_ms": start, "until_ms": start + 10 }]
+                }
+            }));
+        }
+        let mut run = super::super::tests::record("original", text, states, 10);
+        run.boss_id = profile.identity().unwrap().public().to_string();
+        run.save(&profile.runs_dir()).unwrap();
+        std::fs::write(profile.tasks_path(), json!({ "tasks": tasks }).to_string()).unwrap();
+
+        let (agent, server, profile) = serve(root.path()).await;
+        let s = &server.shared;
+        let mut previous = run.id;
+        for round in 1..=2 {
+            let ready =
+                crate::resume::start(&agent, &profile, &previous, &Default::default()).unwrap();
+            let started = start_resumed(s, ready, None).unwrap();
+            // Before the runner gets a turn, only the reused steps have any history.
+            {
+                let views = s.tasks.lock().unwrap();
+                for old in &tasks {
+                    let id = started.steps[old["step"].as_str().unwrap()];
+                    let view = views.iter().find(|t| t.id == id).unwrap();
+                    let task = json!(view);
+                    assert_eq!(task["resumes"], previous);
+                    if old["step"] == "ok" {
+                        assert_eq!(task["status"], "waiting");
+                        assert!(task.get("carried_from").is_none());
+                        assert!(task["finished_ms"].is_null());
+                        for key in ["peer", "started_ms", "waits", "attempt", "attempts"] {
+                            assert!(task["card"].get(key).is_none(), "{key}: {task}");
+                        }
+                        continue;
+                    }
+                    let origin = json!({ "plan": 10, "run": "original", "task": old["id"] });
+                    for row in [task, view.summary()] {
+                        assert_eq!(row["carried_from"], origin);
+                        assert_eq!(row["started_ms"], old["started_ms"]);
+                        assert_eq!(row["finished_ms"], old["finished_ms"]);
+                        for key in ["peer", "started_ms", "waits", "attempt", "attempts"] {
+                            assert_eq!(row["card"][key], old["card"][key], "{key}: {row}");
+                        }
+                        assert!(row["plan_run"]["started_ms"].as_u64().unwrap() > 700);
+                    }
+                }
+            }
+            previous = cancel_at_signoff(s, &json!(started.steps["ok"])).await;
+            if round == 1 {
+                // Resume again with only the saved copies, not the original plan's tasks.
+                let restored = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let (mut saved, _, _) = load_tasks(&profile.tasks_path(), s.clock);
+                        saved.retain(|t| t.run.as_ref() == Some(&previous));
+                        if saved.len() == tasks.len() {
+                            break saved;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the resumed tasks were saved");
+                // With no room left, pruning must still keep the new plan's done steps
+                // together with its last, waiting one.
+                let mut views = s.tasks.lock().unwrap();
+                *views = restored;
+                let live = |n| super::super::tests::task(1000 + n, "running", None);
+                views.extend((0..TASK_LIMIT as u64).map(live));
+            }
+        }
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// `GET /api/state` keeps the run links and pending automatic resumes (#1003): two calls
     /// with no run change between them read the runs once, and a run resumed, then saved,
     /// between calls is in the next call's links, which `GET /api/runs` answers too, and

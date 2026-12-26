@@ -186,6 +186,85 @@ async function resumePreview() {
   assert.equal(submit.getAttribute("aria-disabled"), "true");
   await fire($("#resume-cancel"), "click");
   assert.equal($("#run-report").textContent, details.report);
+
+  const split = { ...preview, placements_pending: true, failed: [{
+    step: "ship", cancelled: true, on: "@w1:app", movable: true, send_back: [],
+  }] };
+  const opening = open();
+  calls.at(-1).resolve(split);
+  await opening;
+  const stale = calls.at(-1);
+  assert.equal(stale.url, "/api/runs/r1/resume-preview/placements");
+  assert.match($("#resume-lists").textContent, /Reused \(1\).*build.*Runs \(1\).*ship/);
+  assert.ok(!submit.hasAttribute("aria-disabled"));
+  await fire($("#resume-cancel"), "click");
+  const next = open();
+  calls.at(-1).resolve(split);
+  await next;
+  const timeout = $("#resume-timeout-ship");
+  timeout.value = "3h";
+  timeout.focus();
+  await fire(timeout, "input");
+  stale.resolve({ failed: [{ step: "ship", places: ["@old:app"] }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal($("#resume-on-ship"), null);
+  calls.at(-1).resolve({ failed: [{ step: "ship", places: ["@new:app"] }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match($("#resume-on-ship").textContent, /@new:app/);
+  assert.equal(document.activeElement, timeout);
+  assert.equal($("#resume-timeout-ship").value, "3h");
+  await fire($("#resume-cancel"), "click");
+
+  const changed = open();
+  calls.at(-1).resolve(split);
+  await changed;
+  const checking = calls.at(-1);
+  const starting = fire($("#resume-form"), "submit");
+  assert.equal(calls.at(-1).url, "/api/runs/r1/resume");
+  checking.resolve({ refused });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal($("#resume-lists").textContent, "");
+  assert.ok($("#resume-failed fieldset").disabled);
+  calls.at(-1).reject(new Error("The start timed out."));
+  await starting;
+  assert.equal($("#resume-error").textContent, refused);
+  assert.equal(submit.getAttribute("aria-disabled"), "true");
+  const last = calls.length;
+  await fire($("#resume-form"), "submit");
+  assert.equal(calls.length, last);
+  await fire($("#resume-cancel"), "click");
+
+  // The start has the choices as they were: none can be edited until it fails, not even the
+  // places that arrive meanwhile.
+  const held = open();
+  calls.at(-1).resolve(split);
+  await held;
+  const places = calls.at(-1);
+  const edited = $("#resume-timeout-ship");
+  edited.focus();
+  const posting = fire($("#resume-form"), "submit");
+  const post = calls.at(-1);
+  assert.equal(post.url, "/api/runs/r1/resume");
+  assert.equal(document.activeElement, submit, "the focus isn't left on a disabled field");
+  places.resolve({ failed: [{ step: "ship", places: ["@new:app"] }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok($("#resume-on-ship").closest("fieldset").disabled);
+  assert.ok($("#resume-note").readOnly);
+  post.reject(new Error("The start timed out."));
+  await posting;
+  assert.equal($("#resume-error").textContent, "The start timed out.");
+  assert.ok(!$("#resume-on-ship").closest("fieldset").disabled);
+  assert.ok(!$("#resume-note").readOnly);
+  assert.equal(document.activeElement, edited);
+  await fire($("#resume-cancel"), "click");
+
+  const pull = open();
+  calls.at(-1).resolve({ ...split, failed: [{ ...split.failed[0], pull_request: 7 }] });
+  await pull;
+  calls.at(-1).resolve({ failed: [{ step: "ship", places: [], original_online: true }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match($("#resume-failed").textContent, /follows the open pull request from its previous peer/);
+  await fire($("#resume-cancel"), "click");
 }
 
 async function moveWaitingStep() {
@@ -199,15 +278,23 @@ async function moveWaitingStep() {
     reused: ["build"], runs: ["ship"], failed: [ship],
   };
   const settle = () => new Promise((resolve) => setImmediate(resolve));
-  for (const moved of [false, true]) {
+  for (const [split, moved] of [[false, false], [false, true], [true, false], [true, true]]) {
     const moving = app.resumeWaitingStep({ id: 7, plan: 3, step: "ship" }, button);
     await settle();
     assert.equal(calls.at(-1).url, "/api/tasks/7");
     calls.at(-1).resolve({ run: "r1" });
     await settle();
     assert.equal(calls.at(-1).url, "/api/runs/r1/resume-preview");
-    if (moved) $("#resume-submit").focus();
-    calls.at(-1).resolve(preview);
+    if (!split && moved) $("#resume-submit").focus();
+    calls.at(-1).resolve(split ? { ...preview, placements_pending: true, failed: [{ ...ship, places: [] }] } : preview);
+    if (split) {
+      await settle();
+      assert.equal(calls.at(-1).url, "/api/runs/r1/resume-preview/placements");
+      assert.equal(document.activeElement, $("#resume-cancel"));
+      if (moved) $("#resume-submit").focus();
+      calls.at(-1).resolve({ failed: [ship] });
+      await settle();
+    }
     await moving;
     assert.equal(document.activeElement, moved ? $("#resume-submit") : document.getElementById("resume-on-ship"));
     await fire($("#resume-cancel"), "click");

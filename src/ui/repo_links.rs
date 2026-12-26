@@ -50,6 +50,9 @@ pub(super) async fn link_repo(
         .collect();
     let checks = crate::shares::parse_checks(&checks).map_err(|e| bad_request(format!("{e:#}")))?;
     let name = body.name.filter(|n| !n.trim().is_empty());
+    crate::start::check_link_host(&profile, &body.repo, None)
+        .await
+        .map_err(link_error)?;
     let repo_notes =
         check_link_grant(&s, &profile, &body.repo, name.as_deref(), &body.grant).await?;
     let (repo, shares) =
@@ -74,6 +77,14 @@ pub(super) async fn link_repo(
     s.repo_accounts.changed();
     s.start_changed();
     Ok(Json(json!({ "name": repo.name, "branch": repo.branch })))
+}
+
+fn link_error(error: anyhow::Error) -> ApiError {
+    let (status, Json(mut body)) = bad_request(format!("{error:#}"));
+    if let Some(connect) = error.downcast_ref::<crate::start::ConnectInstead>() {
+        body["connect"] = json!(connect);
+    }
+    (status, Json(body))
 }
 
 /// Grants folder `folder` to the allowlisted peers named in `grant`.
@@ -322,7 +333,7 @@ async fn check_link_grant(
         .github()
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let (host, slug) =
-        crate::github::parse_repo(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
+        crate::github::parse_link(input, &creds.host).map_err(|e| bad_request(format!("{e:#}")))?;
     let folder = match name {
         Some(name) => name.to_owned(),
         None => crate::github::default_name(&slug).map_err(|e| bad_request(format!("{e:#}")))?,
@@ -622,4 +633,130 @@ pub(super) fn keep_clones_current(s: &AppState) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo_account::{RepoAccounts, WorkAccount};
+    use crate::start::tests::with_fake_gh;
+
+    #[test]
+    fn link_repo_offers_the_hosts_login_and_warns_only_for_work() {
+        with_fake_gh(
+            "ui::repo_links::tests::link_repo_offers_the_hosts_login_and_warns_only_for_work",
+            async |dir| {
+                let boss = crate::ui::images::tests::boss().await;
+                let profile = &boss.server.shared.info.profile;
+                profile.set_github("alice", "github.com").unwrap();
+                let status = dir.join("auth-status.json");
+                let mut hosts = json!({
+                    "github.com": [{"state":"success", "login":"alice"}],
+                    "corp.ghe.com": [
+                        {"state":"success", "login":"other"},
+                        {"state":"success", "login":"alice-corp", "active":true}
+                    ]
+                });
+                std::fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                let refused = async |repo: &str| {
+                    let (code, body) = boss.post("/api/repos", json!({"repo": repo})).await;
+                    assert_eq!(code, 400, "{body}");
+                    assert!(
+                        body["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Connect a repository")
+                    );
+                    let connect = &body["connect"];
+                    assert!(
+                        connect["reason"]
+                            .as_str()
+                            .unwrap()
+                            .contains("profile's own GitHub account")
+                    );
+                    connect.clone()
+                };
+                let corp = refused("corp.ghe.com/acme/app").await;
+                assert_eq!(corp["host"], "corp.ghe.com");
+                assert_eq!(corp["url"], "https://corp.ghe.com/acme/app");
+                assert_eq!(corp["account"], "alice-corp");
+                let (code, offered) = boss
+                    .post("/api/repo-connect/accounts", json!({"url": corp["url"]}))
+                    .await;
+                assert_eq!(code, 200, "{offered}");
+                let options = &offered["choices"][0]["fields"][0]["options"];
+                assert_eq!(options, &json!(["other", corp["account"]]));
+                assert!(corp["login_command"].is_null());
+                assert_eq!(corp["work"], true);
+                let note = corp["work_note"].as_str().unwrap();
+                for text in [
+                    "work repository",
+                    "company-managed",
+                    "corp.ghe.com",
+                    "(own)",
+                    "(off)",
+                ] {
+                    assert!(note.contains(text), "{note}");
+                }
+
+                hosts["corp.ghe.com"] = json!([{"state":"failure", "login":"alice-corp"}]);
+                std::fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                let missing = refused("https://corp.ghe.com/acme/app.git").await;
+                assert_eq!(missing["url"], corp["url"]);
+                assert!(missing["account"].is_null());
+                assert_eq!(
+                    missing["login_command"],
+                    "gh auth login --hostname corp.ghe.com"
+                );
+                assert_eq!(missing["work"], true);
+                assert_eq!(missing["work_note"], note);
+
+                profile.set_github("alice-corp", "corp.ghe.com").unwrap();
+                let repo = "github.com/acme/app";
+                let personal = refused(repo).await;
+                assert_eq!(personal["account"], "alice");
+                assert_eq!(personal["work"], false);
+                assert!(personal.get("work_note").is_none());
+                let marked = WorkAccount::new("github.com", "Alice").unwrap();
+                profile.mark_work_account(&marked, true).unwrap();
+                let work = refused(repo).await;
+                assert_eq!(work["work"], true);
+                assert!(work["work_note"].as_str().unwrap().contains("github.com"));
+
+                // Connect keeps a repository's account even when gh has another active one.
+                hosts["github.com"] = json!([
+                    {"state":"success", "login":"alice", "active":true},
+                    {"state":"success", "login":"personal"}
+                ]);
+                std::fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                let connections = json!({"accounts": [
+                    {"host":"github.com", "slug":"acme/app",
+                     "account":{"kind":"gh-auth", "user":"personal"}},
+                    {"host":"github.com", "slug":"acme/token",
+                     "account":{"kind":"github-token"}}
+                ]});
+                std::fs::write(RepoAccounts::path(&profile.dir), connections.to_string()).unwrap();
+                let kept = refused(repo).await;
+                assert_eq!(kept["account"], "personal");
+                assert_eq!(kept["work"], false);
+                assert!(kept.get("work_note").is_none());
+                assert_eq!(refused("github.com/acme/token").await["work"], true);
+
+                // Connect keeps no account for another casing, so the active login decides.
+                hosts["github.com"] = json!([{"state":"success", "login":"alice", "active":true}]);
+                std::fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                assert_eq!(refused(repo).await["work"], false);
+                let recased = refused("github.com/acme/App").await;
+                let (code, offered) = boss
+                    .post("/api/repo-connect/accounts", json!({"url": recased["url"]}))
+                    .await;
+                assert_eq!(code, 200, "{offered}");
+                assert!(offered["kept"].is_null());
+                assert_eq!(recased["account"], "alice");
+                assert_eq!(recased["work"], true);
+                assert!(!profile.repos_path().exists());
+                boss.agent.shutdown().await;
+            },
+        );
+    }
 }

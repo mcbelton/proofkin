@@ -372,6 +372,14 @@ pub fn reused_workiq(
         .collect()
 }
 
+/// The plan that actually ran a reused step. Its task may already have been cleared.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CarriedFrom {
+    pub plan: u64,
+    pub run: String,
+    pub task: Option<u64>,
+}
+
 /// A stopped run made ready to resume (see [`prepare`]).
 #[derive(Debug, Clone)]
 pub struct Resumed {
@@ -401,6 +409,13 @@ pub struct Resumed {
     /// (see [`plan::Resume::kept_branches`]).
     pub(crate) kept_branches: BTreeSet<String>,
     requested_pulls: BTreeSet<String>,
+}
+
+struct PreviewStep<'a> {
+    step: &'a Step,
+    peer: Option<&'a str>,
+    error: Option<&'a str>,
+    movable: bool,
 }
 
 /// Where a resumed pull request step goes on with its pull request (see
@@ -1418,6 +1433,15 @@ impl Resumed {
         running_plan(&self.plan, &self.reused)
     }
 
+    /// Where a reused step ran, unless its task already names an earlier origin.
+    pub(crate) fn carried_from(&self, task: Option<u64>) -> Option<CarriedFrom> {
+        Some(CarriedFrom {
+            plan: self.earlier.plan?,
+            run: self.earlier.id.clone(),
+            task,
+        })
+    }
+
     /// What the new run is kept with while it goes (see [`Resuming`]).
     pub fn resuming(&self) -> Resuming {
         Resuming {
@@ -1498,17 +1522,7 @@ impl Resumed {
         carried
     }
 
-    /// What resuming it reuses and runs when each failed step runs again where it ran, for the
-    /// Resume… dialog: each step in plan order with how it ended there and the steps it runs
-    /// after, and each failed step with where it ran, the steps its work would be sent back
-    /// to (none: it can only run again) and every step that would run then, and, for a model
-    /// or team step, the other places of `peers` and `squads` it could run on that `check`,
-    /// the plan check, accepts (see [`Resumed::places`]). Each failed step says its timeout as
-    /// it ran (`timeout_secs`), whether it takes one (`takes_timeout`: an availability step
-    /// doesn't), when its timeout cancelled it, how long it ran and had waited at its member
-    /// (`timed_out`, in seconds; null where its run didn't say), and what it took the last time
-    /// it ran, from the run's ledger `ledger` (`last_run`, see [`last_run`]), for the dialog to
-    /// offer it another timeout (#1629, #2535).
+    /// The combined preview keeps calling the caller's plan check on this thread.
     pub fn preview(
         &self,
         peers: &[PeerInfo],
@@ -1516,19 +1530,68 @@ impl Resumed {
         ledger: Option<&RunLedger>,
         check: impl Fn(&Plan) -> Vec<Problem>,
     ) -> Value {
-        let ended = |id: &str| {
-            self.earlier
-                .steps
-                .iter()
-                .find(|s| s.step.id == id)
-                .map(|s| &s.state)
-        };
+        let mut summary = self.preview_summary(ledger);
+        summary
+            .as_object_mut()
+            .unwrap()
+            .remove("placements_pending");
+        let base = self.errors(&check(&self.plan));
+        let failed = summary["failed"].as_array_mut().unwrap();
+        for (row, (step, mut places)) in failed.iter_mut().zip(self.placement_rows(peers, squads)) {
+            let pull = self.pulls.get(&step.id);
+            if pull.is_none() {
+                places.retain(|place| self.accepts_placement(&step.id, place, &base, &check));
+            }
+            row["original_online"] = json!(pull.is_some_and(|p| p.original_online(step, peers)));
+            row["places"] = json!(places);
+        }
+        summary
+    }
+
+    fn ended(&self, id: &str) -> Option<&StepState> {
+        self.earlier
+            .steps
+            .iter()
+            .find(|s| s.step.id == id)
+            .map(|s| &s.state)
+    }
+
+    /// Both parts name the same steps in plan order, including movable cancellations.
+    fn failed_steps(&self) -> impl Iterator<Item = PreviewStep<'_>> {
+        self.plan.steps.iter().filter_map(|step| {
+            let state = self.ended(&step.id)?;
+            let movable = self.pulls.contains_key(&step.id) || can_retarget(step, Some(state));
+            let (peer, error) = match state {
+                StepState::Failed { peer, error, .. } => (peer, Some(error.as_str())),
+                StepState::Cancelled { peer, .. } if movable => (peer, None),
+                _ => return None,
+            };
+            Some(PreviewStep {
+                step,
+                peer: peer.as_deref(),
+                error,
+                movable,
+            })
+        })
+    }
+
+    /// What resuming it reuses and runs when each failed step runs again where it ran, for the
+    /// Resume… dialog: each step in plan order with how it ended there and the steps it runs
+    /// after, and each failed step with where it ran, the steps its work would be sent back
+    /// to (none: it can only run again) and every step that would run then. Other places
+    /// are checked separately by [`Self::placements`]. Each failed step says its timeout as
+    /// it ran (`timeout_secs`), whether it takes one (`takes_timeout`: an availability step
+    /// doesn't), when its timeout cancelled it, how long it ran and had waited at its member
+    /// (`timed_out`, in seconds; null where its run didn't say), and what it took the last time
+    /// it ran, from the run's ledger `ledger` (`last_run`, see [`last_run`]), for the dialog to
+    /// offer it another timeout (#1629, #2535).
+    pub(crate) fn preview_summary(&self, ledger: Option<&RunLedger>) -> Value {
         let steps: Vec<Value> = self
             .plan
             .steps
             .iter()
             .map(|s| {
-                let status = match ended(&s.id) {
+                let status = match self.ended(&s.id) {
                     Some(StepState::Done { .. }) => "done",
                     Some(StepState::Failed { .. }) => "failed",
                     Some(StepState::Skipped { .. }) => "skipped",
@@ -1538,29 +1601,19 @@ impl Resumed {
                 json!({ "step": s.id, "status": status, "after": s.after })
             })
             .collect();
-        let base = self.errors(&check(&self.plan));
+        let mut placements_pending = false;
         let failed: Vec<Value> = self
-            .plan
-            .steps
-            .iter()
-            .filter_map(|step| {
-                let state = ended(&step.id);
+            .failed_steps()
+            .map(|failed| {
+                let step = failed.step;
+                placements_pending |= failed.movable;
                 let pull = self.pulls.get(&step.id);
-                let movable = pull.is_some() || can_retarget(step, state);
-                let (peer, cancelled) = match state {
-                    Some(StepState::Failed { peer, .. }) => (peer, false),
-                    Some(StepState::Cancelled { peer, .. }) if movable => (peer, true),
-                    _ => return None,
-                };
-                let timed_out = match state {
-                    Some(StepState::Failed { error, .. }) => TimedOut::of_error(error),
-                    _ => None,
-                };
+                let timed_out = failed.error.and_then(TimedOut::of_error);
                 let mut send_back = self.send_back.get(&step.id).cloned().unwrap_or_default();
                 // A step that never reached a peer couldn't review work, but the boss
                 // may have found that the work was missing.
-                if peer.is_none() {
-                    send_back.retain(|source| !committed(ended(source)));
+                if failed.peer.is_none() {
+                    send_back.retain(|source| !committed(self.ended(source)));
                 }
                 let mut running: BTreeSet<String> = self.runs.iter().cloned().collect();
                 running.extend(send_back.iter().cloned());
@@ -1575,58 +1628,140 @@ impl Resumed {
                         .filter(|id| running.contains(*id))
                         .collect()
                 };
-                let places = if let Some(pull) = pull {
-                    let here = place_of(step);
-                    pull.places(peers)
-                        .into_iter()
-                        .filter(|p| p != &here)
-                        .collect()
-                } else if movable {
-                    self.places(step, peers, squads, &check, &base)
-                } else {
-                    Vec::new()
-                };
-                Some(json!({
+                json!({
                     "step": step.id,
-                    "cancelled": cancelled,
-                    "peer": peer,
+                    "cancelled": failed.error.is_none(),
+                    "peer": failed.peer,
                     "on": place_of(step),
                     "pull_request": pull.map(|p| p.request.pull.number),
                     "pull_request_wait": pull.and_then(|p| {
                         p.repository().err().map(|error| p.repository_wait(&error))
                     }),
-                    "original_online": pull.is_some_and(|p| p.original_online(step, peers)),
                     "send_back": send_back,
                     "runs_if_sent_back": then,
-                    "movable": movable,
-                    "places": places,
+                    "movable": failed.movable,
                     "timeout_secs": step.timeout,
                     "takes_timeout": step.availability.is_none(),
                     "timed_out": timed_out.map(|t| {
                         json!({ "ran_secs": t.ran, "waited_secs": t.waited })
                     }),
                     "last_run": last_run(ledger, &step.id),
-                }))
+                })
             })
             .collect();
-        json!({ "steps": steps, "reused": self.reused, "runs": self.runs, "failed": failed })
+        json!({
+            "steps": steps, "reused": self.reused, "runs": self.runs, "failed": failed,
+            "placements_pending": placements_pending,
+        })
+    }
+
+    fn placement_rows(&self, peers: &[PeerInfo], squads: &SquadStore) -> Vec<(&Step, Vec<String>)> {
+        self.failed_steps()
+            .map(|failed| {
+                let step = failed.step;
+                let places = if let Some(pull) = self.pulls.get(&step.id) {
+                    let here = place_of(step);
+                    pull.places(peers)
+                        .into_iter()
+                        .filter(|p| p != &here)
+                        .collect()
+                } else if failed.movable {
+                    self.candidates(step, peers, squads)
+                } else {
+                    Vec::new()
+                };
+                (step, places)
+            })
+            .collect()
+    }
+
+    /// Reject errors on the moved step and any other new error that would stop the run.
+    fn accepts_placement(
+        &self,
+        id: &str,
+        place: &str,
+        base: &[String],
+        check: impl FnOnce(&Plan) -> Vec<Problem>,
+    ) -> bool {
+        let Ok((target, folder)) = parse_on(place) else {
+            return false;
+        };
+        let mut plan = self.plan.clone();
+        let moved = plan.steps.iter_mut().find(|s| s.id == id).unwrap();
+        moved.target = target;
+        if folder.is_some() {
+            moved.share = folder;
+        }
+        let problems = check(&plan);
+        !problems
+            .iter()
+            .any(|p| p.error && p.step.as_deref() == Some(id))
+            && self.errors(&problems).iter().all(|e| base.contains(e))
+    }
+
+    /// Check independent moves against the unchanged plan, not against one another.
+    /// Pull request takeovers have their own repository and signer checks.
+    /// Once `abandoned`, it starts no other check, waits for those running and returns None.
+    pub(crate) fn placements(
+        &self,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        check: impl Fn(&Plan, Option<(&str, &str)>) -> Vec<Problem> + Sync,
+        abandoned: impl Fn() -> bool + Sync,
+    ) -> Option<Vec<(&Step, Vec<String>)>> {
+        if abandoned() {
+            return None;
+        }
+        let mut rows = self.placement_rows(peers, squads);
+        // Bound the number of plan clones and workers even with many steps and folders.
+        // Fill the existing slots so completion order never changes the menu order.
+        let jobs: Vec<_> = rows
+            .iter_mut()
+            .filter(|(step, _)| !self.pulls.contains_key(&step.id))
+            .flat_map(|(step, places)| {
+                let id = step.id.as_str();
+                places.iter_mut().map(move |place| (id, place))
+            })
+            .collect();
+        if !jobs.is_empty() {
+            let base = self.errors(&check(&self.plan, None));
+            let accepted = |id: &str, place: &str| {
+                self.accepts_placement(id, place, &base, |plan| check(plan, Some((id, place))))
+            };
+            let workers = jobs.len().min(16);
+            let pending = std::sync::Mutex::new(jobs.into_iter());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        while !abandoned() {
+                            let Some((id, place)) = pending.lock().unwrap().next() else {
+                                break;
+                            };
+                            if !accepted(id, place) {
+                                place.clear();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        // The places left unchecked must not pass for accepted ones.
+        if abandoned() {
+            return None;
+        }
+        for (_, places) in &mut rows {
+            places.retain(|p| !p.is_empty());
+        }
+        Some(rows)
     }
 
     /// The other places failed step `step` could run on again: each folder of `peers`
     /// (`@peer:folder`) and of the members of `squads` (`#squad:folder`; `#any`: of every
     /// peer), or for a step that names no folder, each peer and squad (`@peer`, `#squad`);
-    /// those where `check`, the plan check, finds no error in it, and none in the steps that
-    /// run or the plan but `base`, the errors they have where it is now. Peers first, each
+    /// before checking the plan at each place. Peers first, each
     /// list sorted; for a step that checks the work of a reused step (`apply=`), the peers
     /// other than the one that made that work come before it.
-    fn places(
-        &self,
-        step: &Step,
-        peers: &[PeerInfo],
-        squads: &SquadStore,
-        check: &impl Fn(&Plan) -> Vec<Problem>,
-        base: &[String],
-    ) -> Vec<String> {
+    fn candidates(&self, step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Vec<String> {
         let maker = plan::made_by(step, &self.finished);
         let (mut on_peers, mut on_maker) = (BTreeSet::new(), BTreeSet::new());
         for peer in peers {
@@ -1666,23 +1801,6 @@ impl Resumed {
             .chain(on_maker)
             .chain(on_squads)
             .filter(|place| place != &here)
-            .filter(|place| {
-                let Ok((target, folder)) = parse_on(place) else {
-                    return false;
-                };
-                let mut plan = self.plan.clone();
-                if let Some(moved) = plan.steps.iter_mut().find(|s| s.id == step.id) {
-                    moved.target = target;
-                    if folder.is_some() {
-                        moved.share = folder;
-                    }
-                }
-                let problems = check(&plan);
-                !problems
-                    .iter()
-                    .any(|p| p.error && p.step.as_ref() == Some(&step.id))
-                    && self.errors(&problems).iter().all(|e| base.contains(e))
-            })
             .collect()
     }
 }
@@ -2975,13 +3093,71 @@ review after impl @w:app apply=impl check it";
             offers: Default::default(),
             refusals: Vec::new(),
         };
-        let peers = [peer("w1"), peer("w2"), peer("w3")];
-        let preview = resumed.preview(&peers, &SquadStore::default(), None, |_| Vec::new());
+        let peers = [peer("w1"), peer("w2"), peer("w3"), peer("w4")];
+        let squads = SquadStore::default();
+        let check = |plan: &Plan| {
+            if place_of(&plan.steps[1]) != "@w4:app" {
+                return Vec::new();
+            }
+            vec![Problem {
+                step: Some("review".into()),
+                claim: None,
+                code: None,
+                error: true,
+                info: false,
+                message: "w4 lacks the required check".into(),
+                details: Vec::new(),
+                fixes: Vec::new(),
+            }]
+        };
+        let checked = std::cell::RefCell::new(Vec::new());
+        let preview = resumed.preview(&peers, &squads, None, |plan| {
+            checked.borrow_mut().push(place_of(&plan.steps[1]));
+            check(plan)
+        });
+        assert_eq!(
+            checked.into_inner(),
+            ["#any:app", "@w1:app", "@w3:app", "@w4:app", "@w2:app"]
+        );
+        // The first choice can't finish until a later choice is being checked.
+        let (send, receive) = std::sync::mpsc::channel();
+        let receive = std::sync::Mutex::new(receive);
+        let overlapping = |plan: &Plan, _: Option<(&str, &str)>| {
+            match place_of(&plan.steps[1]).as_str() {
+                "@w1:app" => receive
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("placement checks overlap"),
+                "@w3:app" => send.send(()).unwrap(),
+                _ => {}
+            }
+            check(plan)
+        };
+        let placements = resumed
+            .placements(&peers, &squads, overlapping, || false)
+            .unwrap();
+        assert_eq!(placements[0].0.id, "review");
+        assert_eq!(json!(placements[0].1), preview["failed"][0]["places"]);
         assert_eq!(
             preview["failed"][0]["places"],
             json!(["@w1:app", "@w3:app", "@w2:app"]),
             "w2 made impl's work: {preview}"
         );
+
+        // Abandoned at the first of 40 moves, each worker finishes at most the one it has.
+        let many: Vec<_> = (0..40).map(|n| peer(&format!("p{n}"))).collect();
+        let moves = std::sync::atomic::AtomicUsize::new(0);
+        let count = |_: &Plan, placement: Option<(&str, &str)>| {
+            if placement.is_some() {
+                moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Vec::new()
+        };
+        let checked = || moves.load(std::sync::atomic::Ordering::SeqCst);
+        let abandoned = resumed.placements(&many, &squads, count, || checked() > 0);
+        assert!(abandoned.is_none(), "unchecked places aren't offered");
+        assert!((1..=16).contains(&checked()), "{} moves checked", checked());
     }
 
     /// Issue #1629: resuming a step its timeout cancelled with `{"how":"again","timeout":"2h"}`

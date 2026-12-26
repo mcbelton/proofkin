@@ -8,24 +8,25 @@
 // - `bars`: a bar from when each step started to when it ended, or to now while it runs, in its
 //   status's color as its card's stripe is (done, failed, running), labeled with its status in
 //   words, its peer and how long it took; its waits for a free slot, CI or a person striped on
-//   it, apart from its work, and said in words;
+//   it, apart from its work, and said in words; carried steps before the resume line;
 // - `now`: the line for now in every row, where the running bars end, kept up as time passes
 //   (drawn again every 30 s by the page's clock, while it shows); none once the plan ended,
 //   whose axis ends when it did; a step that ended as Lost contact ends there too;
 // - `waiting`: the steps not started say what they wait for: the steps before them, a pause,
 //   the plan's wait: lines, or to start; skipped and cancelled ones say so; a step under way
-//   that only waits has its bar, its wait striped on it.
+//   that only waits has its bar, its wait striped on it; a carried step without times links
+//   to the earlier plan's Timeline.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
-const { Element, Node, document, fire } = require("./fake-page.cjs");
+const { Element, Node, document, fire, mount } = require("./fake-page.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console });
-for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js"]) {
+const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("let graphShown"));
+for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js", "plan-family.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const G = vm.runInContext("planGraph", sandbox);
@@ -228,6 +229,7 @@ async function barsCases() {
   const page = pageOf(started());
   await page.open();
   const { bar, label, row } = page;
+  assert.equal(page.timeline.querySelector(".ptl-resume"), null);
   // A bar per step from when it started to when it ended, or to now while it goes, along the
   // plan's 80 minutes: in percent of the row's track.
   assert.deepEqual(Object.fromEntries(["design", "impl", "review", "ship"].map((id) => [id, [bar(id).getAttribute("data-status"), ...placeOf(bar(id))]])), {
@@ -305,6 +307,51 @@ async function barsCases() {
   assert.deepEqual(placeOf(bar("design")), [0, 0]);
   assert.equal(label("design").textContent, "Done · w1");
   page.box.remove();
+
+  // A second resume: neither the original tasks nor the intermediate plan are in the list.
+  const steps = [
+    task(81, "code", "done", {
+      carried_from: { plan: 5, run: "r5", task: 51 }, started_ms: ago(120), finished_ms: ago(48),
+      card: { peer: "w2", started_ms: ago(120) },
+    }),
+    task(82, "docs", "done", {
+      carried_from: { plan: 5, run: "r5", task: 52 }, finished_ms: ago(72),
+      card: { peer: "w3", started_ms: ago(108), waits: [{ kind: "slot", since_ms: ago(108), until_ms: ago(99) }] },
+    }),
+    task(83, "join", "running", { after: ["code", "docs"], card: { peer: "w1", started_ms: ago(24) } }),
+  ].map((t) => ({ ...t, resumes: "r6", plan_run: { started_ms: ago(24) } }));
+  sandbox.state = { tasks: steps, runs: [] };
+  assert.equal(sandbox.planTitle(7, steps), `Plan 7 · started ${stamp(ago(24))}`);
+  const resumed = pageOf(steps);
+  const status = (id) => resumed.box.querySelectorAll(`.pg-node[data-step="${id}"] text[data-role="status"]`)
+    .map((line) => line.textContent).join(" ");
+  assert.equal(status("code"), "Done in plan 5 on w2 in 1 h 12 min");
+  await fire(resumed.radio("Table"), "click");
+  assert.equal(resumed.box.querySelector('tr[data-step="docs"] .pg-said').textContent, "Done in plan 5 on w3 in 36 min");
+  await resumed.open();
+  assert.deepEqual(resumed.timeline.querySelectorAll(".ptl-axis span").map((s) => s.textContent), [stamp(ago(120)), "Now"]);
+  assert.equal(resumed.timeline.querySelector(".ptl-resume-label").textContent, "plan 7 resumed here");
+  assert.ok(resumed.timeline.querySelector(".ptl").getAttribute("aria-label").includes(`plan 7 resumed at ${stamp(ago(24))}`));
+  assert.deepEqual(resumed.rows().map((r) => r.querySelector(".ptl-resume").style.left), ["80%", "80%", "80%"]);
+  // The two bars overlap and both end before the new step starts at 80%.
+  assert.deepEqual(["code", "docs", "join"].map((id) => placeOf(resumed.bar(id))), [[0, 60], [10, 30], [80, 20]]);
+  assert.deepEqual(["code", "docs", "join"].map((id) => resumed.bar(id).getAttribute("data-carried")), ["5", "5", null]);
+  assert.match(rulesFor(".ptl-bar[data-carried]"), /background: var\(--muted\)/);
+  assert.equal(resumed.label("code").textContent, "Done in plan 5 · w2 · 1 h 12 min");
+  assert.equal(resumed.label("docs").textContent, "Done in plan 5 · w3 · 36 min · waited 9 min for a free slot");
+  assert.deepEqual(placeOf(resumed.bar("docs").querySelector(".ptl-wait")), [0, 25]);
+  // Even inside the first minute, neither axis padding nor a wait that predates the step
+  // should push its original start away from the left edge.
+  resumed.show([
+    task(84, "quick", "done", {
+      carried_from: { plan: 6, run: "r6", task: 64 }, finished_ms: NOW - 20_000,
+      card: { started_ms: NOW - 30_000, waits: [{ kind: "slot", since_ms: ago(2), until_ms: NOW - 25_000 }] },
+    }),
+    task(85, "next", "running", { card: { started_ms: NOW - 15_000 } }),
+  ].map((t) => ({ ...t, plan_run: { started_ms: NOW - 15_000 } })));
+  assert.deepEqual(placeOf(resumed.bar("quick")), [0, 33.333]);
+  assert.equal(resumed.row("quick").querySelector(".ptl-resume").style.left, "50%");
+  resumed.box.remove();
 }
 
 async function nowCases() {
@@ -499,12 +546,46 @@ async function waitingCases() {
   await paused.open();
   assert.equal(paused.row("later").querySelector(".ptl-not-started").textContent, "Paused: alice paused the plan");
   paused.box.remove();
+
+  // A carried task with no start still names the plan that did it. Follow its link in the
+  // actual View graph dialog: it should keep Timeline selected, not jump to the Tasks list.
+  mount(fs.readFileSync(path.join(ui, "index.html"), "utf8"), "dialog", 'id="graph-dialog"');
+  const box = document.getElementById("graph-dialog-graph");
+  box.clientWidth = 760;
+  sandbox.state = { tasks: [
+    task(61, "build", "done", {
+      plan: 6, run: "r6", finished_ms: ago(90), card: { peer: "w1", started_ms: ago(120) },
+    }),
+    task(71, "build", "done", {
+      resumes: "r6", carried_from: { plan: 6, run: "r6", task: 61 }, finished_ms: ago(60), card: { peer: "w1" },
+    }),
+  ] };
+  sandbox.openPlanGraph(7, document.body);
+  const tab = box.querySelector('[data-pg-view="timeline"]');
+  await fire(tab, "click");
+  assert.equal(box.querySelector(".ptl-bar"), null);
+  const link = () => box.querySelector(".ptl-not-started a");
+  assert.equal(link().textContent, "Done in plan 6, before this run");
+  assert.equal(link().getAttribute("href"), "#plan-6");
+  link().focus();
+  sandbox.drawGraphDialog();
+  assert.equal(document.activeElement, link(), "a live redraw keeps focus on the earlier plan's link");
+  assert.ok((await fire(link(), "click")).defaultPrevented);
+  assert.equal(document.activeElement, tab);
+  assert.equal(tab.getAttribute("aria-checked"), "true");
+  assert.match(document.getElementById("graph-dialog-h").textContent, /^Plan 6 /);
+  assert.equal(box.querySelector(".ptl-label").textContent, "Done · w1 · 30 min");
 }
 
 const sections = { rows: rowsCases, bars: barsCases, now: nowCases, waiting: waitingCases };
 const section = process.argv[2];
-assert.ok(sections[section], `unknown section ${section}`);
-Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (section) {
+  assert.ok(sections[section], `unknown section ${section}`);
+  Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} else {
+  const test = require("node:test");
+  for (const [name, run] of Object.entries(sections)) test(name, run);
+}

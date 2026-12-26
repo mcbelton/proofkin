@@ -2037,7 +2037,8 @@ function showStep(id) {
 function planTitle(planId, steps) {
   const resumes = steps.find((s) => s.resumes)?.resumes;
   const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
-  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(steps[0].started_ms)}`;
+  const start = steps[0].plan_run?.started_ms ?? steps[0].started_ms;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(start)}`;
 }
 
 function cancellationLine(output) {
@@ -3120,9 +3121,8 @@ function openGraphDialog() {
 /// Draws the graph dialog's plan view (ui/plan-graph.js), again as a plan's steps change: its
 /// summary strip and its Graph, Timeline and Table, each step with its status, linked to its
 /// task, issue and pull request; a step that a later run did again says which plan resumed it.
-/// It is titled as the plan's card is, and named by its plan alone (the title says when its
-/// first step started, which can change), so the parts opened and folded stay as the plan runs,
-/// and another plan in its place starts with its parts as the layout opens them.
+/// It is titled as the plan's card is, and named by its plan alone, so the parts opened and
+/// folded stay as the plan runs, and another plan starts with its parts as the layout opens them.
 function drawGraphDialog() {
   const shown = graphShown;
   if (!shown) return;
@@ -3150,6 +3150,8 @@ function drawGraphDialog() {
   planGraph.show(box, planGraph.fromTasks(fam.steps, { resumedIn }), {
     label: `Plan ${shown.plan}`,
     caption,
+    // Stay on Timeline in the same dialog, keeping its original return focus.
+    onTimeline: (plan) => openPlanGraph(plan, shown.opener, shown.back),
     actionLabel: "Show its task",
     onActivate: (n) => {
       shown.opener = null;

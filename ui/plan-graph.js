@@ -369,6 +369,7 @@ const planGraph = (() => {
         pull: t.pull ?? null,
         pullState: card.pull ?? null,
         resumedIn: later,
+        carriedPlan: status === "done" ? t.carried_from?.plan ?? null : null,
         live: true,
         peer: card.peer ?? null,
         attempt: progress.attempt ?? card.attempt ?? null,
@@ -389,6 +390,7 @@ const planGraph = (() => {
     }));
     const run = steps.find((s) => s.t.plan_run)?.t.plan_run ?? {};
     graph.run = {
+      plan: steps[0]?.t.plan ?? null,
       startedMs: run.started_ms ?? steps[0]?.t.started_ms ?? null,
       endedMs: run.ended_ms ?? null,
       waits: run.waits ?? [],
@@ -528,9 +530,10 @@ const planGraph = (() => {
       return { text: `${word}${n.peer ? ` on ${n.peer}` : ""}${since}${attempt}`, timed: Boolean(since) };
     }
     if (n.status === "done") {
+      const origin = n.carriedPlan != null ? ` in plan ${n.carriedPlan}` : "";
       const where = n.peer ? ` ${n.kind === "approval" || n.kind === "team" ? "by" : "on"} ${n.peer}` : "";
       const took = n.startedMs != null && n.finishedMs != null ? ` in ${span(n.finishedMs - n.startedMs)}` : "";
-      return { text: `${word}${where}${took}`, timed: false };
+      return { text: `${word}${origin}${where}${took}`, timed: false };
     }
     if (["failed", "timed_out", "lost_contact"].includes(n.status) && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
     if (["waiting", "needs_you", "paused"].includes(n.status) && n.wait) {
@@ -933,7 +936,7 @@ const planGraph = (() => {
     // The table scrolls in its box, a region named by the table's caption that Tab stops on, so
     // the keys scroll it too.
     st.tableBox = html("div", { class: "pg-table-box", role: "region", tabindex: "0", "aria-labelledby": `${id}-table`, hidden: true });
-    // The Timeline scrolls in its box too, a named region Tab stops on (it holds no control).
+    // The Timeline scrolls in its box too, a named region Tab stops on.
     st.timelineBox = html("div", { class: "pg-timeline-box", role: "region", tabindex: "0", "aria-label": "Timeline", hidden: true });
     st.summary = html("div", { class: "pg-summary", hidden: true });
     st.root = html("div", { class: "pg" }, st.summary,
@@ -1310,13 +1313,14 @@ const planGraph = (() => {
       status: n.status,
       said: n.status ? statusLine(n, st.now).text.replaceAll(" · ", ", ") : "",
       peer: n.peer,
+      carriedPlan: n.carriedPlan,
       startedMs: n.startedMs,
       endedMs: n.finishedMs,
       waits: n.waited,
       failure: n.failure,
     }));
     const timeline = planTimeline.of(steps, { parts, run: st.graph.run, now: st.now });
-    planTimeline.draw(st.timelineBox, timeline);
+    planTimeline.draw(st.timelineBox, timeline, st.opts.onTimeline);
     st.timelineTimed = timeline.timed;
   }
 
@@ -1813,7 +1817,8 @@ const planGraph = (() => {
   /// the view (graph, table, or a running plan's Timeline), its zoom, the parts opened and
   /// folded and the focused step stay. `opts`: label (the graph's name), caption, problems (the
   /// plan check's, on their steps), onActivate(node) and actionLabel (what activating a step
-  /// does), selected (the step marked as chosen), onConnect(from, to) (each step gets a handle
+  /// does), onTimeline(plan) (open an earlier plan's Timeline), selected (the step marked as
+  /// chosen), onConnect(from, to) (each step gets a handle
   /// to drag an arrow from to another step), marks ({step: "added" | "removed" | "changed"}:
   /// the changes a model suggests, marked on their steps in words and in the legend), and now
   /// (the time in ms the cards say how long things have gone on as of; by default the page's

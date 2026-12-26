@@ -14534,8 +14534,14 @@ async fn web_pause_controls_refuse_new_work_and_let_a_waiting_step_move() {
         .json();
     assert_eq!(preview["reused"], json!(["first"]), "{preview}");
     assert_eq!(preview["runs"], json!(["work"]), "{preview}");
+    assert_eq!(preview["placements_pending"], true);
+    let placements = page
+        .call("GET", &format!("{path}/resume-preview/placements"), None)
+        .await
+        .json();
+    assert_eq!(placements["failed"][0]["step"], "work");
     assert!(
-        preview["failed"][0]["places"]
+        placements["failed"][0]["places"]
             .as_array()
             .unwrap()
             .contains(&json!("@other:app"))
@@ -15082,10 +15088,12 @@ async fn a_stopped_run_resumes_through_the_api() {
     );
     assert_eq!(failed["on"], "@worker:app", "{resume}");
     assert_eq!(failed["movable"], true, "{resume}");
+    assert!(failed.get("places").is_none());
+    assert_eq!(resume["placements_pending"], true);
+    let placements = format!("{preview}/placements");
     assert_eq!(
-        failed["places"],
-        serde_json::json!(["@worker:web", "#any:app", "#any:web"]),
-        "{resume}"
+        get(placements.clone()).await["failed"],
+        serde_json::json!([{ "step": "review", "places": ["@worker:web", "#any:app", "#any:web"] }])
     );
 
     // Change the patch after a good preview. Starting from that dialog must recheck it
@@ -15109,6 +15117,7 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(changed["signatures"][0]["step"], "impl");
     assert_eq!(changed["signatures"][0]["ok"], false);
     assert_eq!(get(preview.clone()).await["refused"], why);
+    assert_eq!(get(placements.clone()).await["refused"], why);
     std::fs::write(&patch, work).unwrap();
 
     // What can't be resumed is refused, saying why.
@@ -15316,6 +15325,8 @@ async fn a_resume_rechecks_squads_changed_since_its_preview() {
     let (page, members) = squad_page(home.path(), 100, None).await;
     let dir = Profile::open_in(home.path(), "boss").unwrap().runs_dir();
     let path = "/api/runs/stopped/resume-preview";
+    let placements = format!("{path}/placements");
+    assert_eq!(page.call("GET", &placements, None).await.status, 404);
     let missing = page.call("GET", path, None).await;
     assert_eq!(missing.status, 404, "{}", missing.body);
     assert!(
@@ -15348,6 +15359,12 @@ async fn a_resume_rechecks_squads_changed_since_its_preview() {
             .contains(&json!(place))
     };
     let preview = page.call("GET", path, None).await.json();
+    assert_eq!(preview["placements_pending"], true);
+    assert!(preview["failed"][0].get("places").is_none());
+    let response = page.call("GET", &placements, None).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(response.headers.contains("cache-control: no-store"));
+    let preview = response.json();
     assert!(offered(&preview, "#devs:data"), "{preview}");
     let removed = page.call("DELETE", "/api/squads/devs", None).await;
     assert_eq!(removed.status, 200, "{}", removed.body);
@@ -15356,8 +15373,13 @@ async fn a_resume_rechecks_squads_changed_since_its_preview() {
     let ask = |on: &str| Some(json!({ "steps": { "work": { "how": "again", "on": on } } }));
     let stale = page.call("POST", start, ask("#devs:data")).await;
     assert_eq!(stale.status, 400, "{}", stale.body);
+    assert!(
+        stale.body.contains("run stopped was not resumed:"),
+        "the start's fresh plan check must refuse the move: {}",
+        stale.body
+    );
     assert!(stale.body.contains("devs"), "{}", stale.body);
-    let preview = page.call("GET", path, None).await.json();
+    let preview = page.call("GET", &placements, None).await.json();
     assert!(!offered(&preview, "#devs:data"));
     assert!(!offered(&preview, "#new:data"));
 
@@ -26134,6 +26156,11 @@ fn settings_cases(part: &str) {
 #[test]
 fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api() {
     settings_cases("sections");
+}
+
+#[test]
+fn link_repo_and_get_started_offer_connect_with_the_other_hosts_url_and_account_or_login_command() {
+    settings_cases("link");
 }
 
 /// Issues #2670 and #2672: a digital worker's Delete, which can't be undone and reaches its key,
@@ -38058,6 +38085,26 @@ async fn the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_own
     let old = kb.sharing("architecture").unwrap();
     assert_eq!((old.scope, old.why), (Scope::Any, Why::Default));
     assert!(kb.read_if_exists("notes").unwrap().is_none());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_open_skills_list_shows_a_skill_written_from_a_terminal_on_its_next_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skills_read.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .arg(profile.skills().dir())
+        .output()
+        .await
+        .expect("node must be installed to run the Skills list test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
     agent.shutdown().await;
 }
 

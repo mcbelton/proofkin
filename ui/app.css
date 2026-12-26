@@ -3633,6 +3633,7 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .ptl-head, .ptl-row { display: grid; grid-template-columns: var(--ptl-name) minmax(0, 1fr); column-gap: 12px; }
 .ptl-head { padding-bottom: 4px; font-size: 12px; color: var(--muted); }
 .ptl-axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; margin-right: 16px; }
+.ptl-resume-label { grid-column: 2; margin-right: 16px; font-weight: 600; }
 .ptl-part-h { margin: 12px 0 0; font-size: 14px; }
 .ptl-part-progress { margin: 0 0 4px; font-size: 12.5px; color: var(--muted); }
 .ptl-rows { margin: 0; padding: 0; list-style: none; }
@@ -3647,12 +3648,15 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .ptl-bar[data-status="running"] { background: var(--accent); }
 .ptl-bar[data-status="paused"], .ptl-bar[data-status="lost_contact"], .ptl-bar[data-status="needs_you"], .ptl-bar[data-status="cancelling"], .ptl-bar[data-status="cancelled"] { background: var(--warn); }
 .ptl-bar[data-status="resumed"] { background: var(--info); }
-.ptl-bar[data-status="waiting"], .ptl-bar[data-status="skipped"] { background: var(--muted); }
+.ptl-bar[data-status="waiting"], .ptl-bar[data-status="skipped"], .ptl-bar[data-carried] { background: var(--muted); }
 /* A wait: its bar's color in stripes, apart from the solid work. */
 .ptl-wait { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(135deg, transparent 0 3px, var(--surface) 3px 6px); }
 .ptl-label { margin: 4px 0 0; padding-right: 6px; font-size: 12.5px; overflow-wrap: anywhere; }
 .ptl-label-end { text-align: right; }
 .ptl-not-started { margin: 0; color: var(--muted); }
+.ptl-not-started a { display: inline-block; min-height: 24px; color: var(--accent); }
+.ptl-resume { position: absolute; top: -7px; bottom: -7px; border-left: 2px dashed var(--muted); margin-left: -1px; }
+.ptl-resume ~ .ptl-label > * { position: relative; background: var(--surface); }
 .ptl-now { position: absolute; top: -7px; bottom: -7px; width: 2px; margin-left: -1px; background: var(--text); }
 .ptl-key { margin: 8px 0 0; }
 @media (max-width: 600px) {
@@ -3838,6 +3842,7 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
   .ptl-bar, .ptl-bar[data-status] { forced-color-adjust: none; background: CanvasText; }
   .ptl-wait { forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; }
   .ptl-now { forced-color-adjust: none; background: Highlight; }
+  .ptl-resume { border-color: Highlight; }
   .pv-seg, .pv-seg[data-status] { fill: Canvas; stroke: CanvasText; }
   .pv-seg[data-status]:not([data-status="waiting"]) { fill: CanvasText; }
   .pv-svg .pv-node[data-ended="true"] text, .pv-svg .pv-held { fill: CanvasText; }

@@ -173,7 +173,7 @@ const SETTINGS = [
   },
   {
     id: "github", section: "github", name: "GitHub",
-    what: "The profile's GitHub account, the default for linking new repositories on its host; your linked repositories and their development lessons; and Copilot reviews.",
+    what: "Link repo uses the profile's GitHub account on its own host only. Connect a repository takes any GitHub host with a GitHub CLI account for that host or a token. See your linked repositories, their development lessons and Copilot reviews here.",
     words: "sign in account default new repository repo link copilot review token scopes development lessons",
     value: ({ github }) => {
       if (!github) return null;

@@ -346,6 +346,21 @@ function agent(r) {
   assert.deepEqual(requests, []);
   assert.equal(confirmed().length, 2, "nothing more was confirmed");
 
+  // Opened with a URL and a suggested login, and submitted before its accounts were found: the
+  // lookup that replaces the first one still picks that login.
+  const lookups = [];
+  answer = (r) => new Promise((resolve) => { lookups.push(() => resolve(agent(r))); });
+  sandbox.openRepoConnect({ currentTarget: opener }, "https://github.com/octo/app", "pat");
+  $("#repo-connect-workers").querySelector("input[value=builder]").checked = true;
+  const early = fire(form, "submit");
+  await tick();
+  assert.deepEqual(requests.splice(0).map((r) => r.at), ["POST /api/repo-connect/accounts", "POST /api/repo-connect/accounts"]);
+  for (const finish of lookups) finish();
+  await early;
+  assert.equal($("#repo-connect-error").textContent, "Pick the account it uses, then connect.");
+  assert.equal($("#repo-connect-gh-auth-user").value, "pat");
+  await fire($("#repo-connect-cancel"), "click");
+
   // An Azure DevOps repository: the accounts the agent offers for it (the Azure CLI's signed-in
   // user to pick, or a token kept as a secret), and the stages go on with the account picked.
   const azure = { host: "dev.azure.com", slug: "acme/app/app" };

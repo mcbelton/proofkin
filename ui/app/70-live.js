@@ -1110,6 +1110,7 @@ function init() {
   });
   onDialogReady("#repo-dialog", () => {
     $("#repo-form").addEventListener("submit", submitRepo);
+    $("#repo-slug").addEventListener("input", () => clearRepoLinkError($("#repo-error")));
     $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
   });
   onDialogReady("#github-dialog", () => {
@@ -1166,6 +1167,7 @@ function init() {
       if (opener && focusLost()) opener.focus();
     });
   });
+  $("#skills-box").addEventListener("toggle", skillsToggled);
   $("#kb-import-btn").addEventListener("click", openKbImport);
   onDialogReady("#kb-import-dialog", () => {
     renderKbImportSources();

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LINK-HOST-SPELLING",
+      "area": "connect a repository",
+      "claim": "Linking a repository ignores the case of its host and takes www.github.com as github.com: another spelling of the profile's own host links as that host, and www.github.com from a profile on another host is offered to Connect as github.com, without the work reminder for an unmarked account.",
+      "tests": [
+        "lib::start::another_spelling_of_the_profiles_host_links_as_its_own"
+      ]
+    }
+  ]
+}
