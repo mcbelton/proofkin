@@ -12,6 +12,8 @@
 
 const repoConnect = {
   opener: null,
+  /// The login suggested as it opened, and the URL it is for: each lookup of that URL picks it.
+  suggested: null,
   /// What the agent offers for the URL in the box (POST /api/repo-connect/accounts), and for
   /// which URL.
   offered: null,
@@ -80,14 +82,16 @@ const REPO_CONNECT_STATES = {
 };
 
 /** Opens Connect a repository on its form. `e`'s button gets focus back once it closes. */
-function openRepoConnect(e) {
+function openRepoConnect(e, url = "", login = null) {
   prepareDialog("#repo-connect-dialog");
   repoConnect.seq += 1;
   Object.assign(repoConnect, {
-    opener: e?.currentTarget ?? null, offered: null, offeredUrl: "", request: null,
+    opener: e?.currentTarget ?? null, suggested: login ? { url, login } : null,
+    offered: null, offeredUrl: "", request: null,
     stages: [], at: 0, found: null, rows: [], finished: false, busy: false, folder: null, fit: "waiting",
   });
   $("#repo-connect-form").reset();
+  $("#repo-connect-url").value = url;
   $("#repo-connect-form").hidden = false;
   $("#repo-connect-run").hidden = true;
   $("#repo-connect-error").textContent = "";
@@ -106,6 +110,7 @@ function openRepoConnect(e) {
     }));
   $("#repo-connect-dialog").showModal();
   $("#repo-connect-url").focus();
+  if (url) loadRepoConnectAccounts();
 }
 
 /** Who may work on it, to pick: the owner's digital workers, then their own peers on other
@@ -182,6 +187,11 @@ async function loadRepoConnectAccounts() {
     repoConnect.offered = offered;
     repoConnect.offeredUrl = url;
     renderRepoConnectChoices(offered);
+    const login = repoConnect.suggested?.url === url ? repoConnect.suggested.login : null;
+    if (login && !offered.kept) {
+      const field = $(`#${repoConnectFieldId("gh-auth", "user")}`);
+      if (field && [...field.querySelectorAll("option")].some((o) => o.value === login)) field.value = login;
+    }
     return offered;
   } catch (err) {
     if (seq !== repoConnect.seq) return null;
@@ -626,7 +636,7 @@ function initRepoConnect() {
   whenSettingsReady(() => $("#connect-repo-btn").addEventListener("click", openRepoConnect));
   onDialogReady("#repo-connect-dialog", () => {
     $("#repo-connect-form").addEventListener("submit", submitRepoConnect);
-    $("#repo-connect-url").addEventListener("change", loadRepoConnectAccounts);
+    $("#repo-connect-url").addEventListener("change", () => loadRepoConnectAccounts());
     $("#repo-connect-choices").addEventListener("change", syncRepoConnectChoice);
     $("#repo-connect-cancel").addEventListener("click", () => $("#repo-connect-dialog").close());
     $("#repo-connect-close").addEventListener("click", () => $("#repo-connect-dialog").close());
@@ -638,7 +648,12 @@ function initRepoConnect() {
       repoConnect.busy = false;
       const back = repoConnect.opener;
       repoConnect.opener = null;
-      if (back?.isConnected && !back.hidden) back.focus();
+      if (back?.isConnected) {
+        if (!back.hidden) back.focus();
+      } else if (back && typeof startPage !== "undefined" && startPage.open) {
+        // Get started drew its steps again meanwhile, without the button that opened this.
+        startFocusNext();
+      }
     });
   });
 }

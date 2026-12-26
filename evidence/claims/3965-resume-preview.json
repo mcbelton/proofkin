@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-RESUME-PARTS",
+      "area": "web ui",
+      "claim": "Among 930 saved runs with 11 connected peers, two squads, repository conventions and 927 pull request receipts, GET /api/runs/{id}/resume-preview returns the four cancelled steps with no work reused in under 300 ms, without preflight or placement lists. The placements GET checks the base and each candidate, returning the 11 peers, #any and #reviewers per step. Checks overlap without changing the combined preview's order. For an open pull request the placements GET reports the original peer's availability along with alternatives. The dialog accepts choices while waiting and fills in the places without losing edits or applying a stale reply.",
+      "tests": [
+        "lib::ui::runs::timing::a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without_preflight",
+        "lib::ui::runs::timing::warm_run_details_among_930_runs_verify_patches_and_offer_other_placements",
+        "lib::resume::a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on",
+        "ui::an_evidence_run_shows_loading_at_once_and_shares_a_pending_read"
+      ]
+    }
+  ]
+}

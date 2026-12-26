@@ -161,7 +161,7 @@ function resumeWhy(preview, s, choices, sent, running) {
 }
 
 /** What resuming reuses and runs, from `preview` (GET /api/runs/ID/resume-preview, see
- * src/resume.rs Resumed::preview) when each failed step goes on as `choices` say: the steps
+ * src/resume.rs Resumed::preview_summary) when each failed step goes on as `choices` say: the steps
  * reused and those that run, in plan order, each with why it runs. A step whose work is
  * sent back runs, and so do the steps after it. */
 function resumeLists(preview, choices = {}) {
@@ -371,15 +371,11 @@ async function resumeWaitingStep(task, button) {
     irreversible: true,
   })) return;
   try {
-    const opened = await busyButton(button, "Stopping…", async () => {
+    await busyButton(button, "Stopping…", async () => {
       const { run } = await api(`/api/tasks/${task.id}`, { method: "DELETE" });
       if (!run) throw new Error("This plan stopped but has no saved run to resume.");
-      return openResumeDialog(run, button);
+      return openResumeDialog(run, button, task.step);
     });
-    // Only from where the dialog put the focus: the user may have moved it while it loaded.
-    if (opened && document.activeElement === $("#resume-cancel")) {
-      document.getElementById(`resume-on-${task.step}`)?.focus();
-    }
   } catch (err) {
     toast(err.message, "error");
   }
@@ -401,11 +397,12 @@ function renderRunResume(id, run) {
 }
 
 /** Preview anew each time: which peers can take a step may have changed since the last opening. */
-async function openResumeDialog(runId, opener) {
+async function openResumeDialog(runId, opener, moveStep = null) {
   const dialog = prepareDialog("#resume-dialog");
   const request = new AbortController();
   Object.assign(resumeDialog, { run: runId, preview: null, request, choices: {}, opener, queue: null });
   $("#resume-form").reset();
+  $("#resume-note").readOnly = false;
   $("#resume-h").textContent = `Resume run ${runId}`;
   resumeDialogMode(false);
   $("#resume-error").textContent = "";
@@ -417,17 +414,17 @@ async function openResumeDialog(runId, opener) {
   dialog.showModal();
   $("#resume-cancel").focus();
 
+  const path = `/api/runs/${encodeURIComponent(runId)}/resume-preview`;
   let preview;
   try {
     // Don't share a page load's read, even if it is still in flight.
-    preview = await api(`/api/runs/${encodeURIComponent(runId)}/resume-preview`, {
+    preview = await api(path, {
       cache: "no-store", answered: {}, signal: request.signal,
     });
   } catch (err) {
     preview = { refused: err.message };
   }
   if (!dialog.open || resumeDialog.request !== request) return false;
-  resumeDialog.request = null;
   $("#resume-loading").hidden = true;
   if (preview?.refused || ![preview?.steps, preview?.runs, preview?.failed].every(Array.isArray)) {
     $("#resume-error").textContent = preview?.refused || "The agent didn't return a resume preview.";
@@ -437,9 +434,76 @@ async function openResumeDialog(runId, opener) {
   resumeDialog.preview = preview;
   submit.removeAttribute("aria-disabled");
   submit.removeAttribute("aria-describedby");
-  renderResumeSteps();
+  // An older agent includes the complete places list (possibly empty) in this answer.
+  const loading = preview.placements_pending ? el("p", {
+    class: "muted small", role: "status", text: "Checking other peers and folders…",
+  }) : null;
+  renderResumeSteps(loading);
   renderResumeLists();
+  if (loading) loadResumePlacements(path, request, loading, moveStep);
+  else focusResumePlace(moveStep);
   return true;
+}
+
+/** Only Move step takes focus, and only if the user left it on Cancel. */
+function focusResumePlace(step) {
+  if (step && document.activeElement === $("#resume-cancel")) {
+    document.getElementById(`resume-on-${step}`)?.focus();
+  }
+}
+
+/** Holds the steps' choices and the note as they are, or lets them be edited again. The note is
+ * read-only, not disabled, so that it keeps the focus. */
+function holdResumeFields(held) {
+  for (const field of $("#resume-failed").querySelectorAll("fieldset")) field.disabled = held;
+  $("#resume-note").readOnly = held;
+}
+
+/** Fill only the places: the owner may already be editing a timeout or sending work back. */
+async function loadResumePlacements(path, request, loading, moveStep) {
+  const { failed } = resumeDialog.preview;
+  let answer;
+  try {
+    answer = await api(`${path}/placements`, { cache: "no-store", answered: {}, signal: request.signal });
+  } catch (err) {
+    answer = { error: err.message };
+  }
+  if (!$("#resume-dialog").open || resumeDialog.request !== request) return;
+  if (answer?.refused) {
+    resumeDialog.preview = null;
+    loading.remove();
+    $("#resume-lists").replaceChildren();
+    $("#resume-intro").hidden = true;
+    holdResumeFields(true);
+    $("#resume-submit").setAttribute("aria-disabled", "true");
+    $("#resume-submit").setAttribute("aria-describedby", "resume-error");
+    $("#resume-error").textContent = answer.refused;
+    return;
+  }
+  // Match by step, not by the order in which the plan checks finished.
+  const rows = Array.isArray(answer?.failed) ? answer.failed : [];
+  const byStep = new Map(rows.map((row) => [row?.step, row]));
+  const movable = failed.filter((f) => f.movable);
+  const complete = movable.every((f) => {
+    const row = byStep.get(f.step);
+    return Array.isArray(row?.places) && row.places.every((p) => typeof p === "string")
+      && (!f.pull_request || typeof row.original_online === "boolean");
+  });
+  if (answer?.error || !complete || byStep.size !== rows.length) {
+    const error = answer?.error || "The agent didn't return the placement choices.";
+    loading.replaceWith(el("p", {
+      class: "form-error", role: "alert", text: `Couldn't check other peers and folders: ${error}`,
+    }));
+    return;
+  }
+  for (const f of movable) {
+    const { places, original_online } = byStep.get(f.step);
+    const field = resumePlace({ ...f, places, original_online });
+    document.getElementById(`resume-place-${f.step}`).replaceWith(field);
+  }
+  // The same live region says it: the new choices may be above where a screen reader is.
+  loading.textContent = "Finished checking other peers and folders.";
+  focusResumePlace(moveStep);
 }
 
 /** The words of the dialog that differ in queue mode (#2961): its intro and its button. */
@@ -574,31 +638,40 @@ async function submitQueuedResume() {
   }
 }
 
+function resumePlace(f) {
+  if (!f.places?.length) return el("p", { class: "muted small", text: resumeStaysText(f) });
+  const defaultPlace = f.pull_request && !f.original_online
+    ? "Let Proofkin choose a peer in the same repository"
+    : `${f.on} (where it ran)`;
+  const labelPlace = (p) => f.pull_request ? `go on from ${p.slice(1)} (same repository)` : p;
+  return el("label", { class: "field" },
+    el("span", { text: "Runs on" }),
+    el("select", {
+      id: `resume-on-${f.step}`, "data-step": f.step, "aria-describedby": `resume-on-${f.step}-hint`,
+      disabled: resumeChoice(resumeDialog.choices, f.step).how === "send_back",
+    }, el("option", { value: "", text: defaultPlace }), ...f.places.map((p) => el("option", { value: p, text: labelPlace(p) }))),
+    el("span", {
+      class: "muted small", id: `resume-on-${f.step}-hint`, text: f.pull_request
+        ? "A peer with a folder in the same repository will follow the open pull request."
+        : "Another peer or folder the plan check accepts for it, or where it ran.",
+    }));
+}
+
 /** Each failed step's choice: Run it again, on where it ran or another place the plan check
  * accepts, or Send its work back when a model step before it made work. A step its timeout
  * cancelled says how long it ran and had waited; each says what it took the last time it ran,
  * and runs again with the timeout it is given (#2535), and a step that runs a model, on the
  * model and at the effort chosen (#3830). */
-function renderResumeSteps() {
+function renderResumeSteps(loading = null) {
   const preview = resumeDialog.preview;
   const box = $("#resume-failed");
-  box.replaceChildren(...(preview?.failed ?? []).map((f) => {
+  box.replaceChildren();
+  if (loading) box.append(loading);
+  box.append(...(preview?.failed ?? []).map((f) => {
     const name = `resume-how-${f.step}`;
-    const defaultPlace = f.pull_request && !f.original_online
-      ? "Let Proofkin choose a peer in the same repository"
-      : `${f.on} (where it ran)`;
-    const labelPlace = (p) => f.pull_request ? `go on from ${p.slice(1)} (same repository)` : p;
-    const where = f.places.length ? el("label", { class: "field" },
-      el("span", { text: "Runs on" }),
-      el("select", {
-        id: `resume-on-${f.step}`, "data-step": f.step, "aria-describedby": `resume-on-${f.step}-hint`,
-      }, el("option", { value: "", text: defaultPlace }), ...f.places.map((p) => el("option", { value: p, text: labelPlace(p) }))),
-      el("span", {
-        class: "muted small", id: `resume-on-${f.step}-hint`, text: f.pull_request
-          ? "A peer with a folder in the same repository will follow the open pull request."
-          : "Another peer or folder the plan check accepts for it, or where it ran.",
-      }))
-      : el("p", { class: "muted small", text: resumeStaysText(f) });
+    const where = loading && f.movable ? el("p", {
+      id: `resume-place-${f.step}`, class: "muted small", text: `Original target: ${f.on}`,
+    }) : resumePlace(f);
     const timedOut = resumeTimedOutText(f);
     const lastRun = resumeLastRunText(f);
     const why = [
@@ -768,28 +841,43 @@ function onResumeTyped(e) {
 }
 
 /** Starts the run that resumes the dialog's run, as the choices and the note say, with Resume
- * run busy meanwhile (#2670). */
+ * run busy (#2670) and the fields held meanwhile: the start already has what they say. */
 async function submitResume(e) {
   e.preventDefault();
   if (resumeDialog.queue) return submitQueuedResume();
-  const { run, preview, choices } = resumeDialog;
+  const { run, preview, choices, request } = resumeDialog;
   if (!preview) return;
   const body = resumeAsk(preview, choices, $("#resume-note").value);
   const lists = resumeLists(preview, choices);
   const button = $("#resume-submit");
   if (buttonBusy(button)) return;
   $("#resume-error").textContent = "";
+  // A disabled field loses the focus: the busy button has it until the start ends.
+  const field = document.activeElement?.closest("#resume-failed") ? document.activeElement : null;
+  if (field) button.focus();
+  holdResumeFields(true);
   try {
     const started = await busyButton(button, "Resuming…",
       () => api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) }));
     // The new run shows under Tasks, and the button that opened this goes away.
-    resumeDialog.opener = null;
-    $("#resume-dialog").close();
-    if ($("#run-dialog").open) $("#run-dialog").close();
+    if (resumeDialog.request === request) {
+      resumeDialog.opener = null;
+      $("#resume-dialog").close();
+      if ($("#run-dialog").open) $("#run-dialog").close();
+    }
     const earlier = state.runs.find((r) => r.id === run)?.plan;
     const plans = `${earlier != null ? ` (plan ${earlier})` : ""} in plan ${started.plan}`;
     toast(`Resuming run ${run}${plans}: ${resumeCount(lists.reused.length)} reused, ${lists.runs.length} to run. Follow it under Tasks.`);
   } catch (err) {
+    if (resumeDialog.request !== request) return;
+    // A placement refusal during the POST invalidated this preview. busyButton just
+    // restored the old enabled state; keep the refusal and don't offer another start.
+    if (!resumeDialog.preview) {
+      button.setAttribute("aria-disabled", "true");
+      return;
+    }
+    holdResumeFields(false);
+    if (document.activeElement === button) field?.focus();
     $("#resume-error").textContent = err.message;
   }
 }

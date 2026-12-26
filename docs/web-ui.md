@@ -1059,9 +1059,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   run ([resuming a run](plans.md#run-resume)), which says why instead while the run is being
   resumed or if it is another agent's. Opening the evidence run doesn't wait for
   a resume preview. Each time you open **Resume…**, the dialog shows **Loading the resume
-  preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work and available
-  peers and squads afresh; once loaded, the focus stays where it is. It then lists the steps it reuses and those that run, each
-  with why, and for each failed step how it goes on: **Run it again** (the default),
+  preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work. It then lists
+  the steps it reuses and those that run, each with why. You can edit the choices or start
+  the run while **Checking other peers and folders…** is shown. **Runs on** choices appear
+  in place as `GET /api/runs/{id}/resume-preview/placements` answers, without disturbing
+  your edits or focus, and the line then says **Finished checking other peers and
+  folders.** Closing the dialog stops the checks that haven't started. While **Resume run**
+  starts the run, the choices and the note can't be edited; if the start fails, you can
+  edit them again. If the choices can't load, the dialog says why beside them and
+  you can still resume without moving a step. If the agent finds the run can no longer
+  resume (for example, another tab already resumed it), the dialog explains why and
+  disables **Resume run**.
+  For each failed step, choose how it goes on: **Run it again** (the default),
   where it ran or on another peer or folder the plan check accepts (`#any:folder`
   among them; for a step with `apply=`, the peers other than the one that made the applied
   work first), or **Send its

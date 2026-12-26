@@ -1150,14 +1150,19 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   does.
   `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
-  sent back to, what would run then, the other peers and folders the plan check accepts for
-  it, its timeout as it ran (`timeout_secs`), whether it can take another model
-  (`takes_model`) with the `provider`, `model` and `effort` it ran with (null where it named
-  none), and, when its timeout cancelled it, how long it ran and had waited (`timed_out`:
-  `ran_secs` and `waited_secs`, null where its run didn't say); or why it can't be resumed
-  (`refused`). A missing run returns 404. Each
-  preview checks the saved work and current placements anew. Starting the run checks them
-  again, without using the preview.
+  sent back to, what would run then, its timeout as it ran (`timeout_secs`), whether it
+  can take another model (`takes_model`), the `provider`, `model` and `effort` it ran with
+  (null where it named none), and, when its timeout cancelled it, how long it ran and had
+  waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run didn't say); or
+  why it can't be resumed (`refused`).
+  If `placements_pending` is true,
+  `GET /api/runs/{id}/resume-preview/placements` lists the other peers and folders each
+  step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
+  For a step continuing an open pull request, the placement row also says whether its
+  previous peer is available (`original_online`), checked alongside the alternatives.
+  Both reads check the saved work independently and return 404 for a missing run.
+  Starting the run checks the saved work and the chosen placements again, without using
+  either preview response.
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.
