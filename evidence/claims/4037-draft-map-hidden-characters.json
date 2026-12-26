@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MAP-HIDDEN-CHARACTERS",
+      "area": "plans",
+      "claim": "A drafter's repository map escapes the hidden characters in tracked names, folded directories' too, so the prompt doesn't drop them and name another file.",
+      "tests": [
+        "lib::plan_draft::maps::hidden_characters_in_mapped_names_are_escaped_so_the_prompt_keeps_them"
+      ]
+    }
+  ]
+}

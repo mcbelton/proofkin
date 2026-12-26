@@ -192,11 +192,12 @@ fn tree<'a>(files: &[&'a str]) -> HashMap<&'a str, Dir<'a>> {
 }
 
 /// `file`'s line, one even when its name contains a newline. A name that ends in whitespace
-/// is quoted, as the prompt trims the end of the map.
+/// is quoted, as the prompt trims the end of the map. Hidden characters are escaped, as the
+/// envelope would remove them and so name another file.
 fn file_line(file: &str) -> String {
     if file.ends_with(char::is_whitespace) {
         format!("{file:?}\n")
-    } else if file.chars().any(char::is_control) {
+    } else if file.contains(|c: char| c.is_control() || crate::hidden::is_format(c)) {
         format!("{}\n", file.escape_debug())
     } else {
         format!("{file}\n")
@@ -296,6 +297,38 @@ mod tests {
             bodies[3],
             "Folder small (github.com/acme/small at 0123456):\nsrc/main.rs"
         );
+    }
+
+    #[test]
+    fn hidden_characters_in_mapped_names_are_escaped_so_the_prompt_keeps_them() {
+        let mut files = vec![
+            "src/par\u{200b}ser.rs".to_owned(),
+            "src/parser.rs".to_owned(),
+            "src/par\u{200b}ser.rs ".to_owned(),
+        ];
+        for (first, last) in crate::hidden::FORMAT {
+            files.extend([format!("a{first}b"), format!("a{last}b")]);
+        }
+        let folded: Vec<String> = numbered("gen\u{200b}erated", 2001).collect();
+        let maps = BTreeMap::from([map("app", &files), map("folded", &folded)]);
+
+        let text = section(&maps, None);
+        assert!(!text.contains(crate::hidden::is_format));
+        // No note after an envelope that hidden characters were removed.
+        assert!(text.ends_with("</external_content>"), "{text}");
+        let bodies = bodies(&text);
+        let lines: Vec<&str> = bodies[0].lines().skip(1).collect();
+        assert_eq!(lines.len(), files.len());
+        assert_eq!(
+            lines[..3],
+            [
+                r"src/par\u{200b}ser.rs",
+                "src/parser.rs",
+                r#""src/par\u{200b}ser.rs ""#,
+            ]
+        );
+        assert!(lines[3..].iter().all(|line| line.starts_with(r"a\u{")));
+        assert!(bodies[1].ends_with("\ngen\\u{200b}erated/ (2001 tracked paths)"));
     }
 
     #[test]
