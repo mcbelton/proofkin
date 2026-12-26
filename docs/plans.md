@@ -2115,8 +2115,8 @@ lists those that make it wait first, then the shared docs, apart.
     problems it still has. When the editor already holds a plan, it asks before replacing
     it.
   - With a plan in the editor, Describe also asks *What should change?* (for example, "add
-    a review by #qa before the sign-off"). The model gets the plan and your note, and
-    writes the whole plan again.
+    a review by #qa before the sign-off"). The model gets the plan and your note and
+    returns the full [revised plan](#draft-revisions), keeping the rest word for word.
   - What the model couldn't settle shows as **The model's questions** (see [Questions, not
     placeholders](#draft-questions)): the draft is in the editor, and **Describe** stays on
     screen with a field for your answer under each question, above *What should change?*.
@@ -2353,6 +2353,35 @@ web UI's plan editor shows it in its check with the plan's other problems, until
 that line again. The agent keeps no
 answers between drafts: once the session ends, a redraft carries only the plan and its
 `// decision:` lines, which are still kept and checked.
+
+<a id="draft-revisions"></a>
+
+**Revising a plan with a note** (issue #4030). The model is asked to change only what
+your note asks for and keep the rest word for word: each step, its instructions and
+options (folder, model, effort, attempts, timeout, verify and waits), every claim and
+every `wait:` line. When you also answer the model's questions, it may change what your
+answers need too. This applies in the editor, in `proofkin plan draft --from FILE
+--note …`, when the lead calls `draft_plan` with `plan` and `note`, and when you ask
+for changes to a team plan.
+
+Before approval, the draft check compares the result with the last plan you read. It
+names each missing step, claim or `wait:` line and shows both values for each step's
+lower `attempts=` or shorter `timeout=`. It counts default attempts too: one, or two for
+a model joining several steps. A step without a `timeout=` has no time limit, so giving
+it one counts as shortening it, and removing one doesn't. Copilot's own limit doesn't
+count: it is on each attempt, not the whole step.
+
+To ask for one of these changes, name it directly, for example: “Drop step docs,
+claim C-2 and `wait: plan 42`. Set fix attempts=2. Lower review's timeout to 45m.”
+Those changes alone add no warning. Your answers to the model's questions count as your
+note does, and a plain “Yes” asks for the one change its question proposes, as in “Should
+I drop step docs?” Parts you say to keep still warn if they are
+missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
+it warns rather than guessing. As you edit the draft, the editor compares it again: each
+`dropped_part` warning stays until you restore that step, claim, `wait:` line or limit.
+What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
+a retry or block **Run plan**. The separate `// decision:` check above still reports
+changed decisions, even ones you asked to change.
 
 **How it is written.** The model answers with the plan in one ```` ```plan ```` block, and
 its questions, if any, in a ```` ```questions ```` block after it; the text around them is
@@ -3023,7 +3052,8 @@ plan**) removes either. Peers see only that the folder takes team steps.
   for boss?*, with the plan) until the owner answers: **Approve** runs it, **Ask for
   changes** has the model write it again with the owner's note before they are asked again
   (at most 2 rounds; then only approve or reject), and **Reject** fails the step with their
-  note.
+  note. The [revision](#draft-revisions) keeps what the note doesn't change and flags
+  unexpected removals and lower limits in the next approval request.
 - Without `--approve` too, a plan that would run on another person's peer waits for the
   owner's approval the same way, its request naming those peers: the lead's model never
   runs work on other people's machines without its owner's sign-off. A peer is another

@@ -519,7 +519,7 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   const value = input.value;
   const current = () => box.planCheckSeq === seq && input.value === value;
   try {
-    const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+    const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text, ...planDraftRevision(input) }) });
     if (!current()) return res.ok;
     return drawPlanCheck(res, text, box, input);
   } catch (err) {
@@ -1189,7 +1189,7 @@ async function submitPlanDraft(e) {
     const ended = session !== planDraftEarlier();
     planDraftRemember(session, answers);
     if (!ended) {
-      planDraftFlag(drafted);
+      planDraftFlag(drafted, body);
       planDraftSessionNote("");
     }
     planDraftEarlier.owner = { issue: body.issue ?? "", goal, ended };
@@ -1407,19 +1407,30 @@ function planDecisionLines(text) {
   return String(text ?? "").split("\n").map((line) => line.trim()).filter((line) => line.startsWith("// decision:"));
 }
 
-/// Keeps what the plan editor's check shows of `drafted` (POST /api/plans/draft's answer): its
-/// problems for the `// decision:` lines it dropped (code dropped_decision, the line in its
-/// details), which the check of the plan's text alone can't find.
-function planDraftFlag(drafted) {
-  planDraftFlag.kept = (drafted.problems ?? []).filter((p) => p.code === "dropped_decision");
+/// Keeps what the editor's check needs to say what a redraft (`drafted`, asked for with `body`)
+/// dropped from the plan before it: the problems for its `// decision:` lines, and the revision
+/// itself when it dropped other parts (#4030).
+function planDraftFlag(drafted, body) {
+  const problems = drafted.problems ?? [];
+  planDraftFlag.kept = {
+    problems: problems.filter((p) => p.code === "dropped_decision"),
+    revision: body.plan && problems.some((p) => p.code === "dropped_part")
+      ? { previous: body.plan, drafted: drafted.plan, note: body.note ?? "", answers: body.answers ?? [] } : null,
+  };
 }
 
-/// The plan editor's check `res` (POST /api/plans/check's answer for `text`), with the last
-/// draft's problem for each `// decision:` line it dropped (#2728) that `text` still lacks:
-/// { ok, problems }.
+/// What the check of the plan editor's text sends besides it: the revision it came from, which
+/// the agent compares the text with again, so each dropped part shows until it is restored.
+function planDraftRevision(input) {
+  const revision = input.id === "plan-editor-text" ? planDraftFlag.kept?.revision : null;
+  return revision ? { revision } : {};
+}
+
+/// The plan editor's check `res` of `text`, with the last draft's problem for each
+/// `// decision:` line it dropped (#2728) that `text` still lacks: { ok, problems }.
 function planDraftProblems(text, res) {
   const now = planDecisionLines(text);
-  const added = (planDraftFlag.kept ?? []).filter((p) => !now.includes(String(p.details?.[0] ?? "").trim()));
+  const added = (planDraftFlag.kept?.problems ?? []).filter((p) => !now.includes(String(p.details?.[0] ?? "").trim()));
   return { ok: res.ok && !added.some((p) => p.error), problems: [...res.problems, ...added] };
 }
 

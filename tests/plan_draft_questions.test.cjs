@@ -386,6 +386,41 @@ async function sessionCases() {
     page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
     assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${DROPPED.message}`]]);
 
+    // A redraft dropped a part: every check of the editor's text, edited or not, sends the
+    // revision, with the note and answers that asked for it, for the agent to say which parts
+    // the text still lacks (#4030).
+    const part = { step: null, code: "dropped_part", error: false, message: "The redraft dropped step review." };
+    $("#plan-draft-note").value = "Mention CSV";
+    page.answer = () => ({ body: drafted(REVIEWED, [QUESTIONS[1]]) });
+    await draft();
+    fields()[0].value = ANSWERS[1];
+    $("#plan-draft-note").value = "Use open orders only";
+    const previous = editor().value.trim();
+    page.answer = () => ({ body: { ...drafted(PLAN, []), problems: [part] } });
+    await draft();
+    const answers = [{ question: QUESTIONS[1], answer: ANSWERS[1] }];
+    const revision = { previous, drafted: PLAN, note: "Use open orders only", answers };
+    page.answer = ({ body: sent }) => ({
+      body: { ok: true, problems: sent.text.includes("review after") ? [] : [part], steps: 4, claims: 0 },
+    });
+    for (const text of [PLAN, PLAN.replace("the orders", "the open orders")]) {
+      editor().value = text;
+      assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${part.message}`]]);
+      assert.deepEqual(requests.at(-1).body, { text, revision });
+    }
+    editor().value = REVIEWED;
+    assert.deepEqual(await checked(), ["✓ Ready to run: 4 steps, 0 claims", []]);
+    // The Plan box's own check sends no revision, nor does the editor's after a redraft that
+    // drops nothing.
+    await sandbox.checkPlan(PLAN, $("#plan-editor-check"), $("#composer-input"));
+    assert.deepEqual(requests.at(-1).body, { text: PLAN });
+    $("#plan-draft-note").value = "Use open orders only";
+    page.answer = () => ({ body: drafted(OPEN_ONLY, []) });
+    await draft();
+    page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
+    await checked();
+    assert.deepEqual(requests.at(-1).body, { text: OPEN_ONLY });
+
     // The editor kept its work in the browser's storage all along, but never an answer.
     assert.ok(written.some((w) => w.startsWith("localStorage p2pagents-plan-draft=")));
     for (const answer of ANSWERS) assert.ok(!written.some((w) => w.includes(answer)), `${answer} was never stored`);

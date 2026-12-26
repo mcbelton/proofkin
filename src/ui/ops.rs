@@ -249,17 +249,35 @@ pub(super) async fn delete_monitor(
     Ok(Json(json!({ "removed": name })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct CheckPlanBody {
+    pub(super) text: String,
+    /// What the plan editor's plan was redrafted from, when the redraft dropped parts (#4030).
+    #[serde(default)]
+    pub(super) revision: Option<crate::plan_draft::Revision>,
+}
+
 /// Parses a plan and checks it against the connected peers, their folders and
 /// checks, squads, knowledge and skills, without running it. A step may name its peer by the
-/// name the owner shows it by, read as its real name (#1890).
+/// name the owner shows it by, read as its real name (#1890). With `revision`, it also warns of
+/// what the redraft dropped and the plan still lacks.
 pub(super) async fn check_plan(
     State(s): State<AppState>,
-    Json(body): Json<PlanBody>,
+    Json(body): Json<CheckPlanBody>,
 ) -> Json<Value> {
     s.agent.settle_peers().await;
-    let text = s.shown_names().real_targets(&body.text);
+    let names = s.shown_names();
+    let text = names.real_targets(&body.text);
     let mut checked = plan_check(&s, &text).await;
     replaces_as_sent(&mut checked, &text, &body.text);
+    if let Some(mut revision) = body.revision
+        && let Some(problems) = checked["problems"].as_array_mut()
+    {
+        revision.previous = names.real_targets(&revision.previous);
+        revision.drafted = names.real_targets(&revision.drafted);
+        let dropped = crate::plan_draft::still_dropped(&revision, &text);
+        problems.extend(dropped.iter().map(|problem| json!(problem)));
+    }
     Json(checked)
 }
 
@@ -761,6 +779,41 @@ mod tests {
     use serde_json::json;
 
     use super::{replaces_as_sent, run_counts, warn_of_unknown_repos};
+
+    /// Issue #4030: the check of an edited redraft warns of the parts it still lacks, whether or
+    /// not the plan parses, and of none without the revision or once they are back.
+    #[tokio::test]
+    async fn the_plan_check_warns_of_what_a_redraft_dropped_until_the_plan_has_it_again() {
+        let boss = crate::ui::images::tests::boss().await;
+        let previous = "fix @w1:app Fix the parser\nreview after fix @w1:app Review the fix";
+        let drafted = "fix @w1:app Fix the CSV parser";
+        let revision = json!({ "previous": previous, "drafted": drafted, "note": "Mention CSV" });
+        let edited = "fix @w1:app Fix how CSV is read";
+        let broken = format!("{edited}\nmore after gone @w1:app Do more");
+        for (text, revision, warned) in [
+            (edited, &revision, true),
+            (broken.as_str(), &revision, true),
+            (previous, &revision, false),
+            (edited, &json!(null), false),
+        ] {
+            let body = json!({ "text": text, "revision": revision });
+            let (status, checked) = boss.post("/api/plans/check", body).await;
+            assert_eq!(status, 200, "{checked}");
+            let problems = checked["problems"].as_array().unwrap();
+            let dropped: Vec<_> = problems
+                .iter()
+                .filter(|p| p["code"] == "dropped_part")
+                .map(|p| (p["message"].as_str().unwrap(), p["error"].as_bool()))
+                .collect();
+            let expected = [("The redraft dropped step review.", Some(false))];
+            assert_eq!(
+                dropped,
+                expected[..usize::from(warned)],
+                "{text}: {checked}"
+            );
+        }
+        boss.agent.shutdown().await;
+    }
 
     /// A schedule waits for the offline peer that can tell its folder's repository, but not when
     /// no such peer is on the allowlist, nor past the guard's refusals.

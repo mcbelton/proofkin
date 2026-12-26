@@ -291,7 +291,10 @@ pub(crate) fn changes_prompt(noun: &str, prompt: &str, plan: &str, by: &str, not
     crate::boundary::guard(&format!(
         "{prompt}\n\n## {by} asked for changes to your {noun}\n\n{}\n\n\
          {by} read this {noun} before it ran, and asked for changes:\n\n{}\n\n\
-         Write the whole {noun} again, with those changes, in one fenced block (```plan).",
+         Change only what the owner's note asks. Keep the rest of your last {noun} as it is, \
+         word for word: every step and its options (folder, model, effort, attempts, timeout, \
+         verify, waits), every claim, every `wait:` line and every step's instructions.\n\n\
+         Return the whole revised {noun} in one fenced block (```plan).",
         crate::boundary::wrap(&format!("your last {noun}"), plan),
         note.trim()
     ))
@@ -1077,6 +1080,27 @@ mod tests {
             ),
             "{changes}"
         );
+    }
+
+    #[test]
+    fn plan_and_team_plan_revisions_keep_everything_the_note_does_not_change() {
+        let note = "Change the review's verify to fmt.";
+        for (noun, prompt) in [
+            ("plan", changes_prompt("plan", "", TEAM, "The owner", note)),
+            ("team plan", plan_changes_prompt("", TEAM, "lead", note)),
+        ] {
+            let (_, instructions) = prompt.split_once(note).unwrap();
+            for rule in [
+                "Change only what the owner's note asks",
+                &format!("Keep the rest of your last {noun} as it is, word for word"),
+                "every step and its options (folder, model, effort, attempts, timeout, verify, waits)",
+                "every claim",
+                "every `wait:` line",
+                "every step's instructions",
+            ] {
+                assert!(instructions.contains(rule), "missing {rule:?} in {prompt}");
+            }
+        }
     }
 
     #[test]

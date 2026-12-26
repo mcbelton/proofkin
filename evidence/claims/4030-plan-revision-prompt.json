@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-REVISION-PROMPT-4030",
+      "area": "plans",
+      "claim": "For a plan or team plan, the revision prompt asks the model to change only what the owner's note asks and keep the rest word for word, including every step, its options and instructions, every claim and every wait: line. The lead's draft_plan description explains that a note changes only what it says.",
+      "tests": [
+        "lib::team::plan_and_team_plan_revisions_keep_everything_the_note_does_not_change",
+        "lib::ui::develop::tools::draft_plan_tells_the_lead_a_note_changes_only_what_it_says"
+      ]
+    }
+  ]
+}

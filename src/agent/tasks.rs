@@ -1024,7 +1024,9 @@ impl Inner {
         ctx.sessions = self.task_sessions(id, task_id);
         // What the model is asked: the prompt, with the changes its owner last asked for
         // (`asked`, in round `rounds` of changes).
-        let (mut base, mut asked, mut rounds) = (prompt.clone(), None::<String>, 0);
+        let mut base = prompt.clone();
+        let mut asked = None::<(String, crate::plan::Plan)>;
+        let mut rounds = 0;
         let (plan, model, approved) = loop {
             ask.prompt = base.clone();
             let mut tries = 0;
@@ -1083,8 +1085,13 @@ impl Inner {
                 &share.name,
                 request,
                 &plan,
-                asked.as_deref().map(|note| (rounds, note)),
+                asked.as_ref().map(|(note, _)| (rounds, note.as_str())),
             );
+            if let Some((note, previous)) = &asked {
+                for problem in crate::plan_draft::dropped_parts(previous, &filled, note) {
+                    text.push_str(&format!("\n\n**Warning:** {}", problem.message));
+                }
+            }
             if !others.is_empty() {
                 let names: Vec<String> = others.iter().map(|name| format!("@{name}")).collect();
                 text.push_str(&format!(
@@ -1115,7 +1122,7 @@ impl Inner {
             if changes && answer.output.starts_with(CHANGES_ASKED) {
                 rounds += 1;
                 base = crate::team::plan_changes_prompt(&prompt, &plan, &self.name, &note);
-                asked = Some(note);
+                asked = Some((note, filled));
                 continue;
             }
             bail!(

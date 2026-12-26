@@ -72,6 +72,7 @@ use crate::team::{
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 mod decisions;
+mod kept_parts;
 mod maps;
 mod questions;
 mod related;
@@ -79,6 +80,7 @@ mod tidy;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
+pub(crate) use kept_parts::{Revision, dropped_parts, still_dropped};
 pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
@@ -101,7 +103,7 @@ const HEADER: &str = "// Drafted by ";
 const CONVENTIONS_HEADER: &str = "// Drafted with the plan conventions of ";
 
 /// What the owner is taken to ask for when they give a plan to change with answers to its
-/// questions but no note.
+/// questions: after their note, or alone without one.
 const ANSWERED: &str = "Keep the plan to the owner's answers to your questions, in the section \
     above.";
 
@@ -1705,13 +1707,18 @@ pub(crate) async fn write(
     let provider = model.provider;
     let mut base = prompt(request, available);
     if let Some(change) = &request.change {
-        let note = Some(change.note.trim()).filter(|note| !note.is_empty());
+        // The prompt has the model change only what the note asks, so the answers are part of it.
+        let note = match change.note.trim() {
+            "" => ANSWERED.to_owned(),
+            note if request.answers.is_empty() => note.to_owned(),
+            note => format!("{note}\n\n{ANSWERED}"),
+        };
         base = changes_prompt(
             "plan",
             &base,
             &redacted(&without_header(&change.plan)),
             "The owner",
-            &redacted(note.unwrap_or(ANSWERED)),
+            &redacted(&note),
         );
     }
     // Whether the prompt that asks again after each answer names the plan's gaps: they go back
@@ -1860,6 +1867,15 @@ pub(crate) async fn write(
         }
         _ => Default::default(),
     };
+    if let Some(change) = &request.change {
+        let (previous, _) = Plan::parse_lines(&redacted(&change.plan));
+        let asked = kept_parts::asked_for(&change.note, &request.answers);
+        let compare = |revised: &Plan| dropped_parts(&previous, revised, &asked);
+        warning.extend(match &parsed {
+            Ok(revised) => compare(revised),
+            Err(_) => compare(&Plan::parse_lines(&plan).0),
+        });
+    }
     let mut problems = with_offers(
         available.problems(parsed),
         &plan,
@@ -4764,6 +4780,399 @@ mod tests {
             .iter()
             .filter(|p| p.code == Some(decisions::DROPPED))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_redraft_with_a_note_and_answers_may_change_what_either_asks() {
+        let note = "Add a review by #qa";
+        let asked = async |answer: &str| {
+            let ask = serde_json::json!({
+                "plan": GOOD,
+                "note": note,
+                "answers": [{
+                    "question": "Should the CSV start with a header row?",
+                    "answer": answer,
+                }],
+            });
+            redrafted(ask, GOOD).await.1
+        };
+        let rule = "Change only what the owner's note asks.";
+        let both = asked("Yes").await;
+        assert!(
+            both.contains(&format!("{note}\n\n{ANSWERED}\n\n{rule}")),
+            "{both}"
+        );
+        // A question left open adds nothing to the note.
+        let open = asked(" ").await;
+        assert!(open.contains(&format!("{note}\n\n{rule}")), "{open}");
+        assert!(!open.contains(ANSWERED), "{open}");
+    }
+
+    const BEFORE_NOTE: &str = "wait: plan 42\n\
+                               claim: C-1 Empty lines are kept\n\
+                               claim: C-2 The guide covers empty lines\n\
+                               fix @alice:app verify=spec:api attempts=3 Fix the parser\n\
+                               docs @alice:app Update the guide\n\
+                               ok after fix,docs approve @me timeout=1h claims=C-1,C-2 Check both";
+    const SHORTER: &str = "claim: C-1 Empty lines are kept\n\
+                           fix @alice:app verify=spec:api Fix the CSV parser\n\
+                           ok after fix approve @me timeout=45m claims=C-1 Check the fix";
+
+    #[tokio::test]
+    async fn a_redraft_warns_once_per_dropped_part_or_lowered_step_limit() {
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": "Mention CSV in the fix"}),
+            SHORTER,
+        )
+        .await;
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let warnings: Vec<_> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("dropped_part"))
+            .collect();
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings.iter().all(|p| !p.info && !p.error));
+        for change in [
+            "dropped step docs",
+            "dropped claim C-2",
+            "dropped `wait: plan 42`",
+            "step fix from attempts=3 to attempts=1",
+            "step ok from timeout=1h to timeout=45m",
+        ] {
+            assert!(
+                warnings.iter().any(|p| p.message.contains(change)),
+                "{change}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_redraft_that_limits_an_unlimited_step_warns_unless_the_note_asks_for_that_limit() {
+        let plan = |options: &str| {
+            Plan::parse(&format!("review @alice:app {options} Review the parser")).unwrap()
+        };
+        // Copilot's own limit is on each attempt, so its step has none either.
+        for options in ["using claude", "verify=spec:api attempts=3"] {
+            let (unlimited, limited) = (plan(options), plan(&format!("{options} timeout=90m")));
+            let warned = |note: &str| -> Vec<String> {
+                let problems = dropped_parts(&unlimited, &limited, note);
+                problems.into_iter().map(|p| p.message).collect()
+            };
+            let warning = "The redraft shortened the limit for step review from no time limit to \
+                           timeout=90m.";
+            for note in [
+                "Mention CSV",
+                "Add timeout=45m to review",
+                "Set fix attempts=2, don't add timeout=45m to docs and timeout=90m to review",
+            ] {
+                assert_eq!(warned(note), [warning], "{options}: {note}");
+            }
+            for note in [
+                "Set review timeout=90m",
+                "Add timeout=90m to review",
+                "Add timeout=90m to step review",
+                "Set fix effort=high and review timeout=90m",
+            ] {
+                assert!(warned(note).is_empty(), "{options}: {note}");
+            }
+            assert!(dropped_parts(&limited, &unlimited, "").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_note_that_drops_some_parts_and_keeps_others_exempts_only_the_dropped_ones() {
+        let parsed = |text: &str| Plan::parse_lines(text).0;
+        let previous = parsed(
+            "wait: plan 42\n\
+             wait: #17\n\
+             claim: C-1 Empty lines are kept\n\
+             claim: C-2 The guide covers empty lines\n\
+             fix @alice:app Fix the parser\n\
+             docs @alice:app Update the guide\n\
+             review @alice:app Review the parser",
+        );
+        let revised = parsed("fix @alice:app Fix the parser");
+        let warned = |note: &str| -> Vec<String> {
+            let problems = dropped_parts(&previous, &revised, note);
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        let all = warned("");
+        assert_eq!(all.len(), 6, "{all:?}");
+        for (note, dropped) in [
+            (
+                "Drop step docs and keep step fix and step review",
+                &["step docs"][..],
+            ),
+            (
+                "Drop claim C-2, but keep claim C-1 and wait: plan 42.",
+                &["claim C-2"],
+            ),
+            (
+                "Remove `wait: #17`, leave `wait: plan 42` and claim C-1",
+                &["wait: #17"],
+            ),
+            (
+                "Drop step docs, don't drop claim C-1 and claim C-2",
+                &["step docs"],
+            ),
+            (
+                "Drop step docs, rewrite step fix and step review",
+                &["step docs"],
+            ),
+            ("Drop everything but step docs and step review", &[]),
+            (
+                "Keep step fix and claim C-1, drop step docs, claim C-2, and wait: plan 42",
+                &["step docs", "claim C-2", "wait: plan 42"],
+            ),
+        ] {
+            let left: Vec<_> = (all.iter())
+                .filter(|message| !dropped.iter().any(|part| message.contains(part)))
+                .collect();
+            assert_eq!(warned(note).iter().collect::<Vec<_>>(), left, "{note}");
+        }
+    }
+
+    #[test]
+    fn an_edited_redraft_keeps_each_warning_until_that_part_is_restored() {
+        let revision = Revision {
+            previous: BEFORE_NOTE.into(),
+            drafted: SHORTER.into(),
+            note: "Mention CSV in the fix".into(),
+            answers: Vec::new(),
+        };
+        let left = |text: &str| -> Vec<String> {
+            let problems = still_dropped(&revision, text);
+            assert!(problems.iter().all(|p| !p.error && !p.info));
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        let all = left(SHORTER);
+        assert_eq!(all.len(), 5, "{all:?}");
+        assert_eq!(
+            left(&SHORTER.replace("the CSV parser", "how CSV is read")),
+            all
+        );
+
+        // Each part put back clears its own warning only.
+        for (from, to, cleared) in [
+            ("claim: C-1", "wait: plan 42\nclaim: C-1", "wait: plan 42"),
+            (
+                "claim: C-1",
+                "claim: C-2 The guide\nclaim: C-1",
+                "claim C-2",
+            ),
+            (
+                "\nok ",
+                "\ndocs @alice:app Update the guide\nok ",
+                "step docs",
+            ),
+            (
+                "verify=spec:api",
+                "verify=spec:api attempts=3",
+                "attempts=3",
+            ),
+            ("timeout=45m", "timeout=2h", "timeout=1h"),
+        ] {
+            let rest: Vec<_> = all.iter().filter(|m| !m.contains(cleared)).collect();
+            assert_eq!(rest.len(), 4, "{cleared}: {all:?}");
+            let now = left(&SHORTER.replacen(from, to, 1));
+            assert_eq!(now.iter().collect::<Vec<_>>(), rest, "{cleared}");
+        }
+
+        // A limit raised only part of the way is still lower, and says what it is now.
+        let raised = left(&SHORTER.replace("verify=spec:api", "verify=spec:api attempts=2"));
+        assert!(
+            raised
+                .iter()
+                .any(|m| m.contains("from attempts=3 to attempts=2")),
+            "{raised:?}"
+        );
+        // The owner's own later removal is no loss of the redraft's.
+        let removed = left(&SHORTER.replace("claim: C-1 Empty lines are kept\n", ""));
+        assert_eq!(removed, all);
+    }
+
+    #[tokio::test]
+    async fn a_redraft_exempts_only_the_removals_and_exact_limits_the_note_requests() {
+        let note = "Remove the docs step, claim C-2 and `wait: plan 42`. \
+                    Lower fix's attempts to 1 and set timeout=2700s on ok. Mention CSV.";
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": note}),
+            SHORTER,
+        )
+        .await;
+        assert!(
+            drafted.problems.iter().all(|p| p.info && !p.error),
+            "{:?}",
+            drafted.problems
+        );
+
+        let note = "Don't remove step docs. Drop claim C-2 and wait: plan 42. \
+                    Set fix attempts=2 and lower ok's timeout to 45m.";
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": note}),
+            SHORTER,
+        )
+        .await;
+        let warnings: Vec<_> = drafted.problems.iter().filter(|p| !p.info).collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|p| p.message.contains("step docs")));
+        assert!(warnings.iter().any(|p| p.message.contains("attempts=1")));
+    }
+
+    /// The draft and each check of it in the editor take the owner's answers as asked for, alone
+    /// or beside a note, and still warn of every other loss.
+    #[tokio::test]
+    async fn a_redraft_exempts_what_the_owners_answers_ask_to_drop_and_warns_of_the_rest() {
+        let which = "What should change in the docs?";
+        let drop = "The fix covers it. Should I drop step docs?";
+        let all = [
+            "step docs",
+            "claim C-2",
+            "`wait: plan 42`",
+            "attempts=1",
+            "timeout=45m",
+        ];
+        for (note, question, answer, asked) in [
+            ("", which, "Drop step docs", &["step docs"][..]),
+            ("Mention CSV", which, "Drop step docs", &["step docs"]),
+            (
+                "Mention CSV. Drop claim C-2",
+                which,
+                "Drop step docs and `wait: plan 42`. Set fix attempts=1, lower ok's timeout to 45m.",
+                &all,
+            ),
+            ("Drop claim C-2", which, "step docs", &["claim C-2"]),
+            ("", drop, "Yes.", &["step docs"]),
+            ("", drop, "No, keep it", &[]),
+            ("", "Drop step docs or claim C-2?", "Yes", &[]),
+            ("", "Should I keep step docs?", "Yes", &[]),
+            ("Mention CSV", drop, " ", &[]),
+        ] {
+            let case = format!("{note:?}, {question:?}: {answer:?}");
+            let answers = serde_json::json!([{ "question": question, "answer": answer }]);
+            let (drafted, _) = redrafted(
+                serde_json::json!({ "plan": BEFORE_NOTE, "note": note, "answers": answers }),
+                SHORTER,
+            )
+            .await;
+            let warned: Vec<_> = (drafted.problems.iter())
+                .filter(|p| p.code == Some("dropped_part"))
+                .map(|p| p.message.clone())
+                .collect();
+            let left: Vec<_> = all.iter().filter(|part| !asked.contains(part)).collect();
+            assert_eq!(warned.len(), left.len(), "{case}: {warned:?}");
+            for part in left {
+                assert!(warned.iter().any(|m| m.contains(part)), "{case}: {part}");
+            }
+
+            let revision: Revision = serde_json::from_value(serde_json::json!({
+                "previous": BEFORE_NOTE,
+                "drafted": drafted.plan,
+                "note": note,
+                "answers": answers,
+            }))
+            .unwrap();
+            let edited = drafted.plan.replace("the CSV parser", "how CSV is read");
+            let rechecked: Vec<_> = still_dropped(&revision, &edited)
+                .into_iter()
+                .map(|p| p.message)
+                .collect();
+            assert_eq!(rechecked, warned, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_compares_implicit_fan_in_limits_and_reports_wait_off() {
+        let before = "wait: off\n\
+                      claim: C-1 Empty lines are kept\n\
+                      fix @alice:app Fix the parser\n\
+                      docs @alice:app Update the guide\n\
+                      join after fix,docs @alice:app apply=fix,docs verify=test timeout=2h \
+                      claims=C-1 Join the work";
+        let revised = before
+            .replace("wait: off\n", "")
+            .replace("timeout=2h", "attempts=1");
+        let f = checked();
+        let model = Scripted::new(&[fenced(&revised)]);
+        let ask = Ask {
+            plan: Some(before.into()),
+            note: Some("Mention CSV".into()),
+            ..Ask::default()
+        };
+        let drafted = write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let warnings: Vec<_> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("dropped_part"))
+            .collect();
+        // Without its `timeout=2h` the join has no limit, so that is no loss.
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for change in [
+            "dropped `wait: off`",
+            "step join from attempts=2 to attempts=1",
+        ] {
+            assert!(warnings.iter().any(|p| p.message.contains(change)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_reports_missing_parts_even_when_references_to_them_remain() {
+        let ask = Ask {
+            plan: Some(format!("wait: #17\n{BEFORE_NOTE}")),
+            note: Some("Mention CSV".into()),
+            ..Ask::default()
+        };
+        let broken = SHORTER.replace("after fix ", "after fix,docs ");
+        let model = Scripted::new(&[fenced(&broken), fenced(&broken), fenced(&broken)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &fixture().available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            drafted.errors() > 0,
+            "the unknown dependency is still an error"
+        );
+        for loss in ["step docs", "claim C-2", "`wait: plan 42`", "`wait: #17`"] {
+            assert!(
+                drafted
+                    .problems
+                    .iter()
+                    .any(|p| p.code == Some("dropped_part")
+                        && !p.error
+                        && !p.info
+                        && p.message.contains(loss)),
+                "{loss}: {:?}",
+                drafted.problems
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_that_only_changes_the_requested_wording_has_no_warning() {
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": "Mention CSV in the fix"}),
+            &BEFORE_NOTE.replace("Fix the parser", "Fix the CSV parser"),
+        )
+        .await;
+        assert!(
+            drafted.problems.iter().all(|p| p.info && !p.error),
+            "{:?}",
+            drafted.problems
+        );
     }
 
     /// Issue #2728: the draft dialog sends every earlier question and answer of the drafting

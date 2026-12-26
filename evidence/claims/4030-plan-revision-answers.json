@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-REVISION-ANSWERS-4030",
+      "area": "plans",
+      "claim": "When the owner gives a plan to change with both a note and answers to its questions, the revision prompt counts the answers as part of what the note asks, so the model may change what either needs. A question left unanswered adds nothing to the note.",
+      "tests": [
+        "lib::plan_draft::a_redraft_with_a_note_and_answers_may_change_what_either_asks"
+      ]
+    }
+  ]
+}
