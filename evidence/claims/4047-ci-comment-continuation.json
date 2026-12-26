@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-COMMENT-CONTINUATION-KEPT",
+      "area": "pull-requests",
+      "claim": "When a check times out on a CI fix that its model revised for a new comment, the round's next try goes on from the revised edits instead of the failed head. This also holds when the comment came while the checked fix waited for GitHub to take its push. If the comments change again before that try, it goes on with the latest ones.",
+      "tests": [
+        "pull_reviews::a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try"
+      ]
+    },
+    {
+      "id": "PR-CI-MERGE-ONLY-BASE-UNCHANGED",
+      "area": "pull-requests",
+      "claim": "A CI round with only a merge of the base to push reads the pull request's base with its comments just before the push, and doesn't push if the base changed.",
+      "tests": [
+        "pull_reviews::a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push"
+      ]
+    },
+    {
+      "id": "PR-CI-COMMENT-STOP-RETRY",
+      "area": "pull-requests",
+      "claim": "New comments don't drop a checked CI fix that they leave something to push of: a second change is left to the next round, and the revised fix is pushed. If a new comment leaves nothing to push, such as a request to wait for main when there is no newer main to take, the round pushes nothing and uses no CI fix. Its card waits for a person, says why and offers Try another round, which starts a CI fix with the current comments. If the revised fix fails for another reason, such as its checks, it uses no CI fix either, and the card waits for a person and offers Try another round too.",
+      "tests": [
+        "pull_reviews::a_second_change_to_ci_instructions_pushes_the_revised_fix_for_the_next_round_to_read",
+        "pull_reviews::a_late_wait_for_main_stops_on_the_attempt_the_ci_fix_found_at_its_slot",
+        "pull_reviews::retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them",
+        "pull_reviews::a_revised_ci_fix_whose_checks_fail_asks_a_person_without_using_a_fix"
+      ]
+    },
+    {
+      "id": "PR-CI-COMMENT-FREE-PUSH-ONCE",
+      "area": "pull-requests",
+      "claim": "Only a pull request's first CI fix pushed after its comments changed is free. A later one counts toward the CI fix limits, also after the worker restarts, so comments that change during every fix can't start fixes without end.",
+      "tests": [
+        "pull_reviews::a_second_ci_fix_pushed_after_its_comments_changed_counts",
+        "lib::pulls::reviews::a_free_push_after_changed_comments_is_remembered_after_a_restart"
+      ]
+    }
+  ]
+}
