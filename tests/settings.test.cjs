@@ -2448,6 +2448,80 @@ async function lessonsCases() {
   assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
   assert.equal(words($("#lessons-pulls-error")), "no lessons pull request of ada/app asks for its merge to be approved");
 
+  // An adopted compaction asks for approval of its checked head just like a recorded one.
+  const decline = () => list.querySelector('[data-decline-lessons="app"]');
+  pulls = [{ ...saved[0], pull_request: open(41, "ada/app", {
+    compaction: true, asking: true, asked: head, waiting: "Compaction: ready: waiting for your approval",
+  }) }];
+  await S.loadLessonsPulls();
+  assert.match(words(rows()[0]), /at commit b2b2b2b2b2b2 .*Approve merge… Hold Check now$/);
+  assert.equal(decline(), null);
+  answer("POST /api/repos/app/lessons/approve", {});
+  const adopted = writes(() => fire(approve(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await adopted, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head } }]);
+
+  // A foreign compaction can be closed, not approved or held. Confirm the exact pull shown.
+  const foreign = "A compaction from another boss, or one this boss lost track of: review it on GitHub, or decline it here";
+  pulls = [{ ...saved[0], pull_request: open(42, "ada/app", { compaction: true, can_decline: true, waiting: foreign }) }];
+  await S.loadLessonsPulls();
+  assert.equal(words(line()), foreign);
+  assert.ok(words(rows()[0]).startsWith(`#42 · ada/app ${foreign}`));
+  assert.equal(approve(), null);
+  assert.equal(list.querySelector("[data-hold-lessons]"), null);
+  assert.equal(words(decline()), "Decline…");
+  assert.equal(words(check()), "Check now");
+  decline().focus();
+  const cancelDecline = writes(() => fire(decline(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Decline lessons compaction #42 of ada/app?");
+  assert.match(words($("#confirm-body")), /closes it on GitHub without merging/);
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  const holding = `${foreign}. New lessons wait until it is merged, closed or declined`;
+  pulls[0].pull_request.waiting = holding;
+  await S.loadLessonsPulls();
+  confirmWith(false);
+  assert.deepEqual(await cancelDecline, []);
+  assert.equal(words(line()), holding);
+  assert.equal(document.activeElement, decline(), "Cancel finds Decline on the updated row");
+
+  // A slow refusal must not take focus back after the owner tabs away.
+  let finishDecline;
+  const declineGate = new Promise((resolve) => { finishDecline = resolve; });
+  sandbox.api = async (p, options) => {
+    if (p === "/api/repos/app/lessons/decline") await declineGate;
+    return api(p, options);
+  };
+  answer("POST /api/repos/app/lessons/decline", () => { throw new Error("GitHub is unavailable"); });
+  const failed = fire(decline(), "click");
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(decline()), "Declining…");
+  assert.ok(busy(decline()) && busy(check()));
+  assert.equal(document.activeElement, decline());
+  check().focus();
+  finishDecline();
+  await failed;
+  sandbox.api = api;
+  assert.equal(words($("#lessons-pulls-error")), "GitHub is unavailable");
+  assert.equal(document.activeElement, check());
+
+  answer("POST /api/repos/app/lessons/decline", () => {
+    pulls = [];
+    return { notice: "Lessons compaction #42 no longer merges into main: left on GitHub" };
+  });
+  decline().focus();
+  const declining = writes(() => fire(decline(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await declining, [{ method: "POST", path: "/api/repos/app/lessons/decline",
+    body: { url: "https://github.com/ada/app/pull/42" } }]);
+  assert.equal(toasts.at(-1).text, "Lessons compaction #42 no longer merges into main: left on GitHub");
+  assert.equal(words(list), "None open.");
+  assert.equal(document.activeElement, $("#lessons-pulls-h"));
+
   // Hold holds it at once; Release… asks first, saying how it then merges.
   pulls = [{ name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site") }];
   await S.loadLessonsPulls();

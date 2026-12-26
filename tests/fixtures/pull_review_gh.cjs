@@ -1115,7 +1115,7 @@ switch (op) {
     assert.ok(n === 7 || other(n), `unexpected pull request #${n}`);
     const merged = n === 7 ? pullState(prior) === "MERGED" : otherMerged(n);
     const made = prior.findLast((c) => c.op === "MergeCommit" && c.variables.number === number);
-    data({ repository: { pullRequest: { state: merged ? "MERGED" : "OPEN",
+    data({ repository: { pullRequest: { state: merged ? "MERGED" : "OPEN", createdAt: "2023-11-14T22:13:20Z",
       mergeCommit: merged ? { oid: made?.variables.commit ?? mainHead() } : null } } });
     break;
   }
