@@ -10,10 +10,13 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
-use super::{AUTO_DELAYS, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
+use super::{
+    AUTO_DELAYS, Automatic, ReadyResume, prepare_profile, ready_with, running_plan, still_going,
+};
 use crate::Agent;
 use crate::plan::{
-    Plan, SquadStore, Step, StepState, Target, admits_step, choose_peer, model_wait, pause_wait,
+    self, Plan, Recipients, SquadStore, Step, StepState, Target, admits_step, choose_peer,
+    model_wait, pause_wait,
 };
 use crate::profile::Profile;
 use crate::runs::{RunLinks, RunRecord, unix_now};
@@ -293,7 +296,7 @@ impl Retrier {
     async fn retry(
         &self,
         id: &str,
-        automatic: Automatic,
+        mut automatic: Automatic,
         due: Instant,
         deadline: Instant,
     ) -> Result<()> {
@@ -317,8 +320,12 @@ impl Retrier {
         }
         // A step its timeout cancelled runs again with twice the time (#2961).
         let ask = Automatic::ask(&RunRecord::load(&dir, id)?);
-        let resumed = prepare_profile(&profile, id, &self.agent.id().to_string(), &ask)?;
-        let running = resumed.running_plan();
+        let mut resumed = prepare_profile(&profile, id, &self.agent.id().to_string(), &ask)?;
+        // A fan-in its timeout cancelled runs again on the plan's code model, where one of the
+        // peers connected once the resume starts offers it (#3830).
+        let escalations = resumed.escalations(&profile)?;
+        let mut running = resumed.running_plan();
+        let mut escalated_plan = None;
         loop {
             if !pending(&profile, id) || self.profile.reload()?.config.auto_resume_off {
                 return Ok(());
@@ -330,6 +337,17 @@ impl Retrier {
             }
             let peers = self.agent.peers();
             let squads = SquadStore::load(&profile.squads_path())?;
+            if let Some(escalations) = &escalations {
+                let mut plan = resumed.plan.clone();
+                let recipients = Recipients::of(&self.agent, &profile);
+                let (kb, skills) = (profile.knowledge(), profile.skills());
+                let check =
+                    |plan: &Plan| plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients);
+                automatic.escalated =
+                    escalations.apply(&mut plan, &peers, &squads, &recipients, check);
+                running = running_plan(&plan, &resumed.reused);
+                escalated_plan = Some(plan);
+            }
             let waited = Instant::now() >= deadline;
             let unavailable = running.steps.iter().find_map(|step| {
                 if let Some(pull) = resumed.pulls.get(&step.id) {
@@ -390,6 +408,9 @@ impl Retrier {
                 break;
             }
             sleep_until((Instant::now() + Duration::from_secs(1)).min(deadline)).await;
+        }
+        if let Some(plan) = escalated_plan {
+            resumed.run_instead(plan)?;
         }
         let profile = self.profile.reload()?;
         let squads = SquadStore::load(&profile.squads_path())?;

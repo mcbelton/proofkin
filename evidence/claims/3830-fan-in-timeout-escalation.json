@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-TIMEOUT-ESCALATES-3830",
+      "area": "plans",
+      "claim": "Issue #3830: a fan-in (apply=a,b) that timed out on its light model runs again in the boss's automatic resume on the plan's code model: the model most of the steps it applies use, at their effort, the first applied one's on a tie; when none names a model, the one its folder's plan conventions give code work, else its agent's default. It goes to a member of its squad, or of the plan's squad for that folder when it named a peer, that offers that model, on another machine than the light try's where one can take it. The step keeps the model and place when the boss restarts during the resumed run and when that run is resumed in turn. A fan-in that a resume gave a model or effort keeps it when it times out. The step's record and its card say `join ran out of time on light; trying again on big`, in Tasks and on the plan graph.",
+      "tests": [
+        "lib::resume::a_late_fan_in_keeps_the_model_or_effort_its_owner_gave_it",
+        "ui::a_steps_card_says_why_the_boss_sent_it_where_it_runs",
+        "lib::plan::escalation::a_late_fan_in_runs_on_the_model_most_of_its_inputs_use_and_the_first_ones_on_a_tie",
+        "lib::plan::escalation::with_no_input_naming_a_model_the_conventions_code_model_is_used_else_the_agents_default",
+        "lib::plan::escalation::a_late_fan_in_moves_to_its_squad_unless_no_member_offers_the_code_model",
+        "lib::plan::routing::a_fan_in_moved_to_the_code_model_prefers_another_member_than_its_light_try",
+        "lib::resume::a_fan_in_moved_to_the_code_model_keeps_it_after_a_restart_and_in_the_next_resume",
+        "ui::a_fan_in_that_times_out_resumes_on_the_code_model_and_its_card_says_so"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-TIMEOUT-STAYS-3830",
+      "area": "plans",
+      "claim": "Issue #3830: a fan-in with pin=strict that timed out never leaves its peer: its automatic resume runs it there on the plan's code model where the peer offers it, else on its light model. A fan-in that isn't pinned so stays on its light model when no online member of its squad offers the code model. Each says why in the step's record and on its card: its peer has no code model, or no member offers it.",
+      "tests": [
+        "ui::a_steps_card_says_why_the_boss_sent_it_where_it_runs",
+        "lib::plan::escalation::a_strictly_pinned_late_fan_in_stays_on_its_peer_with_or_without_the_code_model",
+        "lib::plan::escalation::a_late_fan_in_moves_to_its_squad_unless_no_member_offers_the_code_model",
+        "ui::a_strictly_pinned_fan_in_that_times_out_stays_on_its_peer_and_says_why"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-CONFLICT-COUNT-3830",
+      "area": "plans",
+      "claim": "Issue #3830: once a fan-in's merge is made, each progress its member reports says how many files the merge left conflicted for its model, and the step's card data has the count (card.conflicts). Its card in Tasks and on the plan graph says it: `Its merge left 3 conflicted files for its model`.",
+      "tests": [
+        "ui::a_steps_card_says_why_the_boss_sent_it_where_it_runs",
+        "lib::agent::connections::every_progress_after_a_fan_ins_merge_says_how_many_files_it_left_conflicted",
+        "ui::a_fan_in_that_times_out_resumes_on_the_code_model_and_its_card_says_so"
+      ]
+    }
+  ]
+}

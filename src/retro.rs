@@ -1945,6 +1945,7 @@ mod tests {
             try_number: 2,
             message: "RAW-RESUME-MESSAGE".into(),
             avoid: BTreeMap::new(),
+            escalated: BTreeMap::new(),
         });
         let answer = r#"{"lessons": ["Give the build step more time."]}"#;
         let fake = Scripted::new(&[answer.into()]);

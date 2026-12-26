@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Ask, ContinuedPull, GoOn, can_retarget, committed, parse_on, send_back_to, timeout_of,
+    Ask, ContinuedPull, GoOn, can_retarget, check_settings, committed, parse_on, send_back_to,
 };
 use crate::plan::{Plan, Step, StepState, Target};
 use crate::profile::Profile;
@@ -128,10 +128,10 @@ pub fn queue(profile: &Profile, id: &str, ask: Ask) -> Result<QueuedResume, Refu
 }
 
 /// Whether `ask` fits the run `going` of `profile`: it names at least one step, each failed
-/// there, with a place and timeout written as the Resume dialog writes them, and each moves or
-/// sends its work back only as the resume lets it (see [`super::prepare`]). Refused now rather
-/// than once the run ends, when no one is there to choose again. The rest is checked when the
-/// resume is made, against the run's record.
+/// there, with a place, timeout, model and effort written as the resume takes them, and each
+/// moves or sends its work back only as the resume lets it (see [`super::prepare`]). Refused now
+/// rather than once the run ends, when no one is there to choose again. The rest is checked when
+/// the resume is made, against the run's record.
 fn check(profile: &Profile, going: &Going, ask: &Ask) -> Result<()> {
     if ask.steps.is_empty() {
         bail!("say which failed step to try again");
@@ -149,7 +149,7 @@ fn check(profile: &Profile, going: &Going, ask: &Ask) -> Result<()> {
             bail!("step {id} hasn't failed: only a failed step can be tried again");
         }
         match go_on {
-            GoOn::Again { on, timeout } => {
+            GoOn::Again { on, .. } => {
                 if let Some(on) = on {
                     // It follows the pull request it opened.
                     let pull = receipts.remove(id).is_some_and(|receipt| {
@@ -165,9 +165,7 @@ fn check(profile: &Profile, going: &Going, ask: &Ask) -> Result<()> {
                         bail!("step {id} needs a peer with the same repository, not a squad");
                     }
                 }
-                if let Some(timeout) = timeout {
-                    timeout_of(step, timeout)?;
-                }
+                check_settings(step, go_on)?;
             }
             GoOn::SendBack => {
                 send_back(&plan, step, &going.finished)?;

@@ -2997,6 +2997,7 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
 .resume-step { display: flex; flex-direction: column; gap: 6px; }
 .resume-step .check { font-weight: 400; }
 .resume-step p { margin: 0; }
+.resume-step .resume-placing:empty { display: none; }
 /* A step that runs again (#1629, #2535): how long its timeout let it run and it had waited,
    what it took last time, and its timeout with the one it ran with beside it. */
 .resume-step .resume-timed-out, .resume-step .resume-last-run { font-weight: 400; }

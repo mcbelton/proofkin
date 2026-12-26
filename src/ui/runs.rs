@@ -514,11 +514,12 @@ pub(super) async fn resume_preview(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    read_resume_preview(s, id, |s, id, resumed| {
+    let ask = crate::resume::Ask::default();
+    read_resume_preview(s, id, ask, |s, id, resumed| {
         let ledger = timed_preview(s, id, "ledger", || {
             crate::run_ledger::RunLedger::load(&s.info.profile.runs_dir(), id)
         });
-        resumed.preview_summary(ledger.as_ref())
+        resumed.preview_summary(ledger.as_ref(), &s.profile_now().skills())
     })
     .await
 }
@@ -527,15 +528,54 @@ pub(super) async fn resume_preview(
 /// so reopening a dialog can't start another 16 workers while those are still busy.
 static PLACEMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// What `GET /api/runs/{id}/resume-preview/placements` takes: the one failed `step` to check
+/// places for (none: each), with the `model` and `effort` chosen for it (none: as it ran).
+#[derive(Default, Deserialize)]
+pub(super) struct PlacementsQuery {
+    #[serde(default)]
+    step: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+impl PlacementsQuery {
+    /// The resume these choices ask for, so its places are checked as its start checks them.
+    fn ask(self) -> Result<crate::resume::Ask> {
+        let mut ask = crate::resume::Ask::default();
+        let Self {
+            step,
+            model,
+            effort,
+        } = self;
+        if let Some(step) = step {
+            let again = crate::resume::GoOn::Again {
+                on: None,
+                timeout: None,
+                model,
+                effort,
+            };
+            ask.steps.insert(step, again);
+        } else if model.is_some() || effort.is_some() {
+            bail!("model and effort need the step they are for");
+        }
+        Ok(ask)
+    }
+}
+
 pub(super) async fn resume_placements(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<PlacementsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let only = query.step.clone();
+    let ask = query.ask().map_err(bad_request)?;
     let permit = PLACEMENTS.acquire().await.map_err(internal)?;
     // Dropped with this future when the client goes away, which closes `request`: the work
     // then starts no other check, so the next read waits only for those already running.
     let (request, _open) = tokio::sync::oneshot::channel::<()>();
-    read_resume_preview(s, id, move |s, id, resumed| {
+    read_resume_preview(s, id, ask, move |s, id, resumed| {
         let _permit = permit;
         let peers = s.agent.peers();
         let squads = s.squads.lock().unwrap().clone();
@@ -551,7 +591,9 @@ pub(super) async fn resume_placements(
                 crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
             })
         };
-        let Some(rows) = resumed.placements(&peers, &squads, check, || request.is_closed()) else {
+        let abandoned = || request.is_closed();
+        let only = only.as_deref();
+        let Some(rows) = resumed.placements(only, &peers, &squads, check, abandoned) else {
             return Value::Null;
         };
         let failed: Vec<_> = rows
@@ -573,11 +615,12 @@ pub(super) async fn resume_placements(
 async fn read_resume_preview(
     s: AppState,
     id: String,
+    ask: crate::resume::Ask,
     render: impl FnOnce(&Shared, &str, &crate::resume::Resumed) -> Value + Send + 'static,
 ) -> Result<impl IntoResponse, ApiError> {
     let preview = tokio::task::spawn_blocking(move || {
         timed_preview(&s, &id, "load and checks", || {
-            verified_run(&s, &id).map(|report| checked_resume(&s, &id, &report))
+            verified_run(&s, &id).map(|report| checked_resume(&s, &id, &ask, &report))
         })
         .map(|resumed| match resumed {
             Ok(resumed) => render(&s, &id, &resumed),
@@ -593,13 +636,15 @@ async fn read_resume_preview(
 fn checked_resume(
     s: &Shared,
     id: &str,
+    ask: &crate::resume::Ask,
     report: &crate::resume::Reverified,
 ) -> Result<crate::resume::Resumed> {
     let profile = &s.info.profile;
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
         bail!(why);
     }
-    let resumed = crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report)?;
+    let boss = s.agent.id().to_string();
+    let resumed = crate::resume::prepare_preview(profile, id, &boss, ask, report)?;
     // Follow runs saved or removed by another process since the report opened. Starting
     // a resume still checks the saved records under the start lock, not this index.
     let runs = s.runs_index.runs();

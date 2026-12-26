@@ -81,6 +81,10 @@ pub(super) struct StepCard {
     /// boss only said it sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) placed: Option<String>,
+    /// For a fan-in (`apply=a,b`): how many files its merge left conflicted for its model, 0
+    /// for none, once its peer said (#3830).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) conflicts: Option<u32>,
     /// Its activity log (#2783): its newest events, and each of its attempts' and rounds' log
     /// with what it left out and a line that sums it up, as kept beside the run's record (see
     /// [`crate::step_activity`]). Kept once it ended, and after a restart.
@@ -409,6 +413,7 @@ impl StepCard {
                 }
                 if let Some(progress) = progress {
                     self.so_far.saw(progress, self.kind == "pr");
+                    self.conflicts = progress.conflicts.or(self.conflicts);
                 }
                 if self.kind == "approval" {
                     Some("approval")

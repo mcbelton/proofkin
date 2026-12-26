@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-AGENT-MODEL-3830",
+      "area": "resume",
+      "claim": "Issue #3830: GET /api/runs/{id}/resume-preview gives each failed step the model it runs on when its resume names none, as its run resolves it: its own model=, else the plan's model:, else the model of the agent it acts as (agent=), else null for its peer's default. So the Resume… dialog starts with that model and offers the peer's default, when it differs, as another one, which its resume then names and the step runs on. A step whose agent can't be read now shows none.",
+      "tests": [
+        "lib::resume::a_resume_preview_names_the_model_of_the_agent_a_failed_step_acts_as"
+      ]
+    }
+  ]
+}

@@ -1081,6 +1081,7 @@ not run is resumed as a new run of the same plan, which records the run it resum
 ```powershell
 proofkin runs resume <id> --profile boss                        # run the steps that did not finish
 proofkin runs resume <id> --on review=@fast:app --profile boss  # ... on another peer or folder
+proofkin runs resume <id> --model review=claude-opus-5.5 --effort review=high --profile boss
 proofkin runs resume <id> --send-back review --note "keep the API as it is" --profile boss
 ```
 
@@ -1100,6 +1101,16 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   [**Resume…**](web-ui.md#web-ui-resume) offers one for every step that runs again but an availability
   step, and the API takes one (below); `proofkin runs resume` doesn't. The step keeps it
   after a restart, and a later resume of its run keeps it too.
+- **A new model or effort** (`--model STEP=MODEL`, `--effort STEP=EFFORT`): a step that runs
+  again can run on another model, or at another reasoning effort, than the plan gives it,
+  say a stronger one for a step its model gave up on. Give either or both, with `--on` if
+  you like, but not for a step you send back. The plan check must accept them: resuming is
+  refused, naming the step and the model, when no peer that can run the step offers them
+  (*step review: model=X would be refused for copilot: worker allows only …*). Only a step
+  that runs a model takes them. The step keeps them after a restart, and a later resume of
+  its run keeps them too. [**Resume…**](web-ui.md#web-ui-resume) offers each failed step the
+  models and efforts its peer or squad allows, and the API takes them as well (below); a lead
+  session's `resume_run` doesn't.
 - **An open pull request** goes on without opening a new one. **Resume…** lists other
   connected peers whose folder is linked to the step folder's GitHub repository, takes
   pull request steps and gives the boss edit access: for example, **go on from
@@ -1133,18 +1144,25 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   asks you for your sign-offs on the terminal. In the web UI, [**Resume…**](web-ui.md#web-ui-resume) on
   the run's plan card or in its evidence run does it. The web UI resumes a run with
   `POST /api/runs/{id}/resume` and `{"steps": {"review": {"how": "send_back"}}, "note": "…"}`
-  (or `{"how": "again", "on": "@fast:app"}` for a step, and `{"how": "again", "timeout": "2h"}`
-  to run it with a new timeout), answering as `POST /api/plans` does.
+  (or `{"how": "again", "on": "@fast:app"}` for a step, `{"how": "again", "timeout": "2h"}`
+  to run it with a new timeout, and `{"how": "again", "model": "claude-opus-5.5", "effort":
+  "high"}` to run it on another model or at another effort), answering as `POST /api/plans`
+  does.
   `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
-  sent back to, what would run then, its timeout as it ran (`timeout_secs`) and, when its
-  timeout cancelled it, how long it ran and had waited (`timed_out`: `ran_secs` and
-  `waited_secs`, null where its run didn't say); or why it can't be resumed (`refused`).
+  sent back to, what would run then, its timeout as it ran (`timeout_secs`), whether it
+  can take another model (`takes_model`), its `provider`, the `model` and `effort` it runs
+  with unless you choose others (its own, else the plan's, else its agent's model; null for
+  its peer's default), and, when its timeout cancelled it, how long it ran and had
+  waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run didn't say); or
+  why it can't be resumed (`refused`).
   If `placements_pending` is true,
   `GET /api/runs/{id}/resume-preview/placements` lists the other peers and folders each
   step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
   For a step continuing an open pull request, the placement row also says whether its
   previous peer is available (`original_online`), checked alongside the alternatives.
+  With `?step=review&model=big&effort=high` it lists only that step's places, on that model
+  and effort (each optional; they need `step`), or says why it can't (`refused`).
   Both reads check the saved work independently and return 404 for a missing run.
   Starting the run checks the saved work and the chosen placements again, without using
   either preview response.
@@ -1264,6 +1282,24 @@ too, with no limit of the timeout's: each check keeps its own. A step its timeou
 cancels while it runs them (a member that doesn't say so, only its words show it) runs again
 once the same way ([check time and timeouts](check-time.md)); a step runs again so once
 in all.
+A [fan-in](evidence-driven-development.md#fan-in-steps) (`apply=a,b`) that ran out of time
+escalates as one whose check failed does (#3830): its automatic resume runs it on the plan's
+code model, at that model's effort, not again on its light model. The code model is the one
+most of the steps it applies use, with the first one's on a tie. If none of them names one,
+it is the code model of the folder's [plan conventions](plan-conventions.md), else its
+agent's default. It goes to a member of its squad (the plan's squad for that folder, if it
+named a peer) that offers that model, on another machine than its first try's where one can
+take it. With `pin=strict` it never moves: it runs on the code model on its own peer if that
+peer offers it. Its card and record say `join ran out of time on <light model>; trying again
+on <code model>`. When no member offers the code model, or the peer it is pinned to doesn't,
+it stays on its light model and the line says why; so it does when the plan check refuses
+the move, as for Microsoft 365 content on a peer without the grant. A paused member that
+offers the code model counts: the step waits for it if no other does. When the code model
+names no effort, the plan's `effort:` applies. A fan-in that ran on the code model already
+moves only to another effort, and the line names both. The step that opens its pull request
+on the same peer moves with it. A fan-in that a resume gave a model or
+effort keeps it when it runs out of time. Its card in **Tasks** and on the plan graph also counts the files its merge left conflicted (*Its merge left 3 conflicted files for
+its model*), once its member says so.
 A resume places steps as a run does: a squad or `#any` step doesn't go to a
 member whose provider refused its model at session start in the last 30 minutes
 (`proofkin plans model-refusal <minutes> --profile boss` changes this), or whose model list

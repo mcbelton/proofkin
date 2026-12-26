@@ -85,6 +85,7 @@ mod checking;
 mod controls;
 pub mod conventions;
 mod devbox_waits;
+mod escalation;
 mod estimate;
 mod fan_in;
 mod finished_runs;
@@ -135,6 +136,8 @@ pub use controls::{
     RunCancellation, RunHolds, RunMoves, RunPauses, StepMoved, StepStopped, control_reason,
     freeze_merges, move_refusal, parse_move_target,
 };
+pub(crate) use escalation::Escalations;
+pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
@@ -2094,6 +2097,8 @@ pub struct Resume {
     pub sent: BTreeMap<String, SentStep>,
     /// The peer an automatically resumed squad step must not go back to.
     pub avoid: BTreeMap<String, String>,
+    /// How each fan-in that ran out of time goes on in an automatic resume (#3830).
+    pub escalated: BTreeMap<String, Escalation>,
     /// Steps done again from their earlier work when they start (see [`Rework`]): a resumed
     /// run's steps whose work a failed step sent back (see [`crate::resume`]).
     pub redo: BTreeMap<String, Rework>,

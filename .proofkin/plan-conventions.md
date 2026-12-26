@@ -53,7 +53,7 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   branch past three: a fan-in of N branches needs at least 45m + 5m x max(0, N - 3).
   Joins on a busy worker have a p90 of 28.7 minutes, so 15 to 20 minutes fails about one in ten,
   and each timeout runs the whole join again (#3827).
-  A fan-in escalates to the code model only after a failed check.
+  A fan-in escalates to the code model after a failed check or a timeout.
   The review applies the fan-in, and the pull request step follows the review.
   Steps that build on each other's work stay in order (`after`, with `apply=`).
 - An overlap only in shared files (`shared:`: README.md, the docs in `docs/`, and

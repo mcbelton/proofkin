@@ -3297,7 +3297,10 @@ pub(crate) async fn run_plan_reporting(
                 let tried_again = ctx.retries.of(&step.id).map(|retried| retried.note());
                 // Sent again after this agent restarted, its peer having stopped it (#1991).
                 let restarted = restarts.note(&step.id);
+                // On the code model now, having run out of time (#3830).
+                let escalated = ctx.resume.escalated.get(&step.id);
                 let parts: Vec<String> = [
+                    escalated.map(|escalated| escalated.line(&step.id)),
                     moved_by,
                     handed,
                     tried_again,
@@ -4430,6 +4433,12 @@ pub(crate) async fn run_plan_reporting(
                     (Some(made), Some(note)) => Some(format!("{made}; {note}")),
                     (made, note) => made.or(note),
                 };
+                // And first, how it went on once it ran out of time (#3830).
+                let escalated = ctx.resume.escalated.get(&id).map(|e| e.line(&id));
+                let note = match (escalated, note) {
+                    (Some(escalated), Some(note)) => Some(format!("{escalated}; {note}")),
+                    (escalated, note) => escalated.or(note),
+                };
                 let state = state.noted(note);
                 // Its result keeps what the work it started from was made on, for the fan-ins
                 // after it (#2480).
@@ -4675,6 +4684,10 @@ pub(crate) async fn run_plan_reporting(
                             progress.opening_warning =
                                 before.and_then(|before| before.opening_warning.clone());
                         }
+                        // And how many files its merge left conflicted (#3830).
+                        progress.conflicts = progress
+                            .conflicts
+                            .or_else(|| before.and_then(|before| before.conflicts));
                         history.time(&mut progress, before, peer, step, merge_queue::now_ms());
                     }
                     // How much of its timeout it has used, once its task runs (#1629).

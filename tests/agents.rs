@@ -11654,6 +11654,8 @@ async fn a_failed_step_runs_again_on_another_peer_than_the_plan_named() {
         let again = GoOn::Again {
             on: Some(place.to_owned()),
             timeout: None,
+            model: None,
+            effort: None,
         };
         Ask {
             steps: [("review".to_owned(), again)].into(),
@@ -11961,6 +11963,124 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         ) && output.contains("The plan's owner adds:\n\nKeep it short\n\n"),
         "{output}"
     );
+}
+
+/// Issue #3830: `proofkin runs resume --model STEP=MODEL --effort STEP=EFFORT` runs a failed
+/// step again on that model at that effort, as its signed result and the new run's record say.
+/// A model or effort its worker doesn't allow is refused, naming the step and the model, and
+/// no step gets a task.
+#[tokio::test]
+async fn the_cli_resumes_a_failed_step_on_another_model_and_effort() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let mut worker = checked_worker("worker", repo.path(), "changes.txt", &mut boss);
+    let copilot = Provider::Copilot;
+    let models = ["fake-old".to_owned(), "fake-new".to_owned()];
+    proofkin::models::set_allowed(&mut worker.models, copilot, &models).unwrap();
+    let efforts = ["low".to_owned(), "high".to_owned()];
+    proofkin::models::set_efforts(&mut worker.models, copilot, &efforts).unwrap();
+    // The program runs as the same agent: it has the boss's identity.
+    let identity = data_encoding::HEXLOWER.encode(&boss.key.to_bytes());
+    std::fs::create_dir_all(profile.dir.join("secrets")).unwrap();
+    std::fs::write(profile.dir.join("secrets").join("identity"), identity).unwrap();
+    let (worker, mut we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let first = run_saved(
+        &boss,
+        &profile,
+        "review @worker:app model=fake-old effort=low verify=test show changes.txt",
+    )
+    .await;
+    let review = state_in(&first, "review");
+    assert!(matches!(review, StepState::Failed { .. }), "{review:?}");
+    boss.shutdown().await;
+    tasked(&mut we);
+    // Its check passes from now on.
+    commit_file(repo.path(), "changes.txt", "ready\n");
+    let mut trust = TrustStore::default();
+    trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker.id(),
+        addrs: worker.addr().addrs.into_iter().collect(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    trust.save(&profile.trust_path()).unwrap();
+    let id = first.id.as_str();
+    let resume = |given: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+        command
+            .args(["runs", "resume", id, "--network", "local"])
+            .args(["--profile", "boss"])
+            .args(given)
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        async move {
+            let out = timeout(wait(), command.output())
+                .await
+                .expect("the program finished")
+                .unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            (out.status.success(), text(&out.stdout), text(&out.stderr))
+        }
+    };
+
+    for (given, why) in [
+        (
+            ["--model", "review=fake-other"],
+            "step review: model=fake-other would be refused for copilot: worker allows only \
+             fake-old, fake-new",
+        ),
+        (
+            ["--effort", "review=max"],
+            "step review: effort=max with model=fake-old would be refused for copilot: worker \
+             allows only low, high",
+        ),
+    ] {
+        let (resumed, said, error) = resume(&given).await;
+        assert!(!resumed, "{said}");
+        let refused = format!("run {id} was not resumed: {why}");
+        assert!(error.contains(&refused), "{error}");
+    }
+    assert!(tasked(&mut we).is_empty());
+
+    let (resumed, said, error) =
+        resume(&["--model", "review=fake-new", "--effort", "review=high"]).await;
+    assert!(resumed, "{said}\n{error}");
+    for line in [
+        "  step review runs with model=fake-new\n",
+        "  step review runs with effort=high\n",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert_eq!(tasked(&mut we), ["review"]);
+    let runs = profile.runs_dir();
+    let listed = RunRecord::list(&runs).unwrap();
+    let resumed = listed.iter().find(|r| r.resumes.as_deref() == Some(id));
+    let resumed = RunRecord::load(&runs, &resumed.expect("the new run").id).unwrap();
+    done_in(&resumed, "review");
+    assert_eq!(
+        state_in(&resumed, "review").model(),
+        Some("fake-new (high reasoning)")
+    );
+    let step = &resumed.steps[0].step;
+    assert_eq!(step.model.as_deref(), Some("fake-new"));
+    assert_eq!(step.effort.as_deref(), Some("high"));
 }
 
 /// Cancelling the second step at the prompt leaves a verifiable record; `runs resume`
@@ -17409,6 +17529,8 @@ async fn a_resumed_pull_request_steps_kept_work_that_conflicts_is_resolved_on_th
     let again = GoOn::Again {
         on: None,
         timeout: None,
+        model: None,
+        effort: None,
     };
     let ask = Ask {
         steps: [("ship".to_owned(), again)].into(),

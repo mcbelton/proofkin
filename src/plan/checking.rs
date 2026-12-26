@@ -382,7 +382,7 @@ pub(super) fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Opt
 /// Why `peer` can't run `step`, a fan-in (`apply=a,b`, #2309), if it can't: it runs a release
 /// from before [`crate::llm::FAN_IN_SINCE`], which would start from the first step's work
 /// alone, without merging the others' onto it.
-fn fan_in_refusal(step: &Step, peer: &PeerInfo) -> Option<String> {
+pub(super) fn fan_in_refusal(step: &Step, peer: &PeerInfo) -> Option<String> {
     let since = crate::llm::FAN_IN_SINCE;
     if !step.fans_in() || !peer.older_than(since) {
         return None;
@@ -1546,11 +1546,13 @@ pub(crate) fn preflight_for(
                 .collect();
             if refusing.len() == model_peers.len() {
                 refused = true;
+                let model = step.model.as_ref().map(|m| format!(" with model={m}"));
                 report(
                     Some(step),
                     true,
                     format!(
-                        "effort={effort} would be refused for {}: {}",
+                        "effort={effort}{} would be refused for {}: {}",
+                        model.unwrap_or_default(),
                         step.provider,
                         refusing.join("; ")
                     ),
@@ -1745,7 +1747,7 @@ pub(crate) fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
 
 /// Whether `peer` offers what `step` asks for (#2269): its model, one its owner allows and its
 /// account lists (Copilot lists its models), at its reasoning effort, one its owner allows.
-fn offers_step(peer: &PeerInfo, step: &Step) -> bool {
+pub(super) fn offers_step(peer: &PeerInfo, step: &Step) -> bool {
     let model = step.model.as_deref();
     let effort = step.effort.as_deref();
     model.is_none_or(|m| model_not_offered(peer, step.provider, m).is_none())

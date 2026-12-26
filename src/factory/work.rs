@@ -1575,6 +1575,7 @@ pub(crate) mod tests {
             try_number: 1,
             message: "w went offline".into(),
             avoid: BTreeMap::new(),
+            escalated: BTreeMap::new(),
         });
         for step in &mut r2.steps {
             match step.step.id.as_str() {
@@ -2090,6 +2091,7 @@ pub(crate) mod tests {
             try_number: 1,
             message: "fix failed".into(),
             avoid: BTreeMap::new(),
+            escalated: BTreeMap::new(),
         });
         for step in &mut a2.steps {
             match step.step.id.as_str() {

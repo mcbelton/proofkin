@@ -85,6 +85,31 @@ assert.equal(placedLine(card({ progress: working })), null);
   assert.equal(page.stepStatusLine("attempt 1 of 2: editing src/a.rs", "w2"), "attempt 1 of 2: editing src/a.rs");
 }
 
+// A fan-in that ran out of time (#3830): how it goes on is a line of its own, whole, on the card
+// and on its summary (no prompt yet), beside why it went there; and so is what its merge left.
+const late = "join ran out of time on light; trying again on";
+const escalations = [
+  `${late} big`,
+  `${late} light: no online member of #devs offers big`,
+  `${late} light: its peer w1 has no code model`,
+];
+const line = (node, name) => node.querySelectorAll(`.step-${name}`).map((p) => p.textContent);
+for (const why of escalations) {
+  const fanIn = { step: "join", progress: { ...working, conflicts: 3 }, card: { placed: `${why}; ${moved}`, conflicts: 3 } };
+  const summary = card({ ...fanIn, title: "Join them" });
+  assert.deepEqual(line(summary, "escalation"), [why]);
+  assert.deepEqual(line(summary, "conflicts"), ["Its merge left 3 conflicted files for its model"]);
+  const whole = card({ ...fanIn, prompt: "Join them" });
+  assert.deepEqual([line(whole, "escalation"), placedLine(whole)], [[why], moved]);
+  // Its progress or its note says it: not twice.
+  assert.deepEqual(line(card({ ...fanIn, progress: { phase: "queued", text: why } }), "escalation"), []);
+  assert.deepEqual(line(card({ ...fanIn, status: "done", finished_ms: 2, note: why }), "escalation"), []);
+}
+const merged = (conflicts) => line(card({ status: "done", finished_ms: 2, card: { conflicts } }), "conflicts");
+assert.deepEqual(merged(1), ["Its merge left 1 conflicted file for its model"]);
+assert.deepEqual(merged(0), ["Its merge left no conflicted files for its model"]);
+assert.deepEqual(merged(undefined), [], "another step, or an older member");
+
 // ---------- its plan graph card ----------
 const graphPage = loadApp({ document, Node, setTimeout, clearTimeout, console });
 for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-graph.js"]) {
@@ -114,10 +139,11 @@ const tasks = [
   task(2, "fresh", "running", { after: ["build"], progress: { phase: "queued", text: skipped }, card: { peer: "w2", placed: skipped } }),
   task(3, "fix", "done", { after: ["build"], finished_ms: 2, output: "Fixed it", card: { peer: "w2", placed: pinned } }),
   task(4, "late", "done", { after: ["build"], finished_ms: 2, output: "Done", note: again, card: { peer: "w1", placed: again } }),
+  task(5, "join", "running", { after: ["fix"], progress: { ...working, conflicts: 2 }, card: { peer: "w2", placed: escalations[0] } }),
 ];
 const graph = G.fromTasks(tasks);
 assert.deepEqual(JSON.parse(JSON.stringify(graph.nodes.map((n) => [n.id, n.placed]))), [
-  ["build", moved], ["fresh", null], ["fix", pinned], ["late", null],
+  ["build", moved], ["fresh", null], ["fix", pinned], ["late", null], ["join", escalations[0]],
 ]);
 const box = new Element("div");
 document.body.append(box);
@@ -129,6 +155,9 @@ assert.equal(said("build"), moved);
 assert.equal(said("fix"), pinned);
 assert.equal(said("fresh"), "", "its progress says it");
 assert.equal(said("late"), "", "its note says it");
+assert.equal(said("join"), escalations[0]);
+assert.ok(at("join").getAttribute("aria-label").includes(", Its merge left 2 conflicted files for its model"),
+  at("join").getAttribute("aria-label"));
 const [now, placed] = ["now", "placed"].map((role) => at("build").querySelector(`text[data-role="${role}"]`));
 assert.equal(placed.getAttribute("x"), now.getAttribute("x"), "it starts where what it does now does");
 assert.ok(at("build").getAttribute("aria-label").includes(`, the model is working, ${moved}`), at("build").getAttribute("aria-label"));

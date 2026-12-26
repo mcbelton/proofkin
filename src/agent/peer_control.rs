@@ -1504,6 +1504,7 @@ mod tests {
             work,
             checks_tool: None,
             opening_warning: None,
+            conflicts: None,
             log: None,
         };
         worker
