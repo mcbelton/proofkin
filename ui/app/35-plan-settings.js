@@ -717,7 +717,7 @@ function declineLessonsCompaction(p) {
     ask: (focusFallback) => confirmDialog({
       title: `Decline lessons compaction ${name}?`,
       body: "The boss comments on the pull request and closes it on GitHub without merging. Waiting lessons stay in the queue. New lessons are fitted while space remains.",
-      confirm: "Decline",
+      confirm: "Decline compaction",
       irreversible: true,
       focusFallback,
     }),
