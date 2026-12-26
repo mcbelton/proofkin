@@ -15734,6 +15734,35 @@ impl UiApi {
         self.refuses("/api/pr/run-ci", reason).await;
     }
 
+    /// Waits for the boss's feed to say `text`. The run may take in a step's end before the
+    /// last notice on its card, but the feed gets every notice.
+    async fn feed_says(&self, text: &str) {
+        let said = async {
+            loop {
+                let response = self
+                    .http
+                    .get(format!("{}/api/state", self.url))
+                    .bearer_auth(&self.token)
+                    .send()
+                    .await
+                    .unwrap();
+                let state: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                let feed = state["feed"].as_array().unwrap();
+                if feed.iter().any(|item| {
+                    item["text"]
+                        .as_str()
+                        .is_some_and(|said| said.contains(text))
+                }) {
+                    return;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        };
+        timeout(TEST_WAIT, said)
+            .await
+            .unwrap_or_else(|_| panic!("the feed never said {text}"));
+    }
+
     async fn start(f: &mut Fixture, profile: &Profile) -> Self {
         let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
         let server = ui::start(
@@ -15957,6 +15986,8 @@ fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
             let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
             run.says(&used_up_wait(&f)).await;
             let pause = api.ask_before_change(&f, "/api/pr/retry").await;
+            // The boss's message takes a moment to reach the worker, which doesn't report it.
+            sleep(Duration::from_secs(1)).await;
             f.actions.fail_polls.store(true, Ordering::SeqCst);
             pause.resume.notify_one();
             run.says("waiting for GitHub to report the pull request's state")
@@ -15967,7 +15998,7 @@ fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
             f.state["state"] = json!("CLOSED");
             f.save();
             f.actions.fail_polls.store(false, Ordering::SeqCst);
-            run.says("Retry didn't run: the pull request is no longer open")
+            api.feed_says("Retry didn't run: the pull request is no longer open")
                 .await;
             run.finish().await;
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);

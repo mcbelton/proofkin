@@ -1657,6 +1657,12 @@ impl MaintenanceRounds {
         self.ci_needs_person(head) && !self.ci_asked.contains(head)
     }
 
+    /// Whether what failed checks on `head` wait for names the card's button. A lessons repair
+    /// (`lessons`) has its own Address now, so its wait names none while rounds are left (#3188).
+    pub(crate) fn ci_names_retry(&self, head: &str, lessons: bool) -> bool {
+        self.can_ask_ci(head) && (!lessons || self.exhausted())
+    }
+
     pub(crate) fn actions(
         &self,
         head: &str,
@@ -1720,6 +1726,14 @@ impl MaintenanceRounds {
         *retry = next;
     }
 
+    /// What failed checks `checks` on `head` wait for while rounds are left, naming no button.
+    pub(crate) fn ci_fix_wait(&self, head: &str, checks: &[String]) -> String {
+        let short: String = head.chars().take(7).collect();
+        let named = crate::worktree::conflicts_named(checks);
+        let budgets = self.budgets();
+        format!("a person to fix CI on `{short}`: {named} ({budgets})")
+    }
+
     /// What failed checks `checks` on `head` wait for, when they wait for a person. Once the
     /// rounds are used up, it says how they were used and what the card's button does, or that
     /// a person pushes a fix once the head's Retry is used; both name the button by its card's
@@ -1730,7 +1744,8 @@ impl MaintenanceRounds {
         let budgets = self.budgets();
         if !self.exhausted() && self.can_ask_ci(head) {
             return format!(
-                "a person to fix CI on `{short}`: {named} ({budgets}); {} starts one more CI fix",
+                "{}; {} starts one more CI fix",
+                self.ci_fix_wait(head, checks),
                 super::TRY_ANOTHER_ROUND
             );
         }

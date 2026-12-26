@@ -8321,6 +8321,7 @@ mod tests {
             &["CI / fmt-clippy".to_owned()],
             &fx.share,
             &fx.signed,
+            false,
         );
         let prompt = fx.model.seen.lock().unwrap()[0].0.clone();
         assert!(prompt.contains("error: new lint"), "{prompt}");

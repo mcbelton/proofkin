@@ -2197,10 +2197,12 @@ impl Inner {
                                 }
                             }
                         }
-                        let fix = self.ci_person_wait(&rounds, &head, &names, share, signed);
+                        let lessons = ask.lessons.is_some();
+                        let fix =
+                            self.ci_person_wait(&rounds, &head, &names, share, signed, lessons);
                         ci_needs_person = Some(match rerun {
                             FlakeRerun::No => fix,
-                            FlakeRerun::Person(why) if rounds.can_ask_ci(&head) => {
+                            FlakeRerun::Person(why) if rounds.ci_names_retry(&head, lessons) => {
                                 format!("{why}; or {fix}")
                             }
                             FlakeRerun::Person(why) => why,
@@ -2389,9 +2391,14 @@ impl Inner {
                                 rounds.end_ci(&head, stopped);
                             }
                             if needs_person {
-                                ci_needs_person = Some(
-                                    self.ci_person_wait(rounds, &head, &fixing, share, signed),
-                                );
+                                ci_needs_person = Some(self.ci_person_wait(
+                                    rounds,
+                                    &head,
+                                    &fixing,
+                                    share,
+                                    signed,
+                                    ask.lessons.is_some(),
+                                ));
                             }
                             last_wait.clear();
                         }
@@ -2412,7 +2419,8 @@ impl Inner {
                 }
             }
             let ci_waits_for_person = ci_needs_person.is_some();
-            let ci_names_retry = ci_waits_for_person && rounds.can_ask_ci(&head);
+            let ci_names_retry =
+                ci_waits_for_person && rounds.ci_names_retry(&head, ask.lessons.is_some());
             can_retry |= review_retry
                 && (ask.lessons.is_some() || (!ci_waits_for_person && rounds.exhausted()));
             if let Some(why) = ci_needs_person {
@@ -3430,8 +3438,13 @@ impl Inner {
         names: &[String],
         share: &Share,
         signed: &Evidence,
+        lessons: bool,
     ) -> String {
-        let wait = rounds.ci_person_wait(head, names);
+        let wait = if lessons && !rounds.exhausted() {
+            rounds.ci_fix_wait(head, names)
+        } else {
+            rounds.ci_person_wait(head, names)
+        };
         if let Some(retry) = rounds.ci_retries.get(head)
             && !retry.rust.note.is_empty()
         {
