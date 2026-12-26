@@ -150,7 +150,6 @@ const CHANGED_WHILE_WAITING: &str =
     "the failed checks changed while waiting for main's fix, and no CI fix is left for them";
 const CI_COMMENT: &str = "The pull request's comments changed while the CI fix ran.";
 const CI_UNUSED: &str = "This round used no CI fix.";
-const CI_CHANGED_AGAIN: &str = "The pull request's instructions changed again while fixing CI.";
 
 /// What a pull request task's model changed, staged for its commit.
 struct Staged {
@@ -437,7 +436,8 @@ pub(super) fn pushed_wait(commit: &str, what: &str) -> String {
     format!("waiting for GitHub checks on `{short}` ({what})")
 }
 
-/// The pull request's new comments stopped a CI fix, not a failure of its own (#4047).
+/// The pull request's new comments left a CI fix nothing to push: not a failure of its own
+/// (#4047).
 #[derive(Debug)]
 struct CommentStop(String);
 
@@ -450,17 +450,24 @@ impl std::fmt::Display for CommentStop {
 impl std::error::Error for CommentStop {}
 
 fn ci_continued(retry: &RetryRound) -> String {
-    let action = if retry.comments.wait() {
+    let action = if !matches!(retry.ci_instructions, CiInstructions::Changed) {
+        "The checked update from main was pushed."
+    } else if retry.comments.wait() {
         "The new comment asked to wait for main, so only the update from main was pushed."
     } else {
         "The model continued from the checked fix with the new comments and ran the checks again."
     };
+    let left = if retry.ci_comments_left {
+        " The newest comments are left to the next round."
+    } else {
+        ""
+    };
     let used = if retry.ci_comments_free() {
         CI_UNUSED
     } else {
-        "This round counts toward the CI fix limits: an earlier one already continued for free."
+        "This round counts toward the CI fix limits: an earlier one was already pushed for free."
     };
-    format!("{CI_COMMENT} {action} {used}")
+    format!("{CI_COMMENT} {action}{left} {used}")
 }
 
 pub(super) fn ci_push_note(named: &str, retry: &RetryRound) -> String {
@@ -2000,11 +2007,8 @@ impl Inner {
             let (access, active) = self.pull_update_access(id, share)?;
             let comments = |base| CiComments::read(&repo, &creds, &tip.id, &tip.commit, base);
             if retry.kept.is_none() {
-                let latest = retry_transient(Repeat::Safe, || comments(None)).await?;
-                if retry.ci_comments_changed() && latest != retry.comments {
-                    bail!(CommentStop(CI_CHANGED_AGAIN.to_owned()));
-                }
-                retry.comments = latest;
+                retry.comments = retry_transient(Repeat::Safe, || comments(None)).await?;
+                retry.ci_comments_left = false;
             }
             let failures = if retry.main.waiting() {
                 let report = format!(
@@ -2196,7 +2200,7 @@ impl Inner {
             };
             let carried = model.is_some();
             loop {
-                let changed = retry.ci_comments_changed();
+                let changed = matches!(retry.ci_instructions, CiInstructions::Changed);
                 if let Some((failures, caused, merged, mut handed)) = model.take() {
                     // A lessons repair pushes only what its rules allow (#2816): its model runs
                     // again, told why, when its change breaks a lesson line rule (#3032), as often
@@ -2370,17 +2374,20 @@ impl Inner {
                 // of the base alone goes only to a pull request that still has that base.
                 let merged_base = base.filter(|_| kept.commit.is_none());
                 let latest = retry_transient(Repeat::Safe, || comments(merged_base)).await?;
+                retry.ci_comments_left = false;
                 if latest == retry.comments {
                     break;
                 }
                 let prior = std::mem::replace(&mut retry.ci_instructions, CiInstructions::Changed);
-                let CiInstructions::Checked { failures, caused } = prior else {
-                    let why = if matches!(prior, CiInstructions::Changed) {
-                        CI_CHANGED_AGAIN
-                    } else {
-                        "The pull request's instructions changed while fixing CI; no fix to revise."
-                    };
-                    bail!(CommentStop(why.to_owned()));
+                let (failures, caused) = match prior {
+                    CiInstructions::Checked { failures, caused } => (failures, caused),
+                    // The fix was revised once already, or there is only a merge. Push the
+                    // checked work: the next round reads the newest comments.
+                    prior => {
+                        retry.ci_instructions = prior;
+                        retry.ci_comments_left = true;
+                        break;
+                    }
                 };
                 if self.pull_update_access(id, share)?.0 < kept.access {
                     bail!("the requester's access changed while fixing CI");
@@ -2585,7 +2592,6 @@ impl Inner {
                 Waiting::Github,
             ),
             None if next_fix => (failure_note, Waiting::Retry),
-            None if comment_stop => (failure_note, Waiting::Github),
             None => {
                 let mut note = failure_note;
                 if let Some(gave_up) = &gave_up {

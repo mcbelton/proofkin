@@ -130,6 +130,9 @@ pub(crate) struct RetryRound {
     pub(crate) comments: super::ci::CiComments,
     /// Keep the model's inputs with the checked commit, even across a delayed push.
     pub(crate) ci_instructions: CiInstructions,
+    /// The comments changed after the checks of the work this round pushes (#4047): the next
+    /// round reads them.
+    pub(crate) ci_comments_left: bool,
     /// An earlier CI fix here already pushed for free after its comments changed (#4047):
     /// this one counts if it does too.
     pub(crate) ci_free_push_used: bool,
@@ -162,8 +165,8 @@ pub(crate) enum CiInstructions {
     /// The round has had its one continuation. It can't spend a fix unless it pushes after
     /// an earlier one's free push.
     Changed,
-    /// It ended without a push. If the comments stopped it, keep the reason on the card while
-    /// the same failed attempts are still showing. Another failure needs a person as usual.
+    /// It ended without a push. If the comments left nothing to push, keep the reason on the
+    /// card while the same failed attempts are still showing.
     Stopped(Option<String>),
 }
 
@@ -428,10 +431,11 @@ impl RetryRound {
     }
 
     pub(crate) fn ci_comments_changed(&self) -> bool {
-        matches!(
-            self.ci_instructions,
-            CiInstructions::Changed | CiInstructions::Stopped(_)
-        )
+        self.ci_comments_left
+            || matches!(
+                self.ci_instructions,
+                CiInstructions::Changed | CiInstructions::Stopped(_)
+            )
     }
 
     pub(crate) fn ci_stop_note(&self) -> Option<&str> {
@@ -454,8 +458,7 @@ impl RetryRound {
     pub(crate) fn ci_comments_free(&self) -> bool {
         match self.ci_instructions {
             CiInstructions::Stopped(_) => true,
-            CiInstructions::Changed => self.main.waiting() || !self.ci_free_push_used,
-            _ => false,
+            _ => self.ci_comments_changed() && (self.main.waiting() || !self.ci_free_push_used),
         }
     }
 

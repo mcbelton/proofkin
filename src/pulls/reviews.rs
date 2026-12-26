@@ -2000,12 +2000,12 @@ impl MaintenanceRounds {
         }
     }
 
-    /// What `head` waits for once new comments stopped its CI fix, as `note` says (#4047). It
-    /// doesn't say a person is needed, but only a push or a Retry goes on.
+    /// What `head` waits for once new comments left its CI fix nothing to push, as `note` says
+    /// (#4047): no new CI run comes for it, so only a person's push or Retry goes on.
     pub(crate) fn ci_comment_wait(&self, head: &str, note: &str) -> String {
         let short: String = head.chars().take(7).collect();
         format!(
-            "a new push or another round on `{short}`. {note} ({}); {} starts one more CI fix \
+            "a person or a new push on `{short}`. {note} ({}); {} starts one more CI fix \
              with the current comments",
             self.budgets(),
             super::TRY_ANOTHER_ROUND

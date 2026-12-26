@@ -1117,7 +1117,7 @@
     {
       "id": "PR-CI-COMMENT-LIMITS",
       "area": "plans",
-      "claim": "A CI fix takes limits only from visible top-level comments by people with push access, excluding Proofkin's own posts. It links the comments, drops protected edits before checks, and can take only the checked newer main or ask a person. If comments change before the push, the model revises its checked fix and checks it again. A second change stops the push. A stop uses neither a fix nor the head's extra Retry, and nor does the first such push. The card and pull request comment explain the continuation, a late request to take only main, or the stop, without saying a person is needed.",
+      "claim": "A CI fix takes limits only from visible top-level comments by people with push access, excluding Proofkin's own posts. It links the comments, drops protected edits before checks, and can take only the checked newer main or ask a person. If comments change before the push, the model revises its checked fix once and checks it again. If they change again, or the round has only a checked merge, it pushes that checked work and leaves the newest comments to the next round. A round that new comments leave nothing to push uses neither a fix nor the head's extra Retry, and nor does the first push after such a change. The card and pull request comment explain the continuation, a late request to take only main, the comments left to the next round, or why nothing was pushed.",
       "tests": [
         "pull_reviews::a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment",
         "pull_reviews::a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access",
@@ -1126,11 +1126,11 @@
         "pull_reviews::a_ci_fix_asked_to_wait_for_main_pushes_only_the_checked_newer_main",
         "pull_reviews::a_ci_fix_rechecks_its_work_with_a_new_comment_and_pushes_without_using_a_fix",
         "pull_reviews::a_ci_fix_reports_a_late_request_to_wait_for_main_on_the_card_and_pull_request",
-        "pull_reviews::a_second_change_to_ci_instructions_stops_without_a_push_or_a_used_fix",
+        "pull_reviews::a_second_change_to_ci_instructions_pushes_the_revised_fix_for_the_next_round_to_read",
         "pull_reviews::a_late_wait_for_main_stops_on_the_attempt_the_ci_fix_found_at_its_slot",
         "lib::pulls::reviews::changed_instructions_leave_the_heads_extra_ci_retry_available",
         "lib::pulls::reviews::a_comment_stop_on_a_later_update_does_not_refund_an_earlier_retry",
-        "pull_reviews::a_new_limit_before_a_merge_only_ci_push_stops_the_round",
+        "pull_reviews::a_new_limit_before_a_merge_only_ci_push_is_left_to_the_next_round",
         "lib::pulls::ci::comments::a_ci_limit_matches_the_named_path_not_a_similar_file_or_a_separate_fix"
       ]
     },

@@ -2094,13 +2094,12 @@ impl Inner {
             }
             let lessons = ask.lessons.is_some();
             let fix_wait = |rounds: &MaintenanceRounds, names: &[String], stop: Option<&str>| {
-                // A lessons repair ends on a person's wait, and a head whose Retry is used up
-                // needs a push: only a stop that a Retry can follow waits without a person.
+                // A lessons repair names its own action, and a head whose Retry is used up
+                // needs a push: only a stop that a Retry can follow offers one.
                 if let Some(note) = stop.filter(|_| !lessons && rounds.can_ask_ci(&head)) {
-                    (rounds.ci_comment_wait(&head, note), Waiting::Github)
+                    rounds.ci_comment_wait(&head, note)
                 } else {
-                    let why = self.ci_person_wait(rounds, &head, names, share, signed, lessons);
-                    (why, Waiting::Person)
+                    self.ci_person_wait(rounds, &head, names, share, signed, lessons)
                 }
             };
             let mut ci_fix_wait = None;
@@ -2139,8 +2138,8 @@ impl Inner {
                             .into_iter()
                             .filter(|check| !rerun_pending(check))
                             .collect();
-                        // A comment stop isn't a request for help. A later failed job or
-                        // attempt on this head gets its own verdict as usual.
+                        // The card says why new comments left nothing to push. A later failed
+                        // job or attempt on this head gets its own verdict as usual.
                         let comment_stop = rounds
                             .ci_retries
                             .get(&head)
@@ -2250,9 +2249,12 @@ impl Inner {
                             }
                         }
                         ci_fix_wait = Some(match rerun {
-                            FlakeRerun::No => fix_wait(&rounds, &names, comment_stop.as_deref()),
+                            FlakeRerun::No => {
+                                let why = fix_wait(&rounds, &names, comment_stop.as_deref());
+                                (why, Waiting::Person)
+                            }
                             FlakeRerun::Person(why) if rounds.ci_names_retry(&head, lessons) => {
-                                let (fix, _) = fix_wait(&rounds, &names, None);
+                                let fix = fix_wait(&rounds, &names, None);
                                 (format!("{why}; or {fix}"), Waiting::Person)
                             }
                             FlakeRerun::Person(why) => (why, Waiting::Person),
@@ -2453,7 +2455,8 @@ impl Inner {
                                     .ci_retries
                                     .get(&head)
                                     .and_then(RetryRound::ci_stop_note);
-                                ci_fix_wait = Some(fix_wait(rounds, &fixing, stop));
+                                ci_fix_wait =
+                                    Some((fix_wait(rounds, &fixing, stop), Waiting::Person));
                             }
                             last_wait.clear();
                         }

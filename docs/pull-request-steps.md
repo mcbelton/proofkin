@@ -830,11 +830,13 @@ ship after ok pr @alice:shop
   a comment asks to wait for main*. Its comment links the comments it followed.
   **If the comments change before the push** ([#4047](https://github.com/mcbelton/proofkin/issues/4047)),
   the model continues once from its checked edits with the new limits. The round checks
-  the result again before pushing. A new *Wait for main* allows only a checked update
-  from main. If there's no such update, the instructions change again, or the round
-  had only a merge and no fix to revise, it stops without pushing. The card and pull
-  request comment explain what happened, and the card offers **Try another round**.
-  A stop [doesn't spend a fix](#a-comment-while-a-ci-fix-runs).
+  the result again before pushing. If the comments change again, or the round had only a
+  checked merge to push, it pushes that checked work and leaves the newest comments to the
+  next round. If the first change asks to *Wait for main*, or its file limits leave no
+  edits, the round takes only a checked update from main. If there's no such update, it
+  pushes nothing and waits for a person, and the card offers **Try another round**. The
+  card and pull request comment explain what happened.
+  Such a stop [doesn't spend a fix](#a-comment-while-a-ci-fix-runs).
   The step first checks for [known flakes](#known-flakes).
   **When CI fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643),
   [#3852](https://github.com/mcbelton/proofkin/issues/3852)), the agent leaves the shared
@@ -877,7 +879,7 @@ ship after ok pr @alice:shop
   Its comment names the base and commit it took, and the step waits for CI on the new head.
   It doesn't take a base commit whose CI failed. If there's no newer base to take, or the
   round otherwise can't make a checked fix, it comments `CI needs a person: <job>` and
-  keeps waiting, except when the comments changed during the fix as described above.
+  keeps waiting. New comments that leave nothing to push say so instead, as above.
   It reads the failed job's own log as soon as that job ends, even while other jobs of its
   run still go, and can send a test failure to the model at once unless it waits for a
   known flake's re-run or main's fix. While the log can't be read
@@ -962,13 +964,14 @@ ship after ok pr @alice:shop
   change during every fix can't start fixes without end. For example, after the first
   revised fix is pushed, the card and pull request comment say “The pull request's comments
   changed while the CI fix ran. The model continued from the checked fix with the new
-  comments and ran the checks again. This round used no CI fix.” If the comments stopped
-  it instead, both say why it didn't push, and the card offers **Try another round** to start
-  a CI fix with the current comments. If the revised fix fails for another reason, such as
-  its checks, the card says it waits for a person and offers **Try another round** too.
+  comments and ran the checks again. This round used no CI fix.” If the comments changed
+  again by then, both add “The newest comments are left to the next round.” If new comments
+  left nothing to push, both say so, and the card waits for a person and offers
+  **Try another round** to start a CI fix with the current comments. If the revised fix fails
+  for another reason, such as its checks, the card does the same.
   If a check times out on the revised fix, the next try's model goes on from the revised
-  edits, not from the failed head. A push of only the newer main also stops if the pull
-  request's base changed by that read.
+  edits, not from the failed head, with the latest comments. A push of only the newer main
+  stops if the pull request's base changed by that read.
 - <a id="known-flakes"></a>**Known flakes** (#3617). Before a CI fix, if known flaky
   tests account for every failure in the GitHub Actions logs, the step waits for the
   workflow to finish and re-runs its failed jobs once, without a model or a round.

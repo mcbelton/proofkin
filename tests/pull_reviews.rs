@@ -11541,6 +11541,7 @@ const LEAVE_README: &str = "Please don't change `README.md` or fix-10.txt. Fix t
 const LATE_CI_COMMENT: &str = "Only the README formatting test failed.";
 const COMMENTS_CHANGED: &str = "The pull request's comments changed while the CI fix ran.";
 const CI_STOPPED: &str = "The round stopped without pushing or using a CI fix";
+const COMMENTS_LEFT: &str = "The newest comments are left to the next round.";
 
 fn assert_no_ci_action(card: &Progress) {
     assert_eq!(card.waiting, Some(Waiting::Github), "{card:?}");
@@ -11555,13 +11556,13 @@ fn assert_no_ci_action(card: &Progress) {
     assert!(!says_needs_person(&card.text) && !card.text.contains("Try another round"));
 }
 
-/// The card of a CI fix that new comments stopped: it asks no person by name, but offers
-/// another round, since GitHub's checks already failed (#4047).
+/// The card of a CI fix that new comments left nothing to push: no new CI run comes for its
+/// head, so it waits for a person and offers another round (#4047).
 fn assert_comment_stop_offers_retry(card: &Progress) {
-    assert_eq!(card.waiting, Some(Waiting::Github), "{card:?}");
+    assert_eq!(card.waiting, Some(Waiting::Person), "{card:?}");
+    assert!(card.needs.is_some(), "{card:?}");
     assert!(card.retry && card.pull_offer.is_some(), "{card:?}");
     assert!(!card.run_ci && !card.address_reviews, "{card:?}");
-    assert!(!says_needs_person(&card.text), "{}", card.text);
     assert!(
         card.text
             .contains("Try another round starts one more CI fix with the current comments"),
@@ -11872,9 +11873,9 @@ fn a_ci_fix_reports_a_late_request_to_wait_for_main_on_the_card_and_pull_request
 }
 
 #[test]
-fn a_second_change_to_ci_instructions_stops_without_a_push_or_a_used_fix() {
+fn a_second_change_to_ci_instructions_pushes_the_revised_fix_for_the_next_round_to_read() {
     with_fake_gh(
-        "a_second_change_to_ci_instructions_stops_without_a_push_or_a_used_fix",
+        "a_second_change_to_ci_instructions_pushes_the_revised_fix_for_the_next_round_to_read",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
             f.fail_ci_here();
@@ -11884,34 +11885,37 @@ fn a_second_change_to_ci_instructions_stops_without_a_push_or_a_used_fix() {
                 "valid CI fix 1 revised": [first, ci_instruction("writer", LEAVE_README)]
             });
             let run = f.start();
-            let (at, stopped) = f.says_after(0, CI_STOPPED).await;
+            let (at, card) = f.says_after(0, "waiting for GitHub checks on").await;
             let (_, budget) = f
                 .says_after(at, "review rounds 0 of 3, CI fixes 0 of 2")
                 .await;
-            assert_no_ci_action(&stopped);
-            assert_comment_stop_offers_retry(&budget);
-            for card in [&stopped, &budget] {
-                assert!(card.text.contains(COMMENTS_CHANGED), "{}", card.text);
-                assert!(card.text.contains(CI_STOPPED));
-                assert!(
-                    card.text
-                        .contains("instructions changed again while fixing CI")
-                );
-            }
-            let comments = f.calls("PullRequestUpdateComment");
-            let body = comments[0]["body"].as_str().unwrap();
-            assert_eq!(stopped.last_round.as_deref(), Some(body));
-            assert!(body.contains(COMMENTS_CHANGED));
-            assert!(body.contains("instructions changed again while fixing CI"));
-            assert!(!body.contains("proofkin-ci-round:") && !says_needs_person(body));
-            assert_eq!(f.head(), f.signed);
+            assert_no_ci_action(&card);
+            assert_no_ci_action(&budget);
+            let pushed = f.head();
+            assert_eq!(
+                f.parent_and_readme(&pushed),
+                (f.signed.clone(), "valid CI fix 1 revised".to_owned())
+            );
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
             assert_eq!(f.round_checks_on("valid CI fix 1 revised").len(), 1);
-            f.wait_polls(2).await;
-            let progress = f.finish(run, false).await;
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(f.calls("PullRequestUpdateComment").len(), 1);
-            assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+            let comments = f.calls("PullRequestUpdateComment");
+            assert_eq!(comments.len(), 1);
+            let body = comments[0]["body"].as_str().unwrap();
+            for text in [card.text.as_str(), body] {
+                assert!(text.contains(COMMENTS_CHANGED), "{text}");
+                assert!(text.contains(COMMENTS_LEFT), "{text}");
+                assert!(text.contains("This round used no CI fix."), "{text}");
+                assert!(!text.contains(CI_STOPPED) && !says_needs_person(text));
+            }
+            assert!(body.ends_with("<!-- proofkin-ci-free-push -->"), "{body}");
+
+            f.fail_ci_here();
+            wait_for("the next CI fix's comment", || f.ci_comments().len() == 1).await;
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert!(!prompts[1].contains(LEAVE_README));
+            assert!(prompts[2].contains(LEAVE_README), "{}", prompts[2]);
+            assert_eq!(f.head(), pushed);
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );
@@ -11923,10 +11927,10 @@ fn retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them() {
         "retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them",
         async |gh| {
             let edited = "Keep the README's title as it is.";
+            let wait = "Please wait for main.";
             let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
             f.state["afterChecks"] = json!({
-                "valid CI fix 1": [ci_instruction("writer", LATE_CI_COMMENT)],
-                "valid CI fix 1 revised": [ci_instruction("writer", edited)]
+                "valid CI fix 1": [ci_instruction("writer", wait)]
             });
             let (mut f, run, api) = follow_failed_checks(f, false).await;
             run.says("Try another round starts one more CI fix with the current comments")
@@ -11942,8 +11946,12 @@ fn retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them() {
             assert_comment_stop_offers_retry(&card);
             assert!(card.text.contains("CI fixes 0 of 2"), "{}", card.text);
             assert_eq!(f.head(), f.signed);
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
 
+            f.state["afterChecks"] = json!({
+                "valid CI fix 1": [ci_instruction("writer", edited)]
+            });
+            f.save();
             let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
             assert_eq!(status, 200, "{body}");
             wait_for("the retried CI fix's comment", || {
@@ -11952,11 +11960,11 @@ fn retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them() {
             .await;
             assert_eq!(
                 f.parent_and_readme(&f.head()),
-                (f.signed.clone(), "valid CI fix 3".to_owned())
+                (f.signed.clone(), "valid CI fix 2".to_owned())
             );
             let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
-            assert_eq!(prompts.len(), 3);
-            assert!(prompts[2].contains(edited) && !prompts[2].contains(LATE_CI_COMMENT));
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts[1].contains(edited) && !prompts[1].contains(wait));
             run.says("CI fixes 1 of 2").await;
             f.state["state"] = json!("CLOSED");
             f.save();
@@ -12057,16 +12065,12 @@ fn a_late_wait_for_main_stops_on_the_attempt_the_ci_fix_found_at_its_slot() {
             let (at, stopped) = f.says_after(0, CI_STOPPED).await;
             let why = "asked to wait for main, but there is no newer main to take";
             assert!(stopped.last_round.as_deref().unwrap().contains(why));
+            assert_eq!(stopped.waiting, Some(Waiting::Person), "{stopped:?}");
             let (_, card) = f.says_after(at, "CI fixes 0 of 2").await;
             assert_comment_stop_offers_retry(&card);
             assert!(card.text.contains(why), "{}", card.text);
             f.wait_polls(3).await;
-            let progress = f.finish(run, false).await;
-            assert!(
-                progress[at..]
-                    .iter()
-                    .all(|p| p.waiting != Some(Waiting::Person))
-            );
+            f.finish(run, false).await;
             assert_eq!(f.head(), f.signed);
             assert!(f.ci_comments().is_empty());
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
@@ -12076,26 +12080,36 @@ fn a_late_wait_for_main_stops_on_the_attempt_the_ci_fix_found_at_its_slot() {
 }
 
 #[test]
-fn a_new_limit_before_a_merge_only_ci_push_stops_the_round() {
+fn a_new_limit_before_a_merge_only_ci_push_is_left_to_the_next_round() {
     with_fake_gh(
-        "a_new_limit_before_a_merge_only_ci_push_stops_the_round",
+        "a_new_limit_before_a_merge_only_ci_push_is_left_to_the_next_round",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
             f.fail_ci_here();
-            f.advance_main("from-main.txt", "New work on main");
+            let main = f.advance_main("from-main.txt", "New work on main");
             f.state["beforePush"] = json!([ci_instruction("writer", "Hold off on this push.")]);
             let run = f.start();
-            let (_, stopped) = f.says_after(0, CI_STOPPED).await;
-            assert_no_ci_action(&stopped);
-            assert!(
-                stopped
-                    .last_round
-                    .unwrap()
-                    .contains("instructions changed while fixing CI")
+            let (_, card) = f.says_after(0, "waiting for GitHub checks on").await;
+            assert_no_ci_action(&card);
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
             );
+            let comments = f.calls("PullRequestUpdateComment");
+            let body = comments[0]["body"].as_str().unwrap();
+            for text in [card.text.as_str(), body] {
+                assert!(
+                    text.contains("The checked update from main was pushed."),
+                    "{text}"
+                );
+                assert!(text.contains(COMMENTS_LEFT), "{text}");
+                assert!(!text.contains("continued from the checked fix"), "{text}");
+            }
             assert!(f.ci_comments().is_empty());
-            assert_eq!(f.head(), f.signed);
-            f.finish(run, false).await;
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );
@@ -12129,7 +12143,8 @@ fn a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push() {
 
 /// A check hangs on the fix the model revised for a new comment, on a worker that isn't
 /// loaded: the next try's model goes on from the revised fix, not from the failed head. So it
-/// does when the comment came while the checked fix waited for GitHub to take its push.
+/// does when the comment came while the checked fix waited for GitHub to take its push. Comments
+/// that change again before that try don't stop it: its model gets the latest ones.
 #[test]
 fn a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try() {
     with_fake_github(
@@ -12148,6 +12163,7 @@ fn a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try()
                     "\nif (run.readme === 'valid CI fix 1 revised') setTimeout(() => {}, 60000);";
                 fs::write(&script, check).unwrap();
                 f.fail_ci_here();
+                let newer = "The test summary is above.";
                 let late = json!([ci_instruction("writer", LATE_CI_COMMENT)]);
                 let run = if push_failed {
                     f.push_fails(Some(PUSH_TLS_TIMEOUT));
@@ -12158,7 +12174,10 @@ fn a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try()
                     f.push_fails(None);
                     run
                 } else {
-                    f.state["afterChecks"] = json!({ "valid CI fix 1": late });
+                    f.state["afterChecks"] = json!({
+                        "valid CI fix 1": late,
+                        "valid CI fix 1 revised": [late[0], ci_instruction("writer", newer)]
+                    });
                     f.start()
                 };
                 let (at, stopped) = f
@@ -12177,6 +12196,7 @@ fn a_check_timeout_on_a_revised_ci_fix_keeps_the_revised_work_for_the_next_try()
                 let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
                 assert_eq!(prompts.len(), 3);
                 assert!(prompts[2].contains("Continue from the checked edits"));
+                assert_eq!(prompts[2].contains(newer), !push_failed);
                 f.finish(run, true).await;
                 f.shutdown().await;
             }
