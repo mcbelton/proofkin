@@ -421,6 +421,16 @@ async function loadSkills() {
   return res;
 }
 
+/** Opening Skills reads the list again: the summary may already have loaded before a terminal
+ * save, which sends no event. */
+async function skillsToggled(event) {
+  if (!event.currentTarget.open) return;
+  // A load still under way would share the skills it read before the save.
+  currentLoad()?.reads.delete("/api/skills");
+  // A read the sign-in's end stopped adds no toast: the banner says so.
+  await loadSkills().catch((err) => { if (!authLost) toast(err.message, "error"); });
+}
+
 /** The Skills list (state.skills), as its toolbar (ui/pane-sections.js) filters and sorts it,
  * each skill carrying what the pane's find bar (ui/pane-find.js) reads. */
 function renderSkills() {
