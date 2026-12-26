@@ -432,13 +432,17 @@ request into the linked branch before it gathers or proposes more lessons. The d
 boss checked, by content hash and file mode, and the skill where the branch forked must still
 be the one the boss compacted, as after a rebase over other work. Only then does the boss adopt
 that head and ask you to approve that commit once it's ready, as above. If you closed or merged
-the pull request first, that counts as usual: a close is a decline.
+the pull request first, that counts as usual: a close is a decline. A pull request opened from
+the same branch before this attempt doesn't count.
 
 **If the boss can't verify the compaction**, it doesn't ask for approval. Its row under
 **Settings › GitHub and the tracker › Merging › Lessons pull requests** says "A compaction
-from another boss, or one this boss lost track of: review it on GitHub, or decline it here.
-New lessons wait until it is merged, closed or declined". They stay in the queue however long
-it is open.
+from another boss, or one this boss lost track of: review it on GitHub, or decline it here".
+New lessons wait in the queue for at most 24 hours from the pull request's creation on GitHub.
+After that, the boss fits them while space remains in the skill and refuses those that don't
+fit, and the row says so. No second lessons pull request opens until this one is merged, closed
+or declined. If the pull request is retargeted to another branch, the boss stops following it,
+leaves it on GitHub and keeps the queue.
 
 **To decline**, close the pull request without merging it on GitHub. For an unverified
 compaction, you can also choose **Decline…** in the row. The boss comments on the pull
@@ -865,7 +869,7 @@ pull request under **Lessons pull requests**, with who merges it, why it waits f
 it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
 **Check now** starts a check or joins one in progress. The row updates when it finishes.
 For a compaction the boss can't verify as its own, the row offers **Decline…** instead of
-**Hold**, and says new lessons wait until it is merged, closed or declined.
+**Hold**, and says whether new lessons wait for it or, 24 hours after its creation, are fitted.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops

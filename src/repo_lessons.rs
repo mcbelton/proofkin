@@ -1658,7 +1658,11 @@ fn judge(
         }
     }
     // Only capacity depends on the rewrite. Keep the ordinary per-lesson checks above.
-    if store.pull.as_ref().is_some_and(|pull| pull.compaction) || store.compaction.is_opening() {
+    let held = store
+        .pull
+        .as_ref()
+        .is_some_and(|pull| pull.holds_fitting(now));
+    if held || store.compaction.is_opening() {
         if !judged.kept.is_empty() {
             judged.warning = proposals::size_warning(&skill.text, &skill.text);
             judged.warning += ". Waiting for the open compaction before fitting new lessons";
@@ -2375,7 +2379,9 @@ mod tests {
                 .unwrap()
                 .push(format!("asked about #{number}"));
             let pull = self.pulls.lock().unwrap().get(&number).cloned();
-            let pull = pull.unwrap_or_else(|| json!({ "state": "OPEN", "mergeCommit": null }));
+            let mut pull = pull.unwrap_or_else(|| json!({ "state": "OPEN", "mergeCommit": null }));
+            let bases = self.bases.lock().unwrap();
+            pull["baseRefName"] = json!(bases.get(&number).unwrap_or(&"main"));
             Ok(Reply {
                 data: json!({ "repository": { "pullRequest": pull } }),
                 errors: Vec::new(),

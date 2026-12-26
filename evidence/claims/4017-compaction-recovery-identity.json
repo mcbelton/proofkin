@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4017-7",
+      "area": "pull-requests",
+      "claim": "After a lost create reply, the boss recovers the pull request of the branch it recorded, even when another holds the same checked rewrite, and never takes one opened from that branch before this attempt for the lost compaction (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::recovery_prefers_the_recorded_branch_over_another_with_the_same_rewrite",
+        "lib::repo_lessons::proposals::an_earlier_pull_on_the_same_branch_is_not_taken_for_the_lost_compaction"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-8",
+      "area": "pull-requests",
+      "claim": "Once a foreign lessons compaction the boss follows is retargeted to another branch than the linked one, the boss stops following it, leaves it on GitHub and keeps the queued lessons (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_retargeted_foreign_compaction_is_left_open_and_no_longer_followed"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4017-9",
+      "area": "pull-requests",
+      "claim": "Gathering lessons doesn't look for a lost compaction while a tending in the same process may still be opening it (#4017).",
+      "tests": [
+        "lib::repo_lessons::proposals::gathering_waits_for_a_compaction_being_opened_before_settling_it"
+      ]
+    }
+  ]
+}

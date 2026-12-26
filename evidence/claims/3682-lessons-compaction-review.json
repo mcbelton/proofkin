@@ -15,9 +15,10 @@
     {
       "id": "REPO-LESSONS-4017-2",
       "area": "pull-requests",
-      "claim": "While a foreign compaction is open, however old, every new lesson that passes the other checks waits in the queue: none is refused for lack of space and no second lessons pull request opens. Its row says so and offers Decline, which closes that pull request, preserves the queue and resumes proposing and fitting (#4017).",
+      "claim": "A foreign compaction holds back fitting new lessons for at most 24 hours from its creation on GitHub. After that they are fitted while space remains in the skill, but no second lessons pull request opens while it is open. Its row says which applies and offers Decline, which closes that pull request, preserves the queue and resumes proposing and fitting (#4017).",
       "tests": [
-        "lib::repo_lessons::proposals::an_old_foreign_compaction_queues_every_new_lesson_until_it_is_declined",
+        "lib::repo_lessons::proposals::a_foreign_compaction_holds_fitting_only_until_24_hours_from_its_creation",
+        "lib::repo_lessons::proposals::an_old_foreign_compaction_fits_new_lessons_but_opens_no_second_pull_request",
         "lib::repo_lessons::proposals::declining_a_foreign_compaction_closes_it_and_resumes_fitting",
         "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
       ]

@@ -775,31 +775,41 @@ pub(crate) fn pull_time(value: &serde_json::Value) -> Result<Option<u64>> {
 /// Whether pull request `number` of `slug` is open, merged (and as which commit), or closed
 /// without being merged, as GitHub says.
 pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Result<PullOutcome> {
+    Ok(pull_outcome_and_base(api, slug, number).await?.0)
+}
+
+/// [`pull_outcome`], and the branch the pull request merges into when GitHub supplied it.
+pub(crate) async fn pull_outcome_and_base(
+    api: &dyn Api,
+    slug: &str,
+    number: u64,
+) -> Result<(PullOutcome, Option<String>)> {
     let (owner, name) = slug
         .split_once('/')
         .with_context(|| format!("{slug} isn't owner/name"))?;
     let data = reviews::confirmed(
         api.graphql(
-            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state createdAt closedAt mergeCommit { oid } } } }",
+            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state baseRefName createdAt closedAt mergeCommit { oid } } } }",
             json!({ "owner": owner, "name": name, "number": number }),
         )
         .await?,
     )?;
     let pr = &data["repository"]["pullRequest"];
+    let base = pr["baseRefName"].as_str().map(str::to_owned);
     match pr["state"].as_str() {
         Some("MERGED") => {}
         Some("CLOSED") => {
             let closed = pull_time(&pr["closedAt"]).context("invalid pull request close time")?;
-            return Ok(PullOutcome::Closed(closed));
+            return Ok((PullOutcome::Closed(closed), base));
         }
-        Some(_) => return Ok(PullOutcome::Open(pull_time(&pr["createdAt"])?)),
+        Some(_) => return Ok((PullOutcome::Open(pull_time(&pr["createdAt"])?), base)),
         None => bail!("GitHub didn't say whether pull request #{number} of {slug} merged"),
     }
     let oid = pr["mergeCommit"]["oid"]
         .as_str()
         .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit()))
         .context("GitHub didn't say which commit the pull request merged as")?;
-    Ok(PullOutcome::Merged(oid.to_owned()))
+    Ok((PullOutcome::Merged(oid.to_owned()), base))
 }
 
 /// The commit pull request `number` of `slug` merged as, once GitHub says it merged; none

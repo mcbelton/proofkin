@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::proposals::{
     BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
@@ -20,13 +20,33 @@ use crate::skills::MAX_SKILL_BYTES;
 use crate::tracker::Api;
 use crate::{Executor, Profile};
 
-pub(super) const FOREIGN: &str = "A compaction from another boss, or one this boss lost track of: \
-     review it on GitHub, or decline it here. New lessons wait until it is merged, closed or \
-     declined";
+/// How long after its creation a compaction this boss didn't check holds back fitting.
+const FOREIGN_HOLD_SECS: u64 = 24 * 60 * 60;
+
+const FOREIGN: &str = "A compaction from another boss, or one this boss lost track of: \
+     review it on GitHub, or decline it here";
 
 impl LessonsPull {
     pub(super) fn foreign_compaction(&self) -> bool {
         self.compaction && self.commit.is_empty()
+    }
+
+    /// Whether new lessons wait for this compaction instead of being fitted to the skill.
+    pub(super) fn holds_fitting(&self, now: u64) -> bool {
+        self.compaction
+            && (!self.foreign_compaction() || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
+    }
+
+    /// What the row of a foreign compaction says at `now`.
+    pub(super) fn foreign_notice(&self, now: u64) -> String {
+        let lessons = if self.holds_fitting(now) {
+            "New lessons wait until it is merged, closed or declined, for at most 24 hours from \
+             its creation"
+        } else {
+            "It was created over 24 hours ago: new lessons are fitted while space remains in the \
+             skill"
+        };
+        format!("{FOREIGN}. {lessons}")
     }
 }
 
@@ -56,6 +76,9 @@ struct Opening {
     /// The checked rewrite's mode and blob, as [`skill_entry`] gives them.
     rewrite: String,
     warning: String,
+    /// The branch's newest pull request before this attempt, or 0: this attempt's is newer.
+    #[serde(default)]
+    after: u64,
 }
 
 fn digest(text: &str) -> String {
@@ -139,6 +162,7 @@ impl State {
         skill: &Skill,
         rewrite: String,
         warning: &str,
+        after: u64,
     ) {
         // Fetching doesn't update the reading copy. Record the input used to name the branch.
         self.local = Some(digest(&skill.text));
@@ -147,6 +171,7 @@ impl State {
             file: skill.file.clone(),
             rewrite,
             warning: warning.to_owned(),
+            after,
         });
     }
 
@@ -190,9 +215,10 @@ async fn checked_base(
     Ok((input == Some(digest(&before).as_str())).then_some(fork))
 }
 
-/// The pull request of `opening`'s branch, and when it was created, if it closed or merged
-/// before the boss recorded it.
-async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(u64, u64)>> {
+const INCOMPLETE: &str = "GitHub didn't list the compaction's pull requests completely";
+
+/// The pull requests opened from `branch`, in any state, newest first.
+async fn pulls_from(api: &dyn Api, repo: &Repo, branch: &str) -> Result<Vec<Value>> {
     let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
     let data = crate::pulls::reviews::confirmed(
         api.graphql(
@@ -204,16 +230,30 @@ async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(
                     }
                 }
             }",
-            json!({"owner": owner, "name": name, "branch": opening.branch}),
+            json!({"owner": owner, "name": name, "branch": branch}),
         )
         .await?,
     )?;
-    let missing = "GitHub didn't list the compaction's pull requests completely";
+    let pulls = &data["repository"]["pullRequests"]["nodes"];
+    Ok(pulls.as_array().context(INCOMPLETE)?.clone())
+}
+
+/// The number of the newest pull request opened from `branch`, or 0. An earlier attempt can
+/// have used the same branch name.
+pub(super) async fn newest_from(api: &dyn Api, repo: &Repo, branch: &str) -> Result<u64> {
+    let mut newest = 0;
+    for pr in pulls_from(api, repo, branch).await? {
+        newest = newest.max(pr["number"].as_u64().context(INCOMPLETE)?);
+    }
+    Ok(newest)
+}
+
+/// The pull request that the attempt `opening` opened, and when it was created, if it closed or
+/// merged before the boss recorded it.
+async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(u64, u64)>> {
+    let missing = INCOMPLETE;
     let mut newest = None;
-    for pr in data["repository"]["pullRequests"]["nodes"]
-        .as_array()
-        .context(missing)?
-    {
+    for pr in pulls_from(api, repo, &opening.branch).await? {
         if pr["isCrossRepository"].as_bool().context(missing)?
             || pr["baseRefName"].as_str().context(missing)? != repo.branch
         {
@@ -222,9 +262,10 @@ async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(
         if pr["state"].as_str().context(missing)? == "OPEN" {
             return Ok(None);
         }
-        if newest.is_none() {
+        let number = pr["number"].as_u64().context(missing)?;
+        if newest.is_none() && number > opening.after {
             newest = Some((
-                pr["number"].as_u64().context(missing)?,
+                number,
                 crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?,
             ));
         }
@@ -269,6 +310,7 @@ pub(super) async fn existing(
     let prefix = format!("{BRANCH}compact-");
     let state = Store::read(&profile.dir, repo)?.compaction;
     let mut found = None;
+    let mut verified = false;
     let mut after = None;
     'pages: loop {
         let data = crate::pulls::reviews::confirmed(
@@ -307,9 +349,14 @@ pub(super) async fn existing(
             } else {
                 None
             };
-            // Keep the first foreign pull as a fallback, but don't let it hide our own.
-            let done = checked.is_some() || state.opening.is_none();
-            if found.is_none() || done {
+            // Another pull can hold the same rewrite. Prefer the branch we recorded, then the
+            // first checked one, then the first foreign one.
+            let done = match &state.opening {
+                Some(opening) => checked.is_some() && opening.branch == branch,
+                None => true,
+            };
+            if done || found.is_none() || (checked.is_some() && !verified) {
+                verified = checked.is_some();
                 found = Some((number, branch.to_owned(), at_unix, checked));
             }
             if done {
