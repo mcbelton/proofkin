@@ -599,6 +599,7 @@ pub(super) fn pausing_rounds(
     hand_over: tokio::sync::oneshot::Receiver<()>,
 ) -> Work {
     let (held, forward) = pauses.hold_flag(step);
+    delegation.record_review_decisions(pauses);
     let delegation = delegation.pause_with(held).handing_over(hand_over);
     Box::pin(async move {
         tokio::select! {

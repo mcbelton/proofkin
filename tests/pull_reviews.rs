@@ -25,7 +25,7 @@ use proofkin::plan::{
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
     ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, OwnerMerge, Phase, Progress,
-    RepairOrigin, Waiting,
+    PullAction, RepairOrigin, Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -2924,6 +2924,22 @@ fn a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo() {
                         )
                         && p.text.contains("`.proofkin/.env` may contain credentials")
                         && !p.text.contains("Let a round change `.proofkin/.env`")
+                        && p.needs.as_ref().is_some_and(|needs| {
+                            let grants: Vec<_> = needs
+                                .actions
+                                .iter()
+                                .filter_map(|action| match action {
+                                    PullAction::GrantFile { file, .. } => Some(file.as_str()),
+                                    _ => None,
+                                })
+                                .collect();
+                            grants == [".proofkin/plan-conventions.md"]
+                                && needs.threads.len() == 2
+                                && needs.threads.iter().all(|t| t.why.contains("policy"))
+                                && needs.threads.iter().any(|t| {
+                                    t.why.contains("`.proofkin/.env` may contain credentials")
+                                })
+                        })
                 }));
                 if delegated {
                     wait_for("the boss recorded its judgment", || {
@@ -14891,8 +14907,8 @@ fn a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_c
 
 /// What the step says on a thread it reopens though its own account resolved it (#3974).
 const REOPENED_WHY: &str = "it was resolved with the account its rounds post with, so it can't \
-    tell your resolution from a round's. To close it as handled, use Address review comments on \
-    the step's card";
+    tell your resolution from a round's. To close it as handled, use Mark handled on the step's \
+    card";
 
 fn three_earlier_rounds() -> Value {
     (1..=3)
@@ -14903,6 +14919,127 @@ fn three_earlier_rounds() -> Value {
             )
         })
         .collect()
+}
+
+#[test]
+fn used_up_review_rounds_report_the_waiting_threads_and_applicable_actions() {
+    with_fake_gh(
+        "used_up_review_rounds_report_the_waiting_threads_and_applicable_actions",
+        async |gh| {
+            let mut review = thread("fix", "writer", "User");
+            review["comments"][0]["url"] = json!(DISPUTE_URL);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![review]).await;
+            f.state["conversation"] = three_earlier_rounds();
+            let run = f.start();
+            let (_, card) = f.says_after(0, "review rounds are used up").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            let progress = serde_json::to_value(&card).unwrap();
+            let needs = &progress["needs"];
+            assert_eq!(
+                needs["cause"],
+                "1 review thread needs you: its rounds are used up"
+            );
+            assert_eq!(
+                needs["threads"],
+                json!([{
+                    "id": "fix", "path": "README.md", "line": 1, "url": DISPUTE_URL,
+                    "why": "The automatic review rounds are used up."
+                }])
+            );
+            assert!(needs.get("unclear").is_none());
+            let actions = needs["actions"].as_array().unwrap();
+            assert_eq!(
+                actions
+                    .iter()
+                    .map(|a| a["action"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["mark_handled", "address_comments", "move", "cancel"]
+            );
+            for action in actions {
+                assert!(action.get("file").is_none());
+                let what = action["what"].as_str().unwrap();
+                assert!(!what.is_empty() && !what.contains(['\n', '\r']));
+            }
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_rejected_push_stays_in_activity_not_the_wait_on_a_newer_head() {
+    with_fake_gh(
+        "a_rejected_push_stays_in_activity_not_the_wait_on_a_newer_head",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("fix", "writer", "User")]).await;
+            f.state["conversation"] = three_earlier_rounds();
+            f.save();
+            let mut pull = f.open_pull(false);
+            let refusal = "git push failed: rejected (non-fast-forward)";
+            pull["request"]["why"] = json!(refusal);
+            let runs = tempfile::tempdir().unwrap();
+            let mut ctx = RunContext {
+                ledger: proofkin::run_ledger::Ledger::open(runs.path(), "resumed", None),
+                ..RunContext::default()
+            };
+            let activity = ctx.ledger.activity();
+            ctx.resume
+                .pulls
+                .insert("ship".into(), serde_json::from_value(pull).unwrap());
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "retro: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr #any:app update=off ci=off",
+                ],
+                ctx,
+            );
+            run.says(refusal).await;
+            run.says("review rounds are used up").await;
+            let head = f.merge_main_as_contributor();
+            wait_for("the wait on the contributor's head", || {
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.head.as_deref() == Some(&head) && p.address_reviews)
+            })
+            .await;
+            for p in run
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.head.as_deref() == Some(&head))
+            {
+                assert!(!p.text.contains("git push failed"), "{}", p.text);
+                assert!(
+                    !serde_json::to_string(&p.needs)
+                        .unwrap()
+                        .contains("git push failed")
+                );
+            }
+            assert!(
+                activity
+                    .view("ship")
+                    .unwrap()
+                    .rounds
+                    .iter()
+                    .flat_map(|r| &r.lines)
+                    .any(|line| line.text.contains(refusal))
+            );
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let StepState::Done { note, output, .. } = run.finish().await else {
+                panic!("the merged step didn't finish");
+            };
+            assert!(!note.unwrap_or_default().contains(refusal));
+            assert!(!output.contains(refusal));
+            f.shutdown().await;
+        },
+    );
 }
 
 /// #3974: a person comments after a round's reply and resolves the thread with an account of
@@ -14968,17 +15105,136 @@ fn a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it
                 })]
             );
             assert_eq!(f.calls("UnresolveReviewThread").len(), 1);
-            let card = format!("Proofkin reopened {DISPUTE_URL} (`README.md:1`): {REOPENED_WHY}");
+            let card = format!("Proofkin reopened {DISPUTE_URL} (`README.md:1`)");
             assert!(
                 progress.iter().any(|p| {
                     p.waiting == Some(Waiting::Person)
                         && p.address_reviews
                         && p.text.contains(&card)
+                        && !p.text.contains("can't tell")
+                        && p.needs
+                            .as_ref()
+                            .and_then(|n| n.unclear.as_deref())
+                            .is_some_and(|why| {
+                                why.contains("same account") && why.contains("Mark handled")
+                            })
                         && !p.text.contains("after a round resolved it")
                 }),
                 "{progress:?}"
             );
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them() {
+    with_fake_gh(
+        "mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them",
+        async |gh| {
+            let mut shared = challenged_decline("Worker");
+            shared["resolvedBy"] = json!({"login": "worker"});
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![
+                    shared,
+                    thread("other", "writer", "User"),
+                    thread("third", "writer", "User"),
+                ],
+            )
+            .await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["conversation"] = three_earlier_rounds();
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            let profile = f.decline_profile(false);
+            let ctx = RunContext::default();
+            let pauses = ctx.pauses.clone();
+            let run = f.decline_plan(&profile, "", "", ctx);
+            run.says("review rounds are used up").await;
+            let api = UiApi::start(&mut f, &profile).await;
+            let route = "/api/pr/mark-handled";
+            let ask = json!({"pr":"7", "threads":["challenged", "unlisted"]});
+            let (status, body) = api.post(route, ask).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(f.calls("BossReplyToReviewThread").is_empty());
+            assert!(pauses.now().marked_handled.is_empty());
+
+            let note = "Fixed by hand.";
+            let ask = json!({
+                "pr": "https://github.com/acme/app/pull/7",
+                "threads": ["challenged"],
+                "note": note,
+            });
+            let (status, body) = api.post(route, ask).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                f.calls("BossResolveReviewThread"),
+                [json!({"id": "challenged"})]
+            );
+            wait_for("only the other threads still need the owner", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.needs.as_ref().is_some_and(|n| {
+                        n.threads
+                            .iter()
+                            .map(|t| t.id.as_str())
+                            .eq(["other", "third"])
+                    })
+                })
+            })
+            .await;
+            let (status, body) = api
+                .post("/api/pr/mark-handled?pr=7", json!({"threads":[]}))
+                .await;
+            assert_eq!(status, 200, "{body}");
+            let marked = proofkin::plan::RunHolds::of(&pauses.now()).marked_handled;
+            assert_eq!(marked.len(), 2);
+            assert_eq!(marked[0].step, "ship");
+            assert_eq!(marked[0].by, "boss");
+            assert_eq!(marked[0].threads, ["challenged"]);
+            assert_eq!(marked[0].note.as_deref(), Some(note));
+            assert_eq!(marked[1].threads, ["other", "third"]);
+            assert_eq!(marked[1].note, None);
+            assert_eq!(
+                f.calls("BossReplyToReviewThread"),
+                [
+                    json!({"id":"challenged", "body":format!(
+                        "Handled by boss: {note}\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    )}),
+                    json!({"id":"other", "body":format!(
+                        "Handled by boss\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    )}),
+                    json!({"id":"third", "body":format!(
+                        "Handled by boss\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    )}),
+                ]
+            );
+            wait_for("the step to leave Needs you and wait for CI", || {
+                run.updates.lock().unwrap().last().is_some_and(|p| {
+                    p.waiting == Some(Waiting::Github)
+                        && p.ci == Some(Ci::Pending)
+                        && p.needs.is_none()
+                })
+            })
+            .await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(
+                f.calls("UnresolveReviewThread"),
+                [json!({"id":"challenged"})],
+                "only the initial shared-account dispute"
+            );
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            drop(api);
             f.shutdown().await;
         },
     );
@@ -15120,9 +15376,11 @@ fn a_card_names_the_bosss_redo_of_a_decline_once_the_rounds_are_used_up() {
                  it to be redone)"
             );
             assert!(
-                progress
-                    .iter()
-                    .any(|p| p.waiting == Some(Waiting::Person) && p.text.contains(&card)),
+                progress.iter().any(|p| p.waiting == Some(Waiting::Person)
+                    && p.text.contains(&card)
+                    && p.needs.as_ref().is_some_and(
+                        |n| n.unclear.is_none() && n.threads[0].why.contains("The boss asked")
+                    )),
                 "{progress:?}"
             );
             assert!(
@@ -15151,6 +15409,19 @@ fn a_challenge_from_another_writer_is_left_for_a_person_not_the_model() {
             assert!(progress.iter().any(|p| {
                 p.waiting == Some(Waiting::Person)
                     && p.held_reviews.iter().any(|h| h.authors == ["colleague"])
+                    && p.needs.as_ref().is_some_and(|n| {
+                        n.threads.len() == 1
+                            && n.threads[0].id == "challenged"
+                            && n.threads[0].url.as_deref() == Some(DISPUTE_URL)
+                            && n.unclear.as_ref().is_some_and(|why| {
+                                why.contains("agrees with or disputes")
+                                    && why.contains("Mark handled")
+                            })
+                            && !n
+                                .actions
+                                .iter()
+                                .any(|a| matches!(a, PullAction::AddressComments { .. }))
+                    })
             }));
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
             assert!(f.ready_comments().is_empty());

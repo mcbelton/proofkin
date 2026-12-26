@@ -11458,6 +11458,20 @@ fn a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/review-needs.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the review wait tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #3040: a pull request step whose `.proofkin/` change the boss left to its owner shows
 /// the files and the diff on its card as plain text, counts under Needs you, and offers Merge as
 /// owner…, which names the files and asks first: Cancel and Escape send nothing, and OK posts

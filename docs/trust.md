@@ -232,12 +232,24 @@ section is the source.
   change the `.proofkin/` files its pull request already changes against its base when the
   round starts. A review comment or CI log never widens this. A lessons repair can still
   edit its skill. Only the plan owner can grant exact extra `.proofkin/` files for one
-  review round, with `allow` on `POST /api/pr/address-reviews`, not a stand-in or a peer.
+  review round, not a stand-in or a peer. **Let a round change `<file>`** sends that
+  one file with `allow` on `POST /api/pr/address-reviews`.
   The folder's agent accepts grants only from its owner's own boss. The round's report and
   the run record name the grant. Credentials and tool configuration stay refused. When the
   worker marks a decline **refused by policy**, the boss checks its signature and leaves the
   thread open for a person, without asking for a redo
   ([pull request steps](pull-request-steps.md#rounds-and-proofkin-files)).
+- <a id="mark-handled"></a>**Mark handled…**
+  ([#3976](https://github.com/mcbelton/proofkin/issues/3976)). Only the plan owner can mark
+  listed review threads handled, not a stand-in, a peer or a remote link session. The boss
+  checks that the step is live, the head still matches and the selected threads are open
+  on that pull request. It records the decision in the run, posts a marked "Handled by
+  `<owner>`" reply with the optional note on each selected thread and resolves it.
+  There is no button to skip the review and merge or to switch off the
+  workspace policy, so review comments still can't steer agents
+  ([#2300](https://github.com/mcbelton/proofkin/issues/2300)) and credential files stay out
+  of reach. The merge rules, CI and **Merge as owner…** still apply
+  ([what the step's card offers](pull-request-steps.md#needs-you)).
 - **Who merges a change to `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#3040](https://github.com/mcbelton/proofkin/issues/3040),

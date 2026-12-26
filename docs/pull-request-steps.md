@@ -657,22 +657,22 @@ ship after ok pr @alice:shop
     merging can continue without a new commit (#3436). If GitHub refuses to reopen one
     thread, an open Copilot thread doesn't stop the boss from trying again on its next
     merge check. If the pull request has used all its review rounds, its card says it needs a
-    person and names the thread by the new comment's link or, without a link, its ID.
+    person and names the thread by file and line, linking to the new comment when possible.
     If a person resolves a thread the boss reopened, the boss doesn't reopen it for
     that same comment again unless it restarts.
   - **Who resolved the thread** (#3974). A round resolves a thread only with the account the
     step's rounds post with. A thread any other account resolved is a person's decision:
     neither the step nor the boss reopens it, even if a comment came after the round's
-    reply. The one exception is a decline the boss upheld and resolved with its own account:
-    a comment after the boss's reply still reopens it, but nothing then says the step's own
-    account resolved it.
+    reply. If the boss resolved it with its own account by upholding a decline or posting
+    the owner's **Mark handled** reply, a comment after that reply can still reopen it.
     A thread resolved with the step's own account, with a comment after the round's reply, is
     still reopened: when a person and the rounds share the account, Proofkin can't tell the
     person's resolution from a round's. The step first replies on the thread, saying why it
-    reopens it and to use **Address review comments** on the step's card to close it as
-    handled. While the thread waits for a person, the card says the same, even after someone
-    comments on that reply, until a round or the boss answers the thread. If the boss finds
-    the comment first, right before merging, it reopens the thread without that reply.
+    reopens it and how to close it with **Mark handled** on the step's card.
+    While the thread waits for a person, the step remembers that the account was
+    shared, even after someone comments on that reply, until a round or the boss answers
+    the thread. If the boss finds the comment first, right before merging, it reopens
+    the thread without that reply.
     When the comment after the round's reply is the boss's own request to redo a decline, the
     card says the boss asked for it to be redone, not that a comment came after a round
     resolved it.
@@ -681,12 +681,41 @@ ship after ok pr @alice:shop
     marker, not by the author: an unmarked reply from the same account counts as new.
     The marker counts only from an account that can write to the
     repository, so someone without write access can't pass a comment off as a round's
-    reply. A resolving reply, including the boss upholding a decline, also carries
+    reply. A resolving reply, including the boss upholding a decline or marking a thread
+    handled, also carries
     `<!-- proofkin-review-resolved -->`. The step and boss also check older replies
     with just the first marker, even after reopening the thread.
   - **If the boss can't read the review threads before merging**, it holds the merge and
     says so on the card. It tries again on its next pass. This check is for GitHub,
     not Azure Repos.
+- <a id="needs-you"></a>**Needs you** (#3976). The strip gives one reason in one line,
+  for example "1 review thread needs you: its rounds are used up". Select the step there
+  to open its card. It lists each thread by file and line, links to it when the host
+  supplies a link, says why it waits and explains each available action.
+  If Proofkin can't tell who resolved a thread with a shared account, or whether a later
+  comment agrees with a round's reply, it says so once and points to **Mark handled**.
+  Earlier push failures and placement notes stay in the activity list, not in the current wait.
+  - **Mark handled…** lets the owner pick one listed thread or all of them and add an
+    optional note. Only the plan owner can do this, from this computer or signed in with
+    their own GitHub account. The card sends `POST /api/pr/mark-handled` with the pull
+    request's HTTPS URL and the IDs you saw when you opened the dialog, for example
+    `{"pr":"https://github.com/acme/app/pull/7","threads":["thread-id"],"note":"Fixed by hand."}`.
+    The API also accepts a number as a string, or `pr` in the query instead of the body.
+    `{"threads":[]}` with `?pr=7` selects all threads the step currently lists, not every
+    conversation on the pull request.
+
+    The run records the owner, head, selected threads and note. The boss posts
+    *Handled by &lt;owner&gt;* with the optional *: &lt;note&gt;* and Proofkin's resolving
+    markers on each thread, then resolves it. The step won't reopen it for an earlier
+    comment, but a new comment can reopen it on GitHub. The step leaves Needs you when
+    nothing else needs you. This [owner decision](trust.md#mark-handled) grants no workspace
+    permissions and doesn't skip CI, merge rules or **Merge as owner…**.
+  - **Address review comments** asks for one more round, even after the automatic limit.
+    **Let a round change `<file>`** gives that round [permission for just the named
+    file](#rounds-and-proofkin-files), and appears only for a policy refusal the owner
+    can lift for that round.
+  - **Move to…** sends the step to another peer or squad. **Cancel plan** stops the
+    plan and leaves its pull requests open.
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
   go on by itself (it waits for a person, for example for threads a round declined; its rounds
   are used up or stopped; or the boss's judgment of a decline failed), its card offers
@@ -722,8 +751,8 @@ ship after ok pr @alice:shop
     reports refused edits; with an older one the round fails and names `proofkin setup`.
     The step waits for a person. Its card says what you can do:
     - for a file the owner can grant, let a round change it once with `allow` (below);
-    - or fix the file by hand, push, then use **Address review comments** on the step's card.
-      Its round resolves the thread your fix answered.
+    - or fix the file by hand, push, then use **Mark handled…** to resolve the thread
+      yourself or **Address review comments** to have a round check your fix.
   - **The owner lets one round change a file.** `POST /api/pr/address-reviews` with
     `{"pr":"7","allow":[".proofkin/plan-conventions.md"]}` lets the next review round
     change an additional file. Only the plan owner can send `allow`, not a stand-in, a

@@ -44,6 +44,20 @@ enum FollowEnd {
     Repaired(String),
 }
 
+fn other_threads(reviews: &ReviewThreads) -> (String, String) {
+    let ignored = match reviews.ignored {
+        0 => String::new(),
+        1 => "; 1 review thread from another account left alone".into(),
+        n => format!("; {n} review threads from other accounts left alone"),
+    };
+    let held = match reviews.held.len() {
+        0 => String::new(),
+        1 => "; 1 review thread with another collaborator's comments left for you".into(),
+        n => format!("; {n} review threads with other collaborators' comments left for you"),
+    };
+    (ignored, held)
+}
+
 /// A pull request step's round (`round`), unless its requester pauses the step first
 /// (#1309): then `Err(true)` once it began, and dropping `round` stops its model and checks
 /// and drops what it changed and hasn't committed, or `Err(false)` if the step was paused
@@ -1382,6 +1396,7 @@ impl Inner {
         // owner asked for with Address now asks so from the start (#3188).
         let mut address_requested = retry_requested.then(Vec::new);
         let mut address_sent = false;
+        let mut needs_sent = None;
         // A lessons repair the boss sends with the refusal of its last round's change (#3032)
         // addresses its review threads again, as Address review comments does: a refused
         // round's comment from before #3188 marks the threads it tried, though it answered none.
@@ -1534,7 +1549,17 @@ impl Inner {
                 if let Some(events) = &events {
                     events.set_head(Some(&tip.commit));
                 }
-                self.report_head(id, task_id, &asks, &tip.commit);
+                // Relay the new head at once (#2803), never with the previous head's
+                // failure, ready state or actions, including on reconnect.
+                *asks.head.lock().unwrap() = Some(tip.commit.as_str().into());
+                last_wait.clear();
+                self.pull_wait(
+                    id,
+                    task_id,
+                    opened,
+                    "checking the pull request head",
+                    Waiting::Github,
+                );
             }
             let watch =
                 round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));
@@ -2783,19 +2808,32 @@ impl Inner {
             if stalled.is_some() || ci_wait.is_some() || cancelled.is_some() || !waiting.is_empty()
             {
                 // A person, if anything it waits for needs one.
-                let kind = if stalled.is_some()
-                    || ci_wait
-                        .as_ref()
-                        .is_some_and(|(_, kind)| *kind == Waiting::Person)
-                    || cancelled
-                        .as_ref()
-                        .is_some_and(|found| found.waiting == Waiting::Person)
-                    || waiting.iter().any(|(_, kind)| *kind == Waiting::Person)
-                {
+                let person = stalled
+                    .as_ref()
+                    .or_else(|| {
+                        ci_wait
+                            .as_ref()
+                            .filter(|(_, kind)| *kind == Waiting::Person)
+                            .map(|(note, _)| note)
+                    })
+                    .or_else(|| {
+                        cancelled
+                            .as_ref()
+                            .filter(|found| found.waiting == Waiting::Person)
+                            .map(|found| &found.note)
+                    })
+                    .or_else(|| {
+                        waiting
+                            .iter()
+                            .find(|(_, kind)| *kind == Waiting::Person)
+                            .map(|(note, _)| note)
+                    });
+                let kind = if person.is_some() {
                     Waiting::Person
                 } else {
                     Waiting::Github
                 };
+                let needs = person.map(|why| crate::protocol::PullNeeds::person(why));
                 let run_ci = ci_wait.is_some();
                 // What it says of a cancelled check names the card's button (#1717, #2979).
                 let cancelled_retry = cancelled.as_ref().is_some_and(|found| found.retry);
@@ -2870,16 +2908,25 @@ impl Inner {
                         !reviews.candidates.is_empty() || !reviews.replied.is_empty()
                     });
                 let mut declines = Vec::new();
+                let mut can_grant = false;
                 if kind == Waiting::Person
                     && !ask.comments_off
                     && let Some(reviews) = &snapshot
                 {
+                    if reviews.unresolved != 0 {
+                        let (ignored, held) = other_threads(reviews);
+                        let count = match reviews.unresolved {
+                            1 => "1 review thread needs you".to_owned(),
+                            n => format!("{n} review threads need you"),
+                        };
+                        note.push_str(&format!("; {count}{ignored}{held}"));
+                    }
                     declines = reviews
                         .replied
                         .iter()
                         .filter_map(|t| t.worker_decline(&opened.url, &workers))
                         .collect();
-                    let can_grant = address
+                    can_grant = address
                         && declines.iter().any(|d| d.refusal.is_some())
                         && self.owns_peer(id)
                         && crate::pulls::retry::supports_review_permissions(Some(
@@ -2896,17 +2943,33 @@ impl Inner {
                         note.push_str(&crate::signoff::policy_wait(refusal, address, can_grant));
                     }
                 }
+                let mut progress = Progress {
+                    needs,
+                    address_reviews: address,
+                    declined_reviews: declines,
+                    waiting: Some(kind),
+                    ..pull_request_progress(opened, &note)
+                };
+                if let Some(reviews) = &snapshot {
+                    reviews.describe_wait(
+                        &mut progress,
+                        &rounds,
+                        ask.comments_off,
+                        conversations.is_some(),
+                        can_grant,
+                    );
+                }
                 if last_wait != note
+                    || needs_sent != progress.needs
                     || approvals != approvals_sent
                     || held != held_sent
                     || address != address_sent
                     || rule_items != rules_sent
                     || method != method_sent
                 {
-                    let mut progress = pull_request_wait(opened, &note, kind);
+                    needs_sent.clone_from(&progress.needs);
                     progress.retry = can_retry || cancelled_retry;
                     progress.run_ci = run_ci;
-                    progress.address_reviews = address;
                     address_sent = address;
                     progress.approvals = approvals.clone().map(Box::new);
                     approvals_sent.clone_from(&approvals);
@@ -2916,7 +2979,6 @@ impl Inner {
                     rules_sent = rule_items;
                     progress.merge_method.clone_from(&method);
                     method_sent = method;
-                    progress.declined_reviews = declines;
                     self.send_progress(id, task_id, progress);
                     last_wait = note;
                 }
@@ -3414,16 +3476,7 @@ impl Inner {
         address: &mut Option<Vec<String>>,
         merger: Option<&str>,
     ) -> Result<ReviewPoll, RetryWait> {
-        let ignored = match reviews.ignored {
-            0 => String::new(),
-            1 => "; 1 review thread from another account left alone".into(),
-            n => format!("; {n} review threads from other accounts left alone"),
-        };
-        let held = match reviews.held.len() {
-            0 => String::new(),
-            1 => "; 1 review thread with another collaborator's comments left for you".into(),
-            n => format!("; {n} review threads with other collaborators' comments left for you"),
-        };
+        let (ignored, held) = other_threads(reviews);
         let previously_reported = !last_note.is_empty();
         // `waiting` is None while it works on the threads.
         let mut report = |note: &str, waiting: Option<Waiting>| {
@@ -3442,16 +3495,6 @@ impl Inner {
         let mut pending: Vec<_> = match &kept {
             Some(threads) => threads.iter().collect(),
             None => reviews.candidates.iter().chain(&reviews.replied).collect(),
-        };
-        let needs_you = match reviews.unresolved {
-            0 => "waiting for it to be merged".to_owned(),
-            1 => "1 review thread needs you".to_owned(),
-            n => format!("{n} review threads need you"),
-        };
-        let needs_you_kind = if reviews.unresolved == 0 {
-            Waiting::Github
-        } else {
-            Waiting::Person
         };
         let exhausted = rounds.reviews_exhausted();
         let no_model = self
@@ -3494,8 +3537,8 @@ impl Inner {
                     "Address review comments found no open review thread its rounds act on",
                     None,
                 );
-            } else if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
-                report(&needs_you, Some(needs_you_kind));
+            } else if reviews.unresolved == 0 && (reviews.ignored > 0 || previously_reported) {
+                report("waiting for it to be merged", Some(Waiting::Github));
             }
             return Ok(if can_retry {
                 ReviewPoll::NeedsPerson
@@ -3542,17 +3585,13 @@ impl Inner {
                 reopened.push_str(&format!("; on {named}, the boss asked for it to be redone"));
             }
             if let Some(named) = named(&|thread| thread.own_account) {
-                reopened.push_str(&format!(
-                    "; Proofkin reopened {named}: {}",
-                    reviews::REOPENED_WHY
-                ));
+                reopened.push_str(&format!("; Proofkin reopened {named}"));
             }
             let note = format!(
                 "a person to address {} ({reason}{reopened})",
                 conflicts_named(&locations)
             );
             waiting.push((crate::redact::redact(&note).0, Waiting::Person));
-            report(&needs_you, Some(needs_you_kind));
             *retrying = None;
             return Ok(if no_model {
                 ReviewPoll::NoChange
@@ -3937,7 +3976,8 @@ impl Inner {
                 let late = kept.late.as_ref().and_then(|late| late.commit.as_deref());
                 creds
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit, late)
-                    .await?;
+                    .await
+                    .inspect_err(|error| self.log_failed_push(id, task_id, error))?;
                 kept.pushed = true;
                 let pushed = kept.tip().cloned().unwrap_or_else(|| commit.clone());
                 self.log_push(id, task_id, &pushed, &tip.branch);

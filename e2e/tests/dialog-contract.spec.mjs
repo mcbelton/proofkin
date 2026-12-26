@@ -16,6 +16,9 @@ import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures, uxFailures } from "../ux/run.mjs";
 import { asksForName, confirmationsIn, confirmFailures, tierOf } from "../ux/confirms.mjs";
 import { pageSources } from "../ux/page-scripts.mjs";
+import reviewNeeds from "../../tests/review-needs-layout.test.cjs";
+
+reviewNeeds(test, expect);
 
 test.use({ viewport: { width: 1440, height: 900 } });
 

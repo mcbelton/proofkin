@@ -1275,6 +1275,9 @@ function init() {
   onDialogReady("#cancel-plan-dialog", () => {
     $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
   });
+  onDialogReady("#mark-handled-dialog", () => {
+    $("#mark-handled-cancel").addEventListener("click", () => $("#mark-handled-dialog").close());
+  });
   $("#plan-expand").addEventListener("click", (e) => openPlanEditor(undefined, { opener: e.currentTarget }));
   $("#plan-draft-open").addEventListener("click", (e) => openPlanDraft(e.currentTarget));
   $("#plan-from-issue").addEventListener("click", openTrackerItems);
@@ -1324,7 +1327,7 @@ function init() {
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
-    "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
+    "#mark-handled-dialog", "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
   initDevelop();
   wireComposerFrame();
   initPlanEditorPage();

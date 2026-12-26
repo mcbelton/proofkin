@@ -1677,6 +1677,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .needs-you-what { min-height: 24px; text-align: left; font-weight: 600; overflow-wrap: anywhere; }
 .needs-you-where, .needs-you-since { color: var(--muted); font-size: 12px; }
 .needs-you-why { flex-basis: 100%; }
+.needs-you-why.review-cause { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .needs-you-more { margin-top: 6px; }
 .needs-you-more > summary { cursor: pointer; min-height: 24px; font-size: 13px; }
 .needs-you-more > .needs-you-list { margin-top: 6px; }
@@ -2322,6 +2323,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .badge.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
 .badge.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
 .task-progress { margin: 4px 0 0; font-size: 12.5px; color: var(--accent); overflow-wrap: anywhere; }
+.review-needs { overflow-wrap: anywhere; }
+.review-threads { margin: 4px 0 0; padding-left: 20px; font-size: 12.5px; }
+.review-needs .btn { max-width: 100%; }
 .task-progress.queued, .task-progress.reconnecting,
 .task-progress.peer_paused { color: var(--warn); }
 /* How long the step's check has run and usually takes; a warning past twice that (#1109). */

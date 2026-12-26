@@ -2144,6 +2144,12 @@ impl MergeHost for AzureRepos {
         self.reply_to_decline(answer).await
     }
 
+    async fn resolve_with_reply(&self, thread: &str, body: &str) -> Result<()> {
+        self.reply_to_review(thread, &crate::pulls::reviews::resolving_body(body))
+            .await?;
+        self.resolve_review(thread).await
+    }
+
     async fn clear_decline_status(&self, _slug: &str, head: &str, description: &str) -> Result<()> {
         self.set_commit_status(head, CommitStatus::Success, description)
             .await

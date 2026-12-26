@@ -474,33 +474,29 @@ impl PullRequestAsk {
 
 impl PullTakeover {
     pub(crate) fn note(&self, peer: &str) -> String {
-        self.describe(
-            peer,
-            "took over the pull request from",
-            "following the open pull request again",
-        )
+        if peer == self.from {
+            // The assignment and activity log keep the earlier try's failure.
+            "following the open pull request again".to_owned()
+        } else {
+            self.describe("took over the pull request from", Some(&self.from))
+        }
     }
 
     pub(crate) fn assignment_note(&self, peer: &str) -> String {
-        self.describe(
-            peer,
-            "asked to follow the pull request from",
-            "asked to follow the open pull request again",
-        )
+        if peer == self.from {
+            self.describe("asked to follow the open pull request again", None)
+        } else {
+            self.describe("asked to follow the pull request from", Some(&self.from))
+        }
     }
 
-    fn describe(&self, peer: &str, moved: &str, same: &str) -> String {
+    fn describe(&self, action: &str, from: Option<&str>) -> String {
         let why = crate::redact::redact(&crate::runs::one_line(&self.why)).0;
         let why = crate::plan::cut_text(&why.replace(['`', '@'], ""), 300);
-        if peer == self.from {
-            format!("{same}: {why}")
-        } else {
-            let from = if crate::profile::name_ok(&self.from) {
-                &self.from
-            } else {
-                "its previous peer"
-            };
-            format!("{moved} {from}: {why}")
+        match from {
+            Some(from) if crate::profile::name_ok(from) => format!("{action} {from}: {why}"),
+            Some(_) => format!("{action} its previous peer: {why}"),
+            None => format!("{action}: {why}"),
         }
     }
 }
@@ -3369,6 +3365,14 @@ pub(crate) trait MergeHost: Send + Sync {
     /// Answers the declined review thread the boss's `answer` is for: upheld, it replies and
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
+
+    /// Post the owner's marked answer before resolving the thread, as for an upheld decline.
+    async fn resolve_with_reply(&self, thread: &str, body: &str) -> Result<()> {
+        let github = self
+            .github()
+            .context("no GitHub account for review replies")?;
+        reviews::resolve_with_reply(&crate::tracker::GhApi::new(github.clone()), thread, body).await
+    }
 
     /// The review threads of pull request `id` of repository `slug` someone commented on after
     /// a reply of a round resolved them, which the boss reads right before it merges (#3363):

@@ -345,6 +345,7 @@ const planGraph = (() => {
           : t.squad || t.target?.startsWith("#") ? "squad" : "model";
       const card = t.card ?? {};
       const progress = t.progress ?? {};
+      const activity = ["running", "waiting"].includes(t.status) ? progress.needs?.cause || progress.text || null : null;
       return {
         id: t.step,
         kind,
@@ -362,7 +363,7 @@ const planGraph = (() => {
         todo: t.prompt ?? t.title ?? "",
         title: firstSentence(t.prompt ?? t.title),
         status,
-        activity: ["running", "waiting"].includes(t.status) ? progress.text || null : null,
+        activity,
         task: t.id,
         issue: t.issue ?? null,
         pull: t.pull ?? null,
@@ -379,7 +380,8 @@ const planGraph = (() => {
         failure: t.status === "failed" ? card.failure || clip(firstLine(t.reason ?? t.output), 200) || null : null,
         wait: waitOf(t, status, statuses),
         waited: card.waits ?? [],
-        placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),
+        placed: t.pull_request && (progress.needs || progress.head || t.finished_ms)
+          ? null : placedOf(card.placed, activity, t.note),
         restart: restartOf(t),
         // What its pull request left to CI as it opened (#3833); once it ends, its checks say so.
         openingWarning: ["running", "waiting"].includes(t.status) ? progress.opening_warning || null : null,

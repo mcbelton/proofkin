@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::github::GithubCredentials;
 use crate::llm::policy::WriteRefusal;
-use crate::protocol::{DeclinedReview, HeldReview};
+use crate::protocol::{DeclinedReview, HeldReview, NeededThread, Progress, PullAction};
 use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
 
@@ -30,10 +30,11 @@ const RESOLVED_MARKER: &str = "<!-- proofkin-review-resolved -->";
 /// How the reply on a thread Proofkin opened again begins (#3974), before [`REOPENED_WHY`].
 const REOPENED: &str = "Proofkin reopened this: ";
 /// Why Proofkin opened a thread again that its rounds' own account resolved, and what a person
-/// does to close it (#3974): on the thread, and on the step's card.
-pub(crate) const REOPENED_WHY: &str = "it was resolved with the account its rounds post with, so \
-    it can't tell your resolution from a round's. To close it as handled, use Address review \
-    comments on the step's card";
+/// does to close it (#3974), in the reply on the thread.
+const REOPENED_WHY: &str = "it was resolved with the account its rounds post with, so \
+    it can't tell your resolution from a round's. To close it as handled, use Mark handled \
+    on the step's card";
+const HANDLED: &str = "Handled by ";
 /// How the boss's reply to a decline it upholds begins (see [`decline_reply`]).
 const BOSS_AGREES: &str = "The boss agrees";
 /// How the boss's reply to a decline it wants redone begins (see [`decline_reply`]).
@@ -56,6 +57,10 @@ pub struct ReviewThreads {
     /// Open threads no round acts on, for a person: some of their comments are from
     /// collaborators the rounds don't act on (see [`ReviewThreads::hold_others`]).
     pub(crate) held: Vec<HeldReview>,
+    /// Keep their identity for the card, never among the threads a round can take.
+    outside_rounds: Vec<ReviewThread>,
+    /// These only block a merge when the base requires every conversation resolved.
+    ignored_open: Vec<NeededThread>,
     rounds: Vec<ReviewRound>,
     /// The signed records of its rounds' grants, as its comments have them ([`grants_marker`]).
     grants: Vec<String>,
@@ -74,6 +79,18 @@ pub struct ReviewThreads {
 }
 
 impl ReviewThreads {
+    /// A peer's thread IDs alone aren't authority to post as the owner. Check them
+    /// against the open threads the boss itself read on this pull request.
+    pub(super) fn open_ids(&self) -> HashSet<&str> {
+        self.candidates
+            .iter()
+            .chain(&self.replied)
+            .chain(&self.outside_rounds)
+            .map(|t| t.id.as_str())
+            .chain(self.ignored_open.iter().map(|t| t.id.as_str()))
+            .collect()
+    }
+
     /// The files the owner granted earlier rounds on `pull`, as one of `workers` recorded them
     /// in the comments read here ([`grants_marker`]).
     pub(crate) fn grants(&self, pull: &str, workers: &[EndpointId]) -> Vec<String> {
@@ -109,19 +126,159 @@ impl ReviewThreads {
         };
         let mut held = Vec::new();
         for threads in [&mut self.candidates, &mut self.replied] {
-            threads.retain(|thread| {
+            self.outside_rounds.extend(threads.extract_if(.., |thread| {
                 let authors = others(thread);
                 if authors.is_empty() {
-                    return true;
+                    return false;
                 }
                 held.push(HeldReview {
                     location: thread.location(),
                     authors,
                 });
-                false
-            });
+                true
+            }));
         }
         self.held = held;
+    }
+
+    /// Only the current poll can say which threads still block the step. In particular,
+    /// neither an earlier round's report nor the text of a comment can authorize a grant.
+    pub(crate) fn describe_wait(
+        &self,
+        progress: &mut Progress,
+        rounds: &MaintenanceRounds,
+        comments_off: bool,
+        require_all: bool,
+        can_grant: bool,
+    ) {
+        let Some(needs) = &mut progress.needs else {
+            return;
+        };
+        let declines: HashMap<_, _> = progress
+            .declined_reviews
+            .iter()
+            .map(|d| (&d.thread_id, d))
+            .collect();
+        let exhausted = !comments_off
+            && rounds.reviews_exhausted()
+            && self.candidates.iter().any(|thread| !rounds.tried(thread));
+        let mut shared = false;
+        let mut disputed = false;
+        let mut actions = Vec::new();
+        let mut files = HashSet::new();
+        for (threads, outside) in [
+            (&self.candidates, false),
+            (&self.replied, false),
+            (&self.outside_rounds, true),
+        ] {
+            for thread in threads {
+                let reopened = thread.reopened();
+                let decline = declines.get(&thread.id);
+                let policy;
+                let why = if let Some(refusal) = decline.and_then(|d| d.refusal.as_ref()) {
+                    if can_grant
+                        && crate::signoff::grantable(refusal)
+                        && files.insert(&refusal.file)
+                    {
+                        actions.push(PullAction::GrantFile {
+                            file: refusal.file.clone(),
+                            what: "Let the next review round change this file once.".into(),
+                        });
+                    }
+                    policy = crate::signoff::policy_reason(refusal);
+                    policy.as_str()
+                } else if let Some(new) = &reopened {
+                    shared |= new.own_account;
+                    disputed |= !new.boss_redo && !new.own_account;
+                    if new.boss_redo {
+                        "The boss asked for this decline to be redone."
+                    } else if new.own_account {
+                        "Proofkin reopened this thread after a resolution with its rounds' account."
+                    } else {
+                        "A comment came after the round's reply."
+                    }
+                } else if comments_off {
+                    "Review rounds are off for this step."
+                } else if outside {
+                    "A round can't act on this collaborator's comments."
+                } else if decline.is_some() {
+                    "A round declined this change and left the thread open."
+                } else if rounds.tried(thread) {
+                    "A round already tried this thread and it is still open."
+                } else if exhausted {
+                    "The automatic review rounds are used up."
+                } else if !progress.address_reviews {
+                    "This member has no model to address review comments."
+                } else {
+                    "The thread is still open after a round's reply."
+                };
+                let url = reopened
+                    .and_then(|new| new.url)
+                    .or_else(|| thread.comments.first()?.url.clone());
+                needs.threads.push(NeededThread {
+                    id: thread.id.clone(),
+                    path: thread.path.clone(),
+                    line: thread.line,
+                    url: url.filter(|url| url.starts_with("https://")),
+                    why: why.into(),
+                });
+            }
+        }
+        if require_all {
+            needs.threads.extend_from_slice(&self.ignored_open);
+        }
+        let count = needs.threads.len();
+        if count == 0 {
+            return;
+        }
+        let reason = if exhausted && count > 1 {
+            "their rounds are used up"
+        } else if exhausted {
+            "its rounds are used up"
+        } else if declines.values().any(|d| d.refusal.is_some()) {
+            "the workspace policy blocked an edit"
+        } else if comments_off {
+            "review rounds are off"
+        } else if !declines.is_empty() {
+            "a round declined a change"
+        } else if !progress.address_reviews {
+            "a round can't address these comments"
+        } else {
+            "automatic review has stopped"
+        };
+        needs.cause = match count {
+            1 => format!("1 review thread needs you: {reason}"),
+            n => format!("{n} review threads need you: {reason}"),
+        };
+        let unclear = match (shared, disputed) {
+            (true, true) => Some("who resolved a thread or whether a later comment agrees"),
+            (true, false) => {
+                Some("whether you or a round resolved the thread with the same account")
+            }
+            (false, true) => {
+                Some("whether a later comment agrees with or disputes a round's reply")
+            }
+            _ => None,
+        };
+        needs.unclear = unclear.map(|why| {
+            format!("Proofkin can't tell {why}; use Mark handled if no more work is needed.")
+        });
+        actions.insert(
+            0,
+            PullAction::MarkHandled {
+                what: "Reply as the owner and resolve one or all listed threads.".into(),
+            },
+        );
+        if progress.address_reviews {
+            actions.insert(
+                1,
+                PullAction::AddressComments {
+                    what: "Run one more review round on every eligible open thread.".into(),
+                },
+            );
+        }
+        actions.append(&mut needs.actions);
+        needs.actions = actions;
     }
 }
 
@@ -423,11 +580,15 @@ struct Resolution<'a> {
 }
 
 /// The account the step's rounds post with, as the latest of their replies in `comments`
-/// shows: the boss's own reply that it upholds a decline isn't one (#3974).
+/// shows: the boss's own replies upholding declines or marking threads handled aren't rounds.
 fn round_account(comments: &[ReviewComment], writes: impl Fn(&str) -> bool) -> Option<&str> {
     comments
         .iter()
-        .rfind(|comment| comment.own_reply(&writes) && !comment.boss_uphold())
+        .rfind(|comment| {
+            comment.own_reply(&writes)
+                && !comment.boss_uphold()
+                && !comment.body.starts_with(HANDLED)
+        })
         .and_then(|comment| comment.author.as_ref())
         .map(|author| author.login.as_str())
 }
@@ -951,25 +1112,33 @@ pub(super) async fn read_threads(
                     declined,
                 }
             };
-            let Some(first) = thread
+            let first = thread
                 .comments
                 .nodes
                 .first()
-                .and_then(|c| c.author.as_ref())
-            else {
-                reviews
-                    .open
-                    .push(conversation(&thread.comments.nodes, false));
-                reviews.ignored += 1;
-                continue;
+                .and_then(|c| c.author.as_ref());
+            let first = match first {
+                Some(first) if first.counts(slug, creds, &mut checked).await? => first,
+                _ => {
+                    reviews
+                        .open
+                        .push(conversation(&thread.comments.nodes, false));
+                    reviews.ignored_open.push(NeededThread {
+                        id: thread.id,
+                        path: thread.path,
+                        line: thread.line,
+                        url: thread
+                            .comments
+                            .nodes
+                            .first()
+                            .and_then(|c| c.url.clone())
+                            .filter(|url| url.starts_with("https://")),
+                        why: "The base branch requires every conversation resolved.".into(),
+                    });
+                    reviews.ignored += 1;
+                    continue;
+                }
             };
-            if !first.counts(slug, creds, &mut checked).await? {
-                reviews
-                    .open
-                    .push(conversation(&thread.comments.nodes, false));
-                reviews.ignored += 1;
-                continue;
-            }
             reviews.unresolved += 1;
             let copilot = first.copilot();
             let person = first.kind == "User";
@@ -987,26 +1156,30 @@ pub(super) async fn read_threads(
             reviews.open.push(conversation(&comments, declined));
             let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
             let writes = |login: &str| writers.contains(&login.to_ascii_lowercase());
-            if let Some(last) = latest(&comments, writes)
-                && let Some(author) = &last.author
-                && author.counts(slug, creds, &mut checked).await?
-            {
-                let replied = last.marked_reply();
-                let thread = ReviewThread {
-                    id: thread.id,
-                    path: thread.path,
-                    line: thread.line,
-                    is_outdated: thread.is_outdated,
-                    copilot,
-                    latest_from_worker: author.login.eq_ignore_ascii_case(&creds.user),
-                    mark_writers: Some(writers),
-                    comments,
-                };
-                if replied {
-                    reviews.replied.push(thread);
-                } else {
-                    reviews.candidates.push(thread);
-                }
+            let last = latest(&comments, writes).expect("a counted thread has a comment");
+            let author = last.author.as_ref();
+            let counts = match author {
+                Some(author) => author.counts(slug, creds, &mut checked).await?,
+                None => false,
+            };
+            let replied = last.marked_reply();
+            let thread = ReviewThread {
+                id: thread.id,
+                path: thread.path,
+                line: thread.line,
+                is_outdated: thread.is_outdated,
+                copilot,
+                latest_from_worker: author
+                    .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user)),
+                mark_writers: Some(writers),
+                comments,
+            };
+            if !counts {
+                reviews.outside_rounds.push(thread);
+            } else if replied {
+                reviews.replied.push(thread);
+            } else {
+                reviews.candidates.push(thread);
             }
         }
         cursor = threads.page_info.next(cursor.as_deref())?;
@@ -1122,7 +1295,7 @@ impl ReviewThreads {
                 author,
                 declined,
             });
-            let comments: Vec<ReviewComment> = thread
+            let mut comments: Vec<ReviewComment> = thread
                 .comments
                 .into_iter()
                 .map(|comment| ReviewComment {
@@ -1137,6 +1310,7 @@ impl ReviewThreads {
                     url: None,
                 })
                 .collect();
+            comments[0].url = thread.url;
             let last = comments.last().expect("a thread with comments");
             let replied = last.marked_reply();
             let latest_from_worker = last
@@ -1192,14 +1366,25 @@ pub(crate) fn decline_reply(answer: &DeclineAnswer) -> String {
     crate::redact::redact(&said).0
 }
 
+pub(super) fn handled_reply(owner: &str, note: Option<&str>) -> String {
+    let mut body = format!("{HANDLED}{owner}");
+    if let Some(note) = note {
+        body.push_str(": ");
+        body.push_str(note);
+    }
+    crate::outbound::filtered(&body)
+}
+
+pub(super) async fn resolve_with_reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
+    reply(api, thread, &resolving_body(body)).await?;
+    resolve(api, thread).await
+}
+
 pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
     let thread = &answer.thread_id;
     let body = decline_reply(answer);
     match answer.decision {
-        DeclineDecision::Uphold => {
-            reply(api, thread, &resolving_body(&body)).await?;
-            resolve(api, thread).await
-        }
+        DeclineDecision::Uphold => resolve_with_reply(api, thread, &body).await,
         DeclineDecision::Redo => post_reply(api, thread, &body).await,
     }
 }

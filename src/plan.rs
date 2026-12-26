@@ -131,9 +131,9 @@ pub(crate) use checking::{
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{
-    HoldTold, MoveAfter, MoveAsk, Moves, OwnerMergeApproval, Pause, Paused, RunCancellation,
-    RunHolds, RunMoves, RunPauses, StepMoved, StepStopped, control_reason, freeze_merges,
-    move_refusal, parse_move_target,
+    HandledReviews, HoldTold, MoveAfter, MoveAsk, Moves, OwnerMergeApproval, Pause, Paused,
+    RunCancellation, RunHolds, RunMoves, RunPauses, StepMoved, StepStopped, control_reason,
+    freeze_merges, move_refusal, parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;

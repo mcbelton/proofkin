@@ -28,8 +28,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card, pause_wait,
-    queued_folder, still_branch_here, waits_for_member,
+    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card,
+    pause_wait, queued_folder, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -3298,6 +3298,14 @@ pub(crate) async fn run_plan_reporting(
                 .flatten()
                 .collect();
                 let text = (!parts.is_empty()).then(|| parts.join("; "));
+                if step.pr
+                    && let Some(placement) = &text
+                {
+                    use crate::step_activity::{EventKind, RoundLog};
+                    let mut log = RoundLog::new(Some("placement".into()), None);
+                    log.push(EventKind::Placement, None, placement);
+                    ctx.ledger.activity().saw(&step.id, Some(&peer_name), log);
+                }
                 match note {
                     Some(note) => notes.insert(step.id.clone(), note),
                     None => notes.remove(&step.id),
@@ -4602,7 +4610,13 @@ pub(crate) async fn run_plan_reporting(
                                 *note = still_branch_here(Some(note), adopted);
                             }
                         }
-                        add_note(&mut progress.text, note);
+                        // Once it follows the pull request, the reason it was sent here is
+                        // history. Where its branch lives is still relevant (#3938).
+                        if progress.head.is_none() && progress.waiting.is_none() {
+                            add_note(&mut progress.text, note);
+                        } else if note.starts_with(BRANCH_HERE) {
+                            add_note(&mut progress.text, BRANCH_HERE);
+                        }
                     }
                     merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);

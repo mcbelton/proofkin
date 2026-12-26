@@ -1877,6 +1877,9 @@ pub struct Progress {
     /// its owner may ask it to address them all now, the declined ones included (#1388).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub address_reviews: bool,
+    /// The current reason a pull request step needs a person, apart from its progress history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Box<PullNeeds>>,
     /// For a pull request step: what its requester's owner should hear in the feed, as well
     /// as on its card (#1367). Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2085,6 +2088,53 @@ pub struct UsualTime {
     /// change: the whole check again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullNeeds {
+    pub cause: String,
+    pub threads: Vec<NeededThread>,
+    pub actions: Vec<PullAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclear: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeededThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub url: Option<String>,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PullAction {
+    MarkHandled { what: String },
+    AddressComments { what: String },
+    GrantFile { file: String, what: String },
+    Move { what: String },
+    Cancel { what: String },
+}
+
+impl PullNeeds {
+    pub(crate) fn person(cause: &str) -> Box<Self> {
+        Box::new(Self {
+            cause: crate::runs::one_line(cause),
+            threads: Vec::new(),
+            actions: vec![
+                PullAction::Move {
+                    what: "Move this step to another member to follow the same pull request."
+                        .into(),
+                },
+                PullAction::Cancel {
+                    what: "Stop the plan and leave the pull request open.".into(),
+                },
+            ],
+            unclear: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::Opened;
@@ -408,6 +409,108 @@ pub(crate) fn request_reviews_with(
     let _lock = FileLock::acquire(&path)?;
     crate::store::write_atomic(&path, &bytes)?;
     Ok(receipt.pull)
+}
+
+pub(crate) struct ReviewWait {
+    pub head: String,
+    pub threads: Arc<[String]>,
+    pub decisions: Arc<tokio::sync::Mutex<crate::plan::RunPauses>>,
+}
+
+/// Mark handled (#3976) is the boss's reply, not a request to run another round.
+/// The live receipt binds the worker's progress to the delegated folder and branch.
+pub(crate) async fn mark_handled(
+    profile: &Profile,
+    agent: &crate::agent::Agent,
+    pr: &str,
+    requested: Vec<String>,
+    note: Option<String>,
+    owner: &str,
+) -> Result<usize> {
+    let (live, receipt) = latest(profile, pr)?;
+    ensure!(live && !receipt.merge_only, "no live review step for {pr}");
+    let pull = &receipt.pull;
+    let work = receipt.work.context("no worker for this pull request")?;
+    let repo = work.repo.context("no linked repository for this step")?;
+    ensure!(
+        pull.in_repo(&repo.host, &repo.slug),
+        "the pull request isn't in the folder's linked repository"
+    );
+    let current = || agent.review_wait(receipt.task, pull);
+    let wait = current().context("this step has no review threads waiting for you")?;
+    let pauses = wait
+        .decisions
+        .try_lock()
+        .context("already marking review threads handled for this step")?;
+    let mut wanted: BTreeSet<_> = if requested.is_empty() {
+        wait.threads.iter().cloned().collect()
+    } else {
+        requested.into_iter().collect()
+    };
+    let threads: Vec<_> = wait
+        .threads
+        .iter()
+        .filter(|id| wanted.remove(*id))
+        .cloned()
+        .collect();
+    ensure!(
+        wanted.is_empty() && !threads.is_empty(),
+        "only the review threads listed by this step can be marked handled"
+    );
+    let slug = &repo.slug;
+    let creds = super::merge_host(profile, &repo.host, slug).await?;
+    let revision = || creds.review_pull(slug, pull.number, &work.branch);
+    let initial = revision().await?;
+    ensure!(initial.head == wait.head, "the pull request's head changed");
+    creds.may_resolve(slug).await?;
+    let snapshot = creds.decline_threads(slug, &initial).await?;
+    let open = snapshot.open_ids();
+    ensure!(
+        threads.iter().all(|id| open.contains(id.as_str())),
+        "a listed thread is no longer open on this pull request; check the step again"
+    );
+    ensure!(
+        initial.same_revision(&revision().await?),
+        "the pull request changed while checking its threads"
+    );
+    let note = note
+        .map(|note| crate::redact::redact(note.trim()).0)
+        .filter(|note| !note.is_empty());
+    let body = super::reviews::handled_reply(owner, note.as_deref());
+    for (index, thread) in threads.iter().enumerate() {
+        let fresh = profile.reload()?;
+        creds.confirm_account(&fresh, slug)?;
+        ensure!(
+            fresh.github_com_user() == profile.github_com_user(),
+            "the plan owner's account changed"
+        );
+        ensure!(
+            current().is_some_and(|now| {
+                Arc::ptr_eq(&now.decisions, &wait.decisions)
+                    && now.head == wait.head
+                    && now.threads.contains(thread)
+            }),
+            "the review wait changed after marking {index} threads handled; check the step again"
+        );
+        if index == 0 {
+            // Save the decision before the host can resolve the last thread and end the run.
+            pauses.record_handled(crate::plan::HandledReviews {
+                step: receipt.step.clone(),
+                pull: pull.url.clone(),
+                head: wait.head.clone(),
+                by: owner.to_owned(),
+                threads: threads.clone(),
+                note: note.clone(),
+            });
+        }
+        creds
+            .resolve_with_reply(thread, &body)
+            .await
+            .with_context(|| {
+                format!("couldn't mark thread {thread} handled after {index} completed")
+            })?;
+    }
+    Ok(threads.len())
 }
 
 /// Whether a pull request step of this boss's plans opened or followed the pull request at

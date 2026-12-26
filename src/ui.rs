@@ -2971,6 +2971,7 @@ async fn start_inner(
             "/api/pr/address-reviews",
             post(address_pull_request_reviews),
         )
+        .route("/api/pr/mark-handled", post(plan_runs::mark_handled))
         .route("/api/pr/hold", post(hold_pull_request))
         .route("/api/pr/release", post(release_pull_request))
         .route("/api/pr/merge", post(merge_pull_request))

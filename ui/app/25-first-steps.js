@@ -134,7 +134,7 @@ function taskWait(t) {
     case "retry": return { kind: "external", text: "Waiting to retry" };
     case "peer": return { kind: "external", text: "Waiting for its peer" };
     case "folder": return { kind: "external", text: "Waiting for a folder" };
-    case "person": return { kind: "person", text: "Waiting for a person" };
+    case "person": return { kind: "person", text: t.progress.needs ? "Waiting for you" : "Waiting for a person" };
     case "signoff": return { kind: "person", text: "Waiting for a sign-off" };
     default: return !waiting && phase === "queued" ? { kind: "external", text: "Queued for a slot" } : null;
   }
@@ -480,6 +480,8 @@ function stepRetryChoice(task, progress, runs) {
     }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
+    // A review wait lists its own actions, including Address review comments.
+    if (progress?.needs?.threads?.length) return null;
     // For reviews and CI the agent sets retry only after both budgets are spent.
     // Counts alone can't say whether this head has a retry left, or a cancelled job needs one.
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
@@ -704,24 +706,131 @@ async function cancelQueuedRetry(t, choice) {
  * threads doesn't go on by itself (#1388): it waits for a person, its rounds stopped, or the
  * boss's judgment of a decline failed. A round then judges every open thread its rounds act
  * on, the declined ones included. */
-function addressReviewsChoice(task, progress) {
+function addressReviewsChoice(task, progress, action = null) {
   if (task.plan == null || task.status !== "running" || !task.pull_request) return null;
   const pr = progress?.pull?.url ?? task.pull?.url;
-  if (!pr || progress?.address_reviews !== true) return null;
-  return { kind: "reviews", url: "/api/pr/address-reviews", body: { pr } };
+  if (!pr || (!action && progress?.address_reviews !== true)) return null;
+  const body = { pr };
+  if (action?.action === "grant_file") {
+    if (!action.file) return null;
+    body.allow = [action.file];
+  }
+  return { kind: "reviews", url: "/api/pr/address-reviews", body };
+}
+
+function reviewThreadLocation(thread) {
+  if (!thread.path) return thread.id;
+  return thread.line == null ? thread.path : `${thread.path}:${thread.line}`;
+}
+
+/** Keep the selection bound to the threads shown when the dialog opened, even if another
+ * thread arrives while the owner writes a note. The step's live updates clear Needs you. */
+function openMarkHandled(t, pr, threads, opener) {
+  const dialog = prepareDialog("#mark-handled-dialog");
+  const form = $("#mark-handled-form");
+  const select = $("#mark-handled-threads");
+  const note = $("#mark-handled-note");
+  const button = $("#mark-handled-submit");
+  const error = $("#mark-handled-error");
+  $("#mark-handled-h").textContent = `Mark review threads handled for step ${t.step} of plan ${t.plan}?`;
+  const options = threads.map((thread, i) =>
+    el("option", { value: thread.id, text: `${i + 1}. ${reviewThreadLocation(thread)}` }));
+  if (threads.length > 1) options.unshift(el("option", { value: "", text: `All ${threads.length} listed threads` }));
+  select.replaceChildren(...options);
+  select.value = threads.length > 1 ? "" : threads[0].id;
+  note.value = "";
+  error.textContent = "";
+  let closed = false;
+  let previous;
+  const submit = async (event) => {
+    event.preventDefault();
+    if (buttonBusy(button)) return;
+    error.textContent = "";
+    const ids = select.value ? [select.value] : threads.map((thread) => thread.id);
+    const body = JSON.stringify({ pr, threads: ids, note: note.value.trim() });
+    if (previous !== body) button.removeAttribute("data-idempotency-key");
+    previous = body;
+    try {
+      await busyButton(button, "Marking handled…", async (key) => {
+        const result = await api("/api/pr/mark-handled", {
+          method: "POST", headers: { "Idempotency-Key": key }, body,
+        });
+        if (result?.message) toast(result.message);
+        if (!closed) dialog.close();
+      });
+    } catch (err) {
+      if (closed) toast(err.message, "error");
+      else error.textContent = err.message;
+    }
+  };
+  form.addEventListener("submit", submit);
+  dialog.addEventListener("close", () => {
+    closed = true;
+    form.removeEventListener("submit", submit);
+    (opener.isConnected ? opener : document.getElementById(`task-${t.id}`))?.focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#mark-handled-cancel").focus();
+}
+
+/** The step names the actions that apply. Never infer a grant from a thread's path. */
+function reviewNeedsNode(t, needs) {
+  const threads = needs.threads ?? [];
+  const pr = t.progress?.pull?.url ?? t.pull?.url;
+  const node = el("div", { class: "review-needs" },
+    el("p", { class: "task-progress", text: needs.cause }));
+  if (threads.length) {
+    node.append(el("ol", { class: "review-threads", "aria-label": "Review threads" }, ...threads.map((thread) => {
+      const location = reviewThreadLocation(thread);
+      const link = /^https?:\/\//i.test(thread.url)
+        ? externalLink(thread.url, location, `${location} on ${linkHost(thread.url)}`) : location;
+      return el("li", {}, link, `: ${thread.why}`);
+    })));
+  }
+  if (t.plan == null || t.for_peer || t.finished_ms) return node;
+  for (const action of needs.actions ?? []) {
+    let row;
+    if (action.action === "address_comments" || action.action === "grant_file") {
+      row = stepRetryNode(t, addressReviewsChoice(t, t.progress, action));
+      if (!row) continue;
+    } else {
+      let button;
+      if (action.action === "mark_handled" && pr && threads.length) {
+        button = el("button", {
+          type: "button", class: "btn small", onclick: (e) => openMarkHandled(t, pr, threads, e.currentTarget),
+        }, "Mark handled…");
+      } else if (action.action === "move" && stepMovable(t)) {
+        button = moveStepButton(t);
+      } else if (action.action === "cancel") {
+        button = el("button", {
+          type: "button", class: "btn small", onclick: (e) => cancelTask(t, e.currentTarget),
+        }, icon(ICONS.stop), "Cancel plan");
+      } else continue;
+      row = el("div", { class: "task-actions" }, button);
+    }
+    row.append(el("span", { class: "task-meta", text: action.what }));
+    if (action.action === "mark_handled" && needs.unclear) {
+      row.append(el("span", { class: "task-meta", text: needs.unclear }));
+    }
+    node.append(row);
+  }
+  return node;
 }
 
 const stepRetryRequests = new Set();
 const stepRetryErrors = new Map();
 
 function stepRetryKey(t, choice) {
+  if (choice.kind === "reviews" && choice.body.allow) return `grant:${t.id}:${choice.body.allow[0]}`;
   return choice.kind === "resume" ? `run:${t.run}` : choice.kind === "reviews" ? `reviews:${t.id}` : `step:${t.id}`;
 }
 
 /** Where a step action's refusal is kept: Address review comments shows its own, beside
  * the card's other action. */
 function stepRetryErrorKey(t, choice) {
-  return choice.kind === "reviews" ? `reviews:${t.id}` : t.id;
+  if (choice.kind !== "reviews") return t.id;
+  const key = stepRetryKey(t, choice);
+  return t.progress?.head ? `${key}:${t.progress.head}` : key;
 }
 
 function stepRetryNode(t, choice) {
@@ -745,15 +854,18 @@ function stepRetryNode(t, choice) {
   const merge = choice.kind === "merge";
   const ci = choice.kind === "ci";
   const reviews = choice.kind === "reviews";
+  const grant = reviews && choice.body.allow?.[0];
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
   // Which of a failed review's two buttons asked (see stepRetryChoice's findings).
   const fixing = busy && stepRetryRequests.has(`fix:${stepRetryKey(t, choice)}`);
   const label = merge ? (busy ? "Merging…" : "Try the merge again")
     : ci ? (busy ? "Asking…" : "Run CI again")
+    : grant ? (busy ? "Asking…" : `Let a round change ${grant}`)
     : reviews ? (busy ? "Asking…" : "Address review comments")
     : round ? (busy ? "Asking…" : "Try another round") : (busy && !fixing ? "Resuming…" : "Try again");
   const title = merge ? "Ask the boss to check the pull request and merge it again"
     : ci ? "Push an empty commit with the head's tree so GitHub starts the pull request's CI again"
+    : grant ? `Allow the next review round to change ${grant} once`
     : reviews ? "Run a review round on every open review thread, the declined ones included: it fixes each comment that holds, resolves those a commit on the branch already fixed, and answers the others with its reasons"
     : round ? "Ask this pull request step to try another round"
     : choice.findings ? "Resume the run and run the same review again: it changes nothing, so its checks fail again while the work is as it is"
@@ -1154,10 +1266,14 @@ function activityLineNode(line) {
 function stepLogNode(t) {
   const latest = t.card?.activity?.latest;
   if (!latest?.length) return null;
+  // The full log keeps placement and failed pushes even after the step has moved on.
+  const shown = pullPastPlacement(t)
+    ? latest.filter((line) => line.kind !== "placement" && !(line.kind === "push" && line.ok === false))
+    : latest;
   const name = activityTaskName(t);
   return el("div", { class: "step-log" },
-    el("ol", { class: "step-log-latest", "aria-label": `Latest activity of ${name}` },
-      ...latest.map((line) => activityLineNode(activityCheckResult(line, t.card.left_to_ci)))),
+    shown.length ? el("ol", { class: "step-log-latest", "aria-label": `Latest activity of ${name}` },
+      ...shown.map((line) => activityLineNode(activityCheckResult(line, t.card.left_to_ci)))) : null,
     el("button", {
       type: "button", class: "btn small", "data-activity": t.id,
       title: "Every event it logged, by round and attempt",
@@ -1355,12 +1471,16 @@ function stepModelSkips(t, shown, nowMs = Date.now()) {
   return [`waiting: ${name}'s ${why(w)}; it goes to ${name} again at ${stamp(w.skipped_until_ms)}, or move it (Move to…)`];
 }
 
+function pullPastPlacement(t) {
+  return Boolean(t.pull_request && (t.progress?.needs || t.progress?.head || t.finished_ms));
+}
+
 /** What step task `t`'s card says of why the boss sent it where it runs or ran (`card.placed`,
  * #1943), but for what its card says already: its progress (while that shows) or its note,
  * including a move they say in other words (#2783). Null when that leaves nothing. */
 function stepPlacedText(t) {
   const placed = t.card?.placed;
-  if (!placed) return null;
+  if (!placed || pullPastPlacement(t)) return null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
   const moves = shown.map((text) => stepMoveFolded(text).move).filter(Boolean);
@@ -1528,6 +1648,7 @@ function taskDetailsNode(t, title) {
 function taskNode(t, planGoing = false) {
   const summary = t.prompt == null && t.title != null;
   if (!summary) openTaskDetails().delete(t.id);
+  const needs = t.status === "running" && t.pull_request && t.progress?.needs;
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, runsKnown());
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
@@ -1602,10 +1723,13 @@ function taskNode(t, planGoing = false) {
       }, `Sign-off ${signoff.signoff}`) : null));
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
-  if ((t.status === "running" || paused) && t.progress?.text) {
-    const line = stepStatusLine(t.progress.text, stepRunsOn(t));
-    const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
+  if ((t.status === "running" || paused) && (needs || t.progress?.text)) {
+    if (needs) node.append(reviewNeedsNode(t, needs));
+    else {
+      const line = stepStatusLine(t.progress.text, stepRunsOn(t));
+      const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
+      node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
+    }
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as
     // its timeout (#1943), nor the time its checks run after its model (#2004).
@@ -1696,12 +1820,12 @@ function taskNode(t, planGoing = false) {
     node.append(...t.progress.peer_approvals.map(peerApprovalNode));
   }
   // Review threads with comments from collaborators its rounds don't act on (#1213).
-  if (t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
+  if (!needs && t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
     node.append(heldReviewsNode(t.progress.held_reviews));
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
-  const addressNode = stepRetryNode(t, addressReviewsChoice(t, t.progress));
+  const addressNode = needs ? null : stepRetryNode(t, addressReviewsChoice(t, t.progress));
   if (addressNode) node.append(addressNode);
   if (paused && t.plan && !t.for_peer) {
     node.append(el("button", {
@@ -1718,7 +1842,7 @@ function taskNode(t, planGoing = false) {
       ? "It makes no review, conflict or CI round and doesn't merge until you resume it."
       : "It doesn't start until you resume it; the steps after it wait."));
   }
-  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms ? null
+  const pauseOffer = !t.plan || t.for_peer || !planGoing || t.finished_ms || (needs && !stepPause) ? null
     : stepPause ? { pause: false, label: "Resume step", busy: "Resuming…", title: pullRounds ? "Go on with its rounds" : "Start it again, alone, once the steps before it are done" }
     : pullRounds && pullRoundRunning(t) ? { pause: true, label: "Pause step", busy: "Pausing…", title: "Stop the round in progress; no other round and no merge until you resume it", round: t.progress.text }
     : pullRounds ? { pause: true, label: "Pause step", busy: "Pausing…", title: "No review, conflict or CI round and no merge until you resume it" }
@@ -1756,19 +1880,20 @@ function taskNode(t, planGoing = false) {
       el("span", { class: "badge paused", text: "All merges held" }),
       ` By ${allHeld.by} since ${stamp(allHeld.at_ms)}: the boss merges no pull request until they are released.`));
   }
-  const holdOffer = !mergeGoing || mergeHeld ? null
+  const holdOffer = !mergeGoing || mergeHeld || needs ? null
     : { pause: true, label: "Hold merge", busy: "Holding…", title: "The step keeps it ready, but the boss doesn't merge it until you release the hold", merge: true };
   // A step moves to another peer or squad (#1050); a running one stops on its peer first, and
   // a pull request step takes its pull request over there (#1309).
-  const moveOffer = planGoing && typeof stepMovable === "function" && stepMovable(t);
+  const moveOffer = !needs && planGoing && typeof stepMovable === "function" && stepMovable(t);
   if (pauseOffer || holdOffer || moveOffer) {
     node.append(el("div", { class: "task-actions" },
       pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
       holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
       moveOffer ? moveStepButton(t) : null));
   }
-  // A step that checks another step's work, run on the peer that made it: no other member could run it.
-  if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
+  // A check left to CI at opening still matters after the placement note has expired.
+  const note = t.status === "running" && pullPastPlacement(t) ? t.progress?.opening_warning : t.note;
+  if (note) node.append(el("p", { class: "task-meta warn-text", text: note }));
   // A team step: its lead's team, live, then as the team run ended.
   const team = t.status === "running" ? t.progress?.steps : t.redo ? null : t.team?.steps;
   if (team?.length) {
@@ -1981,7 +2106,7 @@ function planNode(planId, steps, plans = null) {
           .filter(Boolean).join(" · ");
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const pausedBy = stepPause ? `paused by ${stepPause.by}` : null;
-        const progress = s.status === "running" ? s.progress?.text : null;
+        const progress = s.status === "running" ? (s.progress?.needs?.cause ?? s.progress?.text) : null;
         const detail = [pausedBy, review, redo?.note, progress].filter(Boolean).join(" · ");
         // Its name starts with what it shows, its step, peer and review in words, then says
         // how it stands.

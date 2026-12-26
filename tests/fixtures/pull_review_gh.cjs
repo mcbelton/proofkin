@@ -1215,7 +1215,9 @@ switch (op) {
     if (boss && variables.body.startsWith("The boss disagrees: ")) {
       assert.ok(!variables.body.includes(replyMarker));
     } else {
-      if (boss) assert.ok(variables.body.startsWith("The boss agrees: "));
+      if (boss && variables.body.startsWith("Handled by ")) {
+        assert.ok(variables.body.endsWith(`<!-- proofkin-review-resolved -->\n\n${replyMarker}`));
+      } else if (boss) assert.ok(variables.body.startsWith("The boss agrees: "));
       assert.ok(variables.body.endsWith(replyMarker));
     }
     if (variables.body.startsWith("Fixed in")) {

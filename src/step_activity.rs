@@ -34,6 +34,8 @@ pub const FILE: &str = "activity.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    /// Why the boss sent a pull request step to this member.
+    Placement,
     /// A file the model edited.
     Edit,
     /// A command or test the model ran.
@@ -193,7 +195,13 @@ impl RoundLog {
         if count(EventKind::Commit).next().is_some() {
             parts.push("committed".to_owned());
         }
-        if count(EventKind::Push).next().is_some() {
+        if count(EventKind::Placement).next().is_some() {
+            parts.push("assigned".to_owned());
+        }
+        if count(EventKind::Push).any(|line| line.ok == Some(false)) {
+            parts.push("push failed".to_owned());
+        }
+        if count(EventKind::Push).any(|line| line.ok != Some(false)) {
             parts.push("pushed".to_owned());
         }
         let mut summary = if parts.is_empty() {

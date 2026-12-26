@@ -383,6 +383,13 @@ impl Delegation {
         self
     }
 
+    pub(crate) fn record_review_decisions(&self, pauses: &crate::plan::RunPauses) {
+        let mut pending = self.guard.inner.pending.lock().unwrap();
+        if let Some(task) = pending.get_mut(&self.guard.task_id) {
+            task.pull.decisions = Some(Arc::new(tokio::sync::Mutex::new(pauses.clone())));
+        }
+    }
+
     /// A pull request step its requester may stop to move (#1600): once `stop` fires, its peer
     /// is told to stop it, and [`Delegation::finish`] waits up to a minute for its answer,
     /// which hands on a review or CI-fix round in progress ([`Delivered::round`]).

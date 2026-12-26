@@ -79,6 +79,16 @@ const ship = (round, events = round.lines) => step({
   status: "running", title: "Ship it", pull_request: true, progress: { retry: true, waiting: "person" },
   card: { activity: { latest: events, rounds: [fix, round] } },
 });
+const previous = { round: "review", lines: [
+  line(5, "git push failed: rejected", { kind: "push", ok: false }),
+  line(6, "following again: rejected", { kind: "placement" }),
+] };
+const following = ship(previous);
+following.progress = { head: "new", waiting: "github", text: "Waiting for CI" };
+const followingCard = sandbox.taskNode(following);
+assert.doesNotMatch(followingCard.textContent, /rejected/);
+assert.ok(followingCard.querySelector("button[data-activity]"));
+assert.match(sandbox.activityRoundNode(previous, true).textContent, /git push failed: rejected/);
 const mismatch = ship(fix);
 const card = sandbox.taskNode(mismatch);
 assert.equal(card.querySelector(".activity-line").textContent,

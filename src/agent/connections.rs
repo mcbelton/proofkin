@@ -1392,24 +1392,19 @@ impl Inner {
         );
     }
 
-    /// Says task `task_id`'s pull request step, whose asks are `asks`, found its pull request at
-    /// `head` (#2803): each progress it reports from now on says so, and a new head goes at
-    /// once with its last progress, sent again as only a log goes, so a boss that relays its
-    /// events follows the head before CI passes.
-    pub(super) fn report_head(&self, peer: &EndpointId, task_id: u64, asks: &PullAsks, head: &str) {
-        {
-            let mut kept = asks.head.lock().unwrap();
-            if kept.as_deref() == Some(head) {
-                return;
-            }
-            *kept = Some(head.into());
-        }
-        self.resend_with(peer, task_id, None);
+    pub(super) fn log_failed_push(&self, peer: &EndpointId, task_id: u64, error: &anyhow::Error) {
+        self.log_event(
+            peer,
+            task_id,
+            crate::step_activity::EventKind::Push,
+            Some(false),
+            &format!("{error:#}"),
+        );
     }
 
     /// Says task `task_id`'s pull request step, whose asks are `asks`, read that its CI ran
-    /// rustc `version` with no CI fix left to say so (#3935): sent at once as
-    /// [`Self::report_head`] sends a head, as the step may have nothing else new to report.
+    /// rustc `version` with no CI fix left to say so (#3935): sent at once as the step may
+    /// have nothing else new to report.
     pub(super) fn report_ci_rustc(
         &self,
         peer: &EndpointId,
