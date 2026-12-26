@@ -115,6 +115,76 @@ test("an old Active read cannot undo Pause, even before reconciliation", async (
   checkPaused();
 });
 
+test("Pause shows at once when its own event starts a read before its reply", async () => {
+  const pause = hold(`PATCH ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  await settle();
+  events();
+  await settle();
+  await pause(paused);
+  checkPaused();
+  await reply(active);
+  checkPaused();
+  await reply(paused);
+  checkPaused();
+});
+
+test("a read from before Pause applied cannot suppress its later reply", async () => {
+  const other = { ...active.schedules[0], name: "other" };
+  const both = (daily, changes) => ({ ...daily, schedules: [daily.schedules[0], { ...other, ...changes }] });
+  answer(get, both(list({}), { running: true, last_status: "running" }));
+  events();
+  await settle();
+  const pause = hold(`PATCH ${path}/daily`);
+  const reply = hold();
+  button("Pause").click();
+  await settle();
+  events();
+  await settle();
+  // This read has the other schedule's finish, but not the pause.
+  await reply(both(list({}), { last_status: "passed", last_run_id: "run-7" }));
+  assert.ok(button("Pause"));
+  await pause(both(paused, { running: true, last_status: "running" }));
+  checkPaused();
+  assert.equal(state().schedules[1].last_run_id, "run-7", "the reply cannot hide the other finish");
+  await reply(paused);
+  checkPaused();
+});
+
+test("a finished run shows while a save started after its read is still checking", async () => {
+  const save = hold(`PUT ${path}/daily`);
+  const reply = hold();
+  events();
+  await settle();
+  answer("POST /api/schedule-check", {});
+  button("Edit").click();
+  await settle();
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+  await reply(finished);
+  checkFinished();
+  const edited = list({ when: "daily 11:00", last_status: "passed", last_run_id: "run-42" });
+  await save(edited);
+  checkFinished();
+  assert.equal(state().schedules[0].when, "daily 11:00");
+  await reply(edited);
+  checkFinished();
+});
+
+test("events arriving during every read cannot freeze the list", async () => {
+  const reply = hold();
+  events();
+  await settle();
+  events();
+  await reply(running);
+  events();
+  await reply(finished);
+  checkFinished();
+  await reply(finished);
+  checkFinished();
+});
+
 test("a Running read arriving after Resume cannot hide a finished run", async () => {
   answer(`PATCH ${path}/daily`, paused);
   button("Pause").click();

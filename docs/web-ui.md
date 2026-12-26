@@ -983,7 +983,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   While the card is in view or **Get started** is open, the list refreshes when a run
   starts, retries or finishes. Only one read runs at a time. All changes announced during
   that read share one follow-up. If both views are hidden, the refresh waits until either
-  shows. When actions overlap each other or a read, the page checks the list again once
+  shows. An action's result shows as soon as the agent answers, and a finished run shows even
+  while a save is still checking its plan or more changes keep arriving. When actions
+  overlap each other or a read, the page checks the list again once
   they finish. A late reply can't undo **Pause** on screen or hide a finished run's verdict
   and **Open run** link. If a read fails, the page shows the error and the next refresh
   tries again.

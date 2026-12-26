@@ -96,7 +96,8 @@ function describeWhen(parts, raw, zone = state.scheduleZone) {
 
 function scheduleRefresh() {
   return scheduleRefresh.state ??= {
-    latest: 0, pending: null, reads: null, deferred: null, changes: 0, again: false, reconcile: false,
+    latest: 0, drawn: 0, pending: null, reads: null, deferred: null, changes: 0,
+    again: false, skipped: false, reconcile: false,
   };
 }
 
@@ -108,18 +109,44 @@ async function loadSchedules() {
   return liveSchedules(false);
 }
 
-/** Reads and changes both return the whole list. Only the latest request may draw it, but
- * overlapping requests need a final read: the agent can apply changes in either order. */
+/** An out-of-order reply can be older or newer than the list on screen. Take only the rows
+ * that list left as they were `before` the request: the reply can't undo a change there. */
+function mergeSchedules(before, drawn, reply) {
+  const row = (list, name) => list.find((s) => s.name === name);
+  const same = (name) => JSON.stringify(row(drawn, name)) === JSON.stringify(row(before, name));
+  return [
+    ...drawn.flatMap((s) => (same(s.name) ? row(reply, s.name) ?? [] : s)),
+    ...reply.filter((s) => !row(drawn, s.name) && !row(before, s.name)),
+  ];
+}
+
+/** Draws a reply whole if nothing was drawn since its request started, or if it answers a
+ * change started after the request last drawn. Any other reply is merged. */
+function drawSchedules(res, request, before, change) {
+  const refresh = scheduleRefresh();
+  if (state.schedules === before || (change && request > refresh.drawn)) {
+    refresh.drawn = Math.max(refresh.drawn, request);
+    renderSchedules(res.schedules, res.time_zone);
+  } else {
+    renderSchedules(mergeSchedules(before ?? [], state.schedules, res.schedules));
+  }
+}
+
+/** Reads and changes both return the whole list. Overlapping requests need a final read:
+ * the agent can apply changes in either order. */
 async function scheduleRequest(path, init) {
   const refresh = scheduleRefresh();
   const request = ++refresh.latest;
+  const before = state.schedules;
   if (refresh.changes || refresh.pending) refresh.reconcile = true;
   if (init) refresh.changes++;
   try {
     const res = await api(path, init);
-    if (!res.error && request === refresh.latest && (init || !refresh.again)) {
-      renderSchedules(res.schedules, res.time_zone);
-    }
+    // A read with a follow-up due leaves the drawing to it, but never twice in a row:
+    // steady events would otherwise keep the list from ever changing.
+    const skip = !init && refresh.again && !refresh.skipped;
+    if (!init) refresh.skipped = skip;
+    if (!res.error && !skip) drawSchedules(res, request, before, Boolean(init));
     return res;
   } catch (err) {
     // loadRead also shares failures. Let the next refresh try this endpoint again.
