@@ -473,8 +473,13 @@ async function main() {
     S.state.me = { serving: true, shares: [{ name: "app", plan_conventions: { kept: true } }] };
     redraw();
     expectItem("conventions", name, true, "Kept by app");
+    const skipped = ["`colour:` isn't known to this agent (v1.2.3): it is left out", "squad: \"a b\" isn't a squad's name: it is left out"];
+    S.state.me = { serving: true, shares: [{ name: "app", plan_conventions: { kept: true, skipped } }, { name: "web", plan_conventions: { kept: true } }] };
+    redraw();
+    expectItem("conventions", name, true, `Kept by app and web; in app's, ${skipped[0]}; in app's, ${skipped[1]}`);
     // Settings › Shared folders says it on the folder's line.
     assert.equal(S.planConventionsLine({ kept: true }), "Plan conventions: kept in .proofkin/plan-conventions.md");
+    assert.equal(S.planConventionsLine({ kept: true, skipped }), `Plan conventions: kept in .proofkin/plan-conventions.md; ${skipped.join("; ")}`);
     assert.equal(S.planConventionsLine({ kept: false }), "Plan conventions: none (.proofkin/plan-conventions.md)");
     assert.equal(S.planConventionsLine({ kept: false, error }), `Plan conventions: .proofkin/plan-conventions.md is left out: ${error}`);
   }

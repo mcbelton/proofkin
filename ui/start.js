@@ -892,7 +892,10 @@ const START_MORE = [
       if (!me) return null;
       const linked = (me.shares ?? []).filter((s) => s.plan_conventions);
       const kept = linked.filter((s) => s.plan_conventions.kept);
-      if (kept.length) return { done: true, detail: `Kept by ${startList(kept.map((s) => s.name))}`, needs: [] };
+      if (kept.length) {
+        const skipped = kept.flatMap((s) => (s.plan_conventions.skipped ?? []).map((why) => `in ${s.name}'s, ${why}`));
+        return { done: true, detail: [`Kept by ${startList(kept.map((s) => s.name))}`, ...skipped].join("; "), needs: [] };
+      }
       if (!linked.length) return { done: false, detail: "No linked repository", needs: ["a linked repository", ".proofkin/plan-conventions.md in it"] };
       const left = linked.filter((s) => s.plan_conventions.error);
       if (left.length) {
@@ -915,7 +918,7 @@ const START_MORE = [
           label: "How to write it", href: `${START_DOCS}plan-conventions.md`, done: linked.some((s) => s.plan_conventions.kept),
         },
         {
-          text: "Each linked folder says whether its repository keeps them, or why its file is left out.",
+          text: "Each linked folder says whether its repository keeps them, and why its file or any key of it is left out.",
           label: "Show the folders", control: "#facts-shares", act: "focus",
         },
       ];
