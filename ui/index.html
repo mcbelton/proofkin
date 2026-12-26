@@ -805,7 +805,7 @@
       </section>
       <section class="runs-panel" aria-labelledby="schedules-h">
         <div class="card-head panel-head">
-          <h2 id="schedules-h">Schedules</h2>
+          <h2 id="schedules-h" tabindex="-1">Schedules</h2>
           <span class="count" id="schedules-count"></span>
         </div>
         <p class="muted small">Plans this agent runs on its own at set times. Each run is an evidence run. If the previous run is still going, the agent skips the next one. How plans resume after failures and who answers their <span class="whole-word">sign-offs</span>: <a href="#settings/agent">plan settings</a>.</p>
@@ -2076,7 +2076,7 @@
   </template>
   </dialog>
 
-  <dialog id="schedule-dialog" aria-labelledby="schedule-h" data-discard="this schedule">
+  <dialog id="schedule-dialog" aria-labelledby="schedule-h" aria-describedby="schedule-desc" data-discard="this schedule">
   <template>
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
@@ -2101,7 +2101,7 @@
             </select>
           </label>
           <label class="field-inline" id="when-time-field">
-            <span>at</span>
+            <span>Time</span>
             <input id="when-time" type="time" value="09:00" aria-describedby="when-zone">
           </label>
           <span class="field-inline" id="when-interval-field" hidden>

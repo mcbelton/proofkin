@@ -1,5 +1,5 @@
-//! Finding saved evidence runs (#2499), as `GET /api/runs` does: by words, verdict, plan and
-//! time, a page at a time, newest first, with how many runs match in all.
+//! Finding saved evidence runs (#2499), as `GET /api/runs` does: by words, verdict, plan,
+//! schedule and time, a page at a time, newest first, with how many runs match in all.
 
 use chrono::{DateTime, Utc};
 
@@ -46,6 +46,8 @@ pub struct Filter {
     pub verdicts: Vec<Verdict>,
     /// The plan's ID (the number on its card in the web UI).
     pub plan: Option<u64>,
+    /// Exact schedule names, or `*` for any named schedule.
+    pub schedules: Vec<String>,
     /// Started from this time on, in Unix milliseconds.
     pub since_ms: Option<u64>,
     /// Started before this time.
@@ -76,17 +78,37 @@ impl Filter {
             words: list_query::words(q),
             verdicts: list_query::one_of("verdict", verdict, VERDICTS)?,
             plan,
+            schedules: Vec::new(),
             since_ms: list_query::time_ms("since", since, now)?,
             until_ms: list_query::time_ms("until", until, now)?,
         })
     }
 
-    /// Whether it keeps `run`. Its words are looked for in the run's id, title, plan ("plan
-    /// 12") and the run it resumes.
+    /// The `schedule` list refers to saved names, not just schedules that still exist.
+    pub fn with_schedules(mut self, names: Option<&str>) -> Result<Self, String> {
+        for name in names.unwrap_or_default().split(',').map(str::trim) {
+            if name.is_empty() {
+                continue;
+            }
+            if name != "*" && !crate::profile::name_ok(name) {
+                return Err(format!("invalid schedule name {name:?}"));
+            }
+            self.schedules.push(name.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Whether it keeps `run`. Its words are looked for in the run's id, title, schedule,
+    /// plan ("plan 12") and the run it resumes.
     pub fn matches(&self, run: &RunSummary) -> bool {
         let started = run.started_unix.saturating_mul(1000);
         (self.verdicts.is_empty() || self.verdicts.contains(&Verdict::of(run)))
             && self.plan.is_none_or(|plan| run.plan == Some(plan))
+            && (self.schedules.is_empty()
+                || run
+                    .schedule
+                    .as_ref()
+                    .is_some_and(|name| self.schedules.iter().any(|s| s == "*" || s == name)))
             && self.since_ms.is_none_or(|since| started >= since)
             && self.until_ms.is_none_or(|until| started < until)
             && (self.words.is_empty() || {
@@ -94,7 +116,8 @@ impl Filter {
                     .plan
                     .map_or_else(String::new, |plan| format!("plan {plan}"));
                 let resumes = run.resumes.as_deref().unwrap_or_default();
-                let haystack = format!("{}\n{}\n{plan}\n{resumes}", run.id, run.title);
+                let schedule = run.schedule.as_deref().unwrap_or_default();
+                let haystack = format!("{}\n{}\n{plan}\n{resumes}\n{schedule}", run.id, run.title);
                 list_query::has_words(&haystack.to_lowercase(), &self.words)
             })
     }
@@ -150,6 +173,7 @@ mod tests {
     fn run(id: &str, title: &str, plan: Option<u64>, verdict: Verdict) -> RunSummary {
         RunSummary {
             id: id.into(),
+            schedule: None,
             title: title.into(),
             started_unix: id[..3].parse().unwrap(),
             passed: verdict == Verdict::Pass,
@@ -192,6 +216,25 @@ mod tests {
 
     fn ids(page: &Page) -> Vec<&str> {
         page.runs.iter().map(|run| &run.id[4..]).collect()
+    }
+
+    #[test]
+    fn scheduled_runs_filter_before_paging_and_combine_with_verdicts() {
+        let mut runs = runs();
+        runs[1].schedule = Some("smoke".into());
+        runs[2].schedule = Some("night".into());
+        runs[3].schedule = Some("smoke".into());
+        let any = Filter::default().with_schedules(Some("*")).unwrap();
+        let first = page(&runs, &any, None, Some(2));
+        assert_eq!(first.total, 3);
+        assert_eq!(ids(&first), ["i", "h"]);
+        let older = page(&runs, &any, first.next.as_deref(), Some(2));
+        assert_eq!(ids(&older), ["g"]);
+        let failed = filter("", "fail", "", "", "")
+            .with_schedules(Some("night,smoke"))
+            .unwrap();
+        assert_eq!(ids(&page(&runs, &failed, None, None)), ["g"]);
+        assert!(Filter::default().with_schedules(Some("bad name")).is_err());
     }
 
     fn filter(q: &str, verdict: &str, plan: &str, since: &str, until: &str) -> Filter {

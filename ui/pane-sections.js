@@ -219,8 +219,8 @@ function paneSectionSchedulesSpec() {
   const next = (s) => (s.enabled && s.next_unix && !s.running ? s.next_unix : Infinity);
   const lastAt = (s) => s.last_skip?.due_unix ?? s.last_run_unix ?? 0;
   const status = (s) => s.last_skip ? "skipped" : s.last_status;
-  const last = [["passed", "Passed"], ["failed", "Failed"], ["skipped", "Skipped"], ["missed", "Missed"], ["not-run", "Didn't start"],
-    ["no-claims", "No claims"], ["cancelled", "Cancelled"]];
+  const last = [["passed", "Passed"], ["failed", "Failed"], ["skipped", "Skipped"],
+    ["missed", "Missed"], ["not-run", "Didn't start"], ["cancelled", "Cancelled"]];
   return {
     id: "schedules", pane: "tasks", prefix: "schedules-", label: "Schedules",
     chips: [

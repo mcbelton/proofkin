@@ -191,6 +191,7 @@ pub(super) fn plan_ends(alice: &Alice, web: &WebUi, n: usize, state: StepState) 
         holds: None,
         released_waits: Vec::new(),
         via: None,
+        schedule: None,
     };
     record.save(&alice.profile.runs_dir()).unwrap();
 }
