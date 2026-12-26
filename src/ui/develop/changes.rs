@@ -456,10 +456,12 @@ pub(super) async fn change_or_ask(
         Change::Release(release) => release.plan(),
         _ => None,
     };
-    if let Some(text) = plan {
+    let warnings = if let Some(text) = plan {
         s.agent.settle_peers().await;
-        refuse_errors(&super::plan_check(s, text).await)?;
-    }
+        refuse_errors(&super::plan_check(s, text).await)?
+    } else {
+        Vec::new()
+    };
     if let Change::Release(release) = &change {
         release.check(s)?;
     }
@@ -480,7 +482,11 @@ pub(super) async fn change_or_ask(
                 Err(e) => return Err(e),
             },
         };
-        return Ok(json!({ "done": done.text, "result": done.result }));
+        let mut reply = json!({ "done": done.text, "result": done.result });
+        if !warnings.is_empty() {
+            reply["warnings"] = json!(warnings);
+        }
+        return Ok(reply);
     }
     // The owner isn't asked for what couldn't be made now.
     if let Change::Upkeep(upkeep) = &change {
@@ -495,12 +501,22 @@ pub(super) async fn change_or_ask(
         .map(|name| format!("@{name}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let why = (!others.is_empty()).then(|| {
+    let mut why = (!others.is_empty()).then(|| {
         format!(
             "It runs on another person's peer ({named}): a plan the lead makes or changes for \
              other people's peers waits for you, even in a session that acts on its own."
         )
     });
+    // Keep check text on the card, out of the summary repeated in the owner's answer.
+    let mut notice = String::new();
+    if !releases && !warnings.is_empty() {
+        let list = format!("Plan check warnings:\n- {}", warnings.join("\n- "));
+        notice = format!("\n{}", crate::boundary::wrap("plan check", &list));
+        why = Some(match why {
+            Some(reason) => format!("{reason}\n\n{list}"),
+            None => list,
+        });
+    }
     ask_owner(
         tools,
         Approval {
@@ -531,7 +547,7 @@ pub(super) async fn change_or_ask(
     };
     Ok(Value::String(format!(
         "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
-         answer will be your next message."
+         answer will be your next message.{notice}"
     )))
 }
 
@@ -610,15 +626,23 @@ fn tool_of(change: &Change) -> &'static str {
     }
 }
 
-/// Refuses a plan whose check (see [`super::plan_check`]) found errors, listing them.
-fn refuse_errors(checked: &Value) -> Result<()> {
+/// Refuses a plan with its errors; otherwise returns the warnings, not informational notes.
+fn refuse_errors(checked: &Value) -> Result<Vec<String>> {
+    let problems = checked["problems"].as_array().into_iter().flatten();
     if checked["ok"].as_bool() == Some(true) {
-        return Ok(());
+        return Ok(problems
+            .filter(|p| p["error"] == false && p["info"] != true)
+            .map(|p| {
+                let message = p["message"].as_str().unwrap_or_default();
+                let warning = match p["step"].as_str() {
+                    Some(step) => format!("step {step}: {message}"),
+                    None => format!("plan: {message}"),
+                };
+                crate::redact::redact(&warning).0
+            })
+            .collect());
     }
-    let errors: Vec<String> = checked["problems"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let errors: Vec<String> = problems
         .filter(|p| p["error"].as_bool() == Some(true))
         .map(|p| {
             let message = p["message"].as_str().unwrap_or_default();
@@ -1018,6 +1042,16 @@ mod tests {
         assert_eq!(tools[1]["name"], "check_plan");
         let checked = tools[1]["result"].as_str().unwrap();
         assert!(checked.contains("\"ok\": true"), "{checked}");
+        assert_eq!(
+            tools[2]["result"],
+            "The owner is asked to approve this: run a plan of 1 step. Your turn ends now; \
+             their answer will be your next message."
+        );
+        assert!(asking["approval"]["why"].is_null());
+        assert_eq!(
+            asking["text"],
+            "I'd like to run a plan of 1 step. Approve it, or reject it with a note."
+        );
         assert_eq!(asking["approval"]["tool"], "run_plan");
         assert_eq!(asking["approval"]["summary"], "run a plan of 1 step");
         assert_eq!(asking["approval"]["arguments"]["plan"], fixed);
@@ -1056,6 +1090,129 @@ mod tests {
         assert_eq!(audit[0].task_id, plan);
         let session = f.messages(&id, 4).await;
         assert_eq!(session["messages"][3]["text"], "Done.");
+        f.agent.shutdown().await;
+    }
+
+    const WARNED_PLAN: &str = "model: ignored\nreview approve @me Check the release verify=claims";
+
+    #[tokio::test]
+    async fn running_or_keeping_a_plan_shows_its_warnings_to_the_lead_and_owner() {
+        let f = fixture(false).await;
+        for tool in ["run_plan", "run_plan_after"] {
+            let id = f.session().await;
+            let args = |plan| match tool {
+                "run_plan" => json!({ "plan": plan }),
+                _ => json!({ "plan": plan, "issue": 5 }),
+            };
+            f.script(vec![
+                vec![
+                    (tool, args("work @zed Ship the release")),
+                    (tool, args(WARNED_PLAN)),
+                ],
+                vec![],
+            ]);
+            let _ = f.ask(&id, "Run the release plan").await.unwrap();
+            let session = f.messages(&id, 2).await;
+            let asking = &session["messages"][1];
+            let calls = &asking["tools"];
+            assert_eq!(calls[0]["error"], true, "{asking}");
+            assert!(
+                calls[0]["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("step work: zed is not connected")
+            );
+            assert_eq!(calls[1]["error"], false, "{asking}");
+            assert_eq!(asking["approval"]["tool"], tool);
+            assert_eq!(asking["approval"]["arguments"], args(WARNED_PLAN));
+            let result = calls[1]["result"].as_str().unwrap();
+            let warnings = asking["approval"]["why"].as_str().expect("plan warnings");
+            assert!(
+                warnings.contains("plan: model: has no model step"),
+                "{warnings}"
+            );
+            assert!(
+                warnings.contains("step review: verify=claims is in the task text"),
+                "{warnings}"
+            );
+            assert!(
+                result.contains(&crate::boundary::wrap("plan check", warnings)),
+                "{result}"
+            );
+
+            let request = request_of(&session);
+            let reply = f
+                .answer(&request, false, Some("Explain the warnings"))
+                .await
+                .unwrap();
+            assert!(!reply["outcome"].as_str().unwrap().contains(warnings));
+            f.messages(&id, 4).await;
+            let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+            let earlier = format!("{}\n\n{warnings}", asking["text"].as_str().unwrap());
+            assert!(
+                prompt.contains(&crate::boundary::wrap("your earlier request", &earlier)),
+                "{prompt}"
+            );
+        }
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_acting_on_its_own_gets_warnings_with_the_kept_and_started_plans() {
+        let f = fixture(false).await;
+        let id = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![vec![
+            ("run_plan_after", json!({ "plan": WARNED_PLAN, "issue": 5 })),
+            ("run_plan", json!({ "plan": WARNED_PLAN })),
+        ]]);
+        let _ = f.ask(&id, "Keep one plan and run another").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let answer = &session["messages"][1];
+        assert!(answer["approval"].is_null(), "{answer}");
+        for (i, key) in ["waiting", "plan"].iter().enumerate() {
+            let call = &answer["tools"][i];
+            assert_eq!(call["error"], false, "{call}");
+            let reply: Value = serde_json::from_str(call["result"].as_str().unwrap()).unwrap();
+            assert!(!reply["result"][*key].is_null(), "{reply}");
+            let seen = f.lead.seen.lock().unwrap();
+            let text = seen.scripted[i]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(call["result"].as_str().unwrap()), "{text}");
+            let warnings = reply["warnings"].as_array().expect("plan warnings");
+            assert_eq!(warnings.len(), 2, "{reply}");
+            assert!(warnings[0].as_str().unwrap().starts_with("plan: model:"));
+            assert!(
+                warnings[1]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("step review: verify=claims")
+            );
+        }
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_long_warning_list_keeps_the_waiting_plan_id_in_the_saved_result() {
+        let f = fixture(false).await;
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = (1..=32)
+            .map(|n| format!("part{n} approve @me Check part {n} verify=claims"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.script(vec![vec![(
+            "run_plan_after",
+            json!({ "plan": plan, "issue": 5 }),
+        )]]);
+        let _ = f.ask(&id, "Keep the plan").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let call: ToolCall =
+            serde_json::from_value(session["messages"][1]["tools"][0].clone()).unwrap();
+        assert!(call.result.contains("\n[... cut: "), "{call:?}");
+        let answer = call.change_result().unwrap();
+        let waiting = answer["result"]["waiting"].as_str().unwrap();
+        let told = f.lead.seen.lock().unwrap().scripted[0].clone();
+        let text = told["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(waiting), "{text}");
+        assert!(text.contains("step part32: verify=claims"), "{text}");
         f.agent.shutdown().await;
     }
 

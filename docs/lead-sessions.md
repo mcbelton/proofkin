@@ -363,14 +363,18 @@ kept plans change.
     once (see [Follow-through](#follow-through)), with the plan, the problems its check
     found and the questions the draft leaves open for you (**Plan drafted**, see
     [questions](plans.md#draft-questions)) or with why it wasn't drafted (**Plan not drafted**).
-    The lead then asks you its questions, or to run the plan (`run_plan`, a card you
-    approve), or drafts it again with a note, as you asked (with your answers, if it asked).
+    The lead asks you any open questions and drafts again with your answers in a note
+    before asking to run the plan. Otherwise it keeps the draft unless the check finds
+    errors or you ask for changes.
     A session drafts at most 3 plans at once, one at a time for an issue (see
     [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)).
   - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
   - `run_plan`: runs a plan. It is checked first, and refused with its errors.
+    For both `run_plan` and `run_plan_after`, if there are no errors, the result and any
+    approval request list each warning with its step or mark it as applying to the whole
+    plan. The lead should fix each warning or point it out when asking you to run the plan.
   - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
     closes as completed or a pull request merges (see
     [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
@@ -719,10 +723,25 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
 
 [skills/lead.md](../skills/lead.md) tells the lead how to use them:
 
-- **Plans whose pull requests pass CI the first time**: each model step checks with the
-  folder's quick checks. The last model step before a pull request checks with every check
-  the folder offers that its CI runs. In this repository that is `verify=fmt,clippy,claims`,
-  as the claims check runs the whole test suite and the claims gate.
+- **Drafting, keeping and running a plan**:
+  - Before it drafts, it puts what it learns from the code (which the drafter, working in an
+    empty folder, can't read) into the issue it files, or into `draft_plan`'s `goal`, so the
+    drafter writes it into the plan. It doesn't add it by rewriting the draft.
+  - The folder's [plan conventions](plan-conventions.md) decide `checks:`, `verify=`, squads
+    and models. The skill's own example applies only where a folder has none.
+    `issue=#N` goes on the step that does the work, so that step gets the issue's text and
+    comments. A repository skill never replaces `implement-change` or `code-review`: the
+    folder's skills go with every step in it anyway
+    ([Repository skills](lifecycle.md)).
+  - A drafted plan goes to you as drafted. The lead changes it only for the plan check's
+    errors, your changes or the answers to the drafter's questions: with `draft_plan` and a
+    `note`, or by editing only those lines. It keeps the rest word for word, including the
+    drafter's test cases and **Not included** guards.
+  - It relays the drafter's open questions to you before the plan runs, as **Plan drafted**
+    asks, and drafts again with your answers.
+  - The lead calls `check_plan` first. It fixes each warning within those limits or tells
+    you why it remains. `run_plan` and `run_plan_after` check again. If they ask for your
+    approval, the lead sees the request's warnings again when you answer.
 - **A review checklist**:
   - correctness, and what the change could break;
   - security and privacy (what is kept, logged or sent);

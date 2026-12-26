@@ -149,6 +149,11 @@ async fn handle(
 }
 
 pub(super) fn tools_list() -> Vec<Value> {
+    let plan_check = "A plan with errors is refused with them. Otherwise the result and any \
+                      approval request list warnings by step or mark them as plan-wide. Use \
+                      check_plan first: fix each warning within the draft rules or tell the \
+                      owner why it remains. Asking ends your turn. Plans on another person's \
+                      peer need approval even when you act on your own.";
     let none = json!({ "type": "object", "properties": {} });
     let text = |description: &str| json!({ "type": "string", "description": description });
     let number = |what: &str, repo: &str| {
@@ -386,14 +391,16 @@ pub(super) fn tools_list() -> Vec<Value> {
                  runs in the background: the call answers at once with the draft's id, and you \
                  end your turn telling the owner. When the draft ends, you wake with the plan, \
                  its check's problems and the questions it leaves open for the owner (a Plan \
-                 drafted event), or with why it wasn't drafted (Plan not drafted). A session \
-                 drafts at most {} plans at once, one per issue.",
+                 drafted event), or with why it wasn't drafted (Plan not drafted). Ask the \
+                 owner any open questions, then redraft with the plan and their answers in \
+                 note before asking to run it. A session drafts at most {} plans at once, \
+                 one per issue.",
                 develop::MAX_DRAFTS
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal": text("What the plan should do, in plain words."),
+                    "goal": text("What the plan should do, including code findings not in the issue."),
                     "issue": {
                         "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }],
                         "description": "The issue the plan is for (#N in the tracker or \
@@ -441,9 +448,10 @@ pub(super) fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "run_plan",
-            "description": "Run a plan, checked first: a plan with errors is refused with them \
-                            (fix it and call again). It is a change: unless this session lets \
-                            you act on your own, it asks the owner first and ends your turn.",
+            "description": format!(
+                "Run a plan, checked first. Unless you may act on your own, this asks the \
+                 owner first. {plan_check}"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": { "plan": text("The plan text.") },
@@ -452,14 +460,14 @@ pub(super) fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "run_plan_after",
-            "description": "Keep a plan (checked first, as run_plan does) that starts once an \
-                            issue closes as completed or a pull request merges; give issue or \
-                            pull_request. The agent keeps it across restarts and Tasks shows it \
-                            waiting. If the issue closes otherwise or the pull request closes \
-                            unmerged, it doesn't start and you hear so. One closed already as \
-                            completed or merged starts at once. It is a change: unless this \
-                            session lets you act on your own, it asks the owner first and ends \
-                            your turn.",
+            "description": format!(
+                "Keep a plan (checked first, as run_plan does) that starts once an issue \
+                 closes as completed or a pull request merges; give issue or pull_request. \
+                 The agent keeps it across restarts and Tasks shows it waiting. \
+                 If the issue closes otherwise or the pull request closes unmerged, it doesn't \
+                 start and you hear so. One closed already as completed or merged starts at \
+                 once. Unless you may act on your own, this asks the owner first. {plan_check}"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
