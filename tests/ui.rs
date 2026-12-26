@@ -46382,7 +46382,11 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
 
     let file = repo.path().join(".proofkin").join("plan-conventions.md");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "---\nverify: test, lint\n---\n- One area a step.\n").unwrap();
+    std::fs::write(
+        &file,
+        "---\nverify: test, lint\ncolour: blue\n---\n- One area a step.\n",
+    )
+    .unwrap();
     assert_eq!(
         folder(&page, "app").await["plan_conventions"],
         json!({ "kept": true })
@@ -46394,7 +46398,7 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
     );
     assert!(folder(&page, "notes").await.get("conventions").is_none());
 
-    std::fs::write(&file, "---\ncolour: blue\n---\n").unwrap();
+    std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();
     let left_out = folder(&page, "app").await["plan_conventions"].clone();
     assert_eq!(left_out["kept"], false, "{left_out}");
     assert!(folder(&page, "app").await.get("conventions").is_none());
@@ -46402,7 +46406,7 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
         left_out["error"]
             .as_str()
             .unwrap()
-            .contains("colour: isn't a plan convention"),
+            .contains("checks: takes local, ci or auto"),
         "{left_out}"
     );
     page.agent.shutdown().await;

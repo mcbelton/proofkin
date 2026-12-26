@@ -93,6 +93,23 @@ use crate::skills::Skills;
 
 /// Where a repository keeps its plan conventions, from its top.
 pub const FILE: &str = ".proofkin/plan-conventions.md";
+/// The first release that reads each front matter key.
+pub const KEY_SINCE: &[(&str, &str)] = &[
+    ("squad", "0.56.1"),
+    ("checks", "0.56.1"),
+    ("verify", "0.56.1"),
+    ("force", "0.56.29"),
+    ("wait", "0.56.1"),
+    ("shared", "0.56.5"),
+    ("steps", "0.56.1"),
+    ("fan_in_timeout", "0.56.39"),
+    ("pr_labels", "0.56.6"),
+    ("flaky", "0.56.38"),
+    ("models", "0.56.16"),
+];
+/// Don't apply a partial policy on which checks must run (including label-triggered CI),
+/// where they run, or which overlaps must hold a plan.
+const REQUIRED_IF_PRESENT: &[&str] = &["checks", "verify", "force", "pr_labels", "wait", "shared"];
 /// The shared docs of conventions without a `shared:` line.
 const SHARED_DOCS: &[&str] = &["README.md", "CHANGELOG.md"];
 /// The longest conventions file: they go into the drafting prompt.
@@ -252,6 +269,8 @@ pub struct Conventions {
     pub fan_in_timeout: Option<u64>,
     /// The rest, after the front matter.
     pub text: String,
+    /// One warning per front matter key left out, for the plan check and the drafter.
+    pub skipped: BTreeMap<String, String>,
 }
 
 /// Pull request labels in order, each once, case aside as GitHub tells them apart.
@@ -266,8 +285,7 @@ pub(crate) fn distinct_labels<'a>(given: impl IntoIterator<Item = &'a String>) -
 }
 
 impl Conventions {
-    /// Reads conventions text (see the module docs). A key it doesn't know, or a value it
-    /// can't use, is refused.
+    /// Reads conventions text, keeping the usable keys unless a check or overlap rule is invalid.
     pub fn parse(text: &str) -> Result<Self> {
         let (fields, body) = crate::skills::front_matter(text);
         let mut conventions = Self {
@@ -275,80 +293,13 @@ impl Conventions {
             ..Self::default()
         };
         for (key, values) in fields {
-            match key.as_str() {
-                "squad" => {
-                    let name = one(&key, &values)?.trim_start_matches('#');
-                    validate_name(name)
-                        .with_context(|| format!("squad: {name:?} isn't a squad's name"))?;
-                    conventions.squad = Some(name.to_owned());
+            if let Err(error) = conventions.read_key(&key, values) {
+                if REQUIRED_IF_PRESENT.contains(&key.as_str()) {
+                    return Err(error);
                 }
-                "checks" => {
-                    let mode = one(&key, &values)?.to_ascii_lowercase();
-                    let Some(checks) = PlanChecks::parse(&mode) else {
-                        bail!("checks: takes local, ci or auto, got {mode:?}");
-                    };
-                    conventions.checks = Some(checks);
-                }
-                "verify" | "force" => {
-                    let bad = |check: &&String| {
-                        check.is_empty() || check.contains(|c: char| c.is_whitespace() || c == '=')
-                    };
-                    if let Some(check) = values.iter().find(bad) {
-                        bail!("{key}: {check:?} isn't a check's name");
-                    }
-                    if key == "force" {
-                        conventions.force = values;
-                    } else {
-                        conventions.verify = values;
-                    }
-                }
-                "wait" => {
-                    let value = one(&key, &values)?.to_ascii_lowercase();
-                    conventions.wait_on_overlap = match value.as_str() {
-                        "overlapping" => true,
-                        "off" => false,
-                        other => bail!("wait: takes overlapping or off, got {other:?}"),
-                    };
-                }
-                "shared" => {
-                    let bad = |pattern: &&String| pattern.contains(char::is_whitespace);
-                    if let Some(pattern) = values.iter().find(bad) {
-                        bail!("shared: {pattern:?} isn't a path pattern");
-                    }
-                    conventions.shared = Some(values);
-                }
-                "steps" => {
-                    let value = one(&key, &values)?;
-                    let Some(steps) = StepsPerChange::parse(value) else {
-                        bail!("steps: takes N or M-N steps a change gets, got {value:?}");
-                    };
-                    conventions.steps = Some(steps);
-                }
-                "pr_labels" => {
-                    check_labels("pr_labels:", &values)?;
-                    conventions.pr_labels = values;
-                }
-                "flaky" => {
-                    if let Some(id) = values.iter().find(|id| !crate::fix_main::test_id(id)) {
-                        bail!("flaky: {id:?} isn't a test id");
-                    }
-                    conventions.flaky = values;
-                }
-                "models" => conventions.models = parse_models(&values)?,
-                "fan_in_timeout" => {
-                    let value = one(&key, &values)?;
-                    let secs = parse_timeout(value).map_err(|_| {
-                        anyhow!(
-                            "fan_in_timeout: takes a time of at most 7 days, e.g. 45m or 1h, \
-                             got {value:?}"
-                        )
-                    })?;
-                    conventions.fan_in_timeout = Some(secs);
-                }
-                other => bail!(
-                    "{other}: isn't a plan convention (squad, checks, verify, force, wait, shared, \
-                     steps, pr_labels, flaky, models, fan_in_timeout)"
-                ),
+                conventions
+                    .skipped
+                    .insert(key, format!("plan conventions: {error:#}: it is left out"));
             }
         }
         // A forced check is one each model step runs too, as a step's `force=` adds to its
@@ -359,6 +310,86 @@ impl Conventions {
             }
         }
         Ok(conventions)
+    }
+
+    /// Validate the entire value before setting the field.
+    fn read_key(&mut self, key: &str, values: Vec<String>) -> Result<()> {
+        match key {
+            "squad" => {
+                let name = one(key, &values)?.trim_start_matches('#');
+                validate_name(name)
+                    .with_context(|| format!("squad: {name:?} isn't a squad's name"))?;
+                self.squad = Some(name.to_owned());
+            }
+            "checks" => {
+                let mode = one(key, &values)?.to_ascii_lowercase();
+                let Some(checks) = PlanChecks::parse(&mode) else {
+                    bail!("checks: takes local, ci or auto, got {mode:?}");
+                };
+                self.checks = Some(checks);
+            }
+            "verify" | "force" => {
+                let bad = |check: &&String| {
+                    check.is_empty() || check.contains(|c: char| c.is_whitespace() || c == '=')
+                };
+                if let Some(check) = values.iter().find(bad) {
+                    bail!("{key}: {check:?} isn't a check's name");
+                }
+                if key == "force" {
+                    self.force = values;
+                } else {
+                    self.verify = values;
+                }
+            }
+            "wait" => {
+                let value = one(key, &values)?.to_ascii_lowercase();
+                self.wait_on_overlap = match value.as_str() {
+                    "overlapping" => true,
+                    "off" => false,
+                    other => bail!("wait: takes overlapping or off, got {other:?}"),
+                };
+            }
+            "shared" => {
+                let bad = |pattern: &&String| pattern.contains(char::is_whitespace);
+                if let Some(pattern) = values.iter().find(bad) {
+                    bail!("shared: {pattern:?} isn't a path pattern");
+                }
+                self.shared = Some(values);
+            }
+            "steps" => {
+                let value = one(key, &values)?;
+                let Some(steps) = StepsPerChange::parse(value) else {
+                    bail!("steps: takes N or M-N steps a change gets, got {value:?}");
+                };
+                self.steps = Some(steps);
+            }
+            "pr_labels" => {
+                check_labels("pr_labels:", &values)?;
+                self.pr_labels = values;
+            }
+            "flaky" => {
+                if let Some(id) = values.iter().find(|id| !crate::fix_main::test_id(id)) {
+                    bail!("flaky: {id:?} isn't a test id");
+                }
+                self.flaky = values;
+            }
+            "models" => self.models = parse_models(&values)?,
+            "fan_in_timeout" => {
+                let value = one(key, &values)?;
+                let secs = parse_timeout(value).map_err(|_| {
+                    anyhow!(
+                        "fan_in_timeout: takes a time of at most 7 days, e.g. 45m or 1h, \
+                         got {value:?}"
+                    )
+                })?;
+                self.fan_in_timeout = Some(secs);
+            }
+            _ => bail!(
+                "`{key}:` isn't known to this agent (v{})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        }
+        Ok(())
     }
 
     /// Its `models:` line, as conventions write it: `docs claude-sonnet-5.5 high, design max`.
@@ -1271,6 +1302,7 @@ impl Linked {
                 edits.insert(&step.id, edit);
             }
         }
+        applied.notes.extend(skipped_notes(&used));
         let mut headers = Vec::new();
         let modes: BTreeSet<&str> = used
             .iter()
@@ -1559,6 +1591,19 @@ impl Linked {
             return Vec::new();
         };
         let mut found = self.departures_marked(&plan, peers, squads, skills, checks_in);
+        for message in skipped_notes(&self.used(&plan, peers, squads)) {
+            let warning = Problem {
+                step: None,
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                details: Vec::new(),
+                message,
+                fixes: Vec::new(),
+            };
+            found.push((warning, false));
+        }
         found.extend(
             self.missing_pull_problems(&plan, text, peers, squads)
                 .into_iter()
@@ -2417,6 +2462,17 @@ fn shared_note(overlaps: &[&Overlap], waiting: &[&RepoConventions]) -> Option<Pr
     })
 }
 
+/// Report identical notes once, without hiding different bad values of the same key.
+fn skipped_notes(repos: &[&RepoConventions]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    repos
+        .iter()
+        .flat_map(|repo| repo.conventions.skipped.values())
+        .filter(|note| seen.insert(*note))
+        .cloned()
+        .collect()
+}
+
 /// "the plan conventions of app (acme/app)", for each of `repos`.
 fn of_all(repos: &[&RepoConventions]) -> String {
     let named: Vec<String> = repos
@@ -2689,6 +2745,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_docs_give_every_key_the_reader_knows_its_first_release() {
+        // Probe the reader's literals as in plan::parsing::parser_words. A bad value
+        // still means the key is known, even if it hasn't been added to KEY_SINCE.
+        let reader: BTreeSet<_> = regex::Regex::new(r#""([a-z][a-z0-9_-]*)""#)
+            .unwrap()
+            .captures_iter(include_str!("conventions.rs"))
+            .map(|c| c.get(1).unwrap().as_str())
+            .filter(|key| {
+                !Conventions::default()
+                    .read_key(key, Vec::new())
+                    .is_err_and(|e| e.to_string().contains("isn't known to this agent"))
+            })
+            .collect();
+        let releases: BTreeMap<_, _> = KEY_SINCE.iter().copied().collect();
+        assert_eq!(
+            releases.len(),
+            KEY_SINCE.len(),
+            "duplicate key in KEY_SINCE"
+        );
+        assert_eq!(reader, releases.keys().copied().collect());
+
+        let mut documented = BTreeMap::new();
+        for row in include_str!("../../docs/plan-conventions.md")
+            .lines()
+            .skip_while(|line| !line.starts_with("| Key | Since |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+        {
+            // Split at cell boundaries, not the escaped pipes in `checks: local\|ci\|auto`.
+            let mut cells = row.split(" | ");
+            let example = cells.next().unwrap().strip_prefix("| `").unwrap();
+            let key = example.split_once(':').unwrap().0;
+            let since = cells.next().unwrap().strip_prefix('v').unwrap();
+            assert!(documented.insert(key, since).is_none(), "duplicate {key}");
+        }
+        assert_eq!(documented, releases);
+    }
+
+    #[test]
     fn plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use() {
         let read = Conventions::parse(
             "---\nsquad: '#devboxes'\nchecks: CI\nverify: fmt, clippy\nwait: overlapping\n\
@@ -2712,6 +2807,7 @@ mod tests {
                 models: BTreeMap::new(),
                 fan_in_timeout: Some(45 * 60),
                 text: "- Each step runs only the tests it adds or changes.".into(),
+                skipped: BTreeMap::new(),
             }
         );
         assert_eq!(
@@ -2723,25 +2819,11 @@ mod tests {
         }
         for (text, said) in [
             (
-                "---\nsquads: devs\n---\n",
-                "squads: isn't a plan convention",
-            ),
-            (
-                "---\nchecks: sometimes\n---\n",
-                "checks: takes local, ci or auto",
+                "---\nverify: fmt, a=b\n---\n",
+                "verify: \"a=b\" isn't a check's name",
             ),
             ("---\nwait: soon\n---\n", "wait: takes overlapping or off"),
-            (
-                "---\nsquad: a b\n---\n",
-                "squad: \"a b\" isn't a squad's name",
-            ),
-            ("---\nsteps: 5-2\n---\n", "steps: takes N or M-N"),
             ("---\npr_labels:\n---\n", "pr_labels: needs label names"),
-            ("---\nflaky: `all`\n---\n", "isn't a test id"),
-            (
-                "---\nfan_in_timeout: 45\n---\n",
-                "fan_in_timeout: takes a time of at most 7 days, e.g. 45m or 1h, got \"45\"",
-            ),
             (
                 "---\npr_labels: a, b, c, d, e, f, g, h, i, j, k\n---\n",
                 "pr_labels: names at most 10 labels",
@@ -2750,6 +2832,138 @@ mod tests {
             let error = format!("{:#}", Conventions::parse(text).unwrap_err());
             assert!(error.contains(said), "{error}");
         }
+    }
+
+    fn convention_warnings(linked: &Linked, text: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        linked
+            .check(
+                text,
+                &[],
+                &SquadStore::default(),
+                &Skills::new(dir.path().join("skills")),
+                &|_| PlanChecks::Local,
+                None,
+            )
+            .into_iter()
+            .filter(|p| p.code == Some(CODE) && !p.error && !p.info)
+            .map(|p| p.message)
+            .collect()
+    }
+
+    #[test]
+    fn an_unknown_convention_is_reported_once_and_the_rest_still_apply() {
+        let linked = linked_app(
+            "---\nsquad: any\nchecks: ci\nverify: fmt\nforce: clippy\nfuture: first\n\
+             wait: overlapping\nshared: docs/**\nsteps: 2-5\npr_labels: windows\n\
+             flaky: agents::one\nmodels: docs high\nfan_in_timeout: 45m\nfuture: second\n\
+             ---\nKeep the tests focused.",
+            vec![running_in_app(
+                7,
+                "Parser",
+                "a @w1:app Change src/parser.rs",
+            )],
+        );
+        let c = &linked.repos[0].conventions;
+        let note = format!(
+            "plan conventions: `future:` isn't known to this agent (v{}): it is left out",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(c.skipped, BTreeMap::from([("future".into(), note.clone())]));
+        assert_eq!(c.shared_docs(), ["docs/**"]);
+        assert_eq!(c.steps, Some(StepsPerChange { min: 2, max: 5 }));
+        assert_eq!(c.flaky, ["agents::one"]);
+        assert_eq!(c.models_line(), "docs high");
+        assert_eq!(c.fan_in_timeout, Some(45 * 60));
+        assert_eq!(c.text, "Keep the tests focused.");
+
+        let squads = SquadStore::default();
+        let text = "fix @w1:app effort=high Change src/parser.rs\nship after fix pr @w1:app";
+        let applied = linked.apply(text, "", &[], &squads, None);
+        let plan = Plan::parse(&applied.text).unwrap();
+        assert_eq!(plan.steps[0].target, Target::Squad("any".into()));
+        assert_eq!(plan.steps[0].checks, ["fmt", "clippy"]);
+        assert_eq!(linked.forced(&plan.steps[0], &[], &squads), ["clippy"]);
+        assert_eq!(plan.checks, Some(PlanChecks::Ci));
+        assert_eq!(plan.waits, [Wait::Plan(7)]);
+        assert_eq!(linked.pr_labels(&plan.steps[1], &[], &squads), ["windows"]);
+        assert_eq!(applied.notes, [note]);
+        assert_eq!(convention_warnings(&linked, &applied.text), applied.notes);
+        assert!(convention_warnings(&linked, "a @w1:web Do it").is_empty());
+    }
+
+    #[test]
+    fn an_unusable_convention_value_leaves_out_only_that_key_and_says_why_once() {
+        for (field, reason) in [
+            ("squad: a b", "squad: \"a b\" isn't a squad's name"),
+            ("steps: 5-2", "steps: takes N or M-N"),
+            ("flaky: agents::one, `all`", "isn't a test id"),
+            ("models: docs high, tests low", "isn't a kind of work"),
+            ("fan_in_timeout: 45", "takes a time of at most 7 days"),
+        ] {
+            let linked = app_with(&format!("---\nverify: fmt\n{field}\n---\nKeep this."));
+            let mut c = linked.repos[0].conventions.clone();
+            let key = field.split_once(':').unwrap().0;
+            let note = c.skipped.remove(key).unwrap();
+            assert!(note.contains(key) && note.contains(reason), "{note}");
+            assert!(note.ends_with("it is left out"), "{note}");
+            assert_eq!(
+                c,
+                Conventions::parse("---\nverify: fmt\n---\nKeep this.").unwrap()
+            );
+            let text = "a @w1:app verify=fmt Do it\nb after a @w1:app verify=fmt Review it";
+            let applied = linked.apply(text, "", &[], &SquadStore::default(), None);
+            assert_eq!(applied.notes, [note]);
+            assert_eq!(convention_warnings(&linked, text), applied.notes);
+        }
+    }
+
+    #[test]
+    fn plans_using_two_repositories_report_each_distinct_skipped_note_once() {
+        let mut linked = app_with("---\nfuture: on\nsteps: few\n---\n");
+        linked.repos.push(RepoConventions {
+            folder: "web".into(),
+            repo: "acme/web".into(),
+            host: "github.com".into(),
+            conventions: Conventions::parse("---\nfuture: off\nsteps: many\n---\n").unwrap(),
+            missing_docs: Vec::new(),
+        });
+        let text = "a @w1:app Do it\nb @w1:web Do it";
+        let notes = linked
+            .apply(text, "", &[], &SquadStore::default(), None)
+            .notes;
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for part in ["`future:`", "\"few\"", "\"many\""] {
+            assert_eq!(notes.iter().filter(|n| n.contains(part)).count(), 1);
+        }
+        assert_eq!(convention_warnings(&linked, text), notes);
+    }
+
+    #[test]
+    fn invalid_checks_still_leave_out_the_whole_conventions_file_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".proofkin")).unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            "---\nsquad: devs\nchecks: sometimes\nverify: fmt\n---\nKeep the tests focused.",
+        )
+        .unwrap();
+        let linked = Linked::load(&RepoStore {
+            repos: vec![crate::github::Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: dir.path().to_owned(),
+                branch: "main".into(),
+            }],
+        });
+        assert!(linked.repos.is_empty());
+        assert_eq!(
+            linked.left_out,
+            [format!(
+                "app (acme/app): {FILE}: checks: takes local, ci or auto, got \"sometimes\""
+            )]
+        );
     }
 
     /// Issue #2269: `models:` gives kinds of work their own model, reasoning effort or both, in
@@ -2822,7 +3036,9 @@ mod tests {
                 "models: docs is given twice".to_owned(),
             ),
         ] {
-            let error = format!("{:#}", read(text).unwrap_err());
+            let parsed = read(text).unwrap();
+            assert!(parsed.models.is_empty());
+            let error = &parsed.skipped["models"];
             assert!(error.contains(&said), "{text}: {error}");
         }
     }

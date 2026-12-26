@@ -359,11 +359,11 @@ mod tests {
              model ran, as it lists no model to pick from"
         );
 
-        // Plan conventions that can't be read count as none, and the report says why.
+        // An unknown key doesn't hide the owner's model from a round.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(crate::plan::conventions::FILE);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "---\nmodels: tests o9\n---\n").unwrap();
+        std::fs::write(&file, format!("---\nfuture: on\nmodels: {owners}\n---\n")).unwrap();
         let listed = offers();
         let member = Member {
             name: "w1",
@@ -371,12 +371,18 @@ mod tests {
             offers: &listed,
         };
         let round = RoundPick::read(build, dir.path(), Provider::Copilot, member);
+        assert_eq!(round.pick.model.as_deref(), Some("claude-sonnet-5.5"));
+        assert_eq!(round.words(), picked(build, owners).2);
+
+        // Plan conventions that can't be read count as none, and the report says why.
+        std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();
+        let round = RoundPick::read(build, dir.path(), Provider::Copilot, member);
         assert_eq!(round.pick.model.as_deref(), Some("claude-opus-5.5"));
         let words = round.words();
         let unread = ", high reasoning, picked for a fix of failed checks (code work); the plan \
                       conventions can't be read: ";
         assert!(words.starts_with(unread), "{words}");
-        assert!(words.contains("\"tests\" isn't a kind of work"), "{words}");
+        assert!(words.contains("checks: takes local, ci or auto"), "{words}");
     }
 
     /// Issue #2269: a review round picks its model and effort by the review's scope, the files

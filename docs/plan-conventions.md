@@ -41,19 +41,35 @@ models: docs claude-sonnet-5.5 high, design max
   issue's **Done when**, then its pull request.
 ```
 
-| Key | What it does | Plan text it gives |
-|---|---|---|
-| `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
-| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](pull-request-steps.md)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
-| `verify: a, b` | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](evidence-driven-development.md#the-hooks-check)) | `verify=a,b` on each model step |
-| `force: a, b` | A comma list of checks, as in `verify:` (`force: clippy, fmt`; a name that isn't a check's is refused). The steps in the folder run them even when a step's change touches none of their files, where its worker would otherwise sign them as not affected without running them, such as `clippy` on a Markdown-only change ([checks a change doesn't affect](evidence-driven-development.md#checks-not-affected)). A forced check is signed passed or failed, never not affected. As a step's `force=` adds its checks to its `verify=`, `force:` adds its checks to `verify:`, so each model step runs them | `verify=` with them on each model step, as `verify:` gives; the boss forces them on each step it sends that runs them, after the step's own `force=` |
-| `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
-| `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
-| `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
-| `fan_in_timeout: 45m` | The least time a [fan-in (join) step](evidence-driven-development.md#fan-in-steps) in the folder needs for up to three branches, as a `timeout=` writes it: each branch past three adds 5 minutes ([A fan-in's timeout](#a-fan-ins-timeout)) | `timeout=` on a join that the conventions add before a pull request step. For other fan-ins, the model is told it and writes their `timeout=`, and the plan check warns of a shorter one |
-| `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
-| `flaky: a, b` | Extra [known flaky tests](#known-flaky-tests) by test ID, such as `pull_reviews::a_test` | None: the folder's agent reads them when a pull request's check fails |
-| `models: kind model effort, ...` | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
+| Key | Since | What it does | Plan text it gives |
+|---|---|---|---|
+| `squad: name` | v0.56.1 | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
+| `checks: local\|ci\|auto` | v0.56.1 | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](pull-request-steps.md)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
+| `verify: a, b` | v0.56.1 | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](evidence-driven-development.md#the-hooks-check)) | `verify=a,b` on each model step |
+| `force: a, b` | v0.56.29 | A comma list of checks, as in `verify:` (`force: clippy, fmt`; a name that isn't a check's is refused). The steps in the folder run them even when a step's change touches none of their files, where its worker would otherwise sign them as not affected without running them, such as `clippy` on a Markdown-only change ([checks a change doesn't affect](evidence-driven-development.md#checks-not-affected)). A forced check is signed passed or failed, never not affected. As a step's `force=` adds its checks to its `verify=`, `force:` adds its checks to `verify:`, so each model step runs them | `verify=` with them on each model step, as `verify:` gives; the boss forces them on each step it sends that runs them, after the step's own `force=` |
+| `wait: overlapping` (or `off`) | v0.56.1 | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
+| `shared: a, b` | v0.56.5 | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
+| `steps: N` or `steps: M-N` | v0.56.1 | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
+| `fan_in_timeout: 45m` | v0.56.39 | The least time a [fan-in (join) step](evidence-driven-development.md#fan-in-steps) in the folder needs for up to three branches, as a `timeout=` writes it: each branch past three adds 5 minutes ([A fan-in's timeout](#a-fan-ins-timeout)) | `timeout=` on a join that the conventions add before a pull request step. For other fan-ins, the model is told it and writes their `timeout=`, and the plan check warns of a shorter one |
+| `pr_labels: a, b` | v0.56.6 | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
+| `flaky: a, b` | v0.56.38 | Extra [known flaky tests](#known-flaky-tests) by test ID, such as `pull_reviews::a_test` | None: the folder's agent reads them when a pull request's check fails |
+| `models: kind model effort, ...` | v0.56.16 | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
+
+**Since** is the first release that reads the key. A repository can rely on a key only once
+every agent that drafts or checks its plans runs that release or later. An agent that doesn't
+know a key skips just that key. The plan check and the drafter each warn once per unknown key
+and name the reading agent's version. **Releases through v0.56.39** instead leave out the
+whole file on an unknown key.
+
+For a bad `squad:`, `steps:`, `fan_in_timeout:`, `flaky:` or `models:` value, the agent
+leaves out just that key. The plan check and the drafter each report the reason once, even
+if several steps or repositories give the same warning.
+
+A bad `checks:`, `verify:`, `force:` or `pr_labels:` value still leaves out the whole file:
+these decide where checks run, which must run and which workflows a label starts. So does a
+bad `wait:` or `shared:` value: together they decide which overlaps hold the plan. The draft's
+problems say why the file was left out. The file is at most 16 KB, and a link (for `.proofkin`
+or for the file) isn't followed.
 
 The time the runtime runs a step's `verify=` checks after its model, those a `verify:`
 convention adds among them, counts apart from the step's `timeout=`, on each attempt
@@ -79,10 +95,6 @@ plan check warns of a model step that still runs them, names the step
 and offers **Remove verify=test**; with such a `// decision:` line, the warning names it.
 Conventions whose `verify:` names `test`, or that don't say `checks: ci`, keep each step's
 checks as they are.
-
-A key the drafter doesn't know, or a value it can't use, leaves the whole file out. The
-draft's problems then show a warning that says why. The file is at most 16 KB, and a link
-(for `.proofkin` or for the file) isn't followed.
 
 ### A fan-in's timeout
 
@@ -241,9 +253,10 @@ Each item is a kind of work (`mechanical`, `docs`, `code` or `design`, in any ca
 colon after it or not), then a model's name, a reasoning effort or both, in either order. A
 YAML list works too, a kind on each item (`- docs: claude-sonnet-5.5 high`). A YAML map, a
 kind on a line of its own under `models:`, doesn't: front matter keeps a map's keys, not its
-values, so the file is left out, with a warning that says the form that works. So is a file
-with a kind of work the policy doesn't know, a kind with neither a model nor an effort or with
-two of either, a word that is neither a model's name nor an effort, or a kind given twice.
+values, so `models:` is left out, with a warning that says the form that works. The whole
+`models:` key is also left out for a kind of work the policy doesn't know, a kind with neither
+a model nor an effort or with two of either, a word that is neither a model's name nor an
+effort, or a kind given twice.
 
 - **The drafter** is told them in the folder's part of its **Plan conventions** section, and
   its **Models** section says that a folder's `models:` hold over the picks there. A step in
@@ -553,7 +566,7 @@ again.
 A plan you write by hand, or change after drafting, is checked against the conventions of
 its steps' folders too, read from the boss's clones once it has brought them up to date (see
 [Where the drafter finds them](#where-the-drafter-finds-them)). The plan check warns where it
-departs from them, and never refuses to run it. Each warning ends with the convention it is
+departs from them, and never refuses to run it. Each departure warning ends with the convention it is
 about, as the file writes it, and offers a fix where there is one. Warnings show where the
 plan check's other warnings do: under the plan in the web UI (the composer and the plan
 editor), and in the console's `/plan`.
@@ -579,7 +592,7 @@ text the check read; one you edited since keeps your edit, and its new check off
 again. The `models:` warning has only its own fix, and a warning it can't fix, such as a step
 count outside `steps:`, shows without one. **Plan it** on a board item ([Plan it and the plan
 conventions](board-items.md#plan-it-and-the-plan-conventions)) already writes its plan with
-the conventions applied, so its plan passes this check without a convention warning; the
+the conventions applied, though the check still reports skipped keys. The
 plan a person writes by hand, or an older **Plan it** plan, gets these warnings and fixes.
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't
