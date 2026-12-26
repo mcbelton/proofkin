@@ -464,8 +464,7 @@ async function releaseMergeHold(t, { inline = false } = {}) {
 
 // Lessons pull requests (#2462): each linked repository's open lessons pull request, as
 // /api/lessons/pulls says (undefined while it loads), with who merges it and why it waits,
-// Approve merge… when the boss asks its owner, and Hold or Release…. What each row's buttons
-// are doing now, by folder: "approve", "hold", "release" or "check".
+// and what each row's buttons are doing now, by folder.
 let lessonsPulls;
 let lessonsPullsLoad = 0;
 let lessonsPullsError = "";
@@ -563,7 +562,8 @@ function lessonsRepairNodes(p) {
 
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
  * who merges it and why it waits, Address now… while it needs a repair and none runs, Approve
- * merge… when the boss asks, and Hold or Release… unless its owner merges it. */
+ * merge… when the boss asks, and Hold or Release… unless its owner merges it. A foreign
+ * compaction offers Decline… instead, with the boss's notice about fitting new lessons. */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
@@ -579,13 +579,16 @@ function lessonsPullRow(p) {
   const checkWord = acting === "check" ? "Checking…" : "Check now";
   const error = lessonsCheckErrors.get(pull.url);
   const approving = acting === "approve";
+  const declineWord = acting === "decline" ? "Declining…" : "Decline…";
   const holding = acting === "hold" || acting === "release";
   const held = Boolean(pull.held);
   const holdWord = holding ? (held ? "Releasing" : "Holding") : held ? "Release" : "Hold";
   return el("li", { class: "merge-hold" },
     el("p", {}, externalLink(pull.url, `#${pull.number}`, `Lessons pull request ${name}`), ` · ${p.repository}`),
-    el("p", { class: "muted small", text: merge.join(" · ") }),
+    pull.can_decline ? null : el("p", { class: "muted small", text: merge.join(" · ") }),
     why.length ? el("p", { class: "muted small lessons-wait", text: why.join(" · ") }) : null,
+    pull.can_decline ? el("p", { class: "muted small" },
+      "Merge or close it on GitHub. Decline closes it without merging and lets new lessons fit.") : null,
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
       lessonsRepairWanted(p) ? el("button", {
@@ -594,13 +597,19 @@ function lessonsPullRow(p) {
         ...drawnBusy(acting),
         onclick: (e) => openLessonsRepair(p, e.currentTarget),
       }, "Address now…") : null,
-      pull.asking || approving ? el("button", {
+      !pull.can_decline && (pull.asking || approving) ? el("button", {
         type: "button", class: "btn small", "data-approve-lessons": p.name,
         "aria-label": approving ? `Approving the merge of ${name}` : `Approve merge of ${name}`,
         ...drawnBusy(acting),
         onclick: () => approveLessonsMerge(p),
       }, approving ? "Approving…" : "Approve merge…") : null,
-      p.merge !== "off" || held ? el("button", {
+      pull.can_decline ? el("button", {
+        type: "button", class: "btn small", "data-decline-lessons": p.name,
+        "aria-label": `${declineWord} lessons compaction ${name}`,
+        ...drawnBusy(acting),
+        onclick: () => declineLessonsCompaction(p),
+      }, declineWord) : null,
+      !pull.can_decline && (p.merge !== "off" || held) ? el("button", {
         type: "button", class: "btn small", "data-hold-lessons": p.name,
         "aria-label": `${holdWord} ${name}`,
         ...drawnBusy(acting),
@@ -619,7 +628,7 @@ function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button that has focus keeps it when the list is drawn again.
-  const marks = ["data-approve-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons"];
+  const marks = ["data-approve-lessons", "data-decline-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons"];
   const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
   const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
@@ -661,7 +670,7 @@ async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) 
       }
       renderLessonsPulls();
     }
-    if (act !== "check") (button() ?? $("#lessons-pulls-h"))?.focus();
+    if (act !== "check" && act !== "decline") (button() ?? $("#lessons-pulls-h"))?.focus();
   }
 }
 
@@ -695,6 +704,27 @@ function approveLessonsMerge(p) {
       method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ head }),
     }],
     done: `Approved: the boss merges lessons pull request ${name} once it is still ready`,
+  });
+}
+
+function declineLessonsCompaction(p) {
+  const { number, url } = p.pull_request;
+  const name = `#${number} of ${p.repository}`;
+  const key = `lessons-decline:${url}`;
+  return lessonsPullAct(p, "decline", {
+    mark: "data-decline-lessons",
+    key,
+    ask: (focusFallback) => confirmDialog({
+      title: `Decline lessons compaction ${name}?`,
+      body: "The boss comments on the pull request and closes it on GitHub without merging. Waiting lessons stay in the queue. New lessons are fitted while space remains.",
+      confirm: "Decline",
+      irreversible: true,
+      focusFallback,
+    }),
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/decline`, {
+      method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ url }),
+    }],
+    done: `Closed lessons compaction ${name} without merging`,
   });
 }
 

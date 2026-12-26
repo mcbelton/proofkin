@@ -83,7 +83,7 @@ pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, repair_now, set_on, tend_all,
 };
-pub(crate) use proposals::{audit as audit_repo, scheduled, tend_scheduled};
+pub(crate) use proposals::{audit as audit_repo, decline_compaction, scheduled, tend_scheduled};
 pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
@@ -980,7 +980,14 @@ impl Github for Account {
             .pull_request_state(&repo.slug, pull.number)
             .await?;
         let data = crate::pulls::reviews::confirmed(state)?;
-        let id = data["repository"]["pullRequest"]["id"]
+        let pr = &data["repository"]["pullRequest"];
+        if pull.foreign_compaction() {
+            anyhow::ensure!(
+                pr["state"] == "OPEN",
+                "the compaction is no longer open on GitHub"
+            );
+        }
+        let id = pr["id"]
             .as_str()
             .context("GitHub didn't identify the pull request")?;
         self.creds.comment_on_pull_request(id, comment).await?;
@@ -1640,7 +1647,11 @@ fn judge(
         }
     }
     // Only capacity depends on the rewrite. Keep the ordinary per-lesson checks above.
-    if store.pull.as_ref().is_some_and(|pull| pull.compaction) {
+    if store
+        .pull
+        .as_ref()
+        .is_some_and(|pull| pull.holds_fitting(now))
+    {
         if !judged.kept.is_empty() {
             judged.warning = proposals::size_warning(&skill.text, &skill.text);
             judged.warning += ". Waiting for the open compaction before fitting new lessons";
@@ -2203,6 +2214,7 @@ mod tests {
         /// What it was asked, in order.
         calls: Mutex<Vec<String>>,
         pub(super) opened: Mutex<Vec<Opened>>,
+        pub(super) lose_open_reply: Mutex<bool>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
         pub(super) checks: Mutex<Vec<Value>>,
@@ -2242,10 +2254,12 @@ mod tests {
                 "MERGED" => json!({ "oid": merged }),
                 _ => Value::Null,
             };
-            self.pulls
-                .lock()
-                .unwrap()
-                .insert(number, json!({ "state": state, "mergeCommit": commit }));
+            self.pulls.lock().unwrap().insert(
+                number,
+                json!({
+                    "state": state, "mergeCommit": commit, "createdAt": "2023-11-14T22:13:20Z"
+                }),
+            );
         }
 
         pub(super) fn closed_at(&self, number: u64, at: &str) {
@@ -2307,15 +2321,20 @@ mod tests {
     impl Api for FakeGithub {
         async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
             if query.contains("query OpenCompactions") {
+                assert!(query.contains("createdAt"));
                 let opened = self.opened.lock().unwrap();
                 let pulls = self.pulls.lock().unwrap();
                 let nodes: Vec<_> = opened
                     .iter()
                     .filter_map(|pr| {
                         let number = proposals::number_of(&pr.url)?;
-                        (pulls.get(&number)?["state"] == "OPEN").then(|| json!({
-                        "number": number, "headRefName": pr.branch, "isCrossRepository": false
-                    }))
+                        let pull = pulls.get(&number)?;
+                        (pull["state"] == "OPEN").then(|| {
+                            json!({
+                                "number": number, "headRefName": pr.branch,
+                                "isCrossRepository": false, "createdAt": pull["createdAt"]
+                            })
+                        })
                     })
                     .collect();
                 return Ok(Reply {
@@ -2382,6 +2401,9 @@ mod tests {
                 body: body.to_owned(),
             });
             self.set(number, "OPEN", "");
+            if std::mem::take(&mut *self.lose_open_reply.lock().unwrap()) {
+                anyhow::bail!("lost create reply");
+            }
             Ok(url)
         }
 

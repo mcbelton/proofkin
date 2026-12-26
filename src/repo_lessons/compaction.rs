@@ -10,7 +10,7 @@ use serde_json::json;
 use super::proposals::{
     BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
 };
-use super::{Api, Following, LessonsPull, Skill, Store, ask, clean, git, line, merge, scope};
+use super::{Following, Github, LessonsPull, Skill, Store, ask, clean, git, line, merge, scope};
 use crate::boundary::{guard, wrap};
 use crate::evidence::sha256_hex;
 use crate::github::Repo;
@@ -18,6 +18,31 @@ use crate::outbound::code_span;
 use crate::repository_skills::lf_bytes;
 use crate::skills::MAX_SKILL_BYTES;
 use crate::{Executor, Profile};
+
+const FOREIGN_HOLD_SECS: u64 = 24 * 60 * 60;
+
+impl LessonsPull {
+    pub(super) fn foreign_compaction(&self) -> bool {
+        self.compaction && self.commit.is_empty()
+    }
+
+    pub(super) fn holds_fitting(&self, now: u64) -> bool {
+        self.compaction
+            && (!self.foreign_compaction() || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
+    }
+
+    pub(super) fn foreign_notice(&self, now: u64) -> String {
+        let mut why = String::from(
+            "A compaction from another boss, or one this boss lost track of: review it on GitHub, \
+             or decline it here",
+        );
+        if !self.holds_fitting(now) {
+            why += ". This compaction has been open over 24 hours. New lessons are fitted while \
+                    space remains in the skill";
+        }
+        why
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,11 +53,22 @@ pub(super) struct State {
     seen: String,
     /// After a decline, a fresh size refusal and the end of the wait are both required.
     declined_at: Option<u64>,
-    /// Fetching the branch doesn't update the reading copy's checkout.
+    /// The checked input while opening a compaction; otherwise a local scheduling hint.
     local: Option<String>,
+    /// Kept across a lost create reply, until the pull request is recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening: Option<Opening>,
     pub(super) retry_at: u64,
     /// Propose even a small queue once the fetched branch contains this merge.
     pub(super) flush_after: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Opening {
+    base: String,
+    file: String,
+    rewrite_blob: String,
+    warning: String,
 }
 
 fn digest(text: &str) -> String {
@@ -84,6 +120,7 @@ impl State {
 
     pub(super) fn finished(&mut self, text: &str, flush_after: Option<&str>) {
         self.seen = digest(text);
+        self.opening = None;
         self.declined_at = None;
         self.pending = false;
         self.retry_at = 0;
@@ -91,7 +128,8 @@ impl State {
     }
 
     pub(super) fn due(&self, repo: &Repo, now: u64) -> bool {
-        (self.pending && !self.waiting(now))
+        self.opening.is_some()
+            || (self.pending && !self.waiting(now))
             || (self.declined_at.is_none()
                 && local_candidate(repo)
                     .is_some_and(|hash| hash != self.seen && self.local.as_ref() != Some(&hash)))
@@ -103,6 +141,46 @@ impl State {
         let attempt = self.retry_at.max(self.declined_at.unwrap_or_default());
         format!("{BRANCH}compact-{}-{attempt}", &digest(text)[..16])
     }
+
+    pub(super) fn remember_opening(
+        &mut self,
+        base: &str,
+        skill: &Skill,
+        rewrite_blob: String,
+        warning: &str,
+    ) {
+        // Fetching doesn't update the reading copy. Record the input used to name the branch.
+        self.local = Some(digest(&skill.text));
+        self.opening = Some(Opening {
+            base: base.to_owned(),
+            file: skill.file.clone(),
+            rewrite_blob,
+            warning: warning.to_owned(),
+        });
+    }
+
+    fn opening_for(&self, suffix: &str, file: &str) -> Option<&Opening> {
+        let (hash, attempt) = suffix.split_once('-')?;
+        let local = self.local.as_deref()?;
+        self.opening.as_ref().filter(|opening| {
+            !attempt.is_empty() && local.get(..16) == Some(hash) && opening.file == file
+        })
+    }
+}
+
+/// Compare the committed bytes without decoding an arbitrary head as lossy UTF-8.
+pub(super) async fn skill_blob(repo: &Repo, head: &str, file: &str) -> Result<Option<String>> {
+    let entry = git(&repo.path, &["ls-tree", "-z", head, "--", file]).await?;
+    let Some((metadata, path)) = entry.split_once('\t') else {
+        return Ok(None);
+    };
+    if path.strip_suffix('\0') != Some(file) {
+        return Ok(None);
+    }
+    Ok(metadata
+        .strip_prefix("100644 blob ")
+        .or_else(|| metadata.strip_prefix("100755 blob "))
+        .map(str::to_owned))
 }
 
 /// A clone can already be full before the first gathering. This is only a scheduling
@@ -127,27 +205,29 @@ fn local_candidate(repo: &Repo) -> Option<String> {
     })
 }
 
-/// The local record can be missing after a lost create reply, a reopen on GitHub,
-/// or a proposal from another boss. Watch such a pull, but never adopt its head as
-/// a rewrite we checked ourselves.
+/// Recover a lost create reply only for the rewrite we checked. Otherwise just watch
+/// the open pull request, which may have been reopened or proposed by another boss.
 pub(super) async fn existing(
-    api: &dyn Api,
+    github: &dyn Github,
     profile: &Profile,
     repo: &Repo,
     skill: &Skill,
     base: &str,
     now: u64,
 ) -> Result<Option<String>> {
+    let api = github.api();
     let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
     let prefix = format!("{BRANCH}compact-");
+    let state = Store::read(&profile.dir, repo)?.compaction;
+    let mut found = None;
     let mut after = None;
-    loop {
+    'pages: loop {
         let data = crate::pulls::reviews::confirmed(
             api.graphql(
                 "query OpenCompactions($owner: String!, $name: String!, $after: String) {
                     repository(owner: $owner, name: $name) {
                         pullRequests(states: OPEN, first: 100, after: $after) {
-                            nodes { number headRefName isCrossRepository }
+                            nodes { number headRefName isCrossRepository createdAt }
                             pageInfo { hasNextPage endCursor }
                         }
                     }
@@ -160,40 +240,33 @@ pub(super) async fn existing(
         let missing = "GitHub didn't list open pull requests completely";
         for pr in pulls["nodes"].as_array().context(missing)? {
             let branch = pr["headRefName"].as_str().context(missing)?;
-            if !branch.starts_with(&prefix) || pr["isCrossRepository"].as_bool().context(missing)? {
+            let Some(suffix) = branch.strip_prefix(&prefix) else {
+                continue;
+            };
+            if pr["isCrossRepository"].as_bool().context(missing)? {
                 continue;
             }
             let number = pr["number"].as_u64().context(missing)?;
-            let url = format!("https://{}/{}/pull/{number}", repo.host, repo.slug);
-            let why = "already open on GitHub; review it there or with the boss that opened it";
-            Store::update(&profile.dir, repo, |store| {
-                if store.pull.is_none() {
-                    store.pull = Some(LessonsPull {
-                        number,
-                        url: url.clone(),
-                        branch: branch.to_owned(),
-                        file: skill.file.clone(),
-                        base: base.to_owned(),
-                        labels: Vec::new(),
-                        at_unix: now,
-                        lessons: Vec::new(),
-                        compaction: true,
-                        size_warning: String::new(),
-                        commit: String::new(),
-                        following: Following {
-                            waiting: Some(why.into()),
-                            ..Following::default()
-                        },
-                        repair: None,
-                    });
-                    store.compaction.retry_at = 0;
-                }
-            })?;
-            return Ok(Some(format!("Lessons compaction {url} is {why}")));
+            let at_unix = crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?;
+            let checked = if let Some(opening) = state.opening_for(suffix, &skill.file) {
+                let head = github.fetch_branch(repo, branch).await?;
+                let blob = skill_blob(repo, &head, &skill.file).await?;
+                (blob.as_ref() == Some(&opening.rewrite_blob)).then_some(head)
+            } else {
+                None
+            };
+            // Keep the first foreign pull as a fallback, but don't let it hide our own.
+            let done = checked.is_some() || state.opening.is_none();
+            if found.is_none() || done {
+                found = Some((number, branch.to_owned(), at_unix, checked));
+            }
+            if done {
+                break 'pages;
+            }
         }
         let page = &pulls["pageInfo"];
         if !page["hasNextPage"].as_bool().context(missing)? {
-            return Ok(None);
+            break;
         }
         let cursor = page["endCursor"].as_str().context(missing)?;
         ensure!(
@@ -202,6 +275,52 @@ pub(super) async fn existing(
         );
         after = Some(cursor.to_owned());
     }
+    let Some((number, branch, at_unix, checked)) = found else {
+        return Ok(None);
+    };
+    let url = format!("https://{}/{}/pull/{number}", repo.host, repo.slug);
+    Store::update(&profile.dir, repo, |store| {
+        if let Some(open) = &store.pull {
+            return Ok(Some(format!(
+                "Already following lessons pull request {}",
+                open.url
+            )));
+        }
+        ensure!(
+            store.compaction.opening == state.opening && store.compaction.local == state.local,
+            "the compaction changed while checking open pull requests"
+        );
+        let mut pull = LessonsPull {
+            number,
+            url: url.clone(),
+            branch,
+            file: skill.file.clone(),
+            base: base.to_owned(),
+            labels: Vec::new(),
+            at_unix,
+            lessons: Vec::new(),
+            compaction: true,
+            size_warning: String::new(),
+            commit: String::new(),
+            following: Following::opened(),
+            repair: None,
+        };
+        let notice = if let (Some(opening), Some(head)) = (state.opening, checked) {
+            pull.base = opening.base;
+            pull.size_warning = opening.warning;
+            pull.commit = head;
+            store.compaction.finished(&skill.text, None);
+            format!("Recovered lessons compaction {url} for its owner to approve")
+        } else {
+            let why = pull.foreign_notice(now);
+            pull.following.waiting = Some(why.clone());
+            store.compaction.retry_at = 0;
+            store.compaction.opening = None;
+            format!("Lessons compaction {url}: {why}")
+        };
+        store.pull = Some(pull);
+        Ok(Some(notice))
+    })?
 }
 
 /// Whether `commit`, the merge of a pull [`existing`] found, compacted `file`: it changed
@@ -266,10 +385,11 @@ pub(super) async fn draft(
     let state = Store::read(&profile.dir, repo)?.compaction;
     if !candidate(&skill.text) || (state.declined_at.is_none() && state.seen == digest(&skill.text))
     {
-        if state.pending || state.local != local {
+        if state.pending || state.local != local || state.opening.is_some() {
             Store::update(&profile.dir, repo, |store| {
                 store.compaction.pending = false;
                 store.compaction.local = local;
+                store.compaction.opening = None;
             })?;
         }
         return Ok(None);
@@ -287,6 +407,7 @@ pub(super) async fn draft(
         store.compaction.retry_at = now.saturating_add(3600);
         store.compaction.pending = true;
         store.compaction.local = local;
+        store.compaction.opening = None;
         true
     })?;
     ensure!(

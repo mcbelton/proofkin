@@ -466,7 +466,7 @@ pub(super) async fn follow(
     let Some(pull) = store.pull else {
         return Ok(Followed::default());
     };
-    if pull.compaction && pull.commit.is_empty() {
+    if pull.foreign_compaction() {
         // Found on GitHub rather than validated by this boss: only watch its outcome.
         return Ok(Followed::default());
     }

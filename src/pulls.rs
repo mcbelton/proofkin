@@ -753,11 +753,23 @@ impl MergedPullRequest {
 /// Where a pull request stands, as GitHub says (see [`pull_outcome`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PullOutcome {
-    Open,
+    /// Still open, with its creation time in Unix seconds when supplied.
+    Open(Option<u64>),
     /// It merged, as this commit.
     Merged(String),
     /// It closed without being merged, at this Unix second if GitHub supplied it.
     Closed(Option<u64>),
+}
+
+pub(crate) fn pull_time(value: &serde_json::Value) -> Result<Option<u64>> {
+    value
+        .as_str()
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .context("invalid pull request time")?
+        .map(|at| at.timestamp().try_into())
+        .transpose()
+        .context("pull request time before the Unix epoch")
 }
 
 /// Whether pull request `number` of `slug` is open, merged (and as which commit), or closed
@@ -768,7 +780,7 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
         .with_context(|| format!("{slug} isn't owner/name"))?;
     let data = reviews::confirmed(
         api.graphql(
-            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state closedAt mergeCommit { oid } } } }",
+            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state createdAt closedAt mergeCommit { oid } } } }",
             json!({ "owner": owner, "name": name, "number": number }),
         )
         .await?,
@@ -777,16 +789,10 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
     match pr["state"].as_str() {
         Some("MERGED") => {}
         Some("CLOSED") => {
-            let closed = pr["closedAt"]
-                .as_str()
-                .map(chrono::DateTime::parse_from_rfc3339)
-                .transpose()
-                .context("invalid pull request close time")?
-                .map(|at| at.timestamp().try_into())
-                .transpose()?;
+            let closed = pull_time(&pr["closedAt"]).context("invalid pull request close time")?;
             return Ok(PullOutcome::Closed(closed));
         }
-        Some(_) => return Ok(PullOutcome::Open),
+        Some(_) => return Ok(PullOutcome::Open(pull_time(&pr["createdAt"])?)),
         None => bail!("GitHub didn't say whether pull request #{number} of {slug} merged"),
     }
     let oid = pr["mergeCommit"]["oid"]
@@ -802,7 +808,7 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
 pub(crate) async fn merge_commit(api: &dyn Api, slug: &str, number: u64) -> Result<Option<String>> {
     Ok(match pull_outcome(api, slug, number).await? {
         PullOutcome::Merged(commit) => Some(commit),
-        PullOutcome::Open | PullOutcome::Closed(_) => None,
+        PullOutcome::Open(_) | PullOutcome::Closed(_) => None,
     })
 }
 
