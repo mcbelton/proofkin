@@ -209,6 +209,28 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
         snapshot(&self.inner.slot.lock().unwrap())
     }
 
+    #[cfg(test)]
+    pub fn refresh_count(&self) -> u64 {
+        *self.inner.ended.borrow()
+    }
+
+    #[cfg(test)]
+    pub fn age_by(&self, age: Duration) {
+        let mut slot = self.inner.slot.lock().unwrap();
+        *slot.at.as_mut().expect("a warm snapshot") -= age;
+    }
+
+    /// After checking a snapshot off-thread, start work only if it is still current
+    /// and no other reader or background refresh has already started it.
+    pub fn refresh_if(&self, stale: impl FnOnce(&T) -> bool) -> bool {
+        let mut slot = self.inner.slot.lock().unwrap();
+        if slot.refreshing || !slot.value.as_ref().is_some_and(stale) {
+            return false;
+        }
+        begin(&self.inner, &mut slot);
+        true
+    }
+
     /// [`Cached::get`], and whether this call started the refresh that runs: that one began
     /// after anything the caller saw before it.
     pub fn fetch(&self) -> (Snapshot<T>, bool) {
