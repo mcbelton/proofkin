@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gh_auth::GhAccount;
 use crate::profile::GithubAuth;
+use crate::repo_account::RepoAccount;
 use crate::shares::DATA_SHARE;
 use crate::{Access, Profile, Provider};
 
@@ -336,12 +337,114 @@ pub fn facts(profile: &Profile, accounts: &[GhAccount]) -> Result<Facts> {
     })
 }
 
-/// The GitHub CLI's account to use on `host`: its active one there, else its first.
-fn pick_account<'a>(accounts: &'a [GhAccount], host: &str) -> Option<&'a GhAccount> {
+/// Prefer the repository's saved login if signed in, then the active one, then the first.
+fn pick_account<'a>(
+    accounts: &'a [GhAccount],
+    host: &str,
+    saved: Option<&str>,
+) -> Option<&'a GhAccount> {
     accounts
         .iter()
-        .find(|a| a.host == host && a.active)
-        .or_else(|| accounts.iter().find(|a| a.host == host))
+        .filter(|a| a.host.eq_ignore_ascii_case(host))
+        .min_by_key(|a| {
+            let different = saved.is_some_and(|user| !user.eq_ignore_ascii_case(&a.login));
+            (different, !a.active)
+        })
+}
+
+/// A link refusal both Get started and Link repo can hand to Connect a repository.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConnectInstead {
+    reason: String,
+    host: String,
+    url: String,
+    account: Option<String>,
+    login_command: Option<String>,
+    work: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_note: Option<String>,
+}
+
+impl std::fmt::Display for ConnectInstead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} Use Connect a repository in Settings with {}.",
+            self.reason, self.url
+        )?;
+        if let Some(login) = &self.account {
+            write!(
+                f,
+                " The GitHub CLI is signed in as {login} on {}.",
+                self.host
+            )?;
+        } else if let Some(command) = &self.login_command {
+            write!(f, " To sign in, run: {command}")?;
+        }
+        if let Some(note) = &self.work_note {
+            write!(f, "\n{note}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConnectInstead {}
+
+/// Check before looking up the profile's token or checking grants. `proofkin start` has
+/// already listed the CLI's accounts; the web UI needs them only for another host.
+pub(crate) async fn check_link_host(
+    profile: &Profile,
+    input: &str,
+    accounts: Option<&[GhAccount]>,
+) -> Result<()> {
+    let Some(profile_host) = profile.github_host() else {
+        return Ok(());
+    };
+    let (host, slug) = crate::github::parse_link(input, &profile_host)?;
+    if host == profile_host {
+        return Ok(());
+    }
+    let url = format!("https://{host}/{slug}");
+    let repo = crate::repo_connect::recognize(&url)?;
+    let listed;
+    let accounts = match accounts {
+        Some(accounts) => accounts,
+        None => {
+            listed = tokio::task::spawn_blocking(crate::github::gh_accounts).await?;
+            &listed
+        }
+    };
+    let work_accounts = crate::work_guard::WorkAccounts::or_strict(profile);
+    let kept = work_accounts.kept_account(&repo);
+    let host = repo.host;
+    let saved = match kept {
+        Some(RepoAccount::GhAuth { user }) => Some(user.as_str()),
+        _ => None,
+    };
+    let account = pick_account(accounts, &host, saved).map(|a| a.login.clone());
+    let offered = account.clone().map(|user| RepoAccount::GhAuth { user });
+    // Connect defaults to keeping an existing connection, including a token.
+    let work = work_accounts
+        .reason_with_account(&host, kept.or(offered.as_ref()))
+        .is_some();
+    anyhow::bail!(ConnectInstead {
+        reason: format!(
+            "{slug} is on {host}. Link repo uses the profile's own GitHub account, \
+             and profile '{}' is signed in on {profile_host}.",
+            profile.name
+        ),
+        login_command: account
+            .is_none()
+            .then(|| format!("gh auth login --hostname {host}")),
+        work_note: work.then(|| format!(
+            "This work repository goes only to company-managed members. For its runs, \
+             choose its own tracker on {host} (own) or disable tracking (off)."
+        )),
+        host,
+        url,
+        account,
+        work,
+    })
 }
 
 /// What `proofkin start` was asked to do.
@@ -420,9 +523,9 @@ async fn link(
         .as_ref()
         .map(|GithubAuth::Gh { host, .. }| host);
     let default_host = signed_in.map_or(crate::github::default_host(), String::as_str);
-    let (host, slug) = crate::github::parse_repo(repo, default_host)?;
+    let (host, slug) = crate::github::parse_link(repo, default_host)?;
     if signed_in.is_none() && profile.config.owner.is_none() {
-        let account = pick_account(accounts, &host).with_context(|| {
+        let account = pick_account(accounts, &host, None).with_context(|| {
             format!(
                 "the GitHub CLI has no account on {host}: run gh auth login --hostname {host}, \
                  then proofkin start again"
@@ -443,6 +546,7 @@ async fn link(
         println!("{slug} is linked already, as folder {}.", linked.name);
         return Ok(());
     }
+    check_link_host(&profile, repo, Some(accounts)).await?;
     let (repo, _) = crate::github::link(&profile, repo, name, Access::WorkspaceWrite, checks)
         .await
         .with_context(|| format!("linking {slug}"))?;
@@ -461,7 +565,7 @@ async fn ask_through(profile: &Profile, accounts: &[GhAccount]) -> Result<()> {
         println!("1. {}", steps[0].detail);
     }
     if facts.github.is_none() && profile.config.owner.is_none() {
-        match pick_account(accounts, crate::github::default_host()) {
+        match pick_account(accounts, crate::github::default_host(), None) {
             Some(account) => {
                 let question = format!(
                     "2. Use the GitHub CLI's account {} on {} for GitHub? [Y/n] ",
@@ -530,8 +634,170 @@ fn yes(question: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    /// Give just this test the account-listing fixture and a local stand-in for git clone.
+    pub(crate) fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
+        const DIR: &str = "PROOFKIN_TEST_LINK_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(run(Path::new(&dir))));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let launcher = |name: &str, windows: &str, unix: &str| {
+            let path = dir
+                .join(name)
+                .with_extension(if cfg!(windows) { "cmd" } else { "" });
+            fs::write(&path, if cfg!(windows) { windows } else { unix }).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        fs::write(
+            dir.join("gh.cjs"),
+            include_str!("../tests/fixtures/tracker_gh.cjs"),
+        )
+        .unwrap();
+        let gh = launcher(
+            "gh",
+            "@node \"%~dp0gh.cjs\" %*\r\n",
+            "#!/bin/sh\nexec node \"$(dirname \"$0\")/gh.cjs\" \"$@\"\n",
+        );
+        let git = launcher(
+            "git",
+            "@echo off\r\nif \"%~1\"==\"clone\" (mkdir \"%~4\\.git\") else (echo main)\r\n",
+            "#!/bin/sh\nif [ \"$1\" = clone ]; then mkdir -p \"$4/.git\"; else echo main; fi\n",
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(DIR, dir)
+            .env("PROOFKIN_HOME", dir)
+            .env_remove("PROOFKIN_WORK_DIR")
+            .env("PROOFKIN_GH", gh)
+            .env("PROOFKIN_GIT", git)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{}{stdout}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn start_offers_connect_on_another_host_and_still_links_on_its_own() {
+        with_fake_gh(
+            "start::tests::start_offers_connect_on_another_host_and_still_links_on_its_own",
+            async |dir| {
+                let profile = Profile::open("alice").unwrap();
+                profile.set_github("alice", "github.com").unwrap();
+                let status = dir.join("auth-status.json");
+                let mut hosts = json!({
+                    "github.com": [{"state":"success", "login":"alice"}],
+                    "corp.ghe.com": [{"state":"success", "login":"alice-corp"}]
+                });
+                let args = |repo: &str| StartArgs {
+                    repo: Some(repo.into()),
+                    ..StartArgs::default()
+                };
+                for signed_in in [true, false] {
+                    if !signed_in {
+                        hosts["corp.ghe.com"] = json!([]);
+                    }
+                    fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                    let error = run("alice", args("corp.ghe.com/acme/app"))
+                        .await
+                        .unwrap_err();
+                    let connect = error.downcast_ref::<ConnectInstead>().unwrap();
+                    assert_eq!(connect.url, "https://corp.ghe.com/acme/app");
+                    assert!(connect.work);
+                    let message = error.to_string();
+                    assert!(message.contains("Connect a repository"));
+                    assert!(message.contains("company-managed members"));
+                    assert!(message.contains(if signed_in {
+                        "alice-corp"
+                    } else {
+                        "gh auth login --hostname corp.ghe.com"
+                    }));
+                }
+                assert!(!profile.repos_path().exists());
+                run("alice", args("acme/app")).await.unwrap();
+                let repos = crate::github::RepoStore::load(&profile.repos_path()).unwrap();
+                let repo = repos.get("app").unwrap();
+                assert_eq!(repo.host, "github.com");
+                assert_eq!(repo.slug, "acme/app");
+                assert_eq!(repo.branch, "main");
+                assert!(profile.shares().unwrap().get("app").is_some());
+            },
+        );
+    }
+
+    #[test]
+    fn another_spelling_of_the_profiles_host_links_as_its_own() {
+        with_fake_gh(
+            "start::tests::another_spelling_of_the_profiles_host_links_as_its_own",
+            async |dir| {
+                let hosts = json!({"github.com": [{"state":"success", "login":"alice"}]});
+                fs::write(
+                    dir.join("auth-status.json"),
+                    json!({"hosts": hosts}).to_string(),
+                )
+                .unwrap();
+                let args = |repo: &str| StartArgs {
+                    repo: Some(repo.into()),
+                    ..StartArgs::default()
+                };
+                let alice = Profile::open("alice").unwrap();
+                for repo in [
+                    "https://www.github.com/acme/app",
+                    "https://GitHub.com/acme/app",
+                    "https://GitHub.com/acme/web",
+                    "WWW.GitHub.com/acme/api",
+                ] {
+                    run("alice", args(repo)).await.expect(repo);
+                }
+                assert_eq!(alice.reload().unwrap().github_host().unwrap(), "github.com");
+                let repos = crate::github::RepoStore::load(&alice.repos_path()).unwrap();
+                let linked: Vec<_> = repos
+                    .repos
+                    .iter()
+                    .map(|r| (r.host.as_str(), r.slug.as_str()))
+                    .collect();
+                assert_eq!(
+                    linked,
+                    [
+                        ("github.com", "acme/app"),
+                        ("github.com", "acme/web"),
+                        ("github.com", "acme/api")
+                    ]
+                );
+
+                let bob = Profile::open("bob").unwrap();
+                bob.set_github("bob-corp", "corp.ghe.com").unwrap();
+                let error = run("bob", args("https://www.github.com/acme/app"))
+                    .await
+                    .unwrap_err();
+                let connect = error.downcast_ref::<ConnectInstead>().unwrap();
+                assert_eq!(connect.host, "github.com");
+                assert_eq!(connect.url, "https://github.com/acme/app");
+                assert_eq!(connect.account.as_deref(), Some("alice"));
+                assert!(!connect.work);
+            },
+        );
+    }
 
     fn account(scopes: Option<&[&str]>) -> Option<Account> {
         Some(Account {

@@ -482,7 +482,7 @@ async function submitGithubLogin(e) {
 function openRepoDialog() {
   prepareDialog("#repo-dialog");
   $("#repo-form").reset();
-  $("#repo-error").textContent = "";
+  clearRepoLinkError($("#repo-error"));
   const peers = state.trusted.filter((t) => t.can_delegate);
   $("#repo-grant").replaceChildren(...(peers.length
     ? peers.map((t) => el("label", { class: "check" }, el("input", { type: "checkbox", value: t.name }),
@@ -492,16 +492,44 @@ function openRepoDialog() {
   $("#repo-slug").focus();
 }
 
+function clearRepoLinkError(error) {
+  error.textContent = "";
+  error.parentNode.querySelector(".repo-connect-instead")?.remove();
+}
+
+/** Link repo and Get started get the same offer for another GitHub host. */
+function showRepoLinkError(error, err, submit) {
+  const connect = err.body?.connect;
+  if (!connect) {
+    showRequestError(error, err);
+    return;
+  }
+  const { reason, account, host, login_command, work, work_note, url } = connect;
+  error.replaceChildren(reason, el("br"), account
+    ? `Connect a repository offers the GitHub CLI account ${account} on ${host}.`
+    : el("span", {}, "To sign in, run: ", el("code", {}, ...wholeWords(login_command))));
+  if (work && work_note) error.append(el("br"), work_note);
+  const button = el("button", {
+    type: "button", class: "btn small repo-connect-instead", "aria-describedby": error.id,
+    onclick: (e) => openRepoConnect(e, url, account),
+  }, "Connect a repository…");
+  error.after(button);
+  if (document.activeElement === submit) button.focus();
+}
+
 async function submitRepo(e) {
   e.preventDefault();
   const button = $("#repo-submit");
   if (buttonBusy(button)) return;
-  $("#repo-error").textContent = "Cloning…";
+  const error = $("#repo-error");
+  const repo = $("#repo-slug").value.trim();
+  clearRepoLinkError(error);
+  error.textContent = "Cloning…";
   try {
     const res = await busyButton(button, "Cloning…", () => api("/api/repos", {
       method: "POST",
       body: JSON.stringify({
-        repo: $("#repo-slug").value.trim(),
+        repo,
         name: $("#repo-name").value.trim() || null,
         access: $("#repo-access").value,
         checks: $("#repo-checks").value.split("\n"),
@@ -519,7 +547,7 @@ async function submitRepo(e) {
       else $("#checks-detect-dialog").addEventListener("close", () => offerRepoSkill(linked), { once: true });
     });
   } catch (err) {
-    $("#repo-error").textContent = err.message;
+    if ($("#repo-dialog").open && $("#repo-slug").value.trim() === repo) showRepoLinkError(error, err, button);
   }
 }
 

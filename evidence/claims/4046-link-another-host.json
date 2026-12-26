@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "LINK-ANOTHER-GITHUB-HOST",
+      "area": "connect a repository",
+      "claim": "For another GitHub host, Link repo and Get started refuse the link with the URL for Connect a repository and the host's GitHub CLI login or sign-in command. The work warning follows the repository's saved account or token when present, otherwise the offered login. Linking on the profile's own host still works.",
+      "tests": [
+        "lib::ui::repo_links::link_repo_offers_the_hosts_login_and_warns_only_for_work",
+        "lib::start::start_offers_connect_on_another_host_and_still_links_on_its_own"
+      ]
+    },
+    {
+      "id": "LINK-ANOTHER-GITHUB-HOST-UI",
+      "area": "connect a repository",
+      "claim": "Link repo and Get started show the same host mismatch, account or sign-in command, and managed-member and tracker guidance only for work repositories. Both open Connect with the URL filled in and the suggested login selected for a new connection.",
+      "tests": [
+        "ui::link_repo_and_get_started_offer_connect_with_the_other_hosts_url_and_account_or_login_command"
+      ]
+    }
+  ]
+}
