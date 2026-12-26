@@ -1335,8 +1335,8 @@ requests beside them never wait for the slow work (#3180):
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock or a peer, even while plans run (#3688). The exceptions:
-`GET /api/state` waits for a change its snapshot doesn't show yet, and `GET /api/skills`
-with `Cache-Control: no-cache` waits for a refresh (both below). Session
+`GET /api/state` and `GET /api/skills` can wait for changes their snapshots don't show
+yet (both below). Session
 authentication still checks the signed-in devices file so revocation takes effect at once.
 The [performance check](#the-performance-check) includes authentication in the 100 ms
 budget for every API request during load.
@@ -1353,7 +1353,8 @@ Each answer in the table keeps every field it had, and adds two:
 
 The agent prepares the first page, skills and worker snapshots before advertising the UI link
 ([#3688](https://github.com/mcbelton/proofkin/issues/3688)). A read after five seconds starts
-a background refresh, as does `?refresh=1`. Tool and factory changes refresh skills, and
+a background refresh for the page and workers, but not for skills. `?refresh=1` starts
+a refresh for any of the three. Tool and factory changes refresh skills, and
 worker, peer, sign-in or folder changes refresh workers. Live events refresh the page
 snapshot, at least 250 ms after its last refresh ended, while a page's stream is open or for
 a minute after a read of `GET /api/state`. Otherwise an event only marks the snapshot stale,
@@ -1364,9 +1365,13 @@ from, such as whether a linked repository has a CI workflow, and the saved peer 
 which commands such as `proofkin peers ignore` change, and waits the same way when they
 changed. If that refresh takes longer, such as while a slow peer holds it up,
 the read answers from the last snapshot with `state_refreshing: true`.
-An edit that publishes changes gives the snapshots up to a second to catch up. The page reads
-`GET /api/skills` with `Cache-Control: no-cache`, which waits up to five seconds for a refresh,
-so it shows a skill edited outside it. Other reads don't wait, except the New worker dialog's.
+An edit that publishes changes gives the snapshots up to a second to catch up.
+`GET /api/skills` checks the modification times and sizes of the folders and files the
+listing depends on, including sharing scopes, agents and plugins. Unless they changed,
+it reuses the listing without scanning folders or reading file contents. If they changed,
+it waits up to five seconds for the updated listing. Opening **Skills** or **Plugins & tools**
+reads the list again, so a skill saved from a terminal shows without a page reload.
+Other reads don't wait, except the New worker dialog's.
 The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
 If a refresh finds a change without a live event, it notifies open pages. A page keeps

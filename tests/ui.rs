@@ -38046,6 +38046,26 @@ async fn the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_own
     agent.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_open_skills_list_shows_a_skill_written_from_a_terminal_on_its_next_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skills_read.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .arg(profile.skills().dir())
+        .output()
+        .await
+        .expect("node must be installed to run the Skills list test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    agent.shutdown().await;
+}
+
 /// Plugins & tools › Skills edits your own skills and customizes built-in ones (#2021;
 /// tests/skill_edit.test.cjs, on the page's own scripts against the owner's web UI): Edit,
 /// beside Remove and in the skill's dialog, fills the form with the skill's text in Write mode,

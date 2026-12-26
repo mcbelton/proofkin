@@ -1,9 +1,92 @@
 use super::*;
-use axum::http::HeaderMap;
 
-pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<Value>> {
-    cached::Cached::new(Duration::from_secs(5), move || {
-        Arc::new(skills_json(&profile))
+pub(super) struct SkillListing {
+    pub(super) listing: Value,
+    files: FileStamps,
+}
+
+// A touch without a change to the answer shouldn't send a tools event.
+impl PartialEq for SkillListing {
+    fn eq(&self, other: &Self) -> bool {
+        self.listing == other.listing
+    }
+}
+
+type FileStamp = Result<(SystemTime, u64), std::io::ErrorKind>;
+type FileStamps = BTreeMap<PathBuf, FileStamp>;
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    path.metadata()
+        .and_then(|meta| Ok((meta.modified()?, meta.len())))
+        .map_err(|e| e.kind())
+}
+
+/// Discover paths only when building the listing. Watch the folders for new
+/// entries (even when the folder doesn't exist yet) and the files for edits.
+fn skill_files(profile: &Profile) -> FileStamps {
+    let mut files = FileStamps::new();
+    let mut record = |path: PathBuf| {
+        let stamp = file_stamp(&path);
+        files.insert(path, stamp);
+    };
+    record(profile.dir.join("plugins.json"));
+    for folder in ["skills", "agents", "factory/agents"] {
+        let dir = profile.dir.join(folder);
+        record(dir.clone());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if folder == "factory/agents" {
+                record(path.join("state.json"));
+            } else if folder == "skills" && entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                record(path.join("SKILL.md"));
+                record(path);
+            } else if path.extension().is_some_and(|ext| ext == "md")
+                || (folder == "skills" && entry.file_name() == crate::knowledge::scope::FILE)
+            {
+                record(path);
+            }
+        }
+    }
+
+    // The plugin index can name nonstandard skill folders.
+    let store = profile.plugins();
+    let plugins = match store.list() {
+        Ok(plugins) => plugins,
+        Err(e) => {
+            eprintln!("cannot check installed skill paths: {e:#}");
+            return files;
+        }
+    };
+    for plugin in plugins.into_iter().filter(|p| p.enabled) {
+        let root = store.plugin_dir(&plugin.name);
+        for file in plugin
+            .skills
+            .iter()
+            .map(|s| &s.path)
+            .chain(plugin.agents.iter().map(|a| &a.path))
+        {
+            let path = root.join(file);
+            for part in path.ancestors().take_while(|p| p.starts_with(&root)) {
+                files
+                    .entry(part.to_owned())
+                    .or_insert_with(|| file_stamp(part));
+            }
+        }
+    }
+    files
+}
+
+pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<SkillListing>> {
+    // File stamps and tools/factory events invalidate this listing, not its age.
+    cached::Cached::new(Duration::MAX, move || {
+        // Stamp before reading: a concurrent edit mustn't look already covered.
+        Arc::new(SkillListing {
+            files: skill_files(&profile),
+            listing: skills_json(&profile),
+        })
     })
 }
 
@@ -29,12 +112,41 @@ fn skills_json(profile: &Profile) -> Value {
     json!({ "skills": listed, "agents": skills.agents() })
 }
 
-/// The last listing, or with `Cache-Control: no-cache`, as the page asks, one that shows the
-/// skill files as they are now: no event says that one was edited outside the page.
+/// A terminal edit sends no event. Join an existing refresh if it might cover
+/// the edit, then recheck in case it started before the edit.
+async fn current_skills(
+    s: &AppState,
+    query: &cached::Refresh,
+) -> Result<cached::Snapshot<Arc<SkillListing>>, ApiError> {
+    let until = tokio::time::Instant::now() + live::READ_WAIT;
+    let mut kept = s.skills.read(query);
+    while let Some(last) = &kept.value {
+        let check = last.clone();
+        let changed = tokio::task::spawn_blocking(move || {
+            check
+                .files
+                .iter()
+                .any(|(path, stamp)| file_stamp(path) != *stamp)
+        });
+        let Ok(result) = tokio::time::timeout_at(until, changed).await else {
+            break;
+        };
+        if !result.map_err(internal)? {
+            break;
+        }
+        let started = s.skills.refresh_if(|now| Arc::ptr_eq(now, last));
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        kept = s.skills.settled_within(left).await;
+        if started || kept.refreshing || tokio::time::Instant::now() >= until {
+            break;
+        }
+    }
+    Ok(kept)
+}
+
 pub(super) async fn list_skills(
     State(s): State<AppState>,
     Query(query): Query<cached::Refresh>,
-    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     #[derive(Serialize)]
     struct Listing<'a> {
@@ -43,20 +155,13 @@ pub(super) async fn list_skills(
         state_at_ms: Option<u128>,
         state_refreshing: bool,
     }
-    let current = headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("no-cache"));
-    let kept = if current {
-        s.skills.refreshed_within(live::READ_WAIT).await
-    } else {
-        s.skills.read(&query)
-    };
+    let kept = current_skills(&s, &query).await?;
     Ok(Json(Listing {
-        listing: kept
+        listing: &kept
             .value
             .as_deref()
-            .ok_or_else(|| internal("no skills listing yet"))?,
+            .ok_or_else(|| internal("no skills listing yet"))?
+            .listing,
         state_at_ms: kept.at_ms,
         state_refreshing: kept.refreshing,
     })

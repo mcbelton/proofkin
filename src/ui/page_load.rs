@@ -233,7 +233,85 @@ async fn the_new_worker_dialog_reads_folders_changed_in_a_terminal() {
 }
 
 #[tokio::test]
-async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
+async fn page_reads_scan_skills_once_per_file_or_folder_change() {
+    use std::fs::{self, File};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let read = async |path: &str, reload: bool| {
+        let mut headers = vec![("Authorization", bearer.as_str())];
+        if reload {
+            headers.push(("Cache-Control", "no-cache"));
+        }
+        let reply = get(port, path, &headers).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    let check = async |scans| {
+        let answer = read("/api/skills", false).await;
+        assert_eq!(answer["state_refreshing"], false);
+        assert_eq!(s.skills.refresh_count(), scans);
+        assert_eq!(read("/api/skills", true).await, answer);
+        assert_eq!(s.skills.refresh_count(), scans);
+        answer
+    };
+    let touch = |path: &std::path::Path, seconds| {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    };
+    let warm = s.skills.refresh_count();
+    for _ in 0..5 {
+        // Space the loads beyond the ordinary five-second snapshot lifetime.
+        s.skills.age_by(Duration::from_secs(10));
+        check(warm).await;
+    }
+    let skills = s.info.profile.skills();
+    skills.add("style", "Use tabs.").unwrap();
+    let file = skills.dir().join("style.md");
+    touch(&file, 1_700_000_000);
+    check(warm + 1).await;
+    touch(&file, 1_700_000_010);
+    let (one, two) = tokio::join!(check(warm + 2), check(warm + 2));
+    assert_eq!(one, two);
+    fs::write(&file, "---\ndescription: Use spaces\n---\nUse spaces.").unwrap();
+    // A different size still gives away an edit within one filesystem clock tick.
+    touch(&file, 1_700_000_010);
+    let edited = check(warm + 3).await;
+    assert!(
+        edited["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "style" && skill["description"] == "Use spaces")
+    );
+
+    let folder = skills.dir().join("nested");
+    fs::create_dir(&folder).unwrap();
+    let nested = folder.join("SKILL.md");
+    fs::write(&nested, "Nested skill").unwrap();
+    touch(&nested, 1_700_000_030);
+    check(warm + 4).await;
+    touch(&nested, 1_700_000_040);
+    check(warm + 5).await;
+    fs::remove_file(&nested).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    check(warm + 6).await;
+
+    read("/api/skills?refresh=1", false).await;
+    s.skills.settled_within(Duration::from_secs(10)).await;
+    check(warm + 7).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn tools_and_factory_events_refresh_skills_before_the_next_read() {
     let root = tempfile::tempdir().unwrap();
     let (agent, server, port) = served(root.path()).await;
     let s = &server.shared;
@@ -251,13 +329,16 @@ async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
         .skills()
         .add("new-skill", "New skill")
         .unwrap();
-    assert_eq!(read().await["skills"], first["skills"]);
+    assert_eq!(
+        s.skills.peek().value.unwrap().listing["skills"],
+        first["skills"]
+    );
     s.send(json!({ "type": "tools" }));
     s.skills
         .settled_within(std::time::Duration::from_secs(10))
         .await;
-    let next = read().await;
-    let skill = next["skills"]
+    let next = s.skills.peek().value.unwrap();
+    let skill = next.listing["skills"]
         .as_array()
         .unwrap()
         .iter()
@@ -273,7 +354,10 @@ async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
     s.skills
         .settled_within(std::time::Duration::from_secs(10))
         .await;
-    assert_eq!(read().await["agents"][0]["name"], "helper");
+    assert_eq!(
+        s.skills.peek().value.unwrap().listing["agents"][0]["name"],
+        "helper"
+    );
     agent.shutdown().await;
 }
 
