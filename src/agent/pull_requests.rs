@@ -2094,11 +2094,10 @@ impl Inner {
             }
             let lessons = ask.lessons.is_some();
             let fix_wait = |rounds: &MaintenanceRounds, names: &[String], stop: Option<&str>| {
-                if let Some(note) = stop {
-                    let short: String = head.chars().take(7).collect();
-                    let budgets = rounds.budgets();
-                    let why = format!("GitHub checks to pass on `{short}`. {note} ({budgets})");
-                    (why, Waiting::Github)
+                // A lessons repair ends on a person's wait, and a head whose Retry is used up
+                // needs a push: only a stop that a Retry can follow waits without a person.
+                if let Some(note) = stop.filter(|_| !lessons && rounds.can_ask_ci(&head)) {
+                    (rounds.ci_comment_wait(&head, note), Waiting::Github)
                 } else {
                     let why = self.ci_person_wait(rounds, &head, names, share, signed, lessons);
                     (why, Waiting::Person)
@@ -2300,6 +2299,7 @@ impl Inner {
                         let mut has_round = rounds.has_ci_round(&head);
                         let fixes_left = rounds.ci_fixes_left(&head);
                         let reruns = rounds.ci_reruns_on(&head);
+                        let free_push_used = rounds.ci_free_push_used;
                         let rounds = &mut *rounds;
                         let flakes = rounds.flakes.entry(head.clone()).or_default();
                         if ci_stalled {
@@ -2313,6 +2313,7 @@ impl Inner {
                             report_retry(wait, &mut last_wait, &mut poll_after, state);
                             continue;
                         }
+                        retry.ci_free_push_used = free_push_used;
                         has_round |= retry.requested || retry.ci_repeat > 0;
                         if !has_round {
                             // Only its wait for main's fix brought it here.
@@ -2441,9 +2442,12 @@ impl Inner {
                             if !changed || retry.compared.is_empty() {
                                 retry.compared = queued;
                             }
-                            if changed || !retry.main.waiting() {
+                            let updates_main = retry.main.waiting();
+                            if changed || !updates_main {
                                 rounds.end_ci(&head, stopped);
                             }
+                            rounds.ci_free_push_used |=
+                                changed && pushed.is_some() && !updates_main;
                             if needs_person {
                                 let stop = rounds
                                     .ci_retries
@@ -2470,10 +2474,9 @@ impl Inner {
                 }
             }
             let ci_waits = ci_fix_wait.is_some();
-            let ci_waits_for_person = matches!(ci_fix_wait, Some((_, Waiting::Person)));
-            let ci_names_retry = ci_waits_for_person && rounds.ci_names_retry(&head, lessons);
-            can_retry |= review_retry && (lessons || (!ci_waits_for_person && rounds.exhausted()));
-            if ci_waits_for_person {
+            let ci_names_retry = ci_waits && rounds.ci_names_retry(&head, lessons);
+            can_retry |= review_retry && (lessons || (!ci_waits && rounds.exhausted()));
+            if ci_waits {
                 can_retry |= ci_names_retry || lessons;
                 other_retry |= ci_names_retry;
             }
@@ -3218,7 +3221,7 @@ impl Inner {
                         &others,
                     );
                 }
-                let mut actions = rounds.actions(&head, &now, ask.ci_off, ci_waits_for_person);
+                let mut actions = rounds.actions(&head, &now, ask.ci_off, ci_waits);
                 actions.retry = can_retry || cancelled_retry;
                 actions.run_ci = run_ci;
                 // Retry can also refresh the step's own status after a person acts (#1388).

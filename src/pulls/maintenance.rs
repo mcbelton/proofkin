@@ -130,6 +130,9 @@ pub(crate) struct RetryRound {
     pub(crate) comments: super::ci::CiComments,
     /// Keep the model's inputs with the checked commit, even across a delayed push.
     pub(crate) ci_instructions: CiInstructions,
+    /// An earlier CI fix here already pushed for free after its comments changed (#4047):
+    /// this one counts if it does too.
+    pub(crate) ci_free_push_used: bool,
     /// Keep the same check choices if the fix has to merge the base just before pushing.
     pub(crate) rust: super::ci::rust::RustChecks,
     /// The folder's checks that run its whole test suite and timed out on this machine in a try
@@ -156,10 +159,12 @@ pub(crate) enum CiInstructions {
         failures: Vec<(super::FailedCheck, super::CiLog)>,
         caused: Option<String>,
     },
-    /// The round has had its one continuation and can't spend a fix, however it ends.
+    /// The round has had its one continuation. It can't spend a fix unless it pushes after
+    /// an earlier one's free push.
     Changed,
-    /// Keep the reason on the card while the same failed attempts are still showing.
-    Stopped(String),
+    /// It ended without a push. If the comments stopped it, keep the reason on the card while
+    /// the same failed attempts are still showing. Another failure needs a person as usual.
+    Stopped(Option<String>),
 }
 
 /// How many times a round waits for a loaded machine after its check timed out there (#3365),
@@ -431,7 +436,7 @@ impl RetryRound {
 
     pub(crate) fn ci_stop_note(&self) -> Option<&str> {
         match &self.ci_instructions {
-            CiInstructions::Stopped(note) => Some(note),
+            CiInstructions::Stopped(note) => note.as_deref(),
             _ => None,
         }
     }
@@ -444,12 +449,24 @@ impl RetryRound {
         self.kept.take()
     }
 
+    /// Whether changed comments keep this round from using a CI fix (#4047). Only the first
+    /// push is free: comments that change during every fix can't start fixes without end.
+    pub(crate) fn ci_comments_free(&self) -> bool {
+        match self.ci_instructions {
+            CiInstructions::Stopped(_) => true,
+            CiInstructions::Changed => self.main.waiting() || !self.ci_free_push_used,
+            _ => false,
+        }
+    }
+
     /// A check deadline on the last try spends a budgeted CI fix, so the next one
     /// can run on the same head without retrying forever. Keep #1680's extra Retry
     /// if every try stopped, as for other machine and GitHub stops.
     pub(crate) fn ci_stopped(&self, fixes_left: usize) -> bool {
-        self.ci_comments_changed()
-            || self.stops_exhausted() && !(self.check_timeout && fixes_left > 0)
+        if self.ci_comments_changed() {
+            return self.ci_comments_free();
+        }
+        self.stops_exhausted() && !(self.check_timeout && fixes_left > 0)
     }
 
     pub(crate) fn already_tried(&self) -> bool {

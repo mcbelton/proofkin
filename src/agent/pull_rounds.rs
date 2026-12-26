@@ -149,6 +149,7 @@ impl CiWork {
 const CHANGED_WHILE_WAITING: &str =
     "the failed checks changed while waiting for main's fix, and no CI fix is left for them";
 const CI_COMMENT: &str = "The pull request's comments changed while the CI fix ran.";
+const CI_UNUSED: &str = "This round used no CI fix.";
 const CI_CHANGED_AGAIN: &str = "The pull request's instructions changed again while fixing CI.";
 
 /// What a pull request task's model changed, staged for its commit.
@@ -436,13 +437,30 @@ pub(super) fn pushed_wait(commit: &str, what: &str) -> String {
     format!("waiting for GitHub checks on `{short}` ({what})")
 }
 
+/// The pull request's new comments stopped a CI fix, not a failure of its own (#4047).
+#[derive(Debug)]
+struct CommentStop(String);
+
+impl std::fmt::Display for CommentStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommentStop {}
+
 fn ci_continued(retry: &RetryRound) -> String {
     let action = if retry.comments.wait() {
         "The new comment asked to wait for main, so only the update from main was pushed."
     } else {
         "The model continued from the checked fix with the new comments and ran the checks again."
     };
-    format!("{CI_COMMENT} {action} This round used no CI fix.")
+    let used = if retry.ci_comments_free() {
+        CI_UNUSED
+    } else {
+        "This round counts toward the CI fix limits: an earlier one already continued for free."
+    };
+    format!("{CI_COMMENT} {action} {used}")
 }
 
 pub(super) fn ci_push_note(named: &str, retry: &RetryRound) -> String {
@@ -1984,7 +2002,7 @@ impl Inner {
             if retry.kept.is_none() {
                 let latest = retry_transient(Repeat::Safe, || comments(None)).await?;
                 if retry.ci_comments_changed() && latest != retry.comments {
-                    bail!(CI_CHANGED_AGAIN);
+                    bail!(CommentStop(CI_CHANGED_AGAIN.to_owned()));
                 }
                 retry.comments = latest;
             }
@@ -2322,8 +2340,13 @@ impl Inner {
                     let why = kept.late.as_ref().and_then(|late| late.note.as_deref())
                         .unwrap_or("there is no newer main to take");
                     if held {
-                        if changed && retry.comments.wait() {
-                            bail!("The new comment asked to wait for main, but {why}");
+                        if changed {
+                            let asked = if retry.comments.wait() {
+                                "The new comment asked to wait for main"
+                            } else {
+                                "The new comments leave no fix to push"
+                            };
+                            bail!(CommentStop(format!("{asked}, but {why}")));
                         }
                         waiting_on_comment = true;
                         bail!("{why}");
@@ -2352,10 +2375,12 @@ impl Inner {
                 }
                 let prior = std::mem::replace(&mut retry.ci_instructions, CiInstructions::Changed);
                 let CiInstructions::Checked { failures, caused } = prior else {
-                    if matches!(prior, CiInstructions::Changed) {
-                        bail!(CI_CHANGED_AGAIN);
-                    }
-                    bail!("The pull request's instructions changed while fixing CI; no fix to revise.");
+                    let why = if matches!(prior, CiInstructions::Changed) {
+                        CI_CHANGED_AGAIN
+                    } else {
+                        "The pull request's instructions changed while fixing CI; no fix to revise."
+                    };
+                    bail!(CommentStop(why.to_owned()));
                 };
                 if self.pull_update_access(id, share)?.0 < kept.access {
                     bail!("the requester's access changed while fixing CI");
@@ -2460,6 +2485,9 @@ impl Inner {
         retry.done = true;
         flakes.settle(queued);
         let changed = retry.ci_comments_changed();
+        let comment_stop = result
+            .as_ref()
+            .is_err_and(|error| error.is::<CommentStop>());
         let next_fix = !changed
             && fixes_left > 1
             && retry.check_timeout
@@ -2475,7 +2503,7 @@ impl Inner {
         let named = conflicts_named(&fixing);
         let mut failure_note = if next_fix {
             format!("Trying the next CI fix for {named}")
-        } else if changed {
+        } else if comment_stop {
             format!("{CI_COMMENT} The round stopped without pushing or using a CI fix: {named}")
         } else if waiting_on_comment {
             "CI needs a person: a comment asks to wait for main".to_owned()
@@ -2500,14 +2528,17 @@ impl Inner {
                 }
                 // Keep the baseline note in the round report, not the commit status.
                 let description = summary.lines().next().unwrap_or(&summary);
-                if changed {
-                    failure_note = description.to_owned();
-                    retry.ci_instructions = CiInstructions::Stopped(failure_note.clone());
-                }
                 if !next_fix {
                     statuses
                         .set(&tip.commit, CommitStatus::Failure, description)
                         .await;
+                }
+                if comment_stop {
+                    failure_note = description.to_owned();
+                    retry.ci_instructions = CiInstructions::Stopped(Some(failure_note.clone()));
+                } else if changed {
+                    summary += &format!("\n\n{CI_COMMENT} {CI_UNUSED}");
+                    retry.ci_instructions = CiInstructions::Stopped(None);
                 }
                 (None, summary, None)
             }
@@ -2525,8 +2556,13 @@ impl Inner {
             summary
         };
         let summary = format!("{summary}{}\n\n{basis}", retry.comments.followed());
+        let free_push =
+            changed && head.is_some() && retry.ci_comments_free() && !retry.main.waiting();
+        if free_push {
+            marker = reviews::CI_FREE_PUSH.to_owned();
+        }
         let body = format!("{summary}\n\n{marker}");
-        let comment = if retry.ci_stopped(fixes_left) || retry.main.waiting() {
+        let comment = if !free_push && (retry.ci_stopped(fixes_left) || retry.main.waiting()) {
             &summary
         } else {
             &body
@@ -2549,7 +2585,7 @@ impl Inner {
                 Waiting::Github,
             ),
             None if next_fix => (failure_note, Waiting::Retry),
-            None if changed => (failure_note, Waiting::Github),
+            None if comment_stop => (failure_note, Waiting::Github),
             None => {
                 let mut note = failure_note;
                 if let Some(gave_up) = &gave_up {

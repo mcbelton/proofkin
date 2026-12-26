@@ -833,8 +833,8 @@ ship after ok pr @alice:shop
   the result again before pushing. A new *Wait for main* allows only a checked update
   from main. If there's no such update, the instructions change again, or the round
   had only a merge and no fix to revise, it stops without pushing. The card and pull
-  request comment explain what happened. The step waits for GitHub, not a person,
-  and [doesn't spend a fix](#a-comment-while-a-ci-fix-runs).
+  request comment explain what happened, and the card offers **Try another round**.
+  A stop [doesn't spend a fix](#a-comment-while-a-ci-fix-runs).
   The step first checks for [known flakes](#known-flakes).
   **When CI fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643),
   [#3852](https://github.com/mcbelton/proofkin/issues/3852)), the agent leaves the shared
@@ -956,14 +956,19 @@ ship after ok pr @alice:shop
   Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - <a id="a-comment-while-a-ci-fix-runs"></a>**A comment while a CI fix runs** (#4047).
-  If the instructions change at the pre-push read, neither a push nor a stop spends a CI
-  fix, a review round or the head's extra **Try another round**. For example, after a
+  If the instructions change at the pre-push read, a round that stops spends no CI fix,
+  review round or extra **Try another round** of the head. Nor does the pull request's first
+  push after such a change. Later ones count as CI fixes, even after a restart, so comments that
+  change during every fix can't start fixes without end. For example, after the first
   revised fix is pushed, the card and pull request comment say “The pull request's comments
   changed while the CI fix ran. The model continued from the checked fix with the new
-  comments and ran the checks again. This round used no CI fix.” If it stopped instead,
-    both say why it didn't push. If a check times out on the revised fix, the next try's model
-    goes on from the revised edits, not from the failed head. A push of only the newer main
-    also stops if the pull request's base changed by that read.
+  comments and ran the checks again. This round used no CI fix.” If the comments stopped
+  it instead, both say why it didn't push, and the card offers **Try another round** to start
+  a CI fix with the current comments. If the revised fix fails for another reason, such as
+  its checks, the card says it waits for a person and offers **Try another round** too.
+  If a check times out on the revised fix, the next try's model goes on from the revised
+  edits, not from the failed head. A push of only the newer main also stops if the pull
+  request's base changed by that read.
 - <a id="known-flakes"></a>**Known flakes** (#3617). Before a CI fix, if known flaky
   tests account for every failure in the GitHub Actions logs, the step waits for the
   workflow to finish and re-runs its failed jobs once, without a model or a round.

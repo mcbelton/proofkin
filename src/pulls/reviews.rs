@@ -47,6 +47,8 @@ pub(crate) const DECLINED_STATUS: &str =
 const CI_MARKER: &str = "<!-- proofkin-ci-round: ";
 const CI_REPEATS: &str = "<!-- proofkin-ci-repeats: ";
 const CI_EXTRA: &str = "<!-- proofkin-ci-extra -->";
+/// The last line of a CI fix's comment that pushed for free after its comments changed (#4047).
+pub(crate) const CI_FREE_PUSH: &str = "<!-- proofkin-ci-free-push -->";
 /// Comes before the other CI markers, so older agents still read those.
 const CI_NEXT: &str = "<!-- proofkin-ci-next: ";
 const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
@@ -72,6 +74,7 @@ pub struct ReviewThreads {
     grants: Vec<String>,
     ci_heads: Vec<String>,
     ci_repeats: usize,
+    ci_free_push_used: bool,
     ci_asked: Vec<String>,
     /// The heads whose last CI fix stopped on a check deadline with another fix to follow.
     ci_next: HashMap<String, CiNext>,
@@ -1391,6 +1394,7 @@ impl ReviewThreads {
     }
 
     fn read_ci_round(&mut self, body: &str) {
+        self.ci_free_push_used |= body.lines().last() == Some(CI_FREE_PUSH);
         if let Some(head) = commit_marker(body, CI_MARKER) {
             self.ci_heads.push(head.to_owned());
             if let Some(next) = CiNext::from_comment(body) {
@@ -1609,6 +1613,8 @@ pub(crate) struct MaintenanceRounds {
     /// Budgeted fixes on already counted heads. Keep the high-water mark, so reading
     /// the same comments again (or duplicate head markers from older agents) costs nothing.
     ci_repeats: usize,
+    /// The pull request had its one free push of a CI fix whose comments changed (#4047).
+    pub(crate) ci_free_push_used: bool,
     pub(crate) ci_retries: HashMap<String, RetryRound>,
     /// The heads whose CI fix a person's Retry started once the CI fixes were used up (#1680):
     /// each gets one.
@@ -1732,6 +1738,7 @@ impl MaintenanceRounds {
         self.grants.extend(snapshot.grants.iter().cloned());
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ci_repeats = self.ci_repeats.max(snapshot.ci_repeats);
+        self.ci_free_push_used |= snapshot.ci_free_push_used;
         self.ci_asked.extend(snapshot.ci_asked.iter().cloned());
         for (head, next) in &snapshot.ci_next {
             if self.ci_retries.contains_key(head) || self.ci_fixes_left(head) == 0 {
@@ -1891,15 +1898,15 @@ impl MaintenanceRounds {
         head: &str,
         now: &super::Status,
         ci_off: bool,
-        ci_waits_for_person: bool,
+        ci_waits: bool,
     ) -> Actions {
         use PullRetryState::*;
         let state = if now.conflict.as_ref().is_some_and(|c| c.head_commit == head) {
             Some(Conflict)
-        } else if ci_waits_for_person || now.checks_failed {
+        } else if ci_waits || now.checks_failed {
             if ci_off {
                 Some(Disabled)
-            } else if ci_waits_for_person && self.can_ask_ci(head) {
+            } else if ci_waits && self.can_ask_ci(head) {
                 Some(Fix)
             } else if self.ci_asked.contains(head) && self.ci_needs_person(head) {
                 Some(Used)
@@ -1993,12 +2000,24 @@ impl MaintenanceRounds {
         }
     }
 
+    /// What `head` waits for once new comments stopped its CI fix, as `note` says (#4047). It
+    /// doesn't say a person is needed, but only a push or a Retry goes on.
+    pub(crate) fn ci_comment_wait(&self, head: &str, note: &str) -> String {
+        let short: String = head.chars().take(7).collect();
+        format!(
+            "a new push or another round on `{short}`. {note} ({}); {} starts one more CI fix \
+             with the current comments",
+            self.budgets(),
+            super::TRY_ANOTHER_ROUND
+        )
+    }
+
     pub(crate) fn record_ci(&mut self, head: &str) {
         self.ci_heads.insert(head.to_owned());
     }
 
     /// A stopped fix spends neither a round nor the head's Retry. That includes a fix whose
-    /// instructions changed, even when it went on to push the revised work (#4047).
+    /// instructions changed, and the first one that went on to push the revised work (#4047).
     pub(crate) fn end_ci(&mut self, head: &str, stopped: bool) {
         if stopped {
             // An automatic update from main may follow a Retry already spent on this head.
@@ -3090,7 +3109,7 @@ mod tests {
         let left = rounds.ci_fixes_left(&head);
         let retry = rounds.ask_ci(&head);
         retry.ci_instructions =
-            crate::pulls::maintenance::CiInstructions::Stopped("Changed again".into());
+            crate::pulls::maintenance::CiInstructions::Stopped(Some("Changed again".into()));
         retry.done = true;
         retry.needs_person = true;
         let stopped = retry.ci_stopped(left);
@@ -3099,6 +3118,23 @@ mod tests {
         assert_eq!(rounds.budgets(), before);
         assert!(rounds.can_ask_ci(&head));
         assert!(!rounds.can_fix_ci(&head));
+    }
+
+    #[test]
+    fn a_free_push_after_changed_comments_is_remembered_after_a_restart() {
+        let mut history = ReviewThreads::default();
+        history.read_ci_round(&format!("Fixed CI: `test`.\n\n{CI_FREE_PUSH}"));
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&history);
+        assert!(rounds.ci_free_push_used && rounds.ci_heads.is_empty());
+        rounds.sync(&ReviewThreads::default());
+        assert!(rounds.ci_free_push_used);
+
+        let mut retry = RetryRound::default();
+        retry.ci_instructions = crate::pulls::maintenance::CiInstructions::Changed;
+        assert!(retry.ci_stopped(2), "the first push is free");
+        retry.ci_free_push_used = rounds.ci_free_push_used;
+        assert!(!retry.ci_stopped(2), "the next one counts");
     }
 
     #[test]
@@ -3111,7 +3147,7 @@ mod tests {
         });
         let retry = rounds.ci_retries.entry(head.clone()).or_default();
         retry.ci_instructions =
-            crate::pulls::maintenance::CiInstructions::Stopped("No fix to revise".into());
+            crate::pulls::maintenance::CiInstructions::Stopped(Some("No fix to revise".into()));
         retry.done = true;
         retry.needs_person = true;
         let stopped = retry.ci_stopped(0);

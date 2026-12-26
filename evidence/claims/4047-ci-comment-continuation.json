@@ -15,6 +15,25 @@
       "tests": [
         "pull_reviews::a_new_base_during_the_last_comments_read_stops_a_merge_only_ci_push"
       ]
+    },
+    {
+      "id": "PR-CI-COMMENT-STOP-RETRY",
+      "area": "pull-requests",
+      "claim": "A CI fix that new comments stopped before its push uses no CI fix, and its card offers Try another round, which starts a CI fix with the current comments. If the revised fix fails for another reason, such as its checks, it uses no CI fix either, but the card says it waits for a person and offers Try another round.",
+      "tests": [
+        "pull_reviews::a_second_change_to_ci_instructions_stops_without_a_push_or_a_used_fix",
+        "pull_reviews::retry_after_new_comments_stopped_a_ci_fix_starts_a_round_with_them",
+        "pull_reviews::a_revised_ci_fix_whose_checks_fail_asks_a_person_without_using_a_fix"
+      ]
+    },
+    {
+      "id": "PR-CI-COMMENT-FREE-PUSH-ONCE",
+      "area": "pull-requests",
+      "claim": "Only a pull request's first CI fix pushed after its comments changed is free. A later one counts toward the CI fix limits, also after the worker restarts, so comments that change during every fix can't start fixes without end.",
+      "tests": [
+        "pull_reviews::a_second_ci_fix_pushed_after_its_comments_changed_counts",
+        "lib::pulls::reviews::a_free_push_after_changed_comments_is_remembered_after_a_restart"
+      ]
     }
   ]
 }
