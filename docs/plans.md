@@ -2225,12 +2225,15 @@ lists those that make it wait first, then the shared docs, apart.
 - **Repository maps** for step folders: one per linked repository, even when several
   folders share it. Each map lists tracked paths, never file contents, at the
   [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
-  even if the repository has no usable conventions. Above 2,000 paths, a note gives the
-  total and the map folds the largest top-level directories into counts until it fits
-  2,000 entries. If the root still has too many entries, one count covers the rest.
-  A path that ends in whitespace is shown in quotes.
-  The model is told to name only listed paths or paths a step creates, so the plan check
-  and `wait: overlapping` can find work on the same files. If the linked clone has no
+  even if the repository has no usable conventions. A plan in a project gets only the maps
+  of that project's repositories. A map has at most 2,000 entries, and all the maps
+  together at most 60,000 characters: what the smaller maps leave goes to the larger ones.
+  When a map doesn't fit, a note gives its total, and the directories with the most
+  entries, at any depth, are folded into counts. If the root still has too many entries,
+  one count covers the rest. A path that ends in whitespace is shown in quotes.
+  The model is told to name only listed paths, paths that the goal, the issue or its
+  related issues name, or paths a step creates, so the plan check and `wait: overlapping`
+  can find work on the same files. If the linked clone has no
   branch commit or local Git can't list its paths, drafting continues without that map.
 - **Your decisions** ([`owner-decisions`](owner-decisions.md)): the last of them that fit
   in 6,000 characters, as external content, ahead of the lessons; the model is told they

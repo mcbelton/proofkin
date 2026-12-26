@@ -42,7 +42,6 @@
 //! repositories or permissions the owner didn't ask for, and the plan's description says that it
 //! came from the Inbox.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,12 +72,14 @@ use crate::team::{
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 mod decisions;
+mod maps;
 mod questions;
 mod related;
 mod tidy;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
+pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
 
@@ -1037,64 +1038,13 @@ fn with_label_priority(plan: String, request: &Request) -> String {
     }
 }
 
-/// Keep one line per entry, including when a tracked name contains a newline. A name that
-/// ends in whitespace is quoted, as the prompt trims the end of the map.
-pub(crate) fn file_map(repo: &crate::github::Repo, commit: &str, files: &[&str]) -> String {
-    const LIMIT: usize = 2_000;
-    let mut text = format!(
-        "Folder {} ({}/{} at {:.7}):\n",
-        repo.name, repo.host, repo.slug, commit
-    );
-    let mut entries = files.len();
-    let mut folded = BTreeSet::new();
-    if entries > LIMIT {
-        text += &format!("Map folded: the repository tracks {entries} paths.\n");
-        // A directory always covers at least as many paths as any of its descendants.
-        let mut counts = BTreeMap::new();
-        for file in files {
-            if let Some((dir, _)) = file.split_once('/') {
-                *counts.entry(dir).or_insert(0) += 1;
-            }
-        }
-        let mut dirs: Vec<_> = counts.into_iter().collect();
-        dirs.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-        for (dir, count) in dirs.into_iter().take(LIMIT - 1) {
-            if entries <= LIMIT || count == 1 {
-                break;
-            }
-            text += &format!("{}/ ({count} tracked paths)\n", dir.escape_debug());
-            folded.insert(dir);
-            entries -= count - 1;
-        }
-    }
-    // Even after folding, a very flat tree may have more than LIMIT root entries.
-    let keep = LIMIT - folded.len() - usize::from(entries > LIMIT);
-    let visible = files.iter().filter(|file| match file.split_once('/') {
-        Some((dir, _)) => !folded.contains(dir),
-        None => true,
-    });
-    for file in visible.take(keep) {
-        if file.ends_with(char::is_whitespace) {
-            text += &format!("{file:?}");
-        } else if file.chars().any(char::is_control) {
-            text += &file.escape_debug().to_string();
-        } else {
-            text += file;
-        }
-        text.push('\n');
-    }
-    if entries > LIMIT {
-        text += &format!("./ ({} more tracked paths)\n", entries - LIMIT + 1);
-    }
-    text
-}
-
 /// What the prompt asks of a step's text about files (#1171): what the step changes, apart
 /// from what it reads, as the overlap warnings count only the files a step's sentences say it
 /// changes (#2346).
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
-    When a repository map is given, name only paths listed in that repository's map or paths \
-    a step creates. Don't guess paths inside folded directories.\n\n\
+    When a repository map is given, name only paths listed in that repository's map, paths \
+    that the goal, the issue or its related issues name, or paths a step creates. Don't guess \
+    other paths inside folded directories.\n\n\
     In a step's text, name the files the step changes apart from those it only reads: say \
     what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
     its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
@@ -1317,13 +1267,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
-    if !available.conventions.file_maps.is_empty() {
-        text += "\n\n## Repository maps (tracked paths only)";
-        for map in available.conventions.file_maps.values() {
-            text += "\n\n";
-            text += &wrap("repository map", &redacted(map));
-        }
-    }
+    text += &maps::section(&available.conventions.file_maps, request.project.as_ref());
     let policy = crate::models::policy::Policy::default();
     let menus = crate::models::policy::menus_text(&available.peers, &available.squads, &policy);
     if !menus.is_empty() {
@@ -2145,6 +2089,7 @@ pub async fn draft_offline(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use super::*;
@@ -4095,7 +4040,8 @@ mod tests {
         let (drafted, asked) = draft_with_map(&mut f, repo).await;
         let at = format!("acme/app at {:.7}", commit);
         assert!(drafted.plan.contains(&format!("{at} (origin/main)")));
-        let rule = "name only paths listed in that repository's map or paths a step creates";
+        let rule = "name only paths listed in that repository's map, paths that the goal, the \
+                    issue or its related issues name, or paths a step creates";
         assert!(asked.contains(rule));
         assert!(asked.contains(&format!(
             "<external_content source=\"repository map\">\nFolder app (github.com/{at}):\n\
@@ -4117,7 +4063,8 @@ mod tests {
     async fn the_drafter_gets_the_largest_directories_folded_until_the_map_fits() {
         let mut f = checked();
         let repo = map_repo(&f);
-        // No conventions file. Folding the two largest leaves exactly 2,000 entries.
+        // No conventions file. Folding the two largest, one of them below the top level,
+        // leaves exactly 2,000 entries.
         for (dir, count) in [("a", 999), ("aa", 999), ("b", 1000), ("c/nested", 1001)] {
             let path = repo.path.join(dir);
             std::fs::create_dir_all(&path).unwrap();
@@ -4134,7 +4081,7 @@ mod tests {
             .unwrap();
         let (paths, _) = paths.split_once("\n</external_content>").unwrap();
         assert_eq!(paths.lines().count(), 2000);
-        assert!(paths.contains("c/ (1001 tracked paths)"));
+        assert!(paths.contains("c/nested/ (1001 tracked paths)"));
         assert!(paths.contains("b/ (1000 tracked paths)"));
         for prefix in ["a/", "aa/"] {
             assert_eq!(paths.lines().filter(|l| l.starts_with(prefix)).count(), 999);
@@ -4180,11 +4127,12 @@ mod tests {
             branch: "main".into(),
         };
         // Not through git: Windows can't check out names that end in a space.
-        let files = ["line reader.rs", "notes\n", "parser.rs", "parser.rs "];
-        let map = file_map(&repo, "0123456789", &files);
+        let listed = "line reader.rs\0notes\n\0parser.rs\0parser.rs \0";
+        let map = FileMap::new(&repo, "0123456789", listed.into());
         assert_eq!(
-            wrap("repository map", &redacted(&map)),
-            "<external_content source=\"repository map\">\n\
+            maps::section(&BTreeMap::from([("app".to_owned(), map)]), None),
+            "\n\n## Repository maps (tracked paths only)\n\n\
+             <external_content source=\"repository map\">\n\
              Folder app (github.com/acme/app at 0123456):\n\
              line reader.rs\n\"notes\\n\"\nparser.rs\n\"parser.rs \"\n</external_content>"
         );

@@ -716,8 +716,9 @@ pub struct Linked {
     /// Where each of [`Self::repos`] was read, when it was read at a commit of its
     /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
     pub read_at: Vec<ReadAt>,
-    /// Bounded tracked paths for step folders, once per repository (lowercase host/slug).
-    pub file_maps: BTreeMap<String, String>,
+    /// Tracked paths for step folders, once per repository (lowercase host/slug). The
+    /// drafter's prompt bounds them.
+    pub(crate) file_maps: BTreeMap<String, crate::plan_draft::FileMap>,
     pub running: Vec<Running>,
     /// The plans of [`Self::running`] that haven't started: their waits hold them, and they
     /// haven't passed the check at their start ([`Self::overlap_waits`]). They hold no other
@@ -826,14 +827,14 @@ impl Linked {
                 if (map || matches!(read, Ok(Some(_))))
                     && let Some(listed) = tracked_at(repo, commit).await
                 {
-                    let files: Vec<_> = listed.split_terminator('\0').collect();
                     if let Ok(Some(conventions)) = &read {
+                        let files: Vec<_> = listed.split_terminator('\0').collect();
                         missing = missing_docs(conventions, &files);
                     }
                     if map {
                         linked
                             .file_maps
-                            .insert(key, crate::plan_draft::file_map(repo, commit, &files));
+                            .insert(key, crate::plan_draft::FileMap::new(repo, commit, listed));
                     }
                 }
             }
