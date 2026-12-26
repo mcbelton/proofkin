@@ -1379,7 +1379,10 @@ An edit that publishes changes gives the snapshots up to a second to catch up.
 listing depends on, including sharing scopes, agents, the active releases of factory
 agents, and plugins. Unless they changed,
 it reuses the listing without scanning folders or reading file contents. If they changed,
-it waits up to five seconds for the updated listing. Opening **Skills** or **Plugins & tools**
+it waits up to five seconds for the updated listing. If one was modified within two seconds
+of the scan, the first read at least two seconds after the scan scans once more: on a
+filesystem with coarse times, a later edit of the same size could have kept the same time.
+Opening **Skills** or **Plugins & tools**
 reads the list again, so a skill saved from a terminal shows without a page reload.
 Other reads don't wait, except the New worker dialog's.
 The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a

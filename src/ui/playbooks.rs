@@ -1,8 +1,40 @@
 use super::*;
+use crate::runs::index::COARSE;
 
 pub(super) struct SkillListing {
     pub(super) listing: Value,
     files: FileStamps,
+    /// When to scan once more, though no stamp changed: a file modified this close to its stamp
+    /// may be edited again and keep the same modified time and size.
+    pub(super) rescan_at: Option<SystemTime>,
+}
+
+impl SkillListing {
+    fn read(profile: &Profile) -> Self {
+        // Stamp before reading: a concurrent edit mustn't look already covered.
+        let stamped = SystemTime::now();
+        let files = skill_files(profile);
+        // A time further ahead isn't this clock's, so waiting for it would only repeat scans.
+        let recent = files.values().flatten().any(|(modified, _)| {
+            let apart = stamped
+                .duration_since(*modified)
+                .unwrap_or_else(|ahead| ahead.duration());
+            apart < COARSE
+        });
+        Self {
+            listing: skills_json(profile),
+            files,
+            rescan_at: recent.then(|| stamped + COARSE),
+        }
+    }
+
+    fn stale(&self) -> bool {
+        self.rescan_at.is_some_and(|at| SystemTime::now() >= at)
+            || self
+                .files
+                .iter()
+                .any(|(path, stamp)| file_stamp(path) != *stamp)
+    }
 }
 
 // A touch without a change to the answer shouldn't send a tools event.
@@ -116,11 +148,7 @@ fn record_tree(dir: PathBuf, record: &mut impl FnMut(PathBuf)) {
 pub(super) fn kept_skills(profile: Profile) -> cached::Cached<Arc<SkillListing>> {
     // File stamps and tools/factory events invalidate this listing, not its age.
     cached::Cached::new(Duration::MAX, move || {
-        // Stamp before reading: a concurrent edit mustn't look already covered.
-        Arc::new(SkillListing {
-            files: skill_files(&profile),
-            listing: skills_json(&profile),
-        })
+        Arc::new(SkillListing::read(&profile))
     })
 }
 
@@ -156,13 +184,8 @@ async fn current_skills(
     let mut kept = s.skills.read(query);
     while let Some(last) = &kept.value {
         let check = last.clone();
-        let changed = tokio::task::spawn_blocking(move || {
-            check
-                .files
-                .iter()
-                .any(|(path, stamp)| file_stamp(path) != *stamp)
-        });
-        let Ok(result) = tokio::time::timeout_at(until, changed).await else {
+        let stale = tokio::task::spawn_blocking(move || check.stale());
+        let Ok(result) = tokio::time::timeout_at(until, stale).await else {
             break;
         };
         if !result.map_err(internal)? {
