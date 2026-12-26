@@ -12,6 +12,8 @@
 
 const repoConnect = {
   opener: null,
+  /// The login suggested as it opened, and the URL it is for: each lookup of that URL picks it.
+  suggested: null,
   /// What the agent offers for the URL in the box (POST /api/repo-connect/accounts), and for
   /// which URL.
   offered: null,
@@ -84,7 +86,8 @@ function openRepoConnect(e, url = "", login = null) {
   prepareDialog("#repo-connect-dialog");
   repoConnect.seq += 1;
   Object.assign(repoConnect, {
-    opener: e?.currentTarget ?? null, offered: null, offeredUrl: "", request: null,
+    opener: e?.currentTarget ?? null, suggested: login ? { url, login } : null,
+    offered: null, offeredUrl: "", request: null,
     stages: [], at: 0, found: null, rows: [], finished: false, busy: false, folder: null, fit: "waiting",
   });
   $("#repo-connect-form").reset();
@@ -107,7 +110,7 @@ function openRepoConnect(e, url = "", login = null) {
     }));
   $("#repo-connect-dialog").showModal();
   $("#repo-connect-url").focus();
-  if (url) loadRepoConnectAccounts(login);
+  if (url) loadRepoConnectAccounts();
 }
 
 /** Who may work on it, to pick: the owner's digital workers, then their own peers on other
@@ -169,7 +172,7 @@ function syncRepoConnectChoice() {
 
 /** Asks the agent which accounts it offers for the URL in the box; the answer, or null with
  * why inline (a host it doesn't take, or a URL that names no repository). */
-async function loadRepoConnectAccounts(login = null) {
+async function loadRepoConnectAccounts() {
   const url = $("#repo-connect-url").value.trim();
   const seq = ++repoConnect.seq;
   repoConnect.offered = null;
@@ -184,6 +187,7 @@ async function loadRepoConnectAccounts(login = null) {
     repoConnect.offered = offered;
     repoConnect.offeredUrl = url;
     renderRepoConnectChoices(offered);
+    const login = repoConnect.suggested?.url === url ? repoConnect.suggested.login : null;
     if (login && !offered.kept) {
       const field = $(`#${repoConnectFieldId("gh-auth", "user")}`);
       if (field && [...field.querySelectorAll("option")].some((o) => o.value === login)) field.value = login;
@@ -644,7 +648,12 @@ function initRepoConnect() {
       repoConnect.busy = false;
       const back = repoConnect.opener;
       repoConnect.opener = null;
-      if (back?.isConnected && !back.hidden) back.focus();
+      if (back?.isConnected) {
+        if (!back.hidden) back.focus();
+      } else if (back && typeof startPage !== "undefined" && startPage.open) {
+        // Get started drew its steps again meanwhile, without the button that opened this.
+        startFocusNext();
+      }
     });
   });
 }

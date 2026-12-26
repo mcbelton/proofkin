@@ -1552,6 +1552,25 @@ async function linkCases() {
   $("#start-link").focus();
   await fire($("#start-link"), "click");
   await openConnect($("#start-repo-error"), true);
+
+  // A live update that draws the steps again while Connect is open removes the button that
+  // opened it: closing Connect then focuses the next step.
+  const startPage = vm.runInContext("startPage", sandbox);
+  const gone = $("#start-steps .repo-connect-instead");
+  await fire(gone, "click");
+  startPage.data = {
+    show: true, accounts: [], scopes: [], facts: { github: sandbox.github.account, folders: [] },
+    steps: [{ id: "repository", title: "Link a repository", why: "", detail: "None yet", done: false }],
+  };
+  startPage.open = true;
+  sandbox.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+  sandbox.startRender();
+  assert.ok(!gone.isConnected);
+  await fire($("#repo-connect-cancel"), "click");
+  assert.ok(!$("#repo-connect-dialog").open);
+  assert.equal(document.activeElement, $("#start-repository-h"));
+  startPage.open = false;
+
   const signedOut = { ...corp, account: null, login_command: "gh auth login --hostname corp.ghe.com" };
   connect = signedOut;
   await fire($("#start-link"), "click");
