@@ -88,7 +88,8 @@ function taskClearItems(tasks) {
     const steps = families.get(root).steps;
     const item = {
       key: `plan:${root}`, kind: "plan", id: root, ...endOf(`plan:${root}`, planFamilyNewest(families, root).steps),
-      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans: [...plans],
+      started_ms: steps[0].plan_run?.started_ms ?? steps[0].started_ms,
+      lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans: [...plans],
     };
     made.set(root, { steps: plans.flatMap((id) => families.get(id).steps), item });
     items.push(item);

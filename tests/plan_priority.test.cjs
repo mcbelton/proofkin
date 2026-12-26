@@ -176,7 +176,7 @@ async function cardCases() {
   ]);
   assert.equal(head(7).querySelector(".plan-priority").getAttribute("title"), "Its work that waits for room starts before every other plan's");
   assert.equal(head(7).querySelector(".plan-priority").previousElementSibling.className, "task-title", "beside its title");
-  assert.equal(head(7).querySelector(".task-title").textContent, "Plan 7 · started T1070", "its title as it was");
+  assert.equal(head(7).querySelector(".task-title").textContent, "Plan 7 · started T1000", "its title as it was, with its plan's own start");
 
   // Priority, among its buttons after Pause plan: a menu of the four priorities, the plan's
   // checked, each with what it does, named for its plan; none once it ended or for a lead's run.

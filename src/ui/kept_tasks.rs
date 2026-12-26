@@ -59,6 +59,8 @@ struct StoredTask {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carried_from: Option<crate::resume::CarriedFrom>,
     #[serde(default, skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
     #[serde(default, skip_serializing_if = "StepCard::is_empty")]
@@ -131,6 +133,7 @@ impl From<&TaskView> for StoredTask {
             squad: t.squad.clone(),
             note: t.note.clone(),
             resumes: t.resumes.clone(),
+            carried_from: t.carried_from.clone(),
             shape: t.shape.clone(),
             card: t.card.clone(),
             plan_run: t.plan_run.clone(),
@@ -214,6 +217,7 @@ impl StoredTask {
             squad: self.squad,
             note: self.note,
             resumes: self.resumes,
+            carried_from: self.carried_from,
             shape: self.shape,
             paused: StepPauses::default(),
             card,
@@ -337,6 +341,53 @@ pub(super) fn load_tasks(
         Err(e) => {
             eprintln!("the tasks from before are not shown: {e:#}");
             (Vec::new(), Stopped::default(), 0)
+        }
+    }
+}
+
+/// Before #4010, a resume seeded Done with a peer but no dispatch time. Steps that
+/// actually ran in the resume have a card start; `resumes` alone isn't enough.
+pub(super) fn legacy_carry(task: &TaskView) -> bool {
+    task.status == "done"
+        && task.resumes.is_some()
+        && task.carried_from.is_none()
+        && task.card.peer.is_some()
+        && task.card.started_ms.is_none()
+}
+
+/// Kept tasks are in creation order. Follow old copies back to the original step,
+/// without inventing times from the copies' creation dates.
+pub(super) fn restore_origins(tasks: &mut [TaskView], runs: &[crate::runs::RunSummary]) {
+    use crate::resume::CarriedFrom;
+
+    let mut origins: HashMap<(&str, &str), Option<CarriedFrom>> = HashMap::new();
+    for task in tasks {
+        let (Some(plan), Some(step)) = (task.plan, task.step.as_deref()) else {
+            continue;
+        };
+        if legacy_carry(task)
+            && let Some(run) = task.resumes.as_deref()
+        {
+            task.carried_from = match origins.get(&(run, step)) {
+                Some(origin) => origin.clone(),
+                None => runs.iter().find(|r| r.id == run).and_then(|r| {
+                    Some(CarriedFrom {
+                        plan: r.plan?,
+                        run: run.to_owned(),
+                        task: None,
+                    })
+                }),
+            };
+        }
+        if let Some(run) = task.run.as_deref() {
+            let origin = (task.status == "done").then(|| {
+                task.carried_from.clone().unwrap_or_else(|| CarriedFrom {
+                    plan,
+                    run: run.to_owned(),
+                    task: Some(task.id),
+                })
+            });
+            origins.insert((run, step), origin);
         }
     }
 }

@@ -24,6 +24,8 @@ plan runs and after it ended. The plan editor's graph, a playbook's and an evide
   timed out, the accent while running, amber when paused, out of contact, waiting for you,
   cancelling or cancelled, teal when another run resumed it, and gray while waiting and when
   skipped (the [closed set](ux-guidelines.md#components)).
+- **[Steps carried over on resume](#a-resumed-plan)** have muted bars at their original times.
+  A dashed line marks where the current plan resumed.
 - **Words under each bar**: its status, its peer, how long it took (or "so far" while it goes),
   why it failed, and its waits: "Done · w1 · 20 min · waited 5 min for a free slot", "Failed · w2 ·
   20 min · check lint failed", "Running · w3 · 20 min so far". The words go from the bar's start,
@@ -35,8 +37,8 @@ plan runs and after it ended. The plan editor's graph, a playbook's and an evide
   "waited 15 min for CI, waiting for a person for 25 min". A wait still open when its step ended
   ends with it.
 - **A line for now** crosses every row while the plan runs, at the end of the steps that are still
-  going. Over the rows, the Timeline says when the plan started and, at its end, "Now". Once the
-  plan ended there is no line, and the Timeline ends when the plan did, with its time.
+  going. Over the rows, the Timeline shows the start of the axis and, at its end, "Now". Once
+  the plan ends the solid line for now disappears and the axis ends at the plan's end time.
 - **What a step that hasn't started waits for**, in place of a bar, in its card's words: the steps
   before it ("Waiting for impl and docs to finish"), its owner's pause of it or of the plan, the
   plan's `wait:` lines with whether each issue is open (and one that waits for you), or only to
@@ -47,6 +49,24 @@ plan runs and after it ended. The plan editor's graph, a playbook's and an evide
 The Timeline is drawn again as the plan's steps change, and every 30 seconds while it shows a
 plan that runs, so the line for now and the times keep up. The summary strip stays above it: a
 segment there goes to its step's card in the graph.
+
+## A resumed plan
+
+When a plan reuses a step ([#4010](https://github.com/mcbelton/proofkin/issues/4010)), the new
+task saves the original peer, start and end times, waits, attempts and `carried_from: { plan,
+run, task }`. These stay with it even if the earlier tasks are cleared or the plan resumes
+again. A step that runs again shows its new work instead.
+
+The axis reaches back to the earliest carried start, so steps that ran side by side still
+overlap. Their muted bars have striped waits and name the plan that did the work: "Done in
+plan 3861 · belton-cpc3-peer2 · 1 h 12 min". **Graph** and **Table** name that plan too.
+The resumed plan keeps its own start time, marked in every row by the dashed line labeled
+"plan 3950 resumed here".
+
+If no start was recorded, as with steps carried before this change, the row has no bar.
+When the earlier plan is known, it says "Done in plan 3861, before this run". Follow that
+link to see the earlier plan's Timeline in the same dialog. If its tasks have been cleared,
+the dialog says so.
 
 ## Keys
 
@@ -61,18 +81,22 @@ contrast, bars are drawn in the text's color, waits hollow, and the line in the 
 
 `planTimeline.of(steps, { parts, run, now })` works out what the Timeline shows, with no DOM.
 `steps` are the plan's steps in plan order, each
-`{ id, status, said, peer, startedMs, endedMs, waits, failure }`: its status as its card shows it
-and says it, the peer it runs or ran on, its card's `started_ms` and its task's `finished_ms`,
+`{ id, status, said, peer, carriedPlan, startedMs, endedMs, waits, failure }`: its status as its card shows it
+and says it, the peer it runs or ran on, its task's `carried_from.plan` if carried,
+its card's `started_ms` and its task's `finished_ms`,
 its card's `waits` (`{ kind, since_ms, until_ms }`) and why it failed. `parts` are the layout's,
-each `{ key, title, progress, steps }`, and `run` is the plan's `{ startedMs, endedMs }`. It gives:
+each `{ key, title, progress, steps }`, and `run` is the plan's `{ plan, startedMs, endedMs }`. It gives:
 
-- `start`, `end` and `going`: the times the Timeline spans, from when the plan started to now
-  while it goes (a minute at least), else to when it ended. They are null before anything
-  started.
+- `start`, `end` and `going`: the axis includes the plan, its steps and their waits. Carried
+  waits are clipped to their bars. While the plan runs the axis ends at now and spans at least
+  a minute unless there is a carried bar. Once the plan ends the axis ends with it. The times
+  are null before anything started.
 - `now`: where the line for now is, in percent along the rows, while the plan goes.
+- `resume`: the position and label of the resume line, or null.
 - `axis`, `label`, `parts`, `rows`, `timed` and `waited`.
-- Each row is `{ id, status, bar, waits, label, title, text }`. `bar` is `{ left, width }`, in
+- Each row is `{ id, status, carriedPlan, bar, waits, label, title, text }`. `bar` is `{ left, width }`, in
   percent. Its `waits` are `{ kind, open, ms, left, width, text }`, in percent of the bar.
 
-`planTimeline.draw(box, timeline)` draws it in `box`. Where each bar goes is set through the
+`planTimeline.draw(box, timeline, onTimeline)` draws it in `box`. `onTimeline(plan)` opens the
+earlier plan in the same dialog. Where each bar goes is set through the
 CSSOM, as the page's Content-Security-Policy forbids style attributes.
