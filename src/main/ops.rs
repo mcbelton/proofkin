@@ -19,6 +19,7 @@ The next run is at the first scheduled slot after it ends. A late start doesn't 
 the slots. If the agent missed one or more slots while off, it runs the schedule once
 at startup.")]
     Add {
+        /// Name for the schedule.
         name: String,
         /// When to run, e.g. "weekdays 09:00" or "every 2h".
         #[arg(long)]
@@ -35,25 +36,28 @@ at startup.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// List a profile's schedules, their next run, last verdict and any skipped slot.
+    /// List a profile's schedules, their next run, recent results and any skipped slot.
     List {
         #[command(flatten)]
         profile: ProfileArg,
     },
     /// Stop running a schedule until resumed.
     Pause {
+        /// Name of the schedule to pause.
         name: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
     /// Run a paused schedule again (its next run counts from now).
     Resume {
+        /// Name of the schedule to resume.
         name: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
     /// Delete a schedule.
     Remove {
+        /// Name of the schedule to delete.
         name: String,
         #[command(flatten)]
         profile: ProfileArg,
@@ -68,10 +72,12 @@ example:
   proofkin share add app D:\\src\\app --access full --check health=\"curl -fsS http://localhost:8080/health\" --check restart=\"pwsh -File restart.ps1\" --profile alice
   proofkin monitor add api --share app --check health --every 60 --slo 99.5 --profile alice")]
     Add {
+        /// Name for the monitor.
         name: String,
         /// Shared folder whose check to run (fixes run there too).
         #[arg(long)]
         share: String,
+        /// Name of a folder check defined with proofkin share add ... --check NAME=COMMAND.
         #[arg(long)]
         check: String,
         /// Seconds between runs (at least 10).
@@ -86,11 +92,14 @@ example:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// List this profile's monitors, the checks they run and how often.
     List {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Remove a monitor and close its open incidents.
     Remove {
+        /// Name of the monitor to remove.
         name: String,
         #[command(flatten)]
         profile: ProfileArg,
@@ -101,6 +110,7 @@ example:
 pub(super) enum OpsCommand {
     /// Health against SLOs, incidents, peer tasks and evidence runs (Markdown).
     Report {
+        /// Number of hours to look back.
         #[arg(long, default_value_t = 24)]
         hours: u64,
         #[command(flatten)]
@@ -108,6 +118,7 @@ pub(super) enum OpsCommand {
     },
     /// Incident events, oldest first.
     Incidents {
+        /// Number of hours to look back.
         #[arg(long, default_value_t = 24)]
         hours: u64,
         #[command(flatten)]
@@ -142,26 +153,26 @@ pub(super) fn start_schedules(
     }
     let (agent, owner) = (agent.clone(), profile.clone());
     let launch: Launch = Arc::new(move |s: Schedule| {
-        let ready = proofkin::plan::start(&agent, &owner, &s.plan)?;
+        let ready = proofkin::plan::ReadyRun::for_schedule(&agent, &owner, &s)?;
         let agent = agent.clone();
         let retries = retries.clone();
         let runs = owner.runs_dir();
         Ok(Box::pin(async move {
             println!("=== scheduled plan '{}' started ({}) ===", s.name, s.when);
             let run = ready.run(&agent, print_step).await;
-            if runs.join(&run.id).join("run.json").is_file() {
+            let mut outcome = Outcome::from_run(&run);
+            let evidence = if runs.join(&run.id).join("run.json").is_file() {
                 retries.saved(&run);
-            }
+                format!("runs show {}", run.id)
+            } else {
+                outcome.run_id = None;
+                "evidence not saved".into()
+            };
             println!(
-                "=== scheduled plan '{}' finished: {} (runs show {}) ===",
-                s.name,
-                run.verdict_line(),
-                run.id
+                "=== scheduled plan '{}' finished: {} ({evidence}) ===",
+                s.name, outcome.verdict
             );
-            Outcome {
-                verdict: run.verdict_line(),
-                run_id: Some(run.id),
-            }
+            outcome
         }))
     });
     let tick = proofkin::profile::env_setting("SCHEDULE_TICK_SECS")
@@ -345,9 +356,7 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
         ScheduleCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
             let list = proofkin::ui::schedule_listing(&profile).await?;
-            if !list.schedules.is_empty() {
-                println!("Agent time: {}", list.zone()?);
-            }
+            println!("{}", schedule_header(&profile.name, &list)?);
             for s in &list.schedules {
                 let next = s.next_unix.map(|t| list.time(t)).transpose()?;
                 println!(
@@ -365,9 +374,17 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
                         skip.reason
                     );
                 }
-                if let Some(result) = &s.last_result {
+                if let Some(result) = s.result() {
                     let label = if s.last_skip.is_some() { "run" } else { "last" };
                     println!("  {:<14} {label}: {result}", "");
+                }
+                let earlier = s.earlier_results();
+                if !earlier.is_empty() {
+                    println!(
+                        "  {:<14} earlier (newest first): {}",
+                        "",
+                        earlier.join(", ")
+                    );
                 }
             }
         }
@@ -385,6 +402,16 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
         ScheduleCommand::Resume { name, profile } => set_enabled(&name, &profile.name, true)?,
     }
     Ok(())
+}
+
+fn schedule_header(profile: &str, list: &proofkin::ui::ScheduleListing) -> Result<String> {
+    if list.schedules.is_empty() {
+        Ok(format!(
+            "profile '{profile}' has no schedules. Add one with `proofkin schedule add`."
+        ))
+    } else {
+        Ok(format!("Agent time: {}", list.zone()?))
+    }
 }
 
 fn set_enabled(name: &str, profile: &str, enabled: bool) -> Result<()> {
@@ -442,12 +469,7 @@ pub(super) fn run_monitor(command: MonitorCommand) -> Result<()> {
             );
         }
         MonitorCommand::List { profile } => {
-            for m in MonitorStore::load(&Profile::open(&profile.name)?.monitors_path())?.monitors {
-                println!(
-                    "  {:<12} {}:{} every {}s, incident after {} failures, SLO {}%",
-                    m.name, m.share, m.check, m.every_secs, m.fail_after, m.slo
-                );
-            }
+            list_monitors(&Profile::open(&profile.name)?, std::io::stdout())?;
         }
         MonitorCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -463,23 +485,131 @@ pub(super) fn run_monitor(command: MonitorCommand) -> Result<()> {
     Ok(())
 }
 
+fn list_monitors(profile: &Profile, mut out: impl std::io::Write) -> Result<()> {
+    let monitors = proofkin::ops::MonitorStore::load(&profile.monitors_path())?.monitors;
+    if monitors.is_empty() {
+        writeln!(
+            out,
+            "profile '{}' has no monitors. Add one with `proofkin monitor add`.",
+            profile.name
+        )?;
+    }
+    for m in monitors {
+        writeln!(
+            out,
+            "  {:<12} {}:{} every {}s, incident after {} failures, SLO {}%",
+            m.name, m.share, m.check, m.every_secs, m.fail_after, m.slo
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn run_ops(command: OpsCommand) -> Result<()> {
     match command {
         OpsCommand::Report { hours, profile } => {
             print!("{}", ops_report(&Profile::open(&profile.name)?, hours)?)
         }
         OpsCommand::Incidents { hours, profile } => {
-            let since = proofkin::runs::unix_now().saturating_sub(hours * 3600);
-            for e in Profile::open(&profile.name)?.ops_store().incidents(since) {
-                println!(
-                    "{}  {:<10} {:<10} {}",
-                    proofkin::runs::utc(e.ts),
-                    e.monitor,
-                    format!("{:?}", e.kind).to_lowercase(),
-                    e.text.lines().next().unwrap_or_default()
-                );
-            }
+            list_incidents(&Profile::open(&profile.name)?, hours, std::io::stdout())?;
         }
     }
     Ok(())
+}
+
+fn list_incidents(profile: &Profile, hours: u64, mut out: impl std::io::Write) -> Result<()> {
+    let since = proofkin::runs::unix_now().saturating_sub(hours * 3600);
+    let incidents = profile.ops_store().incidents(since);
+    if incidents.is_empty() {
+        let unit = if hours == 1 { "hour" } else { "hours" };
+        writeln!(
+            out,
+            "profile '{}' has no incidents in the last {hours} {unit}. Use --hours to look further back.",
+            profile.name
+        )?;
+    }
+    for e in incidents {
+        writeln!(
+            out,
+            "{}  {:<10} {:<10} {}",
+            proofkin::runs::utc(e.ts),
+            e.monitor,
+            format!("{:?}", e.kind).to_lowercase(),
+            e.text.lines().next().unwrap_or_default()
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_schedule_list_names_the_profile_and_how_to_add_a_schedule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::open_in(dir.path(), "boss")?;
+        let list = proofkin::ui::schedule_listing(&profile).await?;
+        assert_eq!(
+            schedule_header(&profile.name, &list)?,
+            "profile 'boss' has no schedules. Add one with `proofkin schedule add`."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_monitor_list_names_the_profile_and_how_to_add_a_monitor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::open_in(dir.path(), "alice")?;
+        let mut out = Vec::new();
+        list_monitors(&profile, &mut out)?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "profile 'alice' has no monitors. Add one with `proofkin monitor add`.\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_incident_list_names_the_profile_and_requested_time_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::open_in(dir.path(), "alice")?;
+        for (hours, window) in [(1, "1 hour"), (48, "48 hours")] {
+            let mut out = Vec::new();
+            list_incidents(&profile, hours, &mut out)?;
+            assert_eq!(
+                String::from_utf8(out)?,
+                format!(
+                    "profile 'alice' has no incidents in the last {window}. Use --hours to look further back.\n"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_help_explains_list_remove_and_the_folder_check_name() {
+        use clap::CommandFactory;
+
+        let cli = Cli::command();
+        for group in ["monitor", "schedule", "ops"] {
+            for command in cli.find_subcommand(group).unwrap().get_subcommands() {
+                let name = command.get_name();
+                assert!(command.get_about().is_some(), "{group} {name}");
+                for arg in command.get_arguments() {
+                    assert!(arg.get_help().is_some(), "{group} {name} {}", arg.get_id());
+                }
+            }
+        }
+        let help = |args: &[&str]| {
+            let reply = Cli::try_parse_from(args).err().unwrap();
+            assert_eq!(reply.kind(), clap::error::ErrorKind::DisplayHelp);
+            reply.to_string()
+        };
+        let monitor = help(&["proofkin", "monitor", "--help"]);
+        assert!(monitor.contains("List this profile's monitors"));
+        assert!(monitor.contains("Remove a monitor and close its open incidents"));
+        let add = help(&["proofkin", "monitor", "add", "--help"]);
+        assert!(add.contains("Name of a folder check defined with proofkin share add"));
+        assert!(add.contains("--check NAME=COMMAND"));
+    }
 }

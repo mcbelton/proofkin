@@ -115,6 +115,24 @@ DONE
 Build output and dependencies (`.git`, `target`, `node_modules`, ...) are not listed. If
 two tasks edit the same workspace at once, each lists both tasks' changes.
 
+## Schedules, monitors and incidents
+
+Choose the profile with `--profile NAME`. Each list says when it has nothing to show.
+
+- `proofkin schedule add|list|pause|resume|remove` manages [scheduled plans](plans.md#scheduled-plans).
+  `schedule list` shows the next run, last verdict and earlier results, or points to
+  `schedule add` when the list is empty. For **Run now** and **Edit**, use
+  **Schedules** in the web UI. **Run now** asks the running agent to start the plan so
+  it can prevent overlapping runs. **Edit** keeps the last run; `schedule add` with the
+  same name replaces the schedule instead.
+- `proofkin monitor add|list|remove` manages checks that run regularly. An empty
+  `monitor list` points to `monitor add`. Pass the check's name, not its command:
+  `--check health` selects the check defined by `proofkin share add … --check health=COMMAND`.
+  Removing a monitor closes its open incidents.
+- `proofkin ops report` summarizes health. `proofkin ops incidents` lists incident events
+  oldest first. Both look back 24 hours by default. If there are no events, the list
+  names the time window. Use `--hours 48` to look back two days.
+
 ## Audit log
 
 An agent started with `--serve` records every task a peer asks it to run, accepted or
