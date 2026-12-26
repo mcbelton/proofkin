@@ -2478,12 +2478,12 @@ async function lessonsCases() {
   assert.equal(words($("#confirm-h")), "Decline lessons compaction #42 of ada/app?");
   assert.match(words($("#confirm-body")), /closes it on GitHub without merging/);
   assert.equal(document.activeElement, $("#confirm-cancel"));
-  const fitting = `${foreign}. This compaction has been open over 24 hours. New lessons are fitted while space remains in the skill`;
-  pulls[0].pull_request.waiting = fitting;
+  const holding = `${foreign}. New lessons wait until it is merged, closed or declined`;
+  pulls[0].pull_request.waiting = holding;
   await S.loadLessonsPulls();
   confirmWith(false);
   assert.deepEqual(await cancelDecline, []);
-  assert.equal(words(line()), fitting);
+  assert.equal(words(line()), holding);
   assert.equal(document.activeElement, decline(), "Cancel finds Decline on the updated row");
 
   // A slow refusal must not take focus back after the owner tabs away.

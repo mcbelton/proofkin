@@ -982,10 +982,7 @@ impl Github for Account {
         let data = crate::pulls::reviews::confirmed(state)?;
         let pr = &data["repository"]["pullRequest"];
         if pull.foreign_compaction() {
-            anyhow::ensure!(
-                pr["state"] == "OPEN",
-                "the compaction is no longer open on GitHub"
-            );
+            ensure_closable(pr, &repo.branch)?;
         }
         let id = pr["id"]
             .as_str()
@@ -993,6 +990,20 @@ impl Github for Account {
         self.creds.comment_on_pull_request(id, comment).await?;
         self.creds.close_pull_request(id).await
     }
+}
+
+/// Whether the boss may close `pr`, a compaction it didn't check: only one still open into the
+/// linked `branch`.
+fn ensure_closable(pr: &Value, branch: &str) -> Result<()> {
+    anyhow::ensure!(
+        pr["state"] == "OPEN",
+        "the compaction is no longer open on GitHub"
+    );
+    anyhow::ensure!(
+        pr["baseRefName"] == branch,
+        "the compaction doesn't merge into {branch}: review it on GitHub"
+    );
+    Ok(())
 }
 
 /// Why a lessons pull request whose CI passed waits, when only the boss's own `proofkin`
@@ -1647,11 +1658,7 @@ fn judge(
         }
     }
     // Only capacity depends on the rewrite. Keep the ordinary per-lesson checks above.
-    if store
-        .pull
-        .as_ref()
-        .is_some_and(|pull| pull.holds_fitting(now))
-    {
+    if store.pull.as_ref().is_some_and(|pull| pull.compaction) || store.compaction.is_opening() {
         if !judged.kept.is_empty() {
             judged.warning = proposals::size_warning(&skill.text, &skill.text);
             judged.warning += ". Waiting for the open compaction before fitting new lessons";
@@ -2201,6 +2208,15 @@ mod tests {
         assert_eq!(own_status_wait(&pr(&passed)), None);
     }
 
+    #[test]
+    fn a_foreign_compaction_is_closed_only_while_open_into_the_linked_branch() {
+        let pr = |state, base| json!({"state": state, "baseRefName": base});
+        assert!(ensure_closable(&pr("OPEN", "main"), "main").is_ok());
+        for other in [pr("OPEN", "release"), pr("CLOSED", "main"), json!({})] {
+            assert!(ensure_closable(&other, "main").is_err(), "{other}");
+        }
+    }
+
     /// GitHub, as development lessons ask it: each pull request's state and the commit it
     /// merged as, the repository's branch, and the branches pushed and pull requests opened.
     #[derive(Default)]
@@ -2215,6 +2231,9 @@ mod tests {
         calls: Mutex<Vec<String>>,
         pub(super) opened: Mutex<Vec<Opened>>,
         pub(super) lose_open_reply: Mutex<bool>,
+        pub(super) lose_close_reply: Mutex<bool>,
+        /// The branch each pull request merges into, when it isn't `main`.
+        pub(super) bases: Mutex<BTreeMap<u64, &'static str>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
         pub(super) checks: Mutex<Vec<Value>>,
@@ -2320,18 +2339,23 @@ mod tests {
     #[async_trait::async_trait]
     impl Api for FakeGithub {
         async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
-            if query.contains("query OpenCompactions") {
-                assert!(query.contains("createdAt"));
+            let lost = query.contains("query LostCompaction");
+            if lost || query.contains("query OpenCompactions") {
+                assert!(query.contains("createdAt") && query.contains("baseRefName"));
                 let opened = self.opened.lock().unwrap();
                 let pulls = self.pulls.lock().unwrap();
+                let bases = self.bases.lock().unwrap();
                 let nodes: Vec<_> = opened
                     .iter()
+                    .filter(|pr| !lost || variables["branch"] == pr.branch)
                     .filter_map(|pr| {
                         let number = proposals::number_of(&pr.url)?;
                         let pull = pulls.get(&number)?;
-                        (pull["state"] == "OPEN").then(|| {
+                        (lost || pull["state"] == "OPEN").then(|| {
                             json!({
                                 "number": number, "headRefName": pr.branch,
+                                "state": pull["state"],
+                                "baseRefName": bases.get(&number).unwrap_or(&"main"),
                                 "isCrossRepository": false, "createdAt": pull["createdAt"]
                             })
                         })
@@ -2510,6 +2534,10 @@ mod tests {
                 .unwrap()
                 .push(format!("closed #{}: {comment}", pull.number));
             self.set(pull.number, "CLOSED", "");
+            if std::mem::take(&mut *self.lose_close_reply.lock().unwrap()) {
+                self.closed_at(pull.number, "2023-11-14T22:13:20Z");
+                anyhow::bail!("lost close reply");
+            }
             Ok(())
         }
     }

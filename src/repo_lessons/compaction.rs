@@ -17,30 +17,16 @@ use crate::github::Repo;
 use crate::outbound::code_span;
 use crate::repository_skills::lf_bytes;
 use crate::skills::MAX_SKILL_BYTES;
+use crate::tracker::Api;
 use crate::{Executor, Profile};
 
-const FOREIGN_HOLD_SECS: u64 = 24 * 60 * 60;
+pub(super) const FOREIGN: &str = "A compaction from another boss, or one this boss lost track of: \
+     review it on GitHub, or decline it here. New lessons wait until it is merged, closed or \
+     declined";
 
 impl LessonsPull {
     pub(super) fn foreign_compaction(&self) -> bool {
         self.compaction && self.commit.is_empty()
-    }
-
-    pub(super) fn holds_fitting(&self, now: u64) -> bool {
-        self.compaction
-            && (!self.foreign_compaction() || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
-    }
-
-    pub(super) fn foreign_notice(&self, now: u64) -> String {
-        let mut why = String::from(
-            "A compaction from another boss, or one this boss lost track of: review it on GitHub, \
-             or decline it here",
-        );
-        if !self.holds_fitting(now) {
-            why += ". This compaction has been open over 24 hours. New lessons are fitted while \
-                    space remains in the skill";
-        }
-        why
     }
 }
 
@@ -65,9 +51,10 @@ pub(super) struct State {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Opening {
-    base: String,
+    branch: String,
     file: String,
-    rewrite_blob: String,
+    /// The checked rewrite's mode and blob, as [`skill_entry`] gives them.
+    rewrite: String,
     warning: String,
 }
 
@@ -127,9 +114,13 @@ impl State {
         self.flush_after = flush_after.map(str::to_owned);
     }
 
-    pub(super) fn due(&self, repo: &Repo, now: u64) -> bool {
+    /// Whether a compaction may be open on GitHub without its pull request recorded.
+    pub(super) fn is_opening(&self) -> bool {
         self.opening.is_some()
-            || (self.pending && !self.waiting(now))
+    }
+
+    pub(super) fn due(&self, repo: &Repo, now: u64) -> bool {
+        (self.pending && !self.waiting(now))
             || (self.declined_at.is_none()
                 && local_candidate(repo)
                     .is_some_and(|hash| hash != self.seen && self.local.as_ref() != Some(&hash)))
@@ -144,17 +135,17 @@ impl State {
 
     pub(super) fn remember_opening(
         &mut self,
-        base: &str,
+        branch: &str,
         skill: &Skill,
-        rewrite_blob: String,
+        rewrite: String,
         warning: &str,
     ) {
         // Fetching doesn't update the reading copy. Record the input used to name the branch.
         self.local = Some(digest(&skill.text));
         self.opening = Some(Opening {
-            base: base.to_owned(),
+            branch: branch.to_owned(),
             file: skill.file.clone(),
-            rewrite_blob,
+            rewrite,
             warning: warning.to_owned(),
         });
     }
@@ -168,8 +159,9 @@ impl State {
     }
 }
 
-/// Compare the committed bytes without decoding an arbitrary head as lossy UTF-8.
-pub(super) async fn skill_blob(repo: &Repo, head: &str, file: &str) -> Result<Option<String>> {
+/// The skill's mode and blob at `head`, to compare the committed file without decoding an
+/// arbitrary head as lossy UTF-8.
+pub(super) async fn skill_entry(repo: &Repo, head: &str, file: &str) -> Result<Option<String>> {
     let entry = git(&repo.path, &["ls-tree", "-z", head, "--", file]).await?;
     let Some((metadata, path)) = entry.split_once('\t') else {
         return Ok(None);
@@ -177,10 +169,67 @@ pub(super) async fn skill_blob(repo: &Repo, head: &str, file: &str) -> Result<Op
     if path.strip_suffix('\0') != Some(file) {
         return Ok(None);
     }
-    Ok(metadata
-        .strip_prefix("100644 blob ")
-        .or_else(|| metadata.strip_prefix("100755 blob "))
-        .map(str::to_owned))
+    let file = metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob ");
+    Ok(file.then(|| metadata.to_owned()))
+}
+
+/// The commit `head` forked from `base` at, if `head` still holds the checked rewrite and that
+/// commit the skill it was made from. A rebase can move the fork without changing either.
+async fn checked_base(
+    repo: &Repo,
+    head: &str,
+    base: &str,
+    opening: &Opening,
+    input: Option<&str>,
+) -> Result<Option<String>> {
+    if skill_entry(repo, head, &opening.file).await?.as_ref() != Some(&opening.rewrite) {
+        return Ok(None);
+    }
+    let fork = merge::merge_base(repo, head, base).await?;
+    let before = file_at(&repo.path, &fork, &opening.file).await?;
+    Ok((input == Some(digest(&before).as_str())).then_some(fork))
+}
+
+/// The pull request of `opening`'s branch, and when it was created, if it closed or merged
+/// before the boss recorded it.
+async fn ended(api: &dyn Api, repo: &Repo, opening: &Opening) -> Result<Option<(u64, u64)>> {
+    let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
+    let data = crate::pulls::reviews::confirmed(
+        api.graphql(
+            "query LostCompaction($owner: String!, $name: String!, $branch: String!) {
+                repository(owner: $owner, name: $name) {
+                    pullRequests(headRefName: $branch, first: 100,
+                                 orderBy: {field: CREATED_AT, direction: DESC}) {
+                        nodes { number state baseRefName isCrossRepository createdAt }
+                    }
+                }
+            }",
+            json!({"owner": owner, "name": name, "branch": opening.branch}),
+        )
+        .await?,
+    )?;
+    let missing = "GitHub didn't list the compaction's pull requests completely";
+    let mut newest = None;
+    for pr in data["repository"]["pullRequests"]["nodes"]
+        .as_array()
+        .context(missing)?
+    {
+        if pr["isCrossRepository"].as_bool().context(missing)?
+            || pr["baseRefName"].as_str().context(missing)? != repo.branch
+        {
+            continue;
+        }
+        if pr["state"].as_str().context(missing)? == "OPEN" {
+            return Ok(None);
+        }
+        if newest.is_none() {
+            newest = Some((
+                pr["number"].as_u64().context(missing)?,
+                crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?,
+            ));
+        }
+    }
+    Ok(newest)
 }
 
 /// A clone can already be full before the first gathering. This is only a scheduling
@@ -206,14 +255,14 @@ fn local_candidate(repo: &Repo) -> Option<String> {
 }
 
 /// Recover a lost create reply only for the rewrite we checked. Otherwise just watch
-/// the open pull request, which may have been reopened or proposed by another boss.
+/// the open pull request, which may have been reopened or proposed by another boss. A lost one
+/// that already closed or merged is recorded too: the next look settles it.
 pub(super) async fn existing(
     github: &dyn Github,
     profile: &Profile,
     repo: &Repo,
     skill: &Skill,
     base: &str,
-    now: u64,
 ) -> Result<Option<String>> {
     let api = github.api();
     let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
@@ -227,7 +276,7 @@ pub(super) async fn existing(
                 "query OpenCompactions($owner: String!, $name: String!, $after: String) {
                     repository(owner: $owner, name: $name) {
                         pullRequests(states: OPEN, first: 100, after: $after) {
-                            nodes { number headRefName isCrossRepository createdAt }
+                            nodes { number headRefName baseRefName isCrossRepository createdAt }
                             pageInfo { hasNextPage endCursor }
                         }
                     }
@@ -243,15 +292,18 @@ pub(super) async fn existing(
             let Some(suffix) = branch.strip_prefix(&prefix) else {
                 continue;
             };
-            if pr["isCrossRepository"].as_bool().context(missing)? {
+            if pr["isCrossRepository"].as_bool().context(missing)?
+                || pr["baseRefName"].as_str().context(missing)? != repo.branch
+            {
                 continue;
             }
             let number = pr["number"].as_u64().context(missing)?;
             let at_unix = crate::pulls::pull_time(&pr["createdAt"])?.context(missing)?;
             let checked = if let Some(opening) = state.opening_for(suffix, &skill.file) {
                 let head = github.fetch_branch(repo, branch).await?;
-                let blob = skill_blob(repo, &head, &skill.file).await?;
-                (blob.as_ref() == Some(&opening.rewrite_blob)).then_some(head)
+                checked_base(repo, &head, base, opening, state.local.as_deref())
+                    .await?
+                    .map(|fork| (head, fork))
             } else {
                 None
             };
@@ -275,6 +327,16 @@ pub(super) async fn existing(
         );
         after = Some(cursor.to_owned());
     }
+    let mut file = &skill.file;
+    let mut over = false;
+    if let Some(opening) = &state.opening
+        && found.as_ref().is_none_or(|(.., checked)| checked.is_none())
+        && let Some((number, at_unix)) = ended(api, repo, opening).await?
+    {
+        found = Some((number, opening.branch.clone(), at_unix, None));
+        file = &opening.file;
+        over = true;
+    }
     let Some((number, branch, at_unix, checked)) = found else {
         return Ok(None);
     };
@@ -294,7 +356,7 @@ pub(super) async fn existing(
             number,
             url: url.clone(),
             branch,
-            file: skill.file.clone(),
+            file: file.clone(),
             base: base.to_owned(),
             labels: Vec::new(),
             at_unix,
@@ -305,18 +367,21 @@ pub(super) async fn existing(
             following: Following::opened(),
             repair: None,
         };
-        let notice = if let (Some(opening), Some(head)) = (state.opening, checked) {
-            pull.base = opening.base;
-            pull.size_warning = opening.warning;
+        let notice = if let (Some(opening), Some((head, fork))) = (&state.opening, checked) {
+            pull.base = fork;
+            pull.size_warning = opening.warning.clone();
             pull.commit = head;
             store.compaction.finished(&skill.text, None);
             format!("Recovered lessons compaction {url} for its owner to approve")
         } else {
-            let why = pull.foreign_notice(now);
-            pull.following.waiting = Some(why.clone());
+            pull.following.waiting = Some(FOREIGN.to_owned());
             store.compaction.retry_at = 0;
             store.compaction.opening = None;
-            format!("Lessons compaction {url}: {why}")
+            if over {
+                format!("Lessons compaction {url} ended before the boss recorded it")
+            } else {
+                format!("Lessons compaction {url}: {FOREIGN}")
+            }
         };
         store.pull = Some(pull);
         Ok(Some(notice))

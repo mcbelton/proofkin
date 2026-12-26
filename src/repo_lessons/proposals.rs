@@ -250,10 +250,6 @@ pub fn set_on(profile: &Profile, repo: &Repo, on: bool, by: &By, from: &str) -> 
 
 /// What the boss keeps of linked repository `repo`'s development lessons (see [`Listing`]).
 pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
-    listing_at(profile, repo, crate::runs::unix_now())
-}
-
-fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
     let store = Store::read(&profile.dir, repo)?;
     let listed = |lesson: &Lesson, state, pull_request: Option<&str>, why: Option<&str>| Listed {
         lesson: lesson.clone(),
@@ -300,7 +296,7 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 compaction: pull.compaction,
                 can_decline: !store.off && pull.foreign_compaction(),
                 waiting: Some(if pull.foreign_compaction() {
-                    pull.foreign_notice(now)
+                    compaction::FOREIGN.to_owned()
                 } else if pull.compaction {
                     format!("Compaction: {}{}", following.reason(), pull.size_warning)
                 } else {
@@ -674,6 +670,10 @@ fn due(waiting: &[Lesson], now: u64) -> bool {
 
 impl Store {
     fn draft_due(&self, repo: &Repo, now: u64) -> bool {
+        // Looking for a lost pull request isn't another attempt: it doesn't wait.
+        if self.compaction.is_opening() {
+            return true;
+        }
         if now < self.compaction.retry_at {
             return false;
         }
@@ -1070,18 +1070,28 @@ async fn pull_outcome(
     Ok(outcome)
 }
 
+/// Before lessons are gathered: finds a compaction whose create reply was lost, and settles an
+/// open one its owner closed. A merged one keeps holding new lessons until it is followed.
 pub(super) async fn check_decline(
     github: &dyn Github,
     profile: &Profile,
     repo: &Repo,
     now: u64,
 ) -> Result<Option<String>> {
+    let store = Store::read(&profile.dir, repo)?;
+    let mut said = None;
+    if !store.off && store.pull.is_none() && store.compaction.is_opening() {
+        let base = github.fetch(repo).await?;
+        if let Some(skill) = development_skill(&repo.path, &base).await? {
+            said = compaction::existing(github, profile, repo, &skill, &base).await?;
+        }
+    }
     if let Some(open) = super::open_pull(profile, repo)?.filter(|p| p.compaction)
         && let PullOutcome::Closed(at) = pull_outcome(github, profile, repo, &open).await?
     {
         return declined(profile, repo, &open, at.unwrap_or(now));
     }
-    Ok(None)
+    Ok(said)
 }
 
 pub(crate) async fn decline_compaction(
@@ -1108,13 +1118,21 @@ async fn decline_with(
     else {
         return Ok(None);
     };
-    github
-        .close(
-            repo,
-            &pull,
-            "The owner declined this lessons compaction in Proofkin.",
-        )
-        .await?;
+    // It may have closed already, as when GitHub's reply to an earlier Decline was lost.
+    let closed = match pull_outcome(github, profile, repo, &pull).await? {
+        PullOutcome::Merged(_) => return Ok(None),
+        PullOutcome::Closed(at) => at,
+        PullOutcome::Open(_) => {
+            github
+                .close(
+                    repo,
+                    &pull,
+                    "The owner declined this lessons compaction in Proofkin.",
+                )
+                .await?;
+            None
+        }
+    };
     audit(
         profile,
         repo,
@@ -1126,7 +1144,8 @@ async fn decline_with(
         ),
     );
     // A gathering may already have observed the confirmed close.
-    let notice = declined(profile, repo, &pull, crate::runs::unix_now())?
+    let closed = closed.unwrap_or_else(crate::runs::unix_now);
+    let notice = declined(profile, repo, &pull, closed)?
         .unwrap_or_else(|| format!("Closed lessons compaction {url}"));
     Ok(Some(notice))
 }
@@ -1394,8 +1413,11 @@ async fn propose(
         );
     };
     // Even below the margin: the base may have shrunk since the compaction opened.
-    if let Some(notice) = compaction::existing(github, profile, repo, &skill, &base, now).await? {
+    if let Some(notice) = compaction::existing(github, profile, repo, &skill, &base).await? {
         return Ok(Some(notice));
+    }
+    if now < store.compaction.retry_at {
+        return Ok(None);
     }
     // A decline delays another compaction, not ordinary lessons that still fit.
     let draft = if store.compaction.flush_after.is_some() || store.compaction.waiting(now) {
@@ -1483,18 +1505,16 @@ async fn propose(
     };
     let labels = pr_labels(repo, &base).await?;
     let commit = commit_file(profile, repo, &base, &skill.file, &content, &title).await?;
-    let rewrite_blob = if compaction {
+    let rewrite = if compaction {
         let committed = file_at(&repo.path, &commit, &skill.file).await?;
         if committed.replace("\r\n", "\n") != content.replace("\r\n", "\n") {
             bail!("the committed development skill differs from the checked compaction");
         }
-        if let Some(notice) =
-            compaction::existing(github, profile, repo, &skill, &base, now).await?
-        {
+        if let Some(notice) = compaction::existing(github, profile, repo, &skill, &base).await? {
             return Ok(Some(notice));
         }
         Some(
-            compaction::skill_blob(repo, &commit, &skill.file)
+            compaction::skill_entry(repo, &commit, &skill.file)
                 .await?
                 .context("the committed compaction is missing its development skill")?,
         )
@@ -1510,11 +1530,11 @@ async fn propose(
         .push(repo, &commit, &branch)
         .await
         .with_context(|| format!("pushing {branch}"))?;
-    if let Some(blob) = rewrite_blob {
+    if let Some(rewrite) = rewrite {
         Store::update(&profile.dir, repo, |store| {
             store
                 .compaction
-                .remember_opening(&base, &skill, blob, &warning)
+                .remember_opening(&branch, &skill, rewrite, &warning)
         })?;
     }
     let url = github.open(repo, &branch, &title, &body).await?;
@@ -2453,7 +2473,6 @@ mod tests {
         let open = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
         assert_eq!(open.asked.as_ref(), Some(&pull.commit));
         assert!(!open.can_decline);
-        assert!(recovered.holds_fitting(week_after(now)));
         assert!(
             decline_with(&github, &g.profile, &g.repo, &open.url, &owner())
                 .await
@@ -2565,35 +2584,167 @@ mod tests {
 
     #[tokio::test]
     async fn a_matching_compaction_branch_does_not_adopt_a_different_rewrite() {
+        for mode_only in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let github = lose_compaction_reply(&mut g, now).await;
+            let pull = &github.opened()[0];
+            let changed = if mode_only {
+                let dir = &g.repo.path;
+                run_git(dir, &["checkout", "-q", "--detach", &pull.commit]).await;
+                run_git(dir, &["update-index", "--chmod=+x", SKILL]).await;
+                run_git(dir, &["commit", "-q", "-m", "Make it executable"]).await;
+                let head = run_git(dir, &["rev-parse", "HEAD"]).await;
+                run_git(dir, &["checkout", "-q", "-f", "-"]).await;
+                head
+            } else {
+                let text = file_at(&g.repo.path, &pull.commit, SKILL).await.unwrap();
+                commit_file(
+                    &g.profile,
+                    &g.repo,
+                    &pull.commit,
+                    SKILL,
+                    &text.replace("Use cents for totals.", "Use dollars for totals."),
+                    "Edit compacted lesson",
+                )
+                .await
+                .unwrap()
+            };
+            github.pushed_by_other(&pull.branch, &changed);
+            github.ready(31, "ready");
+            for at in [now + 3600, now + 3601, now + 3602] {
+                tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                    .await
+                    .unwrap();
+            }
+            let open = super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap();
+            assert!(open.commit.is_empty(), "mode only: {mode_only}");
+            assert!(open.following.reason().contains("decline it here"));
+            assert!(open.following.asking.is_none());
+            assert!(merge::approve(&g.profile, &g.repo, &changed, &owner(), "web UI").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebased_lost_compaction_is_adopted_only_if_its_input_skill_did_not_change() {
+        for changed in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let github = lose_compaction_reply(&mut g, now).await;
+            let pull = &github.opened()[0];
+            let dir = &g.repo.path;
+            let base = if changed {
+                let text = std::fs::read_to_string(dir.join(SKILL)).unwrap();
+                merge_skill(&g, &format!("{text}- {CLIPPY} (evidence: #9 ci-1 eeeeeee)")).await
+            } else {
+                run_git(dir, &["commit", "-q", "--allow-empty", "-m", "Other work"]).await;
+                run_git(dir, &["rev-parse", "HEAD"]).await
+            };
+            // Either way the head has the checked rewrite's very blob.
+            let tree = format!("{}^{{tree}}", pull.commit);
+            let head = run_git(dir, &["commit-tree", &tree, "-p", &base, "-m", "Rebased"]).await;
+            github.moved(&base);
+            github.pushed_by_other(&pull.branch, &head);
+            github.ready(31, "ready");
+            for at in [now + 1, now + 2, now + 3] {
+                tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                    .await
+                    .unwrap();
+            }
+            let open = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
+            assert_eq!(open.can_decline, changed);
+            assert_eq!(open.asked, (!changed).then_some(head));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_compaction_reply_holds_new_lessons_during_the_retry_wait() {
+        for arrived in [true, false] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+            lose_reply(&g, &github, rewrite.clone(), now).await;
+            let commit = github.opened()[0].commit.clone();
+            if !arrived {
+                github.opened.lock().unwrap().clear();
+            }
+            // They only fit after the compaction. No model is asked for another one yet.
+            let said = learn(&g, &github, 12, &[FIXTURES, LOCK], now + 1).await;
+            assert!(!said.join("\n").contains("Refused"), "{said:?}");
+            assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 2);
+            let open = super::super::open_pull(&g.profile, &g.repo).unwrap();
+            assert_eq!(open.map(|pull| pull.commit), arrived.then_some(commit));
+            if !arrived {
+                let model = Scripted::new(&[rewrite]);
+                let run = merged_run(&g.plan, &"b".repeat(40));
+                let at = now + 3600;
+                after_run(Some(&model), &github, &g.profile, &[], &run, at, &|_| {})
+                    .await
+                    .unwrap();
+                assert_eq!(model.asked().len(), 1);
+            }
+            assert_eq!(github.opened().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_compaction_closed_before_recovery_still_counts_as_declined() {
+        let mut g = gathering().await;
+        let closed = 1_700_000_000;
+        let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+        lose_reply(&g, &github, rewrite.clone(), closed - 60).await;
+        github.closed_at(31, "2023-11-14T22:13:20Z");
+        let said = learn(&g, &github, 12, &[LOCK], closed + 1).await;
+        assert!(said[0].contains("2023-11-21 22:13:20 UTC"), "{said:?}");
+        assert!(said[1].contains("Refused 1 lesson"), "{said:?}");
+        assert!(listing(&g.profile, &g.repo).unwrap().pull_request.is_none());
+        assert!(!scheduled(&g.profile, &g.repo, closed + WEEK - 1).unwrap().1);
+        let model = Scripted::new(&[rewrite]);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let at = closed + WEEK;
+        after_run(Some(&model), &github, &g.profile, &[], &run, at, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(github.opened().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lost_compaction_merged_before_recovery_flushes_the_lessons_it_held() {
         let mut g = gathering().await;
         let now = 1_700_000_000;
-        let github = lose_compaction_reply(&mut g, now).await;
-        let pull = &github.opened()[0];
-        let text = file_at(&g.repo.path, &pull.commit, SKILL).await.unwrap();
-        let changed = commit_file(
-            &g.profile,
-            &g.repo,
-            &pull.commit,
-            SKILL,
-            &text.replace("Use cents for totals.", "Use dollars for totals."),
-            "Edit compacted lesson",
-        )
-        .await
+        let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+        lose_reply(&g, &github, rewrite, now).await;
+        let compacted = github.opened()[0].commit.clone();
+        github.set(31, "MERGED", &compacted);
+        github.moved(&compacted);
+        // This lesson's own pull request merged while the skill was still full.
+        let said = learn(&g, &github, 12, &[FIXTURES], now + 1).await;
+        assert!(!said.join("\n").contains("Refused"), "{said:?}");
+        let opened = github.opened();
+        assert_eq!(opened.len(), 2, "{said:?}");
+        assert!(skill_at(&g, &opened[1].commit).await.contains(FIXTURES));
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_compaction_into_another_branch_does_not_hold_lessons() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = 1_700_000_000;
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons.push(waiting(1, FIXTURES, now - WEEK))
+        })
         .unwrap();
-        github.pushed_by_other(&pull.branch, &changed);
-        github.ready(31, "ready");
-        for at in [now + 3600, now + 3601, now + 3602] {
-            tend(&github, None, &g.profile, &g.repo, &boss(), at)
-                .await
-                .unwrap();
-        }
-        let open = super::super::open_pull(&g.profile, &g.repo)
-            .unwrap()
+        let branch = format!("{BRANCH}compact-other-0");
+        github.open(&g.repo, &branch, "Other", "").await.unwrap();
+        github.bases.lock().unwrap().insert(31, "release");
+        tend(&github, None, &g.profile, &g.repo, &boss(), now)
+            .await
             .unwrap();
-        assert!(open.commit.is_empty());
-        assert!(open.following.reason().contains("decline it here"));
-        assert!(open.following.asking.is_none());
-        assert!(merge::approve(&g.profile, &g.repo, &changed, &owner(), "web UI").is_err());
+        let open = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
+        assert!(open.number == 32 && !open.compaction);
     }
 
     #[tokio::test]
@@ -2602,10 +2753,9 @@ mod tests {
         let now = 1_700_000_000;
         let github = lose_compaction_reply(&mut g, now).await;
         let pull = &github.opened()[0];
-        github.set(31, "CLOSED", "");
         let branch = format!("{BRANCH}compact-0000000000000000-0");
         github.push(&g.repo, &pull.commit, &branch).await.unwrap();
-        github.open(&g.repo, &branch, "Other", "").await.unwrap();
+        github.opened.lock().unwrap()[0].branch = branch.clone();
         tend(&github, None, &g.profile, &g.repo, &boss(), now + 3600)
             .await
             .unwrap();
@@ -2617,9 +2767,8 @@ mod tests {
         assert!(open.following.reason().contains("decline it here"));
     }
 
-    async fn foreign_compaction(g: &mut Gathering, discovered: u64) -> FakeGithub {
-        // Room for one of LOCK and WINDOWS but not both.
-        let (github, _) = full_skill(g, 65_400, 52_428).await;
+    async fn foreign_compaction(g: &mut Gathering, bytes: usize, discovered: u64) -> FakeGithub {
+        let (github, _) = full_skill(g, bytes, 52_428).await;
         let branch = format!("{BRANCH}compact-other-0");
         github.open(&g.repo, &branch, "Other", "").await.unwrap();
         tend(&github, None, &g.profile, &g.repo, &boss(), discovered)
@@ -2629,77 +2778,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_foreign_compaction_holds_fitting_only_until_24_hours_from_creation() {
+    async fn an_old_foreign_compaction_queues_every_new_lesson_until_it_is_declined() {
         let mut g = gathering().await;
         let opened = 1_700_000_000;
-        let github = foreign_compaction(&mut g, opened + 3600).await;
-        let deadline = opened + 24 * 3600;
-        let row = |at| {
-            listing_at(&g.profile, &g.repo, at)
-                .unwrap()
-                .pull_request
-                .unwrap()
-        };
-        assert_eq!(row(deadline - 1).at_unix, opened);
-        assert_eq!(
-            row(deadline - 1).waiting.unwrap(),
-            "A compaction from another boss, or one this boss lost track of: review it on GitHub, \
-             or decline it here"
-        );
-        let said = learn(&g, &github, 12, &[LOCK, WINDOWS], deadline - 1).await;
-        assert!(
-            said[0].contains("Waiting for the open compaction"),
-            "{said:?}"
-        );
-        assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 2);
-        assert!(
-            row(deadline)
-                .waiting
-                .unwrap()
-                .contains("open over 24 hours")
-        );
-        let said = learn(&g, &github, 13, &[FIXTURES], deadline).await;
-        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
-    }
-
-    #[tokio::test]
-    async fn an_old_foreign_compaction_fits_new_lessons_while_space_remains() {
-        let mut g = gathering().await;
-        let now = 1_700_000_000 + 25 * 3600;
-        let github = foreign_compaction(&mut g, now).await;
-        let row = listing_at(&g.profile, &g.repo, now)
-            .unwrap()
-            .pull_request
-            .unwrap();
-        assert!(row.can_decline);
-        let why = row.waiting.unwrap();
-        assert!(why.contains("open over 24 hours"), "{why}");
-        assert!(
-            why.contains("New lessons are fitted while space remains"),
-            "{why}"
-        );
-        // A pre-upgrade record had the discovery time instead. Recheck before fitting.
+        let now = opened + 48 * 3600;
+        // Room for all these lessons, and enough of them to propose.
+        let github = foreign_compaction(&mut g, 62_260, now).await;
+        // A pre-upgrade record had the discovery time instead.
         Store::update(&g.profile.dir, &g.repo, |store| {
             store.pull.as_mut().unwrap().at_unix = now;
         })
         .unwrap();
-        let said = learn(&g, &github, 12, &[LOCK, WINDOWS], now).await;
-        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
-        let kept = lessons(&g.profile, &g.repo).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].text, LOCK);
+        for (number, texts) in [
+            (12, [LOCK, WINDOWS, CENTS]),
+            (13, [FIXTURES, CLIPPY, TIMEOUT]),
+        ] {
+            let said = learn(&g, &github, number, &texts, now + number).await;
+            assert!(said[0].contains("kept 3"), "{said:?}");
+            assert!(
+                said[0].contains("Waiting for the open compaction"),
+                "{said:?}"
+            );
+        }
+        let waiting = lessons(&g.profile, &g.repo).unwrap().len();
+        assert!(waiting == 6 && waiting >= PROPOSE_AT);
         assert_eq!(github.opened().len(), 1);
+        let row = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
+        assert_eq!(row.at_unix, opened);
+        assert_eq!(
+            row.waiting.unwrap(),
+            "A compaction from another boss, or one this boss lost track of: review it on GitHub, \
+             or decline it here. New lessons wait until it is merged, closed or declined"
+        );
+        decline_with(&github, &g.profile, &g.repo, &row.url, &owner())
+            .await
+            .unwrap()
+            .unwrap();
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 60)
+            .await
+            .unwrap();
+        assert_eq!(github.opened().len(), 2);
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn declining_again_after_a_lost_close_reply_settles_the_closed_compaction() {
+        let mut g = gathering().await;
+        let github = foreign_compaction(&mut g, 65_400, 1_700_000_000).await;
+        let url = "https://github.com/acme/app/pull/31";
+        *github.lose_close_reply.lock().unwrap() = true;
+        let error = decline_with(&github, &g.profile, &g.repo, url, &owner())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "lost close reply");
+        assert!(listing(&g.profile, &g.repo).unwrap().pull_request.is_some());
+        let said = decline_with(&github, &g.profile, &g.repo, url, &owner())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(said.contains("2023-11-21 22:13:20 UTC"), "{said}");
+        assert!(listing(&g.profile, &g.repo).unwrap().pull_request.is_none());
+        let calls = github.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("closed #31")).count(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn declining_a_foreign_compaction_closes_it_and_resumes_fitting() {
         let mut g = gathering().await;
         let now = 1_700_000_000 + 3600;
-        let github = foreign_compaction(&mut g, now).await;
-        let row = listing_at(&g.profile, &g.repo, now)
-            .unwrap()
-            .pull_request
-            .unwrap();
+        // Room for one of LOCK and WINDOWS but not both.
+        let github = foreign_compaction(&mut g, 65_400, now).await;
+        let row = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
         assert!(row.can_decline && !row.asking);
         let said = learn(&g, &github, 12, &[FIXTURES], now).await;
         assert!(
@@ -2781,7 +2933,10 @@ mod tests {
             31
         );
         let said = learn(&g, &github, 13, &[FIXTURES], at + 1).await;
-        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
+        assert!(
+            said[0].contains("Waiting for the open compaction"),
+            "{said:?}"
+        );
         for now in [at + 2, at + 2 * merge::GRACE] {
             tend_as(&github, &g.profile, &g.repo, &boss(), MergeMode::Auto, now)
                 .await

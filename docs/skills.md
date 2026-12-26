@@ -419,24 +419,26 @@ your approval. With `off`, merge it yourself on GitHub. If the proposal needs ed
 the skill changed on the base, the boss leaves it to you rather than repairing or
 replacing the pull request.
 
-While a compaction is open, no second lessons pull request opens. The boss normally defers
+While a compaction is open, no second lessons pull request opens. The boss defers
 checking whether new lessons fit: those that pass the other checks join the queue even if
 they wouldn't fit the old skill. After the merge, the next draft proposes what fits, even
 if fewer than five lessons are waiting.
 
 **If the boss loses GitHub's reply** when opening a compaction
 ([#4017](https://github.com/mcbelton/proofkin/issues/4017)), it looks for the open pull
-request. The digest in `proofkin/lessons-compact-<digest>-…` must match the boss's local
-record of the skill **before** compaction. The skill file at the branch head must also
-match the content hash of the **rewrite** the boss checked. Only then does the boss adopt
-that head and ask you to approve that commit once it's ready, as above.
+request into the linked branch before it gathers or proposes more lessons. The digest in
+`proofkin/lessons-compact-<digest>-…` must match the boss's local record of the skill
+**before** compaction. The skill file at the branch head must also match the **rewrite** the
+boss checked, by content hash and file mode, and the skill where the branch forked must still
+be the one the boss compacted, as after a rebase over other work. Only then does the boss adopt
+that head and ask you to approve that commit once it's ready, as above. If you closed or merged
+the pull request first, that counts as usual: a close is a decline.
 
 **If the boss can't verify the compaction**, it doesn't ask for approval. Its row under
 **Settings › GitHub and the tracker › Merging › Lessons pull requests** says "A compaction
-from another boss, or one this boss lost track of: review it on GitHub, or decline it here".
-The boss defers fitting new lessons for at most 24 hours from when the pull request opened
-on GitHub, not from discovery. After that, the row says new lessons are fitted while space
-remains in the skill.
+from another boss, or one this boss lost track of: review it on GitHub, or decline it here.
+New lessons wait until it is merged, closed or declined". They stay in the queue however long
+it is open.
 
 **To decline**, close the pull request without merging it on GitHub. For an unverified
 compaction, you can also choose **Decline…** in the row. The boss comments on the pull
@@ -863,7 +865,7 @@ pull request under **Lessons pull requests**, with who merges it, why it waits f
 it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
 **Check now** starts a check or joins one in progress. The row updates when it finishes.
 For a compaction the boss can't verify as its own, the row offers **Decline…** instead of
-**Hold**. After 24 hours it also says new lessons are fitted while space remains.
+**Hold**, and says new lessons wait until it is merged, closed or declined.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops
