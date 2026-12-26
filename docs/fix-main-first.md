@@ -357,7 +357,9 @@ Re-running the failed jobs can't pick up main's fix, because GitHub re-runs reus
 merge commit. A re-run while the step waits doesn't end the wait or spend a CI fix: if
 main's fix is in, the step updates the branch at once, and if not it goes on waiting.
 While it waits, the card says what for, as in *waiting for main's fix: #3839 is open*, and
-once the fix is in, *main's fix is in: updating the branch*.
+once the fix is in, *main's fix is in: updating the branch*. While something else fails on
+main's latest commit, it says so and goes on waiting. A new failure that main doesn't share
+ends the wait.
 If only some tests match,
 the model gets the other failures to fix and is told to leave the matching tests to main,
 or the step asks a person if it has no CI fix left.

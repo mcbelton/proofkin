@@ -11014,8 +11014,8 @@ fn a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round() {
                     .iter()
                     .filter(|c| c["open"] == json!([]))
                     .count(),
-                1,
-                "updated on the first look after the issue closed"
+                2,
+                "updated on the first look after the issue closed: read before and after its slot"
             );
             let progress = f.finish(run, true).await;
             assert!(progress.iter().any(|p| {
@@ -11258,6 +11258,274 @@ fn main_recovered_during_a_rerun_updates_the_branch_without_waiting_for_the_jobs
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
             assert_eq!(f.calls("FailedJobLog").len(), 1);
             assert!(f.ci_comments().is_empty() && f.summaries().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A step that waits for main's fix of its only failed test, which push run 123 of workflow 1
+/// and issue #3604 name. Answers how many updates its card had got by then too.
+async fn waiting_for_main(gh: &Path, mode: Mode) -> (Fixture, Run, usize) {
+    let mut f = Fixture::new(gh, mode, Vec::new()).await;
+    f.fail_ci_named("test");
+    f.state["p0"] = json!([main_test_issue("agents::shared")]);
+    f.state["runs"] = json!([main_push(123, 1, &f.reviewer.initial, Some("failure"))]);
+    f.state["jobLog"] = json!(
+        f.state["jobLog"]
+            .as_str()
+            .unwrap()
+            .replace("CI log line 100", "TEST FAILED agents::shared")
+    );
+    let run = f.start();
+    let (seen, _) = f
+        .says_after(0, "waiting for main's fix: #3604 is open")
+        .await;
+    (f, run, seen)
+}
+
+impl Fixture {
+    /// Main's fix is in: its issue closed, and push run 124 of workflow 1 passed on `main`.
+    fn fix_main(&mut self, main: &str) {
+        self.state["p0"] = json!([]);
+        self.state["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(main_push(124, 1, main, Some("success")));
+        self.state["mergeStateStatus"] = json!("CLEAN");
+        self.save();
+    }
+
+    fn asked_a_person_to_fix_ci(&self) -> bool {
+        self.calls("PullRequestUpdateComment")
+            .iter()
+            .any(|call| call["body"].as_str().unwrap().contains("CI needs a person"))
+    }
+
+    fn head_parents(&self) -> String {
+        bare_git(
+            &self.reviewer.origin,
+            &["show", "-s", "--format=%P", &self.head()],
+        )
+    }
+}
+
+#[test]
+fn main_that_breaks_again_while_its_fix_waits_for_a_slot_is_not_taken() {
+    with_fake_gh(
+        "main_that_breaks_again_while_its_fix_waits_for_a_slot_is_not_taken",
+        async |gh| {
+            let (mut f, run, seen) = waiting_for_main(gh, Mode::NoCiChange).await;
+            let held = f.hold_slots().await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.fix_main(&main);
+            let (seen, _) = f
+                .says_after(seen, "update with main's fix: waiting for")
+                .await;
+            // Newer pushes: one breaks the workflow again, and the latest still runs.
+            f.state["runs"].as_array_mut().unwrap().extend([
+                main_push(125, 1, &main, Some("failure")),
+                main_push(126, 1, &main, None),
+            ]);
+            f.save();
+            drop(held);
+            f.says_after(seen, "push run 125 didn't pass").await;
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed);
+            f.state["runs"][3] = main_push(126, 1, &main, Some("success"));
+            f.save();
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_eq!(f.head_parents(), format!("{} {main}", f.signed));
+            f.finish(run, true).await;
+            assert!(!f.asked_a_person_to_fix_ci());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_green_rerun_after_a_failed_update_with_mains_fix_is_not_ready() {
+    with_fake_gh(
+        "a_green_rerun_after_a_failed_update_with_mains_fix_is_not_ready",
+        async |gh| {
+            let (mut f, run, _) = waiting_for_main(gh, Mode::RoundChecks).await;
+            // The folder's check fails on the branch merged with main, not on either alone.
+            let script = f.dir.path().join("round-check.cjs");
+            let mut file = fs::OpenOptions::new().append(true).open(script).unwrap();
+            writeln!(
+                file,
+                "\nprocess.exitCode = run.main && text.includes('signed') ? 1 : 0;"
+            )
+            .unwrap();
+            let main = f.advance_main("from-main.txt", "New work on main");
+            f.fix_main(&main);
+            wait_for("the failed update", || f.asked_a_person_to_fix_ci()).await;
+            let seen = f.updates();
+            f.state["runAttempt"] = json!(2);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.state["checks"] = json!([actions_check("test", 42, 715, true, Some("SUCCESS"))]);
+            f.save();
+            let why = format!("`{}` lacks main's fix", &f.signed[..7]);
+            let (_, card) = f.says_after(seen, &why).await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(3).await;
+            assert!(f.ready_comments().is_empty());
+            assert_eq!(f.head(), f.signed);
+
+            // A person updates the branch.
+            let contributor = f.dir.path().join("updater");
+            let (origin, to) = (f.reviewer.origin.to_str().unwrap(), "updater");
+            git(f.dir.path(), &["clone", "-q", "-b", BRANCH, origin, to]);
+            git(&contributor, &["config", "user.name", "Contributor"]);
+            git(
+                &contributor,
+                &["config", "user.email", "contributor@example.test"],
+            );
+            git(&contributor, &["merge", "-q", "--no-edit", "origin/main"]);
+            git(&contributor, &["push", "-q", "origin", BRANCH]);
+            wait_for("the updated head to be ready", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_ne!(f.head(), f.signed);
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_unrelated_failure_on_mains_latest_commit_keeps_the_main_wait_going() {
+    with_fake_gh(
+        "an_unrelated_failure_on_mains_latest_commit_keeps_the_main_wait_going",
+        async |gh| {
+            let (mut f, run, seen) = waiting_for_main(gh, Mode::NoCiChange).await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["baseChecks"] = json!("FAILURE");
+            f.fix_main(&main);
+            let why = format!(
+                "main's fix is in, but main's latest commit `{}` fails `ci`: waiting for one \
+                 that passes",
+                &main[..7]
+            );
+            let (_, card) = f.says_after(seen, &why).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.wait_polls(3).await;
+            assert_eq!(f.head(), f.signed);
+            f.state["baseChecks"] = json!("SUCCESS");
+            f.save();
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_eq!(f.head_parents(), format!("{} {main}", f.signed));
+            let progress = f.finish(run, true).await;
+            assert!(!progress.iter().any(|p| p.waiting == Some(Waiting::Person)));
+            assert!(!f.asked_a_person_to_fix_ci());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn mains_fix_that_conflicts_is_left_to_the_conflict_round() {
+    with_fake_gh(
+        "mains_fix_that_conflicts_is_left_to_the_conflict_round",
+        async |gh| {
+            let (mut f, run, seen) = waiting_for_main(gh, Mode::RoundChecks).await;
+            let main = f.advance_main("README.md", "valid work on main");
+            f.fix_main(&main);
+            let why = format!("merging `{}` conflicts in `README.md`", &main[..7]);
+            let (_, card) = f.says_after(seen, &why).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.head(), f.signed);
+            f.state["conflict"] = json!({"head": f.signed, "base": main});
+            f.save();
+            wait_for("CI on the resolved head", || !f.ready_comments().is_empty()).await;
+            assert_eq!(f.head_parents(), format!("{} {main}", f.signed));
+            let progress = f.finish(run, true).await;
+            assert!(!progress.iter().any(|p| p.waiting == Some(Waiting::Person)));
+            assert!(!f.asked_a_person_to_fix_ci());
+            assert!(f.ci_comments().is_empty(), "no counted CI round");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_test_that_fails_in_two_main_workflows_waits_for_both_with_only_one_issue() {
+    with_fake_gh(
+        "a_test_that_fails_in_two_main_workflows_waits_for_both_with_only_one_issue",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_named("test");
+            let mut issue = main_test_issue("agents::shared");
+            issue["body"] = json!(issue["body"].as_str().unwrap().replace("123", "122"));
+            f.state["p0"] = json!([issue]);
+            f.state["runs"] = json!([
+                main_push(122, 1, &f.reviewer.initial, Some("failure")),
+                main_push(123, 2, &f.reviewer.initial, Some("failure"))
+            ]);
+            f.state["jobLog"] = json!("TEST FAILED agents::shared");
+            f.state["pushJobLog"] = f.state["jobLog"].clone();
+            let run = f.start();
+            let (seen, _) = f.says_after(0, "waiting for main's fix").await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.fix_main(&main);
+            f.says_after(seen, "push run 123 didn't pass").await;
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed);
+            f.state["runs"]
+                .as_array_mut()
+                .unwrap()
+                .push(main_push(125, 2, &main, Some("success")));
+            f.save();
+            wait_for("CI on the updated branch", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            assert_eq!(f.head_parents(), format!("{} {main}", f.signed));
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_failure_beside_the_one_main_shares_gets_its_own_ci_fix() {
+    with_fake_gh(
+        "a_new_failure_beside_the_one_main_shares_gets_its_own_ci_fix",
+        async |gh| {
+            let (mut f, run, _) = waiting_for_main(gh, Mode::Replies).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            let shared = f.state["jobLog"].as_str().unwrap().to_owned();
+            f.state["checks"] = json!([
+                actions_check("test", 42, 713, true, Some("FAILURE")),
+                actions_check("test-windows", 42, 714, true, Some("FAILURE"))
+            ]);
+            f.state["checkLogs"] = json!({
+                "713": shared,
+                "714": shared.replace("agents::shared", "agents::own")
+            });
+            f.save();
+            wait_for("the CI fix of the new failure", || {
+                f.ci_comments().len() == 1
+            })
+            .await;
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains("`agents::shared` fails on main too (#3604)"));
+            assert!(prompts[0].contains("Other failing tests: `agents::own`"));
+            assert!(f.ci_comments()[0].contains("Left to main: `agents::shared`"));
+            assert_ne!(f.head(), f.signed);
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );

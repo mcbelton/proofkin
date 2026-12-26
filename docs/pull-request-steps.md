@@ -853,6 +853,13 @@ ship after ok pr @alice:shop
   run, then waits for CI on that head. The card and a comment say so. Neither the wait nor
   the update uses a round, even if the step has already spent both CI fixes or all its
   review rounds.
+  The step checks main again once the update has its slot. If something else fails on main's
+  latest commit, it goes on waiting for one that passes. If the merge conflicts, it leaves
+  that to the conflict round, once GitHub reports the conflict. If the update fails for
+  another reason, it asks a person, and the head isn't ready until the branch has main's
+  fix, even if a re-run passes.
+  A failure that main doesn't share, beside the one the step waits for, ends the wait: the
+  step compares the failed checks with main again and fixes only the new one.
   **Re-running the failed jobs can't pick up main's fix**, because GitHub re-runs reuse
   the pull request's old merge commit. So a re-run while the step waits, by a person, the
   autopilot or the step, doesn't end the wait and spends no CI fix. If main's fix is in,

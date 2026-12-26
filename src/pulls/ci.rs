@@ -2760,7 +2760,23 @@ impl MainFailures {
             })
             .collect();
         let known = Self::compare(actions_logs(failures), &open);
-        if runs.is_empty() || known.all() {
+        if known.all() {
+            // The same tests can fail in another workflow that has no issue: main's fix has to
+            // pass there too.
+            let tracked: BTreeSet<_> = known
+                .sources
+                .iter()
+                .filter_map(|source| match source {
+                    MainSource::Issue(id) => Some(ci.workflows[&ci.issues[id].0].0),
+                    MainSource::Push(_) => None,
+                })
+                .collect();
+            runs.retain(|run, _| {
+                ci.failed_runs.contains(run) && !tracked.contains(&ci.workflows[run].0)
+            });
+            errors.clear();
+        }
+        if runs.is_empty() {
             return Ok(Some(known.with_ci(ci)));
         }
         let calls = if errors
@@ -2910,16 +2926,19 @@ impl MainFailures {
         self.waiting = checks;
     }
 
+    /// Whether the head waits for each of `checks`. Any other failure ends the wait, to be
+    /// compared with main too.
     pub(crate) fn waited_for(&self, checks: &[FailedCheck]) -> bool {
         // Re-running a workflow replaces job IDs, not its run or the merge commit it builds.
         // Its jobs can also finish one at a time.
-        checks.iter().any(|check| {
-            self.waiting.iter().any(|old| {
-                old.same_attempt(check)
-                    || (old.name == check.name
-                        && old.job.zip(check.job).is_some_and(|(a, b)| a.0 == b.0))
+        !checks.is_empty()
+            && checks.iter().all(|check| {
+                self.waiting.iter().any(|old| {
+                    old.same_attempt(check)
+                        || (old.name == check.name
+                            && old.job.zip(check.job).is_some_and(|(a, b)| a.0 == b.0))
+                })
             })
-        })
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -2946,11 +2965,30 @@ impl MainFailures {
         )
     }
 
-    pub(crate) async fn still_open(
+    /// Why the branch can't take main's fix yet, or none once it can: the fix isn't in, or
+    /// something else fails on main's latest commit, which the update would merge.
+    pub(crate) async fn update_wait(
         &self,
         repo: &Repo,
         creds: &GithubCredentials,
     ) -> Result<Option<String>> {
+        if let Some(note) = self.still_open(repo, creds).await? {
+            return Ok(Some(note));
+        }
+        let latest = creds.fetch_pr_branch(repo, &repo.branch).await?;
+        Ok(match creds.commit_checks(&repo.slug, &latest).await {
+            Ok(super::ChecksVerdict::Failed(check)) => {
+                Some(self.not_ready(&MainNotReady::failed(&latest, &check)))
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn not_ready(&self, why: &MainNotReady) -> String {
+        format!("{}: main's fix is in, but {why}", self.reason())
+    }
+
+    async fn still_open(&self, repo: &Repo, creds: &GithubCredentials) -> Result<Option<String>> {
         if self
             .sources
             .iter()
@@ -3047,6 +3085,38 @@ impl std::fmt::Display for NoCiChange {
 }
 
 impl std::error::Error for NoCiChange {}
+
+/// Why a head that waited for main's fix can't take main's latest commit now. It goes on
+/// waiting: a newer commit, or the step's conflict round, can settle it.
+#[derive(Debug)]
+pub(crate) struct MainNotReady(String);
+
+impl MainNotReady {
+    pub(crate) fn failed(commit: &str, check: &str) -> Self {
+        let short: String = commit.chars().take(7).collect();
+        let check = crate::runs::one_line(check).replace('`', "'");
+        Self(format!(
+            "main's latest commit `{short}` fails `{check}`: waiting for one that passes"
+        ))
+    }
+
+    pub(crate) fn conflicts(commit: &str, files: &[String]) -> Self {
+        let short: String = commit.chars().take(7).collect();
+        Self(format!(
+            "merging `{short}` conflicts in {}: resolving that comes first, once GitHub \
+             reports the conflict",
+            crate::worktree::conflicts_named(files)
+        ))
+    }
+}
+
+impl std::fmt::Display for MainNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MainNotReady {}
 
 impl KeptRound {
     /// Ask the CI round's normal checked push to take the latest base directly onto `head`

@@ -2475,6 +2475,27 @@ impl Inner {
                     }
                 }
             }
+            // After a failed update with main's fix, a green re-run of the old merge leaves no
+            // failed check to ask a person about, but the head still isn't ready.
+            if ci_needs_person.is_none()
+                && pushed.is_none()
+                && conflicting.is_none()
+                && !ask.ci_off
+                && rounds
+                    .ci_retries
+                    .get(&head)
+                    .is_some_and(|retry| retry.lacks_main)
+            {
+                let short: String = head.chars().take(7).collect();
+                waiting.push((
+                    format!(
+                        "a person to merge {} into the branch: `{short}` lacks main's fix, the \
+                         step couldn't update it, and a re-run can't pick it up",
+                        now.base.as_deref().unwrap_or("main")
+                    ),
+                    Waiting::Person,
+                ));
+            }
             let ci_waits_for_person = ci_needs_person.is_some();
             let ci_names_retry =
                 ci_waits_for_person && rounds.ci_names_retry(&head, ask.lessons.is_some());
