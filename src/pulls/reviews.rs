@@ -1423,6 +1423,9 @@ pub(crate) struct Actions {
     pub ci: Option<Ci>,
     pub state: Option<PullRetryState>,
     pub offer: Option<u64>,
+    /// The step's worker is older than #4022: it doesn't say what a Retry would do.
+    #[serde(default)]
+    pub older: bool,
 }
 
 impl Actions {
@@ -1433,12 +1436,15 @@ impl Actions {
             ci: progress.ci,
             state: progress.retry_state,
             offer: progress.pull_offer,
+            older: progress.pull.is_some() && progress.pull_answer.is_none(),
         }
     }
 
     pub(crate) fn allows(self, ask: Ask) -> bool {
         match ask {
-            Ask::Retry => self.retry || self.state == Some(PullRetryState::RecheckStatus),
+            Ask::Retry => {
+                self.retry || self.older || self.state == Some(PullRetryState::RecheckStatus)
+            }
             Ask::RunCi => self.run_ci,
         }
     }

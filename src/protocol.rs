@@ -1880,7 +1880,8 @@ pub struct Progress {
     /// Identifies the actions on this card, so a delayed CI Retry can't start a review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_offer: Option<u64>,
-    /// Last offer taken up by the worker, including one it couldn't act on.
+    /// Last offer the worker answered, including one it couldn't act on; 0 before the first.
+    /// A pull request step always sends it, except from workers older than #4022.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_answer: Option<u64>,
     /// The pull request step's CI didn't start on its head: its owner may ask it to start

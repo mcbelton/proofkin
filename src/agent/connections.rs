@@ -1497,8 +1497,7 @@ impl Inner {
                 if asks.fixing_ci.load(Ordering::SeqCst) && progress.waiting.is_none() {
                     progress.retry_state = Some(crate::protocol::PullRetryState::Running);
                 }
-                let answered = asks.answered.load(Ordering::SeqCst);
-                progress.pull_answer = (answered != 0).then_some(answered);
+                progress.pull_answer = Some(asks.answered.load(Ordering::SeqCst));
                 // And its pull request's head, as of its last poll, never an older one's.
                 if let Some(head) = asks.head.lock().unwrap().clone() {
                     progress.head = Some(head);

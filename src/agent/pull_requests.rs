@@ -2301,6 +2301,8 @@ impl Inner {
                             CiRound::NextFix => {
                                 rounds.next_ci_fix(&head);
                                 last_wait.clear();
+                                // No GitHub event wakes the step for it.
+                                poll_after = Duration::ZERO;
                                 continue;
                             }
                             CiRound::Fixed(pushed_now, fixing) => {
@@ -3327,6 +3329,8 @@ impl Inner {
             Progress {
                 last_round: Some(report.to_owned()),
                 pull_round: Some(round),
+                // Only a timed-out CI fix that another follows ends so.
+                retry_state: (waiting == Waiting::Retry).then_some(PullRetryState::Automatic),
                 // A repair of the boss's lessons pull request teaches no lesson (#2816).
                 lesson_fact: fact
                     .filter(|_| self.lessons_repair(id, task_id).is_none())

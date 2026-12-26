@@ -1119,8 +1119,8 @@ ship after ok pr @alice:shop
   says when and why it will try again: after 10 minutes, then after 30 more minutes if the
   machine stops it again. After three machine stops on the same fetched base, head or
   review round, it leaves that work to a person, except when a CI fix's last try
-  stopped on a check timeout. That spends the current budgeted fix and starts the
-  next one on the same head if any remain. A restart keeps that next fix, with its
+  stopped on a check timeout. That spends the current budgeted fix and at once starts
+  the next one on the same head if any remain. A restart keeps that next fix, with its
   smaller test batches and the checks left to CI. Checks that found a problem and conflict
   markers left in the files still count as failed attempts.
 - <a id="a-review-round-whose-changed-timed-out"></a><a id="the-first-push-follows-the-rounds-rules"></a>**A `changed` timeout on the first push or a review round**
@@ -1270,7 +1270,8 @@ ship after ok pr @alice:shop
   ran and failed. Use **Try another round** if offered, or wait if a fix is running or
   will retry automatically. If the offer changes before the worker acts, its progress
   and the feed explain why nothing ran. A request for a CI fix won't start a review
-  round instead.
+  round instead. A worker on an earlier version doesn't say what a retry would do, so
+  its live step takes every `POST /api/pr/retry`, as before.
   Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.

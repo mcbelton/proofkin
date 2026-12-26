@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "pull-request-retry-older-worker",
+      "area": "plans",
+      "claim": "A boss still accepts Retry for a live pull request step whose worker is older than #4022 and doesn't say what a Retry would do, even while CI passes, and sends it without an offer number. For a current worker it refuses with the reason.",
+      "tests": [
+        "lib::pulls::retry::a_live_step_on_an_older_worker_takes_a_retry_whatever_its_ci_says"
+      ]
+    }
+  ]
+}

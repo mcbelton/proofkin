@@ -291,7 +291,10 @@ impl Watching {
         } else {
             Some(serde_json::from_slice(&bytes)?)
         };
-        self.publish(None)?;
+        // An older worker answers no ask, so its step's offers stay as they are.
+        if offer.is_some() {
+            self.publish(None)?;
+        }
         if send(ask, offer) {
             self.in_flight = offer.map(|id| (ask, id));
             std::fs::remove_file(path)?;
@@ -644,5 +647,67 @@ fn live(path: &Path) -> Result<bool> {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error).context("checking the live step"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Ci, Phase, Progress};
+
+    #[test]
+    fn a_live_step_on_an_older_worker_takes_a_retry_whatever_its_ci_says() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let work = PullWork {
+            peer: "worker".into(),
+            branch: "feature".into(),
+            commit: "a".repeat(40),
+            repo: Some(PullRepo {
+                host: "github.com".into(),
+                slug: "acme/app".into(),
+            }),
+            workers: Vec::new(),
+        };
+        let dir = profile.pull_retries_dir();
+        let mut watch = Watching::keep(&dir, "run", "ship", 7, &pull, work).unwrap();
+        assert!(request(&profile, "7").is_err(), "nothing reported yet");
+
+        let older = Progress {
+            pull: Some(pull),
+            ci: Some(Ci::Passing),
+            ..Progress::new(Phase::PullRequest, "waiting for a person")
+        };
+        watch.observe(&older).unwrap();
+        // The worker confirms no ask, and may report nothing new between them.
+        for _ in 0..2 {
+            assert!(matches!(request(&profile, "7"), Ok(Requested::Live(_))));
+            let mut sent = None;
+            watch
+                .send(|ask, offer| {
+                    sent = Some((ask, offer));
+                    true
+                })
+                .unwrap();
+            assert_eq!(sent, Some((Ask::Retry, None)));
+        }
+        assert!(request_ci(&profile, "7").is_err());
+
+        let current = Progress {
+            pull_answer: Some(0),
+            ..older
+        };
+        watch.observe(&current).unwrap();
+        let Err(refused) = request(&profile, "7") else {
+            panic!("a current worker says what a Retry would do");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "Retry does nothing here: CI passed on this head"
+        );
     }
 }

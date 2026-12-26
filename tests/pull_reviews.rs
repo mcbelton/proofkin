@@ -25,7 +25,7 @@ use proofkin::plan::{
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
     ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, OwnerMerge, Phase, Progress,
-    RepairOrigin, Waiting,
+    PullRetryState, RepairOrigin, Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -561,6 +561,10 @@ struct FakeActions {
     fail_polls: AtomicBool,
     start_wait_ms: AtomicU64,
     check_timeout: OnceLock<Duration>,
+    /// How long a round the machine stopped waits before each later try.
+    retry_delay: OnceLock<Duration>,
+    /// A step looks again only after ten minutes, until it posts a comment.
+    slow_polls: AtomicBool,
 }
 
 impl Default for FakeActions {
@@ -571,6 +575,8 @@ impl Default for FakeActions {
             fail_polls: AtomicBool::new(false),
             start_wait_ms: AtomicU64::new(10 * 60 * 1000),
             check_timeout: OnceLock::new(),
+            retry_delay: OnceLock::new(),
+            slow_polls: AtomicBool::new(false),
         }
     }
 }
@@ -740,7 +746,9 @@ impl PullRequests for FastPulls {
     }
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
-        self.0.comment(share, id, body).await
+        self.0.comment(share, id, body).await?;
+        self.5.slow_polls.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn set_commit_status(
@@ -799,6 +807,9 @@ impl PullRequests for FastPulls {
     }
 
     fn poll(&self) -> Duration {
+        if self.5.slow_polls.load(Ordering::SeqCst) {
+            return Duration::from_secs(600);
+        }
         Duration::from_millis(50)
     }
 
@@ -811,7 +822,12 @@ impl PullRequests for FastPulls {
     }
 
     fn maintenance_retry_delays(&self) -> [Duration; 2] {
-        [Duration::from_secs(2), Duration::from_secs(3)]
+        self.5
+            .retry_delay
+            .get()
+            .map_or([Duration::from_secs(2), Duration::from_secs(3)], |delay| {
+                [*delay; 2]
+            })
     }
 
     fn maintenance_check_timeout(&self) -> Duration {
@@ -10356,6 +10372,8 @@ if ({slow}) setTimeout(() => {{}}, 60000);"
             .lock()
             .unwrap()
             .insert(1, "failing-tests-2".into());
+        // The next fix starts at once, not at the step's next poll.
+        f.actions.slow_polls.store(true, Ordering::SeqCst);
     }
     wait_for("the retried fix to push", || {
         f.ci_comments().iter().any(|c| c.starts_with("Fixed CI:"))
@@ -10382,6 +10400,10 @@ if ({slow}) setTimeout(() => {{}}, 60000);"
         assert!(progress.iter().any(|p| p.text.contains(SECOND_CI)));
         assert!(progress.iter().any(|p| {
             p.waiting == Some(Waiting::Retry) && p.text.contains("check failing-tests-2 timed out")
+        }));
+        assert!(progress.iter().any(|p| {
+            p.text.contains("Trying the next CI fix")
+                && p.retry_state == Some(PullRetryState::Automatic)
         }));
     }
     f.shutdown().await;
@@ -15798,12 +15820,22 @@ fn retry_and_run_ci_refuse_to_interrupt_an_automatic_ci_retry() {
     with_fake_gh(
         "retry_and_run_ci_refuse_to_interrupt_an_automatic_ci_retry",
         async |gh| {
-            let (mut f, run, api) = failed_checks_with_history(gh, Mode::CheckTimeout, false).await;
+            // Its checks wait for this home's check slots, not the machine's.
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: this test runs alone in its own process, before its agents start.
+            unsafe { std::env::set_var("PROOFKIN_HOME", home.path()) };
+            let f = Fixture::new(gh, Mode::CheckTimeout, Vec::new()).await;
+            // The next try doesn't start before both refusals.
+            let delay = Duration::from_secs(600);
+            f.actions.retry_delay.set(delay).unwrap();
+            let (mut f, run, api) = follow_failed_checks(f, false).await;
             run.says("trying again at ").await;
             api.refuses_both("the step runs its next CI fix by itself")
                 .await;
-            wait_for("the automatic fix", || !f.ci_comments().is_empty()).await;
-            assert_ne!(f.head(), f.signed);
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert!(f.ci_comments().is_empty());
+            assert_eq!(f.head(), f.signed);
             f.state["state"] = json!("MERGED");
             f.save();
             run.finish().await;
@@ -15971,7 +16003,10 @@ async fn failed_checks_with_history(
     mode: Mode,
     used_up: bool,
 ) -> (Fixture, MergePlan, UiApi) {
-    let mut f = Fixture::new(gh, mode, Vec::new()).await;
+    follow_failed_checks(Fixture::new(gh, mode, Vec::new()).await, used_up).await
+}
+
+async fn follow_failed_checks(mut f: Fixture, used_up: bool) -> (Fixture, MergePlan, UiApi) {
     f.rebind_boss_keeping_steps().await;
     let profile = f.queue_profile(PlanMergeQueue::Off);
     f.fail_ci_here();
