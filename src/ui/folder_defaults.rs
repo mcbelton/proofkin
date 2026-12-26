@@ -134,7 +134,7 @@ mod tests {
     fn a_folder_without_conventions_gets_none_and_keeps_its_own_fields() {
         let bare = tempfile::tempdir().unwrap();
         let broken = tempfile::tempdir().unwrap();
-        write_conventions(broken.path(), "---\ncolour: blue\n---\n");
+        write_conventions(broken.path(), "---\nchecks: sometimes\n---\n");
         let linked = Linked::load(&RepoStore {
             repos: vec![
                 linked_repo(bare.path(), "bare", "acme/bare"),

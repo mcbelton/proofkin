@@ -44,6 +44,7 @@
       "unit": "ms",
       "margin_percent": 0,
       "mode": "fail",
+      "fixture_modes": { "10x": "warn" },
       "behind": [{ "kind": "endpoints", "from": "cold.endpoints", "by": "ms", "over_limit": true }]
     },
     {
