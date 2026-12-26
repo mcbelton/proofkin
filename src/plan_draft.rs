@@ -1037,7 +1037,8 @@ fn with_label_priority(plan: String, request: &Request) -> String {
     }
 }
 
-/// Keep one line per entry, including when a tracked name contains a newline.
+/// Keep one line per entry, including when a tracked name contains a newline. A name that
+/// ends in whitespace is quoted, as the prompt trims the end of the map.
 pub(crate) fn file_map(repo: &crate::github::Repo, commit: &str, files: &[&str]) -> String {
     const LIMIT: usize = 2_000;
     let mut text = format!(
@@ -1073,7 +1074,9 @@ pub(crate) fn file_map(repo: &crate::github::Repo, commit: &str, files: &[&str])
         None => true,
     });
     for file in visible.take(keep) {
-        if file.chars().any(char::is_control) {
+        if file.ends_with(char::is_whitespace) {
+            text += &format!("{file:?}");
+        } else if file.chars().any(char::is_control) {
             text += &file.escape_debug().to_string();
         } else {
             text += file;
@@ -4165,6 +4168,26 @@ mod tests {
         assert_eq!(paths.lines().count(), 2000);
         assert!(paths.starts_with(".proofkin/plan-conventions.md\n0000.txt\n"));
         assert!(paths.ends_with("1997.txt\n./ (2 more tracked paths)"));
+    }
+
+    #[test]
+    fn a_mapped_name_that_ends_in_whitespace_is_quoted_so_the_prompt_keeps_it() {
+        let repo = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: "app".into(),
+            branch: "main".into(),
+        };
+        // Not through git: Windows can't check out names that end in a space.
+        let files = ["line reader.rs", "notes\n", "parser.rs", "parser.rs "];
+        let map = file_map(&repo, "0123456789", &files);
+        assert_eq!(
+            wrap("repository map", &redacted(&map)),
+            "<external_content source=\"repository map\">\n\
+             Folder app (github.com/acme/app at 0123456):\n\
+             line reader.rs\n\"notes\\n\"\nparser.rs\n\"parser.rs \"\n</external_content>"
+        );
     }
 
     /// Issue #2277: the drafter reads a linked repository's plan conventions as origin's

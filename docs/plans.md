@@ -2228,6 +2228,7 @@ lists those that make it wait first, then the shared docs, apart.
   even if the repository has no usable conventions. Above 2,000 paths, a note gives the
   total and the map folds the largest top-level directories into counts until it fits
   2,000 entries. If the root still has too many entries, one count covers the rest.
+  A path that ends in whitespace is shown in quotes.
   The model is told to name only listed paths or paths a step creates, so the plan check
   and `wait: overlapping` can find work on the same files. If the linked clone has no
   branch commit or local Git can't list its paths, drafting continues without that map.
