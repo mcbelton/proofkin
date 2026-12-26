@@ -9,6 +9,17 @@ pub(super) struct RetryPullRequest {
     run: Option<String>,
 }
 
+fn pull_ask_error(error: anyhow::Error) -> ApiError {
+    if error.is::<crate::pulls::retry::Refused>() {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": error.to_string() })),
+        )
+    } else {
+        bad_request(format!("{error:#}"))
+    }
+}
+
 pub(super) async fn retry_pull_request(
     State(s): State<AppState>,
     Json(ask): Json<RetryPullRequest>,
@@ -22,7 +33,7 @@ pub(super) async fn retry_pull_request(
             .pr
             .as_deref()
             .ok_or_else(|| bad_request("give a pull request number or its HTTPS URL"))?;
-        match request(&s.profile_now(), pr).map_err(|error| bad_request(format!("{error:#}")))? {
+        match request(&s.profile_now(), pr).map_err(pull_ask_error)? {
             Requested::Live(pull) => {
                 return Ok(Json(json!({ "message": format!(
                     "Asked the pull request step for #{} to try again.", pull.number
@@ -52,8 +63,8 @@ pub(super) async fn run_pull_request_ci(
     State(s): State<AppState>,
     Json(ask): Json<RunPullRequestCi>,
 ) -> Result<Json<Value>, ApiError> {
-    let pull = crate::pulls::retry::request_ci(&s.profile_now(), &ask.pr)
-        .map_err(|error| bad_request(format!("{error:#}")))?;
+    let pull =
+        crate::pulls::retry::request_ci(&s.profile_now(), &ask.pr).map_err(pull_ask_error)?;
     Ok(Json(json!({ "message": format!(
         "Asked the pull request step for #{} to run CI again.", pull.number
     ) })))

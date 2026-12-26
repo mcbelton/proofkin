@@ -111,6 +111,12 @@ pub(crate) struct RetryRound {
     pub(crate) done: bool,
     pub(crate) needs_person: bool,
     pub(crate) requested: bool,
+    /// The number of budgeted repeat fixes, including this one if it finishes.
+    pub(crate) ci_repeat: usize,
+    /// Each timeout of the synthetic failing-tests check halves its next batch.
+    pub(crate) failing_splits: usize,
+    /// This try stopped on a check deadline, not a model timeout or a connection error.
+    pub(crate) check_timeout: bool,
     /// A review round's or CI fix's work whose checks passed, from its try that a failure
     /// after them stopped, for its next try ([`KeptRound`]).
     pub(crate) kept: Option<KeptRound>,
@@ -387,6 +393,13 @@ impl RetryRound {
     /// the round gave up without using one of the pull request's rounds.
     pub(crate) fn stops_exhausted(&self) -> bool {
         self.stops > 2
+    }
+
+    /// A check deadline on the last try spends a budgeted CI fix, so the next one
+    /// can run on the same head without retrying forever. Keep #1680's extra Retry
+    /// if every try stopped, as for other machine and GitHub stops.
+    pub(crate) fn ci_stopped(&self, fixes_left: usize) -> bool {
+        self.stops_exhausted() && !(self.check_timeout && fixes_left > 0)
     }
 
     pub(crate) fn already_tried(&self) -> bool {

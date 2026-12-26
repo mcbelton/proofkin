@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::Opened;
+use super::reviews::{Actions, Ask};
 use crate::Profile;
 use crate::plan::StepState;
 use crate::repo_account::{AZURE_HOST, AzureRepo, RepoHost};
@@ -98,6 +99,8 @@ pub(crate) struct Receipt {
     pub work: Option<PullWork>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_only: bool,
+    #[serde(default)]
+    actions: Option<Actions>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -153,6 +156,8 @@ fn receipt_path(dir: &Path, task: u64) -> PathBuf {
 pub(crate) struct Watching {
     _lock: File,
     request: PathBuf,
+    receipt: Receipt,
+    in_flight: Option<(Ask, u64)>,
 }
 
 impl Watching {
@@ -212,6 +217,7 @@ impl Watching {
             pull: pull.clone(),
             work: Some(work),
             merge_only,
+            actions: Some(Actions::default()),
         };
         std::fs::create_dir_all(dir)?;
         let path = receipt_path(dir, task);
@@ -225,14 +231,103 @@ impl Watching {
         Ok(Self {
             _lock: lock,
             request: path.with_extension("retry"),
+            receipt,
+            in_flight: None,
         })
     }
 
-    pub(crate) fn asked(&self) -> bool {
+    /// Publish only changes in the step's offers. The CLI and the web UI may be
+    /// in different processes from the one holding this live step.
+    pub(crate) fn observe(&mut self, progress: &crate::protocol::Progress) -> Result<()> {
+        self.answered(progress);
+        if self.in_flight.is_none() && !progress.log_only && progress.retro.is_none() {
+            self.publish(Some(Actions::of(progress)))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn answered(&mut self, progress: &crate::protocol::Progress) {
+        if !progress.log_only
+            && progress.retro.is_none()
+            && let Some((_, offer)) = self.in_flight
+            && progress.pull_answer == Some(offer)
+        {
+            self.in_flight = None;
+        }
+    }
+
+    fn publish(&mut self, actions: Option<Actions>) -> Result<()> {
+        if actions == self.receipt.actions {
+            return Ok(());
+        }
+        let path = self.request.with_extension("json");
+        let _lock = FileLock::acquire(&path)?;
+        let previous = std::mem::replace(&mut self.receipt.actions, actions);
+        if let Err(error) = crate::store::write_atomic(&path, &serde_json::to_vec(&self.receipt)?) {
+            self.receipt.actions = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Don't accept a second ask on the same offer between dispatch and the
+    /// worker's answer. A send only queues the message on the connection, so
+    /// repeat numbered asks until the worker acknowledges them, even on reconnect.
+    pub(crate) fn send(&mut self, send: impl FnOnce(Ask, Option<u64>) -> bool) -> Result<()> {
+        if let Some((ask, offer)) = self.in_flight {
+            send(ask, Some(offer));
+            return Ok(());
+        }
+        let (ask, path) = if self.asked() {
+            (Ask::Retry, self.request.clone())
+        } else if self.ci_asked() {
+            (Ask::RunCi, self.request.with_extension("ci"))
+        } else {
+            return Ok(());
+        };
+        let bytes = std::fs::read(&path)?;
+        let offer = if bytes == b"retry" || bytes == b"ci" {
+            None
+        } else {
+            Some(serde_json::from_slice(&bytes)?)
+        };
+        self.publish(None)?;
+        if send(ask, offer) {
+            self.in_flight = offer.map(|id| (ask, id));
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Stop accepting asks before checking for one queued just as the step ended.
+    pub(crate) fn finish(&mut self) -> Result<Option<crate::protocol::Progress>> {
+        self.publish(None)?;
+        let why = if let Some((ask, _)) = self.in_flight {
+            let action = match ask {
+                Ask::Retry => "Retry",
+                Ask::RunCi => "Run CI again",
+            };
+            format!("the step ended before confirming {action}")
+        } else if self.asked() {
+            "Retry didn't run: the step ended before the ask was sent".to_owned()
+        } else if self.ci_asked() {
+            "Run CI again didn't run: the step ended before the ask was sent".to_owned()
+        } else {
+            return Ok(None);
+        };
+        let text = format!("pull request #{}: {why}", self.receipt.pull.number);
+        Ok(Some(crate::protocol::Progress {
+            notice: Some(text.clone()),
+            pull: Some(self.receipt.pull.clone()),
+            ..crate::protocol::Progress::new(crate::protocol::Phase::PullRequest, text)
+        }))
+    }
+
+    fn asked(&self) -> bool {
         self.request.is_file()
     }
 
-    pub(crate) fn clear(&self) {
+    fn clear(&self) {
         if let Err(error) = std::fs::remove_file(&self.request)
             && error.kind() != ErrorKind::NotFound
         {
@@ -241,11 +336,11 @@ impl Watching {
     }
 
     /// Its owner asked the step to start its CI again (#1367; see [`request_ci`]).
-    pub(crate) fn ci_asked(&self) -> bool {
+    fn ci_asked(&self) -> bool {
         self.request.with_extension("ci").is_file()
     }
 
-    pub(crate) fn clear_ci(&self) {
+    fn clear_ci(&self) {
         if let Err(error) = std::fs::remove_file(self.request.with_extension("ci"))
             && error.kind() != ErrorKind::NotFound
         {
@@ -299,6 +394,47 @@ pub enum Requested {
     Stopped { run: String, pull: PullRef },
 }
 
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn queue(profile: &Profile, receipt: &Receipt, ask: Ask) -> Result<()> {
+    let path = receipt_path(&profile.pull_retries_dir(), receipt.task);
+    let _lock = FileLock::acquire(&path)?;
+    let current: Receipt = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if current.pull != receipt.pull || current.merge_only || !live(&path)? {
+        bail!(Refused(
+            "the pull request step changed; check its card again".into()
+        ));
+    }
+    let Some(actions) = current.actions else {
+        bail!(Refused(
+            "the step hasn't answered the previous request yet".into()
+        ));
+    };
+    if !actions.allows(ask) {
+        bail!(Refused(actions.reason(ask)));
+    }
+    if path.with_extension("retry").try_exists()? || path.with_extension("ci").try_exists()? {
+        bail!(Refused("the step already has a request pending".into()));
+    }
+    let action = match ask {
+        Ask::Retry => "retry",
+        Ask::RunCi => "ci",
+    };
+    let request = actions
+        .offer
+        .map_or_else(|| action.to_owned(), |id| id.to_string());
+    crate::store::write_atomic(&path.with_extension(action), request.as_bytes())
+}
+
 /// Send a live step a retry, or find the stopped run to resume. Pull request numbers
 /// are unique only within a repository; a URL also works and resolves any ambiguity.
 pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
@@ -306,12 +442,11 @@ pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
     let number = receipt.pull.number;
     if live {
         if receipt.merge_only {
-            bail!(
+            bail!(Refused(format!(
                 "the boss is watching pull request #{number} for merging only; stop the run and resume it on a peer to do maintenance"
-            );
+            )));
         }
-        let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("retry");
-        crate::store::write_atomic(&path, b"retry")?;
+        queue(profile, &receipt, Ask::Retry)?;
         return Ok(Requested::Live(receipt.pull));
     }
     let run = RunRecord::load(&profile.runs_dir(), &receipt.run).with_context(|| {
@@ -346,12 +481,11 @@ pub fn request_ci(profile: &Profile, pr: &str) -> Result<PullRef> {
         bail!("the pull request step for #{number} isn't running: resume its run first");
     }
     if receipt.merge_only {
-        bail!(
+        bail!(Refused(format!(
             "the boss is watching pull request #{number} for merging only: no peer holds its branch to start CI again"
-        );
+        )));
     }
-    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("ci");
-    crate::store::write_atomic(&path, b"ci")?;
+    queue(profile, &receipt, Ask::RunCi)?;
     Ok(receipt.pull)
 }
 
@@ -487,15 +621,7 @@ fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
             continue;
         }
         urls.insert(saved.to_string());
-        let lock = OpenOptions::new()
-            .write(true)
-            .open(path.with_extension("live"))?;
-        let live = match lock.try_lock() {
-            Ok(()) => false,
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Error(error)) => return Err(error).context("checking the live step"),
-        };
-        matches.push((live, receipt));
+        matches.push((live(&path)?, receipt));
     }
     if urls.len() > 1 {
         let urls: Vec<_> = urls.into_iter().collect();
@@ -508,4 +634,15 @@ fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
         .into_iter()
         .max_by_key(|(live, receipt)| (*live, receipt.task))
         .ok_or_else(missing)
+}
+
+fn live(path: &Path) -> Result<bool> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(path.with_extension("live"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error).context("checking the live step"),
+    }
 }

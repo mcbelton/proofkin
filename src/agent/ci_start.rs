@@ -284,7 +284,7 @@ impl Inner {
     }
 
     /// Tells the step's card, and its requester's owner in the feed, `text` (#1367).
-    fn pull_notice(&self, id: &EndpointId, task_id: u64, opened: &Opened, text: &str) {
+    pub(super) fn pull_notice(&self, id: &EndpointId, task_id: u64, opened: &Opened, text: &str) {
         self.send_progress(
             id,
             task_id,

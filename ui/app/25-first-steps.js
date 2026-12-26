@@ -480,7 +480,6 @@ function stepRetryChoice(task, progress, runs) {
     }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
-    // For reviews and CI the agent sets retry only after both budgets are spent.
     // Counts alone can't say whether this head has a retry left, or a cancelled job needs one.
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }

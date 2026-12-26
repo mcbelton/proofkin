@@ -3,11 +3,12 @@
     {
       "id": "PR-CI-RETRY-ROUNDS-USED-UP-1680",
       "area": "plans",
-      "claim": "A pull request has three automatic review rounds and two independent CI fixes. Each head pushed by a review round gets its own automatic CI fix outside those budgets, even after restart. The card reports both budgets and extras and offers Try another round for reviews or CI only once both budgets are spent and automatic work has stopped (#3614). For failed checks it names the check and head. Retry (POST /api/pr/retry) then starts one CI fix on that head. If that fails, the card asks a person to push a fix and another Retry starts no other CI fix. A Retry-started CI fix whose every try stopped for the machine or GitHub's connection doesn't use the head's Retry.",
+      "claim": "A pull request has three automatic review rounds and two independent CI fixes. Each head pushed by a review round gets its own automatic CI fix outside those budgets, even after restart. The card reports both budgets and extras. Try another round for reviews waits for both budgets to be spent (#3614). For failed checks waiting for a person, it names the check and head and offers Try another round regardless of reviews left (#4022). Retry (POST /api/pr/retry) spends a remaining CI fix even on the same head. After both CI fixes it starts just one more per head, remembered from the worker's round comment after restart. If that fails, the card asks a person to push a fix and another Retry starts no other CI fix. A Retry-started CI fix whose every try stopped for the machine or GitHub's connection doesn't use the head's extra Retry.",
       "tests": [
         "lib::pulls::reviews::a_review_heads_ci_fix_is_extra_and_is_remembered_once_after_restart",
         "pull_reviews::the_third_review_push_gets_its_own_ci_fix_even_after_both_ci_fixes_and_a_restart",
         "pull_reviews::try_another_round_is_offered_only_after_both_budgets_are_used",
+        "pull_reviews::retry_spends_the_remaining_ci_fix_then_allows_one_more_on_the_same_head",
         "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
         "ui::step_cards_offer_the_right_retry_or_link_to_the_resumed_run",
         "lib::pulls::reviews::once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head",
@@ -15,6 +16,20 @@
         "pull_reviews::without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why",
         "pull_reviews::retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up",
         "pull_reviews::a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other"
+      ]
+    },
+    {
+      "id": "PR-CI-ASK-REFUSALS-4022",
+      "area": "plans",
+      "claim": "When no action is available, Retry and Run CI again refuse with HTTP 409 and a reason: CI is running or passing, the step is paused, the head conflicts, fixes are disabled, a fix is underway or retries automatically, or the head's extra fix was spent. Run CI again starts CI only after a confirmed failure to start, not after a failed check. When CI changes before an accepted ask reaches the worker, progress explains why nothing ran. A delayed CI Retry cannot start a review round instead.",
+      "tests": [
+        "pull_reviews::retry_and_run_ci_explain_running_passing_and_disabled_ci",
+        "pull_reviews::retry_and_run_ci_refuse_to_interrupt_an_automatic_ci_retry",
+        "pull_reviews::accepted_asks_report_when_ci_changes_before_the_worker_acts",
+        "pull_reviews::an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_heads_one",
+        "pull_reviews::retry_spends_the_remaining_ci_fix_then_allows_one_more_on_the_same_head",
+        "pull_reviews::a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other",
+        "pull_reviews::run_ci_again_pushes_the_empty_commit_from_the_card_and_through_the_api"
       ]
     }
   ]
