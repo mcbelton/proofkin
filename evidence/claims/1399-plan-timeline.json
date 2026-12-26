@@ -12,9 +12,20 @@
     {
       "id": "UI-PLAN-TIMELINE-BARS-1399",
       "area": "ui",
-      "claim": "On a running plan's Timeline (issue #1399) each step that started has a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is, labeled in words with its status, its peer and how long it took (\"Done · w1 · 20 min\", \"Running · w3 · 20 min so far\"), and why it failed. The waits its agent recorded for a free slot, CI or a person are striped on its bar, apart from its solid work, and said in words (\"waited 15 min for CI, waiting for a person for 25 min\").",
+      "claim": "On a running plan's Timeline (issue #1399) each step that started has a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is (muted for carried steps), labeled in words with its status, its peer and how long it took (\"Done · w1 · 20 min\", \"Running · w3 · 20 min so far\"), and why it failed. The waits its agent recorded for a free slot, CI or a person are striped on its bar, apart from its solid work, and said in words (\"waited 15 min for CI, waiting for a person for 25 min\").",
       "tests": [
         "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TIMELINE-CARRIED-4010",
+      "area": "ui",
+      "claim": "A resumed plan saves the original task's peer, start, end, waits, attempts and plan, run and task IDs on each reused step, even across a further resume without the original tasks; steps that run again start without that history. On resume (#4010), parallel carried steps keep their overlapping bars and striped waits before the resume line. Timeline, Graph and Table name the plan that did the work. Without a start time the row links to that plan's Timeline instead of drawing a bar.",
+      "tests": [
+        "lib::ui::live::resumed_steps_keep_their_original_tasks_times_waits_and_attempts_across_resumes",
+        "lib::ui::live::older_resumes_name_the_original_plan_only_for_steps_that_never_started_here",
+        "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work",
+        "ui::the_plan_timeline_says_what_the_steps_not_started_wait_for"
       ]
     },
     {

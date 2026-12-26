@@ -90,13 +90,15 @@ const planTimeline = (() => {
   function rowOf(s, at, end) {
     const id = String(s.id);
     const status = s.status ?? null;
+    const carriedPlan = s.carriedPlan;
     const said = String(s.said ?? "").trim();
-    const word = status === "resumed" && said ? said : hasOwn(STATUSES, status) ? STATUSES[status] : String(status ?? "");
+    const word = carriedPlan != null ? `Done in plan ${carriedPlan}`
+      : status === "resumed" && said ? said : hasOwn(STATUSES, status) ? STATUSES[status] : String(status ?? "");
     const from = at ? timeOf(s.startedMs) : null;
     if (from == null) {
-      // What it waits for, as its card says it.
-      const text = status === "waiting" && (!said || said === STATUSES.waiting) ? "Waiting to start" : said || word || "Not started";
-      return { id, status, bar: null, waits: [], label: "", title: "", text };
+      const text = carriedPlan != null ? `${word}, before this run`
+        : status === "waiting" && (!said || said === STATUSES.waiting) ? "Waiting to start" : said || word || "Not started";
+      return { id, status, carriedPlan, bar: null, waits: [], label: "", title: "", text };
     }
     const going = goes(s);
     const ended = going ? null : timeOf(s.endedMs);
@@ -125,6 +127,7 @@ const planTimeline = (() => {
     return {
       id,
       status,
+      carriedPlan,
       bar: { left: at(from), width: round(at(to) - at(from)) },
       waits,
       label,
@@ -134,17 +137,19 @@ const planTimeline = (() => {
   }
 
   /// What the Timeline shows of a running plan, as of `now` (ms). `steps` are its steps in plan
-  /// order, each { id, status, said, peer, startedMs, endedMs, waits, failure }: its status as
-  /// its card shows it and says it, the peer it runs or ran on, when it started and ended, the
-  /// waits its card recorded ({ kind, since_ms, until_ms }) and why it failed. `parts` are the
+  /// order, each { id, status, said, peer, carriedPlan, startedMs, endedMs, waits, failure }:
+  /// its status as its card shows it and says it, the peer it runs or ran on, the earlier plan
+  /// that did it if carried, when it started and ended, the waits its card recorded
+  /// ({ kind, since_ms, until_ms }) and why it failed. `parts` are the
   /// layout's, each { key, title, progress, steps } (a plan of one part has no headings), and
-  /// `run` is the plan's { startedMs, endedMs }. It gives
+  /// `run` is the plan's { plan, startedMs, endedMs }. It gives
   /// - `start` and `end`, the times its axis spans: from when the plan (or its first step)
   ///   started to now while it goes (`going`), else to when it ended; null before any did;
   /// - `now`: where the line for now is, in percent along the axis, while the plan goes;
+  /// - `resume`: where this plan resumed and the label for that line, if it carried steps;
   /// - `axis`: its start and end in words, and `label`, its name;
   /// - `rows`, in plan order, and `parts`, each { key, title, progress, rows }. A row is { id,
-  ///   status, bar, waits, label, title, text }: a step that started has a `bar` ({ left,
+  ///   status, carriedPlan, bar, waits, label, title, text }: a step that started has a `bar` ({ left,
   ///   width }, in percent along the axis) with its `waits` ({ kind, open, ms, text, left,
   ///   width }, in percent of the bar), its `label` (its status, peer and how long it took, in
   ///   words, with its waits) and its `title`; one that hasn't says what it waits for (`text`);
@@ -152,18 +157,26 @@ const planTimeline = (() => {
   function of(steps, { parts = [], run = null, now = Date.now() } = {}) {
     const list = Array.from(steps ?? []);
     const going = timeOf(run?.endedMs) == null && list.some(goes);
-    const times = [run?.startedMs, run?.endedMs, ...list.flatMap((s) => [
-      s.startedMs, s.endedMs, ...Array.from(s.waits ?? [], (w) => [w?.since_ms, w?.until_ms]).flat(),
-    ])].filter(Number.isFinite);
+    const times = [run?.startedMs, run?.endedMs, ...list.flatMap((s) => {
+      // A carried wait is clipped to its original bar. Without a start, don't date the step
+      // by a wait or by the time it was carried over.
+      if (s.carriedPlan != null) return timeOf(s.startedMs) == null ? [] : [s.startedMs, s.endedMs];
+      return [s.startedMs, s.endedMs, ...Array.from(s.waits ?? [], (w) => [w?.since_ms, w?.until_ms]).flat()];
+    })].filter(Number.isFinite);
     let [start, end] = [null, null];
     if (times.length) {
       // While the plan goes, the axis ends now (or at the latest time its agent gave, should its
-      // clock be ahead of the page's), and spans a minute at least.
+      // clock be ahead of the page's). Only pad a short axis if there's no earlier bar.
       end = going ? Math.max(now, ...times) : Math.max(...times);
-      start = Math.min(...times, end - (going ? LEAST : 1000));
+      start = Math.min(...times);
+      if (start === end || !list.some((s) => s.carriedPlan != null && timeOf(s.startedMs) != null)) {
+        start = Math.min(start, end - (going ? LEAST : 1000));
+      }
     }
     const at = start == null ? null : (ms) => round(Math.min(100, Math.max(0, ((ms - start) / (end - start)) * 100)));
     const rows = list.map((s) => rowOf(s, at, end));
+    const resume = run?.plan != null && timeOf(run.startedMs) != null && rows.some((r) => r.carriedPlan != null)
+      ? { left: at(run.startedMs), text: `plan ${run.plan} resumed here` } : null;
     const groups = [];
     const placed = new Set();
     const given = Array.from(parts ?? []);
@@ -182,13 +195,15 @@ const planTimeline = (() => {
     const rest = rows.filter((_, i) => !placed.has(i));
     if (rest.length || !groups.length) groups.push({ key: "", title: null, progress: "", rows: rest });
     const count = `${list.length} step${list.length === 1 ? "" : "s"}`;
+    const span = at ? `from ${stamp(start)} to ${going ? "now" : stamp(end)}` : "none started";
     return {
       start,
       end,
       going,
       now: going && at ? at(end) : null,
+      resume,
       axis: at ? { start: stamp(start), end: going ? "Now" : stamp(end) } : null,
-      label: at ? `Timeline of ${count}, from ${stamp(start)} to ${going ? "now" : stamp(end)}` : `Timeline of ${count}, none started`,
+      label: `Timeline of ${count}, ${span}` + (resume ? `, plan ${run.plan} resumed at ${stamp(run.startedMs)}` : ""),
       parts: groups,
       rows,
       timed: going && Boolean(at),
@@ -205,24 +220,36 @@ const planTimeline = (() => {
     return node;
   }
 
-  /// Row `r` (of's) as an item of its part's list: its step's name, then its bar with its waits
-  /// striped on it and its words under it (from the bar's start, or up to its end when the bar
-  /// is on the right half, so they have room), or what it waits for; and its stretch of the
-  /// line for now, at `now` percent, while the plan goes.
-  function rowEl(r, now) {
+  /// Give the words the longer side of the track, starting or ending at their bar or line.
+  function labelAt(text, left, width = 0) {
+    const right = left + width / 2 > 50;
+    const label = el("p", { class: right ? "ptl-label ptl-label-end" : "ptl-label" }, el("span", { text }));
+    if (right) label.style.marginRight = `${round(100 - left - width)}%`;
+    else label.style.marginLeft = `${left}%`;
+    return label;
+  }
+
+  /// Row `r` with its stretches of the resume and now lines, and its bar or words.
+  function rowEl(r, now, resume, onTimeline) {
     const track = el("div", { class: "ptl-track" });
+    if (resume) track.append(place(el("span", { class: "ptl-resume", "aria-hidden": "true" }), resume.left));
     if (r.bar) {
-      const bar = place(el("span", { class: "ptl-bar", "data-status": r.status ?? "", title: r.title }), r.bar.left, r.bar.width);
+      const bar = place(el("span", {
+        class: "ptl-bar", "data-status": r.status ?? "", "data-carried": r.carriedPlan, title: r.title,
+      }), r.bar.left, r.bar.width);
       for (const w of r.waits) {
         bar.append(place(el("span", { class: "ptl-wait", "data-wait": w.kind, "data-open": w.open ? "true" : null, title: w.text }), w.left, w.width));
       }
-      const right = r.bar.left + r.bar.width / 2 > 50;
-      const label = el("p", { class: right ? "ptl-label ptl-label-end" : "ptl-label", text: r.label });
-      if (right) label.style.marginRight = `${round(100 - r.bar.left - r.bar.width)}%`;
-      else label.style.marginLeft = `${r.bar.left}%`;
-      track.append(el("div", { class: "ptl-lane", "aria-hidden": "true" }, bar), label);
+      track.append(el("div", { class: "ptl-lane", "aria-hidden": "true" }, bar), labelAt(r.label, r.bar.left, r.bar.width));
     } else {
-      track.append(el("p", { class: "ptl-label ptl-not-started", text: r.text }));
+      const words = r.carriedPlan == null ? el("span", { text: r.text }) : el("a", {
+        href: `#plan-${r.carriedPlan}`, text: r.text, title: `Show plan ${r.carriedPlan}'s Timeline`,
+        onclick: onTimeline && ((event) => {
+          event.preventDefault();
+          onTimeline(r.carriedPlan);
+        }),
+      });
+      track.append(el("p", { class: "ptl-label ptl-not-started" }, words));
     }
     if (now != null) track.append(place(el("span", { class: "ptl-now", "aria-hidden": "true" }), now));
     return el("li", { class: "ptl-row", "data-step": r.id, "data-status": r.status ?? "" },
@@ -232,25 +259,34 @@ const planTimeline = (() => {
   /// Draws `timeline` (of's) in `box`, in place of what was there: over its rows, when it
   /// started and now (or when it ended); each part's heading with its progress over its rows (a
   /// plan of one part has none); and under them what the bars, their stripes and the line mean.
-  function draw(box, timeline) {
+  function draw(box, timeline, onTimeline) {
     const t = timeline;
+    const active = document.activeElement;
+    const focused = box.contains(active) ? active.closest?.(".ptl-row")?.getAttribute("data-step") : null;
     const head = t.axis ? el("div", { class: "ptl-head", "aria-hidden": "true" },
       el("span", { text: "Step" }),
-      el("div", { class: "ptl-axis" }, el("span", { text: t.axis.start }), el("span", { text: t.axis.end }))) : null;
+      el("div", { class: "ptl-axis" }, el("span", { text: t.axis.start }), el("span", { text: t.axis.end })),
+      t.resume ? el("div", { class: "ptl-resume-label" }, labelAt(t.resume.text, t.resume.left)) : null) : null;
     const groups = t.parts.map((p) => {
-      const rows = el("ol", { class: "ptl-rows" }, p.rows.map((r) => rowEl(r, t.now)));
+      const rows = el("ol", { class: "ptl-rows" }, p.rows.map((r) => rowEl(r, t.now, t.resume, onTimeline)));
       if (p.title == null) return rows;
       return el("section", { class: "ptl-part", "data-part": p.key },
         el("h3", { class: "ptl-part-h", text: p.title }),
         p.progress ? el("p", { class: "ptl-part-progress", text: p.progress }) : null,
         rows);
     });
+    const nowLine = t.resume ? "solid line" : "line";
     const key = [
-      t.axis ? `Each bar runs from when its step started to when it ended${t.now != null ? ", or to now, where the line is" : ""}.` : "",
+      t.axis ? `Each bar runs from when its step started to when it ended${t.now != null ? `, or to now, where the ${nowLine} is` : ""}.` : "",
+      t.resume ? "The dashed line marks when this plan resumed. Muted bars show steps done in earlier plans." : "",
       t.waited ? "A striped stretch of a bar is time its step waited, apart from its work: its words say what for." : "",
     ].filter(Boolean).join(" ");
     box.replaceChildren(el("div", { class: "ptl", role: "group", "aria-label": t.label },
       head, ...groups, key ? el("p", { class: "ptl-key muted small", text: key }) : null));
+    if (focused != null) {
+      const row = [...box.querySelectorAll(".ptl-row")].find((r) => r.getAttribute("data-step") === focused);
+      (row?.querySelector("a") ?? box).focus({ preventScroll: true });
+    }
   }
 
   return { of, draw };
