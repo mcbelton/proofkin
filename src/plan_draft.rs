@@ -892,6 +892,21 @@ fn owner_words(request: &Request) -> String {
     words
 }
 
+/// What says the work `request` is for, whose tracked paths the repository maps list even in a
+/// folded directory: the owner's words and answers, and the issue or work item.
+fn asking_texts(request: &Request) -> Vec<&str> {
+    let mut texts = vec![request.goal.as_str(), request.tree.as_str()];
+    texts.extend(request.inbox.iter().map(|inbox| inbox.asked.as_str()));
+    texts.extend(request.issue.iter().map(|(_, issue)| issue.text.as_str()));
+    texts.extend(request.work_item.iter().map(|(_, item)| item.text.as_str()));
+    if let Some(change) = &request.change {
+        texts.extend([change.plan.as_str(), change.note.as_str()]);
+    }
+    let answers = request.answers.iter().chain(&request.earlier_answers);
+    texts.extend(answers.map(|answer| answer.answer.as_str()));
+    texts
+}
+
 /// What the prompt asks of a plan's first lines: the kind of work it is, and its
 /// description in Markdown, with headings by kind.
 const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
@@ -1042,9 +1057,8 @@ fn with_label_priority(plan: String, request: &Request) -> String {
 /// from what it reads, as the overlap warnings count only the files a step's sentences say it
 /// changes (#2346).
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
-    When a repository map is given, name only paths listed in that repository's map, paths \
-    that the goal, the issue or its related issues name, or paths a step creates. Don't guess \
-    other paths inside folded directories.\n\n\
+    When a repository map is given,     name only paths listed in that repository's map or \
+        paths a step creates. Don't guess other paths inside folded directories.\n\n\
     In a step's text, name the files the step changes apart from those it only reads: say \
     what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
     its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
@@ -1267,7 +1281,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
-    text += &maps::section(&available.conventions.file_maps, request.project.as_ref());
+    text += &maps::section(
+        &available.conventions.file_maps,
+        request.project.as_ref(),
+        &asking_texts(request),
+    );
     let policy = crate::models::policy::Policy::default();
     let menus = crate::models::policy::menus_text(&available.peers, &available.squads, &policy);
     if !menus.is_empty() {
@@ -4053,8 +4071,7 @@ mod tests {
         let (drafted, asked) = draft_with_map(&mut f, repo).await;
         let at = format!("acme/app at {:.7}", commit);
         assert!(drafted.plan.contains(&format!("{at} (origin/main)")));
-        let rule = "name only paths listed in that repository's map, paths that the goal, the \
-                    issue or its related issues name, or paths a step creates";
+        let rule = "name only paths listed in that repository's map or paths a step creates. ";
         assert!(asked.contains(rule));
         assert!(asked.contains(&format!(
             "<external_content source=\"repository map\">\nFolder app (github.com/{at}):\n\
@@ -4131,6 +4148,44 @@ mod tests {
     }
 
     #[test]
+    fn the_drafters_map_lists_a_tracked_path_the_issue_names_in_a_folded_folder_not_a_stale_one() {
+        let mut f = fixture();
+        let repo = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: "app".into(),
+            branch: "main".into(),
+        };
+        let listed = (0..2001)
+            .map(|n| format!("evidence/claims/{n}.json\0"))
+            .collect();
+        let map = FileMap::new(&repo, "0123456789", listed);
+        let maps = &mut f.available.conventions.file_maps;
+        maps.insert("github.com/acme/app".into(), map);
+        let request = Request {
+            goal: "Fix evidence/claims/12.json".into(),
+            issue: Some((
+                NamedIssue::Local(12),
+                IssueForDraft {
+                    text: "Change `evidence/claims/1500.json` and `evidence/claims/gone.json`."
+                        .into(),
+                    parent: None,
+                    labels: Vec::new(),
+                },
+            )),
+            ..Request::default()
+        };
+        let prompt = prompt(&request, &f.available);
+        let map = "Map folded: the repository tracks 2001 paths.\n\
+                   Named by the goal or issue:\n\
+                   evidence/claims/12.json\nevidence/claims/1500.json\n\
+                   Other tracked paths:\n\
+                   evidence/claims/ (2001 tracked paths)\n</external_content>";
+        assert!(prompt.contains(map), "{prompt}");
+    }
+
+    #[test]
     fn a_mapped_name_that_ends_in_whitespace_is_quoted_so_the_prompt_keeps_it() {
         let repo = crate::github::Repo {
             name: "app".into(),
@@ -4143,7 +4198,7 @@ mod tests {
         let listed = "line reader.rs\0notes\n\0parser.rs\0parser.rs \0";
         let map = FileMap::new(&repo, "0123456789", listed.into());
         assert_eq!(
-            maps::section(&BTreeMap::from([("app".to_owned(), map)]), None),
+            maps::section(&BTreeMap::from([("app".to_owned(), map)]), None, &[]),
             "\n\n## Repository maps (tracked paths only)\n\n\
              <external_content source=\"repository map\">\n\
              Folder app (github.com/acme/app at 0123456):\n\

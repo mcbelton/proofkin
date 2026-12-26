@@ -2230,10 +2230,13 @@ lists those that make it wait first, then the shared docs, apart.
   together at most 60,000 characters: what the smaller maps leave goes to the larger ones.
   When a map doesn't fit, a note gives its total, and the directories with the most
   entries, at any depth, are folded into counts. If the root still has too many entries,
-  one count covers the rest. A path that ends in whitespace is shown in quotes.
-  The model is told to name only listed paths, paths that the goal, the issue or its
-  related issues name, or paths a step creates, so the plan check and `wait: overlapping`
-  can find work on the same files. If the linked clone has no
+  one count covers the rest. A folded map first lists, under **Named by the goal or issue**,
+  the paths your request or the issue names that are tracked at that commit, even those in a
+  folded directory, in up to half of the map. A path they name that isn't tracked there
+  stays out. A path that ends in whitespace, or has a control character, a hidden character,
+  a backslash or a quote, is shown in quotes, with those characters escaped.
+  The model is told to name only listed paths or paths a step creates, so the plan check and
+  `wait: overlapping` can find work on the same files. If the linked clone has no
   branch commit or local Git can't list its paths, drafting continues without that map.
 - **Your decisions** ([`owner-decisions`](owner-decisions.md)): the last of them that fit
   in 6,000 characters, as external content, ahead of the lessons; the model is told they
