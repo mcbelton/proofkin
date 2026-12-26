@@ -25,7 +25,8 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    KeptRound, LateMerge, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, Stop, WorkFailed, failed_checks,
+    why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
 use crate::pulls::round_model::{About, RoundPick};
@@ -148,6 +149,8 @@ impl CiWork {
 
 const CHANGED_WHILE_WAITING: &str =
     "the failed checks changed while waiting for main's fix, and no CI fix is left for them";
+const CI_COMMENT: &str = "The pull request's comments changed while the CI fix ran.";
+const CI_UNUSED: &str = "This round used no CI fix.";
 
 /// What a pull request task's model changed, staged for its commit.
 struct Staged {
@@ -432,6 +435,48 @@ pub(super) fn pull_request_wait(opened: &Opened, note: &str, waiting: Waiting) -
 pub(super) fn pushed_wait(commit: &str, what: &str) -> String {
     let short: String = commit.chars().take(7).collect();
     format!("waiting for GitHub checks on `{short}` ({what})")
+}
+
+/// The pull request's new comments left a CI fix nothing to push: not a failure of its own
+/// (#4047).
+#[derive(Debug)]
+struct CommentStop(String);
+
+impl std::fmt::Display for CommentStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommentStop {}
+
+fn ci_continued(retry: &RetryRound) -> String {
+    let action = if !matches!(retry.ci_instructions, CiInstructions::Changed) {
+        "The checked update from main was pushed."
+    } else if retry.comments.wait() {
+        "The new comment asked to wait for main, so only the update from main was pushed."
+    } else {
+        "The model continued from the checked fix with the new comments and ran the checks again."
+    };
+    let left = if retry.ci_comments_left {
+        " The newest comments are left to the next round."
+    } else {
+        ""
+    };
+    let used = if retry.ci_comments_free() {
+        CI_UNUSED
+    } else {
+        "This round counts toward the CI fix limits: an earlier one was already pushed for free."
+    };
+    format!("{CI_COMMENT} {action}{left} {used}")
+}
+
+pub(super) fn ci_push_note(named: &str, retry: &RetryRound) -> String {
+    let mut note = format!("Fix CI: {named}");
+    if retry.ci_comments_changed() {
+        note += &format!(". {}", ci_continued(retry));
+    }
+    note
 }
 
 /// GitHub's merge wait `why` and its kind. A wait for checks names the head they run on
@@ -1975,12 +2020,13 @@ impl Inner {
                 .as_mut()
                 .is_some_and(|kept| !kept.fixes(&checks, &tip.commit))
             {
-                retry.kept = None;
+                retry.take_ci_work();
             }
             let (access, active) = self.pull_update_access(id, share)?;
-            let comments = || CiComments::read(&repo, &creds, &tip.id, &tip.commit);
+            let comments = |base| CiComments::read(&repo, &creds, &tip.id, &tip.commit, base);
             if retry.kept.is_none() {
-                retry.comments = retry_transient(Repeat::Safe, comments).await?;
+                retry.comments = retry_transient(Repeat::Safe, || comments(None)).await?;
+                retry.ci_comments_left = false;
             }
             let failures = if retry.main.waiting() {
                 let report = format!(
@@ -2093,6 +2139,9 @@ impl Inner {
                     }
                     return Ok(CiWork::Waiting(note));
                 }
+                // A comment stop applies to the attempts the fix actually saw at its slot,
+                // which need not be the ones that queued it.
+                retry.compared = failed;
                 if retry.comments.wait() {
                     retry.kept = Some(KeptRound::take_newer_base(
                         &tip.commit,
@@ -2125,7 +2174,7 @@ impl Inner {
             wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
                 .await;
             let _workspace = self.workspaces.worktree(&wt.path, leftovers);
-            if let Some(failures) = failures {
+            let mut model = if let Some(failures) = failures {
                 let (mut merged, base_commit) =
                     Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
                 retry.pull_changes = wt
@@ -2150,7 +2199,7 @@ impl Inner {
                 };
                 // It hands on its work if the step moves while it runs, and goes on with the
                 // work the peer it moved from handed on for it (#1600).
-                let mut handed = self
+                let handed = self
                     .carry_round(
                         id,
                         task_id,
@@ -2163,182 +2212,249 @@ impl Inner {
                         (&retry.pull_changes, &[]),
                     )
                     .await;
-                // A lessons repair pushes only what its rules allow (#2816): its model runs
-                // again, told why, when its change breaks a lesson line rule (#3032), as often
-                // in all of the round's tries.
-                let fix = loop {
-                    let fixed = on_heap(|| {
-                        self.run_pull_task(
-                            id,
-                            task_id,
-                            access,
-                            &active,
-                            &wt,
-                            PullTask::Ci(&failures, caused.as_deref(), &tip.commit),
-                            round,
-                            signed,
-                            retry,
-                            pulls.maintenance_check_timeout(),
-                            handed.take(),
-                        )
-                    })
-                    .await;
-                    let fixed = match fixed {
-                        Ok(fixed) => fixed,
-                        Err(error) if error.is::<NoCiChange>() => break None,
-                        Err(error) => return Err(WorkFailed::hold(error)),
+                Some((failures, caused, merged, handed))
+            } else {
+                None
+            };
+            let carried = model.is_some();
+            loop {
+                let changed = matches!(retry.ci_instructions, CiInstructions::Changed);
+                if let Some((failures, caused, merged, mut handed)) = model.take() {
+                    // A lessons repair pushes only what its rules allow (#2816): its model runs
+                    // again, told why, when its change breaks a lesson line rule (#3032), as often
+                    // in all of the round's tries.
+                    let fix = loop {
+                        let fixed = on_heap(|| {
+                            self.run_pull_task(
+                                id,
+                                task_id,
+                                access,
+                                &active,
+                                &wt,
+                                PullTask::Ci(&failures, caused.as_deref(), &tip.commit),
+                                round,
+                                signed,
+                                retry,
+                                pulls.maintenance_check_timeout(),
+                                handed.take(),
+                            )
+                        })
+                        .await;
+                        let fixed = match fixed {
+                            Ok(fixed) => fixed,
+                            Err(error) if error.is::<NoCiChange>() => break None,
+                            Err(error) => return Err(WorkFailed::hold(error)),
+                        };
+                        let message =
+                            authorship::with_trailers(&format!("Fix CI: {checks}"), &fixed.ai);
+                        let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+                        let from = merged.as_deref().unwrap_or(&tip.commit);
+                        if self
+                            .check_lessons_round(
+                                id,
+                                task_id,
+                                opened,
+                                &wt,
+                                from,
+                                &commit,
+                                &mut retry.lessons_retried,
+                            )
+                            .await?
+                        {
+                            retry.failures.clear();
+                            continue;
+                        }
+                        break Some((fixed, commit));
                     };
-                    let message =
-                        authorship::with_trailers(&format!("Fix CI: {checks}"), &fixed.ai);
-                    let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
-                    let from = merged.as_deref().unwrap_or(&tip.commit);
-                    if self
-                        .check_lessons_round(
-                            id,
-                            task_id,
-                            opened,
-                            &wt,
-                            from,
-                            &commit,
-                            &mut retry.lessons_retried,
-                        )
-                        .await?
-                    {
-                        retry.failures.clear();
-                        continue;
+                    let mut details = format!("{}. ", read_words(&failures));
+                    if !retry.main.is_empty() {
+                        details += &format!("Left to main: {}. ", retry.main.reason());
                     }
-                    break Some((fixed, commit));
+                    if !reran.is_empty() {
+                        details += &format!("{} ", reran_words(&reran));
+                    }
+                    let named = conflicts_named(&names);
+                    let kept = if let Some((fixed, commit)) = fix {
+                        let paths = wt
+                            .pull_changed_files(&commit)
+                            .await
+                            .context("listing the files changed by the CI fix")?;
+                        const MAX_FILES: usize = 30;
+                        let listed = paths.len().min(MAX_FILES);
+                        let mut files = conflicts_named(&paths[..listed]);
+                        if paths.len() > listed {
+                            files += &format!(", and {} more", paths.len() - listed);
+                        }
+                        let reason = reason_words(fixed.ci_reason);
+                        details += &fixed.details;
+                        if let Some(merge) = &merged {
+                            details += &merged_base_note(base, merge);
+                        }
+                        let report = format!(
+                            "{}\n\n{reason}\n\n{}",
+                            redact(&format!("Fixed CI: {named}. Changed files: {files}.")),
+                            redact(&details),
+                        );
+                        let logs = logs_text(&failures);
+                        let logs = retry.main.for_fix(&logs);
+                        let logs = retry.flakes.for_fix(&logs);
+                        let fact =
+                            crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths);
+                        if !changed {
+                            retry.ci_instructions = CiInstructions::Checked { failures, caused };
+                        }
+                        KeptRound {
+                            head: tip.commit.clone(),
+                            check: Some(checks.clone()),
+                            merged,
+                            commit: Some(commit),
+                            pushed: false,
+                            access,
+                            status: format!("Fixed CI: {checks}"),
+                            report,
+                            replies: Vec::new(),
+                            fact: Some(fact),
+                            late: None,
+                        }
+                    } else {
+                        let report = redact(&format!(
+                            "No change to fix {named} here. Updated the branch for CI to try again.\n\n{}",
+                            details.trim_end()
+                        ));
+                        KeptRound::take_newer_base(&tip.commit, &checks, access, report)
+                    };
+                    retry.kept = Some(kept);
+                }
+                let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
+                let held = kept.commit.is_none() && retry.comments.holds();
+                if !kept.pushed {
+                    // The base's latest commit goes in right before the push (#2804): a later try,
+                    // after a push that failed, merges it again if it moved on. Without a fix,
+                    // merge onto the original head, not the model's provisional merge: the latest
+                    // base must pass the same CI guard and merge checks as any other update.
+                    let adjusted = retry
+                        .rust
+                        .for_merge(&active, signed, || self.controls.ci_rust_allowed());
+                    let (checks, work) = adjusted
+                        .as_ref()
+                        .map_or((&active, signed), |(share, signed)| (share, signed));
+                    let push = if retry.main.waiting() {
+                        Push::MainFix(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                    } else {
+                        Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                    };
+                    let late = Box::pin(self.merge_base_before_push(
+                        id,
+                        task_id,
+                        push,
+                        kept.access,
+                        checks,
+                        &mut wt,
+                        work,
+                        (&repo, &creds),
+                        if held && !default_base { None } else { base },
+                        kept.commit.as_deref().unwrap_or(&tip.commit),
+                        kept.late.take().filter(|_| kept.commit.is_some()),
+                        Some(&retry.comments),
+                        pulls.maintenance_check_timeout(),
+                    ))
+                    .await;
+                    let late = match late {
+                        Ok(late) => late,
+                        Err(error) => {
+                            let Some(why) = error.downcast_ref::<MainNotReady>() else {
+                                return Err(error);
+                            };
+                            let note = retry.main.not_ready(why);
+                            retry.kept = None;
+                            return Ok(CiWork::Waiting(note));
+                        }
+                    };
+                    kept.late = Some(late);
+                }
+                if (held || retry.main.waiting())
+                    && kept.late.as_ref().is_none_or(|late| late.commit.is_none())
+                {
+                    let why = kept.late.as_ref().and_then(|late| late.note.as_deref())
+                        .unwrap_or("there is no newer main to take");
+                    if held {
+                        if changed {
+                            let asked = if retry.comments.wait() {
+                                "The new comment asked to wait for main"
+                            } else {
+                                "The new comments leave no fix to push"
+                            };
+                            bail!(CommentStop(format!("{asked}, but {why}")));
+                        }
+                        waiting_on_comment = true;
+                        bail!("{why}");
+                    }
+                    has_main = kept.late.as_ref().is_some_and(|late| late.note.is_none());
+                    bail!("Waited for main's fix ({}), but {why}", retry.main.reason());
+                }
+                // A status read can itself wait for GitHub. Read the instructions last,
+                // after that wait and the merge's checks, on every pass through the loop.
+                let current =
+                    retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
+                if current.head.as_ref() != Some(tip) {
+                    bail!("the pull request closed or its head changed while fixing CI");
+                }
+                if kept.commit.is_none() && current.base.as_deref() != base {
+                    bail!("the pull request's base changed while fixing CI");
+                }
+                if kept.pushed {
+                    break;
+                }
+                // This read can wait for GitHub too, and the push leases only the head: a merge
+                // of the base alone goes only to a pull request that still has that base.
+                let merged_base = base.filter(|_| kept.commit.is_none());
+                let latest = retry_transient(Repeat::Safe, || comments(merged_base)).await?;
+                retry.ci_comments_left = false;
+                if latest == retry.comments {
+                    break;
+                }
+                let prior = std::mem::replace(&mut retry.ci_instructions, CiInstructions::Changed);
+                let (failures, caused) = match prior {
+                    CiInstructions::Checked { failures, caused } => (failures, caused),
+                    // The fix was revised once already, or there is only a merge. Push the
+                    // checked work: the next round reads the newest comments.
+                    prior => {
+                        retry.ci_instructions = prior;
+                        retry.ci_comments_left = true;
+                        break;
+                    }
                 };
-                let mut details = format!("{}. ", read_words(&failures));
-                if !retry.main.is_empty() {
-                    details += &format!("Left to main: {}. ", retry.main.reason());
+                if self.pull_update_access(id, share)?.0 < kept.access {
+                    bail!("the requester's access changed while fixing CI");
                 }
-                if !reran.is_empty() {
-                    details += &format!("{} ", reran_words(&reran));
-                }
-                let named = conflicts_named(&names);
-                let kept = if let Some((fixed, commit)) = fix {
-                    let paths = wt
-                        .pull_changed_files(&commit)
-                        .await
-                        .context("listing the files changed by the CI fix")?;
-                    const MAX_FILES: usize = 30;
-                    let listed = paths.len().min(MAX_FILES);
-                    let mut files = conflicts_named(&paths[..listed]);
-                    if paths.len() > listed {
-                        files += &format!(", and {} more", paths.len() - listed);
-                    }
-                    let reason = reason_words(fixed.ci_reason);
-                    details += &fixed.details;
-                    if let Some(merge) = &merged {
-                        details += &merged_base_note(base, merge);
-                    }
-                    let report = format!(
-                        "{}\n\n{reason}\n\n{}",
-                        redact(&format!("Fixed CI: {named}. Changed files: {files}.")),
-                        redact(&details),
-                    );
-                    let fact = crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths);
-                    KeptRound {
-                        head: tip.commit.clone(),
-                        check: Some(checks.clone()),
-                        merged,
-                        commit: Some(commit),
-                        pushed: false,
+                if latest.wait() {
+                    retry.comments = latest;
+                    retry.kept = Some(KeptRound::take_newer_base(
+                        &tip.commit,
+                        &checks,
                         access,
-                        status: format!("Fixed CI: {checks}"),
-                        report,
-                        replies: Vec::new(),
-                        fact: Some(fact),
-                        late: None,
-                    }
-                } else {
-                    let report = redact(&format!(
-                        "No change to fix {named} here. Updated the branch for CI to try again.\n\n{}",
-                        details.trim_end()
+                        "Updated the branch for CI to try again.".to_owned(),
                     ));
-                    KeptRound::take_newer_base(&tip.commit, &checks, access, report)
-                };
-                retry.kept = Some(kept);
+                    continue;
+                }
+                report(&format!(
+                    "{round}: {CI_COMMENT} Continuing from the checked fix with the new comments."
+                ));
+                // Undo the late merge and expose the entire fix as edits again. New
+                // limits and all checks must apply to the original edits too.
+                let commit = kept.commit.as_deref().expect("a checked CI fix");
+                wt.reset_to(commit).await?;
+                wt.continue_from(kept.merged.as_deref().unwrap_or(&tip.commit)).await?;
+                if !carried {
+                    self.carry_checked_fix(id, task_id, &mut wt, &tip.commit, &checks);
+                }
+                model = Some((failures, caused, kept.merged.take(), None));
+                retry.kept = None;
+                retry.comments = latest;
+                retry.failures.clear();
             }
             let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
-            let held = kept.commit.is_none() && retry.comments.holds();
-            if !kept.pushed {
-                // The base's latest commit goes in right before the push (#2804): a later try,
-                // after a push that failed, merges it again if it moved on. Without a fix,
-                // merge onto the original head, not the model's provisional merge: the latest
-                // base must pass the same CI guard and merge checks as any other update.
-                let adjusted = retry
-                    .rust
-                    .for_merge(&active, signed, || self.controls.ci_rust_allowed());
-                let (checks, work) = adjusted
-                    .as_ref()
-                    .map_or((&active, signed), |(share, signed)| (share, signed));
-                let push = if retry.main.waiting() {
-                    Push::MainFix(opened, original, &mut retry.loaded, &mut retry.check_timeout)
-                } else {
-                    Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout)
-                };
-                let late = Box::pin(self.merge_base_before_push(
-                    id,
-                    task_id,
-                    push,
-                    kept.access,
-                    checks,
-                    &mut wt,
-                    work,
-                    (&repo, &creds),
-                    if held && !default_base { None } else { base },
-                    kept.commit.as_deref().unwrap_or(&tip.commit),
-                    kept.late.take().filter(|_| kept.commit.is_some()),
-                    Some(&retry.comments),
-                    pulls.maintenance_check_timeout(),
-                ))
-                .await;
-                let late = match late {
-                    Ok(late) => late,
-                    Err(error) => {
-                        let Some(why) = error.downcast_ref::<MainNotReady>() else {
-                            return Err(error);
-                        };
-                        let note = retry.main.not_ready(why);
-                        retry.kept = None;
-                        return Ok(CiWork::Waiting(note));
-                    }
-                };
-                kept.late = Some(late);
-            }
-            if (held || retry.main.waiting())
-                && kept.late.as_ref().is_none_or(|late| late.commit.is_none())
-            {
-                let why = kept.late.as_ref().and_then(|late| late.note.as_deref())
-                    .unwrap_or("there is no newer main to take");
-                if held {
-                    waiting_on_comment = true;
-                    bail!("{why}");
-                }
-                has_main = kept.late.as_ref().is_some_and(|late| late.note.is_none());
-                bail!("Waited for main's fix ({}), but {why}", retry.main.reason());
-            }
             let (commit, late) = kept.ci_commits()?;
-            // A checked fix may have waited for a push retry or a long merge. Don't push
-            // under stale instructions, even when the pull request head hasn't moved.
-            if !kept.pushed {
-                let latest = retry_transient(Repeat::Safe, comments).await?;
-                if latest != retry.comments {
-                    bail!("the pull request's instructions changed while fixing CI; retry the round");
-                }
-            }
-            // The fix is checked: a call to GitHub that fails for a moment is made again, and a
-            // later try goes on with the fix (#1588). The merge's checks took their time too.
-            let current =
-                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
-            if current.head.as_ref() != Some(tip) {
-                bail!("the pull request closed or its head changed while fixing CI");
-            }
-            if kept.commit.is_none() && current.base.as_deref() != base {
-                bail!("the pull request's base changed while fixing CI");
-            }
             if self.pull_update_access(id, share)?.0 < kept.access {
                 bail!("the requester's access changed while fixing CI");
             }
@@ -2411,11 +2527,16 @@ impl Inner {
         retry.done = true;
         retry.lacks_main = result.is_err() && retry.main.waiting() && !has_main;
         flakes.settle(queued);
-        let next_fix = fixes_left > 1
+        let changed = retry.ci_comments_changed();
+        let comment_stop = result
+            .as_ref()
+            .is_err_and(|error| error.is::<CommentStop>());
+        let next_fix = !changed
+            && fixes_left > 1
             && retry.check_timeout
             && retry.stops_exhausted()
             && !retry.main.waiting();
-        let kept = retry.kept.take();
+        let kept = retry.take_ci_work();
         // A fix whose last try GitHub's connection stopped says so on the step's card.
         let gave_up = result
             .as_ref()
@@ -2423,15 +2544,17 @@ impl Inner {
             .and_then(Stop::of)
             .and_then(Stop::gave_up);
         let named = conflicts_named(&fixing);
-        let mut needs_person = if next_fix {
+        let mut failure_note = if next_fix {
             format!("Trying the next CI fix for {named}")
+        } else if comment_stop {
+            format!("{CI_COMMENT} The round stopped without pushing or using a CI fix: {named}")
         } else if waiting_on_comment {
             "CI needs a person: a comment asks to wait for main".to_owned()
         } else {
             format!("CI needs a person: {named}")
         };
         if !retry.rust.note.is_empty() {
-            needs_person += &format!("; {}", retry.rust.note);
+            failure_note += &format!("; {}", retry.rust.note);
         }
         let (head, summary, fact) = match result {
             Ok((commit, summary, fact)) => {
@@ -2442,7 +2565,7 @@ impl Inner {
                 (Some(commit), summary, fact)
             }
             Err(error) => {
-                let mut summary = redact(&format!("{needs_person}. {}", why_failed(&error)));
+                let mut summary = redact(&format!("{failure_note}. {}", why_failed(&error)));
                 if !reran.is_empty() {
                     summary += &format!("\n\n{}", redact(&reran_words(&reran)));
                 }
@@ -2452,6 +2575,13 @@ impl Inner {
                     statuses
                         .set(&tip.commit, CommitStatus::Failure, description)
                         .await;
+                }
+                if comment_stop {
+                    failure_note = description.to_owned();
+                    retry.ci_instructions = CiInstructions::Stopped(Some(failure_note.clone()));
+                } else if changed {
+                    summary += &format!("\n\n{CI_COMMENT} {CI_UNUSED}");
+                    retry.ci_instructions = CiInstructions::Stopped(None);
                 }
                 (None, summary, None)
             }
@@ -2463,9 +2593,19 @@ impl Inner {
             marker = format!("{}\n{marker}", reviews::ci_next_marker(retry));
         }
         let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
+        let summary = if changed && head.is_some() {
+            format!("{summary}\n\n{}", ci_continued(retry))
+        } else {
+            summary
+        };
         let summary = format!("{summary}{}\n\n{basis}", retry.comments.followed());
+        let free_push =
+            changed && head.is_some() && retry.ci_comments_free() && !retry.main.waiting();
+        if free_push {
+            marker = reviews::CI_FREE_PUSH.to_owned();
+        }
         let body = format!("{summary}\n\n{marker}");
-        let comment = if retry.ci_stopped(fixes_left) || retry.main.waiting() {
+        let comment = if !free_push && (retry.ci_stopped(fixes_left) || retry.main.waiting()) {
             &summary
         } else {
             &body
@@ -2481,19 +2621,19 @@ impl Inner {
                 format!("{summary}; couldn't comment on GitHub: {why}")
             }
         };
-        // The round's report goes with the step's wait: for the pushed fix's checks, or a person.
+        // The round's report goes with the step's wait.
         let (note, waiting) = match &head {
             Some(commit) if retry.main.waiting() => (
                 pushed_wait(commit, "Updated the branch with main's fix"),
                 Waiting::Github,
             ),
             Some(commit) => (
-                pushed_wait(commit, &format!("Fix CI: {named}")),
+                pushed_wait(commit, &ci_push_note(&named, retry)),
                 Waiting::Github,
             ),
-            None if next_fix => (needs_person, Waiting::Retry),
+            None if next_fix => (failure_note, Waiting::Retry),
             None => {
-                let mut note = needs_person;
+                let mut note = failure_note;
                 if let Some(gave_up) = &gave_up {
                     note += &format!(": {gave_up}");
                 }
@@ -3950,7 +4090,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
 
     /// A timeout on a loaded machine waits without spending a try ([`RetryRound::loaded`]).
     /// A review round or CI fix (`here`) keeps the model's work and answer; the first push
-    /// already has its signed commit, so it only needs to retry the merge.
+    /// already has its signed commit, so it only needs to retry the merge. A CI fix its model
+    /// revises for new comments (#4047) keeps its edits after any timeout, for the next try's
+    /// model to go on from.
     async fn check_stop(
         &self,
         here: Option<&PullAsks>,
@@ -3976,6 +4118,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 "{why} while the machine was loaded ({load}); {next}"
             ))
             .into();
+        }
+        if let Some(here) = here
+            && retry.ci_comments_changed()
+        {
+            // The checked fix is now only edits in this worktree.
+            here.round_answered(None);
+            let files = left_count(wt, true).await;
+            return MachineStop(kept_for_next_try(Some(here), &why, files)).into();
         }
         MachineStop(why).into()
     }
@@ -4433,6 +4583,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .collect();
                 let mut guidance = ci_fix_guidance(&guidance, &fix_logs, &wt.path, &offers)
                     + &retry.flakes.guidance();
+                // A later try has no edits to go on from if they no longer applied.
+                if retry.ci_comments_changed() && left_count(wt, true).await != Some(0) {
+                    guidance += "\nThe pull request's comments changed. Continue from the checked \
+                                 edits in this worktree, revising them only as needed under the \
+                                 current limits. Keep the fix if it already meets them.";
+                }
                 if !rust_note.is_empty() {
                     guidance += &format!(
                         "\n{rust_note}. Don't install or change toolchains yourself. \

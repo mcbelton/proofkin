@@ -1205,12 +1205,23 @@ switch (op) {
     assert.equal(variables.id, "PR_7");
     assert.ok(query.includes("comments(first: 100, after: $after)"));
     assert.ok(query.includes("author { login __typename } editor { login __typename } body createdAt isMinimized url"));
+    assert.ok(query.includes("headRefOid baseRefName"));
     const oid = head();
     const committedDate = state.committedDate ?? "2026-12-23T00:43:00Z";
-    const conversation = state.beforePush && prior.some((c) => c.op === "CiFixComments")
-      ? state.beforePush : state.conversation;
+    const again = prior.some((c) => c.op === "CiFixComments");
+    let conversation = state.conversation;
+    if (state.afterChecks) {
+      const runs = readShared(path.join(path.dirname(state.origin), "check-runs.jsonl"), "");
+      for (const line of runs.split("\n").filter(Boolean)) {
+        const { name, readme } = JSON.parse(line);
+        if (name === "fmt" && state.afterChecks[readme]) conversation = state.afterChecks[readme];
+      }
+    } else if (state.beforePush && again) {
+      conversation = state.beforePush;
+    }
     data({ node: {
-      headRefOid: oid, commits: { nodes: [{ commit: { oid, committedDate } }] },
+      headRefOid: oid, baseRefName: (again && state.retargetBeforePush) || target,
+      commits: { nodes: [{ commit: { oid, committedDate } }] },
       comments: page((conversation ?? []).map((comment, i) => ({
         createdAt: "2026-12-23T00:44:00Z", isMinimized: false,
         url: `https://github.com/acme/app/pull/7#issuecomment-${7973823248 + i}`,
