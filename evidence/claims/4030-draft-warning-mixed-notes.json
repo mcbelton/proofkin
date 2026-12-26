@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-WARNING-MIXED-NOTES-4030",
+      "area": "plans",
+      "claim": "When a revision note drops some steps, claims or waits and keeps others, only the ones it asks to drop are exempt from the redraft's warnings: a clause that keeps, excludes or changes something ends the list the removal started.",
+      "tests": [
+        "lib::plan_draft::a_note_that_drops_some_parts_and_keeps_others_exempts_only_the_dropped_ones"
+      ]
+    }
+  ]
+}

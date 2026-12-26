@@ -12,34 +12,90 @@ struct Requested {
     limits: Vec<String>,
 }
 
+/// What a verb in a note asks of the parts listed after it.
+#[derive(Clone, Copy, PartialEq)]
+enum Verb {
+    Remove,
+    Limit,
+}
+
+/// Words that keep what follows them out of the verb before: "Drop docs but keep fix and
+/// review" asks to remove neither fix nor review.
+const EXCLUDING: [&str; 16] = [
+    "but",
+    "don't",
+    "don\u{2019}t",
+    "except",
+    "instead",
+    "keep",
+    "keeping",
+    "leave",
+    "leaving",
+    "never",
+    "not",
+    "preserve",
+    "preserving",
+    "retain",
+    "than",
+    "without",
+];
+
+fn excludes(part: &str) -> bool {
+    part.split_whitespace().any(|word| {
+        let word = word.trim_end_matches(':').to_lowercase();
+        EXCLUDING.contains(&word.as_str())
+    })
+}
+
+/// Whether `target` only names a step, claim or wait, as an item of a list does.
+fn names_one_part(target: &str) -> bool {
+    let words: Vec<_> = target.split_whitespace().collect();
+    matches!(
+        words.as_slice(),
+        [_] | ["step" | "steps" | "claim" | "claims" | "wait:", _]
+            | [_, "step" | "claim"]
+            | ["wait:", "plan", _]
+    )
+}
+
 impl Requested {
     fn from_note(note: &str) -> Self {
         let mut asked = Self::default();
         let note = note.replace('`', "").replace(". ", "\n");
         for sentence in note.split(['\n', ';']) {
             // A list can share a verb: "Drop step docs, claim C-2 and wait: plan 42".
+            // A clause that isn't an item of that list ends it.
             let mut list = None;
             for part in sentence.split(',').flat_map(|s| s.split(" and ")) {
                 let part = part.trim().trim_end_matches('.').trim_start_matches("and ");
                 let part = part
                     .trim_start_matches("Please ")
                     .trim_start_matches("please ");
-                let (verb, rest) = part.split_once(' ').unwrap_or((part, ""));
-                let target = match verb.to_ascii_lowercase().as_str() {
-                    "drop" | "remove" | "delete" | "omit" => {
-                        list = Some(&mut asked.removals);
-                        rest
-                    }
-                    "add" | "set" | "change" | "lower" | "reduce" | "shorten" | "cut" => {
-                        list = Some(&mut asked.limits);
-                        rest
-                    }
-                    _ => part,
-                };
-                if let Some(items) = &mut list {
-                    let target = target.trim().trim_start_matches("the ");
-                    items.push(target.replace('=', " ").replace("'s ", " "));
+                if part.is_empty() {
+                    continue;
                 }
+                let (first, rest) = part.split_once(' ').unwrap_or((part, ""));
+                let verb = match first.to_ascii_lowercase().as_str() {
+                    "drop" | "remove" | "delete" | "omit" => Some(Verb::Remove),
+                    "add" | "set" | "change" | "lower" | "reduce" | "shorten" | "cut" => {
+                        Some(Verb::Limit)
+                    }
+                    _ => None,
+                };
+                let target = if verb.is_some() { rest } else { part };
+                let target = target.trim().trim_start_matches("the ");
+                let inherited = verb.is_none() && list == Some(Verb::Remove);
+                if excludes(target) || (inherited && !names_one_part(target)) {
+                    list = None;
+                    continue;
+                }
+                list = verb.or(list);
+                let items = match list {
+                    Some(Verb::Remove) => &mut asked.removals,
+                    Some(Verb::Limit) => &mut asked.limits,
+                    None => continue,
+                };
+                items.push(target.replace('=', " ").replace("'s ", " "));
             }
         }
         asked
@@ -158,9 +214,10 @@ fn losses(previous: &Plan, revised: &Plan, note: &str) -> Vec<Loss> {
             );
             lost("attempts", id, message);
         }
-        // A step with neither its own timeout nor a model's default has no limit.
-        let before = step.effective_timeout();
-        if let Some(after) = now.effective_timeout()
+        // Without a `timeout=` a step has no limit: a model's own limit is on each attempt, not
+        // the whole step, and leaves out the time it waits for its checks.
+        let before = step.timeout;
+        if let Some(after) = now.timeout
             && before.is_none_or(|before| after < before)
             && !asked.lowers(id, "timeout", after)
         {

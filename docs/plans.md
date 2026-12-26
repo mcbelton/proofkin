@@ -2330,13 +2330,15 @@ for changes to a team plan.
 
 Before approval, the draft check compares the result with the last plan you read. It
 names each missing step, claim or `wait:` line and shows both values for each step's
-lower `attempts=` or shorter `timeout=`. It counts defaults too: one attempt (two for
-a model joining several steps) and the model's time limit where it has one. A step
-with neither has no time limit, so giving it a `timeout=` counts as shortening it.
+lower `attempts=` or shorter `timeout=`. It counts default attempts too: one, or two for
+a model joining several steps. A step without a `timeout=` has no time limit, so giving
+it one counts as shortening it, and removing one doesn't. Copilot's own limit doesn't
+count: it is on each attempt, not the whole step.
 
 To ask for one of these changes, name it directly, for example: “Drop step docs,
 claim C-2 and `wait: plan 42`. Set fix attempts=2. Lower review's timeout to 45m.”
-Those changes alone add no warning. If the check can't tell you asked for a change,
+Those changes alone add no warning. Parts you say to keep still warn if they are
+missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
 `dropped_part` warning stays until you restore that step, claim, `wait:` line or limit.
 What you remove yourself adds none. A team plan shows them in the approval request. They don't cause

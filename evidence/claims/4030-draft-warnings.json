@@ -3,7 +3,7 @@
     {
       "id": "PLAN-DRAFT-DROPPED-PARTS-4030",
       "area": "plans",
-      "claim": "A redraft warns separately for each missing step, claim or wait and each lower attempts or timeout, except for explicit requests matching the removal or new limit. It uses fan-in and model defaults and still reports losses beside validation errors. These warnings do not block approval, and a wording-only change adds none. The plan editor keeps the warnings for the returned draft, and a team plan's approval compares against the last round.",
+      "claim": "A redraft warns separately for each missing step, claim or wait and each lower attempts or timeout, except for explicit requests matching the removal or new limit. It counts a fan-in's default attempts, but not a model's limit on each attempt as the step's timeout, and still reports losses beside validation errors. These warnings do not block approval, and a wording-only change adds none. The plan editor keeps the warnings for the returned draft, and a team plan's approval compares against the last round.",
       "tests": [
         "lib::plan_draft::a_redraft_warns_once_per_dropped_part_or_lowered_step_limit",
         "lib::plan_draft::a_redraft_exempts_only_the_removals_and_exact_limits_the_note_requests",

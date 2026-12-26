@@ -4851,23 +4851,85 @@ mod tests {
         let plan = |options: &str| {
             Plan::parse(&format!("review @alice:app {options} Review the parser")).unwrap()
         };
-        let (unlimited, limited) = (plan("using claude"), plan("using claude timeout=30m"));
+        // Copilot's own limit is on each attempt, so its step has none either.
+        for options in ["using claude", "verify=spec:api attempts=3"] {
+            let (unlimited, limited) = (plan(options), plan(&format!("{options} timeout=90m")));
+            let warned = |note: &str| -> Vec<String> {
+                let problems = dropped_parts(&unlimited, &limited, note);
+                problems.into_iter().map(|p| p.message).collect()
+            };
+            let warning = "The redraft shortened the limit for step review from no time limit to \
+                           timeout=90m.";
+            for note in [
+                "Mention CSV",
+                "Add timeout=45m to review",
+                "Set fix attempts=2, don't add timeout=45m to docs and timeout=90m to review",
+            ] {
+                assert_eq!(warned(note), [warning], "{options}: {note}");
+            }
+            for note in [
+                "Set review timeout=90m",
+                "Add timeout=90m to review",
+                "Add timeout=90m to step review",
+                "Set fix effort=high and review timeout=90m",
+            ] {
+                assert!(warned(note).is_empty(), "{options}: {note}");
+            }
+            assert!(dropped_parts(&limited, &unlimited, "").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_note_that_drops_some_parts_and_keeps_others_exempts_only_the_dropped_ones() {
+        let parsed = |text: &str| Plan::parse_lines(text).0;
+        let previous = parsed(
+            "wait: plan 42\n\
+             wait: #17\n\
+             claim: C-1 Empty lines are kept\n\
+             claim: C-2 The guide covers empty lines\n\
+             fix @alice:app Fix the parser\n\
+             docs @alice:app Update the guide\n\
+             review @alice:app Review the parser",
+        );
+        let revised = parsed("fix @alice:app Fix the parser");
         let warned = |note: &str| -> Vec<String> {
-            let problems = dropped_parts(&unlimited, &limited, note);
+            let problems = dropped_parts(&previous, &revised, note);
             problems.into_iter().map(|p| p.message).collect()
         };
-        let warning = "The redraft shortened the limit for step review from no time limit to \
-                       timeout=30m.";
-        assert_eq!(warned("Mention CSV"), [warning]);
-        assert_eq!(warned("Add timeout=45m to review"), [warning]);
-        for note in [
-            "Set review timeout=30m",
-            "Add timeout=30m to review",
-            "Add timeout=30m to step review",
+        let all = warned("");
+        assert_eq!(all.len(), 6, "{all:?}");
+        for (note, dropped) in [
+            (
+                "Drop step docs and keep step fix and step review",
+                &["step docs"][..],
+            ),
+            (
+                "Drop claim C-2, but keep claim C-1 and wait: plan 42.",
+                &["claim C-2"],
+            ),
+            (
+                "Remove `wait: #17`, leave `wait: plan 42` and claim C-1",
+                &["wait: #17"],
+            ),
+            (
+                "Drop step docs, don't drop claim C-1 and claim C-2",
+                &["step docs"],
+            ),
+            (
+                "Drop step docs, rewrite step fix and step review",
+                &["step docs"],
+            ),
+            ("Drop everything but step docs and step review", &[]),
+            (
+                "Keep step fix and claim C-1, drop step docs, claim C-2, and wait: plan 42",
+                &["step docs", "claim C-2", "wait: plan 42"],
+            ),
         ] {
-            assert!(warned(note).is_empty(), "{note}");
+            let left: Vec<_> = (all.iter())
+                .filter(|message| !dropped.iter().any(|part| message.contains(part)))
+                .collect();
+            assert_eq!(warned(note).iter().collect::<Vec<_>>(), left, "{note}");
         }
-        assert!(dropped_parts(&limited, &unlimited, "").is_empty());
     }
 
     #[test]
@@ -4988,11 +5050,11 @@ mod tests {
             .iter()
             .filter(|p| p.code == Some("dropped_part"))
             .collect();
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        // Without its `timeout=2h` the join has no limit, so that is no loss.
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         for change in [
             "dropped `wait: off`",
             "step join from attempts=2 to attempts=1",
-            "step join from timeout=2h to timeout=1h",
         ] {
             assert!(warnings.iter().any(|p| p.message.contains(change)));
         }
