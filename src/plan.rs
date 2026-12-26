@@ -654,6 +654,17 @@ impl Step {
         fan_in::attempts(self)
     }
 
+    /// The step's timeout, falling back to its model's limit if it runs one.
+    pub(crate) fn effective_timeout(&self) -> Option<u64> {
+        self.timeout.or_else(|| {
+            if self.runs_model() {
+                fan_in::default_timeout(self)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Whether this is a `@workiq` step.
     pub fn is_workiq(&self) -> bool {
         self.target == Target::Workiq

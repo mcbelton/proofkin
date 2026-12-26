@@ -354,7 +354,8 @@ kept plans change.
     (`ado:organization/project#N`, see
     [Drafting a plan for a work item](azure-devops.md#drafting-a-plan-for-a-work-item)),
     or a plan changed by a note, as the plan editor's drafting does, with the session's
-    provider and model. For a turn that runs on a peer, the drafter reads none of your
+    provider and model. The lead is told that a revision changes only what your note says
+    and keeps the rest as it is. For a turn that runs on a peer, the drafter reads none of your
     decisions: the plan goes back to the peer's model. It runs nothing. Drafting takes 10
     to 30 minutes or more, longer than a turn may run, so it happens in the background:
     the call answers at once with the draft's id, and the lead tells you it is drafting and

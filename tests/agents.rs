@@ -271,10 +271,17 @@ impl FakeExecutor {
                 .split_once("and asked for changes:\n\n")
                 .map(|(_, note)| format!("// changed: {}\n", note.lines().next().unwrap()))
                 .unwrap_or_default();
+            // The next revision forgets the extra attempts in the first revision.
+            let attempts = if changed.contains("say who checks it") {
+                "attempts=3 "
+            } else {
+                ""
+            };
             return Ok(format!(
                 "Here is the plan:\n\n```plan\nclaim: T-1 {{task}} passes the member's check\n\
                  // planned on {} at {}, with notes: {}\n\
-                 {changed}build @member:code verify=ok claims=T-1 {{task}}\n```\n\nThat's all.",
+                 {changed}build @member:code verify=ok {attempts}claims=T-1 {{task}}\n```\n\n\
+                 That's all.",
                 task.model.as_deref().unwrap_or("its default"),
                 task.effort.as_deref().unwrap_or("its effort"),
                 notes.trim()
@@ -21121,6 +21128,13 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
             text.starts_with(&format!("**Asked again** (round {} of changes)", round + 1))
                 && text.contains(&format!("\n\n> {note}\n\n---\n\nboss handed a team step"))
                 && text.contains(&format!("\n// changed: {note}\nbuild @member:code")),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains(
+                "**Warning:** The redraft lowered the limit for step build from attempts=3 to attempts=1"
+            ),
+            round == 1,
             "{text}"
         );
     }

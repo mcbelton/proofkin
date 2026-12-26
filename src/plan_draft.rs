@@ -72,6 +72,7 @@ use crate::team::{
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 mod decisions;
+mod kept_parts;
 mod maps;
 mod questions;
 mod related;
@@ -79,6 +80,7 @@ mod tidy;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
+pub(crate) use kept_parts::dropped_parts;
 pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
@@ -1860,6 +1862,14 @@ pub(crate) async fn write(
         }
         _ => Default::default(),
     };
+    if let Some(change) = &request.change {
+        let (previous, _) = Plan::parse_lines(&redacted(&change.plan));
+        let compare = |revised: &Plan| dropped_parts(&previous, revised, &change.note);
+        warning.extend(match &parsed {
+            Ok(revised) => compare(revised),
+            Err(_) => compare(&Plan::parse_lines(&plan).0),
+        });
+    }
     let mut problems = with_offers(
         available.problems(parsed),
         &plan,
@@ -4764,6 +4774,166 @@ mod tests {
             .iter()
             .filter(|p| p.code == Some(decisions::DROPPED))
             .collect()
+    }
+
+    const BEFORE_NOTE: &str = "wait: plan 42\n\
+                               claim: C-1 Empty lines are kept\n\
+                               claim: C-2 The guide covers empty lines\n\
+                               fix @alice:app verify=spec:api attempts=3 Fix the parser\n\
+                               docs @alice:app Update the guide\n\
+                               ok after fix,docs approve @me timeout=1h claims=C-1,C-2 Check both";
+    const SHORTER: &str = "claim: C-1 Empty lines are kept\n\
+                           fix @alice:app verify=spec:api Fix the CSV parser\n\
+                           ok after fix approve @me timeout=45m claims=C-1 Check the fix";
+
+    #[tokio::test]
+    async fn a_redraft_warns_once_per_dropped_part_or_lowered_step_limit() {
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": "Mention CSV in the fix"}),
+            SHORTER,
+        )
+        .await;
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let warnings: Vec<_> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("dropped_part"))
+            .collect();
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings.iter().all(|p| !p.info && !p.error));
+        for change in [
+            "dropped step docs",
+            "dropped claim C-2",
+            "dropped `wait: plan 42`",
+            "step fix from attempts=3 to attempts=1",
+            "step ok from timeout=1h to timeout=45m",
+        ] {
+            assert!(
+                warnings.iter().any(|p| p.message.contains(change)),
+                "{change}: {warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_exempts_only_the_removals_and_exact_limits_the_note_requests() {
+        let note = "Remove the docs step, claim C-2 and `wait: plan 42`. \
+                    Lower fix's attempts to 1 and set timeout=2700s on ok. Mention CSV.";
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": note}),
+            SHORTER,
+        )
+        .await;
+        assert!(
+            drafted.problems.iter().all(|p| p.info && !p.error),
+            "{:?}",
+            drafted.problems
+        );
+
+        let note = "Don't remove step docs. Drop claim C-2 and wait: plan 42. \
+                    Set fix attempts=2 and lower ok's timeout to 45m.";
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": note}),
+            SHORTER,
+        )
+        .await;
+        let warnings: Vec<_> = drafted.problems.iter().filter(|p| !p.info).collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|p| p.message.contains("step docs")));
+        assert!(warnings.iter().any(|p| p.message.contains("attempts=1")));
+    }
+
+    #[tokio::test]
+    async fn a_redraft_compares_implicit_fan_in_limits_and_reports_wait_off() {
+        let before = "wait: off\n\
+                      claim: C-1 Empty lines are kept\n\
+                      fix @alice:app Fix the parser\n\
+                      docs @alice:app Update the guide\n\
+                      join after fix,docs @alice:app apply=fix,docs verify=test timeout=2h \
+                      claims=C-1 Join the work";
+        let revised = before
+            .replace("wait: off\n", "")
+            .replace("timeout=2h", "attempts=1");
+        let f = checked();
+        let model = Scripted::new(&[fenced(&revised)]);
+        let ask = Ask {
+            plan: Some(before.into()),
+            note: Some("Mention CSV".into()),
+            ..Ask::default()
+        };
+        let drafted = write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let warnings: Vec<_> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("dropped_part"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for change in [
+            "dropped `wait: off`",
+            "step join from attempts=2 to attempts=1",
+            "step join from timeout=2h to timeout=1h",
+        ] {
+            assert!(warnings.iter().any(|p| p.message.contains(change)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_reports_missing_parts_even_when_references_to_them_remain() {
+        let ask = Ask {
+            plan: Some(format!("wait: #17\n{BEFORE_NOTE}")),
+            note: Some("Mention CSV".into()),
+            ..Ask::default()
+        };
+        let broken = SHORTER.replace("after fix ", "after fix,docs ");
+        let model = Scripted::new(&[fenced(&broken), fenced(&broken), fenced(&broken)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &fixture().available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            drafted.errors() > 0,
+            "the unknown dependency is still an error"
+        );
+        for loss in ["step docs", "claim C-2", "`wait: plan 42`", "`wait: #17`"] {
+            assert!(
+                drafted
+                    .problems
+                    .iter()
+                    .any(|p| p.code == Some("dropped_part")
+                        && !p.error
+                        && !p.info
+                        && p.message.contains(loss)),
+                "{loss}: {:?}",
+                drafted.problems
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redraft_that_only_changes_the_requested_wording_has_no_warning() {
+        let (drafted, _) = redrafted(
+            serde_json::json!({"plan": BEFORE_NOTE, "note": "Mention CSV in the fix"}),
+            &BEFORE_NOTE.replace("Fix the parser", "Fix the CSV parser"),
+        )
+        .await;
+        assert!(
+            drafted.problems.iter().all(|p| p.info && !p.error),
+            "{:?}",
+            drafted.problems
+        );
     }
 
     /// Issue #2728: the draft dialog sends every earlier question and answer of the drafting

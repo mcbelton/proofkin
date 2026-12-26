@@ -390,8 +390,9 @@ pub(super) fn tools_list() -> Vec<Value> {
             "name": "draft_plan",
             "description": format!(
                 "Have a model write a plan from a goal in plain words, an issue, or a plan and a \
-                 note saying what should change. The plan is checked and written again while it \
-                 has errors. It runs nothing. Drafting takes 10 to 30 minutes or more, so it \
+                 note. With a plan and a note, the model changes only what the note says and \
+                 keeps the rest word for word. The plan is checked and written again while it has \
+                 errors. It runs nothing. Drafting takes 10 to 30 minutes or more, so it \
                  runs in the background: the call answers at once with the draft's id, and you \
                  end your turn telling the owner. When the draft ends, you wake with the plan, \
                  its check's problems and the questions it leaves open for the owner (a Plan \
@@ -1250,6 +1251,20 @@ mod tests {
         Fixture, fixture, post_mcp, refused_after, secret, tools_of, use_tool,
     };
     use super::*;
+
+    #[test]
+    fn draft_plan_tells_the_lead_a_note_changes_only_what_it_says() {
+        let draft = tools_list()
+            .into_iter()
+            .find(|tool| tool["name"] == "draft_plan")
+            .unwrap();
+        let description = draft["description"].as_str().unwrap();
+        assert!(
+            description
+                .contains("changes only what the note says and keeps the rest word for word"),
+            "{description}"
+        );
+    }
 
     #[tokio::test]
     async fn a_turn_answers_with_the_read_tools_as_external_content_and_its_token_ends_with_it() {

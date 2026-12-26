@@ -386,6 +386,18 @@ async function sessionCases() {
     page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
     assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${DROPPED.message}`]]);
 
+    // The editor rechecks only the new text. Keep a dropped-part warning from the draft's
+    // comparison with the previous plan, but don't apply it to a manually corrected plan.
+    const part = { step: null, code: "dropped_part", error: false, message: "The redraft dropped step review." };
+    $("#plan-draft-note").value = "Use open orders only";
+    page.answer = () => ({ body: { ...drafted(PLAN, []), problems: [part] } });
+    await draft();
+    page.answer = () => ({ body: { ok: true, problems: [], steps: 3, claims: 0 } });
+    assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${part.message}`]]);
+    editor().value = REVIEWED;
+    page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
+    assert.deepEqual(await checked(), ["✓ Ready to run: 4 steps, 0 claims", []]);
+
     // The editor kept its work in the browser's storage all along, but never an answer.
     assert.ok(written.some((w) => w.startsWith("localStorage p2pagents-plan-draft=")));
     for (const answer of ANSWERS) assert.ok(!written.some((w) => w.includes(answer)), `${answer} was never stored`);

@@ -1407,19 +1407,22 @@ function planDecisionLines(text) {
   return String(text ?? "").split("\n").map((line) => line.trim()).filter((line) => line.startsWith("// decision:"));
 }
 
-/// Keeps what the plan editor's check shows of `drafted` (POST /api/plans/draft's answer): its
-/// problems for the `// decision:` lines it dropped (code dropped_decision, the line in its
-/// details), which the check of the plan's text alone can't find.
+/// Keep the warnings that need the previous plan, which the editor's text check can't find.
 function planDraftFlag(drafted) {
-  planDraftFlag.kept = (drafted.problems ?? []).filter((p) => p.code === "dropped_decision");
+  planDraftFlag.kept = {
+    text: drafted.plan.replace(/\r\n?/g, "\n").trim(),
+    problems: (drafted.problems ?? []).filter((p) => p.code === "dropped_decision" || p.code === "dropped_part"),
+  };
 }
 
-/// The plan editor's check `res` (POST /api/plans/check's answer for `text`), with the last
-/// draft's problem for each `// decision:` line it dropped (#2728) that `text` still lacks:
-/// { ok, problems }.
+/// The comparisons belong to the draft as returned. After edits we can still check each
+/// missing `// decision:` line (#2728) directly against the text.
 function planDraftProblems(text, res) {
   const now = planDecisionLines(text);
-  const added = (planDraftFlag.kept ?? []).filter((p) => !now.includes(String(p.details?.[0] ?? "").trim()));
+  const kept = planDraftFlag.kept;
+  const unchanged = kept?.text === text.trim();
+  const added = (kept?.problems ?? []).filter((p) => p.code === "dropped_part"
+    ? unchanged : !now.includes(String(p.details?.[0] ?? "").trim()));
   return { ok: res.ok && !added.some((p) => p.error), problems: [...res.problems, ...added] };
 }
 

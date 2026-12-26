@@ -122,6 +122,17 @@ impl Plan {
 
     /// Also reads whether `track: off` is set, even if other lines have problems.
     pub(crate) fn parse_with_untracked(text: &str) -> (Result<Self>, bool) {
+        let (plan, errors) = Self::parse_lines(text);
+        let untracked = plan.track == Some(Track::Off);
+        if !errors.is_empty() {
+            return (Err(anyhow!("{}", errors.join("\n"))), untracked);
+        }
+        (plan.validate().map(|()| plan), untracked)
+    }
+
+    /// Readable parts and line errors, for comparing drafts even when a missing step or
+    /// claim leaves a dangling reference. Not validated: use `parse` for a runnable plan.
+    pub(crate) fn parse_lines(text: &str) -> (Self, Vec<String>) {
         let mut steps = Vec::new();
         let mut claims = Vec::new();
         let mut track = None;
@@ -299,10 +310,6 @@ impl Plan {
                 errors.push(format!("line {}: {e}", at + 1));
             }
         }
-        let untracked = track == Some(Track::Off);
-        if !errors.is_empty() {
-            return (Err(anyhow!("{}", errors.join("\n"))), untracked);
-        }
         let plan = Plan {
             claims,
             steps,
@@ -323,7 +330,7 @@ impl Plan {
             supersedes,
             priority,
         };
-        (plan.validate().map(|()| plan), untracked)
+        (plan, errors)
     }
 
     pub(super) fn apply_model_defaults(&self, step: &mut Step) {
