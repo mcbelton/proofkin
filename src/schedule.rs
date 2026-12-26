@@ -475,6 +475,38 @@ impl Schedule {
         self.retry_unix = None;
     }
 
+    /// Puts a saved run first in its history. Both the evidence save and the scheduler's finish
+    /// can record the same run.
+    fn remember_run(&mut self, id: String, started_unix: i64, status: &str) {
+        self.recent_runs.retain(|run| run.id != id);
+        self.recent_runs.insert(
+            0,
+            RecentRun {
+                id,
+                started_unix,
+                status: status.to_owned(),
+            },
+        );
+        self.recent_runs.truncate(5);
+    }
+
+    /// Keeps the last run's evidence link before a start clears it. Older releases saved only
+    /// `last_run_id`, without a history.
+    fn remember_last_run(&mut self) {
+        let (Some(id), Some(started_unix)) = (self.last_run_id.clone(), self.last_run_unix) else {
+            return;
+        };
+        if self.recent_runs.iter().any(|run| run.id == id) {
+            return;
+        }
+        // An older release kept the link when a later slot couldn't start, but not its verdict.
+        let status = self
+            .last_status()
+            .filter(|status| matches!(*status, "passed" | "failed" | "cancelled"))
+            .unwrap_or("unknown");
+        self.remember_run(id, started_unix, status);
+    }
+
     /// The last run's state: `running`, `passed`, `failed`,
     /// `not-run` (it couldn't start), `missed` or `cancelled`.
     pub fn last_status(&self) -> Option<&'static str> {
@@ -683,17 +715,7 @@ impl ScheduleLink {
                 s.last_all_steps_done = outcome.all_steps_done;
                 s.last_run_id = outcome.run_id.clone();
                 if let (Some(id), Some(status)) = (&outcome.run_id, s.last_status()) {
-                    // Both the evidence save and the scheduler's finish can record this run.
-                    s.recent_runs.retain(|run| run.id != *id);
-                    s.recent_runs.insert(
-                        0,
-                        RecentRun {
-                            id: id.clone(),
-                            started_unix: self.run_unix,
-                            status: status.to_owned(),
-                        },
-                    );
-                    s.recent_runs.truncate(5);
+                    s.remember_run(id.clone(), self.run_unix, status);
                 }
             }
             Ok(())
@@ -966,6 +988,7 @@ impl Scheduler {
                 .get_mut(name)
                 .filter(|s| s.key() == schedule.key() && ready(s));
             Ok(current.map(|s| {
+                s.remember_last_run();
                 let before = s.clone();
                 s.last_run_unix = Some(now.timestamp());
                 s.active_run_id = Some(run_id.clone());
@@ -1546,6 +1569,51 @@ mod tests {
         assert_eq!(retry.last_status(), Some("not-run"));
         assert_eq!(retry.last_run_id, None);
         assert_eq!(retry.recent_runs, previous.recent_runs);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_from_an_older_release_keeps_its_last_run_when_the_next_one_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        for (last_result, status) in [
+            ("PASS: 1/1 claims proven", "passed"),
+            ("NO CLAIMS: 0/1 steps done", "failed"),
+            ("not run yet (trying again): worker is offline", "unknown"),
+        ] {
+            for online in [false, true] {
+                let mut old =
+                    Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
+                let ran_unix = old.created_unix;
+                old.last_run_unix = Some(ran_unix);
+                old.last_result = Some(last_result.into());
+                old.last_run_id = Some("run-old".into());
+                let due = old.next_run().unwrap();
+                let old = serde_json::to_value(&old).unwrap();
+                assert!(
+                    old.get("recent_runs").is_none(),
+                    "as an older release saved it"
+                );
+                let store = serde_json::json!({ "schedules": [old] });
+                std::fs::write(&path, store.to_string()).unwrap();
+
+                let launch: Launch = Arc::new(move |_| {
+                    if !online {
+                        bail!("worker is offline");
+                    }
+                    Ok(Box::pin(std::future::pending()))
+                });
+                let scheduler = Scheduler::new(path.clone(), launch);
+                assert_eq!(scheduler.run_due(&due).len(), usize::from(online));
+                let saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+                assert_eq!(saved.last_run_id, None);
+                let kept = RecentRun {
+                    id: "run-old".into(),
+                    started_unix: ran_unix,
+                    status: status.into(),
+                };
+                assert_eq!(saved.recent_runs, [kept], "{last_result}, online: {online}");
+            }
+        }
     }
 
     /// A schedule removed and added again within a second is another: a run of the old one
