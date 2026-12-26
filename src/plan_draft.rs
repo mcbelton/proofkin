@@ -29,9 +29,9 @@
 //! drops is a problem of the draft. A draft with no claims or with a placeholder goes back to
 //! the model once, with those problems named. Then, without the model, option-shaped words in
 //! its steps' text go in backticks, and any placeholder left is taken out of its text and asked
-//! of the owner instead ([`tidy`]). The plan conventions come from each linked repository's
-//! branch as its clone fetched it, not from a working copy that may be behind, and the draft's
-//! first lines name that commit ([`Linked::load_fetched`]). The owner's drafts in the Plan box
+//! of the owner instead ([`tidy`]). The plan conventions and maps of tracked paths come from
+//! each linked repository's branch as its clone fetched it, not from a working copy that may
+//! be behind ([`Linked::load_for_draft`]). The owner's drafts in the Plan box
 //! are told the tracker's other open issues that no running plan works on, to take in those
 //! that touch the same work ([`related`], #2309), and drafts lay out independent steps in
 //! parallel, joined by a fan-in step before the review.
@@ -72,12 +72,14 @@ use crate::team::{
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 mod decisions;
+mod maps;
 mod questions;
 mod related;
 mod tidy;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
+pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
 
@@ -504,7 +506,7 @@ impl Available {
         // Read at each repository's branch as the clone just fetched it, not its working copy
         // (#2277).
         let conventions = match RepoStore::load(&profile.repos_path()) {
-            Ok(store) => Linked::load_fetched(&store).await,
+            Ok(store) => Linked::load_for_draft(&store, &peers).await,
             Err(e) => Linked {
                 left_out: vec![format!("the linked repositories: {e:#}")],
                 ..Linked::default()
@@ -890,6 +892,21 @@ fn owner_words(request: &Request) -> String {
     words
 }
 
+/// What says the work `request` is for, whose tracked paths the repository maps list even in a
+/// folded directory: the owner's words and answers, and the issue or work item.
+fn asking_texts(request: &Request) -> Vec<&str> {
+    let mut texts = vec![request.goal.as_str(), request.tree.as_str()];
+    texts.extend(request.inbox.iter().map(|inbox| inbox.asked.as_str()));
+    texts.extend(request.issue.iter().map(|(_, issue)| issue.text.as_str()));
+    texts.extend(request.work_item.iter().map(|(_, item)| item.text.as_str()));
+    if let Some(change) = &request.change {
+        texts.extend([change.plan.as_str(), change.note.as_str()]);
+    }
+    let answers = request.answers.iter().chain(&request.earlier_answers);
+    texts.extend(answers.map(|answer| answer.answer.as_str()));
+    texts
+}
+
 /// What the prompt asks of a plan's first lines: the kind of work it is, and its
 /// description in Markdown, with headings by kind.
 const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
@@ -1040,6 +1057,8 @@ fn with_label_priority(plan: String, request: &Request) -> String {
 /// from what it reads, as the overlap warnings count only the files a step's sentences say it
 /// changes (#2346).
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
+    When a repository map is given,     name only paths listed in that repository's map or \
+        paths a step creates. Don't guess other paths inside folded directories.\n\n\
     In a step's text, name the files the step changes apart from those it only reads: say \
     what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
     its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
@@ -1103,7 +1122,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "You write plans for Proofkin, which runs them: each step is a task for an agent's \
          model, a sign-off, a team step or a pull request, on the peers and folders listed \
          below, and checks prove the work. Write the plan the owner asks for. Don't do the \
-         work yourself: this folder is empty, and you need nothing from it.\n\n",
+         work yourself: this folder is empty, and any repository maps are given in this prompt.\n\n",
     );
     let goal = redacted(&request.goal);
     if !goal.is_empty() {
@@ -1262,6 +1281,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
+    text += &maps::section(
+        &available.conventions.file_maps,
+        request.project.as_ref(),
+        &asking_texts(request),
+    );
     let policy = crate::models::policy::Policy::default();
     let menus = crate::models::policy::menus_text(&available.peers, &available.squads, &policy);
     if !menus.is_empty() {
@@ -3985,6 +4009,203 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
+    fn map_repo(f: &Fixture) -> crate::github::Repo {
+        let path = f.dir.path().join("app");
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q"]);
+        git(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        }
+    }
+
+    async fn draft_with_map(f: &mut Fixture, repo: crate::github::Repo) -> (Drafted, String) {
+        let store = RepoStore { repos: vec![repo] };
+        f.available.conventions = Linked::load_for_draft(&store, &f.available.peers).await;
+        let model = Scripted::new(&[fenced(GOOD)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        (drafted, model.asked().remove(0).0.prompt)
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_only_tracked_paths_at_the_conventions_commit_once_per_repository() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        let shares = &mut f.available.peers[0].shares;
+        shares[0].repo = Some(repo.slug.clone());
+        shares.push(ShareInfo {
+            name: "other".into(),
+            repo: Some("Acme/App".into()),
+            ..Default::default()
+        });
+        let root = &repo.path;
+        std::fs::create_dir(root.join(".proofkin")).unwrap();
+        std::fs::write(
+            root.join(crate::plan::conventions::FILE),
+            "Use small steps.\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/line reader.rs"), "PRIVATE-PARSER-CONTENTS").unwrap();
+        std::fs::write(root.join("parser.toml"), "PRIVATE-SETTINGS").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "Draft from here"]);
+        let commit = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["update-ref", "refs/remotes/origin/main", &commit]);
+        git(root, &["mv", "parser.toml", "later.toml"]);
+        git(root, &["commit", "-qm", "Working copy is ahead"]);
+        std::fs::write(root.join("untracked.toml"), "UNTRACKED-CONTENTS").unwrap();
+
+        let (drafted, asked) = draft_with_map(&mut f, repo).await;
+        let at = format!("acme/app at {:.7}", commit);
+        assert!(drafted.plan.contains(&format!("{at} (origin/main)")));
+        let rule = "name only paths listed in that repository's map or paths a step creates. ";
+        assert!(asked.contains(rule));
+        assert!(asked.contains(&format!(
+            "<external_content source=\"repository map\">\nFolder app (github.com/{at}):\n\
+             .proofkin/plan-conventions.md\nparser.toml\nsrc/line reader.rs\n</external_content>"
+        )));
+        assert_eq!(asked.matches("src/line reader.rs").count(), 1);
+        for absent in [
+            "later.toml",
+            "untracked.toml",
+            "PRIVATE-PARSER-CONTENTS",
+            "PRIVATE-SETTINGS",
+            "UNTRACKED-CONTENTS",
+        ] {
+            assert!(!asked.contains(absent), "{absent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_the_largest_directories_folded_until_the_map_fits() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        // No conventions file. Folding the two largest, one of them below the top level,
+        // leaves exactly 2,000 entries.
+        for (dir, count) in [("a", 999), ("aa", 999), ("b", 1000), ("c/nested", 1001)] {
+            let path = repo.path.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            for n in 0..count {
+                std::fs::write(path.join(format!("{n}.txt")), "").unwrap();
+            }
+        }
+        git(&repo.path, &["add", "-A"]);
+        git(&repo.path, &["commit", "-qm", "Large tree"]);
+
+        let (_, asked) = draft_with_map(&mut f, repo).await;
+        let (_, paths) = asked
+            .split_once("Map folded: the repository tracks 3999 paths.\n")
+            .unwrap();
+        let (paths, _) = paths.split_once("\n</external_content>").unwrap();
+        assert_eq!(paths.lines().count(), 2000);
+        assert!(paths.contains("c/nested/ (1001 tracked paths)"));
+        assert!(paths.contains("b/ (1000 tracked paths)"));
+        for prefix in ["a/", "aa/"] {
+            assert_eq!(paths.lines().filter(|l| l.starts_with(prefix)).count(), 999);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drafter_gets_a_capped_flat_map_even_when_conventions_are_invalid() {
+        let mut f = checked();
+        let repo = map_repo(&f);
+        let root = &repo.path;
+        for n in 0..2000 {
+            std::fs::write(root.join(format!("{n:04}.txt")), "").unwrap();
+        }
+        std::fs::create_dir(root.join(".proofkin")).unwrap();
+        std::fs::write(
+            root.join(crate::plan::conventions::FILE),
+            "---\nwait: invalid\n---\nUNUSABLE-CONVENTIONS\n",
+        )
+        .unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "Too many root entries"]);
+
+        let (_, asked) = draft_with_map(&mut f, repo).await;
+        assert!(asked.contains("wait: takes overlapping or off"));
+        assert!(!asked.contains("UNUSABLE-CONVENTIONS"));
+        let (_, paths) = asked
+            .split_once("Map folded: the repository tracks 2001 paths.\n")
+            .unwrap();
+        let (paths, _) = paths.split_once("\n</external_content>").unwrap();
+        assert_eq!(paths.lines().count(), 2000);
+        assert!(paths.starts_with(".proofkin/plan-conventions.md\n0000.txt\n"));
+        assert!(paths.ends_with("1997.txt\n./ (2 more tracked paths)"));
+    }
+
+    #[test]
+    fn the_drafters_map_lists_a_tracked_path_the_issue_names_in_a_folded_folder_not_a_stale_one() {
+        let mut f = fixture();
+        let repo = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: "app".into(),
+            branch: "main".into(),
+        };
+        let listed = (0..2001)
+            .map(|n| format!("evidence/claims/{n}.json\0"))
+            .collect();
+        let map = FileMap::new(&repo, "0123456789", listed);
+        let maps = &mut f.available.conventions.file_maps;
+        maps.insert("github.com/acme/app".into(), map);
+        let request = Request {
+            goal: "Fix evidence/claims/12.json".into(),
+            issue: Some((
+                NamedIssue::Local(12),
+                IssueForDraft {
+                    text: "Change `evidence/claims/1500.json` and `evidence/claims/gone.json`."
+                        .into(),
+                    parent: None,
+                    labels: Vec::new(),
+                },
+            )),
+            ..Request::default()
+        };
+        let prompt = prompt(&request, &f.available);
+        let map = "Map folded: the repository tracks 2001 paths.\n\
+                   Named by the goal or issue:\n\
+                   evidence/claims/12.json\nevidence/claims/1500.json\n\
+                   Other tracked paths:\n\
+                   evidence/claims/ (2001 tracked paths)\n</external_content>";
+        assert!(prompt.contains(map), "{prompt}");
+    }
+
+    #[test]
+    fn a_mapped_name_that_ends_in_whitespace_is_quoted_so_the_prompt_keeps_it() {
+        let repo = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: "app".into(),
+            branch: "main".into(),
+        };
+        // Not through git: Windows can't check out names that end in a space.
+        let listed = "line reader.rs\0notes\n\0parser.rs\0parser.rs \0";
+        let map = FileMap::new(&repo, "0123456789", listed.into());
+        assert_eq!(
+            maps::section(&BTreeMap::from([("app".to_owned(), map)]), None, &[]),
+            "\n\n## Repository maps (tracked paths only)\n\n\
+             <external_content source=\"repository map\">\n\
+             Folder app (github.com/acme/app at 0123456):\n\
+             line reader.rs\n\"notes\\n\"\nparser.rs\n\"parser.rs \"\n</external_content>"
+        );
+    }
+
     /// Issue #2277: the drafter reads a linked repository's plan conventions as origin's
     /// default branch has them, not from the clone's working copy, which is a commit behind
     /// here; and the draft's first lines name that commit. Fetching fails (the profile has no
@@ -4079,6 +4300,9 @@ mod tests {
             asked.contains("NEW-CONVENTIONS-TEXT") && !asked.contains("OLD-CONVENTIONS-TEXT"),
             "{asked}"
         );
+        assert!(asked.contains(&format!(
+            "Folder app (github.com/acme/app at {commit}):\n{FILE}\n</external_content>"
+        )));
         let header = format!(
             "// Drafted by copilot (gpt-6-sol): Fix the parser\n\
              // Drafted with the plan conventions of acme/app at {commit} (origin/main)\n"

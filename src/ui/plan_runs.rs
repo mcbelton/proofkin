@@ -291,6 +291,7 @@ pub(super) fn start_resumed(
         p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
         ..PlanRunView::starting(s.clock.ms(), &[])
     };
+    let mut views = Vec::with_capacity(resumed.plan.steps.len());
     for step in &resumed.plan.steps {
         let mut view = step_view_at(ids[&step.id], plan_id, step, None, s.clock.ms());
         view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
@@ -305,8 +306,11 @@ pub(super) fn start_resumed(
         }
         // Its cards show the holds it carries over at once, Release hold… with them (#2454).
         view.paused = StepPauses::of(&progress.paused, &step.id);
-        s.add_task(&view);
+        views.push(view);
     }
+    // Copy the earlier tasks before publishing the new plan can prune them.
+    plan_start::carry_steps(s, &resumed, &mut views);
+    s.add_tasks(&views);
     s.runs_changed();
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
     develop::follow::follow_resumed(
@@ -1984,6 +1988,7 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, Str
                 open += 1;
                 shared.update_task(*id, |t| {
                     kept(t);
+                    plan_start::clear_carried(t);
                     t.status = "waiting";
                     t.output = None;
                     t.finished_ms = None;

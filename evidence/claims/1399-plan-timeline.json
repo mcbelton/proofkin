@@ -12,7 +12,7 @@
     {
       "id": "UI-PLAN-TIMELINE-BARS-1399",
       "area": "ui",
-      "claim": "On a running plan's Timeline (issue #1399) each step that started has a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is, labeled in words with its status, its peer and how long it took (\"Done · w1 · 20 min\", \"Running · w3 · 20 min so far\"), and why it failed. The waits its agent recorded for a free slot, CI or a person are striped on its bar, apart from its solid work, and said in words (\"waited 15 min for CI, waiting for a person for 25 min\").",
+      "claim": "On a running plan's Timeline (issue #1399) each step that started has a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is (muted for carried steps), labeled in words with its status, its peer and how long it took (\"Done · w1 · 20 min\", \"Running · w3 · 20 min so far\"), and why it failed. The waits its agent recorded for a free slot, CI or a person are striped on its bar, apart from its solid work, and said in words (\"waited 15 min for CI, waiting for a person for 25 min\").",
       "tests": [
         "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work"
       ]

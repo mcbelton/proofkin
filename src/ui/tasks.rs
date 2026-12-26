@@ -722,6 +722,7 @@ pub(super) fn standalone_task(
         squad: None,
         note: None,
         resumes: None,
+        carried_from: None,
         shape: StepShape::default(),
         paused: StepPauses::default(),
         card: StepCard::default(),

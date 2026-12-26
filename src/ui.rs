@@ -197,7 +197,8 @@ pub use running_ui::{
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
-    open_run_pull_request, resume_preview, run_details, run_file, run_links, runs_stats,
+    open_run_pull_request, resume_placements, resume_preview, run_details, run_file, run_links,
+    runs_stats,
 };
 pub use schedules::{ScheduleListing, ScheduleMessages};
 use schedules::{
@@ -452,6 +453,9 @@ struct TaskView {
     /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+    /// Only for reused steps: where the step ran, even across several resumes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    carried_from: Option<crate::resume::CarriedFrom>,
     /// For a plan step: what its node in the plan's graph shows beyond its card.
     #[serde(skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
@@ -1986,11 +1990,18 @@ impl Shared {
 
     /// Adds and publishes a task, letting the oldest finished ones go, with their images.
     fn add_task(&self, view: &TaskView) {
+        self.add_tasks(std::slice::from_ref(view));
+    }
+
+    /// Add a resumed plan together: its first steps may all be done, but the plan isn't.
+    fn add_tasks(&self, views: &[TaskView]) {
         let gone = {
             let mut tasks = self.tasks.lock().unwrap();
-            tasks.push(view.clone());
+            tasks.extend_from_slice(views);
             let gone = prune_tasks(&mut tasks, TASK_LIMIT);
-            self.send(json!({ "type": "task", "task": view }));
+            for view in views {
+                self.send(json!({ "type": "task", "task": view }));
+            }
             gone
         };
         forget_images(&self.info.profile.task_images(), &gone);
@@ -2195,7 +2206,7 @@ async fn start_inner(
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
     let clock = clock::Clock::new(fixture_ms, agent.loopback_only(), bind);
-    let (tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path(), clock);
+    let (mut tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path(), clock);
     // The images of tasks that weren't kept across the restart went with them.
     forget_images_of_others(&info.profile.task_images(), &tasks);
     // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
@@ -2220,7 +2231,11 @@ async fn start_inner(
     {
         // Read once, off the server's workers, so the first page doesn't wait for it.
         let index = runs_index.clone();
-        tokio::task::spawn_blocking(move || index.build());
+        let built = tokio::task::spawn_blocking(move || index.build());
+        if tasks.iter().any(kept_tasks::legacy_carry) {
+            built.await?;
+            kept_tasks::restore_origins(&mut tasks, &runs_index.snapshot());
+        }
     }
     let start_steps = start::kept(info.profile.clone()).with_clock(clock);
     let skills = playbooks::kept_skills(info.profile.clone())
@@ -2921,6 +2936,10 @@ async fn start_inner(
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume-preview", get(resume_preview))
+        .route(
+            "/api/runs/{id}/resume-preview/placements",
+            get(resume_placements),
+        )
         .route("/api/runs/{id}/resume", post(resume_run))
         .route(
             "/api/runs/{id}/queued-resume",
@@ -4501,7 +4520,12 @@ mod tests {
         }
     }
 
-    fn record(id: &str, text: &str, states: Vec<(&str, StepState)>, plan: u64) -> RunRecord {
+    pub(super) fn record(
+        id: &str,
+        text: &str,
+        states: Vec<(&str, StepState)>,
+        plan: u64,
+    ) -> RunRecord {
         let parsed = Plan::parse(text).unwrap();
         let states: BTreeMap<String, StepState> = states
             .into_iter()
@@ -4999,6 +5023,7 @@ mod tests {
             squad: None,
             note: None,
             resumes: None,
+            carried_from: None,
             shape: StepShape::default(),
             paused: StepPauses::default(),
             card: StepCard::default(),

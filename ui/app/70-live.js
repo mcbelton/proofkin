@@ -1110,6 +1110,7 @@ function init() {
   });
   onDialogReady("#repo-dialog", () => {
     $("#repo-form").addEventListener("submit", submitRepo);
+    $("#repo-slug").addEventListener("input", () => clearRepoLinkError($("#repo-error")));
     $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
   });
   onDialogReady("#github-dialog", () => {

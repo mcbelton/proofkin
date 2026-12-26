@@ -88,6 +88,10 @@ function helperCases() {
     "finished tasks and ended plans only: not running or waiting ones, nor a plan that goes on, nor its done step");
   assert.equal(items.find((i) => i.key === "plan:40").lead, "carol");
   assert.equal(items.find((i) => i.key === "plan:10").started_ms, 1010);
+  const [resumed] = C.taskClearItems([
+    step(71, 70, "build", "done", { carried_from: { plan: 10 }, plan_run: { started_ms: 2000 } }),
+  ]);
+  assert.equal(resumed.started_ms, 2000, "the plan's start, not its carried step's");
 
   const picked = new Set(["task:3"]);
   assert.equal(C.taskClearSelect(picked, tasks(), "failed"), 2);

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-RESUME-PLACEMENTS-ABANDONED",
+      "area": "web ui",
+      "claim": "When a GET /api/runs/{id}/resume-preview/placements is dropped, its work starts no other placement check, offers no unchecked place and keeps its permit only until the checks already running end, so the next read doesn't wait for the rest.",
+      "tests": [
+        "lib::ui::runs::timing::an_abandoned_placements_read_checks_no_more_places_and_lets_the_next_one_in",
+        "lib::resume::a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on"
+      ]
+    },
+    {
+      "id": "RUNS-RESUME-CHOICES-HELD",
+      "area": "web ui",
+      "claim": "While Resume run starts the run, the dialog's step choices, including those of a late placements reply, and its note can't be edited. A failed start lets them be edited again and gives the focus back, unless the run can no longer resume. The live status that says other peers and folders are being checked says when that is finished, without moving the focus.",
+      "tests": [
+        "ui::an_evidence_run_shows_loading_at_once_and_shares_a_pending_read",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    }
+  ]
+}

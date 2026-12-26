@@ -16,6 +16,7 @@
 //   leaving the page brings focus back to the Settings link.
 // main:     the main page keeps the peers, the conversation and the tasks and no configuration
 //   card, and each of its links to a setting opens a section that exists.
+// link:     Link repo and Get started offer Connect with the URL filled in for another host (#4046).
 // limits:   This agent › Limits (#1107) shows the owner's limits and ranges, the boss's changes
 //   in effect ("Set by release-boss: tasks at once: 3 (within your range 1 to 4)") with Reset
 //   to my values, saves only what changed, and shows a wrong value inline in the agent's words.
@@ -126,7 +127,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "releases", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
+const PARTS = ["sections", "routes", "main", "link", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "releases", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -1499,6 +1500,157 @@ async function approvePolicyCases() {
   assert.ok(!$("#confirm-dialog").open);
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
     ["ada/site for alice, carol · code-review · approves automatically for carol Stop approving Stop"]);
+}
+
+// ---------- link ----------
+async function linkCases() {
+  run(wiring(["repo-dialog"]).join(eol), "app.js");
+  for (const file of ["repo-connect.js", "start.js"]) run(read(file), file);
+  sandbox.initRepoConnect();
+  const corp = {
+    reason: "acme/app is on corp.ghe.com. Link repo uses the profile's own GitHub account, and profile 'ada' is signed in on github.com.",
+    host: "corp.ghe.com", url: "https://corp.ghe.com/acme/app", account: "alice-corp", login_command: null,
+    work: true, work_note: "This work repository goes only to company-managed members. For its runs, choose its own tracker on corp.ghe.com (own) or disable tracking (off).",
+  };
+  let connect = corp;
+  let whilePending = null;
+  answer("POST /api/repos", () => {
+    const meanwhile = whilePending;
+    whilePending = null;
+    meanwhile?.();
+    throw Object.assign(new Error("Link refused"), { status: 400, body: { error: "Link refused", connect } });
+  });
+  answer("POST /api/repo-connect/accounts", { choices: [
+    { kind: "gh-auth", label: "An account the GitHub CLI signed in",
+      fields: [{ name: "user", label: "GitHub login", options: ["other", "alice-corp"] }] },
+  ] });
+  async function openConnect(error, escape) {
+    assert.equal(error.getAttribute("role"), "alert");
+    assert.ok(error.textContent.includes(corp.reason));
+    assert.match(error.textContent, /alice-corp on corp\.ghe\.com/);
+    assert.ok(error.textContent.includes(corp.work_note));
+    assert.doesNotMatch(error.textContent, /gh auth login/);
+    const button = error.parentNode.querySelector("button.repo-connect-instead");
+    assert.equal(button.textContent, "Connect a repository…");
+    assert.equal(button.getAttribute("type"), "button");
+    assert.equal(document.activeElement, button);
+    assert.deepEqual(await writes(() => fire(button, "click")), [
+      { method: "POST", path: "/api/repo-connect/accounts", body: { url: corp.url } },
+    ]);
+    assert.ok($("#repo-connect-dialog").open);
+    assert.equal($("#repo-connect-url").value, corp.url);
+    assert.equal($("#repo-connect-gh-auth-user").value, corp.account);
+    assert.equal(document.activeElement, $("#repo-connect-url"));
+    if (escape) await fire($("#repo-connect-url"), "keydown", { key: "Escape" });
+    else await fire($("#repo-connect-cancel"), "click");
+    assert.ok(!$("#repo-connect-dialog").open);
+    assert.equal(document.activeElement, button);
+  }
+
+  // Get started can open Connect before Settings has ever been built.
+  mount(index, "section", 'class="start-page" id="start"');
+  $("#start").hidden = false;
+  $("#start-steps").append(sandbox.startStepNode({ id: "repository", title: "Link a repository", done: false },
+    3, { facts: { github: sandbox.github.account, folders: [] } }));
+  $("#start-repo").value = "corp.ghe.com/acme/app";
+  $("#start-link").focus();
+  await fire($("#start-link"), "click");
+  await openConnect($("#start-repo-error"), true);
+
+  // A live update that draws the steps again while Connect is open removes the button that
+  // opened it: closing Connect then focuses the next step.
+  const startPage = vm.runInContext("startPage", sandbox);
+  const gone = $("#start-steps .repo-connect-instead");
+  await fire(gone, "click");
+  startPage.data = {
+    show: true, accounts: [], scopes: [], facts: { github: sandbox.github.account, folders: [] },
+    steps: [{ id: "repository", title: "Link a repository", why: "", detail: "None yet", done: false }],
+  };
+  startPage.open = true;
+  sandbox.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+  sandbox.startRender();
+  assert.ok(!gone.isConnected);
+  await fire($("#repo-connect-cancel"), "click");
+  assert.ok(!$("#repo-connect-dialog").open);
+  assert.equal(document.activeElement, $("#start-repository-h"));
+
+  // Drawn again while a link is pending, the step shown gets the refusal, and one Connect
+  // button though the new Link button was pressed too.
+  const replaced = $("#start-repo-error");
+  let again;
+  whilePending = () => {
+    startPage.key = "";
+    sandbox.startRender();
+    again = fire($("#start-link"), "click");
+  };
+  $("#start-link").focus();
+  await fire($("#start-link"), "click");
+  await again;
+  assert.ok(!replaced.isConnected);
+  assert.equal($("#start-steps").querySelectorAll(".repo-connect-instead").length, 1);
+  await openConnect($("#start-repo-error"), true);
+  startPage.open = false;
+
+  const signedOut = { ...corp, account: null, login_command: "gh auth login --hostname corp.ghe.com" };
+  connect = signedOut;
+  await fire($("#start-link"), "click");
+  const startGuidance = $("#start-repo-error").textContent;
+  assert.equal($("#start-repo-error code").textContent, signedOut.login_command);
+  const personal = {
+    reason: "acme/app is on github.com. Link repo uses the profile's own GitHub account, and profile 'ada' is signed in on corp.ghe.com.",
+    host: "github.com", url: "https://github.com/acme/app", account: "alice", login_command: null, work: false,
+  };
+  connect = personal;
+  $("#start-repo").value = "github.com/acme/app";
+  await fire($("#start-repo"), "input");
+  assert.equal($("#start-steps .repo-connect-instead"), null);
+  await fire($("#start-link"), "click");
+  const personalGuidance = $("#start-repo-error").textContent;
+  await fire($("#start-kind-folder"), "change");
+  assert.equal($("#start-steps .repo-connect-instead"), null);
+  $("#start").hidden = true;
+
+  connect = corp;
+  win.location.hash = "#settings/github";
+  S.initSettings(win);
+  assert.match(words($("#setting-github-what")), /Link repo .*own host only.*Connect a repository .*any GitHub host.*account/);
+  $("#link-repo-btn").hidden = false;
+  await fire($("#link-repo-btn"), "click");
+  const input = $("#repo-slug");
+  input.value = "corp.ghe.com/acme/app";
+  await fire(input, "input");
+  $("#repo-checks").value = "test=cargo test";
+  $("#repo-submit").focus();
+  const submit = () => fire($("#repo-form"), "submit");
+  await submit();
+  const error = $("#repo-error");
+  await openConnect(error, false);
+  assert.ok($("#repo-dialog").open);
+  assert.equal($("#repo-checks").value, "test=cargo test");
+
+  connect = signedOut;
+  await submit();
+  assert.equal(error.textContent, startGuidance);
+  assert.ok(error.textContent.includes(corp.reason));
+  assert.equal(error.querySelector("code").textContent, connect.login_command);
+  assert.ok(error.textContent.includes(corp.work_note));
+  assert.doesNotMatch(error.textContent, /alice-corp/);
+  assert.equal($("#repo-form").querySelectorAll(".repo-connect-instead").length, 1);
+
+  input.value = "github.com/acme/app";
+  await fire(input, "input");
+  assert.equal($("#repo-form .repo-connect-instead"), null);
+  connect = personal;
+  await submit();
+  assert.equal(error.textContent, personalGuidance);
+  assert.ok(error.textContent.includes(connect.reason));
+  assert.match(error.textContent, /alice on github\.com/);
+  assert.doesNotMatch(error.textContent, /work repository|company-managed|tracker|gh auth login/);
+  assert.ok($("#repo-form .repo-connect-instead"));
+  connect = undefined;
+  await submit();
+  assert.equal(error.textContent, "Link refused");
+  assert.equal($("#repo-form .repo-connect-instead"), null);
 }
 
 // ---------- merging ----------
@@ -4425,7 +4577,7 @@ async function upgradesCases() {
 }
 
 const cases = {
-  sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
+  sections: sectionsCases, routes: routesCases, main: mainCases, link: linkCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
   lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, releases: releasesCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,

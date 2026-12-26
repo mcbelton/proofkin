@@ -482,14 +482,93 @@ fn resumed_by(s: &Shared, id: &str) -> Option<Vec<String>> {
     Some(runs[at].resumed_by.clone())
 }
 
-/// Read and verify the saved run independently of both the report and a subsequent resume.
+fn timed_preview<T>(s: &Shared, id: &str, part: &str, read: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = read();
+    let elapsed = start.elapsed();
+    if crate::profile::env_setting_os("DEBUG_RESUME").is_some() {
+        let profile = &s.info.profile.name;
+        eprintln!("DEBUG resume-preview {profile} {id} {part}: {elapsed:?}");
+    }
+    #[cfg(test)]
+    timing::record(&s.info.profile, part, elapsed);
+    result
+}
+
+/// Only the saved work and choices that don't need a placement check.
 pub(super) async fn resume_preview(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    read_resume_preview(s, id, |s, id, resumed| {
+        let ledger = timed_preview(s, id, "ledger", || {
+            crate::run_ledger::RunLedger::load(&s.info.profile.runs_dir(), id)
+        });
+        resumed.preview_summary(ledger.as_ref())
+    })
+    .await
+}
+
+/// A cancelled HTTP read doesn't stop spawn_blocking. Each read keeps its permit with the work
+/// so reopening a dialog can't start another 16 workers while those are still busy.
+static PLACEMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(super) async fn resume_placements(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let permit = PLACEMENTS.acquire().await.map_err(internal)?;
+    // Dropped with this future when the client goes away, which closes `request`: the work
+    // then starts no other check, so the next read waits only for those already running.
+    let (request, _open) = tokio::sync::oneshot::channel::<()>();
+    read_resume_preview(s, id, move |s, id, resumed| {
+        let _permit = permit;
+        let peers = s.agent.peers();
+        let squads = s.squads.lock().unwrap().clone();
+        let profile = s.profile_now();
+        let (kb, skills) = (profile.knowledge(), profile.skills());
+        let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+        let check = |plan: &Plan, placement: Option<(&str, &str)>| {
+            let label = match placement {
+                Some((step, place)) => format!("preflight {step} {place}"),
+                None => "preflight base".into(),
+            };
+            timed_preview(s, id, &label, || {
+                crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
+            })
+        };
+        let Some(rows) = resumed.placements(&peers, &squads, check, || request.is_closed()) else {
+            return Value::Null;
+        };
+        let failed: Vec<_> = rows
+            .into_iter()
+            .map(|(step, places)| {
+                let mut row = json!({ "step": step.id, "places": places });
+                if let Some(pull) = resumed.pulls.get(&step.id) {
+                    row["original_online"] = json!(pull.original_online(step, &peers));
+                }
+                row
+            })
+            .collect();
+        json!({ "failed": failed })
+    })
+    .await
+}
+
+/// Each GET verifies the saved run independently of the report, the other GET and the start.
+async fn read_resume_preview(
+    s: AppState,
+    id: String,
+    render: impl FnOnce(&Shared, &str, &crate::resume::Resumed) -> Value + Send + 'static,
+) -> Result<impl IntoResponse, ApiError> {
     let preview = tokio::task::spawn_blocking(move || {
-        let report = verified_run(&s, &id)?;
-        Ok(run_resume_json(&s, &id, &report))
+        timed_preview(&s, &id, "load and checks", || {
+            verified_run(&s, &id).map(|report| checked_resume(&s, &id, &report))
+        })
+        .map(|resumed| match resumed {
+            Ok(resumed) => render(&s, &id, &resumed),
+            Err(e) => json!({ "refused": format!("{e:#}") }),
+        })
     })
     .await
     .map_err(internal)?
@@ -497,36 +576,23 @@ pub(super) async fn resume_preview(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
 }
 
-/// What resuming run `id` would reuse and run, where each failed step's work could be sent
-/// back to and the other peers and folders it could run on that the plan check accepts (see
-/// [`crate::resume::Resumed::preview`]), or why it can't be resumed.
-fn run_resume_json(s: &Shared, id: &str, report: &crate::resume::Reverified) -> Value {
+fn checked_resume(
+    s: &Shared,
+    id: &str,
+    report: &crate::resume::Reverified,
+) -> Result<crate::resume::Resumed> {
     let profile = &s.info.profile;
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
-        return json!({ "refused": why });
+        bail!(why);
     }
-    match crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report) {
-        Ok(resumed) => {
-            // Another tab or process may have resumed it since the report opened, or the run
-            // that did may be gone: follow the runs folder, which a snapshot doesn't. Starting
-            // a resume still checks the saved records under the start lock, not this index.
-            let runs = s.runs_index.runs();
-            if let Some(next) = runs.iter().find(|r| r.resumes.as_deref() == Some(id)) {
-                let next = &next.id;
-                return json!({ "refused": format!("run {id} was already resumed in run {next}") });
-            }
-            let peers = s.agent.peers();
-            let squads = s.squads.lock().unwrap().clone();
-            let profile = s.profile_now();
-            let (kb, skills) = (profile.knowledge(), profile.skills());
-            let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-            let ledger = crate::run_ledger::RunLedger::load(&profile.runs_dir(), id);
-            resumed.preview(&peers, &squads, ledger.as_ref(), |plan| {
-                crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
-            })
-        }
-        Err(e) => json!({ "refused": format!("{e:#}") }),
+    let resumed = crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report)?;
+    // Follow runs saved or removed by another process since the report opened. Starting
+    // a resume still checks the saved records under the start lock, not this index.
+    let runs = s.runs_index.runs();
+    if let Some(next) = runs.iter().find(|r| r.resumes.as_deref() == Some(id)) {
+        bail!("run {id} was already resumed in run {}", next.id);
     }
+    Ok(resumed)
 }
 
 /// What Work IQ found for each step that used it (its `workiq=` search, or a `@workiq` step's
@@ -698,6 +764,7 @@ pub(super) async fn open_run_pull_request(
         squad: None,
         note: None,
         resumes: None,
+        carried_from: None,
         shape: StepShape::default(),
         paused: StepPauses::default(),
         card: StepCard::default(),

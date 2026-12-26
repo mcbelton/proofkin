@@ -162,7 +162,33 @@ running ([From the command line](#from-the-command-line)).
 
 ## In the web UI
 
-**Connect a repository** on Settings › GitHub opens the flow. Give the repository's URL, and
+### Which dialog takes which host
+
+On **Settings › GitHub and the tracker**, **Link repo** uses the profile's GitHub account
+on its own host only. Get started's **Link repository** works the same way. In both,
+`owner/repo` means a repository on that host. The case of a URL's host doesn't matter, and
+`www.github.com` counts as github.com. **Connect a repository** takes any GitHub
+host, with a GitHub CLI account for that host or a token.
+
+If you try to link a repository on another GitHub host, such as `corp.ghe.com/acme/app`
+from a github.com profile, both link forms explain why and offer **Connect a repository…**
+(#4046). Choose it to open Connect with `https://corp.ghe.com/acme/app` filled in. Cancel
+returns to the link form with your entries intact.
+
+The message names a GitHub CLI login on that host, such as `alice-corp`, or tells you how to
+sign in: `gh auth login --hostname corp.ghe.com`. Connect keeps an existing repository account
+selected. For a new connection, it selects the suggested login if it's still signed in.
+
+Only [work repositories](work-repositories.md#what-makes-a-repository-a-work-repository)
+get a reminder about company-managed members and tracking: choose the repository's own
+tracker on its host (`own`) or turn tracking `off` ([Its tracker and its account](#its-tracker-and-its-account)).
+GitHub Enterprise repositories are always work. On github.com the saved account, or the
+suggested login for a new connection, decides. An unmarked login gets no work reminder.
+A saved token counts as work if any account on github.com is marked as work.
+
+### Connecting a repository
+
+Open **Connect a repository** and give the repository's URL. Then
 the dialog shows the accounts the agent offers for its host: for GitHub, an account the GitHub
 CLI signed in on that host (picked from those it has), or a token; for Azure DevOps, the
 account the Azure CLI signed in on this computer, or an Azure DevOps token. A token goes to the
@@ -436,6 +462,10 @@ report up to date.
 
 The web UI uses these endpoints:
 
+- `POST /api/repos` (Link repo and Get started) answers 400 for a repository on another
+  GitHub host. Alongside `error`, `connect` gives the `reason`, `host`, `url`, the signed-in
+  `account` or a `login_command`, and `work` with a `work_note` only for work repositories.
+  It neither links the repository nor changes the profile's account.
 - `POST /api/repo-connect/accounts` with `{url}` answers what the flow offers for the URL's
   host, changing nothing: `choices`, each an account `kind` with its `label`, `hint` and the
   `fields` the owner gives (a `secret` field goes beside the account, as `token`; `options`

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-REPOSITORY-MAPS",
+      "area": "plans",
+      "claim": "The drafter gets one map per linked step repository at the commit checked for plan conventions, even with missing or invalid conventions. It lists tracked paths without file contents and tells the model to name only listed paths or paths a step creates. Above 2,000 paths it reports the total, folds the directories with the most entries, at any depth, into counts and counts any remaining overflow in one entry.",
+      "tests": [
+        "lib::plan_draft::the_drafter_gets_only_tracked_paths_at_the_conventions_commit_once_per_repository",
+        "lib::plan_draft::the_drafter_gets_the_largest_directories_folded_until_the_map_fits",
+        "lib::plan_draft::the_drafter_gets_a_capped_flat_map_even_when_conventions_are_invalid"
+      ]
+    }
+  ]
+}
