@@ -1269,7 +1269,11 @@ ship after ok pr @alice:shop
   `409` and say why (#4022). For example, **Run CI again** can't start CI that already
   ran and failed. Use **Try another round** if offered, or wait if a fix is running or
   will retry automatically. If the offer changes before the worker acts, its progress
-  and the feed explain why nothing ran. A request for a CI fix won't start a review
+  and the feed explain why nothing ran. They also say so when its review threads were
+  resolved, or the step was paused, before the round it asked for started; a paused step
+  starts a CI fix or conflict update it was asked for once it is resumed. An accepted
+  request the step hasn't answered survives a restart of the boss, which sends it again.
+  A request for a CI fix won't start a review
   round instead. A worker on an earlier version doesn't say what a retry would do, so
   its live step takes every `POST /api/pr/retry`, as before.
   Use `draft=on` to open a draft. When it is mergeable, its checks

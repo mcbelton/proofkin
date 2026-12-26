@@ -208,6 +208,14 @@ impl CancelOnDrop {
     }
 }
 
+impl Inner {
+    /// Whether this agent is stopping and leaves task `task_id` running (see
+    /// [`Agent::keep_on_exit`]).
+    fn leaves_running(&self, task_id: u64) -> bool {
+        *self.shutdown.borrow() && self.kept.lock().unwrap().contains(&task_id)
+    }
+}
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         // A lead turn's peer may call its tools no more, whatever ended it.
@@ -452,7 +460,11 @@ impl Delegation {
                 work.repo = latest.repo;
             }
             match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull, work) {
-                Ok(watch) => Some(watch),
+                Ok(mut watch) => {
+                    let inner = self.guard.inner.clone();
+                    watch.keep_asks_if(move || inner.leaves_running(task));
+                    Some(watch)
+                }
                 Err(error) => {
                     eprintln!(
                         "could not keep the pull request for run {run}, step {step}: {error:#}"

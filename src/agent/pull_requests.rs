@@ -1862,12 +1862,11 @@ impl Inner {
                         let retry = tried
                             .entry((head.clone(), base.commit.clone()))
                             .or_default();
+                        let mut update_asked = false;
                         if (retry_requested && retry.already_tried())
                             || (requested.is_some() && retry.done)
                         {
-                            if std::mem::take(&mut retry_requested) {
-                                asks.answer();
-                            }
+                            update_asked = std::mem::take(&mut retry_requested);
                             *retry = RetryRound::default();
                         }
                         if let Some(wait) = retry.waiting() {
@@ -1894,9 +1893,22 @@ impl Inner {
                                 merger,
                                 &mut statuses,
                             ));
+                            let round = async {
+                                if update_asked {
+                                    asks.answer();
+                                }
+                                round.await
+                            };
                             let round = match unless_paused(&mut paused, round).await {
                                 Ok(round) => round,
                                 Err(began) => {
+                                    if !began && update_asked {
+                                        notice(
+                                            "Retry didn't start its update yet: the step is \
+                                             paused, and starts it once it is resumed",
+                                        );
+                                        last_wait.clear();
+                                    }
                                     if began {
                                         // Resumed, it merges the base in again in a new round.
                                         *retry = RetryRound::default();
@@ -1963,6 +1975,9 @@ impl Inner {
                     address_requested.get_or_insert_default();
                 }
                 let before = review_note.clone();
+                let round_asked = retrying_reviews
+                    .as_ref()
+                    .is_some_and(RequestedReview::unanswered);
                 let polled = self.poll_pull_reviews(
                     pulls,
                     id,
@@ -2018,7 +2033,7 @@ impl Inner {
                         continue;
                     }
                 }
-                if before != review_note {
+                if before != review_note || (round_asked && retrying_reviews.is_none()) {
                     last_wait.clear();
                 }
             }
@@ -2275,15 +2290,25 @@ impl Inner {
                                 &mut statuses,
                             )
                         });
-                        if ci_asked {
-                            asks.answer();
-                        }
+                        let fixed = async {
+                            if ci_asked {
+                                asks.answer();
+                            }
+                            fixed.await
+                        };
                         asks.fixing_ci.store(true, Ordering::SeqCst);
                         let fixed = unless_paused(&mut paused, fixed).await;
                         asks.fixing_ci.store(false, Ordering::SeqCst);
                         let fixed = match fixed {
                             Ok(fixed) => fixed,
                             Err(began) => {
+                                if !began && ci_asked {
+                                    notice(
+                                        "Retry didn't start its CI fix yet: the step is paused, \
+                                         and starts it once it is resumed",
+                                    );
+                                    last_wait.clear();
+                                }
                                 if began {
                                     // Resumed, it fixes the checks in a new round.
                                     let stopped = format!("CI fix of {}", conflicts_named(&names));
@@ -2772,6 +2797,9 @@ impl Inner {
                                     Waiting::Person,
                                 );
                                 dropped = Some(stopped);
+                            } else {
+                                // The next look says the pause is why.
+                                retry_requested = retry_asked;
                             }
                             continue;
                         }
@@ -3678,7 +3706,17 @@ impl Inner {
                 .collect();
         }
         if pending.is_empty() {
-            *retrying = None;
+            if retrying.take().is_some_and(|request| request.unanswered()) {
+                if let Some(asks) = self.pull_asks(id, task_id) {
+                    asks.answer();
+                }
+                self.pull_notice(
+                    id,
+                    task_id,
+                    opened,
+                    "Retry didn't start a review round: no open review thread needs one now",
+                );
+            }
             if addressing.is_some() {
                 report(
                     "Address review comments found no open review thread its rounds act on",

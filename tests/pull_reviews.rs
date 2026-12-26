@@ -178,8 +178,12 @@ impl Executor for Reviewer {
             .prompt
             .contains("## Merge conflicts with the repository")
         {
-            assert!(self.mode == Mode::RoundChecks);
-            fs::write(ctx.workspace.join("README.md"), "valid merged\n")?;
+            let text = match self.mode {
+                Mode::RoundChecks => "valid merged\n",
+                Mode::Markers => "<<<<<<< HEAD\n",
+                _ => panic!("the model shouldn't resolve a conflict"),
+            };
+            fs::write(ctx.workspace.join("README.md"), text)?;
             return Ok(Ran::new("Resolved", Some("fake-model".into())));
         }
         if KEPT_SOURCES
@@ -538,6 +542,17 @@ struct StatusPause {
     resume: Notify,
 }
 
+impl StatusPause {
+    /// Waits to be resumed if `pause` holds one, which stays for the next read.
+    async fn wait(pause: &Mutex<Option<Arc<Self>>>) {
+        let pause = pause.lock().unwrap().clone();
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+}
+
 /// The profile's pull requests with fast polls. The fourth field is how long, in
 /// milliseconds, a step waits for GitHub checks to start on a head; the fifth, the approval
 /// policy and reviews GitHub reports (none followed unless a test sets a policy); the sixth,
@@ -559,6 +574,13 @@ struct FakeActions {
     pause_poll: Mutex<Option<Arc<StatusPause>>>,
     /// GitHub doesn't answer a step's polls.
     fail_polls: AtomicBool,
+    /// GitHub doesn't answer the poll after each read of the review threads, as when a review
+    /// round confirms the head.
+    fail_confirms: AtomicBool,
+    threads_read: AtomicBool,
+    /// Each read of the review threads, or of the failed checks, waits to be resumed.
+    pause_threads: Mutex<Option<Arc<StatusPause>>>,
+    pause_failed: Mutex<Option<Arc<StatusPause>>>,
     start_wait_ms: AtomicU64,
     check_timeout: OnceLock<Duration>,
     /// How long a round the machine stopped waits before each later try.
@@ -573,6 +595,10 @@ impl Default for FakeActions {
             status: Mutex::new(Some(actions_reported(None))),
             pause_poll: Mutex::default(),
             fail_polls: AtomicBool::new(false),
+            fail_confirms: AtomicBool::new(false),
+            threads_read: AtomicBool::new(false),
+            pause_threads: Mutex::default(),
+            pause_failed: Mutex::default(),
             start_wait_ms: AtomicU64::new(10 * 60 * 1000),
             check_timeout: OnceLock::new(),
             retry_delay: OnceLock::new(),
@@ -615,7 +641,10 @@ impl PullRequests for FastPulls {
     }
 
     async fn status(&self, share: &str, number: u64) -> Result<Status> {
-        if self.5.fail_polls.load(Ordering::SeqCst) {
+        let after_threads = self.5.threads_read.swap(false, Ordering::SeqCst);
+        if self.5.fail_polls.load(Ordering::SeqCst)
+            || after_threads && self.5.fail_confirms.load(Ordering::SeqCst)
+        {
             bail!("the fake GitHub didn't answer");
         }
         let current = self.0.status(share, number).await?;
@@ -647,7 +676,10 @@ impl PullRequests for FastPulls {
         id: &str,
         history: bool,
     ) -> Result<Option<ReviewThreads>> {
-        self.0.review_threads(share, id, history).await
+        let read = self.0.review_threads(share, id, history).await;
+        self.5.threads_read.store(true, Ordering::SeqCst);
+        StatusPause::wait(&self.5.pause_threads).await;
+        read
     }
 
     async fn failed_check(
@@ -667,7 +699,9 @@ impl PullRequests for FastPulls {
         head: &str,
         labels: &[String],
     ) -> Result<Option<Vec<FailedCheck>>> {
-        self.0.failed_checks(share, number, head, labels).await
+        let read = self.0.failed_checks(share, number, head, labels).await;
+        StatusPause::wait(&self.5.pause_failed).await;
+        read
     }
 
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
@@ -1387,7 +1421,10 @@ impl Fixture {
     }
 
     fn send_from(&self, task: LlmTask, origin: Option<proofkin::protocol::Origin>) -> Run {
-        let wait = self.boss.send_task(self.worker.id(), task, origin).unwrap();
+        self.follow(self.boss.send_task(self.worker.id(), task, origin).unwrap())
+    }
+
+    fn follow(&self, wait: proofkin::agent::Delegation) -> Run {
         let reviewer = self.reviewer.clone();
         let seen = self.seen.clone();
         tokio::spawn(async move {
@@ -15660,7 +15697,7 @@ struct UiApi {
 impl UiApi {
     // Hold a poll with the old status in flight until the boss sends the ask.
     // The worker will read the new status when it acts on the ask.
-    async fn ask_before_change(&self, f: &Fixture, path: &str, marker: &str) -> Arc<StatusPause> {
+    async fn ask_before_change(&self, f: &Fixture, path: &str) -> Arc<StatusPause> {
         let pause = Arc::new(StatusPause::default());
         *f.actions.pause_poll.lock().unwrap() = Some(pause.clone());
         timeout(TEST_WAIT, pause.read.notified()).await.unwrap();
@@ -15668,11 +15705,11 @@ impl UiApi {
         assert_eq!(status, 200, "{body}");
         let boss = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
         wait_for("the boss to send the ask", || {
-            !fs::read_dir(boss.pull_retries_dir()).unwrap().any(|file| {
-                file.unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == marker)
+            fs::read_dir(boss.pull_retries_dir()).unwrap().any(|file| {
+                let path = file.unwrap().path();
+                path.extension().is_some_and(|ext| ext == "json")
+                    && serde_json::from_str::<Value>(&read_shared(&path))
+                        .is_ok_and(|step| step["actions"].is_null())
             })
         })
         .await;
@@ -15852,7 +15889,7 @@ fn accepted_asks_report_when_ci_changes_before_the_worker_acts() {
         async |gh| {
             let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
             run.says(&used_up_wait(&f)).await;
-            let pause = api.ask_before_change(&f, "/api/pr/retry", "retry").await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry").await;
             f.state["checkHead"] = Value::Null;
             f.state["ci"] = json!("SUCCESS");
             f.state["mergeStateStatus"] = json!("BLOCKED");
@@ -15867,7 +15904,7 @@ fn accepted_asks_report_when_ci_changes_before_the_worker_acts() {
                 Some(actions_reported(Some("Disruption with GitHub Actions")));
             f.save();
             run.says("or when you run CI again").await;
-            let pause = api.ask_before_change(&f, "/api/pr/run-ci", "ci").await;
+            let pause = api.ask_before_change(&f, "/api/pr/run-ci").await;
             f.state["ci"] = json!("IN_PROGRESS");
             f.save();
             pause.resume.notify_one();
@@ -15886,7 +15923,7 @@ fn accepted_asks_report_when_ci_changes_before_the_worker_acts() {
                     .any(|p| p.retry && p.text.contains("starts one more CI fix"))
             })
             .await;
-            let pause = api.ask_before_change(&f, "/api/pr/retry", "retry").await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry").await;
             // The poll in flight now sees a review it could retry instead of a failed job.
             f.state["threads"] = json!([thread("fix", "writer", "User")]);
             f.state["checkHead"] = Value::Null;
@@ -15919,7 +15956,7 @@ fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
         async |gh| {
             let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
             run.says(&used_up_wait(&f)).await;
-            let pause = api.ask_before_change(&f, "/api/pr/retry", "retry").await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry").await;
             f.actions.fail_polls.store(true, Ordering::SeqCst);
             pause.resume.notify_one();
             run.says("waiting for GitHub to report the pull request's state")
@@ -15934,6 +15971,217 @@ fn an_accepted_retry_stays_unanswered_while_github_cant_be_read() {
                 .await;
             run.finish().await;
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4022: a review Retry whose round couldn't confirm the head still waits for its round. When
+/// its threads are resolved meanwhile, the step says that no round started.
+#[test]
+fn an_accepted_review_retry_says_when_its_threads_were_resolved_before_its_round() {
+    with_fake_gh(
+        "an_accepted_review_retry_says_when_its_threads_were_resolved_before_its_round",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
+            run.says(&used_up_wait(&f)).await;
+            f.state["threads"] = json!([thread("fix", "writer", "User")]);
+            f.state["checkHead"] = Value::Null;
+            f.state["ci"] = json!("SUCCESS");
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.save();
+            wait_for("the card to offer a review round", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.retry && p.address_reviews && p.text.contains("you can ask for another round")
+                })
+            })
+            .await;
+            f.actions.fail_confirms.store(true, Ordering::SeqCst);
+            let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
+            assert_eq!(status, 200, "{body}");
+            run.says("couldn't confirm the head before addressing reviews")
+                .await;
+            api.refuses("/api/pr/retry", "hasn't answered the previous request yet")
+                .await;
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.save();
+            run.says("Retry didn't start a review round: no open review thread needs one now")
+                .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.summaries().is_empty());
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            f.actions.fail_confirms.store(false, Ordering::SeqCst);
+            run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Has the step accept a Retry, then its owner pause it once the look that acts on the Retry
+/// read what `hold` holds: after its own check for a pause, before its round starts.
+async fn pause_before_the_asked_round(
+    f: &Fixture,
+    api: &UiApi,
+    pauses: &RunPauses,
+    hold: &Mutex<Option<Arc<StatusPause>>>,
+) {
+    // The boss's messages take a moment to reach the worker, which reports neither.
+    let delivered = || tokio::time::sleep(Duration::from_secs(1));
+    let ask = api.ask_before_change(f, "/api/pr/retry").await;
+    delivered().await;
+    let look = Arc::new(StatusPause::default());
+    *hold.lock().unwrap() = Some(look.clone());
+    ask.resume.notify_one();
+    // The look held above began before the ask came: the next one takes it up.
+    timeout(TEST_WAIT, look.read.notified()).await.unwrap();
+    look.resume.notify_one();
+    timeout(TEST_WAIT, look.read.notified()).await.unwrap();
+    *hold.lock().unwrap() = None;
+    assert!(pauses.pause_step("ship", "boss"));
+    delivered().await;
+    look.resume.notify_one();
+}
+
+/// #4022: a pause that comes while the step reads GitHub for an accepted Retry stops its CI fix
+/// before it starts. The step says so, and starts the fix once it is resumed.
+#[test]
+fn a_retry_says_when_a_pause_held_back_its_ci_fix() {
+    with_fake_gh(
+        "a_retry_says_when_a_pause_held_back_its_ci_fix",
+        async |gh| {
+            let f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let pauses = RunPauses::default();
+            let (mut f, run, api) = follow_failed_checks_in(f, true, pauses.clone()).await;
+            run.says(&used_up_wait(&f)).await;
+            pause_before_the_asked_round(&f, &api, &pauses, &f.actions.pause_failed).await;
+            run.says("Retry didn't start its CI fix yet: the step is paused")
+                .await;
+            run.says("paused by the plan's owner").await;
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(pauses.resume_step("ship"));
+            wait_for("the asked CI fix", || f.ci_comments().len() == 1).await;
+            assert_ne!(f.head(), f.signed);
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// [`a_retry_says_when_a_pause_held_back_its_ci_fix`], for a conflict update that needs a
+/// person: the model leaves conflict markers in both attempts.
+#[test]
+fn a_retry_says_when_a_pause_held_back_its_conflict_update() {
+    with_fake_gh(
+        "a_retry_says_when_a_pause_held_back_its_conflict_update",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Markers, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            let base = f.advance_main("README.md", "the base's own text");
+            f.state["conflict"] = json!({"head": f.signed, "base": base});
+            f.save();
+            let pauses = RunPauses::default();
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr @worker:app merge=owner ci=off",
+                ],
+                RunContext {
+                    owner_profile: Some(profile.clone()),
+                    run_id: Some("boss-merge-test".into()),
+                    pauses: pauses.clone(),
+                    ..RunContext::default()
+                },
+            );
+            let api = UiApi::start(&mut f, &profile).await;
+            wait_for("the card to offer the update again", || {
+                (run.updates.lock().unwrap().iter())
+                    .any(|p| p.retry && p.waiting == Some(Waiting::Person))
+            })
+            .await;
+            let updates = || {
+                (run.updates.lock().unwrap().iter())
+                    .filter(|p| p.text.contains("conflict update: merging"))
+                    .count()
+            };
+            let before = updates();
+            assert!(before > 0);
+            pause_before_the_asked_round(&f, &api, &pauses, &f.actions.pause_threads).await;
+            run.says("Retry didn't start its update yet: the step is paused")
+                .await;
+            run.says("paused by the plan's owner").await;
+            f.wait_polls(2).await;
+            assert_eq!(updates(), before);
+            assert!(pauses.resume_step("ship"));
+            wait_for("the asked update", || updates() > before).await;
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4022: the boss restarts while a step it leaves running hasn't answered an accepted Retry.
+/// The boss that takes the step up again still has the ask, and takes no other until the
+/// step answers it.
+#[test]
+fn an_accepted_retry_stays_with_its_step_when_the_boss_restarts() {
+    with_fake_gh(
+        "an_accepted_retry_stays_with_its_step_when_the_boss_restarts",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            let profile = fail_checks_after_rounds(&mut f, true);
+            let task = f.pull_task();
+            let origin = Some(proofkin::protocol::Origin {
+                run: Some("run".into()),
+                step: Some("ship".into()),
+                ..Default::default()
+            });
+            let sent = (f.boss)
+                .send_task(f.worker.id(), task.clone(), origin.clone())
+                .unwrap();
+            let id = sent.task_id();
+            f.boss.keep_on_exit(id);
+            let ask = profile.pull_retries_dir().join(format!("{id}.retry"));
+            let run = f.follow(sent);
+            f.says_after(0, &used_up_wait(&f)).await;
+            let api = UiApi::start(&mut f, &profile).await;
+            let pause = api.ask_before_change(&f, "/api/pr/retry").await;
+            drop(api);
+
+            f.boss.shutdown().await;
+            run.abort();
+            assert!(run.await.unwrap_err().is_cancelled());
+            assert!(ask.is_file(), "the ask outlives the boss that sent it");
+            f.rebind_boss_keeping_steps().await;
+            let seen = f.updates();
+            let run = f.follow(f.boss.rejoin_task(f.worker.id(), id, task, origin));
+            f.says_after(seen, "").await;
+            let api = UiApi::start(&mut f, &profile).await;
+            api.refuses("/api/pr/retry", "hasn't answered the previous request yet")
+                .await;
+
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            pause.resume.notify_one();
+            f.says_after(seen, "Retry didn't run: the pull request is no longer open")
+                .await;
+            let (done, progress) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            assert!(!done.ok);
+            let unsure = "ended before confirming";
+            assert!(progress.iter().all(|p| !p.text.contains(unsure)));
+            assert!(!ask.exists());
             drop(api);
             f.shutdown().await;
         },
@@ -16006,8 +16254,35 @@ async fn failed_checks_with_history(
     follow_failed_checks(Fixture::new(gh, mode, Vec::new()).await, used_up).await
 }
 
-async fn follow_failed_checks(mut f: Fixture, used_up: bool) -> (Fixture, MergePlan, UiApi) {
+async fn follow_failed_checks(f: Fixture, used_up: bool) -> (Fixture, MergePlan, UiApi) {
+    follow_failed_checks_in(f, used_up, RunPauses::default()).await
+}
+
+async fn follow_failed_checks_in(
+    mut f: Fixture,
+    used_up: bool,
+    pauses: RunPauses,
+) -> (Fixture, MergePlan, UiApi) {
     f.rebind_boss_keeping_steps().await;
+    let profile = fail_checks_after_rounds(&mut f, used_up);
+    let run = f.run_merge_plan(
+        &[
+            "track: off",
+            "impl @worker:app Signed work",
+            "ship after impl pr @worker:app update=off",
+        ],
+        RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            pauses,
+            ..RunContext::default()
+        },
+    );
+    let api = UiApi::start(&mut f, &profile).await;
+    (f, run, api)
+}
+
+fn fail_checks_after_rounds(f: &mut Fixture, used_up: bool) -> Profile {
     let profile = f.queue_profile(PlanMergeQueue::Off);
     f.fail_ci_here();
     f.state["mergeStateStatus"] = json!("UNSTABLE");
@@ -16029,20 +16304,7 @@ async fn follow_failed_checks(mut f: Fixture, used_up: bool) -> (Fixture, MergeP
         f.state["conversation"] = json!(conversation);
     }
     f.save();
-    let run = f.run_merge_plan(
-        &[
-            "track: off",
-            "impl @worker:app Signed work",
-            "ship after impl pr @worker:app update=off",
-        ],
-        RunContext {
-            owner_profile: Some(profile.clone()),
-            run_id: Some("boss-merge-test".into()),
-            ..RunContext::default()
-        },
-    );
-    let api = UiApi::start(&mut f, &profile).await;
-    (f, run, api)
+    profile
 }
 
 #[test]

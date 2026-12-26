@@ -158,6 +158,7 @@ pub(crate) struct Watching {
     request: PathBuf,
     receipt: Receipt,
     in_flight: Option<(Ask, u64)>,
+    kept: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Watching {
@@ -210,15 +211,6 @@ impl Watching {
                 repo.slug
             );
         }
-        let receipt = Receipt {
-            run: run.to_owned(),
-            step: step.to_owned(),
-            task,
-            pull: pull.clone(),
-            work: Some(work),
-            merge_only,
-            actions: Some(Actions::default()),
-        };
         std::fs::create_dir_all(dir)?;
         let path = receipt_path(dir, task);
         let lock = OpenOptions::new()
@@ -227,13 +219,37 @@ impl Watching {
             .write(true)
             .open(path.with_extension("live"))?;
         lock.try_lock()?;
+        // An accepted ask the step hadn't answered when this agent stopped: it goes again.
+        let in_flight = [(Ask::Retry, "retry"), (Ask::RunCi, "ci")]
+            .into_iter()
+            .filter(|_| !merge_only)
+            .find_map(|(ask, kind)| {
+                let offer = asked_offer(&path.with_extension(kind)).ok()??;
+                Some((ask, offer))
+            });
+        let receipt = Receipt {
+            run: run.to_owned(),
+            step: step.to_owned(),
+            task,
+            pull: pull.clone(),
+            work: Some(work),
+            merge_only,
+            actions: in_flight.is_none().then(Actions::default),
+        };
         crate::store::write_atomic(&path, &serde_json::to_vec(&receipt)?)?;
         Ok(Self {
             _lock: lock,
             request: path.with_extension("retry"),
             receipt,
-            in_flight: None,
+            in_flight,
+            kept: None,
         })
+    }
+
+    /// Dropped while `kept` says the step goes on without this agent, it leaves an ask the
+    /// step hasn't answered for the agent that takes the step up again.
+    pub(crate) fn keep_asks_if(&mut self, kept: impl Fn() -> bool + Send + Sync + 'static) {
+        self.kept = Some(Box::new(kept));
     }
 
     /// Publish only changes in the step's offers. The CLI and the web UI may be
@@ -249,10 +265,14 @@ impl Watching {
     pub(crate) fn answered(&mut self, progress: &crate::protocol::Progress) {
         if !progress.log_only
             && progress.retro.is_none()
-            && let Some((_, offer)) = self.in_flight
+            && let Some((ask, offer)) = self.in_flight
             && progress.pull_answer == Some(offer)
         {
             self.in_flight = None;
+            match ask {
+                Ask::Retry => self.clear(),
+                Ask::RunCi => self.clear_ci(),
+            }
         }
     }
 
@@ -272,7 +292,8 @@ impl Watching {
 
     /// Don't accept a second ask on the same offer between dispatch and the
     /// worker's answer. A send only queues the message on the connection, so
-    /// repeat numbered asks until the worker acknowledges them, even on reconnect.
+    /// repeat numbered asks until the worker acknowledges them, even on reconnect. Their
+    /// files stay until then, for an agent that restarts meanwhile.
     pub(crate) fn send(&mut self, send: impl FnOnce(Ask, Option<u64>) -> bool) -> Result<()> {
         if let Some((ask, offer)) = self.in_flight {
             send(ask, Some(offer));
@@ -285,25 +306,23 @@ impl Watching {
         } else {
             return Ok(());
         };
-        let bytes = std::fs::read(&path)?;
-        let offer = if bytes == b"retry" || bytes == b"ci" {
-            None
-        } else {
-            Some(serde_json::from_slice(&bytes)?)
-        };
+        let offer = asked_offer(&path)?;
         // An older worker answers no ask, so its step's offers stay as they are.
         if offer.is_some() {
             self.publish(None)?;
         }
         if send(ask, offer) {
             self.in_flight = offer.map(|id| (ask, id));
-            std::fs::remove_file(path)?;
+            if offer.is_none() {
+                std::fs::remove_file(path)?;
+            }
         }
         Ok(())
     }
 
     /// Stop accepting asks before checking for one queued just as the step ended.
     pub(crate) fn finish(&mut self) -> Result<Option<crate::protocol::Progress>> {
+        self.kept = None;
         self.publish(None)?;
         let why = if let Some((ask, _)) = self.in_flight {
             let action = match ask {
@@ -386,10 +405,22 @@ impl Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        self.clear();
-        self.clear_ci();
+        if !self.kept.as_ref().is_some_and(|kept| kept()) {
+            self.clear();
+            self.clear_ci();
+        }
         self.clear_reviews();
     }
+}
+
+/// The offer the ask kept at `path` was accepted for: none on a step whose older worker
+/// numbers no offers.
+fn asked_offer(path: &Path) -> Result<Option<u64>> {
+    let bytes = std::fs::read(path)?;
+    if bytes == b"retry" || bytes == b"ci" {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 pub enum Requested {
@@ -709,5 +740,65 @@ mod tests {
             refused.to_string(),
             "Retry does nothing here: CI passed on this head"
         );
+    }
+
+    #[test]
+    fn an_unanswered_ask_goes_again_after_its_agent_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let dir = profile.pull_retries_dir();
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let keep = || {
+            let work = PullWork {
+                peer: "worker".into(),
+                branch: "feature".into(),
+                commit: "a".repeat(40),
+                repo: Some(PullRepo {
+                    host: "github.com".into(),
+                    slug: "acme/app".into(),
+                }),
+                workers: Vec::new(),
+            };
+            Watching::keep(&dir, "run", "ship", 7, &pull, work).unwrap()
+        };
+        let offers = |answered| Progress {
+            pull: Some(pull.clone()),
+            pull_offer: Some(3),
+            retry: true,
+            pull_answer: Some(answered),
+            ..Progress::new(Phase::PullRequest, "waiting for a person")
+        };
+        let sent = |watch: &mut Watching| {
+            let mut sent = None;
+            watch
+                .send(|ask, offer| {
+                    sent = Some((ask, offer));
+                    true
+                })
+                .unwrap();
+            sent
+        };
+
+        let mut watch = keep();
+        watch.observe(&offers(0)).unwrap();
+        request(&profile, "7").unwrap();
+        assert_eq!(sent(&mut watch), Some((Ask::Retry, Some(3))));
+        watch.keep_asks_if(|| true);
+        drop(watch);
+
+        let mut watch = keep();
+        watch.observe(&offers(0)).unwrap();
+        assert!(request(&profile, "7").is_err(), "one ask at a time");
+        assert_eq!(sent(&mut watch), Some((Ask::Retry, Some(3))));
+        watch.observe(&offers(3)).unwrap();
+        assert_eq!(sent(&mut watch), None);
+        request(&profile, "7").unwrap();
+
+        // Its step isn't left running: the ask goes with it.
+        drop(watch);
+        assert_eq!(sent(&mut keep()), None);
     }
 }

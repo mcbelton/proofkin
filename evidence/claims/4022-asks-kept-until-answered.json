@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "pull-request-review-retry-without-threads",
+      "area": "plans",
+      "claim": "When an accepted Retry's review round couldn't confirm the head and its review threads are resolved before the next look, the pull request step says that no review round started, and why.",
+      "tests": [
+        "pull_reviews::an_accepted_review_retry_says_when_its_threads_were_resolved_before_its_round"
+      ]
+    },
+    {
+      "id": "pull-request-retry-held-back-by-a-pause",
+      "area": "plans",
+      "claim": "When the owner pauses a pull request step after it took up an accepted Retry and before its CI fix or conflict update starts, the step says that the pause held it back, and starts it once it is resumed.",
+      "tests": [
+        "pull_reviews::a_retry_says_when_a_pause_held_back_its_ci_fix",
+        "pull_reviews::a_retry_says_when_a_pause_held_back_its_conflict_update"
+      ]
+    },
+    {
+      "id": "pull-request-ask-survives-a-boss-restart",
+      "area": "plans",
+      "claim": "An accepted Retry or Run CI again that a live pull request step hasn't answered survives a restart of the boss: the boss sends it again when it takes the step up again, and takes no other until the step answers.",
+      "tests": [
+        "lib::pulls::retry::an_unanswered_ask_goes_again_after_its_agent_restarts",
+        "pull_reviews::an_accepted_retry_stays_with_its_step_when_the_boss_restarts"
+      ]
+    }
+  ]
+}
