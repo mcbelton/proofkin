@@ -2323,7 +2323,8 @@ answers between drafts: once the session ends, a redraft carries only the plan a
 **Revising a plan with a note** (issue #4030). The model is asked to change only what
 your note asks for and keep the rest word for word: each step, its instructions and
 options (folder, model, effort, attempts, timeout, verify and waits), every claim and
-every `wait:` line. This applies in the editor, in `proofkin plan draft --from FILE
+every `wait:` line. When you also answer the model's questions, it may change what your
+answers need too. This applies in the editor, in `proofkin plan draft --from FILE
 --note …`, when the lead calls `draft_plan` with `plan` and `note`, and when you ask
 for changes to a team plan.
 

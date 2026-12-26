@@ -103,7 +103,7 @@ const HEADER: &str = "// Drafted by ";
 const CONVENTIONS_HEADER: &str = "// Drafted with the plan conventions of ";
 
 /// What the owner is taken to ask for when they give a plan to change with answers to its
-/// questions but no note.
+/// questions: after their note, or alone without one.
 const ANSWERED: &str = "Keep the plan to the owner's answers to your questions, in the section \
     above.";
 
@@ -1707,13 +1707,18 @@ pub(crate) async fn write(
     let provider = model.provider;
     let mut base = prompt(request, available);
     if let Some(change) = &request.change {
-        let note = Some(change.note.trim()).filter(|note| !note.is_empty());
+        // The prompt has the model change only what the note asks, so the answers are part of it.
+        let note = match change.note.trim() {
+            "" => ANSWERED.to_owned(),
+            note if request.answers.is_empty() => note.to_owned(),
+            note => format!("{note}\n\n{ANSWERED}"),
+        };
         base = changes_prompt(
             "plan",
             &base,
             &redacted(&without_header(&change.plan)),
             "The owner",
-            &redacted(note.unwrap_or(ANSWERED)),
+            &redacted(&note),
         );
     }
     // Whether the prompt that asks again after each answer names the plan's gaps: they go back
@@ -4774,6 +4779,32 @@ mod tests {
             .iter()
             .filter(|p| p.code == Some(decisions::DROPPED))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_redraft_with_a_note_and_answers_may_change_what_either_asks() {
+        let note = "Add a review by #qa";
+        let asked = async |answer: &str| {
+            let ask = serde_json::json!({
+                "plan": GOOD,
+                "note": note,
+                "answers": [{
+                    "question": "Should the CSV start with a header row?",
+                    "answer": answer,
+                }],
+            });
+            redrafted(ask, GOOD).await.1
+        };
+        let rule = "Change only what the owner's note asks.";
+        let both = asked("Yes").await;
+        assert!(
+            both.contains(&format!("{note}\n\n{ANSWERED}\n\n{rule}")),
+            "{both}"
+        );
+        // A question left open adds nothing to the note.
+        let open = asked(" ").await;
+        assert!(open.contains(&format!("{note}\n\n{rule}")), "{open}");
+        assert!(!open.contains(ANSWERED), "{open}");
     }
 
     const BEFORE_NOTE: &str = "wait: plan 42\n\
