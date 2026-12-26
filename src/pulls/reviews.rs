@@ -1997,12 +1997,19 @@ impl MaintenanceRounds {
         self.ci_heads.insert(head.to_owned());
     }
 
-    /// The end of a CI fix on `head`: it used one of the rounds, unless every try stopped for
-    /// the machine or GitHub's connection (`stopped`). Such a fix didn't use the head's Retry
-    /// either, so a person can still ask for one (#1680).
+    /// A stopped fix spends neither a round nor the head's Retry. That includes a fix whose
+    /// instructions changed, even when it went on to push the revised work (#4047).
     pub(crate) fn end_ci(&mut self, head: &str, stopped: bool) {
         if stopped {
-            self.ci_asked.remove(head);
+            // An automatic update from main may follow a Retry already spent on this head.
+            // Return only a Retry reserved by the round that stopped.
+            if self
+                .ci_retries
+                .get(head)
+                .is_some_and(|retry| retry.requested)
+            {
+                self.ci_asked.remove(head);
+            }
         } else {
             if let Some(retry) = self.ci_retries.get(head) {
                 self.ci_repeats = self.ci_repeats.max(retry.ci_repeat);
@@ -3073,6 +3080,43 @@ mod tests {
         );
         rounds.ask_ci(&head);
         assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));
+    }
+
+    #[test]
+    fn changed_instructions_leave_the_heads_extra_ci_retry_available() {
+        let mut rounds = used_up_rounds();
+        let head = "b".repeat(40);
+        let before = rounds.budgets();
+        let left = rounds.ci_fixes_left(&head);
+        let retry = rounds.ask_ci(&head);
+        retry.ci_instructions =
+            crate::pulls::maintenance::CiInstructions::Stopped("Changed again".into());
+        retry.done = true;
+        retry.needs_person = true;
+        let stopped = retry.ci_stopped(left);
+        rounds.end_ci(&head, stopped);
+
+        assert_eq!(rounds.budgets(), before);
+        assert!(rounds.can_ask_ci(&head));
+        assert!(!rounds.can_fix_ci(&head));
+    }
+
+    #[test]
+    fn a_comment_stop_on_a_later_update_does_not_refund_an_earlier_retry() {
+        let mut rounds = used_up_rounds();
+        let head = "b".repeat(40);
+        rounds.sync(&ReviewThreads {
+            ci_asked: vec![head.clone()],
+            ..ReviewThreads::default()
+        });
+        let retry = rounds.ci_retries.entry(head.clone()).or_default();
+        retry.ci_instructions =
+            crate::pulls::maintenance::CiInstructions::Stopped("No fix to revise".into());
+        retry.done = true;
+        retry.needs_person = true;
+        let stopped = retry.ci_stopped(0);
+        rounds.end_ci(&head, stopped);
+        assert!(!rounds.can_ask_ci(&head));
     }
 
     /// #3188: a lessons repair round whose comment says its change was refused and not pushed

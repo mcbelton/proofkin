@@ -1193,8 +1193,16 @@ switch (op) {
     assert.ok(query.includes("author { login __typename } editor { login __typename } body createdAt isMinimized url"));
     const oid = head();
     const committedDate = state.committedDate ?? "2026-12-23T00:43:00Z";
-    const conversation = state.beforePush && prior.some((c) => c.op === "CiFixComments")
-      ? state.beforePush : state.conversation;
+    let conversation = state.conversation;
+    if (state.afterChecks) {
+      const runs = readShared(path.join(path.dirname(state.origin), "check-runs.jsonl"), "");
+      for (const line of runs.split("\n").filter(Boolean)) {
+        const { name, readme } = JSON.parse(line);
+        if (name === "fmt" && state.afterChecks[readme]) conversation = state.afterChecks[readme];
+      }
+    } else if (state.beforePush && prior.some((c) => c.op === "CiFixComments")) {
+      conversation = state.beforePush;
+    }
     data({ node: {
       headRefOid: oid, commits: { nodes: [{ commit: { oid, committedDate } }] },
       comments: page((conversation ?? []).map((comment, i) => ({

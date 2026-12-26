@@ -12,8 +12,8 @@ use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, VerifiedPullTask,
-    merge_wait_on, merged_base_note, on_heap, pull_request_progress, pull_request_wait,
-    pull_work_basis, pushed_wait,
+    ci_push_note, merge_wait_on, merged_base_note, on_heap, pull_request_progress,
+    pull_request_wait, pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
@@ -2092,8 +2092,19 @@ impl Inner {
                 }
                 last_wait.clear();
             }
-            // What failed checks wait for, when they wait for a person.
-            let mut ci_needs_person: Option<String> = None;
+            let lessons = ask.lessons.is_some();
+            let fix_wait = |rounds: &MaintenanceRounds, names: &[String], stop: Option<&str>| {
+                if let Some(note) = stop {
+                    let short: String = head.chars().take(7).collect();
+                    let budgets = rounds.budgets();
+                    let why = format!("GitHub checks to pass on `{short}`. {note} ({budgets})");
+                    (why, Waiting::Github)
+                } else {
+                    let why = self.ci_person_wait(rounds, &head, names, share, signed, lessons);
+                    (why, Waiting::Person)
+                }
+            };
+            let mut ci_fix_wait = None;
             // While the head conflicts, resolving that comes first: CI runs again on the result.
             if pushed.is_none()
                 && !ask.ci_off
@@ -2129,6 +2140,16 @@ impl Inner {
                             .into_iter()
                             .filter(|check| !rerun_pending(check))
                             .collect();
+                        // A comment stop isn't a request for help. A later failed job or
+                        // attempt on this head gets its own verdict as usual.
+                        let comment_stop = rounds
+                            .ci_retries
+                            .get(&head)
+                            .filter(|retry| {
+                                crate::pulls::ci::same_attempts(&retry.compared, &queued)
+                            })
+                            .and_then(RetryRound::ci_stop_note)
+                            .map(str::to_owned);
                         let reran = queued
                             .iter()
                             .any(|check| rounds.ci_rerun(&head, &check.name).is_some());
@@ -2229,15 +2250,13 @@ impl Inner {
                                 }
                             }
                         }
-                        let lessons = ask.lessons.is_some();
-                        let fix =
-                            self.ci_person_wait(&rounds, &head, &names, share, signed, lessons);
-                        ci_needs_person = Some(match rerun {
-                            FlakeRerun::No => fix,
+                        ci_fix_wait = Some(match rerun {
+                            FlakeRerun::No => fix_wait(&rounds, &names, comment_stop.as_deref()),
                             FlakeRerun::Person(why) if rounds.ci_names_retry(&head, lessons) => {
-                                format!("{why}; or {fix}")
+                                let (fix, _) = fix_wait(&rounds, &names, None);
+                                (format!("{why}; or {fix}"), Waiting::Person)
                             }
-                            FlakeRerun::Person(why) => why,
+                            FlakeRerun::Person(why) => (why, Waiting::Person),
                             FlakeRerun::Waiting(note) => {
                                 report(&mut last_wait, &note, Waiting::Github);
                                 continue;
@@ -2390,7 +2409,7 @@ impl Inner {
                                 if !still_waits {
                                     last_wait.clear();
                                 }
-                                ci_needs_person = Some(why);
+                                ci_fix_wait = Some((why, Waiting::Person));
                                 None
                             }
                             // CI changed while it waited for its slot (#2086): it ran nothing and
@@ -2404,7 +2423,7 @@ impl Inner {
                         };
                         if let Some(fixing) = fixing {
                             if let Some(commit) = &pushed {
-                                let what = format!("Fix CI: {}", conflicts_named(&fixing));
+                                let what = ci_push_note(&conflicts_named(&fixing), retry);
                                 pushed_round = Some((commit.clone(), what));
                             }
                             if !retry.done {
@@ -2417,20 +2436,20 @@ impl Inner {
                                 continue;
                             }
                             let needs_person = retry.needs_person;
+                            let changed = retry.ci_comments_changed();
                             let stopped = retry.ci_stopped(fixes_left);
-                            retry.compared = queued;
-                            if !retry.main.waiting() {
+                            if !changed || retry.compared.is_empty() {
+                                retry.compared = queued;
+                            }
+                            if changed || !retry.main.waiting() {
                                 rounds.end_ci(&head, stopped);
                             }
                             if needs_person {
-                                ci_needs_person = Some(self.ci_person_wait(
-                                    rounds,
-                                    &head,
-                                    &fixing,
-                                    share,
-                                    signed,
-                                    ask.lessons.is_some(),
-                                ));
+                                let stop = rounds
+                                    .ci_retries
+                                    .get(&head)
+                                    .and_then(RetryRound::ci_stop_note);
+                                ci_fix_wait = Some(fix_wait(rounds, &fixing, stop));
                             }
                             last_wait.clear();
                         }
@@ -2450,16 +2469,15 @@ impl Inner {
                     }
                 }
             }
-            let ci_waits_for_person = ci_needs_person.is_some();
-            let ci_names_retry =
-                ci_waits_for_person && rounds.ci_names_retry(&head, ask.lessons.is_some());
-            can_retry |= review_retry
-                && (ask.lessons.is_some() || (!ci_waits_for_person && rounds.exhausted()));
-            if let Some(why) = ci_needs_person {
-                can_retry |= ci_names_retry || ask.lessons.is_some();
+            let ci_waits = ci_fix_wait.is_some();
+            let ci_waits_for_person = matches!(ci_fix_wait, Some((_, Waiting::Person)));
+            let ci_names_retry = ci_waits_for_person && rounds.ci_names_retry(&head, lessons);
+            can_retry |= review_retry && (lessons || (!ci_waits_for_person && rounds.exhausted()));
+            if ci_waits_for_person {
+                can_retry |= ci_names_retry || lessons;
                 other_retry |= ci_names_retry;
-                waiting.push((why, Waiting::Person));
             }
+            waiting.extend(ci_fix_wait);
             // A person's ask for another round no round above took.
             let retry_asked = retry_requested;
             retry_requested = false;
@@ -2974,7 +2992,7 @@ impl Inner {
                     // What it says of the cancelled check says what it waits for (#1717).
                 } else if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
                     // What it says of CI that didn't start says what it waits for.
-                } else if ci_waits_for_person
+                } else if ci_waits
                     && [
                         crate::pulls::CHECKS_FAILED_WAIT,
                         crate::pulls::CHECKS_TO_PASS_WAIT,
@@ -3083,7 +3101,7 @@ impl Inner {
                 if !reasons.is_empty() {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
-                if rounds.loaded && !ci_waits_for_person {
+                if rounds.loaded && !ci_waits {
                     notes.push(rounds.budgets());
                 }
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
