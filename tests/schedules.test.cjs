@@ -139,7 +139,7 @@ async function live() {
   assert.deepEqual(opened, [["saved72", "daily", "Passed"]]);
 
   // A list read while a change is still being checked can finish first, without the change.
-  // The change's own late reply isn't shown; the list is read again.
+  // The change's own late reply shows until the list is read again.
   const idle = { ...schedule, plan: "note @worker Old" };
   const overtaken = async (change) => {
     let stored = [idle];
