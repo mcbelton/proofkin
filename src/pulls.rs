@@ -472,35 +472,67 @@ impl PullRequestAsk {
     }
 }
 
+/// How a step's note says its peer runs a release that doesn't do what the boss asked of its
+/// pull request. It can come after a takeover's note ([`without_takeover`]).
+pub(crate) const COPILOT_NOT_ASKED: &str = "Copilot wasn't asked to review on your setting";
+pub(crate) const WORK_ITEM_NOT_LINKED: &str =
+    "its pull request won't be linked to its Azure Boards work item";
+
+const FOLLOWS_AGAIN: &str = "following the open pull request again";
+const TOOK_OVER: &str = "took over the pull request from";
+const ASKED_AGAIN: &str = "asked to follow the open pull request again";
+const ASKED_TO_FOLLOW: &str = "asked to follow the pull request from";
+
+/// An ended pull request step's `note` as its card shows it: without why it was asked to
+/// follow an open pull request, such as an earlier try's rejected push, which is history by
+/// then. The step's record and its activity log keep it.
+pub(crate) fn without_takeover(note: &str) -> Option<String> {
+    let starts = [FOLLOWS_AGAIN, TOOK_OVER, ASKED_AGAIN, ASKED_TO_FOLLOW];
+    let start = std::iter::once(0)
+        .chain(note.match_indices("; ").map(|(at, _)| at + 2))
+        .find(|&at| starts.iter().any(|start| note[at..].starts_with(start)));
+    let Some(start) = start else {
+        return Some(note.to_owned());
+    };
+    let before = note[..start].trim_end_matches("; ");
+    // Its reason can have any words, but the notes after it are known.
+    let after = [COPILOT_NOT_ASKED, WORK_ITEM_NOT_LINKED]
+        .iter()
+        .filter_map(|known| note[start..].find(&format!("; {known}: ")))
+        .min()
+        .map_or("", |at| &note[start + at + 2..]);
+    let kept: Vec<&str> = [before, after]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
 impl PullTakeover {
     pub(crate) fn note(&self, peer: &str) -> String {
-        self.describe(
-            peer,
-            "took over the pull request from",
-            "following the open pull request again",
-        )
+        if peer == self.from {
+            // The assignment and activity log keep the earlier try's failure.
+            FOLLOWS_AGAIN.to_owned()
+        } else {
+            self.describe(TOOK_OVER, Some(&self.from))
+        }
     }
 
     pub(crate) fn assignment_note(&self, peer: &str) -> String {
-        self.describe(
-            peer,
-            "asked to follow the pull request from",
-            "asked to follow the open pull request again",
-        )
+        if peer == self.from {
+            self.describe(ASKED_AGAIN, None)
+        } else {
+            self.describe(ASKED_TO_FOLLOW, Some(&self.from))
+        }
     }
 
-    fn describe(&self, peer: &str, moved: &str, same: &str) -> String {
+    fn describe(&self, action: &str, from: Option<&str>) -> String {
         let why = crate::redact::redact(&crate::runs::one_line(&self.why)).0;
         let why = crate::plan::cut_text(&why.replace(['`', '@'], ""), 300);
-        if peer == self.from {
-            format!("{same}: {why}")
-        } else {
-            let from = if crate::profile::name_ok(&self.from) {
-                &self.from
-            } else {
-                "its previous peer"
-            };
-            format!("{moved} {from}: {why}")
+        match from {
+            Some(from) if crate::profile::name_ok(from) => format!("{action} {from}: {why}"),
+            Some(_) => format!("{action} its previous peer: {why}"),
+            None => format!("{action}: {why}"),
         }
     }
 }
@@ -3386,6 +3418,16 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
 
+    /// The IDs of review thread `thread`'s comments, in order, as the host has them now.
+    async fn thread_comments(&self, thread: &str) -> Result<Vec<String>>;
+
+    /// Posts the owner's answer `body` on review thread `thread`, marked as the one that
+    /// resolves it, and leaves it open: the ID of its comment.
+    async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String>;
+
+    /// Resolves review thread `thread`.
+    async fn resolve_thread(&self, thread: &str) -> Result<()>;
+
     /// The review threads of pull request `id` of repository `slug` someone commented on after
     /// a reply of a round resolved them, which the boss reads right before it merges (#3363):
     /// none on a host that doesn't mark those replies.
@@ -3597,6 +3639,18 @@ impl MergeHost for GithubCredentials {
 
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()> {
         reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
+    }
+
+    async fn thread_comments(&self, thread: &str) -> Result<Vec<String>> {
+        reviews::comment_ids(&crate::tracker::GhApi::new(self.clone()), thread).await
+    }
+
+    async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String> {
+        reviews::reply_resolving(&crate::tracker::GhApi::new(self.clone()), thread, body).await
+    }
+
+    async fn resolve_thread(&self, thread: &str) -> Result<()> {
+        reviews::resolve(&crate::tracker::GhApi::new(self.clone()), thread).await
     }
 
     async fn reopened_threads(&self, slug: &str, id: &str) -> Result<Vec<reviews::Reopened>> {

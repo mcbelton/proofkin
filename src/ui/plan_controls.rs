@@ -268,7 +268,7 @@ pub(super) struct HoldPullRequest {
     pr: String,
 }
 
-/// Who asks to grant or merge a pull request step's `.proofkin/` change (#3040, #3975).
+/// Who asks for an owner-only pull request action (#3040, #3975, #3976).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OwnerAsker {
     /// The owner: on this computer ("you"), or signed in with their own GitHub account.
@@ -314,7 +314,7 @@ impl OwnerAsker {
             Self::Owner { by } => return Ok(by),
             Self::Peer(login) => format!("{login} isn't its owner"),
             Self::LinkSession => "a link's session doesn't say who opened it".to_owned(),
-            Self::StandIn => "the stand-in doesn't approve changes to .proofkin/".to_owned(),
+            Self::StandIn => "the stand-in can't make this decision".to_owned(),
         };
         let error = format!(
             "only the plan's owner may {action}, from this computer \
@@ -2977,11 +2977,7 @@ mod tests {
     /// `.proofkin/` change as owner (#3040).
     #[tokio::test]
     async fn owner_merge_refuses_stand_in() {
-        refused_as_owner(
-            OwnerAsker::StandIn,
-            "the stand-in doesn't approve changes to .proofkin/",
-        )
-        .await;
+        refused_as_owner(OwnerAsker::StandIn, "the stand-in can't make this decision").await;
     }
 
     /// `POST /api/pr/approvals` and `proofkin pr approvals` say what a running pull request

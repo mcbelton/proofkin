@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::Opened;
@@ -576,6 +577,144 @@ pub(crate) fn request_reviews_with(
     let _lock = FileLock::acquire(&path)?;
     crate::store::write_atomic(&path, &bytes)?;
     Ok(receipt.pull)
+}
+
+/// A review thread the owner marks handled, with the latest comment they saw on it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeenThread {
+    id: String,
+    comment: String,
+}
+
+pub(crate) struct ReviewWait {
+    pub head: String,
+    pub threads: Arc<[String]>,
+    pub decisions: Arc<tokio::sync::Mutex<crate::plan::RunPauses>>,
+}
+
+const NEWER_COMMENT: &str = "a review thread has a newer comment than the one you saw; read it on \
+                             the pull request, then use Mark handled again from the step's \
+                             updated card";
+
+/// Whether `comments`, a review thread's comment IDs in order, go past the one the owner saw,
+/// `seen`, other than with the boss's own `reply`.
+fn moved_past(comments: &[String], seen: &str, reply: Option<&str>) -> bool {
+    comments.iter().rposition(|id| id == seen).is_none_or(|at| {
+        comments[at + 1..]
+            .iter()
+            .any(|id| Some(id.as_str()) != reply)
+    })
+}
+
+/// Mark handled (#3976) is the boss's reply, not a request to run another round.
+/// The live receipt binds the worker's progress to the delegated folder and branch.
+pub(crate) async fn mark_handled(
+    profile: &Profile,
+    agent: &crate::agent::Agent,
+    pr: &str,
+    requested: Vec<SeenThread>,
+    note: Option<String>,
+    owner: &str,
+) -> Result<usize> {
+    let (live, receipt) = latest(profile, pr)?;
+    ensure!(live && !receipt.merge_only, "no live review step for {pr}");
+    let pull = &receipt.pull;
+    let work = receipt.work.context("no worker for this pull request")?;
+    let repo = work.repo.context("no linked repository for this step")?;
+    ensure!(
+        pull.in_repo(&repo.host, &repo.slug),
+        "the pull request isn't in the folder's linked repository"
+    );
+    let current = || agent.review_wait(receipt.task, pull);
+    let wait = current().context("this step has no review threads waiting for you")?;
+    let pauses = wait
+        .decisions
+        .try_lock()
+        .context("already marking review threads handled for this step")?;
+    ensure!(
+        !requested.is_empty(),
+        "name the review threads to mark handled"
+    );
+    let seen: BTreeMap<_, _> = requested.into_iter().map(|t| (t.id, t.comment)).collect();
+    let threads: Vec<_> = wait
+        .threads
+        .iter()
+        .filter(|id| seen.contains_key(*id))
+        .cloned()
+        .collect();
+    ensure!(
+        threads.len() == seen.len(),
+        "only the review threads listed by this step can be marked handled"
+    );
+    let slug = &repo.slug;
+    let creds = super::merge_host(profile, &repo.host, slug).await?;
+    let revision = || creds.review_pull(slug, pull.number, &work.branch);
+    let initial = revision().await?;
+    ensure!(initial.head == wait.head, "the pull request's head changed");
+    creds.may_resolve(slug).await?;
+    let snapshot = creds.decline_threads(slug, &initial).await?;
+    let open = snapshot.open_comments();
+    for id in &threads {
+        let latest = open.get(id.as_str()).context(
+            "a listed thread is no longer open on this pull request; check the step again",
+        )?;
+        ensure!(*latest == Some(seen[id].as_str()), NEWER_COMMENT);
+    }
+    ensure!(
+        initial.same_revision(&revision().await?),
+        "the pull request changed while checking its threads"
+    );
+    let note = note
+        .map(|note| crate::redact::redact(note.trim()).0)
+        .filter(|note| !note.is_empty());
+    let body = super::reviews::handled_reply(owner, note.as_deref());
+    for (index, thread) in threads.iter().enumerate() {
+        let failed = || format!("couldn't mark thread {thread} handled after {index} completed");
+        // A comment from before the resolving reply never reopens the thread, so look right
+        // before the reply, and again before resolving.
+        let still_seen = async |reply: Option<&str>| -> Result<()> {
+            let comments = creds.thread_comments(thread).await.with_context(failed)?;
+            ensure!(
+                !moved_past(&comments, &seen[thread], reply),
+                "{NEWER_COMMENT}; {index} completed before it"
+            );
+            Ok(())
+        };
+        still_seen(None).await?;
+        let fresh = profile.reload()?;
+        creds.confirm_account(&fresh, slug)?;
+        ensure!(
+            fresh.github_com_user() == profile.github_com_user(),
+            "the plan owner's account changed"
+        );
+        ensure!(
+            current().is_some_and(|now| {
+                Arc::ptr_eq(&now.decisions, &wait.decisions)
+                    && now.head == wait.head
+                    && now.threads.contains(thread)
+            }),
+            "the review wait changed after marking {index} threads handled; check the step again"
+        );
+        if index == 0 {
+            // Save the decision before the host can resolve the last thread and end the run.
+            pauses.record_handled(crate::plan::HandledReviews {
+                step: receipt.step.clone(),
+                pull: pull.url.clone(),
+                head: wait.head.clone(),
+                by: owner.to_owned(),
+                threads: threads.clone(),
+                note: note.clone(),
+            });
+        }
+        let reply = creds
+            .reply_resolving(thread, &body)
+            .await
+            .with_context(failed)?;
+        still_seen(Some(&reply)).await?;
+        creds.resolve_thread(thread).await.with_context(failed)?;
+    }
+    Ok(threads.len())
 }
 
 /// Whether a pull request step of this boss's plans opened or followed the pull request at

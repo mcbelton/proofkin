@@ -987,6 +987,11 @@ struct PullSeen {
     /// Its requester stopped it to hand it on with its round in progress (#1600), as a peer
     /// waiting to upgrade hands its rounds on (#2898): it holds that peer's upgrade off no more.
     handed: bool,
+    /// Only a live plan delegation can record an owner's decision. Serialize concurrent
+    /// Mark handled requests for it, not the worker's normal progress or the whole plan.
+    decisions: Option<Arc<tokio::sync::Mutex<crate::plan::RunPauses>>>,
+    /// The head and threads for which the worker currently offers Mark handled.
+    review_wait: Option<(Box<str>, Arc<[String]>)>,
 }
 
 impl PullSeen {
@@ -996,6 +1001,25 @@ impl PullSeen {
         let before = (self.pull.clone(), self.round.clone());
         if let Some(pull) = &progress.pull {
             self.pull = Some(pull.clone());
+        }
+        if !progress.log_only {
+            self.review_wait = progress.needs.as_ref().and_then(|needs| {
+                use crate::protocol::{PullAction, Waiting};
+                if progress.waiting != Some(Waiting::Person)
+                    || progress.pull.is_none()
+                    || needs.threads.is_empty()
+                    || !needs
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, PullAction::MarkHandled { .. }))
+                {
+                    return None;
+                }
+                Some((
+                    progress.head.clone()?,
+                    needs.threads.iter().map(|t| t.id.clone()).collect(),
+                ))
+            });
         }
         let working = progress.waiting.is_none()
             && !matches!(
@@ -2633,6 +2657,24 @@ impl Agent {
         let _ = self.inner.events.send(Event::MergeHold {
             text: record.text(),
         });
+    }
+
+    pub(crate) fn review_wait(
+        &self,
+        task: u64,
+        pull: &crate::pulls::retry::PullRef,
+    ) -> Option<crate::pulls::retry::ReviewWait> {
+        let pending = self.inner.pending.lock().unwrap();
+        let seen = &pending.get(&task)?.pull;
+        if seen.handed || seen.pull.as_ref() != Some(pull) {
+            return None;
+        }
+        let (head, threads) = seen.review_wait.as_ref()?;
+        Some(crate::pulls::retry::ReviewWait {
+            head: head.to_string(),
+            threads: threads.clone(),
+            decisions: seen.decisions.clone()?,
+        })
     }
 
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the

@@ -79,6 +79,32 @@ const ship = (round, events = round.lines) => step({
   status: "running", title: "Ship it", pull_request: true, progress: { retry: true, waiting: "person" },
   card: { activity: { latest: events, rounds: [fix, round] } },
 });
+const previous = { round: "review", lines: [
+  line(5, "git push failed: rejected", { kind: "push", ok: false }),
+  line(6, "following again: rejected", { kind: "placement" }),
+] };
+const following = ship(previous);
+following.progress = { head: "new", waiting: "github", text: "Waiting for CI" };
+const followingCard = sandbox.taskNode(following);
+assert.doesNotMatch(followingCard.textContent, /rejected/);
+assert.ok(followingCard.querySelector("button[data-activity]"));
+assert.match(sandbox.activityRoundNode(previous, true).textContent, /git push failed: rejected/);
+// The current try's failed push stays on the card until a later push, or a head someone else pushed.
+const failedPush = previous.lines[0];
+for (const [events, hidden] of [
+  [[line(4, "following again", { kind: "placement" }), failedPush], false],
+  [[failedPush, line(6, "pushed 780f682f", { kind: "push" })], true],
+  [[{ ...failedPush, head: "new" }], false],
+  [[{ ...failedPush, head: "old" }], true],
+]) {
+  const current = ship(previous, events);
+  current.progress = following.progress;
+  assert.equal(!/git push failed/.test(sandbox.taskNode(current).textContent), hidden);
+  // Once it ended, the log says which head it followed.
+  const over = { ...current, status: "done", finished_ms: 9, progress: null };
+  over.card.activity.head = "new";
+  assert.equal(!/git push failed/.test(sandbox.taskNode(over).textContent), hidden);
+}
 const mismatch = ship(fix);
 const card = sandbox.taskNode(mismatch);
 assert.equal(card.querySelector(".activity-line").textContent,

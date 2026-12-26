@@ -2956,6 +2956,7 @@ mod tests {
             planned: ["ship".to_owned(), "gone".to_owned()].into(),
             plan: Some(paused.clone()),
             owner_merges: BTreeMap::new(),
+            marked_handled: Vec::new(),
         };
         let resumed = held_resume(runs.path(), holds);
         assert_eq!(resumed.runs, ["ship", "ok"]);
@@ -3030,6 +3031,7 @@ mod tests {
             planned: Default::default(),
             plan: None,
             owner_merges: BTreeMap::new(),
+            marked_handled: Vec::new(),
         };
         let carried = held_resume(runs.path(), holds).carried_holds();
         let why = "step gone's merge hold (the plan has no step gone) couldn't be carried over \

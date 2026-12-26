@@ -119,6 +119,21 @@ const G = vm.runInContext("planGraph", graphPage);
 const task = (id, step, status, more = {}) => ({
   id, plan: 1, step, status, target: "w2:app", prompt: `do ${step}`, provider: "copilot", started_ms: 1, ...more,
 });
+// Following a newer head, the old assignment isn't current, even after review ends.
+const rejection = "following the open pull request again: git push failed: rejected";
+const cause = "1 review thread needs you: its rounds are used up";
+for (const progress of [
+  { head: "new", waiting: "person", needs: { cause, threads: [], actions: [] }, text: rejection },
+  { head: "new", waiting: "github", text: "Waiting for CI" },
+]) {
+  const ship = task(5, "ship", "running", {
+    pull_request: true, card: { placed: rejection }, progress: { phase: "pull_request", ...progress },
+  });
+  const [node] = G.fromTasks([ship]).nodes;
+  assert.equal(node.placed, null);
+  assert.equal(node.activity, progress.needs?.cause ?? progress.text);
+  assert.doesNotMatch(card(ship).textContent, /rejected/);
+}
 const tasks = [
   task(1, "build", "running", { progress: working, card: { peer: "w2", placed: moved } }),
   task(2, "fresh", "running", { after: ["build"], progress: { phase: "queued", text: skipped }, card: { peer: "w2", placed: skipped } }),

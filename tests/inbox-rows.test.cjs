@@ -76,7 +76,7 @@ function compare(before, heldBefore, after, except) {
     "17e092af", "42ad2a17", "310ace1d", "8c170168", "bd9febd4", "8345d36b", "8f752aea", "4c49e484", "b4cebdd7",
   ]);
   assert.equal($("#inbox-list").querySelectorAll("*").length, 176);
-  assert.equal(document.getElementsByTagName("*").length, 1880);
+  assert.equal(document.getElementsByTagName("*").length, 1882);
 
   // Ignored on the agent, read again as the collection's event reads it.
   const selected = () => page("inboxState.selected");

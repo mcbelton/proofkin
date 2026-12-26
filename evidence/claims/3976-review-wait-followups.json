@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "PULL-NEEDS-OTHER-BLOCKERS-3976",
+      "area": "pull-requests",
+      "claim": "While a step waits for a person on review threads, its one-line cause also names a failed check that needs a person, and its actions include Try another round when that starts one more CI fix.",
+      "tests": [
+        "pull_reviews::retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up",
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled"
+      ]
+    },
+    {
+      "id": "PULL-MARK-HANDLED-SEEN-COMMENT-3976",
+      "area": "pull-requests",
+      "claim": "Mark handled names each thread with the latest comment the owner saw on it. The boss refuses an empty list, a thread the step doesn't list and a thread with a newer comment, and then posts and resolves nothing.",
+      "tests": [
+        "pull_reviews::mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them",
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled"
+      ]
+    },
+    {
+      "id": "PULL-NEEDS-HOLDS-3976",
+      "area": "ui",
+      "claim": "Pause step and Hold merge stay on the card of a pull request step that needs a person.",
+      "tests": [
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled"
+      ]
+    },
+    {
+      "id": "PULL-NEEDS-NEWER-ACTION-3976",
+      "area": "protocol",
+      "claim": "A progress message with a pull request action this release doesn't know still parses, and keeps the actions it knows.",
+      "tests": [
+        "lib::protocol::a_newer_workers_pull_action_still_reads"
+      ]
+    },
+    {
+      "id": "PULL-CARD-PUSH-HISTORY-3976",
+      "area": "ui",
+      "claim": "A pull request step's card shows its current try's failed push until a later push or placement. Once the step ended, its note leaves out why it was asked to follow an open pull request, and keeps the rest of the note and its check warnings.",
+      "tests": [
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round",
+        "lib::ui::live::the_pull_request_card_keeps_its_opening_warning_while_waiting_and_after_merge"
+      ]
+    }
+  ]
+}

@@ -135,6 +135,9 @@ pub struct RunHolds {
     /// change. A run that resumes it doesn't take them over: its owner approves again there.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
+    /// Owner decisions only, never instructions to resolve threads again on resume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marked_handled: Vec<HandledReviews>,
 }
 
 impl RunHolds {
@@ -147,6 +150,7 @@ impl RunHolds {
             planned: paused.planned_holds.clone(),
             plan: paused.plan.clone(),
             owner_merges: paused.owner_merges.clone(),
+            marked_handled: paused.marked_handled.clone(),
         }
     }
 
@@ -279,6 +283,20 @@ pub struct Paused {
     /// in `.proofkin/` hashes the same, and drops the approval once it doesn't.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marked_handled: Vec<HandledReviews>,
+}
+
+/// The owner's decision to mark these review threads handled (#3976).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandledReviews {
+    pub step: String,
+    pub pull: String,
+    pub head: String,
+    pub by: String,
+    pub threads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Its owner's approval of the `.proofkin/` change of a pull request step (see
@@ -333,6 +351,7 @@ impl Paused {
             && self.merge_retry_heads.is_empty()
             && self.merged_anyway.is_empty()
             && self.owner_merges.is_empty()
+            && self.marked_handled.is_empty()
             && self.met.is_empty()
             && self.not_overlaps.is_empty()
             && self.released_waits.is_empty()
@@ -563,6 +582,13 @@ impl RunPauses {
     /// Its owner's approval of step `id`'s `.proofkin/` change, if any.
     pub fn owner_merge(&self, id: &str) -> Option<OwnerMergeApproval> {
         self.tx.borrow().owner_merges.get(id).cloned()
+    }
+
+    pub(crate) fn record_handled(&self, decision: HandledReviews) {
+        self.change(|p| {
+            p.marked_handled.push(decision);
+            true
+        });
     }
 
     /// Drops its owner's approval of step `id`'s `.proofkin/` change, which no longer is what
@@ -1600,6 +1626,7 @@ mod tests {
                 planned: ["ship".to_owned()].into(),
                 plan: None,
                 owner_merges: BTreeMap::new(),
+                marked_handled: Vec::new(),
             })
         );
         assert_eq!(RunHolds::audited(&path, "run-2", &BTreeMap::new()), None);

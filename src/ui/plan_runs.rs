@@ -123,6 +123,58 @@ pub(super) async fn address_pull_request_reviews(
     ) })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MarkHandled {
+    pr: Option<String>,
+    threads: Vec<crate::pulls::retry::SeenThread>,
+    note: Option<String>,
+}
+
+fn review_owner(asker: &plan_controls::OwnerAsker, profile: &Profile) -> Result<String, ApiError> {
+    let by = asker.require_owner("mark review threads handled")?;
+    Ok(if by == "you" {
+        profile
+            .github_com_user()
+            .unwrap_or_else(|| profile.name.clone())
+    } else {
+        by.clone()
+    })
+}
+
+/// Like Address review comments, accepts `pr` in the body. It may instead be in
+/// the query so the body names just the threads, each with the latest comment the owner saw
+/// on it, and the optional note.
+pub(super) async fn mark_handled(
+    State(s): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    use axum::extract::FromRequest;
+
+    let local = is_local_request(&s, &req);
+    let caller = req.extensions().get::<sessions::Caller>().cloned();
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let asker = plan_controls::OwnerAsker::identify(&s, local, caller).await?;
+    let owner = review_owner(&asker, &profile)?;
+    let Json(ask) = Json::<MarkHandled>::from_request(req, &s)
+        .await
+        .map_err(|error| bad_request(error.body_text()))?;
+    let pr = ask
+        .pr
+        .as_ref()
+        .xor(query.get("pr"))
+        .ok_or_else(|| bad_request("give one pull request number or HTTPS URL"))?;
+    let count =
+        crate::pulls::retry::mark_handled(&profile, &s.agent, pr, ask.threads, ask.note, &owner)
+            .await
+            .map_err(|error| bad_request(crate::redact::redact(&format!("{error:#}")).0))?;
+    let noun = if count == 1 { "thread" } else { "threads" };
+    Ok(Json(json!({
+        "message": format!("Marked {count} review {noun} handled.")
+    })))
+}
+
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
 /// that reuses the steps that finished there and runs the others, each failed step as the
 /// body asks. Its steps show up as tasks; it answers as `POST /api/plans` does.
@@ -2139,6 +2191,46 @@ mod tests {
     use super::*;
     use crate::agent::AgentConfig;
 
+    #[tokio::test]
+    async fn only_the_plan_owner_can_mark_review_threads_handled() {
+        use plan_controls::{OwnerAsker, owner_asker};
+
+        let boss = super::super::images::tests::boss().await;
+        let shared = boss.server.shared.clone();
+        // A remote link doesn't identify its user. Refuse before looking up the PR.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/pr/mark-handled")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"pr":"7","threads":[]}"#))
+            .unwrap();
+        let (status, Json(body)) = mark_handled(State(shared.clone()), Query(HashMap::new()), req)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body["error"].as_str().unwrap().contains("link"));
+
+        let profile = &shared.info.profile;
+        for asker in [
+            owner_asker(false, Some("peer"), Some("boss")),
+            owner_asker(false, Some("peer"), None),
+            OwnerAsker::LinkSession,
+            OwnerAsker::StandIn,
+        ] {
+            let (status, Json(body)) = review_owner(&asker, profile).unwrap_err();
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only the plan's owner")
+            );
+        }
+        let owner = owner_asker(false, Some("Boss"), Some("boss"));
+        assert_eq!(review_owner(&owner, profile).unwrap(), "Boss");
+        boss.agent.shutdown().await;
+    }
+
     #[test]
     fn review_grants_from_peers_link_sessions_or_the_stand_in_leave_the_pending_ask_alone() {
         use crate::pulls::retry::{PullRef, PullRepo, PullWork, Watching};
@@ -2359,6 +2451,7 @@ mod tests {
             peer_id: Some(worker.to_string()),
             task_id,
             pr_note: None,
+            skipped: Vec::new(),
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             built_on: None,

@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "PR-NEEDS-3976",
+      "area": "pull-requests",
+      "claim": "A pull request step waiting on review threads reports one cause, the threads and applicable actions. It distinguishes a boss redo from an ambiguous reply or shared-account resolution and offers a file grant only for a grantable policy refusal. A previous push refusal stays in activity, not the wait on a newer head.",
+      "tests": [
+        "pull_reviews::used_up_review_rounds_report_the_waiting_threads_and_applicable_actions",
+        "pull_reviews::a_rejected_push_stays_in_activity_not_the_wait_on_a_newer_head",
+        "pull_reviews::a_card_names_the_bosss_redo_of_a_decline_once_the_rounds_are_used_up",
+        "pull_reviews::a_thread_the_steps_own_account_resolved_reopens_saying_why_and_what_closes_it",
+        "pull_reviews::a_challenge_from_another_writer_is_left_for_a_person_not_the_model",
+        "pull_reviews::a_policy_decline_waits_for_a_person_even_when_the_boss_says_redo"
+      ]
+    },
+    {
+      "id": "PR-MARK-HANDLED-3976",
+      "area": "pull-requests",
+      "claim": "Only the plan owner can mark listed review threads handled. Proofkin records the decision, replies with its resolving markers and resolves the selected threads. Neither the worker nor the boss reopens them without a new comment, and the merge still waits for CI.",
+      "tests": [
+        "lib::ui::plan_runs::only_the_plan_owner_can_mark_review_threads_handled",
+        "pull_reviews::mark_handled_answers_only_listed_threads_and_the_step_does_not_reopen_them"
+      ]
+    }
+  ]
+}

@@ -275,7 +275,8 @@ pub(super) fn copilot_version_note(peer: &PeerInfo) -> Option<String> {
     let since = crate::pulls::COPILOT_ASK_SINCE;
     let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
     Some(format!(
-        "Copilot wasn't asked to review on your setting: {} runs v{version} (v{since} asks)",
+        "{}: {} runs v{version} (v{since} asks)",
+        crate::pulls::COPILOT_NOT_ASKED,
         peer.name
     ))
 }
@@ -287,8 +288,8 @@ pub(super) fn work_item_version_note(peer: &PeerInfo) -> Option<String> {
     let since = crate::pulls::WORK_ITEM_SINCE;
     let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
     Some(format!(
-        "its pull request won't be linked to its Azure Boards work item: {} runs v{version} \
-         (v{since} links it)",
+        "{}: {} runs v{version} (v{since} links it)",
+        crate::pulls::WORK_ITEM_NOT_LINKED,
         peer.name
     ))
 }

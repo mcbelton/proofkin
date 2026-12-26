@@ -26,6 +26,7 @@ function needsYouTaskWhy(t) {
     return { rank: 0, why: `Its merge is held${by ? ` by ${by}` : ""}: release the hold to merge it`, since_ms: t.paused.merge.at_ms ?? since };
   }
   if (t.status !== "running") return null;
+  if (p.needs?.cause) return { rank: 1, why: p.needs.cause, since_ms: since };
   if (p.owner_merge && !p.owner_merge.approved) {
     return { rank: 0, why: "Its .proofkin/ change waits for you: Merge as owner…", since_ms: since };
   }
@@ -160,6 +161,7 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
       key: `task:${t.id}`, rank: wait.rank,
       what: t.plan != null && t.step ? `Step ${t.step} of plan ${t.plan}` : `Task ${t.id}`,
       where: `On ${peerTargetText(t.target)}`, why: wait.why, since_ms: wait.since_ms ?? null,
+      ...(t.progress?.needs?.cause ? { oneLine: true } : {}),
       go: { kind: "task", id: t.id },
     });
   }
@@ -237,7 +239,8 @@ function needsYouRow(item) {
     }, item.what),
     el("span", { class: "needs-you-where", text: item.where }),
     Number.isFinite(item.since_ms) ? el("span", { class: "needs-you-since", text: `Since ${stamp(item.since_ms)}` }) : null,
-    el("span", { class: "needs-you-why" }, ...wholeWords(item.why)));
+    item.oneLine ? el("span", { class: "needs-you-why review-cause", title: item.why, text: item.why })
+      : el("span", { class: "needs-you-why" }, ...wholeWords(item.why)));
 }
 
 /** How many items one announcement of the status line names before it counts the rest (#3142). */

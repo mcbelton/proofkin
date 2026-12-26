@@ -414,7 +414,7 @@ impl Review {
     }
 }
 
-fn policy_reason(refusal: &WriteRefusal) -> String {
+pub(crate) fn policy_reason(refusal: &WriteRefusal) -> String {
     let file = crate::worktree::conflicts_named(std::slice::from_ref(&refusal.file));
     let rule = refusal.rule.round_reason();
     crate::redact::redact(&format!(
@@ -423,15 +423,17 @@ fn policy_reason(refusal: &WriteRefusal) -> String {
     .0
 }
 
+pub(crate) fn grantable(refusal: &WriteRefusal) -> bool {
+    refusal.rule == WriteRule::Unnamed
+        && crate::llm::policy::round_grant_path(&refusal.file).as_ref() == Ok(&refusal.file)
+}
+
 pub(crate) fn policy_wait(refusal: &WriteRefusal, address: bool, can_grant: bool) -> String {
     let mut note = policy_reason(refusal);
     if !address {
         return format!("{note} Fix it by hand.");
     }
-    if can_grant
-        && refusal.rule == WriteRule::Unnamed
-        && crate::llm::policy::round_grant_path(&refusal.file).as_ref() == Ok(&refusal.file)
-    {
+    if can_grant && grantable(refusal) {
         let file = crate::worktree::conflicts_named(std::slice::from_ref(&refusal.file));
         let allow = serde_json::json!([refusal.file])
             .to_string()

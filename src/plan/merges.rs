@@ -28,7 +28,9 @@ use crate::github::{
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
-use crate::protocol::{Ci, DeclinedReview, OwnerMerge, Phase, Progress, ReadyPullRequest, Waiting};
+use crate::protocol::{
+    Ci, DeclinedReview, OwnerMerge, Phase, Progress, PullNeeds, ReadyPullRequest, Waiting,
+};
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
@@ -103,7 +105,9 @@ struct Pull {
     sent: SentStep,
     stopped: RunCancellation,
     checking: bool,
-    review_note: Option<(PullRef, String)>,
+    review_note: Option<(PullRef, Option<Box<str>>, String)>,
+    /// The notes its card's [`Progress::warnings`] last got from here, which newer ones replace.
+    warned: Vec<String>,
     /// While its ready pull request is in its repository's merge queue.
     queued: Option<Queued>,
     /// The note of a merge the boss left to its owner that its card shows, and what the
@@ -634,7 +638,7 @@ pub(super) struct Attempt {
 
 enum AttemptKind {
     Merge(String),
-    Review(PullRef),
+    Review(PullRef, Option<Box<str>>),
     /// The head's CI passed, but it doesn't contain its base branch's current commit.
     Behind {
         head: String,
@@ -800,6 +804,7 @@ impl Merges {
                     stopped: RunCancellation::default(),
                     checking: false,
                     review_note: None,
+                    warned: Vec::new(),
                     queued: None,
                     left_shown: None,
                     conflicted: None,
@@ -1018,6 +1023,9 @@ impl Merges {
         if ready(progress).is_none() {
             pull.threads = None;
         }
+        if progress.declined_reviews.is_empty() {
+            pull.review_note = None;
+        }
         if pull.queued.is_none() {
             return;
         }
@@ -1192,6 +1200,7 @@ impl Merges {
                 // Its model and its replies on the pull request hold this agent busy (#1800): a
                 // restart would leave the declines it reserved to its owner.
                 let section = agent.try_run_section();
+                let head = progress.head.clone();
                 self.jobs.spawn(async move {
                     let note = try_review(
                         &agent,
@@ -1213,7 +1222,7 @@ impl Merges {
                     Attempt {
                         step,
                         task: sent.task_id,
-                        kind: AttemptKind::Review(batch.pull),
+                        kind: AttemptKind::Review(batch.pull, head),
                         note,
                         section,
                     }
@@ -1722,6 +1731,7 @@ impl Merges {
         {
             progress.text = progress.text.replacen(&format!("; {note}"), "", 1);
             progress.waiting = waiting;
+            progress.needs = None;
             progress.merge_left = false;
         }
         // A merge left to its owner waits for a person from then on, who may ask the boss to
@@ -1732,11 +1742,11 @@ impl Merges {
             pull.left_shown = Some((note.clone(), progress.waiting));
             progress.merge_left = true;
             progress.waiting = Some(Waiting::Person);
+            progress.needs = Some(PullNeeds::person(note));
         }
-        let review_note = pull
-            .review_note
-            .as_ref()
-            .and_then(|(pr, note)| (progress.pull.as_ref() == Some(pr)).then_some(note));
+        let review_note = pull.review_note.as_ref().and_then(|(pr, head, note)| {
+            (progress.pull.as_ref() == Some(pr) && progress.head == *head).then_some(note)
+        });
         // The boss re-ran the job of the ready head's stuck check (#1623).
         let rerun_note = pull
             .rerun_note
@@ -1761,22 +1771,28 @@ impl Merges {
             .as_ref()
             .filter(|held| ready(progress).is_some_and(|ready| ready.head == held.head))
             .map(|held| held.hold.note());
-        for note in [
+        let warnings: Vec<String> = [
             review_note,
             rerun_note,
             labeled_note,
             unread_note,
             threads_note,
-            merge_note.as_ref(),
         ]
         .into_iter()
         .flatten()
-        {
-            if !note.is_empty() && !progress.text.contains(note.as_str()) {
+        .filter(|note| !note.is_empty())
+        .cloned()
+        .collect();
+        // `needs` gives a merge left to its owner as its cause.
+        for note in warnings.iter().chain(merge_note.as_ref()) {
+            if !progress.text.contains(note.as_str()) {
                 progress.text.push_str("; ");
                 progress.text.push_str(note);
             }
         }
+        progress.warnings.retain(|said| !pull.warned.contains(said));
+        progress.warnings.extend_from_slice(&warnings);
+        pull.warned = warnings;
     }
 
     pub(super) fn complete(
@@ -1834,10 +1850,10 @@ impl Merges {
                 }
                 applies
             }
-            AttemptKind::Review(pr) => {
+            AttemptKind::Review(pr, head) => {
                 let applies = !note.is_empty();
                 if applies {
-                    pull.review_note = Some((pr, note));
+                    pull.review_note = Some((pr, head, note));
                 }
                 applies
             }
@@ -2108,6 +2124,7 @@ impl Merges {
             let shown = format!("; {note}");
             let was = progress.text.contains(&shown);
             progress.text = progress.text.replacen(&shown, "", 1);
+            progress.warnings.retain(|said| *said != note);
             was
         });
         if !applies && !unread_gone {
@@ -3650,6 +3667,7 @@ impl MergeFor<'_> {
             }
         };
         let (mut named, mut failed) = (Vec::new(), Vec::new());
+        let mut redos = Vec::new();
         for thread in found {
             let key = format!("{}:{}", thread.id, thread.latest);
             if thread.resolved {
@@ -3658,16 +3676,32 @@ impl MergeFor<'_> {
                 }
                 if let Err(error) = self.creds.unresolve_thread(&thread.id).await {
                     let why = crate::redact::redact(&format!("{error:#}")).0;
-                    failed.push(format!(
+                    let failure = format!(
                         "{} ({})",
                         thread.named(),
                         super::cut_text(&crate::runs::one_line(&why), 200)
-                    ));
+                    );
+                    if thread.boss_redo {
+                        hold.reopen_failed = true;
+                        redos.push(format!(
+                            "the boss asked for {failure} to be redone but couldn't reopen it; \
+                             it tries again on its next pass"
+                        ));
+                    } else {
+                        failed.push(failure);
+                    }
                     continue;
                 }
                 OPENED_AGAIN.lock().unwrap().insert(key);
             }
-            named.push(thread.named());
+            if thread.boss_redo {
+                redos.push(format!(
+                    "the boss asked for {} to be redone",
+                    thread.named()
+                ));
+            } else {
+                named.push(thread.named());
+            }
             hold.opened.insert(thread.id);
         }
         let mut note = match named.as_slice() {
@@ -3690,6 +3724,12 @@ impl MergeFor<'_> {
                  boss couldn't open it again; it tries again on its next pass",
                 failed.join(", ")
             ));
+        }
+        for redo in redos {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&redo);
         }
         if note.is_empty() {
             return None;
@@ -4399,6 +4439,7 @@ pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting)
     Progress {
         pull: Some(pr.clone()),
         waiting: Some(waiting),
+        needs: (waiting == Waiting::Person).then(|| PullNeeds::person(text)),
         ..Progress::new(
             Phase::PullRequest,
             format!("pull request #{}: {text} ({})", pr.number, pr.url),
@@ -5658,6 +5699,7 @@ mod tests {
                 peer_id: None,
                 task_id: 1,
                 pr_note: None,
+                skipped: Vec::new(),
                 merge_attempts: BTreeMap::new(),
                 reviewed_declines: BTreeMap::new(),
                 built_on: None,
@@ -5668,6 +5710,7 @@ mod tests {
                 stopped: RunCancellation::default(),
                 checking: false,
                 review_note: None,
+                warned: Vec::new(),
                 queued: Some(Queued::default()),
                 left_shown: None,
                 conflicted: None,
@@ -6131,6 +6174,18 @@ mod tests {
         }
 
         async fn answer_decline(&self, _answer: &reviews::DeclineAnswer) -> Result<()> {
+            bail!("not asked of a batch")
+        }
+
+        async fn thread_comments(&self, _thread: &str) -> Result<Vec<String>> {
+            bail!("not asked of a batch")
+        }
+
+        async fn reply_resolving(&self, _thread: &str, _body: &str) -> Result<String> {
+            bail!("not asked of a batch")
+        }
+
+        async fn resolve_thread(&self, _thread: &str) -> Result<()> {
             bail!("not asked of a batch")
         }
 

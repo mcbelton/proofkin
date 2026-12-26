@@ -28,8 +28,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card, pause_wait,
-    queued_folder, still_branch_here, waits_for_member,
+    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card,
+    pause_wait, queued_folder, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -1346,6 +1346,9 @@ pub(crate) async fn run_plan_reporting(
     let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
+    // What a pull request step's peer runs too old a release to do, kept apart from why the
+    // step was sent there: it still holds once the peer follows the pull request.
+    let mut skips: Box<HashMap<String, Vec<String>>> = Box::default();
     // What the work each step this run sent started from was made on (#2309), until its state
     // keeps it once it is done (#2480): a fan-in merges only work made on the versions there.
     // A restarted or resumed run's steps keep what they had (see [`fan_in::kept`]).
@@ -1688,6 +1691,7 @@ pub(crate) async fn run_plan_reporting(
                         peer_id: None,
                         task_id: agent.new_task_id(),
                         pr_note: None,
+                        skipped: Vec::new(),
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
                         built_on: None,
@@ -1766,6 +1770,7 @@ pub(crate) async fn run_plan_reporting(
                     merges.watch(ctx, step, &sent);
                     let maker = checked_work_maker(plan, step, &states);
                     let pr_note = sent.pr_note.take();
+                    skips.insert(step.id.clone(), std::mem::take(&mut sent.skipped));
                     let (mut approval_steps, mut review) = (None, None);
                     if let SentWork::Approval {
                         text,
@@ -1936,6 +1941,8 @@ pub(crate) async fn run_plan_reporting(
                 let mut again: Option<String> = None;
                 // Where it runs, when that needs saying (see [`Choice`]).
                 let mut note: Option<String> = None;
+                // What its peer's release can't do of what it asks (see `skips`).
+                let mut skipped: Vec<String> = Vec::new();
                 // Why it went to the squad member it did, when that needs saying.
                 let mut reason: Option<String> = None;
                 // Its timeout's clock (#1629): work the boss does itself counts from its start;
@@ -2073,6 +2080,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer_id: approver.map(|id| id.to_string()),
                                         task_id,
                                         pr_note: None,
+                                        skipped: Vec::new(),
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
@@ -2193,6 +2201,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer_id: None,
                                         task_id: agent.new_task_id(),
                                         pr_note: None,
+                                        skipped: Vec::new(),
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
@@ -3049,12 +3058,7 @@ pub(crate) async fn run_plan_reporting(
                                         &agent.id(),
                                         &fresh_recipients(agent, ctx),
                                     );
-                                    if let Some(old) = labels_warning(&ask.labels, &[&*peer]) {
-                                        note = Some(match note.take() {
-                                            Some(note) => format!("{note}; {old}"),
-                                            None => old,
-                                        });
-                                    }
+                                    skipped.extend(labels_warning(&ask.labels, &[&*peer]));
                                     task.prompt = format!(
                                         "Open a pull request from {}: {}",
                                         ask.branch, ask.title
@@ -3093,35 +3097,26 @@ pub(crate) async fn run_plan_reporting(
                                             .reload()
                                             .is_ok_and(|profile| profile.config.copilot_review)
                                     });
-                                if let Some(old) =
-                                    copilot_version_note(&peer).filter(|_| ask.copilot_review)
-                                {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
-                                }
+                                skipped.extend(
+                                    copilot_version_note(&peer).filter(|_| ask.copilot_review),
+                                );
                                 // A run tracked in Azure Boards: its pull request links the
                                 // step's Task, else the run's work item (#1891); an older peer
                                 // ignores it, and the card says so.
                                 ask.work_item = ctx.issues.work_item(&step.id);
-                                if let Some(old) = work_item_version_note(&peer)
-                                    .filter(|_| ask.work_item.is_some())
-                                {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
-                                }
+                                skipped.extend(
+                                    work_item_version_note(&peer)
+                                        .filter(|_| ask.work_item.is_some()),
+                                );
                                 // A plan that supersedes pull requests: its own names them
                                 // (#2529); an older peer doesn't, and the card says so.
-                                if let Some(old) = supersedes_version_note(&peer).filter(|_| {
+                                skipped.extend(supersedes_version_note(&peer).filter(|_| {
                                     ask.takeover.is_none() && !ask.supersedes.is_empty()
-                                }) {
-                                    note = Some(match note.take() {
-                                        Some(note) => format!("{note}; {old}"),
-                                        None => old,
-                                    });
+                                }));
+                                if !skipped.is_empty() {
+                                    let said: Vec<String> =
+                                        note.take().into_iter().chain(skipped.clone()).collect();
+                                    note = Some(said.join("; "));
                                 }
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
@@ -3225,6 +3220,7 @@ pub(crate) async fn run_plan_reporting(
                             peer_id: Some(peer.id.to_string()),
                             task_id: delegation.task_id(),
                             pr_note: note.clone().filter(|_| step.pr),
+                            skipped: skipped.clone(),
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
                             built_on: built_on.get(&step.id).cloned(),
@@ -3318,10 +3314,19 @@ pub(crate) async fn run_plan_reporting(
                 .flatten()
                 .collect();
                 let text = (!parts.is_empty()).then(|| parts.join("; "));
+                if step.pr
+                    && let Some(placement) = &text
+                {
+                    use crate::step_activity::{EventKind, RoundLog};
+                    let mut log = RoundLog::new(Some("placement".into()), None);
+                    log.push(EventKind::Placement, None, placement);
+                    ctx.ledger.activity().saw(&step.id, Some(&peer_name), log);
+                }
                 match note {
                     Some(note) => notes.insert(step.id.clone(), note),
                     None => notes.remove(&step.id),
                 };
+                skips.insert(step.id.clone(), skipped);
                 // A squad step sent to a member waits there until its model starts (#1286):
                 // its card doesn't say it runs before.
                 let squad = matches!(step.target, Target::Squad(_));
@@ -4618,6 +4623,8 @@ pub(crate) async fn run_plan_reporting(
                             keep_handover(&ctx.moves, &mut handovers, &id, handover);
                         }
                     }
+                    // Only this boss says these, anew with each report.
+                    progress.warnings.clear();
                     if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
                     {
@@ -4628,7 +4635,18 @@ pub(crate) async fn run_plan_reporting(
                                 *note = still_branch_here(Some(note), adopted);
                             }
                         }
-                        add_note(&mut progress.text, note);
+                        // Once it follows the pull request, the reason it was sent here is
+                        // history. Where its branch lives (#3938) and what its peer skipped are
+                        // still relevant.
+                        if progress.head.is_none() && progress.waiting.is_none() {
+                            add_note(&mut progress.text, note);
+                        }
+                        let here = note.starts_with(BRANCH_HERE).then_some(BRANCH_HERE);
+                        let skipped = skips.get(&id).into_iter().flatten();
+                        for said in here.into_iter().chain(skipped.map(String::as_str)) {
+                            add_note(&mut progress.text, said);
+                            progress.warnings.push(said.to_owned());
+                        }
                     }
                     merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);

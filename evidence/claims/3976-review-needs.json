@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-REVIEW-NEEDS-3976",
+      "area": "ui",
+      "claim": "For a pull request step with structured review needs, the strip links its one-line cause to the step. The card shows linked threads, their reasons and the listed actions instead of an older rejected push. Address review comments and a one-file grant use the same review request. Mark handled sends the selected thread IDs and note, keeps refused input, and the step leaves Needs you when live progress reports the wait is over.",
+      "tests": [
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled"
+      ]
+    }
+  ]
+}

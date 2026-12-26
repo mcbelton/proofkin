@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PULL-CARD-OLD-RELEASE-RESTART-3976",
+      "area": "pull-requests",
+      "claim": "After the boss restarts and takes up a pull request step again, its card still says what the worker's older release skipped, such as asking Copilot to review, once the worker follows the pull request.",
+      "tests": [
+        "pull_reviews::a_restarted_boss_still_says_its_older_worker_did_not_ask_copilot"
+      ]
+    },
+    {
+      "id": "PULL-NEEDS-WARNINGS-3976",
+      "area": "pull-requests",
+      "claim": "While a step's card shows what the step needs a person for, it also shows the boss's current warnings, such as a failed judgment of a decline or what the worker's older release skipped, without the progress text's earlier failures.",
+      "tests": [
+        "pull_reviews::invalid_decline_verdicts_leave_all_threads_open_for_a_person",
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled"
+      ]
+    }
+  ]
+}

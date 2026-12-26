@@ -2215,6 +2215,32 @@
   </template>
   </dialog>
 
+  <dialog id="mark-handled-dialog" aria-labelledby="mark-handled-h" aria-describedby="mark-handled-impact">
+  <template>
+    <form method="dialog" id="mark-handled-form">
+      <h2 id="mark-handled-h">Mark review threads handled?</h2>
+      <p id="mark-handled-impact">Proofkin posts a reply in your name and resolves each selected thread. CI and merge rules still apply.</p>
+      <label class="field">
+        <span>Review threads</span>
+        <select id="mark-handled-threads" aria-describedby="mark-handled-hint"></select>
+        <span class="muted small" id="mark-handled-hint">Choose all listed threads or one you handled.</span>
+      </label>
+      <label class="field">
+        <span>Note <span class="muted">(optional)</span></span>
+        <textarea id="mark-handled-note" rows="3" aria-describedby="mark-handled-note-hint"></textarea>
+        <span class="muted small" id="mark-handled-note-hint">Your note appears in each reply on the pull request.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="mark-handled-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="mark-handled-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="mark-handled-submit">Mark handled</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
   <dialog id="owner-merge-dialog" role="alertdialog" aria-labelledby="owner-merge-h" aria-describedby="owner-merge-body owner-merge-files owner-merge-then">
   <template>
     <div class="dialog-body">
