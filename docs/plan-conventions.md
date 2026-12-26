@@ -63,7 +63,11 @@ whole file on an unknown key.
 
 For a bad `squad:`, `steps:`, `fan_in_timeout:`, `flaky:` or `models:` value, the agent
 leaves out just that key. The plan check and the drafter each report the reason once, even
-if several steps or repositories give the same warning.
+if several steps or repositories give the same warning. The report of a pull request's CI-fix
+or review round says why `models:` was left out.
+
+Settings › Shared folders and Get started's **Set up more** also say which keys of a linked
+repository's file are left out, and why.
 
 A bad `checks:`, `verify:`, `force:` or `pr_labels:` value still leaves out the whole file:
 these decide where checks run, which must run and which workflows a label starts. So does a

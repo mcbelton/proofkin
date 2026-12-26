@@ -134,27 +134,30 @@ pub(crate) struct RoundPick {
     pub(crate) pick: Pick,
     /// The plan conventions give the round's kind of work a model or effort (`models:`).
     conventions: bool,
-    /// Why the plan conventions couldn't be read, when they couldn't: the policy picked alone.
-    unread: Option<String>,
+    /// Why the plan conventions, or their `models:` alone, are left out, when they are: the
+    /// policy picked alone.
+    left_out: Option<String>,
 }
 
 impl RoundPick {
     /// The pick of a round about `about` among what `member` offers `provider`'s tasks, with
     /// the `models:` of the plan conventions of the repository checked out at `root`.
-    /// Conventions that can't be read count as none, and its report says why.
+    /// Conventions that can't be read, or whose `models:` is left out, count as none, and its
+    /// report says why.
     pub(crate) fn read(about: About, root: &Path, provider: Provider, member: Member<'_>) -> Self {
-        match Conventions::read(root) {
+        let (models, left_out) = match Conventions::read(root) {
             Ok(conventions) => {
-                let models = conventions.map(|c| c.models).unwrap_or_default();
-                Self::new(about, &models, provider, member)
+                let mut conventions = conventions.unwrap_or_default();
+                (conventions.models, conventions.skipped.remove("models"))
             }
-            Err(error) => {
-                let why = crate::redact::redact(&format!("{error:#}")).0;
-                Self {
-                    unread: Some(crate::runs::one_line(&why)),
-                    ..Self::new(about, &BTreeMap::new(), provider, member)
-                }
-            }
+            Err(error) => (
+                BTreeMap::new(),
+                Some(format!("the plan conventions can't be read: {error:#}")),
+            ),
+        };
+        Self {
+            left_out: left_out.map(|why| crate::runs::one_line(&crate::redact::redact(&why).0)),
+            ..Self::new(about, &models, provider, member)
         }
     }
 
@@ -170,7 +173,7 @@ impl RoundPick {
             about,
             pick: pick(about, models, provider, member),
             conventions: models.contains_key(&about.work),
-            unread: None,
+            left_out: None,
         }
     }
 
@@ -200,11 +203,7 @@ impl RoundPick {
                 note.clone()
             }
         });
-        let unread = self
-            .unread
-            .iter()
-            .map(|why| format!("the plan conventions can't be read: {why}"));
-        let notes: Vec<String> = notes.chain(unread).collect();
+        let notes: Vec<String> = notes.chain(self.left_out.clone()).collect();
         if !notes.is_empty() {
             text += &format!("; {}", notes.join("; "));
         }
@@ -270,7 +269,8 @@ mod tests {
     /// alone keeps the policy's model); a model the peer doesn't offer gives way to the
     /// policy's pick, and the report says so. Only the peer owner's allowed efforts count, and
     /// a peer that lists no model to pick from runs its default model at the picked effort.
-    /// Plan conventions that can't be read count as none, and the report says why.
+    /// Plan conventions that can't be read count as none, as does a `models:` that is left out,
+    /// and the report says why.
     #[test]
     fn a_ci_fix_picks_a_light_model_when_only_the_claims_failed_and_a_strong_one_for_a_build() {
         let claims = About::ci_fix(true);
@@ -373,6 +373,29 @@ mod tests {
         let round = RoundPick::read(build, dir.path(), Provider::Copilot, member);
         assert_eq!(round.pick.model.as_deref(), Some("claude-sonnet-5.5"));
         assert_eq!(round.words(), picked(build, owners).2);
+
+        // A `models:` that is left out, a YAML map's too, leaves the pick to the policy, and the
+        // report says why.
+        for (models, why) in [
+            (
+                "models: tests o9",
+                "models: \"tests\" isn't a kind of work (mechanical, docs, code, design)",
+            ),
+            (
+                "models:\n  code: claude-sonnet-5.5 high",
+                "e.g. `models: code claude-sonnet-5.5 high`",
+            ),
+        ] {
+            std::fs::write(&file, format!("---\n{models}\n---\n")).unwrap();
+            let round = RoundPick::read(build, dir.path(), Provider::Copilot, member);
+            assert_eq!(round.pick.model.as_deref(), Some("claude-opus-5.5"));
+            let words = round.words();
+            let left_out = ", high reasoning, picked for a fix of failed checks (code work); plan \
+                            conventions: models: ";
+            assert!(words.starts_with(left_out), "{words}");
+            assert!(words.contains(why), "{words}");
+            assert!(words.ends_with(": it is left out"), "{words}");
+        }
 
         // Plan conventions that can't be read count as none, and the report says why.
         std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();

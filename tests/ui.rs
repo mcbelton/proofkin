@@ -46317,7 +46317,8 @@ async fn the_fit_report_of_a_linked_repository_is_served_and_printed_without_cha
 }
 
 /// Get started's Set up more reads whether a linked folder's repository keeps plan
-/// conventions from the agent's state: none, kept, or a file the drafter leaves out, with why.
+/// conventions from the agent's state: none, kept, with why each key left out is, or a file the
+/// drafter leaves out, with why.
 /// A shared folder that isn't a linked repository says nothing of them.
 #[tokio::test]
 async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions() {
@@ -46384,19 +46385,33 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(
         &file,
-        "---\nverify: test, lint\ncolour: blue\n---\n- One area a step.\n",
+        "---\nverify: test, lint\ncolour: blue\nsquad: a b\n---\n- One area a step.\n",
     )
     .unwrap();
-    assert_eq!(
-        folder(&page, "app").await["plan_conventions"],
-        json!({ "kept": true })
-    );
+    let kept = folder(&page, "app").await["plan_conventions"].clone();
+    assert_eq!(kept["kept"], true, "{kept}");
+    let skipped = kept["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{kept}");
+    for (note, why) in skipped.iter().zip([
+        "`colour:` isn't known to this agent",
+        "squad: \"a b\" isn't a squad's name",
+    ]) {
+        let note = note.as_str().unwrap();
+        assert!(note.starts_with(why), "{note}");
+        assert!(note.ends_with(": it is left out"), "{note}");
+    }
     // The conventions it keeps give the folder's defaults (#2551).
     assert_eq!(
         folder(&page, "app").await["conventions"],
         json!({ "squad": null, "verify": ["test", "lint"], "checks": null })
     );
     assert!(folder(&page, "notes").await.get("conventions").is_none());
+
+    std::fs::write(&file, "---\nverify: test, lint\n---\n").unwrap();
+    assert_eq!(
+        folder(&page, "app").await["plan_conventions"],
+        json!({ "kept": true })
+    );
 
     std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();
     let left_out = folder(&page, "app").await["plan_conventions"].clone();
