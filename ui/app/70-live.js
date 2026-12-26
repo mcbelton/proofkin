@@ -1166,6 +1166,7 @@ function init() {
       if (opener && focusLost()) opener.focus();
     });
   });
+  $("#skills-box").addEventListener("toggle", skillsToggled);
   $("#kb-import-btn").addEventListener("click", openKbImport);
   onDialogReady("#kb-import-dialog", () => {
     renderKbImportSources();

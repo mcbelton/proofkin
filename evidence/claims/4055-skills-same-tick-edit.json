@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-SKILLS-SAME-TICK-4055",
+      "area": "ui",
+      "claim": "GET /api/skills shows a skill edit that keeps both the file's size and its modification time, as one within a single tick of a coarse filesystem clock does, on the first read at least two seconds after the listing was scanned. That read scans once, and later reads reuse the listing.",
+      "tests": [
+        "lib::ui::page_load::a_same_size_edit_within_one_clock_tick_shows_after_the_margin"
+      ]
+    }
+  ]
+}
