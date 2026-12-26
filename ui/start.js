@@ -24,7 +24,7 @@ const START_REPO_BUTTONS = { github: "Link repository", folder: "Share folder", 
 const startPage = {
   data: null, key: "", open: false, timer: null, soon: null, reading: false, again: false,
   allowlist: null, win: null, quiet: false,
-  kind: "github", searchSeq: 0, searchTimer: null, firstLoaded: false, firstTimer: null,
+  kind: "github", searchSeq: 0, searchTimer: null, linkSeq: 0, firstLoaded: false, firstTimer: null,
   firstWaiting: false,
 };
 
@@ -539,6 +539,7 @@ async function startLink(button, error) {
   const checks = $("#start-checks").value.split("\n");
   if (buttonBusy(button)) return;
   clearRepoLinkError(error);
+  const seq = ++startPage.linkSeq;
   const restore = markBusy(button, folder ? "Sharing…" : "Cloning…");
   try {
     const res = folder
@@ -557,7 +558,10 @@ async function startLink(button, error) {
   } catch (err) {
     restore();
     if (folder) error.textContent = err.message;
-    else if (startPage.kind === "github" && $("#start-repo")?.value.trim() === repo) showRepoLinkError(error, err, button);
+    else if (seq === startPage.linkSeq && startPage.kind === "github" && $("#start-repo")?.value.trim() === repo) {
+      // A live update may have drawn the step again meanwhile: use the nodes shown now.
+      showRepoLinkError($("#start-repo-error"), err, $("#start-link"));
+    }
   }
 }
 

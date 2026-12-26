@@ -124,15 +124,18 @@ impl WorkAccounts {
     /// connected with a token, which names no account, is one once an account on its host is
     /// marked as work, as its token may be that account's. None for a personal repository.
     pub fn reason(&self, host: &str, slug: &str) -> Option<WorkReason> {
-        self.reason_with_account(host, self.connected_account(host, slug))
+        let connected = self.connected.iter().find(|c| {
+            c.repo.host.eq_ignore_ascii_case(host) && c.repo.slug.eq_ignore_ascii_case(slug)
+        });
+        self.reason_with_account(host, connected.map(|c| &c.account))
     }
 
-    pub(crate) fn connected_account(&self, host: &str, slug: &str) -> Option<&RepoAccount> {
+    /// The account Connect keeps for `repo`, matched exactly as [`RepoAccounts::get`] does;
+    /// [`Self::reason`] ignores case.
+    pub(crate) fn kept_account(&self, repo: &RepoRef) -> Option<&RepoAccount> {
         self.connected
             .iter()
-            .find(|c| {
-                c.repo.host.eq_ignore_ascii_case(host) && c.repo.slug.eq_ignore_ascii_case(slug)
-            })
+            .find(|c| &c.repo == repo)
             .map(|c| &c.account)
     }
 

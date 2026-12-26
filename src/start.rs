@@ -405,7 +405,7 @@ pub(crate) async fn check_link_host(
         return Ok(());
     }
     let url = format!("https://{host}/{slug}");
-    let host = crate::repo_connect::recognize(&url)?.host;
+    let repo = crate::repo_connect::recognize(&url)?;
     let listed;
     let accounts = match accounts {
         Some(accounts) => accounts,
@@ -415,7 +415,8 @@ pub(crate) async fn check_link_host(
         }
     };
     let work_accounts = crate::work_guard::WorkAccounts::or_strict(profile);
-    let kept = work_accounts.connected_account(&host, &slug);
+    let kept = work_accounts.kept_account(&repo);
+    let host = repo.host;
     let saved = match kept {
         Some(RepoAccount::GhAuth { user }) => Some(user.as_str()),
         _ => None,

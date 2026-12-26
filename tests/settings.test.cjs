@@ -1513,7 +1513,11 @@ async function linkCases() {
     work: true, work_note: "This work repository goes only to company-managed members. For its runs, choose its own tracker on corp.ghe.com (own) or disable tracking (off).",
   };
   let connect = corp;
+  let whilePending = null;
   answer("POST /api/repos", () => {
+    const meanwhile = whilePending;
+    whilePending = null;
+    meanwhile?.();
     throw Object.assign(new Error("Link refused"), { status: 400, body: { error: "Link refused", connect } });
   });
   answer("POST /api/repo-connect/accounts", { choices: [
@@ -1569,6 +1573,22 @@ async function linkCases() {
   await fire($("#repo-connect-cancel"), "click");
   assert.ok(!$("#repo-connect-dialog").open);
   assert.equal(document.activeElement, $("#start-repository-h"));
+
+  // Drawn again while a link is pending, the step shown gets the refusal, and one Connect
+  // button though the new Link button was pressed too.
+  const replaced = $("#start-repo-error");
+  let again;
+  whilePending = () => {
+    startPage.key = "";
+    sandbox.startRender();
+    again = fire($("#start-link"), "click");
+  };
+  $("#start-link").focus();
+  await fire($("#start-link"), "click");
+  await again;
+  assert.ok(!replaced.isConnected);
+  assert.equal($("#start-steps").querySelectorAll(".repo-connect-instead").length, 1);
+  await openConnect($("#start-repo-error"), true);
   startPage.open = false;
 
   const signedOut = { ...corp, account: null, login_command: "gh auth login --hostname corp.ghe.com" };

@@ -741,6 +741,19 @@ mod tests {
                 assert_eq!(kept["work"], false);
                 assert!(kept.get("work_note").is_none());
                 assert_eq!(refused("github.com/acme/token").await["work"], true);
+
+                // Connect keeps no account for another casing, so the active login decides.
+                hosts["github.com"] = json!([{"state":"success", "login":"alice", "active":true}]);
+                std::fs::write(&status, json!({"hosts": hosts}).to_string()).unwrap();
+                assert_eq!(refused(repo).await["work"], false);
+                let recased = refused("github.com/acme/App").await;
+                let (code, offered) = boss
+                    .post("/api/repo-connect/accounts", json!({"url": recased["url"]}))
+                    .await;
+                assert_eq!(code, 200, "{offered}");
+                assert!(offered["kept"].is_null());
+                assert_eq!(recased["account"], "alice");
+                assert_eq!(recased["work"], true);
                 assert!(!profile.repos_path().exists());
                 boss.agent.shutdown().await;
             },
