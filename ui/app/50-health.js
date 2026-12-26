@@ -406,10 +406,9 @@ async function submitKbImport(e) {
   }
 }
 
-/** The skills and agents as they are now: no-store asks the agent to look again, as one saved
- * from a terminal sends no event. The Skills list and Plugins & tools share the read. */
+/** The Skills list and Plugins & tools share the agent's listing, checked for terminal edits. */
 async function readSkills() {
-  return api("/api/skills", { cache: "no-store" });
+  return api("/api/skills");
 }
 
 async function loadSkills() {
@@ -420,6 +419,16 @@ async function loadSkills() {
   state.agents = res.agents ?? [];
   renderSkills();
   return res;
+}
+
+/** Opening Skills reads the list again: the summary may already have loaded before a terminal
+ * save, which sends no event. */
+async function skillsToggled(event) {
+  if (!event.currentTarget.open) return;
+  // A load still under way would share the skills it read before the save.
+  currentLoad()?.reads.delete("/api/skills");
+  // A read the sign-in's end stopped adds no toast: the banner says so.
+  await loadSkills().catch((err) => { if (!authLost) toast(err.message, "error"); });
 }
 
 /** The Skills list (state.skills), as its toolbar (ui/pane-sections.js) filters and sorts it,

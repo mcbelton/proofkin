@@ -907,7 +907,7 @@ struct Shared {
     tasks: Mutex<Vec<TaskView>>,
     page_state: live::PageState,
     page_watchers: live::Watchers,
-    skills: cached::Cached<Arc<Value>>,
+    skills: cached::Cached<Arc<playbooks::SkillListing>>,
     workers: cached::Cached<Result<Arc<Value>, String>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
@@ -1945,13 +1945,22 @@ impl Shared {
                 if let Ok(repo) = linked.get(&share.name) {
                     v["no_ci"] = json!(!crate::add_ci::has_workflows(&repo.path));
                     // Whether its repository keeps plan conventions, for Get started's Set up
-                    // more and the folder's line in Settings; a file left out says why. Those
-                    // it keeps give the folder's defaults (#2551).
+                    // more and the folder's line in Settings; a file left out says why, as does
+                    // each key left out of one it keeps. Those it keeps give the folder's
+                    // defaults (#2551).
                     let read = crate::plan::conventions::Conventions::read(&repo.path);
                     if let Ok(Some(conventions)) = &read {
                         v["conventions"] = folder_defaults::conventions_json(conventions);
                     }
                     v["plan_conventions"] = match read {
+                        Ok(Some(found)) if !found.skipped.is_empty() => {
+                            let skipped: Vec<&str> = found
+                                .skipped
+                                .values()
+                                .map(|note| note.strip_prefix("plan conventions: ").unwrap_or(note))
+                                .collect();
+                            json!({ "kept": true, "skipped": skipped })
+                        }
                         Ok(found) => json!({ "kept": found.is_some() }),
                         Err(e) => json!({ "kept": false, "error": format!("{e:#}") }),
                     };

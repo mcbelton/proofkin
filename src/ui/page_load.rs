@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{MIN_COMPRESS_BYTES, UiInfo, UiServer, bundle};
 use crate::agent::{Agent, AgentConfig, Network};
+use crate::runs::index::COARSE;
 
 /// The most the release page's static files may send on a first load (#3183), as
 /// scripts/bundle-ui.mjs checks the bundle a release embeds.
@@ -232,8 +233,206 @@ async fn the_new_worker_dialog_reads_folders_changed_in_a_terminal() {
     agent.shutdown().await;
 }
 
+/// Sets when the file or folder at `path` was last modified.
+fn set_modified(path: &std::path::Path, at: std::time::SystemTime) {
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path).unwrap().set_modified(at).unwrap();
+}
+
 #[tokio::test]
-async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
+async fn page_reads_scan_skills_once_per_file_or_folder_change() {
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let read = async |path: &str, reload: bool| {
+        let mut headers = vec![("Authorization", bearer.as_str())];
+        if reload {
+            headers.push(("Cache-Control", "no-cache"));
+        }
+        let reply = get(port, path, &headers).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    let check = async |scans| {
+        let answer = read("/api/skills", false).await;
+        assert_eq!(answer["state_refreshing"], false);
+        assert_eq!(s.skills.refresh_count(), scans);
+        assert_eq!(read("/api/skills", true).await, answer);
+        assert_eq!(s.skills.refresh_count(), scans);
+        answer
+    };
+    // Times long past, for folders too: a recent one causes one more scan later (COARSE).
+    let touch = |path: &std::path::Path, seconds| {
+        set_modified(path, UNIX_EPOCH + Duration::from_secs(seconds));
+    };
+    let warm = s.skills.refresh_count();
+    for _ in 0..5 {
+        // Space the loads beyond the ordinary five-second snapshot lifetime.
+        s.skills.age_by(Duration::from_secs(10));
+        check(warm).await;
+    }
+    let skills = s.info.profile.skills();
+    skills.add("style", "Use tabs.").unwrap();
+    let file = skills.dir().join("style.md");
+    touch(&file, 1_700_000_000);
+    touch(skills.dir(), 1_700_000_000);
+    check(warm + 1).await;
+    touch(&file, 1_700_000_010);
+    let (one, two) = tokio::join!(check(warm + 2), check(warm + 2));
+    assert_eq!(one, two);
+    fs::write(&file, "---\ndescription: Use spaces\n---\nUse spaces.").unwrap();
+    // A different size still gives away an edit within one filesystem clock tick.
+    touch(&file, 1_700_000_010);
+    let edited = check(warm + 3).await;
+    assert!(
+        edited["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "style" && skill["description"] == "Use spaces")
+    );
+
+    let folder = skills.dir().join("nested");
+    fs::create_dir(&folder).unwrap();
+    let nested = folder.join("SKILL.md");
+    fs::write(&nested, "Nested skill").unwrap();
+    touch(&nested, 1_700_000_030);
+    touch(&folder, 1_700_000_030);
+    touch(skills.dir(), 1_700_000_030);
+    check(warm + 4).await;
+    touch(&nested, 1_700_000_040);
+    check(warm + 5).await;
+    fs::remove_file(&nested).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    touch(skills.dir(), 1_700_000_050);
+    check(warm + 6).await;
+
+    read("/api/skills?refresh=1", false).await;
+    s.skills.settled_within(Duration::from_secs(10)).await;
+    check(warm + 7).await;
+    agent.shutdown().await;
+}
+
+/// Within one tick of a coarse filesystem clock, an edit that keeps the file's size leaves its
+/// stamp as it was: one more scan, once the tick is over, shows it.
+#[tokio::test]
+async fn a_same_size_edit_within_one_clock_tick_shows_after_the_margin() {
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let style = async || {
+        let reply = get(port, "/api/skills", &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        let skills = answer["skills"].as_array().unwrap();
+        let skill = skills.iter().find(|skill| skill["name"] == "style");
+        skill.expect("the skill is listed")["description"].clone()
+    };
+    let rescan_at = || s.skills.peek().value.unwrap().rescan_at;
+    let skills = s.info.profile.skills();
+    let file = skills.dir().join("style.md");
+    let text = |uses: &str| format!("---\ndescription: {uses}\n---\nIndent.");
+    skills.add("style", &text("Tabs one")).unwrap();
+    // Again if this worker took longer than the margin to read what it just wrote.
+    let modified = loop {
+        set_modified(&file, SystemTime::now());
+        let modified = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(style().await, "Tabs one");
+        if rescan_at().is_some() {
+            break modified;
+        }
+    };
+    std::fs::write(&file, text("Tabs two")).unwrap();
+    set_modified(&file, modified);
+    tokio::time::sleep(COARSE + Duration::from_millis(100)).await;
+    let scans = s.skills.refresh_count();
+    assert_eq!(style().await, "Tabs two");
+    assert_eq!(rescan_at(), None, "the new stamps are settled");
+    assert_eq!(style().await, "Tabs two");
+    assert_eq!(s.skills.refresh_count(), scans + 1);
+    agent.shutdown().await;
+}
+
+/// A factory agent is listed only while its active release verifies, so a change to any of the
+/// release's files shows on the next read, without an event.
+#[tokio::test]
+async fn changing_an_active_releases_files_updates_the_listed_agents() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let s = &server.shared;
+    let bearer = format!("Bearer {}", s.token);
+    let listed = async || {
+        let reply = get(port, "/api/skills", &[("Authorization", &bearer)]).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(answer["state_refreshing"], false);
+        answer["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "fin-analyst")
+    };
+    let store = crate::factory::FactoryStore::of(&s.info.profile);
+    let factory = crate::factory::release::tests::Fixture::in_store(store.clone());
+    // Nothing in it needs a sign-off, so it is released at once.
+    let plain = |v: &mut Value| {
+        v["approvers"] = json!([]);
+        v["capabilities"]["mcp"] = json!([]);
+        v["model"]["needs_mcp"] = json!(false);
+    };
+    let passed = factory.evaluated(plain, false);
+    factory.release(&passed.id, None).unwrap();
+    assert!(listed().await);
+    // The release's files are new: the read after the margin scans them once more.
+    tokio::time::sleep(COARSE + std::time::Duration::from_millis(100)).await;
+    assert!(listed().await);
+    let scans = s.skills.refresh_count();
+    assert!(listed().await);
+    assert_eq!(s.skills.refresh_count(), scans, "nothing changed");
+
+    let release = store.release_dir("fin-analyst", "1.0.0");
+    for file in ["files/agent.md", "release.json"] {
+        let path = release.join(file);
+        let before = fs::read(&path).unwrap();
+        fs::write(&path, [&before[..], b"changed"].concat()).unwrap();
+        assert!(!listed().await, "{file} was edited");
+        fs::write(&path, &before).unwrap();
+        assert!(listed().await, "{file} was put back");
+        fs::remove_file(&path).unwrap();
+        assert!(!listed().await, "{file} was deleted");
+        fs::write(&path, &before).unwrap();
+        assert!(listed().await, "{file} was restored");
+    }
+    let extra = release.join("files/extra.md");
+    fs::write(&extra, "more").unwrap();
+    assert!(!listed().await, "a file was added");
+    fs::remove_file(&extra).unwrap();
+    assert!(listed().await);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn tools_and_factory_events_refresh_skills_before_the_next_read() {
     let root = tempfile::tempdir().unwrap();
     let (agent, server, port) = served(root.path()).await;
     let s = &server.shared;
@@ -251,13 +450,16 @@ async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
         .skills()
         .add("new-skill", "New skill")
         .unwrap();
-    assert_eq!(read().await["skills"], first["skills"]);
+    assert_eq!(
+        s.skills.peek().value.unwrap().listing["skills"],
+        first["skills"]
+    );
     s.send(json!({ "type": "tools" }));
     s.skills
         .settled_within(std::time::Duration::from_secs(10))
         .await;
-    let next = read().await;
-    let skill = next["skills"]
+    let next = s.skills.peek().value.unwrap();
+    let skill = next.listing["skills"]
         .as_array()
         .unwrap()
         .iter()
@@ -273,7 +475,10 @@ async fn skills_serve_the_last_listing_until_a_tools_event_refreshes_it() {
     s.skills
         .settled_within(std::time::Duration::from_secs(10))
         .await;
-    assert_eq!(read().await["agents"][0]["name"], "helper");
+    assert_eq!(
+        s.skills.peek().value.unwrap().listing["agents"][0]["name"],
+        "helper"
+    );
     agent.shutdown().await;
 }
 

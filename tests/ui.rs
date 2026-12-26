@@ -38404,6 +38404,26 @@ async fn the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_own
     agent.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_open_skills_list_shows_a_skill_written_from_a_terminal_on_its_next_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skills_read.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .arg(profile.skills().dir())
+        .output()
+        .await
+        .expect("node must be installed to run the Skills list test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    agent.shutdown().await;
+}
+
 /// Plugins & tools › Skills edits your own skills and customizes built-in ones (#2021;
 /// tests/skill_edit.test.cjs, on the page's own scripts against the owner's web UI): Edit,
 /// beside Remove and in the skill's dialog, fills the form with the skill's text in Write mode,
@@ -46675,7 +46695,8 @@ async fn the_fit_report_of_a_linked_repository_is_served_and_printed_without_cha
 }
 
 /// Get started's Set up more reads whether a linked folder's repository keeps plan
-/// conventions from the agent's state: none, kept, or a file the drafter leaves out, with why.
+/// conventions from the agent's state: none, kept, with why each key left out is, or a file the
+/// drafter leaves out, with why.
 /// A shared folder that isn't a linked repository says nothing of them.
 #[tokio::test]
 async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions() {
@@ -46740,11 +46761,23 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
 
     let file = repo.path().join(".proofkin").join("plan-conventions.md");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "---\nverify: test, lint\n---\n- One area a step.\n").unwrap();
-    assert_eq!(
-        folder(&page, "app").await["plan_conventions"],
-        json!({ "kept": true })
-    );
+    std::fs::write(
+        &file,
+        "---\nverify: test, lint\ncolour: blue\nsquad: a b\n---\n- One area a step.\n",
+    )
+    .unwrap();
+    let kept = folder(&page, "app").await["plan_conventions"].clone();
+    assert_eq!(kept["kept"], true, "{kept}");
+    let skipped = kept["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{kept}");
+    for (note, why) in skipped.iter().zip([
+        "`colour:` isn't known to this agent",
+        "squad: \"a b\" isn't a squad's name",
+    ]) {
+        let note = note.as_str().unwrap();
+        assert!(note.starts_with(why), "{note}");
+        assert!(note.ends_with(": it is left out"), "{note}");
+    }
     // The conventions it keeps give the folder's defaults (#2551).
     assert_eq!(
         folder(&page, "app").await["conventions"],
@@ -46752,7 +46785,13 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
     );
     assert!(folder(&page, "notes").await.get("conventions").is_none());
 
-    std::fs::write(&file, "---\ncolour: blue\n---\n").unwrap();
+    std::fs::write(&file, "---\nverify: test, lint\n---\n").unwrap();
+    assert_eq!(
+        folder(&page, "app").await["plan_conventions"],
+        json!({ "kept": true })
+    );
+
+    std::fs::write(&file, "---\nchecks: sometimes\n---\n").unwrap();
     let left_out = folder(&page, "app").await["plan_conventions"].clone();
     assert_eq!(left_out["kept"], false, "{left_out}");
     assert!(folder(&page, "app").await.get("conventions").is_none());
@@ -46760,7 +46799,7 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
         left_out["error"]
             .as_str()
             .unwrap()
-            .contains("colour: isn't a plan convention"),
+            .contains("checks: takes local, ci or auto"),
         "{left_out}"
     );
     page.agent.shutdown().await;
