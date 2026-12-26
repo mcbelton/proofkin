@@ -26,7 +26,7 @@ static OPEN: Mutex<Vec<Weak<RunIndex>>> = Mutex::new(Vec::new());
 
 /// How coarse a file system's modified times may be: a folder changed again within this time
 /// of its last change may keep the same modified time, so it is listed again until then.
-pub(crate) const COARSE: Duration = Duration::from_secs(2);
+const COARSE: Duration = Duration::from_secs(2);
 
 /// How often, while runs are asked for, the index looks in the background for records saved
 /// again some other way, such as by another process.

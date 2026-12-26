@@ -428,7 +428,7 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     if profile.config.owner.is_none() {
         v["counts"]["inbox"] = inbox::reading_status(&profile, now);
     }
-    match s.inbox_waiting.count(&profile, now) {
+    match inbox::needs_you(&profile, now) {
         Ok(inbox) => v["counts"]["needs_you"] = json!(waiting + inbox),
         Err(error) => {
             v["counts"]["needs_you"] = Value::Null;
@@ -649,81 +649,6 @@ mod tests {
             json!({"repository":"github.com/example/app","number":2,
                 "why":"failed: step work failed","run":failed})
         );
-        agent.shutdown().await;
-        server.stopped().await.unwrap();
-    }
-
-    /// A read of `GET /api/state` waits for the refresh that shows the changes before it, so a
-    /// refresh doesn't read a busy boss's whole Inbox again while its files are unchanged. It
-    /// still counts each change to them, whichever process made it, and a snooze that ended.
-    #[tokio::test]
-    async fn the_state_reads_the_inbox_again_only_once_its_files_changed() {
-        use crate::inbox::{Requests, actions::Runs};
-        use std::time::SystemTime;
-
-        let root = tempfile::tempdir().unwrap();
-        let (agent, server, profile) = serve(root.path()).await;
-        let s = server.shared.clone();
-        let now = s.clock.secs();
-        // As a command in another process saves them, last changed at `modified`.
-        let save = |path: std::path::PathBuf, text: String, modified: SystemTime| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let new = path.with_extension("new");
-            std::fs::write(&new, text).unwrap();
-            let file = std::fs::File::options().write(true).open(&new).unwrap();
-            file.set_modified(modified).unwrap();
-            drop(file);
-            std::fs::rename(&new, &path).unwrap();
-        };
-        // The states used have names of the same length, so the files do too.
-        let requests = |first: &str, third: &str| {
-            json!({ "requests": [
-                { "id": "00000001", "state": first, "items": [] },
-                { "id": "00000002", "state": "waiting", "items": [],
-                  "snoozed": { "until": now + 3600, "at": now } },
-                { "id": "00000003", "state": third, "items": [] },
-            ] })
-            .to_string()
-        };
-        let counts = || snapshot(&s).unwrap().fields["counts"].clone();
-        let reads = || s.inbox_waiting.reads.load(Ordering::Relaxed);
-        let ago = |secs| SystemTime::now() - Duration::from_secs(secs);
-        let path = Requests::path(&profile);
-
-        save(path.clone(), requests("waiting", "ignored"), ago(60));
-        assert_eq!(counts()["needs_you"], 1);
-        let read = reads();
-        assert_eq!(counts()["needs_you"], 1);
-        let later = s.inbox_waiting.count(&profile, now + 3600).unwrap();
-        assert_eq!(later, 2, "the snooze ended");
-        assert_eq!(reads(), read, "an unchanged Inbox isn't read again");
-
-        save(path.clone(), requests("triaged", "ignored"), ago(50));
-        assert_eq!(counts()["needs_you"], 0);
-        let run = json!({ "runs": [{
-            "id": "0000000a", "handler": "review", "request": "00000001", "revision": 1,
-            "triaged": now, "at": now, "outcome": "proposed", "why": "",
-            "proposals": [{
-                "action": "reply", "target": "the thread", "policy": "ask", "text": "Yes",
-                "acted": { "status": "asking", "policy": "ask", "at": now },
-            }],
-        }] });
-        save(Runs::path(&profile), run.to_string(), ago(60));
-        assert_eq!(counts()["needs_you"], 1, "a sign-off waits");
-
-        // Two changes within the modified time's resolution.
-        let modified = SystemTime::now() + Duration::from_secs(60);
-        save(path.clone(), requests("triaged", "triaged"), modified);
-        assert_eq!(counts()["needs_you"], 1);
-        save(path.clone(), requests("triaged", "waiting"), modified);
-        assert_eq!(counts()["needs_you"], 2);
-
-        save(path.clone(), "{".into(), ago(40));
-        let broken = counts();
-        assert!(broken["needs_you"].is_null(), "{broken}");
-        assert!(broken["inbox_error"].is_string(), "{broken}");
-        save(path, requests("triaged", "waiting"), ago(30));
-        assert_eq!(counts()["needs_you"], 2);
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

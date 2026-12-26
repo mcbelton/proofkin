@@ -68,12 +68,6 @@ for the refresh that shows it; each state read checks the shared folders' few
 files for one. Session authentication still reads the authoritative device list.
 Check the slowest request per endpoint, including repeats, against 100 ms.
 
-That refresh parsed the whole Inbox to count what waits for the owner. The count now
-keeps what it needs of the Inbox's files and reads one again once it changed
-(`src/ui/inbox_waiting.rs`). On the 10x fixture, in an unoptimized build on the Windows
-test worker, the median of seven snapshots went from 45.2 to 22.4 ms. Most of the rest
-is the 500 task summaries (18.9 ms). These are not CI or browser timings.
-
 ## F4: Check which first-draw work can wait
 
 Cause: The original state draw flushed peers and tasks alongside the feed.
