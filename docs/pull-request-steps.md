@@ -848,15 +848,37 @@ ship after ok pr @alice:shop
   an open issue links to. An exit code alone isn't enough.
   If main explains every failure, the card and a comment name the issue or push run,
   for example, *`agents::shared` fails on main too
-  (#3604): waiting for main's fix*. It runs no model, pushes nothing and spends no CI fix.
-  Once the matching issues close and the latest push has no pending or failing runs,
-  if those same checks still fail on the same attempts, it checks and pushes just the
-  merge of the newer main as below, then waits for CI on that head. Neither the wait nor
+  (#3604): waiting for main's fix: #3604 is open*. It runs no model, pushes nothing and
+  spends no CI fix.
+  **When main's fix is in** ([#3857](https://github.com/mcbelton/proofkin/issues/3857)),
+  the wait ends. That is once the `P0` issues it came from are closed and the latest
+  completed push run of each workflow that failed on main passed. A newer push's run still
+  in progress doesn't hold it, so main taking more merges doesn't keep the step waiting; a
+  latest completed run that still fails does. Cancelled runs don't count. For a break in a
+  run that no push started, such as a nightly, closing the issue is enough, unless a newer
+  push run of that workflow failed. The step then updates the branch with main
+  at once: it checks and pushes just the merge of the newer main as below, with no model
+  run, then waits for CI on that head. The card and a comment say so. Neither the wait nor
   the update uses a round, even if the step has already spent both CI fixes or all its
-  review rounds. With no CI fix left, the step remembers the comparison until the failed
-  checks or their attempts change. After a restart, a head whose own CI fix failed counts as
-  already compared, since that fix did it. If any failure is its own or it can't read a failed
-  check's log yet, it asks a person instead of waiting for the log, and tries the log again
+  review rounds.
+  The step checks main again once the update has its slot. If something else fails on main's
+  latest commit, it goes on waiting for one that passes. If the merge conflicts, it leaves
+  that to the conflict round, once GitHub reports the conflict. If the update fails for
+  another reason, it asks a person, and the head isn't ready until the branch has main's
+  fix, even if a re-run passes.
+  A failure that main doesn't share, beside the one the step waits for, ends the wait: the
+  step compares the failed checks with main again and fixes only the new one.
+  **Re-running the failed jobs can't pick up main's fix**, because GitHub re-runs reuse
+  the pull request's old merge commit. So a re-run while the step waits, by a person, the
+  autopilot or the step, doesn't end the wait and spends no CI fix. If main's fix is in,
+  the step updates the branch at once; if not, it goes on waiting. It never spends a CI fix
+  on a failure of a merge commit from before main's fix.
+  While it waits, the card says what for, in main's terms: *waiting for main's fix:
+  #3839 is open*, or, once the fix is in, *main's fix is in: updating the branch*.
+  With no CI fix left and no wait for main, the step remembers the comparison until the
+  failed checks or their attempts change. After a restart, a head whose own CI fix failed
+  counts as already compared, since that fix did it. If any failure is its own or it can't
+  read a failed check's log yet, it asks a person instead of waiting for the log, and tries the log again
   on its next few looks. While a run on main's latest push goes on, main may yet fail the
   same way, so it asks a person but compares again when main's CI changes. If GitHub's
   connection fails during the comparison, the step waits for GitHub and tries again; on an

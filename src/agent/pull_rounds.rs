@@ -20,8 +20,8 @@ use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
-    CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, NoCiChange, Rerun,
-    nextest_failed,
+    CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, MainNotReady,
+    NoCiChange, Rerun, nextest_failed,
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
@@ -98,6 +98,7 @@ pub(super) enum Push<'a> {
     Opening(&'a mut Option<String>),
     Review(&'a Opened, &'a str, &'a mut Option<String>),
     Ci(&'a Opened, &'a str, &'a mut Option<String>, &'a mut bool),
+    MainFix(&'a Opened, &'a str, &'a mut Option<String>, &'a mut bool),
     Strict(&'a Opened, &'a str),
 }
 
@@ -1750,6 +1751,7 @@ impl Inner {
             .collect();
         retry.check_timeout = false;
         let mut waiting_on_comment = false;
+        let mut has_main = false;
         let leftovers = statuses.leftovers;
         let result = async {
             self.pull_update_access(id, share)?;
@@ -1770,12 +1772,10 @@ impl Inner {
             };
             // Poll a held head without taking a slot or downloading its logs again.
             if default_base && retry.main.waited_for(queued) {
-                match retry.main.still_open(&repo, &creds, closes).await {
-                    Ok(true) => return Ok(CiWork::Waiting(format!(
-                        "{}: waiting for main's fix", retry.main.reason()
-                    ))),
+                match retry.main.update_wait(&repo, &creds).await {
+                    Ok(Some(note)) => return Ok(CiWork::Waiting(note)),
                     Err(error) => return Ok(unread(error)),
-                    Ok(false) => {}
+                    Ok(None) => {}
                 }
             } else if retry.main.waiting() {
                 retry.end_main_wait(has_round);
@@ -1812,14 +1812,17 @@ impl Inner {
                     Err(error) => CiWork::Waiting(format!("{why}; couldn't recheck CI: {error:#}")),
                 }
             };
-            report(&format!("{round}: {}", fixing_words(&fixing)));
-            statuses
-                .set(
-                    &tip.commit,
-                    CommitStatus::Pending,
-                    &format!("Fixing CI: {}", fixing.join(", ")),
-                )
-                .await;
+            let status = if retry.main.waiting() {
+                report(
+                    "main's fix is in: updating the branch. Re-running the jobs can't pick up \
+                     main's fix.",
+                );
+                "Updating the branch with main's fix".to_owned()
+            } else {
+                report(&format!("{round}: {}", fixing_words(&fixing)));
+                format!("Fixing CI: {}", fixing.join(", "))
+            };
+            statuses.set(&tip.commit, CommitStatus::Pending, &status).await;
             // A try that a failure stopped after the model's checked fix of these checks goes
             // on with that fix, without reading the job's log or running the model again
             // (#1588).
@@ -1927,9 +1930,16 @@ impl Inner {
                 names
             };
             let (_slot, failing) = loop {
-                let slot = self.take_round_slot(id, task_id, &share.name, round).await;
+                let work = if retry.main.waiting() {
+                    "update with main's fix"
+                } else {
+                    round
+                };
+                let slot = self.take_round_slot(id, task_id, &share.name, work).await;
                 // CI may have changed while the round waited for its slot (#2086).
                 let failing = match current_checks().await? {
+                    // A re-run can start between the poll and this recheck.
+                    AtSlot::Dropped(_, true) if retry.main.waiting() => queued.to_vec(),
                     AtSlot::Failing(failing) => failing,
                     AtSlot::Dropped(note, same_head) => {
                         return Ok(CiWork::Dropped(note, same_head));
@@ -1954,6 +1964,14 @@ impl Inner {
                     retry.end_main_wait(has_round);
                     if !has_round {
                         return Ok(CiWork::Waiting(CHANGED_WHILE_WAITING.to_owned()));
+                    }
+                }
+                // Main can break again while the update waits for its slot.
+                if retry.main.waiting() {
+                    match retry.main.update_wait(&repo, &creds).await {
+                        Ok(Some(note)) => return Ok(CiWork::Waiting(note)),
+                        Err(error) => return Ok(unread(error)),
+                        Ok(None) => {}
                     }
                 }
                 let kept = retry
@@ -2109,7 +2127,7 @@ impl Inner {
                 };
                 if retry.main.all() {
                     drop(_slot);
-                    let mut note = redact(&format!("{}: waiting for main's fix", retry.main.reason()));
+                    let mut note = redact(&retry.main.wait_note());
                     note += &retry.comments.followed();
                     retry.main.wait_for(failed);
                     if let Err(error) = retry_transient(Repeat::IfUnsent, || {
@@ -2320,10 +2338,15 @@ impl Inner {
                     let (checks, work) = adjusted
                         .as_ref()
                         .map_or((&active, signed), |(share, signed)| (share, signed));
+                    let push = if retry.main.waiting() {
+                        Push::MainFix(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                    } else {
+                        Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout)
+                    };
                     let late = Box::pin(self.merge_base_before_push(
                         id,
                         task_id,
-                        Push::Ci(opened, original, &mut retry.loaded, &mut retry.check_timeout),
+                        push,
                         kept.access,
                         checks,
                         &mut wt,
@@ -2335,7 +2358,18 @@ impl Inner {
                         Some(&retry.comments),
                         pulls.maintenance_check_timeout(),
                     ))
-                    .await?;
+                    .await;
+                    let late = match late {
+                        Ok(late) => late,
+                        Err(error) => {
+                            let Some(why) = error.downcast_ref::<MainNotReady>() else {
+                                return Err(error);
+                            };
+                            let note = retry.main.not_ready(why);
+                            retry.kept = None;
+                            return Ok(CiWork::Waiting(note));
+                        }
+                    };
                     kept.late = Some(late);
                 }
                 if (held || retry.main.waiting())
@@ -2355,6 +2389,7 @@ impl Inner {
                         waiting_on_comment = true;
                         bail!("{why}");
                     }
+                    has_main = kept.late.as_ref().is_some_and(|late| late.note.is_none());
                     bail!("Waited for main's fix ({}), but {why}", retry.main.reason());
                 }
                 // A status read can itself wait for GitHub. Read the instructions last,
@@ -2490,6 +2525,7 @@ impl Inner {
             return CiRound::Fixed(None, fixing);
         }
         retry.done = true;
+        retry.lacks_main = result.is_err() && retry.main.waiting() && !has_main;
         flakes.settle(queued);
         let changed = retry.ci_comments_changed();
         let comment_stop = result
@@ -2587,6 +2623,10 @@ impl Inner {
         };
         // The round's report goes with the step's wait.
         let (note, waiting) = match &head {
+            Some(commit) if retry.main.waiting() => (
+                pushed_wait(commit, "Updated the branch with main's fix"),
+                Waiting::Github,
+            ),
             Some(commit) => (
                 pushed_wait(commit, &ci_push_note(&named, retry)),
                 Waiting::Github,
@@ -3482,7 +3522,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// resolve it (the step's conflict round merges it next), or in a lessons repair's round,
     /// which leaves its base to the boss (#2816), when a round's check fails because of it
     /// or changes the merge's files, when CI failed on the base's latest commit, or when it
-    /// can't be fetched or merged; the round's report says so. The merge an earlier try made
+    /// can't be fetched or merged; the round's report says so. The update with main's fix has
+    /// nothing else to push: that conflict or failed CI stops it ([`MainNotReady`]), and its
+    /// head goes on waiting. The merge an earlier try made
     /// on `on` (`earlier`) goes on while the base is still at the commit it merged. A machine
     /// stop of a clean merge's checks stops the try. On opening and on review pushes, a check
     /// changed that times out is left to test CI instead (#3365, #3833).
@@ -3506,15 +3548,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let Some(base) = base else {
             return Ok(LateMerge::default());
         };
+        let main_fix = matches!(push, Push::MainFix(..));
         let on_timeout = match &push {
             Push::Opening(..) | Push::Review(..) => MergeTimeout::LeaveToCi,
-            Push::Ci(..) => MergeTimeout::WaitForLoad,
+            Push::Ci(..) | Push::MainFix(..) => MergeTimeout::WaitForLoad,
             Push::Strict(..) => MergeTimeout::Stop,
         };
         let (opened, loaded, ci_timeout) = match push {
             Push::Opening(load) => (None, Some(load), None),
             Push::Review(pr, original, load) => (Some((pr, original)), Some(load), None),
-            Push::Ci(pr, original, load, timed_out) => {
+            Push::Ci(pr, original, load, timed_out)
+            | Push::MainFix(pr, original, load, timed_out) => {
                 (Some((pr, original)), Some(load), Some(timed_out))
             }
             Push::Strict(pr, original) => (Some((pr, original)), None, None),
@@ -3574,6 +3618,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             conflicts_named(&files)
                         )));
                     }
+                    Some(_) if main_fix => {
+                        return Err(MainNotReady::conflicts(&fetched, &files).into());
+                    }
                     Some(opened) => Err((opened, files)),
                     None => {
                         return Ok(left_out(format!(
@@ -3599,6 +3646,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 creds.commit_checks(&repo.slug, &fetched).await
             {
                 wt.reset_to(on).await?;
+                if main_fix {
+                    return Err(MainNotReady::failed(&fetched, &check).into());
+                }
                 let check = crate::runs::one_line(&check).replace('`', "'");
                 return Ok(left_out(format!(
                     "{base} moved on to `{short}`, but CI's `{check}` failed there, so the push \

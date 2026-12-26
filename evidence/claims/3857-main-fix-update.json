@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-MAIN-FIX-RECHECKED",
+      "area": "pull-requests",
+      "claim": "The update with main's fix reads main again once it has its slot, and waits for every workflow that fails the shared test on main, also one that no issue names. While something else fails on main's latest commit, it goes on waiting without asking a person (#3857).",
+      "tests": [
+        "pull_reviews::main_that_breaks_again_while_its_fix_waits_for_a_slot_is_not_taken",
+        "pull_reviews::a_test_that_fails_in_two_main_workflows_waits_for_both_with_only_one_issue",
+        "pull_reviews::an_unrelated_failure_on_mains_latest_commit_keeps_the_main_wait_going"
+      ]
+    },
+    {
+      "id": "PR-CI-MAIN-FIX-CONFLICTS",
+      "area": "pull-requests",
+      "claim": "When merging main's fix conflicts, the step leaves the conflict to its conflict round and asks no person to fix CI (#3857).",
+      "tests": [
+        "pull_reviews::mains_fix_that_conflicts_is_left_to_the_conflict_round"
+      ]
+    },
+    {
+      "id": "PR-CI-MAIN-FIX-FAILED-NOT-READY",
+      "area": "pull-requests",
+      "claim": "After an update with main's fix failed, a green re-run of the old merge doesn't make the head ready: the step waits for a person to update the branch (#3857).",
+      "tests": [
+        "pull_reviews::a_green_rerun_after_a_failed_update_with_mains_fix_is_not_ready"
+      ]
+    },
+    {
+      "id": "PR-CI-MAIN-WAIT-NEW-FAILURE",
+      "area": "pull-requests",
+      "claim": "A new failure beside the one a head waits for main to fix is compared with main and gets its own CI fix, which leaves main's test to main (#3857).",
+      "tests": [
+        "pull_reviews::a_new_failure_beside_the_one_main_shares_gets_its_own_ci_fix"
+      ]
+    }
+  ]
+}

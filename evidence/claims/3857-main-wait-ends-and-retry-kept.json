@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-MAIN-WAIT-ENDS",
+      "area": "pull-requests",
+      "claim": "A wait for main's fix looks past cancelled push runs to the latest completed one that wasn't cancelled. A break in a run that no push started, such as a nightly, needs no later push run: closing its issue ends the wait, unless a newer push run of that workflow failed (#3857).",
+      "tests": [
+        "pull_reviews::a_cancelled_run_on_main_does_not_decide_whether_its_fix_is_in",
+        "pull_reviews::a_nightly_break_on_main_needs_no_push_run_once_its_issue_closes"
+      ]
+    },
+    {
+      "id": "PR-RETRY-KEPT-WHEN-HEAD-MOVES",
+      "area": "pull-requests",
+      "claim": "A Retry of a CI fix that the step took up as the pull request's head moved isn't dropped: the next look says the head changed (#4022).",
+      "tests": [
+        "pull_reviews::an_accepted_retry_says_when_the_head_moved_while_its_checks_were_read"
+      ]
+    }
+  ]
+}
