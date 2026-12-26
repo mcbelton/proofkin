@@ -1923,7 +1923,8 @@ impl StoppedPull<'_> {
                 .unwrap()
                 .contains(blocker)
         );
-        let moved = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+        let moved =
+            Ask::of_cli(&[], &["ship=@replacement:checkout".into()], &[], &[], None).unwrap();
         let error = resume::start(self.boss, self.profile, RUN, &moved)
             .err()
             .expect("an unverified pull request must not move to a new peer");
@@ -2878,7 +2879,8 @@ impl StoppedPull<'_> {
             assert_eq!(ship["pull_request"], 7);
             assert_eq!(ship["places"], json!(["@replacement:checkout"]), "{ship}");
             if self.case != Case::AutomaticTakeover {
-                ask = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+                ask = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], &[], &[], None)
+                    .unwrap();
             }
         }
 

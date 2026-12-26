@@ -1171,6 +1171,9 @@ struct ServedTask {
     /// The checks that timed out as its pull request opened, left to its CI (#3833), as a
     /// warning: each progress it reports after that says so.
     opening_warning: Option<Box<str>>,
+    /// How many files a fan-in's merge left conflicted (#3830): each progress it reports after
+    /// that says so.
+    conflicts: Option<u32>,
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,

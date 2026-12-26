@@ -240,7 +240,8 @@ It never resumes on its own:
 - In the API, `resumed_by` in a run's summary (`GET /api/runs`, or `summary` in
   `GET /api/runs/{id}`) lists the runs that resume it. The new run's `run.json` names the
   run it resumes in `resumes`, and an automatic one has `automatic_resume` (`try_number`,
-  `message`).
+  `message`, and `escalated` for the fan-ins that ran out of time and the model each runs on
+  now, #3830).
 - A resume that is scheduled but hasn't started is kept as `auto-resume.pending` in the
   run's folder. Nothing else shows it until it starts.
 - While the run still goes on, each of its failed steps says what comes next (`retry` on the
@@ -256,7 +257,10 @@ Use **Resume…** on the run's card or evidence run, `POST /api/runs/{id}/resume
 failed step on another peer or folder (`--on STEP=@peer:folder`) or send its work back
 (`--send-back STEP --note "..."`). In **Resume…** or the API, any step that runs again, not
 only one its timeout cancelled, can also run with a new timeout (**Timeout**, prefilled
-with its current one, or `{"how": "again", "timeout": "2h"}` for the step).
+with its current one, or `{"how": "again", "timeout": "2h"}` for the step). A failed step can
+also run on another model or reasoning effort its peer or squad allows: **Model** and
+**Reasoning** in **Resume…**, `--model STEP=MODEL` and `--effort STEP=EFFORT`, or
+`{"how": "again", "model": "claude-opus-5.5", "effort": "high"}`.
 
 A resume by hand takes over a pending automatic one: the boss's retry is dropped
 (`automatic resume of run <id> was turned off or taken over`).

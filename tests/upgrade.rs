@@ -2681,6 +2681,8 @@ async fn resume_ship(
     let again = GoOn::Again {
         on: None,
         timeout: None,
+        model: None,
+        effort: None,
     };
     let ask = Ask {
         steps: [("ship".to_owned(), again)].into(),

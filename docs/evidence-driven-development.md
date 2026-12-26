@@ -173,6 +173,9 @@ ship after ok pr @alice:shop
   function, and nothing unrelated. A fan-in whose checks pass makes one attempt, on its own
   light model. Its result names the checks run on the joined work, by attempt, or says none
   ran, and its model is told not to say a target compiles unless a check it ran built it.
+- A fan-in that times out on its light model also moves to the plan's code model, in the
+  automatic resume that runs it again (#3830): there the model most of the steps it applies
+  use ([what the boss does by itself](plans.md#what-the-boss-does-by-itself)).
 - Give it time to resolve conflicts and run its checks on a busy worker: a repository's plan
   conventions can say how much, and the plan check then warns of a shorter `timeout=`
   ([a fan-in's timeout](plan-conventions.md#a-fan-ins-timeout)).

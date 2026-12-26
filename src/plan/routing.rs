@@ -655,7 +655,9 @@ pub(crate) fn check_resume_members(
 /// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
 /// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content or the
 /// results of a step in such a folder (`carries`), goes only to a company-managed machine
-/// (#2311, see [`super::managed`]). With `wakes`, for work placed to be sent, not only checked:
+/// (#2311, see [`super::managed`]). A fan-in on the plan's code model now, having run out of
+/// time on its light one, goes to another machine than that try's if it can (#3830). With
+/// `wakes`, for work placed to be sent, not only checked:
 /// while every member that could take a squad step is full, the Dev Box of another member that
 /// could is woken, the step's card saying so, whether its work is queued on a member or waits
 /// here for one (#886, see [`super::devbox_waits`]).
@@ -756,26 +758,42 @@ pub(super) fn pick_peer(
     // machines (#2311).
     let recipients = own.clone().unwrap_or_else(|| fresh_recipients(agent, ctx));
     let kept_off = super::managed::kept_off(step, &peers, squads, &recipients, carries);
-    let chosen = super::managed::around(step, &peers, squads, &kept_off, |peers| {
-        super::absences::around(peers, &leaving, |peers| {
-            choose_peer_with(
-                step,
-                peers,
-                squads,
-                &loads.by_peer,
-                &loads.pending_by_machine,
-                heavy,
-                maker,
-                history,
-                agent.machine_id().as_deref(),
-                agent.work_off(),
-                &agent.upgrade_drains(),
-                holder,
-                folders.as_ref(),
-                &route_refusal,
-            )
+    let choose = |refusal: &dyn Fn(&PeerInfo) -> Option<String>| {
+        super::managed::around(step, &peers, squads, &kept_off, |peers| {
+            super::absences::around(peers, &leaving, |peers| {
+                choose_peer_with(
+                    step,
+                    peers,
+                    squads,
+                    &loads.by_peer,
+                    &loads.pending_by_machine,
+                    heavy,
+                    maker,
+                    history,
+                    agent.machine_id().as_deref(),
+                    agent.work_off(),
+                    &agent.upgrade_drains(),
+                    holder,
+                    folders.as_ref(),
+                    refusal,
+                )
+            })
         })
+    };
+    // A fan-in that ran out of time goes to another machine than its light model's try, if a
+    // member there can take it (#3830).
+    let elsewhere = moved_to_code_model(step, ctx).and_then(|escalated| {
+        let refusal = |peer: &PeerInfo| {
+            route_refusal(peer).or_else(|| {
+                (escalated.ran_on(peer)).then(|| format!("{} ran out of time there", step.id))
+            })
+        };
+        choose(&refusal).ok()
     });
+    let chosen = match elsewhere {
+        Some(choice) => Ok(choice),
+        None => choose(&route_refusal),
+    };
     // Every member that could take it is full: another member's Dev Box is woken, while its
     // work waits for a member, not for a step that fails now (#886), nor for a check.
     if !wakes {
@@ -797,6 +815,13 @@ pub(super) fn pick_peer(
     })
 }
 
+/// Squad `step`'s escalation, if this automatic resume runs it on the plan's code model as it
+/// ran out of time on its light one (#3830).
+fn moved_to_code_model<'a>(step: &Step, ctx: &'a RunContext) -> Option<&'a super::Escalation> {
+    let squad = matches!(step.target, Target::Squad(_));
+    (ctx.resume.escalated.get(&step.id)).filter(|escalated| squad && escalated.stays.is_none())
+}
+
 /// Why placement leaves `peer`, though connected, out of where `step` may go, besides the work
 /// it handed down and the members the step tried (#2400): a step an automatic resume runs again
 /// doesn't go back to the member it stopped on, nor to one that would turn its model down, and
@@ -816,7 +841,7 @@ fn left_out(
             peer.name
         ));
     }
-    if (avoid.is_some() || kept.is_some())
+    if (avoid.is_some() || kept.is_some() || moved_to_code_model(step, ctx).is_some())
         && let Some(why) = turned_down(peer, step)
     {
         return Some(why);
@@ -1122,6 +1147,70 @@ mod tests {
         states.insert("build".to_owned(), done("w3"));
         assert_eq!(routed(&plan, ship, &to_squad, &states).target, w("w3"));
         assert_eq!(routed(&plan, ship, &none, &states).target, w("w1"));
+    }
+
+    /// Issue #3830: a fan-in moved to the code model as it ran out of time on w1 goes to
+    /// another member than w1 where one takes that model, else to w1; without the escalation
+    /// it goes to w1, its squad's first member.
+    #[tokio::test]
+    async fn a_fan_in_moved_to_the_code_model_prefers_another_member_than_its_light_try() {
+        let peer = |name: &str, allowed: &str| {
+            format!(
+                r#"{{ "name": "{name}",
+                     "hello": {{ "capabilities": ["copilot"],
+                                 "shares": [{{ "name": "app", "access": "workspace-write",
+                                               "worktrees": true }}],
+                                 "models": {{ "copilot": {{ "allowed": [{allowed}] }} }} }},
+                     "messages": [{{ "type": "load", "running": 0, "queued": 0, "slots": 2 }}] }}"#
+            )
+        };
+        let picked = async |w2_allows: &str, escalated: bool| {
+            let both = [peer("w1", r#""light", "big""#), peer("w2", w2_allows)].join(",");
+            let agent = crate::plan::testing::boss_with(&both).await;
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while agent.peers().iter().filter(|p| p.load.is_some()).count() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("both stand-ins connect");
+            let plan = Plan::parse("join #devs:app model=big Join them").unwrap();
+            let mut squads = SquadStore::default();
+            squads.set("devs", vec!["w1".into(), "w2".into()]).unwrap();
+            let mut ctx = RunContext::default();
+            if escalated {
+                let escalation = crate::plan::Escalation {
+                    light: "light".into(),
+                    code: "big".into(),
+                    stays: None,
+                    peer: Some("w1".into()),
+                    machine: None,
+                };
+                ctx.resume.escalated.insert("join".into(), escalation);
+            }
+            let choice = pick_peer(
+                &agent,
+                &plan.steps[0],
+                &squads,
+                &ctx,
+                None,
+                None,
+                &CheckHistory::default(),
+                &[],
+                None,
+                None,
+                false,
+                false,
+                &crate::plan::managed::Carries::default(),
+                |_| None,
+            );
+            let name = choice.unwrap().peer.name;
+            agent.shutdown().await;
+            name
+        };
+        assert_eq!(picked(r#""light", "big""#, false).await, "w1");
+        assert_eq!(picked(r#""light", "big""#, true).await, "w2");
+        assert_eq!(picked(r#""light""#, true).await, "w1");
     }
 
     /// PIN-2 (#2400): a step pinned to w1, connected, that placement leaves out for something

@@ -1627,6 +1627,11 @@ impl Inner {
                     left.push(file.left.clone());
                 }
             }
+            let first = applied.conflicts.iter().filter(|p| !joined.contains(p));
+            let conflicts = u32::try_from(joined.len() + first.count()).unwrap_or(u32::MAX);
+            if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+                served.conflicts = Some(conflicts);
+            }
         }
         // The step's kept work that applies without conflicts is its first attempt's work, as it
         // was: no model runs on it (#2176).

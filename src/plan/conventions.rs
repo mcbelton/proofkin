@@ -904,6 +904,18 @@ impl Linked {
         (squads.get(squad).is_some() || squads.is_any(squad)).then_some(squad)
     }
 
+    /// The model and effort the plan conventions of `step`'s folder give code work (`models:
+    /// code ...`), if they do.
+    pub(super) fn code_model(
+        &self,
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Option<&WorkModel> {
+        let conventions = &self.of_step(step, peers, squads)?.conventions;
+        conventions.models.get(&Work::Code)
+    }
+
     /// The labels pull request step `step` adds to the pull request it opens: its own
     /// (`labels=`), then those the plan conventions of its folder's repository give its pull
     /// requests (`pr_labels:`), each once, case aside, as GitHub tells labels apart. The

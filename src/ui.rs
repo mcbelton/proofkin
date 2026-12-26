@@ -4401,6 +4401,12 @@ impl PlanProgress {
                 .and_then(|r| r.automatic.as_ref())
                 .map(|r| r.avoid.clone())
                 .unwrap_or_default(),
+            escalated: self
+                .resumes
+                .as_ref()
+                .and_then(|r| r.automatic.as_ref())
+                .map(|r| r.escalated.clone())
+                .unwrap_or_default(),
             redo: self
                 .resumes
                 .as_ref()

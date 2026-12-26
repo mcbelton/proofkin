@@ -1355,12 +1355,32 @@ function stepModelSkips(t, shown, nowMs = Date.now()) {
   return [`waiting: ${name}'s ${why(w)}; it goes to ${name} again at ${stamp(w.skipped_until_ms)}, or move it (Move to…)`];
 }
 
-/** What step task `t`'s card says of why the boss sent it where it runs or ran (`card.placed`,
- * #1943), but for what its card says already: its progress (while that shows) or its note,
- * including a move they say in other words (#2783). Null when that leaves nothing. */
-function stepPlacedText(t) {
+/** The parts of why the boss sent a step where it runs (`placed`): each but the last ends at a
+ * "; ", and the two that say how a fan-in that ran out of time goes on, "join ran out of time on
+ * light; trying again on big", are one (#3830). */
+function placedParts(placed) {
+  const parts = [];
+  for (const part of String(placed).split("; ")) {
+    if (part.startsWith("trying again on ") && parts.length && isEscalationPart(parts.at(-1))) {
+      parts[parts.length - 1] += `; ${part}`;
+    } else if (part) {
+      parts.push(part);
+    }
+  }
+  return parts;
+}
+
+/** Whether `part` (of placedParts) says how a fan-in that ran out of time goes on. */
+function isEscalationPart(part) {
+  return /^\S+ ran out of time on /.test(part);
+}
+
+/** The parts of why the boss sent step task `t` where it runs or ran (`card.placed`, #1943), but
+ * for what its card says already: its progress (while that shows) or its note, including a move
+ * they say in other words (#2783). */
+function stepPlacedParts(t) {
   const placed = t.card?.placed;
-  if (!placed) return null;
+  if (!placed) return [];
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
   const moves = shown.map((text) => stepMoveFolded(text).move).filter(Boolean);
@@ -1369,8 +1389,27 @@ function stepPlacedText(t) {
     return shown.some((text) => text.includes(part))
       || (move && moves.some((m) => m.from === move.from && m.by === move.by));
   };
-  const parts = placed.split("; ").filter((part) => part && !said(part));
-  return parts.length ? parts.join("; ") : null;
+  return placedParts(placed).filter((part) => !said(part));
+}
+
+/** What step task `t`'s card says of why the boss sent it where it runs or ran, but for a
+ * timed-out fan-in's own line (stepEscalationText). Null when that leaves nothing. */
+function stepPlacedText(t) {
+  return stepPlacedParts(t).filter((part) => !isEscalationPart(part)).join("; ") || null;
+}
+
+/** What step task `t`'s card says of a fan-in that ran out of time (#3830): the model it tries
+ * again on, or why it stays on its light one. Null for any other step, or once said. */
+function stepEscalationText(t) {
+  return stepPlacedParts(t).find(isEscalationPart) ?? null;
+}
+
+/** How many files fan-in step task `t`'s merge left with conflicts for its model (#3830), in
+ * words. Null for another step, before it merged, and from an older member. */
+function stepConflictsText(t) {
+  const count = t.progress?.conflicts ?? t.card?.conflicts;
+  if (typeof count !== "number") return null;
+  return `Its merge left ${count ? nOf(count, "conflicted file") : "no conflicted files"} for its model`;
 }
 
 /** What plan step task `t`'s card says of what became of it when the boss restarted while its
@@ -1632,6 +1671,15 @@ function taskNode(t, planGoing = false) {
     const log = stepLogNode(t);
     if (log) node.append(log);
   }
+  // A fan-in: how it goes on once it ran out of time, and what its merge left to resolve (#3830).
+  const escalation = stepEscalationText(t);
+  if (escalation) {
+    node.append(el("p", {
+      class: "task-meta step-escalation", title: "The model it runs on after it ran out of time", text: escalation,
+    }));
+  }
+  const conflicts = stepConflictsText(t);
+  if (conflicts) node.append(el("p", { class: "task-meta step-conflicts", text: conflicts }));
   const difference = ciRustDifference(t.card?.activity?.rounds?.at(-1), t);
   if (difference) node.append(el("p", { class: "task-meta warn-text", text: difference }));
   // A signed result can outlast its entry in the three latest events.

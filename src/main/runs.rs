@@ -70,6 +70,7 @@ or a run downloaded from the web UI (its patches aren't checked then)
 Each failed step runs again where the plan put it, unless you say otherwise:
   proofkin runs resume <run-id> --profile alice
   proofkin runs resume <run-id> --on review=@fast:app --profile alice
+  proofkin runs resume <run-id> --model review=claude-opus-5.5 --effort review=high --profile alice
 Send a failed step's work back with what it found: the model steps whose work it built on
 are done again first (each from its own work, told the failed step's result), then it runs
 again:
@@ -86,6 +87,12 @@ card › Resume…). Sign-offs for you (approve @me) are answered here: /approve
         /// Run this failed step again on another peer or folder (repeatable).
         #[arg(long = "on", value_name = "STEP=@peer:folder")]
         on: Vec<String>,
+        /// Run this failed step again on another model (repeatable).
+        #[arg(long = "model", value_name = "STEP=MODEL")]
+        model: Vec<String>,
+        /// Run this failed step again at another reasoning effort (repeatable).
+        #[arg(long = "effort", value_name = "STEP=EFFORT")]
+        effort: Vec<String>,
         /// What you add for the steps whose work is sent back.
         #[arg(long)]
         note: Option<String>,
@@ -160,13 +167,15 @@ pub(super) async fn run_runs(command: RunsCommand) -> Result<()> {
             id,
             send_back,
             on,
+            model,
+            effort,
             note,
             wait,
             network,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let ask = proofkin::resume::Ask::of_cli(&send_back, &on, note)?;
+            let ask = proofkin::resume::Ask::of_cli(&send_back, &on, &model, &effort, note)?;
             resume_run(&profile, &id, &ask, Duration::from_secs(wait), network).await?;
         }
         RunsCommand::List { profile } => {
@@ -420,6 +429,14 @@ async fn resume_run(
     );
     for (step, place) in &resumed.moved {
         println!("  step {step} runs on {place}");
+    }
+    for (step, given) in &resumed.models {
+        if let Some(model) = &given.model {
+            println!("  step {step} runs with model={model}");
+        }
+        if let Some(effort) = &given.effort {
+            println!("  step {step} runs with effort={effort}");
+        }
     }
     for (step, rework) in &resumed.redo {
         let found: Vec<String> = rework.found.iter().map(|f| f.step.clone()).collect();

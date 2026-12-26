@@ -25,9 +25,11 @@ use crate::audit::{HoldCarried, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{EvidenceKind, GitCommit};
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::Access;
+use crate::plan::conventions::Linked;
 use crate::plan::{
-    self, ANY_SQUAD, Found, Plan, Problem, Recipients, Resume, Rework, RunCancellation, RunContext,
-    SquadStore, Step, StepState, Target, TimedOut, WorkLog, WorkRecord, result_labels,
+    self, ANY_SQUAD, Escalation, Escalations, Found, Plan, Problem, Recipients, Resume, Rework,
+    RunCancellation, RunContext, SquadStore, Step, StepModel, StepState, Target, TimedOut, WorkLog,
+    WorkRecord, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::pulls::retry::{self, PullRepo, Receipt};
@@ -54,12 +56,18 @@ pub enum GoOn {
     /// It runs again: where the plan put it, or `on` (`@peer:folder`, `@peer`, `#squad:folder`
     /// or `#squad`; see [`parse_on`]), which the plan check must accept; with `timeout`, a
     /// timeout of its own, written as the plan's `timeout=` (such as `2h`), say for one its
-    /// timeout cancelled (#1629).
+    /// timeout cancelled (#1629); with `model` or `effort`, on another model or at another
+    /// reasoning effort, written as the plan's `model=` and `effort=`, which the plan check
+    /// must accept too (#3830).
     Again {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// It sends the work it built on back with its result: the model steps that made that
     /// work are done again with what it found (see [`send_back_to`]), then it runs again.
@@ -79,25 +87,57 @@ pub struct Ask {
 }
 
 impl Ask {
-    /// What `proofkin runs resume` asks with `--send-back STEP`, `--on STEP=@peer:folder` and
-    /// `--note TEXT`.
-    pub fn of_cli(send_back: &[String], on: &[String], note: Option<String>) -> Result<Self> {
+    /// What `proofkin runs resume` asks with `--send-back STEP`, `--on STEP=@peer:folder`,
+    /// `--model STEP=MODEL`, `--effort STEP=EFFORT` and `--note TEXT`. A step may be given one
+    /// each of `--on`, `--model` and `--effort`, or `--send-back` alone.
+    pub fn of_cli(
+        send_back: &[String],
+        on: &[String],
+        model: &[String],
+        effort: &[String],
+        note: Option<String>,
+    ) -> Result<Self> {
         let mut steps = BTreeMap::new();
         for step in send_back {
             if steps.insert(step.clone(), GoOn::SendBack).is_some() {
                 bail!("--send-back {step} is given twice");
             }
         }
-        for given in on {
-            let (step, place) = given.split_once('=').with_context(|| {
-                format!("--on {given}: say which step runs where: STEP=@peer:folder")
-            })?;
-            let again = GoOn::Again {
-                on: Some(place.to_owned()),
-                timeout: None,
-            };
-            if steps.insert(step.to_owned(), again).is_some() {
-                bail!("step {step} is given more than one way to go on: --send-back or one --on");
+        for (option, form, all) in [
+            ("--on", "runs where: STEP=@peer:folder", on),
+            ("--model", "runs on which model: STEP=MODEL", model),
+            (
+                "--effort",
+                "runs at which reasoning effort: STEP=EFFORT",
+                effort,
+            ),
+        ] {
+            for given in all {
+                let (step, value) = given
+                    .split_once('=')
+                    .with_context(|| format!("{option} {given}: say which step {form}"))?;
+                let go_on = steps.entry(step.to_owned()).or_insert(GoOn::Again {
+                    on: None,
+                    timeout: None,
+                    model: None,
+                    effort: None,
+                });
+                let GoOn::Again {
+                    on, model, effort, ..
+                } = go_on
+                else {
+                    bail!(
+                        "step {step} is given more than one way to go on: --send-back or {option}, not both"
+                    );
+                };
+                let choice = match option {
+                    "--on" => on,
+                    "--model" => model,
+                    _ => effort,
+                };
+                if choice.replace(value.to_owned()).is_some() {
+                    bail!("step {step} is given more than one {option}");
+                }
             }
         }
         Ok(Self { steps, note })
@@ -187,6 +227,10 @@ pub struct Automatic {
     /// Squad steps stay in their squads, but don't go back to these members.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub avoid: BTreeMap<String, String>,
+    /// The fan-ins that ran out of time, and how each goes on: on the plan's code model, or on
+    /// its light one again, and why (#3830).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub escalated: BTreeMap<String, Escalation>,
 }
 
 impl Automatic {
@@ -253,6 +297,7 @@ impl Automatic {
             try_number,
             message: format!("resumed run {id} automatically: {reason}; try {try_number} of {max}"),
             avoid,
+            escalated: BTreeMap::new(),
         };
         Ok(Some((automatic, reason)))
     }
@@ -270,7 +315,13 @@ impl Automatic {
                 };
                 let timed_out = TimedOut::of_error(error)?;
                 let timeout = Some(plan::timeout_text(timed_out.doubled()));
-                Some((record.step.id.clone(), GoOn::Again { on: None, timeout }))
+                let again = GoOn::Again {
+                    on: None,
+                    timeout,
+                    model: None,
+                    effort: None,
+                };
+                Some((record.step.id.clone(), again))
             })
             .collect();
         Ask { steps, note: None }
@@ -283,8 +334,8 @@ impl Automatic {
 
 /// What a run that resumes another is kept with while it goes (so that after its agent
 /// restarts it goes on as it started): the run it resumes, the steps it reuses from it, the
-/// steps it runs elsewhere than the plan put them or with another timeout, and those it does
-/// again first.
+/// steps it runs elsewhere than the plan put them or with another timeout, model or effort,
+/// and those it does again first.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Resuming {
     pub run: String,
@@ -296,6 +347,11 @@ pub struct Resuming {
     /// seconds (see [`GoOn::Again`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timeouts: BTreeMap<String, u64>,
+    /// The steps that run on another model or at another reasoning effort than the plan gives
+    /// them, and theirs: as their resume gave them, or as a fan-in that ran out of time goes on
+    /// (#3830).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, StepModel>,
     #[serde(default)]
     pub redo: BTreeMap<String, Rework>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +385,16 @@ pub fn set_timeouts(plan: &mut Plan, timeouts: &BTreeMap<String, u64>) {
     for step in &mut plan.steps {
         if let Some(secs) = timeouts.get(&step.id) {
             step.timeout = Some(*secs);
+        }
+    }
+}
+
+/// Gives the steps of `plan` that `models` names the model and effort it says.
+pub fn set_models(plan: &mut Plan, models: &BTreeMap<String, StepModel>) {
+    for step in &mut plan.steps {
+        if let Some(given) = models.get(&step.id) {
+            step.model.clone_from(&given.model);
+            step.effort.clone_from(&given.effort);
         }
     }
 }
@@ -386,6 +452,8 @@ pub struct Resumed {
     pub moved: BTreeMap<String, String>,
     /// The steps that run with another timeout than the plan gives them, and theirs (seconds).
     pub timeouts: BTreeMap<String, u64>,
+    /// The steps that run on another model or effort than the plan gives them, and theirs.
+    pub models: BTreeMap<String, StepModel>,
     /// The steps done again from their earlier work first, with what failed steps found in it.
     pub redo: BTreeMap<String, Rework>,
     /// The reused steps' results, as re-checked now (a done step with its patch).
@@ -823,12 +891,15 @@ fn prepare_with(
         .with_context(|| format!("run {id}'s plan doesn't parse now"))?;
     let mut plan = written.clone();
     // As it ran: a step an earlier resume moved stays where it went, and one it gave another
-    // timeout keeps it.
+    // timeout, model or effort keeps it.
     for step in &mut plan.steps {
         if let Some(ran) = earlier.steps.iter().find(|s| s.step.id == step.id) {
             step.target = ran.step.target.clone();
             step.share = ran.step.share.clone();
             step.timeout = ran.step.timeout;
+            // Even to none: a fan-in's code model may take no effort of its plan's (#3830).
+            step.model.clone_from(&ran.step.model);
+            step.effort.clone_from(&ran.step.effort);
         }
     }
     let dir = runs_dir.join(&earlier.id);
@@ -899,13 +970,7 @@ fn prepare_with(
                 "step {name} of run {id} is done: only a step that didn't finish runs elsewhere or sends its work back"
             );
         }
-        if let GoOn::Again {
-            timeout: Some(timeout),
-            ..
-        } = how
-        {
-            timeout_of(step, timeout).with_context(|| format!("step {name}"))?;
-        }
+        check_settings(step, how).with_context(|| format!("step {name}"))?;
         match how {
             GoOn::Again {
                 on: Some(place), ..
@@ -1069,7 +1134,13 @@ fn prepare_with(
         .collect();
     let workiq = reused_workiq(runs_dir, &earlier, &reused);
     for step in &mut plan.steps {
-        let Some(GoOn::Again { on, timeout }) = ask.steps.get(&step.id) else {
+        let Some(GoOn::Again {
+            on,
+            timeout,
+            model,
+            effort,
+        }) = ask.steps.get(&step.id)
+        else {
             continue;
         };
         if let Some(place) = on {
@@ -1082,15 +1153,15 @@ fn prepare_with(
         if let Some(timeout) = timeout {
             step.timeout = Some(timeout_of(step, timeout)?);
         }
+        if let Some(model) = model {
+            step.model = Some(model_of(step, model)?);
+        }
+        if let Some(effort) = effort {
+            step.effort = Some(effort_of(step, effort)?);
+        }
     }
     // Moved now, or by an earlier resume of the run.
-    let moved: BTreeMap<String, String> = plan
-        .steps
-        .iter()
-        .zip(&written.steps)
-        .filter(|(now, then)| place_of(now) != place_of(then))
-        .map(|(now, _)| (now.id.clone(), place_of(now)))
-        .collect();
+    let moved = moved_steps(&plan, &written);
     // Given another timeout now, or by an earlier resume.
     let timeouts: BTreeMap<String, u64> = plan
         .steps
@@ -1099,6 +1170,8 @@ fn prepare_with(
         .filter(|(now, then)| now.timeout != then.timeout)
         .filter_map(|(now, _)| Some((now.id.clone(), now.timeout?)))
         .collect();
+    // And another model or effort.
+    let models = other_models(&plan, &written);
     Ok(Resumed {
         earlier,
         plan,
@@ -1106,6 +1179,7 @@ fn prepare_with(
         runs,
         moved,
         timeouts,
+        models,
         redo,
         finished,
         workiq,
@@ -1116,6 +1190,34 @@ fn prepare_with(
     })
 }
 
+/// The steps of `plan` that run elsewhere than `written`, the plan as its text has it, puts
+/// them, and where (`@peer:folder`).
+fn moved_steps(plan: &Plan, written: &Plan) -> BTreeMap<String, String> {
+    plan.steps
+        .iter()
+        .zip(&written.steps)
+        .filter(|(now, then)| place_of(now) != place_of(then))
+        .map(|(now, _)| (now.id.clone(), place_of(now)))
+        .collect()
+}
+
+/// The steps of `plan` that run on another model or effort than `written`, the plan as its text
+/// has it, gives them, and theirs.
+fn other_models(plan: &Plan, written: &Plan) -> BTreeMap<String, StepModel> {
+    plan.steps
+        .iter()
+        .zip(&written.steps)
+        .filter(|(now, then)| (&now.model, &now.effort) != (&then.model, &then.effort))
+        .map(|(now, _)| {
+            let model = StepModel {
+                model: now.model.clone(),
+                effort: now.effort.clone(),
+            };
+            (now.id.clone(), model)
+        })
+        .collect()
+}
+
 /// The seconds of `timeout`, a timeout for `step` to run again with, written as the plan's
 /// `timeout=` is (see [`GoOn::Again`]).
 fn timeout_of(step: &Step, timeout: &str) -> Result<u64> {
@@ -1123,6 +1225,49 @@ fn timeout_of(step: &Step, timeout: &str) -> Result<u64> {
         bail!("an availability step takes no timeout=");
     }
     plan::parse_timeout(timeout)
+}
+
+/// The model `model` for `step` to run again on, written as the plan's `model=` is (see
+/// [`GoOn::Again`]). Whether its peer offers it is the plan check's to say.
+fn model_of(step: &Step, model: &str) -> Result<String> {
+    if !step.runs_model() {
+        bail!("it runs no model of its own, so it takes no model=");
+    }
+    let model = model.trim();
+    crate::models::check_name(model)?;
+    Ok(model.to_owned())
+}
+
+/// The reasoning effort `effort` for `step` to run again at, as [`model_of`] is its model.
+fn effort_of(step: &Step, effort: &str) -> Result<String> {
+    if !step.runs_model() {
+        bail!("it runs no model of its own, so it takes no effort=");
+    }
+    crate::models::check_effort(effort)?;
+    Ok(effort.trim().to_ascii_lowercase())
+}
+
+/// Checks the timeout, model and effort that `go_on` gives `step`, if it gives any.
+fn check_settings(step: &Step, go_on: &GoOn) -> Result<()> {
+    let GoOn::Again {
+        on: _,
+        timeout,
+        model,
+        effort,
+    } = go_on
+    else {
+        return Ok(());
+    };
+    if let Some(timeout) = timeout {
+        timeout_of(step, timeout)?;
+    }
+    if let Some(model) = model {
+        model_of(step, model)?;
+    }
+    if let Some(effort) = effort {
+        effort_of(step, effort)?;
+    }
+    Ok(())
 }
 
 /// What step `id` took the last time it was placed on a member, as run ledger `ledger` kept it
@@ -1392,6 +1537,7 @@ impl Resumed {
             finished: self.finished.clone(),
             sent: BTreeMap::new(),
             avoid: BTreeMap::new(),
+            escalated: BTreeMap::new(),
             redo: self.redo.clone(),
             pulls: self.pulls.clone(),
             kept_branches: self.kept_branches.clone(),
@@ -1418,6 +1564,30 @@ impl Resumed {
         running_plan(&self.plan, &self.reused)
     }
 
+    /// The fan-ins of its run that ran out of time, for an automatic resume, which runs them
+    /// on the plan's code model (#3830), but for those a resume gave a model or effort; none
+    /// when no other fan-in did.
+    fn escalations(&self, profile: &Profile) -> Result<Option<Escalations>> {
+        let ready = self.plan.prepare(&profile.knowledge(), &profile.skills())?;
+        let ended = self.earlier.steps.iter().map(|s| (&s.step, &s.state));
+        Ok(Escalations::of(
+            ready,
+            ended,
+            &self.models,
+            &self.finished,
+            || Linked::of(profile),
+        ))
+    }
+
+    /// Runs `plan` instead: its plan with some steps moved or on another model.
+    fn run_instead(&mut self, plan: Plan) -> Result<()> {
+        let written = Plan::parse(&self.earlier.plan_text)?;
+        self.moved = moved_steps(&plan, &written);
+        self.models = other_models(&plan, &written);
+        self.plan = plan;
+        Ok(())
+    }
+
     /// What the new run is kept with while it goes (see [`Resuming`]).
     pub fn resuming(&self) -> Resuming {
         Resuming {
@@ -1425,6 +1595,7 @@ impl Resumed {
             reused: self.reused.clone(),
             moved: self.moved.clone(),
             timeouts: self.timeouts.clone(),
+            models: self.models.clone(),
             redo: self.redo.clone(),
             automatic: None,
             pulls: self.pulls.clone(),
@@ -1508,7 +1679,10 @@ impl Resumed {
     /// doesn't), when its timeout cancelled it, how long it ran and had waited at its member
     /// (`timed_out`, in seconds; null where its run didn't say), and what it took the last time
     /// it ran, from the run's ledger `ledger` (`last_run`, see [`last_run`]), for the dialog to
-    /// offer it another timeout (#1629, #2535).
+    /// offer it another timeout (#1629, #2535). It says too whether it takes a model and an
+    /// effort (`takes_model`: it runs a model), the `provider` whose models it runs, and the
+    /// `model` and `effort` it ran with, its own or the plan's (null: its member's default), for
+    /// the dialog to offer others (#3830).
     pub fn preview(
         &self,
         peers: &[PeerInfo],
@@ -1586,6 +1760,10 @@ impl Resumed {
                 } else {
                     Vec::new()
                 };
+                let takes_model = step.runs_model();
+                let as_ran = |own: &Option<String>, plans: &Option<String>| {
+                    own.clone().or(plans.clone()).filter(|_| takes_model)
+                };
                 Some(json!({
                     "step": step.id,
                     "cancelled": cancelled,
@@ -1602,6 +1780,10 @@ impl Resumed {
                     "places": places,
                     "timeout_secs": step.timeout,
                     "takes_timeout": step.availability.is_none(),
+                    "takes_model": takes_model,
+                    "provider": step.provider,
+                    "model": as_ran(&step.model, &self.plan.model),
+                    "effort": as_ran(&step.effort, &self.plan.effort),
                     "timed_out": timed_out.map(|t| {
                         json!({ "ran_secs": t.ran, "waited_secs": t.waited })
                     }),
@@ -1969,6 +2151,7 @@ impl ReadyResume {
         if let Some(automatic) = &self.automatic {
             println!("{}", automatic.message);
             resume.avoid.clone_from(&automatic.avoid);
+            resume.escalated.clone_from(&automatic.escalated);
         }
         let run_id = crate::runs::new_run_id();
         let tracking = match resumed.tracked() {
@@ -2423,6 +2606,8 @@ mod tests {
         let cli = Ask::of_cli(
             &["review".into()],
             &["test=@fast:app".into()],
+            &[],
+            &[],
             Some("mind the docs".into()),
         )
         .unwrap();
@@ -2442,11 +2627,66 @@ mod tests {
             GoOn::Again {
                 on: None,
                 timeout: None,
+                model: None,
+                effort: None,
             }
         );
-        assert!(Ask::of_cli(&["review".into()], &["review=@fast".into()], None).is_err());
-        assert!(Ask::of_cli(&["a".into(), "a".into()], &[], None).is_err());
-        assert!(Ask::of_cli(&[], &["review".into()], None).is_err());
+        // A step's place, model and effort are one way to go on (#3830).
+        let cli = Ask::of_cli(
+            &[],
+            &["review=@fast:app".into()],
+            &["review=gpt-5.5".into(), "test=o9".into()],
+            &["review=high".into()],
+            None,
+        )
+        .unwrap();
+        let api: Ask = serde_json::from_value(json!({
+            "steps": {
+                "review": {
+                    "how": "again", "on": "@fast:app", "model": "gpt-5.5", "effort": "high",
+                },
+                "test": { "how": "again", "model": "o9" },
+            },
+        }))
+        .unwrap();
+        assert_eq!(cli, api);
+        let refused = |send_back: &[&str], on: &[&str], model: &[&str], effort: &[&str]| {
+            let given = |texts: &[&str]| -> Vec<String> {
+                texts.iter().map(|text| (*text).to_owned()).collect()
+            };
+            let (send_back, on) = (given(send_back), given(on));
+            Ask::of_cli(&send_back, &on, &given(model), &given(effort), None)
+                .unwrap_err()
+                .to_string()
+        };
+        for (why, said) in [
+            (
+                refused(&["review"], &["review=@fast"], &[], &[]),
+                "--send-back or --on",
+            ),
+            (refused(&["a", "a"], &[], &[], &[]), "given twice"),
+            (refused(&[], &["review"], &[], &[]), "STEP=@peer:folder"),
+            (
+                refused(&[], &["a=@fast", "a=@slow"], &[], &[]),
+                "more than one --on",
+            ),
+            (
+                refused(&["review"], &[], &["review=o9"], &[]),
+                "--send-back or --model",
+            ),
+            (
+                refused(&["review"], &[], &[], &["review=low"]),
+                "--send-back or --effort",
+            ),
+            (
+                refused(&[], &[], &["a=o9", "a=gpt-5.5"], &[]),
+                "more than one --model",
+            ),
+            (refused(&[], &[], &["o9"], &[]), "STEP=MODEL"),
+            (refused(&[], &[], &[], &["high"]), "STEP=EFFORT"),
+        ] {
+            assert!(why.contains(said), "{why}");
+        }
         for bad in [
             json!({ "steps": { "review": { "how": "later" } } }),
             json!({ "stpes": {} }),
@@ -2779,7 +3019,7 @@ mod tests {
             runs.path(),
             "run-1",
             "boss-id",
-            &Ask::of_cli(&[], &["b=@fast".into()], None).unwrap(),
+            &Ask::of_cli(&[], &["b=@fast".into()], &[], &[], None).unwrap(),
         )
         .unwrap();
         assert_eq!(moved.moved["b"], "@fast:app");
@@ -2819,7 +3059,8 @@ mod tests {
                 &text,
                 &[("impl", done), ("review", failed)],
             );
-            let ask = Ask::of_cli(&["review".into()], &[], Some("keep the API".into())).unwrap();
+            let note = Some("keep the API".into());
+            let ask = Ask::of_cli(&["review".into()], &[], &[], &[], note).unwrap();
             let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
             assert_eq!(resumed.runs, ["impl", "review"]);
             assert!(resumed.reused.is_empty());
@@ -2856,7 +3097,8 @@ review after impl @w:app apply=impl check it";
             assert_eq!(plain.runs, ["impl", "review"]);
             assert!(plain.redo.is_empty());
 
-            let ask = Ask::of_cli(&["review".into()], &[], Some("leave a patch".into())).unwrap();
+            let note = Some("leave a patch".into());
+            let ask = Ask::of_cli(&["review".into()], &[], &[], &[], note).unwrap();
             let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
             assert_eq!(resumed.runs, ["impl", "review"]);
             assert!(resumed.reused.is_empty());
@@ -3049,6 +3291,210 @@ review after impl @w:app apply=impl check it";
             let refused = format!("{refused:#}");
             assert!(
                 refused.starts_with("step docs: ") && refused.contains(said),
+                "{refused}"
+            );
+        }
+    }
+
+    /// Issue #3830: a run resumed with its fan-in on the plan's code model and moved to its
+    /// squad keeps both when the boss restarts during it, and when its own run is resumed in
+    /// turn, whose automatic resume leaves it there. The plan's `model:` counts as the model
+    /// of the steps the fan-in applies.
+    #[test]
+    fn a_fan_in_moved_to_the_code_model_keeps_it_after_a_restart_and_in_the_next_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        let text = "model: big\none #devs:app Write one\ntwo #devs:app Write two\n\
+                    join after one,two @w:app apply=one,two model=light timeout=15m Join them";
+        let done = StepState::Done {
+            peer: "w".into(),
+            output: "did it".into(),
+            evidence: None,
+            verified: false,
+            patch: Some("diff --git a/a.md b/a.md".into()),
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let timed_out = TimedOut {
+            timeout: 900,
+            ran: Some(900),
+            waited: None,
+        };
+        let late = StepState::failed(Some("w".into()), timed_out.to_string());
+        let ended = [("one", done.clone()), ("two", done), ("join", late)];
+        saved(&runs, "boss-id", text, &ended);
+        let ask = Ask::default();
+        let mut resumed = prepare(&runs, "run-1", "boss-id", &ask).unwrap();
+        let mut squads = SquadStore::default();
+        squads.set("devs", vec!["w".into()]).unwrap();
+        let mut plan = resumed.plan.clone();
+        let escalated = resumed.escalations(&profile).unwrap().unwrap().apply(
+            &mut plan,
+            &[takeover_peer("w", false)],
+            &squads,
+            &Recipients::default(),
+        );
+        assert_eq!(
+            escalated["join"].line("join"),
+            "join ran out of time on light; trying again on big"
+        );
+        resumed.run_instead(plan).unwrap();
+
+        let kept: Resuming =
+            serde_json::from_value(serde_json::to_value(resumed.resuming()).unwrap()).unwrap();
+        let mut restarted = Plan::parse(text).unwrap();
+        set_models(&mut restarted, &kept.models);
+        assert_eq!(restarted.steps[2].model.as_deref(), Some("big"));
+        assert_eq!(kept.moved["join"], "#devs:app");
+
+        let states: BTreeMap<String, StepState> = ended
+            .iter()
+            .map(|(step, state)| ((*step).to_owned(), state.clone()))
+            .collect();
+        let mut again = RunRecord::new("boss", "boss-id", text, &resumed.plan, &states, 0);
+        again.id = "run-2".into();
+        again.automatic_resume = Some(Automatic {
+            try_number: 1,
+            message: "join timed out".into(),
+            avoid: BTreeMap::new(),
+            escalated,
+        });
+        again.save(&runs).unwrap();
+        let next = prepare(&runs, "run-2", "boss-id", &ask).unwrap();
+        assert_eq!(next.plan.steps[2].model.as_deref(), Some("big"));
+        assert_eq!(next.plan.steps[2].target, Target::Squad("devs".into()));
+        assert!(next.escalations(&profile).unwrap().is_none());
+    }
+
+    /// Issue #3830: a fan-in whose resume gave it a model or an effort keeps it when it runs
+    /// out of time again: the automatic resume doesn't move it to the plan's code model.
+    #[test]
+    fn a_late_fan_in_keeps_the_model_or_effort_its_owner_gave_it() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        let text = "one @w:app model=big Write one\ntwo @w:app model=big Write two\n\
+                    join after one,two @w:app apply=one,two model=light Join them";
+        let timed_out = TimedOut {
+            timeout: 900,
+            ran: Some(900),
+            waited: None,
+        };
+        let late = StepState::failed(Some("w".into()), timed_out.to_string());
+        saved(&runs, "boss-id", text, &[("join", late.clone())]);
+        let plain = prepare(&runs, "run-1", "boss-id", &Ask::default()).unwrap();
+        assert!(plain.escalations(&profile).unwrap().is_some());
+
+        let states = BTreeMap::from([("join".to_owned(), late)]);
+        for (setting, value, ran_on) in [
+            ("model", "own", (Some("own"), None)),
+            ("effort", "high", (Some("light"), Some("high"))),
+        ] {
+            let mut go_on = json!({ "how": "again" });
+            go_on[setting] = json!(value);
+            let ask = serde_json::from_value(json!({ "steps": { "join": go_on } })).unwrap();
+            let resumed = prepare(&runs, "run-1", "boss-id", &ask).unwrap();
+            let mut again = RunRecord::new("boss", "boss-id", text, &resumed.plan, &states, 0);
+            again.id = "run-2".into();
+            again.save(&runs).unwrap();
+            let next = prepare(&runs, "run-2", "boss-id", &Ask::default()).unwrap();
+            assert!(next.escalations(&profile).unwrap().is_none());
+            let join = &next.plan.steps[2];
+            assert_eq!((join.model.as_deref(), join.effort.as_deref()), ran_on);
+        }
+    }
+
+    /// Issue #3830: a failed step runs again on the model and at the effort its resume gives,
+    /// over the plan's own; the other steps keep theirs. A restart keeps them, and so does a
+    /// later resume of its run, which may change one of the two. A name that is no model or
+    /// effort, and a step that runs no model, are refused, naming the step.
+    #[test]
+    fn a_failed_step_runs_again_on_the_model_and_effort_its_resume_gives() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "model: gpt-5.5\neffort: low\nreview @w:app effort=medium Review it\n\
+                    docs after review @w:app Write the docs\nok after docs approve @me Fine?";
+        let failed = StepState::failed(Some("w".into()), "it gave up".into());
+        let skipped = StepState::Skipped {
+            reason: "step review did not succeed".into(),
+        };
+        let ended = [
+            ("review", failed),
+            ("docs", skipped.clone()),
+            ("ok", skipped),
+        ];
+        saved(runs.path(), "boss-id", text, &ended);
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = crate::skills::Skills::new(dir.path().join("skills"));
+        let settings = |plan: &Plan| -> Vec<String> {
+            let ready = plan.prepare(&kb, &skills).unwrap();
+            let of = |step: &Step| {
+                let or_none = |given: &Option<String>| given.clone().unwrap_or("none".into());
+                format!("{} {}", or_none(&step.model), or_none(&step.effort))
+            };
+            ready.steps.iter().map(of).collect()
+        };
+        let asked = |step: &str, given: &[(&str, &str)]| -> Ask {
+            let mut go_on = json!({ "how": "again" });
+            for (setting, value) in given {
+                go_on[*setting] = json!(value);
+            }
+            serde_json::from_value(json!({ "steps": { step: go_on } })).unwrap()
+        };
+
+        let ask = asked(
+            "review",
+            &[("model", "claude-opus-5.5"), ("effort", "High")],
+        );
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+        let chosen = ["claude-opus-5.5 high", "gpt-5.5 low", "none none"];
+        assert_eq!(settings(&resumed.plan), chosen);
+        let kept = serde_json::to_value(resumed.resuming()).unwrap();
+        let kept: Resuming = serde_json::from_value(kept).unwrap();
+        let mut restarted = Plan::parse(text).unwrap();
+        set_models(&mut restarted, &kept.models);
+        assert_eq!(settings(&restarted), chosen);
+
+        // Its own run, resumed in turn, keeps both, but for the one that resume changes.
+        let states: BTreeMap<String, StepState> = ended
+            .iter()
+            .map(|(step, state)| ((*step).to_owned(), state.clone()))
+            .collect();
+        let mut again = RunRecord::new("boss", "boss-id", text, &resumed.plan, &states, 0);
+        again.id = "run-2".into();
+        again.save(runs.path()).unwrap();
+        let next = prepare(runs.path(), "run-2", "boss-id", &Ask::default()).unwrap();
+        assert_eq!(settings(&next.plan), chosen);
+        assert_eq!(next.resuming().models, kept.models);
+        // The Resume… dialog learns what it ran with: its own, or else the plan's.
+        let ran_with = |id: &str| -> Value {
+            let resumed = prepare(runs.path(), id, "boss-id", &Ask::default()).unwrap();
+            let preview = resumed.preview(&[], &SquadStore::default(), None, |_| Vec::new());
+            let review = &preview["failed"][0];
+            assert_eq!(review["takes_model"], true);
+            json!([review["model"], review["effort"]])
+        };
+        assert_eq!(ran_with("run-1"), json!(["gpt-5.5", "medium"]));
+        assert_eq!(ran_with("run-2"), json!(["claude-opus-5.5", "high"]));
+        let ask = asked("review", &[("effort", "max")]);
+        let next = prepare(runs.path(), "run-2", "boss-id", &ask).unwrap();
+        assert_eq!(settings(&next.plan)[0], "claude-opus-5.5 max");
+
+        for (step, setting, value, said) in [
+            ("review", "model", "no model", "isn't a model name"),
+            ("review", "model", "", "isn't a model name"),
+            ("review", "effort", "huge", "isn't a reasoning effort"),
+            ("ok", "model", "gpt-5.5", "takes no model="),
+            ("ok", "effort", "low", "takes no effort="),
+        ] {
+            let ask = asked(step, &[(setting, value)]);
+            let refused = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap_err();
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.starts_with(&format!("step {step}: ")) && refused.contains(said),
                 "{refused}"
             );
         }
@@ -3258,7 +3704,7 @@ review after impl @w:app apply=impl check it";
             ),
         ];
         saved(runs.path(), &boss.to_string(), text, &ended);
-        let ask = Ask::of_cli(&["check".into()], &[], Some("fix it".into())).unwrap();
+        let ask = Ask::of_cli(&["check".into()], &[], &[], &[], Some("fix it".into())).unwrap();
         let resumed = prepare(runs.path(), "run-1", &boss.to_string(), &ask).unwrap();
         assert_eq!(resumed.runs, ["docs", "check"]);
         let redo = &resumed.resume().redo["docs"];
