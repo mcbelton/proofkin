@@ -29,6 +29,14 @@ const app = loadApp({
 Object.assign(app, {
   toast: (message) => toasts.push(message), planDraftDone: (text) => drafts.push(text),
 });
+const loaded = new Set();
+/** Loads the page's scripts `files` (in ui/), each once however many sections run. */
+function loadUi(...files) {
+  for (const file of files.filter((f) => !loaded.has(f))) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8"), app, { filename: file });
+    loaded.add(file);
+  }
+}
 const submit = () => app.submitSchedule({ preventDefault() {} });
 const parts = { days: [], time: "09:00" };
 const unix = (iso) => Date.parse(iso) / 1000;
@@ -209,9 +217,7 @@ async function live() {
 
 async function claimless() {
   app.URLSearchParams = URLSearchParams;
-  for (const file of ["pane-filter.js", "pane-sections.js"]) {
-    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8"), app, { filename: file });
-  }
+  loadUi("pane-filter.js", "pane-sections.js");
   const win = {
     location: { hash: "#tasks" }, history: { replaceState() {} },
     addEventListener() {}, setTimeout() {}, clearTimeout() {},
@@ -282,6 +288,26 @@ async function focus() {
   composer.focus();
   await pending;
   assert.equal(document.activeElement, composer, "a late reply doesn't take focus back");
+
+  // With a find on, only the cards it shows count: "miss" cards are drawn but hidden.
+  mount(index, "div", 'class="pane-find" id="pane-find"');
+  app.URLSearchParams = URLSearchParams;
+  loadUi("pane-filter.js", "pane-find.js");
+  app.findWin = {
+    location: { hash: "#tasks?q=is%3Aactive+hit", pathname: "/", search: "" }, history: { replaceState() {} },
+    addEventListener() {}, setTimeout() {}, clearTimeout() {},
+  };
+  rows = ["miss-1", "hit-1", "miss-2", "hit-2", "miss-3", "hit-3"].map((name) => ({ ...schedule, name }));
+  await app.loadSchedules();
+  vm.runInContext("paneFindOnPage = paneFind({ win: findWin, storage: null })", app);
+  await press("hit-1", "Delete");
+  assert.equal(document.activeElement, card("hit-2"));
+  // Paused, it no longer matches is:active.
+  await press("hit-2", "Pause");
+  assert.equal(document.activeElement, card("hit-3"));
+  await press("hit-3", "Delete");
+  assert.equal(document.activeElement, $("#schedules-h"));
+  app.paneFindClear();
 }
 
 async function fields() {

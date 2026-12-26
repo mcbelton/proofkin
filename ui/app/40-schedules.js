@@ -264,14 +264,18 @@ function scheduleHistory(s) {
     }, "All runs"));
 }
 
-// Remember the focused card in display order, before a reply replaces the list.
+// Remember the focused card in display order, before a reply replaces the list. Cards the
+// pane's find hides can't take the focus, so they don't count.
 function scheduleFocusTarget(list, focused) {
   const card = focused?.closest?.("[data-schedule]");
   if (!card || !list.contains(card)) return null;
-  const index = [...list.children].indexOf(card);
+  const found = () => [...list.querySelectorAll("[data-schedule]:not(.pane-find-miss)")];
+  const index = Math.max(found().indexOf(card), 0);
   const selector = reconcileFocusSelector(focused, card);
   return () => {
-    const cards = [...list.querySelectorAll("[data-schedule]")];
+    // The find sees the new cards only after this draw: find now, before choosing one.
+    if (typeof paneFindRefresh === "function") paneFindRefresh();
+    const cards = found();
     const same = cards.find((row) => row.dataset.schedule === card.dataset.schedule);
     return (selector && same?.querySelector(selector)) || same
       || cards[Math.min(index, cards.length - 1)] || $("#schedules-h");

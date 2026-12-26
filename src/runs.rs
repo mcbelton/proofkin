@@ -183,7 +183,8 @@ pub struct RunRecord {
     /// [`RunRecord::plan`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
-    /// The schedule that launched this run, kept even if the schedule is deleted.
+    /// The schedule that launched this run, or the run it resumes, kept even if the schedule is
+    /// deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
 }

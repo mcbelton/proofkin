@@ -3203,7 +3203,8 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   opens **Evidence runs** filtered by the schedule's name. There, choose **Started by a
   schedule** for all scheduled runs or a name such as `smoke` to see just its runs. You can
   combine that filter with a verdict or a find such as `since:1w`.
-  Each new scheduled run keeps its name (**Scheduled: smoke**) even after deletion.
+  Each new scheduled run, and any run that resumes it, keeps its name
+  (**Scheduled: smoke**) even after deletion.
   Reusing a name includes both schedules in that name's filter. Older evidence saved
   without a schedule name stays available in the unfiltered list. `proofkin schedule list`
   shows the earlier results newest first, below the last verdict.
