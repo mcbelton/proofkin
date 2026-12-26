@@ -62,14 +62,25 @@ run. Only the pull request step waits for the member, as [above](#the-step-waits
 and with the same card: 15 minutes in a run you resume, and
 [longer](#how-long-an-automatic-resume-waits) in one the boss resumes by itself. So it does when
 no member of its squad is online, when the step is pinned to that member, and when the member
-leaves only once the new run has started. Once the member reconnects, the step opens its pull
-request there, with no alert to the owner. The branch stays on that member, and the step that
-made it isn't run again, even from its kept work.
+leaves only once the new run has started. So it does too when the other members could make the
+branch but may not have the step's work, as those not on a company-managed machine for a work
+repository, if the member holding the branch may. Once the member reconnects, the step opens
+its pull request there, with no alert to the owner.
+
+If another member that can make the branch connects before that, or is added to the squad, the
+pull request ships from the [kept work](#shipping-from-the-kept-work) there. A branch made with
+`pin=strict` stays on its member: the step that made it isn't run again elsewhere, even from its
+kept work.
 
 In a run the boss resumes by itself, the step waits for that member too while another member
-could make the branch but can't take its [kept work](#shipping-from-the-kept-work) now: it is
-paused, runs a release that is too old, or its folder isn't shared with `--worktrees`. If one
-can take it before the member is back, the pull request ships from the kept work there.
+could make the branch but can't take its kept work now: it is paused, runs a release that is too
+old, its folder isn't shared with `--worktrees`, or it may not receive the work's Microsoft 365
+labels. If one can take it before the member is back, the pull request ships from the kept work
+there.
+
+While it waits, the step is **Waiting**, on its card, in the plan's graph and in the run's
+summary, not **Paused**: it goes on by itself. A step whose member its owner paused is still
+**Paused**.
 
 If the step itself stopped on that member, an automatic resume, which keeps a squad step off
 the member it stopped on, still sends it back there: no other member has the branch.
@@ -88,12 +99,14 @@ the longer of:
 - the member's [usual absence](usual-absences.md), if the boss has learned one: a night's
   sleep, say. With several, the longest counts.
 
-The time counts from when the boss saw the member leave, not from the resume, and the step
-always waits at least 15 minutes: the member may be about to connect when the boss itself was
-down. Until then the run goes on: no other automatic resume is used up, you aren't alerted,
-and Tasks lists the step under **Waiting**, not **Needs you**. A step pinned to the member no
-longer holds the resume back for up to an hour either: the new run starts, and the step waits
-there.
+The time counts from when the boss saw the member leave, not from the resume, and by the clock:
+time the boss's machine slept counts too, so the step may be given up on soon after it wakes.
+The step waits at least 15 minutes of the boss's awake time, though: the member may be about to
+connect when the boss itself was down. Until then the run goes
+on: no other automatic resume is used up, you aren't alerted, and Tasks lists the step under
+**Waiting**, not **Needs you**. A step pinned to the member no longer holds the resume back for
+up to an hour either: the new run starts, and the step waits there. That is also so for a resume
+the boss picks up over an hour late, as when it was down.
 
 Past that limit the run is yours. The step fails, and the feed says `run <id> needs the
 owner:` with the same reason, which names the member and since when it has been away:
@@ -103,8 +116,9 @@ owner:` with the same reason, which names the member and since when it has been 
 
 If another online member can make the branch and take its kept work, it ends with **resume with `ship: again` to ship
 it from the kept work on another member**. For a member that was installing an upgrade, it
-starts with **belton-devbox2 hasn't come back from its upgrade for …**. The boss doesn't resume
-the run again by itself.
+starts with **belton-devbox2 hasn't come back from its upgrade for …**, also if it is still
+connected, its upgrade not done: the step isn't sent to it. The boss doesn't resume the run
+again by itself.
 
 ## Shipping from the kept work
 
@@ -184,6 +198,9 @@ member goes away to restart and comes back on the new release. Its card says so:
 
 > waiting for belton-devbox-ai2, which has the branch from step review, to finish its upgrade
 > and come back
+
+Once it has gone to restart, the step waits for it so even if another member of the squad is
+paused.
 
 If it isn't back within the 15 minutes, the step fails as above; on a squad, saying
 **belton-devbox-ai2 holds the branch from step review and hasn't come back from its upgrade:
@@ -316,6 +333,7 @@ Waiting for the only member that can ship it (#4013, claims in
 - `upgrade::an_automatic_resume_gives_a_member_usually_away_for_longer_than_2_hours_its_usual_absence`
 - `ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top`
 - `ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it`
+- the tests that the claims in `evidence/claims/4013-holder-wait-review.json` name.
 
 Shipping from the kept work (#2176, claims in
 `evidence/claims/2176-pull-request-kept-work.json`):

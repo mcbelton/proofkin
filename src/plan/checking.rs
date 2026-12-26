@@ -1491,22 +1491,31 @@ fn preflight_when(
                 }
             }
         }
+        // Why an offline peer may not have the step. A machine no hello told of yet may turn out
+        // to be company-managed.
+        let refused_offline = |name: &str, id: &EndpointId| {
+            super::own_peer::pinned_off(step, name, id, recipients, squads).or_else(|| {
+                let why = if recipients.trust.management_by_id(id) == Management::Unknown {
+                    super::managed::not_own(id, recipients, &carries)
+                } else {
+                    super::managed::offline_refusal(step, id, peers, recipients, &carries)
+                };
+                why.map(|why| format!("{name} is {why}"))
+            })
+        };
+        // The offline member holding its branch, if it may have the step once it is back.
+        let allowed_holder = || {
+            away_holder(own).filter(|holder| {
+                let peer = recipients.trust.get_by_name(&holder.peer);
+                peer.is_some_and(|peer| refused_offline(&peer.name, &peer.id).is_none())
+            })
+        };
         if waits {
-            // Refused only when no peer it waits for may have it. A machine no hello told of yet
-            // may turn out to be company-managed.
+            // Refused only when no peer it waits for may have it.
             let receivers = goes_to(step);
             let refused: Vec<String> = receivers
                 .iter()
-                .filter_map(|(name, id)| {
-                    super::own_peer::pinned_off(step, name, id, recipients, squads).or_else(|| {
-                        let why = if recipients.trust.management_by_id(id) == Management::Unknown {
-                            super::managed::not_own(id, recipients, &carries)
-                        } else {
-                            super::managed::offline_refusal(step, id, peers, recipients, &carries)
-                        };
-                        why.map(|why| format!("{name} is {why}"))
-                    })
-                })
+                .filter_map(|(name, id)| refused_offline(name, id))
                 .collect();
             if !refused.is_empty() && refused.len() == receivers.len() {
                 report(Some(step), true, refused.join("; "));
@@ -1539,7 +1548,7 @@ fn preflight_when(
                 report(Some(step), false, offline(name));
                 continue;
             }
-            if let Some(holder) = away_holder(own) {
+            if let Some(holder) = allowed_holder() {
                 holder_notes.push(waits_for_holder(own, &holder));
                 continue;
             }
@@ -1569,6 +1578,10 @@ fn preflight_when(
                 })
                 .collect();
             if !kept.is_empty() && kept.len() == able.len() {
+                if let Some(holder) = allowed_holder() {
+                    holder_notes.push(waits_for_holder(own, &holder));
+                    continue;
+                }
                 let is = match kept_own {
                     true => "is one of your own peers on a managed machine",
                     false => "is on a managed machine",
@@ -3225,38 +3238,75 @@ ship after build pr #any:app",
             .collect()
     }
 
+    /// Step review of a resumed run, done on w1, its work committed to a branch or not.
+    fn reviewed_on_w1(committed: bool) -> BTreeMap<String, StepState> {
+        use crate::evidence::{Evidence, EvidenceKind, GitCommit};
+        let key = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        evidence.git = committed.then(|| GitCommit {
+            branch: "p2p/boss/1-1".into(),
+            base: "base".into(),
+            commit: Some("c1".into()),
+            files: Vec::new(),
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let state = StepState::Done {
+            peer: "w1".into(),
+            output: "reviewed".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        BTreeMap::from([("review".to_owned(), state)])
+    }
+
+    /// Issue #4013: members that can make the branch of a resumed pull request step but may not
+    /// have its work (here it is for the owner's own peers on managed machines) don't stop the
+    /// resume while the member holding the branch is away: the step waits for that member,
+    /// unless it may not have the work either.
+    #[test]
+    fn a_resumed_pull_request_step_waits_for_its_branchs_member_when_the_others_may_not_have_it() {
+        let text = "look @w1 pin=own Look at it\n\
+                    review after look @w1:app Review it\n\
+                    ship after review pr #devboxes:app";
+        let made = reviewed_on_w1(true);
+        let ship = |own: bool, management: Management| -> Vec<String> {
+            let when = When::Resumed { finished: &made };
+            checked_for_w1(text, None, when, |trust, id| {
+                trust.peers[0].own = own;
+                told_machine(trust, id, management);
+            })
+            .into_iter()
+            .filter(|problem| problem[2..].starts_with("ship: "))
+            .collect()
+        };
+        assert_eq!(
+            ship(true, Management::Managed),
+            ["W ship: waiting for w1 to reconnect: it holds the branch from step review"]
+        );
+        for (own, management) in [(false, Management::Managed), (true, Management::Personal)] {
+            let found = ship(own, management);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].starts_with("E ship: no online member of #devboxes that can run it"),
+                "{found:?}"
+            );
+        }
+    }
+
     /// Issue #4013: a resumed pull request step whose branch the offline w1 made waits for w1,
     /// its note naming it and the step that made the branch, whether no online member can make
     /// that branch, no member is online or the step is pinned to w1. It is still refused if w1 isn't on the allowlist or in
     /// its squad, if w1 committed no branch, or in a plan that reuses no step.
     #[test]
     fn a_resumed_pull_request_step_waits_for_the_offline_member_holding_its_branch() {
-        use crate::evidence::{Evidence, EvidenceKind, GitCommit};
-        let done = |committed: bool| {
-            let key = iroh::SecretKey::generate().public();
-            let mut evidence = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
-            evidence.git = committed.then(|| GitCommit {
-                branch: "p2p/boss/1-1".into(),
-                base: "base".into(),
-                commit: Some("c1".into()),
-                files: Vec::new(),
-                patch_sha256: None,
-                merged: None,
-                left_out: Vec::new(),
-            });
-            let state = StepState::Done {
-                peer: "w1".into(),
-                output: "reviewed".into(),
-                evidence: Some(evidence),
-                verified: true,
-                patch: None,
-                model: None,
-                note: None,
-                pull: None,
-                built_on: None,
-            };
-            BTreeMap::from([("review".to_owned(), state)])
-        };
+        let done = reviewed_on_w1;
         let ship = |target: &str, when: When, allowed: bool| -> Vec<String> {
             let text =
                 format!("review @w1:app pin=strict Review it\nship after review pr {target}:app");

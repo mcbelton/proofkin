@@ -11,15 +11,17 @@
 //! does: only to a member that may receive them. If no member can make it again, or making it
 //! fails, even before its task is sent, the pull request step fails saying why, and the step
 //! that made the branch ends as it did in the run resumed, its kept work there for another
-//! resume. The step waits for the member holding the branch instead (#4013) when no other
-//! online member can make that branch (see [`super::holder_waits::other_makes`]), or, in a run
-//! the boss resumed by itself, when none can take the kept work.
+//! resume. The step waits for the member holding the branch instead (#4013) while no other
+//! online member can make that branch (see [`super::holder_waits::other_makes`]). It does so too
+//! while none can take the kept work, or may receive it (see [`may_not_receive`]), in a run the
+//! boss resumed by itself or if no online member could make the branch as the run was resumed.
 
 use std::collections::{BTreeMap, HashMap};
 
 use super::holder_waits::{Holder, Presence, holder_of, presence};
-use super::m365::result_labels;
-use super::{Plan, SquadStore, Step, StepState, Target};
+use super::m365::{m365_refusal, result_labels};
+use super::routing::fresh_recipients;
+use super::{Plan, RunContext, SquadStore, Step, StepState, Target};
 use crate::agent::{Agent, PeerInfo};
 
 /// A branch made again from kept work: for which pull request step, the member that holds it
@@ -181,6 +183,40 @@ pub(super) fn away_holder(
     let holder = holder_of(plan, step, target, states, squads)?;
     let presence = presence(agent, &holder);
     (presence != Presence::Here).then_some((holder, presence))
+}
+
+/// The connected members that may not receive the kept work of `step`, which ended as `kept`,
+/// for the Microsoft 365 labels of that result: sent it to make its branch again, the step
+/// would be refused there.
+pub(super) fn may_not_receive(
+    agent: &Agent,
+    ctx: &RunContext,
+    plan: &Plan,
+    states: &BTreeMap<String, StepState>,
+    step: &Step,
+    kept: &StepState,
+) -> Vec<String> {
+    let Some(labels) = result_labels(kept) else {
+        return Vec::new();
+    };
+    let recipients = fresh_recipients(agent, ctx);
+    let carries = super::managed::Carries {
+        own: false,
+        m365: true,
+        work: None,
+    };
+    agent
+        .peers()
+        .into_iter()
+        .filter(|peer| {
+            super::managed::refusal(step, peer, &recipients, &carries).is_some()
+                || m365_refusal(
+                    agent, ctx, plan, states, step, &labels, &peer.name, &peer.id,
+                )
+                .is_some()
+        })
+        .map(|peer| peer.name)
+        .collect()
 }
 
 /// Why the branch `holder` holds, where `presence` says, can't be made again: `error`, why no

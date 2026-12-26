@@ -2112,9 +2112,14 @@ pub struct Resume {
     /// The pull request steps of a run that resumes another whose branch, made by a step it
     /// reuses, the run makes again from that step's kept work (`runs/<id>/<step>.patch`) on a
     /// member that can take them, rather than wait for the member holding it to come back
-    /// (#2176). Not those whose branch no other online member can make: they wait for that
-    /// member (#4013).
+    /// (#2176). While no other online member can make one, its step waits for that member
+    /// (#4013).
     pub kept_branches: BTreeSet<String>,
+    /// The pull request steps that the resume's check said wait for the member holding their
+    /// branch, as no online member could make it then (#4013). One whose branch a member that
+    /// connects later can make ships from its kept work there; one no such member may take goes
+    /// on waiting.
+    pub held_branches: BTreeSet<String>,
 }
 
 /// Told a step's id and its work as it is sent (see [`Journal`]).

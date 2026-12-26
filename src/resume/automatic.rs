@@ -410,7 +410,16 @@ impl Retrier {
                     _ => None,
                 }
             });
-            if waited && (unavailable.is_some() || resumed.pulls.is_empty()) {
+            // Past the hour, as when this boss was down, the resumed run still waits for a member
+            // holding its branch for as long as that may stay away, then is its owner's (#4013).
+            let held = || {
+                running.steps.iter().any(|step| {
+                    !resumed.pulls.contains_key(&step.id)
+                        && plan::holds_branch(&resumed.plan, step, &resumed.finished, &squads)
+                            .is_some()
+                })
+            };
+            if waited && (unavailable.is_some() || (resumed.pulls.is_empty() && !held())) {
                 bail!(
                     "{}",
                     unavailable.unwrap_or_else(|| "the time to resume passed".into())

@@ -120,9 +120,11 @@ assert.equal(waiting.querySelector(".step-hint"), null);
 // for, its card says what its owner can do meanwhile (#4013).
 const doMeanwhile = "w1 is offline: it holds this step's branch; start its machine, or Resume later";
 const held = step({ status: "waiting", progress: {
-  phase: "peer_paused", text: "waiting for w1 to reconnect: it holds the branch from step review", hint: doMeanwhile,
+  phase: "peer_paused", waiting: "holder", hint: doMeanwhile,
+  text: "waiting for w1 to reconnect: it holds the branch from step review",
 } });
 assert.equal(held.querySelector(".step-hint").textContent, doMeanwhile);
+assert.equal(held.querySelector(".task-progress").className, "task-progress holder", "not a pause's colour");
 
 // Once the boss no longer reports a refusal, the cards say nothing of it.
 state.peers[0].model_warnings = [];

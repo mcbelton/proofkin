@@ -112,6 +112,7 @@ const planGraph = (() => {
     retry: () => "Waiting to try again",
     peer: () => "Waiting for its peer to finish its work",
     peer_paused: () => "Waiting for its peer to resume",
+    holder: () => "Waiting for the peer that holds its branch",
     other: () => "Waiting",
   };
   /// The most lines a card gives what its step does: the whole task shows on hover or focus.
@@ -317,7 +318,7 @@ const planGraph = (() => {
   /// for something outside its peer is waiting.
   function liveStatus(t) {
     if (typeof statusOfTask === "function") return statusOfTask(t);
-    if (t.status === "waiting" && t.progress?.phase === "peer_paused") return "paused";
+    if (t.status === "waiting" && t.progress?.phase === "peer_paused" && t.progress.waiting !== "holder") return "paused";
     if (t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued")) return "waiting";
     return t.status;
   }

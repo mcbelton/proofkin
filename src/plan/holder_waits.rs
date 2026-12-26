@@ -8,11 +8,12 @@
 //! isn't back in time, or is no longer on the allowlist, the step fails, on a squad saying how
 //! a resume ships it from the kept work on another member (#2176, see [`super::remakes`]).
 //! In a run the boss resumed by itself, the step waits longer (#4013): until the member has been
-//! away for 2 hours, or for as long as it usually is (#1943) if that is longer (see
-//! [`patience`]). Only then is the run its owner's: the step fails saying since when the member
-//! has been away (see [`gave_up_on_holder`]). Meanwhile, the boss asks none of the members
-//! holding a branch one of the run's pull request steps is about to take to upgrade when idle,
-//! until the step has taken it (see [`about_to_take`]).
+//! away for 2 hours, or for as long as it usually is (#1943) if that is longer, by the clock,
+//! the time this machine slept too, and never for less than that grace (see [`patience`]). Only
+//! then is the run its owner's: the step fails saying since when the member has been away (see
+//! [`gave_up_on_holder`]). Meanwhile, the boss asks none of the members holding a branch one of
+//! the run's pull request steps is about to take to upgrade when idle, until the step has taken
+//! it (see [`about_to_take`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -184,18 +185,76 @@ pub(super) fn presence(agent: &Agent, holder: &Holder) -> Presence {
         Presence::Gone
     } else if agent.restarts_for_upgrade(name) {
         Presence::Upgrading
-    } else if agent.departure(name).is_none() && agent.peers().iter().any(|p| p.name == name) {
+    } else if connected(agent, name) {
         Presence::Here
     } else {
         Presence::Away
     }
 }
 
-/// How long a step of an automatic resume waits for `holder` from now (#4013): until it has
-/// been away for 2 hours, or for as long as it usually is, as `agent` learned it (#1943), if
-/// that is longer. At least the grace every step's peer has to come back: a member away for
-/// longer already as the wait starts, as when the boss was down, may be about to connect.
-pub(super) fn patience(agent: &Agent, holder: &Holder) -> Duration {
+/// Whether `agent` has a connection to member `name` that isn't closing on purpose.
+fn connected(agent: &Agent, name: &str) -> bool {
+    agent.departure(name).is_none() && agent.peers().iter().any(|peer| peer.name == name)
+}
+
+/// Whether `holder`, where `presence` says, can't take its step for now as it isn't connected,
+/// restarting onto an upgrade or not.
+pub(super) fn disconnected(agent: &Agent, holder: &Holder, presence: Presence) -> bool {
+    match presence {
+        Presence::Here => false,
+        Presence::Away | Presence::Gone => true,
+        Presence::Upgrading => !connected(agent, &holder.peer),
+    }
+}
+
+/// How long a step waits for the member that holds its branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Patience {
+    /// From when it began to wait, awake time, at least.
+    grace: Duration,
+    /// And until that member has been away for too long, if its absence counts.
+    absence: Option<Absence>,
+}
+
+/// How long a member may stay away before a step gives up on it, by the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Absence {
+    limit: Duration,
+    /// Since when it has been away (Unix seconds), if it was seen to leave.
+    since: Option<u64>,
+}
+
+impl From<Duration> for Patience {
+    fn from(grace: Duration) -> Self {
+        Self {
+            grace,
+            absence: None,
+        }
+    }
+}
+
+impl Patience {
+    /// How long the member has been away and since when (Unix seconds), once a step gave up on
+    /// it: since it was seen to leave, or for as long as the step waited, as for one that didn't
+    /// go offline to install an upgrade.
+    pub(super) fn away_for(&self) -> (Duration, u64) {
+        let now = unix_now();
+        let (limit, since) = match self.absence {
+            Some(absence) => (absence.limit, absence.since),
+            None => (self.grace, None),
+        };
+        let waited = now.saturating_sub(limit.as_secs());
+        let since = since.map_or(waited, |since| since.min(waited));
+        (Duration::from_secs(now.saturating_sub(since)), since)
+    }
+}
+
+/// How long a step of an automatic resume waits for `holder` (#4013): until it has been away
+/// for 2 hours, or for as long as it usually is, as `agent` learned it (#1943), if that is
+/// longer. That is by the clock: the time this machine slept counts too. At least the grace
+/// every step's peer has to come back: a member away for longer already as the wait starts, as
+/// when the boss was down, may be about to connect.
+pub(super) fn patience(agent: &Agent, holder: &Holder) -> Patience {
     let id = agent
         .trusted()
         .get_by_name(&holder.peer)
@@ -207,26 +266,25 @@ pub(super) fn patience(agent: &Agent, holder: &Holder) -> Duration {
         .map(|absence| Duration::from_secs(u64::from(absence.minutes()) * 60))
         .max()
         .unwrap_or_default();
-    let away = id
-        .and_then(|id| agent.away_since(&id))
-        .map_or(0, |since| unix_now().saturating_sub(since));
-    STAYS_AWAY
-        .max(usual)
-        .saturating_sub(Duration::from_secs(away))
-        .max(agent.step_task_grace())
+    Patience {
+        grace: agent.step_task_grace(),
+        absence: Some(Absence {
+            limit: STAYS_AWAY.max(usual),
+            since: id.and_then(|id| agent.away_since(&id)),
+        }),
+    }
 }
 
-/// How long `holder` has been away and since when (Unix seconds), as `agent` saw it leave, or
-/// for as long as the step `waited` for it if it didn't, as for one that never went offline to
-/// install an upgrade.
-pub(super) fn away_for(agent: &Agent, holder: &Holder, waited: Duration) -> (Duration, u64) {
-    let now = unix_now();
-    let since = agent
-        .trusted()
-        .get_by_name(&holder.peer)
-        .and_then(|peer| agent.away_since(&peer.id))
-        .unwrap_or_else(|| now.saturating_sub(waited.as_secs()));
-    (Duration::from_secs(now.saturating_sub(since)), since)
+/// Whether a pull request step fails on what [`HolderWaits::look`] said of the member holding
+/// its branch: it `gave_up`, or that member is `gone` from the allowlist, and the step wasn't
+/// `placed`. Placed all the same, on that member, connected as it installs an upgrade, it fails
+/// only in an `automatic` resume, whose owner takes it from there (#4013); else it goes there.
+pub(super) fn fails(placed: bool, gave_up: bool, gone: bool, squad: bool, automatic: bool) -> bool {
+    if placed {
+        automatic && gave_up && !gone
+    } else {
+        gave_up || (squad && gone)
+    }
 }
 
 /// The member that holds the branch pull request step `step` opens its pull request from, as
@@ -304,16 +362,31 @@ pub(super) enum Look {
     Go,
     /// It waits, its card saying this.
     Wait(String),
-    /// The member wasn't back within the step's grace, or was removed from the allowlist while
-    /// the step waited for it: the step goes on as its placement says, and fails if that found
-    /// no member.
+    /// The member wasn't back in time (see [`Patience`]), or was removed from the allowlist
+    /// while the step waited for it: the step fails, or goes on as its placement says (see
+    /// [`fails`]).
     GaveUp,
 }
 
-/// A step's wait for the member that holds its branch: up to its grace of awake time.
+/// A step's wait for the member that holds its branch, since when (Unix seconds): its timer
+/// ends with its grace of awake time.
 struct Wait {
     holder: Holder,
+    since: u64,
     timer: tokio::task::JoinHandle<()>,
+}
+
+impl Wait {
+    /// Whether the step waited for as long as `patience` says.
+    fn over(&self, patience: Patience) -> bool {
+        self.timer.is_finished()
+            && patience.absence.is_none_or(|absence| {
+                let since = absence
+                    .since
+                    .map_or(self.since, |left| left.min(self.since));
+                unix_now().saturating_sub(since) >= absence.limit.as_secs()
+            })
+    }
 }
 
 impl Drop for Wait {
@@ -326,8 +399,9 @@ impl Drop for Wait {
 /// and the branches its pull request steps are about to take (see [`about_to_take`]). A resumed
 /// run's pull request step whose branch another member can make doesn't wait for that member
 /// again: it waits for its branch made again from its kept work (#2176, see [`Remakes`]). One
-/// whose branch no other member can make waits here too (#4013, see [`other_makes`] and
-/// [`super::checking::preflight_resumed`]).
+/// whose branch no other connected member can make waits here too (#4013, see [`other_makes`]
+/// and [`super::checking::preflight_resumed`]), until that member is back or one that can make
+/// it connects.
 #[derive(Default)]
 pub(super) struct HolderWaits {
     waits: HashMap<String, Wait>,
@@ -358,17 +432,18 @@ impl HolderWaits {
     /// What step `id` does now that its placement found it member `placed` (none: no member),
     /// with `holder` the member that holds its branch and where it is (none: no member holds
     /// one that only it can take). It waits while that member is away and no member took the
-    /// step, or installs or restarts onto an upgrade and no other member took it, up to `grace`
-    /// from when it began to wait; then it gives up. A member that is back ends the wait: its
-    /// next absence gets a grace of its own. One removed from the allowlist doesn't come back:
-    /// a step that waited for it gives up at once.
+    /// step, or installs or restarts onto an upgrade and no other member took it, for as long as
+    /// `patience` says; then it gives up. A member that is back ends the wait: its next absence
+    /// gets a grace of its own. One removed from the allowlist doesn't come back: a step that
+    /// waited for it gives up at once.
     pub(super) fn look(
         &mut self,
         id: &str,
         holder: Option<(Holder, Presence)>,
         placed: Option<&str>,
-        grace: Duration,
+        patience: impl Into<Patience>,
     ) -> Look {
+        let patience = patience.into();
         let gone = matches!(holder, Some((_, Presence::Gone)));
         let waits = holder.filter(|(holder, presence)| match presence {
             Presence::Here | Presence::Gone => false,
@@ -386,11 +461,12 @@ impl HolderWaits {
         if self.waits.get(id).is_none_or(|wait| wait.holder != holder) {
             let wait = Wait {
                 holder: holder.clone(),
-                timer: tokio::spawn(crate::awake::sleep(grace)),
+                since: unix_now(),
+                timer: tokio::spawn(crate::awake::sleep(patience.grace)),
             };
             self.waits.insert(id.to_owned(), wait);
         }
-        if self.waits[id].timer.is_finished() {
+        if self.waits[id].over(patience) {
             self.waits.remove(id);
             return Look::GaveUp;
         }
@@ -561,6 +637,53 @@ mod tests {
             "removed while it waited"
         );
         assert_eq!(waits.look("ship", gone(), None, grace), Look::Go);
+    }
+
+    /// Issue #4013: in an automatic resume, a pull request step gives up on the member holding its
+    /// branch once that member has been away for its limit by the clock, not only this machine's
+    /// awake time, and never before its grace: the member may be about to connect.
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_resumes_step_gives_up_on_its_branchs_member_by_the_clock() {
+        let hour = 60 * 60;
+        let grace = Duration::from_secs(60);
+        let away = |hours: u64| Patience {
+            grace,
+            absence: Some(Absence {
+                limit: STAYS_AWAY,
+                since: Some(unix_now() - hours * hour),
+            }),
+        };
+        let mut waits = HolderWaits::default();
+        let mut look =
+            |hours: u64| waits.look("ship", Some((w1(), Presence::Away)), None, away(hours));
+        assert!(matches!(look(3), Look::Wait(_)), "overdue, its grace first");
+        tokio::time::sleep(grace + Duration::from_secs(1)).await;
+        assert!(
+            matches!(look(1), Look::Wait(_)),
+            "its grace over, not its limit"
+        );
+        // As after this machine slept: no more awake time went by.
+        assert_eq!(look(2), Look::GaveUp);
+        let (time, since) = away(3).away_for();
+        assert!(time >= Duration::from_secs(3 * hour), "{time:?}");
+        assert!(since <= unix_now() - 3 * hour);
+    }
+
+    /// Issue #4013: a step that gave up on the member holding its branch fails when no member
+    /// took it. Placed on that member, connected as it installs an upgrade, it goes there, but
+    /// not in an automatic resume, which is its owner's then.
+    #[test]
+    fn a_step_placed_on_an_upgrading_member_it_gave_up_on_fails_only_in_an_automatic_resume() {
+        let (placed, gave_up, gone, squad) = (true, true, false, true);
+        assert!(fails(placed, gave_up, gone, squad, true));
+        assert!(!fails(placed, gave_up, gone, squad, false));
+        assert!(!fails(placed, false, gone, squad, true), "it still waits");
+        assert!(
+            !fails(placed, gave_up, true, squad, true),
+            "another took it"
+        );
+        assert!(fails(!placed, gave_up, gone, squad, false));
+        assert!(!fails(!placed, false, true, false, true));
     }
 
     /// Issue #2111: while the member holding its branch installs or restarts onto an upgrade, a

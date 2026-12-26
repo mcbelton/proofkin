@@ -141,7 +141,7 @@ function helperCases() {
     [[s("waiting", { paused: { merge: true } })], "needs"],
     [[s("waiting", { progress: { phase: "peer_paused" } })], "needs"],
     // One waiting for the offline peer that holds its branch goes on once that is back (#4013).
-    [[s("waiting", { progress: { phase: "peer_paused", hint: "w1 is offline: start its machine" } })], "waiting"],
+    [[s("waiting", { progress: { phase: "peer_paused", waiting: "holder" } })], "waiting"],
     [[s("waiting", { approval_wait: { kind: "answer", owner: true } })], "needs"],
     [[s("waiting", { paused: { waits: [{ blocked: true }] } })], "needs"],
     [[s("waiting", { paused: { waits: [{ files: ["src/a.rs"] }] } })], "needs"],

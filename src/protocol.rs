@@ -2243,6 +2243,9 @@ pub enum Waiting {
     Peer,
     /// A free folder: the step's folder runs as many tasks as it may (#1286).
     Folder,
+    /// The member holding the branch a pull request step opens, which is offline or upgrades:
+    /// the step goes on by itself once it is back (#4013).
+    Holder,
     /// Something else: a check's member other than the one that did the work it checks, when
     /// the only others are on the boss's machine, where work is kept off (#1671); or a wait
     /// from a newer version.
@@ -2259,6 +2262,7 @@ impl<'de> Deserialize<'de> for Waiting {
             "retry" => Waiting::Retry,
             "peer" => Waiting::Peer,
             "folder" => Waiting::Folder,
+            "holder" => Waiting::Holder,
             _ => Waiting::Other,
         })
     }

@@ -793,7 +793,9 @@ impl RunRecord {
                 let (status, activity) = match &s.state {
                     StepState::Waiting => ("waiting", None),
                     StepState::WaitingForPeer { progress } => (
-                        if progress.phase == crate::protocol::Phase::PeerPaused {
+                        if progress.phase == crate::protocol::Phase::PeerPaused
+                            && progress.waiting != Some(crate::protocol::Waiting::Holder)
+                        {
                             "paused"
                         } else {
                             "waiting"
@@ -2713,6 +2715,27 @@ mod tests {
             summary["state"]["text"],
             "1 failed · 1 timed out · 1 lost contact · 1 paused · 1 skipped · 1 done"
         );
+    }
+
+    /// Issue #4013: a step waiting for the member that holds its branch waits in the page's graph
+    /// and in the run's summary, also once its progress was saved and read again; it isn't paused.
+    #[test]
+    fn a_step_waiting_for_its_branchs_member_waits_in_its_runs_graph_and_isnt_paused() {
+        let text = "ship @w Do it";
+        let plan = Plan::parse(text).unwrap();
+        let shown = |waiting: serde_json::Value| {
+            let progress = serde_json::json!({
+                "phase": "peer_paused", "text": "waiting for w", "waiting": waiting,
+            });
+            let progress = serde_json::from_value(progress).unwrap();
+            let states =
+                BTreeMap::from([("ship".to_owned(), StepState::WaitingForPeer { progress })]);
+            let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+            let summary = serde_json::to_value(run.summary()).unwrap();
+            format!("{}, {}", run.graph()[0].status, summary["state"]["worst"])
+        };
+        assert_eq!(shown("holder".into()), "waiting, \"waiting\"");
+        assert_eq!(shown(serde_json::Value::Null), "paused, \"paused\"");
     }
 
     /// Issue #2309: the page's graph of a run gives a fan-in step every step whose work it

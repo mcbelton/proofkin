@@ -380,6 +380,10 @@ pub struct Resuming {
     /// while the member holding it is away (see [`plan::Resume::kept_branches`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub kept_branches: BTreeSet<String>,
+    /// The pull request steps that waited for the member holding their branch as the run was
+    /// resumed (see [`plan::Resume::held_branches`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_branches: BTreeSet<String>,
 }
 
 /// Puts the steps of `plan` that `moved` names where it says they run now (`@peer:folder`,
@@ -494,6 +498,9 @@ pub struct Resumed {
     /// they ship from that work on another member while the member holding the branch is away
     /// (see [`plan::Resume::kept_branches`]).
     pub(crate) kept_branches: BTreeSet<String>,
+    /// The pull request steps that wait for the member holding their branch, as the resume's
+    /// check says (see [`plan::Resume::held_branches`]).
+    held_branches: BTreeSet<String>,
     requested_pulls: BTreeSet<String>,
 }
 
@@ -1214,6 +1221,7 @@ fn prepare_with(
         send_back,
         pulls,
         kept_branches,
+        held_branches: BTreeSet::new(),
         requested_pulls,
     })
 }
@@ -1570,6 +1578,7 @@ impl Resumed {
             redo: self.redo.clone(),
             pulls: self.pulls.clone(),
             kept_branches: self.kept_branches.clone(),
+            held_branches: self.held_branches.clone(),
         }
     }
 
@@ -1638,6 +1647,7 @@ impl Resumed {
             automatic: None,
             pulls: self.pulls.clone(),
             kept_branches: self.kept_branches.clone(),
+            held_branches: self.held_branches.clone(),
         }
     }
 
@@ -2251,15 +2261,13 @@ pub(crate) fn ready_with(
     if !errors.is_empty() {
         bail!("run {id} was not resumed: {}", errors.join("; "));
     }
-    // No other member can make the branch these steps need (#4013): each waits for the member
-    // holding it, and its branch isn't made again from its kept work.
-    for problem in &problems {
-        if problem.code == Some(plan::WAITS_FOR_HOLDER)
-            && let Some(step) = &problem.step
-        {
-            resumed.kept_branches.remove(step);
-        }
-    }
+    // No online member can make the branch these steps need now (#4013): each waits for the
+    // member holding it, unless one that can make it from its kept work connects meanwhile.
+    resumed.held_branches = problems
+        .iter()
+        .filter(|problem| problem.code == Some(plan::WAITS_FOR_HOLDER))
+        .filter_map(|problem| problem.step.clone())
+        .collect();
     let ready = resumed.plan.prepare(&kb, &skills)?;
     if let Some(automatic) = &mut automatic {
         // A step stopped on the member holding its branch goes back there: only that member can

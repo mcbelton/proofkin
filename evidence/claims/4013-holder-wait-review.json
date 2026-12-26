@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "PR-BRANCH-HOLDER-ALLOWED-4013",
+      "area": "plans",
+      "claim": "A resume isn't refused because the online members that could make a pull request step's branch may not have its work, as those not on a company-managed machine, while the member holding the branch is offline: the step waits for that member. It is still refused if that member may not have the work either. In a run the boss resumed by itself, a member that may not receive the Microsoft 365 labels of the kept work is asked nothing, and the step waits for the member holding its branch rather than fail (issue #4013).",
+      "tests": [
+        "lib::plan::checking::a_resumed_pull_request_step_waits_for_its_branchs_member_when_the_others_may_not_have_it",
+        "upgrade::an_automatic_resume_waits_for_its_branchs_member_while_the_other_may_not_have_the_kept_work",
+        "upgrade::kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_step_says_why"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-LATER-MEMBER-4013",
+      "area": "plans",
+      "claim": "A resumed pull request step that waits for the offline member holding its branch, as no connected member can make that branch, ships from the kept work on another member once one that can make it connects or is added to its squad (issue #4013).",
+      "tests": [
+        "upgrade::a_resumed_pull_request_step_waiting_for_its_branchs_member_ships_on_another_that_connects_later",
+        "upgrade::a_resumed_pull_request_step_ships_from_the_kept_work_on_a_member_added_to_its_squad_since"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-LIMIT-4013",
+      "area": "plans",
+      "claim": "A run the boss resumed by itself gives up on the member holding its pull request step's branch by the clock, the time the boss slept too, but never before the 15 minutes a step's peer has to come back. It does so also when that member is still connected, installing its upgrade: the step isn't sent to it. A member away to restart onto its upgrade is waited for, and given up on, though another member of the squad is paused. An automatic resume the boss picks up over an hour late still waits for that member, with no alert to the owner (issue #4013).",
+      "tests": [
+        "lib::plan::holder_waits::an_automatic_resumes_step_gives_up_on_its_branchs_member_by_the_clock",
+        "lib::plan::holder_waits::a_step_placed_on_an_upgrading_member_it_gave_up_on_fails_only_in_an_automatic_resume",
+        "upgrade::a_pull_request_step_gives_up_on_its_branchs_member_restarting_though_another_is_paused",
+        "upgrade::an_automatic_resume_picked_up_after_an_hour_still_waits_for_the_member_holding_its_branch"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-WAITING-4013",
+      "area": "plans",
+      "claim": "A step that waits for the member holding its branch, offline or upgrading, is Waiting on its card, in its plan's graph and in its run's summary, and Tasks lists it under Waiting. A step whose peer its owner paused is Paused, and listed under Needs you (issue #4013).",
+      "tests": [
+        "lib::status::paused_resumes_and_is_apart_from_skipped_which_wont_run",
+        "lib::runs::a_step_waiting_for_its_branchs_member_waits_in_its_runs_graph_and_isnt_paused",
+        "ui::status_chips_come_from_the_set_and_roll_up_worst_first_in_words",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top",
+        "ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it"
+      ]
+    }
+  ]
+}

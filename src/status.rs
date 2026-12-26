@@ -181,6 +181,8 @@ impl Status {
         }
         match progress.phase {
             Phase::Reconnecting => Some(Status::LostContact),
+            // It goes on by itself once the member holding its branch is back (#4013).
+            Phase::PeerPaused if progress.waiting == Some(Waiting::Holder) => Some(Status::Waiting),
             Phase::PeerPaused => Some(Status::Paused),
             Phase::Queued => Some(Status::Waiting),
             _ if progress.waiting.is_some() => Some(Status::Waiting),
@@ -254,6 +256,14 @@ mod tests {
             progress: Progress::new(Phase::Queued, "waiting for a free folder"),
         };
         assert_eq!(Status::of_step(&queued), Status::Waiting);
+        // So does one whose branch's member is away: it goes on by itself (#4013).
+        let holder = StepState::WaitingForPeer {
+            progress: Progress {
+                waiting: Some(Waiting::Holder),
+                ..Progress::new(Phase::PeerPaused, "waiting for w1 to reconnect")
+            },
+        };
+        assert_eq!(Status::of_step(&holder), Status::Waiting);
     }
 
     /// Issue #2620: a step that waits for its owner needs them: a person's look at its pull

@@ -1779,7 +1779,9 @@ function taskNode(t, planGoing = false) {
     } else {
       const line = stepStatusLine(t.progress.text, stepRunsOn(t));
       const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
-      node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
+      // A wait for the peer holding its branch isn't a pause (#4013): it goes on by itself.
+      const phase = t.progress.waiting === "holder" ? "holder" : t.progress.phase ?? "";
+      node.append(el("p", { class: `task-progress ${phase}` }, ...parts, progressTimeNode(t.progress)));
       // What its owner can do while it waits for the peer holding its branch (#4013).
       if (t.progress.hint) node.append(el("p", { class: "task-meta step-hint", text: t.progress.hint }));
     }

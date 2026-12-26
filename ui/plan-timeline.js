@@ -41,6 +41,7 @@ const planTimeline = (() => {
     retry: "to try again",
     peer: "for its peer to finish its work",
     peer_paused: "for its peer to resume",
+    holder: "for the peer that holds its branch",
     other: "for something else",
   };
   /// The statuses of a step that hasn't ended: its bar goes on to now.

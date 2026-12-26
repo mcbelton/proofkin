@@ -589,6 +589,7 @@ fn wait_kind(progress: &Progress) -> Option<&'static str> {
         (Some(Waiting::Retry), _) => "retry",
         (Some(Waiting::Peer), _) => "peer",
         (Some(Waiting::Folder), _) => "folder",
+        (Some(Waiting::Holder), _) => "holder",
         (Some(Waiting::Other), _) => "other",
         (None, Phase::Queued) => "slot",
         (None, Phase::PeerPaused) => "peer_paused",

@@ -2261,6 +2261,25 @@ fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
     }
 }
 
+/// `review`, step review as [`reviewed`] on worker (`key`), with worker's own knowledge, labeled
+/// Confidential, in front of its model.
+fn confidential(mut review: StepState, key: &SecretKey) -> StepState {
+    if let StepState::Done {
+        evidence: Some(record),
+        ..
+    } = &mut review
+    {
+        record.context = vec![proofkin::evidence::ContextUse {
+            source: "knowledge".into(),
+            sha256: "0".repeat(64),
+            results: 1,
+            labels: vec!["Confidential".into()],
+        }];
+        *record = record.clone().sign(REVIEWED, key);
+    }
+    review
+}
+
 /// What worker says it did in step review.
 const REVIEWED: &str = "Reviewed the change and fixed what it found";
 
@@ -2699,6 +2718,16 @@ async fn resume_ship(
 
 /// Run `id` of `boss`'s `profile`, checked and ready to resume with `ship: again`.
 fn ready_to_ship(boss: &Agent, profile: &Profile, id: &str) -> proofkin::resume::ReadyResume {
+    ready_to_ship_on(devboxes(), boss, profile, id)
+}
+
+/// [`ready_to_ship`] with the squads `squads`.
+fn ready_to_ship_on(
+    squads: SquadStore,
+    boss: &Agent,
+    profile: &Profile,
+    id: &str,
+) -> proofkin::resume::ReadyResume {
     use proofkin::resume::{Ask, GoOn};
     let again = GoOn::Again {
         on: None,
@@ -2710,7 +2739,7 @@ fn ready_to_ship(boss: &Agent, profile: &Profile, id: &str) -> proofkin::resume:
         steps: [("ship".to_owned(), again)].into(),
         note: None,
     };
-    proofkin::resume::start_with(boss, profile, devboxes(), id, &ask).expect("it resumes")
+    proofkin::resume::start_with(boss, profile, squads, id, &ask).expect("it resumes")
 }
 
 /// Runs `ready` while `peers` does what `boss` asks of them: the new run's record, and the cards
@@ -2945,21 +2974,7 @@ async fn kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_st
     let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
     let (boss, _events) = holder_boss(&key, &other_key, None).await;
     let mut other = kept_work_member(&boss, &other_key).await;
-    // Worker's own knowledge, labeled Confidential, was in front of its model in step review.
-    let mut review = reviewed(&boss, &key, true);
-    if let StepState::Done {
-        evidence: Some(record),
-        ..
-    } = &mut review
-    {
-        record.context = vec![proofkin::evidence::ContextUse {
-            source: "knowledge".into(),
-            sha256: "0".repeat(64),
-            results: 1,
-            labels: vec!["Confidential".into()],
-        }];
-        *record = record.clone().sign(REVIEWED, &key);
-    }
+    let review = confidential(reviewed(&boss, &key, true), &key);
     let offline = "worker holds the branch from step review and is offline: resume with \
                    `ship: again` to ship it from the kept work on another member";
     let states = std::collections::BTreeMap::from([
@@ -2999,6 +3014,136 @@ async fn kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_st
 /// Step review as [`REVIEW`], but only worker may ever make its branch.
 const STRICT_REVIEW: &str = "review @worker:app pin=strict Review the change";
 
+/// Issue #4013: a resumed pull request step whose branch no connected member can make, as none is
+/// connected, isn't kept from its kept work for good: while it waits for the member holding its
+/// branch, another member of the squad connects that can make the branch, and the step ships from
+/// the kept work there.
+#[tokio::test]
+async fn a_resumed_pull_request_step_waiting_for_its_branchs_member_ships_on_another_that_connects_later()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let states = std::collections::BTreeMap::from([
+        ("review".to_owned(), reviewed(&boss, &key, true)),
+        (
+            "ship".to_owned(),
+            StepState::failed(None, "worker is offline".into()),
+        ),
+    ]);
+    let first = saved_holder_run(&boss, &profile, &states);
+    let mut connected = None;
+    let peers = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let other = connected.insert(kept_work_member(&boss, &other_key).await);
+        ship_from_kept_work(other, &boss, &other_key).await;
+    };
+    let (second, cards) = resume_ship(&boss, &profile, &first.id, peers).await;
+    assert_eq!(
+        cards,
+        [
+            "waiting for worker to reconnect: it holds the branch from step review",
+            "waiting for step review to be made again from its kept work: worker holds its branch \
+             and is offline"
+        ]
+    );
+    shipped_from_kept_work(&second, "is offline");
+    boss.shutdown().await;
+}
+
+/// Issue #4013: whether another member can make a resumed pull request step's branch again goes
+/// by the squad as it is then, not as the run started: worker, its only member, left once the
+/// resume was checked, and other, added to the squad since, ships the step from the kept work.
+#[tokio::test]
+async fn a_resumed_pull_request_step_ships_from_the_kept_work_on_a_member_added_to_its_squad_since()
+{
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut only_worker = SquadStore::default();
+    only_worker.set("devboxes", vec!["worker".into()]).unwrap();
+    only_worker.save(&profile.squads_path()).unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let mut config = holder_config(&key, &other_key, None);
+    config.squads_path = Some(profile.squads_path());
+    let (boss, _events) = Agent::bind(config).await.unwrap();
+    let mut other = kept_work_member(&boss, &other_key).await;
+    let worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), false).await;
+    let states = std::collections::BTreeMap::from([
+        ("review".to_owned(), reviewed(&boss, &key, true)),
+        (
+            "ship".to_owned(),
+            StepState::failed(None, "worker is offline".into()),
+        ),
+    ]);
+    let first = saved_holder_run(&boss, &profile, &states);
+    let ready = ready_to_ship_on(only_worker, &boss, &profile, &first.id);
+    worker.leave(&boss).await;
+    let peers = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        devboxes().save(&profile.squads_path()).unwrap();
+        ship_from_kept_work(&mut other, &boss, &other_key).await;
+    };
+    let (second, cards) = run_ready(&boss, ready, peers).await;
+    assert_eq!(
+        cards.first().map(String::as_str),
+        Some("waiting for worker to reconnect: it holds the branch from step review")
+    );
+    shipped_from_kept_work(&second, "is offline");
+    boss.shutdown().await;
+}
+
+/// Issue #4013: a member that holds a pull request step's branch and went away to restart onto
+/// its upgrade is waited for as one that is offline, though the squad's other member is paused:
+/// the card names it, not the paused one, and the step fails once its grace (here 2 s) passed.
+#[tokio::test]
+async fn a_pull_request_step_gives_up_on_its_branchs_member_restarting_though_another_is_paused() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let grace = Duration::from_secs(2);
+    let (boss, _events) = holder_boss(&key, &other_key, Some(grace)).await;
+    let mut other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), true).await;
+    other.say(idle_load(true)).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let Message::UpgradeRequest { request_id, .. } = worker
+        .next(|message| matches!(message, Message::UpgradeRequest { .. }))
+        .await
+    else {
+        unreachable!("an upgrade request");
+    };
+    worker.say(upgrade_status(request_id, "restarting")).await;
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    worker.leave(&boss).await;
+    tokio::time::timeout(PEER_WAIT, async {
+        while !boss.peers().iter().any(|peer| peer.pause().is_some()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss sees other paused");
+    let started = std::time::Instant::now();
+    let (run, mut waiting) = run_holder_plan(&boss, &key, SHIP_ON_SQUAD);
+    assert_eq!(
+        next_card(&mut waiting).await,
+        "waiting for worker, which has the branch from step review, to finish its upgrade and \
+         come back"
+    );
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the step gave up waiting")
+        .unwrap();
+    assert!(started.elapsed() >= grace, "it waited its grace");
+    assert!(
+        matches!(&states["ship"], StepState::Failed { error, .. }
+            if error.starts_with("worker holds the branch from step review")),
+        "{states:?}"
+    );
+    boss.shutdown().await;
+}
+
 /// The resume the boss makes of `run` by itself, once its first delay (5 minutes) passed on a
 /// clock of its own, the owner's alerts going to `alerts`.
 async fn resumed_by_itself(
@@ -3006,6 +3151,18 @@ async fn resumed_by_itself(
     profile: &Profile,
     run: &proofkin::runs::RunRecord,
     alerts: Arc<Mutex<Vec<String>>>,
+) -> proofkin::resume::ReadyResume {
+    let run = run.clone();
+    launched_by_itself(boss, profile, alerts, move |retrier| retrier.saved(&run)).await
+}
+
+/// The resume the boss launches by itself of the run it hears of as `hears` says, as in
+/// [`resumed_by_itself`].
+async fn launched_by_itself(
+    boss: &Agent,
+    profile: &Profile,
+    alerts: Arc<Mutex<Vec<String>>>,
+    hears: impl FnOnce(&proofkin::resume::automatic::Retrier) + Send + 'static,
 ) -> proofkin::resume::ReadyResume {
     let (launch, mut launched) = tokio::sync::mpsc::unbounded_channel();
     let retrier = proofkin::resume::automatic::Retrier::new(
@@ -3021,7 +3178,6 @@ async fn resumed_by_itself(
             move |why| alerts.lock().unwrap().push(why)
         },
     );
-    let run = run.clone();
     let ready = tokio::task::spawn_blocking(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -3029,7 +3185,7 @@ async fn resumed_by_itself(
             .build()
             .unwrap()
             .block_on(async {
-                retrier.saved(&run);
+                hears(&retrier);
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_secs(5 * 60)).await;
                 tokio::time::timeout(Duration::from_secs(3), launched.recv()).await
@@ -3254,6 +3410,16 @@ struct AwayRun {
     _home: tempfile::TempDir,
 }
 
+/// How the run an [`AwayRun`] resumes stopped.
+enum Stopped {
+    /// Just now, the boss hearing of it at once.
+    Now,
+    /// So, its step review's work labeled as [`confidential`] says.
+    Confidential,
+    /// This many seconds ago, the boss picking its ticket up as it starts again.
+    Before(u64),
+}
+
 impl AwayRun {
     /// The run with pull request step `ship`, on a boss that saw worker leave `away` seconds
     /// ago, and stay away for `usually` seconds from this time of day on each of the 10 days
@@ -3271,6 +3437,18 @@ impl AwayRun {
         usually: Option<u64>,
         share: serde_json::Value,
         paused: bool,
+    ) -> Self {
+        Self::start_as(text, away, usually, share, paused, Stopped::Now).await
+    }
+
+    /// [`Self::start_beside`] of a run that stopped as `how` says.
+    async fn start_as(
+        text: &str,
+        away: u64,
+        usually: Option<u64>,
+        share: serde_json::Value,
+        paused: bool,
+        how: Stopped,
     ) -> Self {
         const DAY: u64 = 24 * HOUR;
         let home = tempfile::tempdir().unwrap();
@@ -3314,13 +3492,34 @@ impl AwayRun {
         if let StepState::Failed { machine_stop, .. } = &mut stopped {
             *machine_stop = Some("peer disconnected before returning a result".into());
         }
+        let mut review = reviewed(&boss, &key, true);
+        if matches!(how, Stopped::Confidential) {
+            review = confidential(review, &key);
+        }
+        if let Stopped::Before(ago) = how
+            && let StepState::Done {
+                evidence: Some(record),
+                ..
+            } = &mut review
+        {
+            record.finished_unix = now - ago;
+            *record = record.clone().sign(REVIEWED, &key);
+        }
         let states = std::collections::BTreeMap::from([
-            ("review".to_owned(), reviewed(&boss, &key, true)),
+            ("review".to_owned(), review),
             ("ship".to_owned(), stopped),
         ]);
-        let first = saved_run_of(&boss, &profile, text, &states);
+        let mut first = saved_run_of(&boss, &profile, text, &states);
         let alerts = Arc::new(Mutex::new(Vec::new()));
-        let ready = resumed_by_itself(&boss, &profile, &first, alerts.clone()).await;
+        let ready = if let Stopped::Before(ago) = how {
+            first.finished_unix = now - ago;
+            first.save(&profile.runs_dir()).unwrap();
+            let ticket = profile.runs_dir().join(&first.id);
+            fs::write(ticket.join("auto-resume.pending"), "").unwrap();
+            launched_by_itself(&boss, &profile, alerts.clone(), |boss| boss.restore()).await
+        } else {
+            resumed_by_itself(&boss, &profile, &first, alerts.clone()).await
+        };
         let (seen, cards) = tokio::sync::mpsc::unbounded_channel();
         let run = tokio::spawn({
             let boss = boss.clone();
@@ -3366,6 +3565,7 @@ impl AwayRun {
                  later"
             )
         );
+        assert_eq!(card.waiting, Some(proofkin::protocol::Waiting::Holder));
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!self.run.is_finished(), "ship gave up on worker");
         self.no_alert();
@@ -3498,6 +3698,36 @@ async fn an_automatic_resume_waits_for_its_branchs_member_while_the_other_member
         let late = AwayRun::start_beside(&text, 2 * HOUR + 5 * 60, None, share, paused).await;
         late.ends_as_the_owners("2 h 5 min").await;
     }
+}
+
+/// Issue #4013: an automatic resume doesn't make the branch again on a member that may not have
+/// the kept work, here labeled Confidential: rather than fail there and end the run, the pull
+/// request step waits for the member holding its branch, and the other member is asked nothing.
+#[tokio::test]
+async fn an_automatic_resume_waits_for_its_branchs_member_while_the_other_may_not_have_the_kept_work()
+ {
+    let text = format!("{REVIEW}\n{SHIP_ON_SQUAD}");
+    let share = worktree_share();
+    let mut away = AwayRun::start_as(&text, HOUR, None, share, false, Stopped::Confidential).await;
+    away.still_waits().await;
+    let is_task = |message: &Message| matches!(message, Message::TaskRequest { .. });
+    let asked = tokio::time::timeout(Duration::from_secs(1), away._other.next(is_task)).await;
+    assert!(asked.is_err(), "other was asked: {asked:?}");
+    away.boss.shutdown().await;
+}
+
+/// Issue #4013: an automatic resume the boss picks up as it starts again, 65 minutes after the
+/// run stopped, still waits for the offline member holding its pull request's branch: the hour it
+/// gives other peers to come back doesn't end it, and the owner isn't alerted.
+#[tokio::test]
+async fn an_automatic_resume_picked_up_after_an_hour_still_waits_for_the_member_holding_its_branch()
+{
+    let text = format!("{STRICT_REVIEW}\n{SHIP_ON_SQUAD}");
+    let ago = HOUR + 5 * 60;
+    let share = worktree_share();
+    let mut away = AwayRun::start_as(&text, ago, None, share, false, Stopped::Before(ago)).await;
+    away.still_waits().await;
+    away.boss.shutdown().await;
 }
 
 /// Issue #4013: once the offline member that holds the branch of an automatic resume's pull
