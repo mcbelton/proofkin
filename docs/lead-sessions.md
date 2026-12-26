@@ -374,7 +374,8 @@ kept plans change.
   - `run_plan`: runs a plan. It is checked first, and refused with its errors.
     For both `run_plan` and `run_plan_after`, if there are no errors, the result and any
     approval request list each warning with its step or mark it as applying to the whole
-    plan. The lead should fix each warning or point it out when asking you to run the plan.
+    plan. The lead should fix each warning, or keep it and give the optional `note` (up to
+    600 characters) saying why: the card shows it beside the warnings.
   - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
     closes as completed or a pull request merges (see
     [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
@@ -739,8 +740,9 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
     drafter's test cases and **Not included** guards.
   - It relays the drafter's open questions to you before the plan runs, as **Plan drafted**
     asks, and drafts again with your answers.
-  - The lead calls `check_plan` first. It fixes each warning within those limits or tells
-    you why it remains. `run_plan` and `run_plan_after` check again. If they ask for your
+  - The lead calls `check_plan` first. It fixes each warning within those limits or keeps it
+    and says why in the `note` of `run_plan` or `run_plan_after`, which your approval card
+    shows beside the warnings. `run_plan` and `run_plan_after` check again. If they ask for your
     approval, the lead sees the request's warnings again when you answer.
 - **A review checklist**:
   - correctness, and what the change could break;

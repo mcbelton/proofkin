@@ -510,7 +510,11 @@ pub(super) async fn change_or_ask(
     // Keep check text on the card, out of the summary repeated in the owner's answer.
     let mut notice = String::new();
     if !releases && !warnings.is_empty() {
-        let list = format!("Plan check warnings:\n- {}", warnings.join("\n- "));
+        let mut list = format!("Plan check warnings:\n- {}", warnings.join("\n- "));
+        // The turn ends at this request, so the lead's reasons travel with it.
+        if let Some(note) = plan_note(args)? {
+            list = format!("{list}\n\nWhy the lead kept them: {note}");
+        }
         notice = format!("\n{}", crate::boundary::wrap("plan check", &list));
         why = Some(match why {
             Some(reason) => format!("{reason}\n\n{list}"),
@@ -624,6 +628,17 @@ fn tool_of(change: &Change) -> &'static str {
         Change::Decisions(proposal) => proposal.tool(),
         Change::Upkeep(upkeep) => upkeep.tool(),
     }
+}
+
+/// The lead's `note` on why a plan's warnings remain: at most 600 characters.
+fn plan_note(args: &Value) -> Result<Option<String>> {
+    let Some(note) = args.get("note").and_then(Value::as_str).map(str::trim) else {
+        return Ok(None);
+    };
+    if note.chars().count() > 600 {
+        bail!("give a note of at most 600 characters");
+    }
+    Ok((!note.is_empty()).then(|| note.to_owned()))
 }
 
 /// Refuses a plan with its errors; otherwise returns the warnings, not informational notes.
@@ -1101,8 +1116,8 @@ mod tests {
         for tool in ["run_plan", "run_plan_after"] {
             let id = f.session().await;
             let args = |plan| match tool {
-                "run_plan" => json!({ "plan": plan }),
-                _ => json!({ "plan": plan, "issue": 5 }),
+                "run_plan" => json!({ "plan": plan, "note": "verify=claims stays: asked for" }),
+                _ => json!({ "plan": plan, "issue": 5, "note": "verify=claims stays: asked for" }),
             };
             f.script(vec![
                 vec![
@@ -1133,6 +1148,10 @@ mod tests {
             );
             assert!(
                 warnings.contains("step review: verify=claims is in the task text"),
+                "{warnings}"
+            );
+            assert!(
+                warnings.contains("Why the lead kept them: verify=claims stays: asked for"),
                 "{warnings}"
             );
             assert!(

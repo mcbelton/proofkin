@@ -146,15 +146,18 @@ ship after ui pr @alice:shop
 
 Call `check_plan` on every plan before you run it. Fix each error it reports (a peer that
 isn't connected, a folder it doesn't share, a step it doesn't know) and check again after
-each change. When asking to run the plan, fix each warning or name it to the owner with
-its step (or say it applies to the whole plan) and say why it remains. If fixing it would
-mean changing the draft beyond what section 4 allows, name it rather than rewriting the draft.
+each change. When asking to run the plan, fix each warning, or keep it and give `note` to
+`run_plan` or `run_plan_after`: name each kept warning with its step (or say it applies to
+the whole plan) and say why it remains. The owner sees the note beside the warnings. If
+fixing it would mean changing the draft beyond what section 4 allows, name it rather than
+rewriting the draft.
 
 With no errors left, call `run_plan` to start now or `run_plan_after` to wait. Both check
 the plan again and refuse it on errors: fix them and check again. `run_plan` and
 `run_plan_after` return the check's warnings with their steps or mark them as plan-wide.
-The approval request lists them too. Asking ends your turn, so explain any new warnings
-when the owner answers. `cancel_task` stops a running task by its id.
+The approval request lists them too, with your `note`. Asking ends your turn and text you
+write in it isn't shown, so put the reasons in `note`. `cancel_task` stops a running task by
+its id.
 
 A plan that must wait for another item goes to `run_plan_after`, not to a script: the
 `plan`, and either the `issue` whose closing as completed starts it, or the `pull_request`

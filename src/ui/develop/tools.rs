@@ -151,9 +151,13 @@ async fn handle(
 pub(super) fn tools_list() -> Vec<Value> {
     let plan_check = "A plan with errors is refused with them. Otherwise the result and any \
                       approval request list warnings by step or mark them as plan-wide. Use \
-                      check_plan first: fix each warning within the draft rules or tell the \
-                      owner why it remains. Asking ends your turn. Plans on another person's \
-                      peer need approval even when you act on your own.";
+                      check_plan first: fix each warning within the draft rules, or keep it \
+                      and say why in `note` (up to 600 characters), which the owner sees \
+                      beside the warnings. Asking ends your turn, and only the request is \
+                      shown, so text you write in that turn isn't. Plans on another \
+                      person's peer need approval even when you act on your own.";
+    const NOTE: &str = "Why each warning you kept remains, naming its step. It shows beside \
+                        the warnings when the owner is asked.";
     let none = json!({ "type": "object", "properties": {} });
     let text = |description: &str| json!({ "type": "string", "description": description });
     let number = |what: &str, repo: &str| {
@@ -454,7 +458,10 @@ pub(super) fn tools_list() -> Vec<Value> {
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": { "plan": text("The plan text.") },
+                "properties": {
+                    "plan": text("The plan text."),
+                    "note": text(NOTE),
+                },
                 "required": ["plan"],
             },
         }),
@@ -486,6 +493,7 @@ pub(super) fn tools_list() -> Vec<Value> {
                         "Its repository as owner/name; leave it out for the tracker's (an \
                          issue) or this session's folder's (a pull request).",
                     ),
+                    "note": text(NOTE),
                 },
                 "required": ["plan"],
             },
