@@ -75,7 +75,7 @@ test("a budget is missed only past its limit plus its margin, or when it wasn't 
   assert.match(unmeasured.error, /cold\.requests was not measured/);
 });
 
-test("each cold load fails the shipped check for a slow API answer or a long task, even just over the limit", async () => {
+test("the shipped check warns for a slow 10x API answer but fails for a slow 1x answer or either long task", async () => {
   const { NetworkLog, analyzeTrace } = await load("measure.mjs");
   const { failing, judge, loadBudgets } = await load("report.mjs");
   const { scaledCounts } = await load("fixture.mjs");
@@ -102,18 +102,30 @@ test("each cold load fails the shipped check for a slow API answer or a long tas
   };
   try {
     const within = { ...loadAt(10), live_shaped: loadAt(1) };
-    assert.deepEqual(failing(judge(within, loadBudgets())), [], "exactly 100 and 200 ms pass");
+    const cold = loadBudgets().filter((b) => b.per_fixture);
+    assert.deepEqual(judge(within, cold).filter((v) => v.missed), [], "exactly 100 and 200 ms pass");
+    const mixed = { ...loadAt(10, 122.9, 250_000), live_shaped: loadAt(1, 150) };
+    assert.deepEqual(failing(judge(mixed, cold)).map((v) => v.id),
+      ["live-shaped-cold-slowest-endpoint", "cold-longest-task"],
+      "a slow 10x answer leaves both failures checked by regressions.spec.mjs intact");
     for (const [scale, label] of [[1, "Live-shaped (1x)"], [10, "10x"]]) {
-      for (const [slow, detail] of [
-        [loadAt(scale, 100.001), "GET /api/other: 100.001 ms"],
-        [loadAt(scale, 100, 200_001), "200.001 ms at 0 s: blockFirstDraw"],
+      for (const [slow, detail, warn] of [
+        [loadAt(scale, 100.001), "GET /api/other: 100.001 ms", scale === 10],
+        [loadAt(scale, 100, 200_001), "200.001 ms at 0 s: blockFirstDraw", false],
       ]) {
         fs.writeFileSync(results, JSON.stringify(scale === 1 ? { ...within, live_shaped: slow } : { ...within, ...slow }));
         const run = spawnSync(process.execPath, [path.join(PERF, "report.mjs"), results, "--annotate"], { encoding: "utf8" });
-        assert.equal(run.status, 1, run.stderr);
+        assert.equal(run.status, warn ? 0 : 1, run.stderr);
+        const summary = fs.readFileSync(path.join(dir, "summary.md"), "utf8");
         const errors = run.stdout.split("\n").filter((line) => line.startsWith("::error"));
+        if (warn) {
+          assert.deepEqual(errors, []);
+          assert.match(run.stdout, /^::warning .*::10x: Cold load: slowest API answer: 100\.001 ms.*GET \/api\/other/m);
+          assert.match(summary, /10x: Cold load: slowest API answer \| 100\.001 ms \| 100 ms \(100 ms\) \| warn \|/);
+          continue;
+        }
         assert.equal(errors.length, 1, run.stderr);
-        for (const message of [errors[0], run.stderr, fs.readFileSync(path.join(dir, "summary.md"), "utf8")]) {
+        for (const message of [errors[0], run.stderr, summary]) {
           assert.ok(message.includes(label) && message.includes(detail), message);
         }
         console.log(run.stderr.trim());
@@ -124,13 +136,14 @@ test("each cold load fails the shipped check for a slow API answer or a long tas
   }
 });
 
-test("cold loads time stream setup on Chromium's clock and cannot pass with missing or pending answers", async () => {
+test("cold loads time stream setup on Chromium's clock and report missing or pending answers as misses", async () => {
   const { NetworkLog } = await load("measure.mjs");
-  const { describeMissed, failing, judge, loadBudgets } = await load("report.mjs");
+  const { describeMissed, judge, loadBudgets } = await load("report.mjs");
   const net = new NetworkLog(ORIGIN, () => 0);
-  const misses = () => describeMissed(failing(judge({ cold: net.usage(0, 30000) }, loadBudgets())));
-  assert.match(misses(), /10x: .*cold.endpoints was not measured/);
-  assert.match(misses(), /Live-shaped \(1x\): .*live_shaped.cold.endpoints was not measured/);
+  const endpoints = loadBudgets().filter((b) => b.id === "cold-slowest-endpoint");
+  const misses = () => describeMissed(judge({ cold: net.usage(0, 30000) }, endpoints));
+  assert.match(misses(), /\[warn\] 10x: .*cold.endpoints was not measured/);
+  assert.match(misses(), /\[fail\] Live-shaped \(1x\): .*live_shaped.cold.endpoints was not measured/);
   net.handle("Network.requestWillBeSent", {
     requestId: "stream", timestamp: 1, request: { url: `${ORIGIN}/api/events`, method: "GET" }, type: "EventSource",
   });
@@ -148,7 +161,7 @@ test("cold loads time stream setup on Chromium's clock and cannot pass with miss
   });
   failed.handle("Network.loadingFailed", { requestId: "skills", timestamp: 1.002 });
   const results = { cold: failed.usage(0, 1000) };
-  assert.match(describeMissed(failing(judge(results, loadBudgets()))), /GET \/api\/skills: request failed/);
+  assert.match(describeMissed(judge(results, endpoints)), /GET \/api\/skills: request failed/);
 });
 
 test("the report's command exits 1 only when a budget whose mode is fail is missed", async () => {

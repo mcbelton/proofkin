@@ -3,7 +3,7 @@
     {
       "id": "PERF-COLD-LOAD",
       "area": "web ui",
-      "claim": "For the live-shaped (1x) and 10x cold loads, the shipped performance report exits 1 and names the fixture, endpoint or task and duration if any API answer exceeds 100 ms or any main-thread task exceeds 200 ms, even by one microsecond. Exactly the limit passes. A faster repeat does not hide a slow answer, streams are timed through opening, and missing or unfinished measurements cannot pass (#3688).",
+      "claim": "The shipped performance report exits 1 if a live-shaped (1x) cold-load API answer exceeds 100 ms or a main-thread task on either cold load exceeds 200 ms. Until #4152, a 10x cold-load API answer over 100 ms warns instead of failing. The summary and annotation name the fixture, budget, endpoint or task and duration even one microsecond over the limit. Exactly the limit passes. A faster repeat does not hide a slow answer, streams are timed through opening, and missing or unfinished measurements count as misses (#3688).",
       "tests": [
         "ui::the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them"
       ]

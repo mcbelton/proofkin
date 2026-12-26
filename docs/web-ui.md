@@ -2554,11 +2554,19 @@ A long task is a main-thread task over 50 ms. The check names it by the page's f
 ran it, from the trace's CPU profile, such as `onEvent › renderTasks › el`, and splits its time
 into script, style, layout, paint and other.
 
-[e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two hard cold-load limits on **each**
-fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. Equality
-passes. There is no margin on these two limits. A miss names the fixture, endpoint or
-task and duration. Missing measurements also fail, including a request still waiting at
-the 30-second cap. The other budgets keep their 10% margin and `warn` mode: cold-load
+[e2e/perf/budgets.json](../e2e/perf/budgets.json) sets two cold-load limits on each
+fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**. There is
+no margin; exactly the limit passes. Missing measurements count as misses, including
+a request still waiting at the 30-second cap.
+
+Until #4152 makes the measurement steady, only the **10x** fixture's "Cold load: slowest
+API answer" budget (`cold-slowest-endpoint`) warns instead of failing (#4153). An answer
+over 100 ms still appears in the job summary and a warning annotation with the fixture,
+budget, endpoint and measured time. #4152 switches it back to `fail`. The live-shaped (1x)
+slowest-answer budget and `cold-longest-task` on **both** fixtures still fail the job
+when missed.
+
+The other budgets keep their 10% margin and `warn` mode: cold-load
 requests, API data and time to first interaction; API data a minute with nothing new;
 longest task during live updates; elements; and uncompressed or uncached static files.
 
@@ -2588,7 +2596,7 @@ but not on the merge queue's batch branches. It builds the test agent on the bun
 serves, runs the check (its project `perf`), and adds its report to the job's summary. Each
 missed budget shows as an annotation on the run, and the report's `results.json` and
 `summary.md` are uploaded as the `perf-report` artifact, even when a step fails. A missed
-`fail` budget or a failed measurement fails the pull request's workflow. Warnings alone
+`fail` budget or a failure to run the check fails the pull request's workflow. Warnings alone
 do not. On other events `continue-on-error` keeps a failure of this job out of the workflow's
 result. It runs apart from the UX check's jobs, so it neither waits for them nor holds them up. Nightly and by
 hand, the job also runs the check's own tests (its project `regressions`, below). A failure

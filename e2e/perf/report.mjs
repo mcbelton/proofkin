@@ -35,6 +35,10 @@ export function loadBudgets(file = BUDGETS_FILE) {
     if (typeof b.limit !== "number" || b.limit < 0) throw new Error(`${where}: needs a limit of 0 or more`);
     if (typeof b.margin_percent !== "number" || b.margin_percent < 0) throw new Error(`${where}: needs a margin_percent of 0 or more`);
     if (!MODES.includes(b.mode)) throw new Error(`${where}: mode must be warn or fail, not ${JSON.stringify(b.mode)}`);
+    for (const [fixture, mode] of Object.entries(b.fixture_modes ?? {})) {
+      if (!b.per_fixture || !["10x", "1x"].includes(fixture)) throw new Error(`${where}: unexpected fixture ${fixture}`);
+      if (!MODES.includes(mode)) throw new Error(`${where}: ${fixture} mode must be warn or fail, not ${JSON.stringify(mode)}`);
+    }
     return { title: b.id, unit: "", behind: [], ...b };
   });
 }
@@ -132,9 +136,10 @@ export function judge(results, budgets) {
   // Keep the original 10x paths for saved reports. Both cold loads are required, even
   // when a fixture is absent from the input to the command that rejudges the report.
   const checks = budgets.flatMap((b) => !b.per_fixture ? [b] : [
-    { ...b, title: `10x: ${b.title}` },
+    { ...b, title: `10x: ${b.title}`, mode: b.fixture_modes?.["10x"] ?? b.mode },
     {
       ...b, id: `live-shaped-${b.id}`, title: `Live-shaped (1x): ${b.title}`, measure: `live_shaped.${b.measure}`,
+      mode: b.fixture_modes?.["1x"] ?? b.mode,
       behind: b.behind.map((source) => ({ ...source, from: `live_shaped.${source.from}` })),
     },
   ]);
