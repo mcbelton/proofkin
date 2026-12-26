@@ -260,6 +260,33 @@ async function placeCases() {
   assert.deepEqual(places(), ["", "#devs:app"]);
   await resume();
 
+  // Another model… without its name ends the check before it: its answer changes nothing, and the
+  // choice after it is checked anew, the one it ran with too.
+  requests.length = 0;
+  placements = (query) => (query === "" ? row(...all) : new Promise((done) => { held[query] = done; }));
+  await open(step());
+  await settle();
+  await pick(part("on"), "@old:app");
+  await pick(part("effort"), "low");
+  await settle();
+  assert.match(note(), /^Checking where/);
+  await pick(part("model"), "*other*");
+  assert.ok(requests.find((r) => r.path.endsWith("join&effort=low")).signal.aborted);
+  assert.equal(note(), "");
+  held["?step=join&effort=low"](row("#devs:app"));
+  await settle();
+  assert.equal(part("on").value, "@old:app");
+  assert.deepEqual(places(), ["", ...all]);
+  assert.equal(note(), "");
+  await pick(part("effort"), "");
+  await pick(part("model"), "");
+  await settle();
+  assert.deepEqual(asked(), ["", "?step=join&effort=low", "?step=join"]);
+  held["?step=join"](row("@old:app"));
+  await settle();
+  assert.deepEqual(places(), ["", "@old:app"]);
+  assert.deepEqual(await resume(), { join: { how: "again", on: "@old:app" } });
+
   // A failed check says so, and leaves the places and the choice as they were.
   await start({ "": row(...all), "?step=join&model=big": { body: { refused: "no such step" } } });
   await pick(part("model"), "big");

@@ -343,7 +343,7 @@ function resumeQueueAsk(s, choices = {}) {
 // ---------- the links, the Resume… buttons and the dialog ----------
 /** The Resume… dialog: the run, what resuming it would do (null: it can't be resumed), how
  * each failed step goes on, the latest check of each step's places on another model or effort
- * (`placing`, by step), and what opened it. In queue mode (`queue`, #2961) it queues a
+ * (`placing`, by step; its `settings` null once ended), and what opened it. In queue mode (`queue`, #2961) it queues a
  * resume of a run still going instead: { url, plan, steps }, the failed steps it offers. */
 const resumeDialog = { run: null, preview: null, request: null, choices: {}, placing: {}, opener: null, queue: null };
 
@@ -521,7 +521,7 @@ async function loadResumePlacements(path, request, loading, moveStep) {
   }
   for (const f of movable) {
     // A model or effort chosen meanwhile has its own check, which says where it runs.
-    if (resumeDialog.placing[f.step]) continue;
+    if (resumeDialog.placing[f.step]?.settings != null) continue;
     showResumePlaces(f, byStep.get(f.step));
   }
   // The same live region says it: the new choices may be above where a screen reader is.
@@ -551,15 +551,21 @@ async function checkResumePlaces(step, said = "") {
   // An older agent's preview has its places from the start, and no check of others.
   if (!preview.placements_pending || !f?.takes_model || !f.movable || f.pull_request) return;
   const asked = resumeModelAsk(f, resumeChoice(resumeDialog.choices, step));
-  // Another model… without its name yet.
-  if (asked.model === "") return;
-  const settings = Object.entries(asked).map(([name, value]) => `&${name}=${encodeURIComponent(value)}`).join("");
   const last = resumeDialog.placing[step];
-  if ((last?.settings ?? "") === settings) return;
+  const status = document.getElementById(`resume-placing-${step}`);
+  // Another model… without its name yet: the check before it counts no more, and as the places
+  // shown may be of any choice before, the next one is checked whatever it is.
+  if (asked.model === "") {
+    last?.request.abort();
+    if (last) resumeDialog.placing[step] = { settings: null, request: last.request };
+    status.textContent = said;
+    return;
+  }
+  const settings = Object.entries(asked).map(([name, value]) => `&${name}=${encodeURIComponent(value)}`).join("");
+  if ((last ? last.settings : "") === settings) return;
   last?.request.abort();
   const check = { settings, request: new AbortController() };
   resumeDialog.placing[step] = check;
-  const status = document.getElementById(`resume-placing-${step}`);
   status.textContent = `Checking where step ${step} can run with this model and reasoning…`;
   let answer;
   try {
