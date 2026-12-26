@@ -23,7 +23,8 @@ pub(super) struct AuditQuery {
     before: Option<String>,
 }
 
-/// What `GET /api/runs` takes (#2499): `q` words, `verdict` a list, `plan`, `since` and `until`,
+/// What `GET /api/runs` takes (#2499): `q` words, `verdict` and `schedule` lists (schedule `*`
+/// for any named schedule), `plan`, `since` and `until`,
 /// as [`crate::runs::search::Filter::of_query`] reads them; `cursor` (or `before`, its name
 /// before #3182) the `next` cursor of the page before (a run's id); and `limit`, 20 runs by
 /// default, at most 200. Asked for none of them, it answers every run, as before them. Asked
@@ -36,6 +37,8 @@ pub(super) struct RunsQuery {
     q: Option<String>,
     #[serde(default)]
     verdict: Option<String>,
+    #[serde(default)]
+    schedule: Option<String>,
     #[serde(default)]
     plan: Option<String>,
     #[serde(default)]
@@ -123,6 +126,8 @@ struct ResumingRun {
 #[derive(Debug, Serialize)]
 struct RunRow<'a> {
     id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<&'a str>,
     title: &'a str,
     started_unix: u64,
     passed: bool,
@@ -144,6 +149,7 @@ impl<'a> RunRow<'a> {
     fn of(run: &'a crate::runs::RunSummary) -> Self {
         Self {
             id: &run.id,
+            schedule: run.schedule.as_deref(),
             title: &run.title,
             started_unix: run.started_unix,
             passed: run.passed,
@@ -171,13 +177,19 @@ fn run_rows(
 ) -> Value {
     let page = crate::runs::search::page(runs, filter, before, Some(limit));
     let rows: Vec<RunRow> = page.runs.iter().map(RunRow::of).collect();
-    json!({
+    let mut body = json!({
         "runs": rows,
         "total": page.total,
         "next": page.next,
         "limit": limit,
         "version": version,
-    })
+    });
+    // Offer names across the whole index, even when the current page has none of their runs.
+    if before.is_none() {
+        let names: BTreeSet<_> = runs.iter().filter_map(|r| r.schedule.as_deref()).collect();
+        body["schedule_names"] = json!(names);
+    }
+    body
 }
 
 /// Saved evidence runs, newest first, a page of them that a search keeps (see [`RunsQuery`]),
@@ -206,10 +218,12 @@ pub(super) async fn list_runs(
         query.until.as_deref(),
         s.clock.utc(),
     )
+    .and_then(|filter| filter.with_schedules(query.schedule.as_deref()))
     .map_err(bad_request)?;
     let paged = [
         &query.q,
         &query.verdict,
+        &query.schedule,
         &query.plan,
         &query.since,
         &query.until,
@@ -1133,6 +1147,7 @@ mod tests {
     fn summary(n: u64) -> RunSummary {
         RunSummary {
             id: format!("run-{n:03}"),
+            schedule: None,
             title: format!("Run {n}"),
             started_unix: n,
             passed: n.is_multiple_of(2),

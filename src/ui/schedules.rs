@@ -1,4 +1,5 @@
 use super::*;
+use crate::schedule::ScheduleInputError;
 
 /// Keep the agent's offsets even when the browser has different zone data.
 /// Only instants on a different offset (e.g. across a DST change) need entries.
@@ -57,6 +58,40 @@ pub struct ScheduleLine {
     pub next_unix: Option<i64>,
     pub last_skip: Option<crate::schedule::SkippedRun>,
     pub last_result: Option<String>,
+    last_status: Option<String>,
+    last_run_id: Option<String>,
+    #[serde(default)]
+    recent_runs: Vec<crate::schedule::RecentRun>,
+}
+
+impl ScheduleLine {
+    /// Show the schedule's result alongside a verdict that doesn't say pass or fail.
+    pub fn result(&self) -> Option<String> {
+        let verdict = self.last_result.as_ref()?;
+        let all_done = match self.last_status.as_deref() {
+            // The agent holds the run until its retrospective ends, even after saving evidence.
+            Some("running") => return Some("running".into()),
+            Some("cancelled") if verdict == "running" => return Some("cancelled".into()),
+            Some("passed") => Some(true),
+            Some("failed") => Some(false),
+            // Older agents reported no status or "no-claims" instead of a result.
+            None | Some("no-claims") => None,
+            _ => return Some(verdict.clone()),
+        };
+        Some(match crate::schedule::claimless_status(verdict, all_done) {
+            Some(status) => format!("{status} - {verdict}"),
+            None => verdict.clone(),
+        })
+    }
+
+    /// The last result has its own line. While a new run is going, show all prior results.
+    pub fn earlier_results(&self) -> Vec<&str> {
+        self.recent_runs
+            .iter()
+            .filter(|run| Some(&run.id) != self.last_run_id.as_ref())
+            .map(|run| run.status.as_str())
+            .collect()
+    }
 }
 
 impl ScheduleListing {
@@ -72,11 +107,14 @@ impl ScheduleListing {
             }
             schedules.push(ScheduleLine {
                 next_unix: s.next_run().map(|t| time_zone.record(&t)),
+                last_status: s.last_status().map(str::to_owned),
                 name: s.name,
                 when: s.when,
                 source: s.source,
                 last_skip: s.last_skip,
                 last_result: s.last_result,
+                last_run_id: s.last_run_id,
+                recent_runs: s.recent_runs,
             });
         }
         Ok(Self {
@@ -136,6 +174,7 @@ fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError
                 ]
                 .into_iter()
                 .flatten()
+                .chain(sch.recent_runs.iter().map(|run| run.started_unix))
                 {
                     if let Some(time) = chrono::DateTime::from_timestamp(unix, 0) {
                         zone.record(&time.with_timezone(&chrono::Local));
@@ -165,6 +204,7 @@ fn schedules_json(s: &Shared, mut answer: Value) -> Result<Json<Value>, ApiError
                     "last_result": sch.last_result,
                     "last_status": status,
                     "last_run_id": sch.last_run_id,
+                    "recent_runs": sch.recent_runs,
                     "last_skip": sch.last_skip,
                 })
             })
@@ -178,13 +218,24 @@ pub(super) async fn list_schedules(State(s): State<AppState>) -> Result<Json<Val
     schedules_json(&s, json!({}))
 }
 
+fn schedule_error(error: anyhow::Error) -> ApiError {
+    let (status, Json(mut body)) = bad_request(format!("{error:#}"));
+    if let Some(input) = error.downcast_ref::<ScheduleInputError>() {
+        body["field"] = json!(match input {
+            ScheduleInputError::Name(_) => "name",
+            ScheduleInputError::When(_) => "when",
+        });
+    }
+    (status, Json(body))
+}
+
 /// Changes the profile's schedules under their lock, then tells the page.
 fn change_schedules<T>(
     s: &Shared,
     change: impl FnOnce(&mut crate::schedule::ScheduleStore) -> anyhow::Result<T>,
 ) -> Result<T, ApiError> {
     let out = crate::schedule::ScheduleStore::update(&s.info.profile.schedules_path(), change)
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+        .map_err(schedule_error)?;
     s.send(json!({ "type": "schedules" }));
     Ok(out)
 }
@@ -318,17 +369,17 @@ pub(super) async fn add_schedule(
     // Its steps' peers by their real names (#1890).
     let plan = s.shown_names().real_targets(&body.plan);
     let mut schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+        .map_err(schedule_error)?;
     let answer = checked_plan(&s, &schedule.plan).await?;
     // The check can take minutes: a slot that passed meanwhile isn't due.
     schedule.created_unix = chrono::Local::now().timestamp();
     let next = schedule.next_run();
     change_schedules(&s, |store| {
         if store.get(&schedule.name).is_some() {
-            bail!(
+            bail!(ScheduleInputError::Name(format!(
                 "a schedule named '{}' already exists: edit it, or pick another name",
                 schedule.name
-            );
+            )));
         }
         store.add(schedule);
         Ok(())
@@ -388,7 +439,10 @@ pub(super) async fn edit_schedule(
             schedule.set_plan(plan)?;
         }
         if let Some(when) = body.when.as_deref()
-            && !same_when(schedule, &crate::schedule::When::parse(when)?)
+            && !same_when(
+                schedule,
+                &crate::schedule::When::parse(when).map_err(ScheduleInputError::When)?,
+            )
         {
             schedule.set_when(when)?;
         }

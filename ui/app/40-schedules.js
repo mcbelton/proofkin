@@ -6,7 +6,6 @@ const LAST_STATUS = {
   running: ["running", "Running"],
   passed: ["done", "Passed"],
   failed: ["failed", "Failed"],
-  "no-claims": ["skipped", "No claims"],
   "not-run": ["cancelled", "Didn't start"],
   missed: ["failed", "Missed"],
   cancelled: ["cancelled", "Cancelled"],
@@ -45,7 +44,7 @@ function when(unix, zone = state.scheduleZone) {
   const d = new Date((unix + offset) * 1000);
   const now = new Date(Date.now() + (zone?.offset_seconds ?? 0) * 1000);
   const timeZone = zone ? "UTC" : undefined;
-  const time = d.toLocaleTimeString([], { timeZone, hour: "2-digit", minute: "2-digit" });
+  const time = d.toLocaleTimeString([], { timeZone, hour: "numeric", minute: "2-digit" });
   const today = d.toLocaleDateString([], { timeZone }) === now.toLocaleDateString([], { timeZone });
   const day = today ? "today" : d.toLocaleDateString([], { timeZone, weekday: "short", month: "short", day: "numeric" });
   return `${day} ${time}${scheduleSuffix(zone, unix)}`;
@@ -74,7 +73,7 @@ function dayName(key, style = "short") {
 
 function timeText(hhmm) {
   const [h, m] = hhmm.split(":").map(Number);
-  return new Date(Date.UTC(2024, 0, 1, h, m)).toLocaleTimeString([], { timeZone: "UTC", hour: "2-digit", minute: "2-digit" });
+  return new Date(Date.UTC(2024, 0, 1, h, m)).toLocaleTimeString([], { timeZone: "UTC", hour: "numeric", minute: "2-digit" });
 }
 
 /// When a schedule runs, in plain words: "Every 2 hours", "Weekdays at 08:30".
@@ -118,7 +117,7 @@ function scheduleParts() {
     when: ["when", "when_parts"],
     plan: ["plan", "steps", "source"],
     run: ["running", "live_plan_id", "last_run_unix", "last_result", "last_status", "last_run_id",
-      "last_skip", "retry_unix"],
+      "recent_runs", "last_skip", "retry_unix"],
     next: ["next_unix", "next_runs"],
   });
 }
@@ -177,7 +176,8 @@ function mergeScheduleZones(shown, reply) {
   const offsets = {};
   for (const [from, list] of [[reply.time_zone, reply.schedules], [zone, shown]]) {
     for (const s of list) {
-      for (const unix of [s.next_unix, ...(s.next_runs ?? []), s.retry_unix, s.last_run_unix, s.last_skip?.due_unix]) {
+      for (const unix of [s.next_unix, ...(s.next_runs ?? []), s.retry_unix, s.last_run_unix, s.last_skip?.due_unix,
+        ...(s.recent_runs ?? []).map((run) => run.started_unix)]) {
         if (unix != null) offsets[unix] = from.offsets?.[unix] ?? from.offset_seconds;
       }
     }
@@ -245,16 +245,54 @@ function showSchedulePlan(plan) {
   });
 }
 
+function scheduleHistory(s) {
+  if (!s.recent_runs?.length) return null;
+  // Don't show the current run as an earlier one while its retrospective is still running.
+  const earlier = s.recent_runs.filter((run) => run.id !== s.last_run_id);
+  return el("div", { class: "last-run" },
+    earlier.length ? el("span", { class: "muted small", text: "Earlier runs, newest first" }) : null,
+    ...earlier.map((run) => {
+      const [cls, label] = LAST_STATUS[run.status] ?? ["skipped", run.status];
+      const title = `${label} · ${when(run.started_unix)} · ${run.id}`;
+      return el("button", {
+        type: "button", class: "btn link small", title, "aria-label": `Open run: ${title}`,
+        onclick: () => openRun(run.id, { title: s.name, verdict: label }),
+      }, el("span", { class: `tag ${cls}`, text: label }));
+    }),
+    el("button", {
+      type: "button", class: "btn link small", onclick: () => showScheduleRuns(s.name),
+    }, "All runs"));
+}
+
+// Remember the focused card in display order, before a reply replaces the list. Cards the
+// pane's find hides can't take the focus, so they don't count.
+function scheduleFocusTarget(list, focused) {
+  const card = focused?.closest?.("[data-schedule]");
+  if (!card || !list.contains(card)) return null;
+  const found = () => [...list.querySelectorAll("[data-schedule]:not(.pane-find-miss)")];
+  const index = Math.max(found().indexOf(card), 0);
+  const selector = reconcileFocusSelector(focused, card);
+  return () => {
+    // The find sees the new cards only after this draw: find now, before choosing one.
+    if (typeof paneFindRefresh === "function") paneFindRefresh();
+    const cards = found();
+    const same = cards.find((row) => row.dataset.schedule === card.dataset.schedule);
+    return (selector && same?.querySelector(selector)) || same
+      || cards[Math.min(index, cards.length - 1)] || $("#schedules-h");
+  };
+}
+
 function renderSchedules(schedules, zone = state.scheduleZone) {
   // Get started's Set up more reads them.
   state.schedules = schedules;
   state.scheduleZone = zone;
   const list = $("#schedule-list");
+  const refocus = scheduleFocusTarget(list, document.activeElement);
   $("#schedules-count").textContent = schedules.length;
   list.replaceChildren();
   if (!schedules.length) {
     list.append(el("li", { class: "empty" }, "None yet. Write or pick a plan in ", el("strong", { text: "Plan" }),
-      " mode, then press ", el("strong", { text: "Schedule…" }), ` to run it on its own, e.g. every weekday at 09:00${scheduleSuffix(zone)}.`));
+      " mode, then press ", el("strong", { text: "Schedule…" }), ` to run it on its own, e.g. every weekday at ${timeText("09:00")}${scheduleSuffix(zone)}.`));
   }
   // Its toolbar (ui/pane-sections.js) filters and sorts them.
   const shown = typeof paneSectionShow === "function"
@@ -309,12 +347,12 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
         ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix), `: ${detail}`)
         : detail ? el("div", { class: "task-meta", text: detail }) : null;
     }
-    const card = el("li", { class: "task schedule", "data-schedule": s.name },
+    const card = el("li", { class: "task schedule", "data-schedule": s.name, tabindex: "-1" },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: s.name }),
         el("span", { class: `tag ${status[0]}`, text: status[1] })),
       el("div", { class: "task-meta", text: meta }),
-      next, skipped, last, why,
+      next, skipped, last, why, scheduleHistory(s),
       el("details", {}, el("summary", { text: "Plan" }), el("pre", { text: s.plan })),
       el("div", { class: "task-actions" },
         el("button", {
@@ -322,14 +360,14 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
           onclick: (e) => act(e.currentTarget, `${path}/run`, { method: "POST" }, `Started '${s.name}'`),
         }, "Run now"),
         el("button", {
-          type: "button", class: "btn small",
+          type: "button", class: "btn small", "data-focus": "toggle",
           title: s.enabled ? "Stop running it until you resume it" : "Run it again; its time counts from now",
           onclick: (e) => act(e.currentTarget, path, { method: "PATCH", body: JSON.stringify({ enabled: !s.enabled }) },
             s.enabled ? `Paused '${s.name}'` : `Resumed '${s.name}'`),
         }, s.enabled ? "Pause" : "Resume"),
         el("button", { "data-icon": "edit", type: "button", class: "btn small", onclick: () => openScheduleDialog(s) }, "Edit"),
         el("button", {
-          "data-icon": "trash",
+          "data-icon": "trash", "data-focus": "delete",
           type: "button", class: "btn small danger",
           onclick: async (e) => {
             const button = e.currentTarget;
@@ -339,13 +377,15 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
               confirm: "Delete schedule",
               danger: true,
               irreversible: true,
+              focusFallback: scheduleFocusTarget(list, button),
             });
-            if (ok) act(button, path, { method: "DELETE" }, `Deleted '${s.name}'`);
+            if (ok) await act(button, path, { method: "DELETE" }, `Deleted '${s.name}'`);
           },
         }, "Delete")));
     // What the pane's find bar (ui/pane-find.js) reads of it.
     list.append(typeof paneFindTag === "function" ? paneFindTag(card, paneFindScheduleRecord(s)) : card);
   }
+  if (refocus) refocus().focus();
 }
 
 let scheduleEditing = null;
@@ -382,6 +422,41 @@ function whenFromPicker() {
   return time ? `${repeat} ${time}` : "";
 }
 
+function scheduleWhenField() {
+  switch ($("#when-repeat").value) {
+    case "interval": return $("#when-every");
+    case "custom": return $("#when-custom");
+    case "days":
+      if (!$("#when-days input:checked")) return $("#when-days input");
+  }
+  return $("#when-time");
+}
+
+// Keep the field's hints. A save error replaces a preview error on the same field.
+function scheduleProblem(out, message = "", field = null) {
+  const old = out.invalidField;
+  if (old) {
+    old.removeAttribute("aria-invalid");
+    if (out.originalHints) old.setAttribute("aria-describedby", out.originalHints);
+    else old.removeAttribute("aria-describedby");
+  }
+  out.textContent = message;
+  out.invalidField = field;
+  if (field) {
+    const preview = $("#when-preview");
+    if (out !== preview && preview.invalidField === field) scheduleProblem(preview);
+    out.originalHints = field.getAttribute("aria-describedby");
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-describedby", [out.originalHints, out.id].filter(Boolean).join(" "));
+    if (out !== preview) field.focus();
+  }
+}
+
+function clearScheduleNameError() {
+  const error = $("#schedule-error");
+  if (error.invalidField === $("#schedule-name")) scheduleProblem(error);
+}
+
 /// Sets the picker from a schedule's `when` and its parts, as the agent read them.
 function setWhenPicker(text, parts) {
   buildDayToggles();
@@ -409,12 +484,16 @@ let whenTimer = null;
 /// Shows, as the picker changes, what the schedule means and its next runs.
 function previewWhen() {
   clearTimeout(whenTimer);
+  whenTimer = null;
   const out = $("#when-preview");
-  out.textContent = "";
+  scheduleProblem(out);
+  const error = $("#schedule-error");
+  if (error.invalidField && error.invalidField !== $("#schedule-name")) scheduleProblem(error);
   const text = whenFromPicker();
   if (!text) {
     out.dataset.state = "bad";
-    out.textContent = $("#when-repeat").value === "days" ? "Pick at least one day." : "";
+    const field = scheduleWhenField();
+    if (field.closest("#when-days")) scheduleProblem(out, "Pick at least one day.", field);
     return;
   }
   const timer = setTimeout(async () => {
@@ -426,9 +505,11 @@ function previewWhen() {
       const zone = res.time_zone ?? state.scheduleZone;
       $("#when-zone").textContent = scheduleZoneLabel(zone);
       out.dataset.state = res.ok ? "ok" : "bad";
-      out.textContent = res.ok
-        ? `${describeWhen(res.parts, text, zone)}. Next runs: ${res.next.map((t) => when(t, zone)).join(" · ")}`
-        : res.error;
+      if (res.ok) {
+        out.textContent = `${describeWhen(res.parts, text, zone)}. Next runs: ${res.next.map((t) => when(t, zone)).join(" · ")}`;
+      } else if (error.invalidField !== scheduleWhenField()) {
+        scheduleProblem(out, res.error, scheduleWhenField());
+      }
     } catch (err) {
       if (whenTimer !== timer || whenFromPicker() !== text) return;
       out.dataset.state = "bad";
@@ -445,7 +526,7 @@ async function checkSchedulePlan() {
   const text = fromEditor ? $("#composer-input").value : scheduleEditing.plan;
   const check = {};
   dialog.planCheck = check;
-  $("#schedule-error").textContent = "";
+  scheduleProblem($("#schedule-error"));
   $("#schedule-warning").textContent = "";
   try {
     const res = await api("/api/schedule-check", {
@@ -482,6 +563,7 @@ function openScheduleDialog(edit = null) {
   $("#schedule-h").textContent = edit ? `Edit schedule ${edit.name}` : "Schedule this plan";
   $("#schedule-submit").textContent = edit ? "Save changes" : "Schedule";
   const name = $("#schedule-name");
+  name.addEventListener("input", clearScheduleNameError);
   if (edit) {
     name.value = edit.name;
     name.dataset.edit = "1";
@@ -514,16 +596,15 @@ async function submitSchedule(e) {
   const name = $("#schedule-name").value.trim();
   const at = whenFromPicker();
   if (!scheduleEditing && !name) {
-    error.textContent = "Give the schedule a name.";
-    $("#schedule-name").focus();
+    scheduleProblem(error, "Give the schedule a name.", $("#schedule-name"));
     return;
   }
   if (!at) {
-    error.textContent = $("#when-repeat").value === "days" ? "Pick at least one day." : "Say when it runs.";
-    $("#when-repeat").focus();
+    const field = scheduleWhenField();
+    scheduleProblem(error, field.closest("#when-days") ? "Pick at least one day." : "Say when it runs.", field);
     return;
   }
-  error.textContent = "";
+  scheduleProblem(error);
   const warning = $("#schedule-warning");
   warning.textContent = "";
   const plan = $("#composer-input").value;
@@ -531,6 +612,13 @@ async function submitSchedule(e) {
   const saving = { saving: true };
   dialog.planCheck = saving;
   const current = () => dialog.planCheck === saving && dialog.open;
+  const refused = (message, field) => {
+    if (field === "name" && !scheduleEditing && $("#schedule-name").value.trim() === name) {
+      scheduleProblem(error, message, $("#schedule-name"));
+    } else if (field === "when" && whenFromPicker() === at) {
+      scheduleProblem(error, message, scheduleWhenField());
+    } else scheduleProblem(error, message);
+  };
   try {
     const editing = scheduleEditing;
     let res;
@@ -552,7 +640,7 @@ async function submitSchedule(e) {
         return;
       }
       warning.textContent = warnings;
-      error.textContent = res.error;
+      refused(res.error, res.field);
       return;
     }
     // Scheduled, the plan editor no longer keeps the plan as unsaved.
@@ -578,7 +666,7 @@ async function submitSchedule(e) {
       toast(err.message, "error");
       return;
     }
-    error.textContent = err.message;
+    refused(err.message, err.body?.field);
     warning.textContent = (err.body?.warnings ?? []).join("\n");
   } finally {
     saving.saving = false;

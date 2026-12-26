@@ -961,6 +961,16 @@ async function loadRuns({ hold = null, lists = false } = {}) {
   await panePagesSection("runs")?.reload({ hold, lists });
 }
 
+function showScheduleRuns(name) {
+  paneFindClear();
+  needsYouOpenCard("runs");
+  panePagesSection("runs").bar.setFilters({ schedule: [name] });
+  const heading = $("#runs-h");
+  heading.setAttribute("tabindex", "-1");
+  heading.focus();
+  heading.scrollIntoView?.({ block: "start" });
+}
+
 function keepRunRows(rows) {
   // A find or a chip hides rows, not the task cards' links to runs already read.
   const ids = new Set(rows.map((r) => r.id));
@@ -1019,7 +1029,8 @@ function runCard(r) {
       el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
       " ",
       el("span", { class: `tag ${status}`, text: summary.verdict })),
-    el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${summary.counts}`, ...links));
+    el("div", { class: "task-meta" }, r.schedule ? `Scheduled: ${r.schedule} · ` : null,
+      `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${summary.counts}`, ...links));
   // What the pane's find bar (ui/pane-find.js) reads of it.
   return typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card;
 }

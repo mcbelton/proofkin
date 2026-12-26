@@ -32,7 +32,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::validate_name;
+use crate::profile::name_ok;
+
+/// Origin of a scheduled plan in Tasks and saved evidence.
+pub(crate) const VIA: &str = "Schedule";
 
 /// The shortest interval between runs.
 pub const MIN_INTERVAL_MINUTES: u64 = 5;
@@ -209,8 +212,9 @@ impl When {
                 days: Vec::new(),
                 time: time(t)?,
             }),
-            [d, t] => Ok(When::At {
-                days: days(d)?,
+            // Only join words in a day list when separated by a comma.
+            [prefix @ .., _, t] if prefix.iter().all(|word| word.ends_with(',')) => Ok(When::At {
+                days: days(&words[..words.len() - 1].concat())?,
                 time: time(t)?,
             }),
             _ => bail!("can't read {text:?}; {HELP}"),
@@ -263,6 +267,14 @@ pub struct SkippedRun {
     pub reason: String,
 }
 
+/// A saved evidence run on this schedule's card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentRun {
+    pub id: String,
+    pub started_unix: i64,
+    pub status: String,
+}
+
 /// The last interval slot through `at`, even after many slots away.
 fn interval_slot(anchor: i64, minutes: u64, at: i64) -> i64 {
     at - (at - anchor) % (minutes as i64 * 60)
@@ -297,9 +309,15 @@ pub struct Schedule {
     /// The last run's verdict, or why it didn't run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_result: Option<String>,
+    /// For runs without claims. Older schedules have only the verdict text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_all_steps_done: Option<bool>,
     /// The last run's evidence run id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
+    /// Newest first. A later start, skip or missed slot doesn't clear these links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_runs: Vec<RecentRun>,
     /// Kept separately so the actual run retains its restart link, verdict and evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skip: Option<SkippedRun>,
@@ -308,11 +326,35 @@ pub struct Schedule {
     pub retry_unix: Option<i64>,
 }
 
+/// A validation error the schedule dialog can associate with a field.
+#[derive(Debug)]
+pub(crate) enum ScheduleInputError {
+    Name(String),
+    When(anyhow::Error),
+}
+
+impl std::fmt::Display for ScheduleInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(message) => f.write_str(message),
+            Self::When(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleInputError {}
+
 impl Schedule {
     /// A new, enabled schedule; fails unless the name, `when` and the plan are valid.
     pub fn new(name: &str, when: &str, plan: &str, source: &str) -> Result<Self> {
-        validate_name(name).context("invalid schedule name")?;
-        When::parse(when)?;
+        if !name_ok(name) {
+            bail!(ScheduleInputError::Name(
+                "Use letters, digits, '-', '_' or '.' in the schedule's name. \
+                 Use at most 64 characters and don't start with a dot."
+                    .to_owned()
+            ));
+        }
+        When::parse(when).map_err(ScheduleInputError::When)?;
         crate::plan::Plan::parse(plan).context("the scheduled plan is invalid")?;
         Ok(Self {
             name: name.to_owned(),
@@ -326,7 +368,9 @@ impl Schedule {
             last_run_unix: None,
             active_run_id: None,
             last_result: None,
+            last_all_steps_done: None,
             last_run_id: None,
+            recent_runs: Vec::new(),
             last_skip: None,
             retry_unix: None,
         })
@@ -431,18 +475,50 @@ impl Schedule {
         self.retry_unix = None;
     }
 
-    /// The last run's state: `running`, `passed`, `failed`, `no-claims`,
+    /// Puts a saved run first in its history. Both the evidence save and the scheduler's finish
+    /// can record the same run.
+    fn remember_run(&mut self, id: String, started_unix: i64, status: &str) {
+        self.recent_runs.retain(|run| run.id != id);
+        self.recent_runs.insert(
+            0,
+            RecentRun {
+                id,
+                started_unix,
+                status: status.to_owned(),
+            },
+        );
+        self.recent_runs.truncate(5);
+    }
+
+    /// Keeps the last run's evidence link before a start clears it. Older releases saved only
+    /// `last_run_id`, without a history.
+    fn remember_last_run(&mut self) {
+        let (Some(id), Some(started_unix)) = (self.last_run_id.clone(), self.last_run_unix) else {
+            return;
+        };
+        if self.recent_runs.iter().any(|run| run.id == id) {
+            return;
+        }
+        // An older release kept the link when a later slot couldn't start, but not its verdict.
+        let status = self
+            .last_status()
+            .filter(|status| matches!(*status, "passed" | "failed" | "cancelled"))
+            .unwrap_or("unknown");
+        self.remember_run(id, started_unix, status);
+    }
+
+    /// The last run's state: `running`, `passed`, `failed`,
     /// `not-run` (it couldn't start), `missed` or `cancelled`.
     pub fn last_status(&self) -> Option<&'static str> {
         let r = self.last_result.as_deref()?;
         Some(if r == "running" {
             "running"
-        } else if r.starts_with("PASS") || r.starts_with("no claims; pull request #") {
+        } else if r.starts_with("PASS") {
             "passed"
         } else if r.starts_with("FAIL") {
             "failed"
-        } else if r.starts_with("NO CLAIMS") {
-            "no-claims"
+        } else if let Some(status) = claimless_status(r, self.last_all_steps_done) {
+            status
         } else if r.starts_with("missed") {
             "missed"
         } else if r.starts_with("cancelled") || r.starts_with("CANCELLED:") {
@@ -451,6 +527,38 @@ impl Schedule {
             "not-run"
         })
     }
+}
+
+pub(crate) fn claimless_status(
+    verdict: &str,
+    all_steps_done: Option<bool>,
+) -> Option<&'static str> {
+    let checked_pull = verdict.starts_with("no claims; pull request #");
+    if !checked_pull && !verdict.starts_with("NO CLAIMS") {
+        return None;
+    }
+    let passed = all_steps_done.unwrap_or_else(|| {
+        // Older checked pull requests have their own success verdict without a count.
+        checked_pull || verdict_steps_done(verdict) == Some(true)
+    });
+    Some(if passed { "passed" } else { "failed" })
+}
+
+fn verdict_steps_done(verdict: &str) -> Option<bool> {
+    let count = verdict
+        .strip_prefix("NO CLAIMS:")?
+        .split_whitespace()
+        .next()?;
+    let (done, total) = count.split_once('/')?;
+    if !done
+        .bytes()
+        .chain(total.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let total = total.parse::<usize>().ok()?;
+    Some(total > 0 && done.parse::<usize>().ok()? == total)
 }
 
 /// When a schedule runs, for display: `{"every_minutes": 30}` or
@@ -531,11 +639,28 @@ impl ScheduleStore {
     }
 }
 
-/// How a run ended: its verdict line and its evidence run id.
+/// How a run ended, without keeping its step outputs on the schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub verdict: String,
     pub run_id: Option<String>,
+    pub all_steps_done: Option<bool>,
+}
+
+impl Outcome {
+    pub fn from_run(run: &crate::runs::RunRecord) -> Self {
+        Self {
+            verdict: run.verdict_line(),
+            run_id: Some(run.id.clone()),
+            all_steps_done: run.claims.is_empty().then(|| {
+                !run.steps.is_empty()
+                    && run
+                        .steps
+                        .iter()
+                        .all(|s| matches!(s.state, crate::plan::StepState::Done { .. }))
+            }),
+        }
+    }
 }
 
 /// Kept alongside the plan run's id so a run that goes on after the agent restarts is
@@ -587,7 +712,11 @@ impl ScheduleLink {
                 s.skip_due(&ended);
                 s.active_run_id = None;
                 s.last_result = Some(outcome.verdict.clone());
+                s.last_all_steps_done = outcome.all_steps_done;
                 s.last_run_id = outcome.run_id.clone();
+                if let (Some(id), Some(status)) = (&outcome.run_id, s.last_status()) {
+                    s.remember_run(id.clone(), self.run_unix, status);
+                }
             }
             Ok(())
         })
@@ -747,6 +876,9 @@ impl Scheduler {
                 .max(self.started_unix);
             let could_not_start = |s: &mut Schedule, e: &anyhow::Error| {
                 s.last_skip = None;
+                s.last_all_steps_done = None;
+                // This slot has no evidence. The previous run still has its own history link.
+                s.last_run_id = None;
                 if at - due_unix > GRACE_SECS {
                     s.last_result = Some(format!("missed: {e:#}"));
                     s.anchor_unix = Some(at);
@@ -856,10 +988,12 @@ impl Scheduler {
                 .get_mut(name)
                 .filter(|s| s.key() == schedule.key() && ready(s));
             Ok(current.map(|s| {
+                s.remember_last_run();
                 let before = s.clone();
                 s.last_run_unix = Some(now.timestamp());
                 s.active_run_id = Some(run_id.clone());
                 s.last_result = Some("running".into());
+                s.last_all_steps_done = None;
                 s.last_run_id = None;
                 s.last_skip = None;
                 s.retry_unix = None;
@@ -880,6 +1014,7 @@ impl Scheduler {
                         s.last_run_unix = before.last_run_unix;
                         s.active_run_id = before.active_run_id;
                         s.last_result = before.last_result;
+                        s.last_all_steps_done = before.last_all_steps_done;
                         s.last_run_id = before.last_run_id;
                         s.last_skip = before.last_skip;
                         s.retry_unix = before.retry_unix;
@@ -917,6 +1052,7 @@ impl Scheduler {
                 .unwrap_or_else(|_| Outcome {
                     verdict: "cancelled: the run stopped unexpectedly".into(),
                     run_id: None,
+                    all_steps_done: None,
                 });
             if let Err(e) = link.record_for(&this.path, Some(&run_id), &outcome) {
                 eprintln!("could not record schedule '{}': {e:#}", link.name);
@@ -945,6 +1081,83 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_without_claims_uses_step_states_and_keeps_cancellation() {
+        use crate::plan::{Plan, StepState};
+        use crate::runs::RunRecord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        let text = "one @worker Check one\ntwo @worker Check two";
+        let plan = Plan::parse(text).unwrap();
+        let done = StepState::Done {
+            peer: "worker".into(),
+            output: "ok".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let skipped = StepState::Skipped {
+            reason: "not needed".into(),
+        };
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "boss".into(),
+            why: None,
+        };
+        for (second, expected) in [
+            (done.clone(), "passed"),
+            (StepState::failed(None, "check failed".into()), "failed"),
+            (skipped, "failed"),
+            (cancelled, "cancelled"),
+        ] {
+            let states = [("one".into(), done.clone()), ("two".into(), second)].into();
+            let run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            let mut schedule = Schedule::new("smoke", "every 1h", text, "").unwrap();
+            schedule.last_run_unix = Some(schedule.created_unix);
+            schedule.last_result = Some("running".into());
+            assert_eq!(schedule.last_status(), Some("running"));
+            let link = ScheduleLink::of(&schedule);
+            let mut store = ScheduleStore::default();
+            store.add(schedule);
+            store.save(&path).unwrap();
+            link.record(&path, &Outcome::from_run(&run)).unwrap();
+            let mut saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+            assert_eq!(saved.last_result, Some(run.verdict_line()));
+            assert_eq!(saved.last_status(), Some(expected), "{states:?}");
+            if expected != "cancelled" {
+                // A conflicting count must not override the recorded step states.
+                let count = if expected == "passed" { "1/2" } else { "2/2" };
+                saved.last_result = Some(format!("NO CLAIMS: {count} steps done"));
+                assert_eq!(saved.last_status(), Some(expected), "{states:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn older_schedules_without_claims_pass_only_for_a_complete_nonempty_count() {
+        let mut schedule = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
+        for (count, expected) in [
+            ("12/12", "passed"),
+            ("0/1", "failed"),
+            ("1/2", "failed"),
+            ("2/1", "failed"),
+            ("0/0", "failed"),
+            ("bad/bad", "failed"),
+            ("+1/1", "failed"),
+            ("", "failed"),
+        ] {
+            schedule.last_result = Some(format!(
+                "NO CLAIMS: {count} steps done (add claim: lines to prove something)"
+            ));
+            assert_eq!(schedule.last_status(), Some(expected), "{count}");
+        }
+    }
+
+    #[test]
     fn a_posix_rule_that_looks_like_a_zone_isnt_named() {
         let named = |zone: &str| {
             iana_name(zone, |name| {
@@ -962,6 +1175,20 @@ mod tests {
         for rule in ["UTC-2", "EST5EDT4", "", ":/etc/localtime"] {
             assert_eq!(named(rule), None, "{rule:?}");
         }
+    }
+
+    #[test]
+    fn an_invalid_schedule_name_explains_the_schedule_rules_not_profiles() {
+        for bad in ["qa bad name", ".hidden", "", &"x".repeat(65)] {
+            let err =
+                Schedule::new(bad, "daily 09:00", "note @worker Read README.md", "").unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("Use letters, digits, '-', '_' or '.' in the schedule's name")
+            );
+            assert!(!message.contains("profile"), "{message}");
+        }
+        Schedule::new("qa-1_a.b", "daily 09:00", "note @worker Read README.md", "").unwrap();
     }
 
     #[test]
@@ -997,7 +1224,16 @@ mod tests {
             When::parse("mon,fri 09:00").unwrap(),
             "the order the days are written in doesn't matter"
         );
+        assert_eq!(
+            When::parse("mon, wed 17:00").unwrap(),
+            When::parse("mon,wed 17:00").unwrap()
+        );
+        assert_eq!(
+            When::parse("every mon,  wed, fri at 09:00").unwrap(),
+            When::parse("mon,wed,fri 09:00").unwrap()
+        );
         for bad in [
+            "mon wed 17:00",
             "every 2m",
             "every 30s",
             "daily 25:00",
@@ -1175,6 +1411,7 @@ mod tests {
                 Outcome {
                     verdict: format!("PASS: ran {}", s.name),
                     run_id: Some(format!("run-{}", s.name)),
+                    all_steps_done: None,
                 }
             }))
         });
@@ -1283,6 +1520,102 @@ mod tests {
         assert!(upcoming("every 1m", &from, 3).is_err());
     }
 
+    #[tokio::test]
+    async fn a_schedule_keeps_its_five_latest_saved_runs_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        let mut store = ScheduleStore::default();
+        store.add(Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap());
+        store.save(&path).unwrap();
+        let file = path.clone();
+        let launch: Launch = Arc::new(move |s| {
+            let outcome = Outcome {
+                verdict: if s.recent_runs.is_empty() {
+                    "FAIL: first".into()
+                } else {
+                    "PASS: later".into()
+                },
+                run_id: s.active_run_id.clone(),
+                all_steps_done: None,
+            };
+            ScheduleLink::of(&s).record(&file, &outcome)?;
+            Ok(Box::pin(async move { outcome }))
+        });
+        let scheduler = Scheduler::new(path.clone(), launch);
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            scheduler.trigger("smoke").unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while scheduler.is_running("smoke") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let s = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+            ids.insert(0, s.last_run_id.unwrap());
+            ids.truncate(5);
+            let recent: Vec<_> = s.recent_runs.iter().map(|run| run.id.as_str()).collect();
+            assert_eq!(recent, ids);
+            let expected = if n == 0 { "failed" } else { "passed" };
+            assert_eq!(s.recent_runs[0].status, expected);
+        }
+
+        let saved = || ScheduleStore::load(&path).unwrap().schedules.remove(0);
+        let previous = saved();
+        let offline = Scheduler::new(path.clone(), Arc::new(|_| bail!("worker is offline")));
+        assert!(offline.run_due(&previous.next_run().unwrap()).is_empty());
+        let retry = saved();
+        assert_eq!(retry.last_status(), Some("not-run"));
+        assert_eq!(retry.last_run_id, None);
+        assert_eq!(retry.recent_runs, previous.recent_runs);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_from_an_older_release_keeps_its_last_run_when_the_next_one_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        for (last_result, status) in [
+            ("PASS: 1/1 claims proven", "passed"),
+            ("NO CLAIMS: 0/1 steps done", "failed"),
+            ("not run yet (trying again): worker is offline", "unknown"),
+        ] {
+            for online in [false, true] {
+                let mut old =
+                    Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
+                let ran_unix = old.created_unix;
+                old.last_run_unix = Some(ran_unix);
+                old.last_result = Some(last_result.into());
+                old.last_run_id = Some("run-old".into());
+                let due = old.next_run().unwrap();
+                let old = serde_json::to_value(&old).unwrap();
+                assert!(
+                    old.get("recent_runs").is_none(),
+                    "as an older release saved it"
+                );
+                let store = serde_json::json!({ "schedules": [old] });
+                std::fs::write(&path, store.to_string()).unwrap();
+
+                let launch: Launch = Arc::new(move |_| {
+                    if !online {
+                        bail!("worker is offline");
+                    }
+                    Ok(Box::pin(std::future::pending()))
+                });
+                let scheduler = Scheduler::new(path.clone(), launch);
+                assert_eq!(scheduler.run_due(&due).len(), usize::from(online));
+                let saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+                assert_eq!(saved.last_run_id, None);
+                let kept = RecentRun {
+                    id: "run-old".into(),
+                    started_unix: ran_unix,
+                    status: status.into(),
+                };
+                assert_eq!(saved.recent_runs, [kept], "{last_result}, online: {online}");
+            }
+        }
+    }
+
     /// A schedule removed and added again within a second is another: a run of the old one
     /// neither holds the new one nor is recorded on it, and it can't start in the old one's
     /// place. A schedule and a run's link an older release kept, without ids, still go together.
@@ -1312,6 +1645,7 @@ mod tests {
                 Outcome {
                     verdict: "PASS: 1/1 claims proven".into(),
                     run_id: Some(format!("run-{id}")),
+                    all_steps_done: None,
                 }
             })
         };
@@ -1401,6 +1735,7 @@ mod tests {
                     Outcome {
                         verdict: "PASS: 1/1 claims proven".into(),
                         run_id: Some("run-1".into()),
+                        all_steps_done: None,
                     }
                 }))
             })
@@ -1478,6 +1813,7 @@ mod tests {
                 Outcome {
                     verdict,
                     run_id: Some(run_id),
+                    all_steps_done: None,
                 }
             })
         };
@@ -1489,6 +1825,7 @@ mod tests {
                 Outcome {
                     verdict: format!("PASS: ran {}", s.name),
                     run_id: Some(format!("run-{}", s.name)),
+                    all_steps_done: None,
                 }
             }))
         });

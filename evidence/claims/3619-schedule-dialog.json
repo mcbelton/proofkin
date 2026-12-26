@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "SCH-DIALOG-3619",
+      "area": "web UI",
+      "claim": "A schedule name error explains schedule names, not profiles. The dialog names Time, describes itself with its introduction, and marks, describes and focuses the invalid field on submission. The preview and save accept spaces after day-list commas. Schedule times use the locale's hour without forcing a leading zero.",
+      "tests": [
+        "lib::schedule::an_invalid_schedule_name_explains_the_schedule_rules_not_profiles",
+        "lib::schedule::when_reads_intervals_times_and_days",
+        "ui::schedule_saves_identify_invalid_fields_and_accept_spaced_days_like_the_preview",
+        "ui::the_schedule_dialog_names_its_fields_and_focuses_and_describes_invalid_input",
+        "ui::schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run"
+      ]
+    },
+    {
+      "id": "SCH-FOCUS-3619",
+      "area": "web UI",
+      "claim": "Pause and Resume retain focus on the same schedule's toggle. Deleting a schedule focuses the next card, the preceding card at the end, or the Schedules heading when no cards remain.",
+      "tests": [
+        "ui::schedule_actions_keep_focus_on_the_toggle_or_the_next_card_or_heading"
+      ]
+    }
+  ]
+}

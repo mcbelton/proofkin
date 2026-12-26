@@ -6596,6 +6596,44 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
 }
 
 #[tokio::test]
+async fn schedule_saves_identify_invalid_fields_and_accept_spaced_days_like_the_preview() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    let plan = "note @worker Read README.md";
+    let body = |name: &str, when: &str| json!({ "name": name, "when": when, "plan": plan });
+    let spaced = "mon, wed 17:00";
+    let preview = boss
+        .send("POST", "/api/schedule-preview", json!({"when": spaced}))
+        .await
+        .json();
+    assert_eq!(
+        preview["parts"],
+        json!({"days": ["mon", "wed"], "time": "17:00"})
+    );
+    let added = boss
+        .send("POST", "/api/schedules", body("qa", spaced))
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.json()["schedules"][0]["when_parts"], preview["parts"]);
+    for (name, when, field) in [
+        ("qa bad name", spaced, "name"),
+        ("qa", spaced, "name"),
+        ("another", "every 1m", "when"),
+    ] {
+        let refused = boss.send("POST", "/api/schedules", body(name, when)).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.json()["field"], field);
+        assert!(!refused.body.contains("profile"), "{}", refused.body);
+    }
+    let edit = boss
+        .send("PUT", "/api/schedules/qa", json!({"when": "never"}))
+        .await;
+    assert_eq!(edit.status, 400, "{}", edit.body);
+    assert_eq!(edit.json()["field"], "when");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
     let rig = PauseRig::new(&[]).await;
     let boss = rig.boss().await;
@@ -10906,8 +10944,23 @@ fn schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run() 
 }
 
 #[test]
+fn schedules_without_claims_show_and_filter_by_failed_or_passed_steps() {
+    plan_editor_case("tests/schedules.test.cjs", "claimless");
+}
+
+#[test]
 fn running_schedules_show_agent_start_time_and_link_only_to_their_own_live_plan() {
     plan_editor_case("tests/schedules.test.cjs", "live");
+}
+
+#[test]
+fn schedule_actions_keep_focus_on_the_toggle_or_the_next_card_or_heading() {
+    plan_editor_case("tests/schedules.test.cjs", "focus");
+}
+
+#[test]
+fn the_schedule_dialog_names_its_fields_and_focuses_and_describes_invalid_input() {
+    plan_editor_case("tests/schedules.test.cjs", "fields");
 }
 
 #[test]

@@ -1805,6 +1805,19 @@
       ]
     },
     {
+      "id": "SCH-3621",
+      "area": "squads",
+      "claim": "Schedules and schedule list report a run without claims as passed only when every step is done. Failed or skipped steps mean failed, cancellation stays cancelled, and older NO CLAIMS verdicts need a complete, nonzero step count to pass.",
+      "tests": [
+        "lib::schedule::a_schedule_without_claims_uses_step_states_and_keeps_cancellation",
+        "lib::schedule::older_schedules_without_claims_pass_only_for_a_complete_nonempty_count",
+        "lib::ui::plan_runs::saved_runs_name_and_filter_by_their_schedule_even_after_deletion",
+        "ui::schedules_without_claims_show_and_filter_by_failed_or_passed_steps",
+        "control::a_due_schedule_runs_an_offline_plan",
+        "control::schedule_list_reports_step_results_for_plans_without_claims"
+      ]
+    },
+    {
       "id": "SCH-1",
       "area": "squads",
       "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete). A scheduled run that goes on after the agent restarts stays its own schedule's (by the link kept with the run, never by its plan or origin alone): Tasks and Schedules show the same run going on, Run now says it is already running, a tick that finds the schedule due starts nothing (the step runs once, the plan and run stay the same), and when it ends, cancelled too, its verdict and its one saved evidence run are recorded on that schedule, which then starts again as usual; a stopped agent's scheduler starts nothing more.",
