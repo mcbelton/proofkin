@@ -4423,6 +4423,7 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            automatic: self.resumes.as_ref().is_some_and(|r| r.automatic.is_some()),
             pulls: self
                 .resumes
                 .as_ref()

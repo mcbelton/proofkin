@@ -239,6 +239,8 @@ impl Automatic {
     /// whether run `id`, whose steps ended as `ended` says, is, after the automatic resume
     /// `earlier` (the one that made it, if one did); with the resume, why the run stopped. A
     /// run still going passes only the steps that ended: the rest are taken to end well (#2961).
+    /// An automatic resume whose pull request step waited for the member holding its branch
+    /// until it had been away too long (#4013) isn't followed by another: it is its owner's.
     pub(crate) fn of_steps<'a>(
         id: &str,
         ended: impl IntoIterator<Item = (&'a Step, &'a StepState)>,
@@ -246,6 +248,21 @@ impl Automatic {
     ) -> Result<Option<(Self, String)>, String> {
         let mut first = None;
         let mut avoid = BTreeMap::new();
+        let ended: Vec<_> = ended.into_iter().collect();
+        let stayed_away = ended.iter().find_map(|(step, state)| match state {
+            StepState::Failed {
+                peer: None,
+                error,
+                machine_stop: None,
+                ..
+            } if step.pr && plan::gave_up_on_holder(error) => Some(error),
+            _ => None,
+        });
+        if earlier.is_some()
+            && let Some(reason) = stayed_away
+        {
+            return Err(format!("run {id} needs the owner: {reason}"));
+        }
         for (step, state) in ended {
             match state {
                 StepState::Done { .. } | StepState::Skipped { .. } => {}
@@ -1547,6 +1564,7 @@ impl Resumed {
         Resume {
             finished: self.finished.clone(),
             sent: BTreeMap::new(),
+            automatic: false,
             avoid: BTreeMap::new(),
             escalated: BTreeMap::new(),
             redo: self.redo.clone(),
@@ -2219,14 +2237,38 @@ pub(crate) fn ready_with(
     let recipients = Recipients::of(agent, profile);
     let peers = agent.peers();
     resumed.route_pulls(&peers, &squads, automatic.as_mut())?;
-    let problems = plan::preflight(&resumed.plan, &peers, &squads, &kb, &skills, &recipients);
+    let problems = plan::preflight_resumed(
+        &resumed.plan,
+        &peers,
+        &squads,
+        &kb,
+        &skills,
+        &recipients,
+        &resumed.finished,
+    );
     let id = &resumed.earlier.id;
     let errors = resumed.errors(&problems);
     if !errors.is_empty() {
         bail!("run {id} was not resumed: {}", errors.join("; "));
     }
+    // No other member can make the branch these steps need (#4013): each waits for the member
+    // holding it, and its branch isn't made again from its kept work.
+    for problem in &problems {
+        if problem.code == Some(plan::WAITS_FOR_HOLDER)
+            && let Some(step) = &problem.step
+        {
+            resumed.kept_branches.remove(step);
+        }
+    }
     let ready = resumed.plan.prepare(&kb, &skills)?;
-    if let Some(automatic) = &automatic {
+    if let Some(automatic) = &mut automatic {
+        // A step stopped on the member holding its branch goes back there: only that member can
+        // open its pull request from that branch (#4013).
+        automatic.avoid.retain(|id, stopped| {
+            let step = ready.steps.iter().find(|step| &step.id == id);
+            step.and_then(|step| plan::holds_branch(&ready, step, &resumed.finished, &squads))
+                .is_none_or(|holder| holder != *stopped)
+        });
         plan::check_resume_members(&ready, &peers, &squads, &automatic.avoid)?;
     }
     let running = resumed.running_plan();
@@ -2280,6 +2322,7 @@ impl ReadyResume {
         let mut resume = resumed.resume();
         if let Some(automatic) = &self.automatic {
             println!("{}", automatic.message);
+            resume.automatic = true;
             resume.avoid.clone_from(&automatic.avoid);
             resume.escalated.clone_from(&automatic.escalated);
         }

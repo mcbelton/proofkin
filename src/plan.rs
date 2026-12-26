@@ -128,7 +128,8 @@ pub mod waits;
 pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
-    admits_step, awaits_offline_peer, preflight_for, work_folders, work_repo, work_repos,
+    WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, preflight_for, preflight_resumed,
+    work_folders, work_repo, work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{
@@ -141,6 +142,7 @@ pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
+pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};
@@ -2095,6 +2097,9 @@ pub enum SentWork {
 pub struct Resume {
     pub finished: BTreeMap<String, StepState>,
     pub sent: BTreeMap<String, SentStep>,
+    /// The boss resumed the run by itself: its pull request steps wait longer for the member
+    /// holding their branch (#4013, see [`holder_waits`]).
+    pub automatic: bool,
     /// The peer an automatically resumed squad step must not go back to.
     pub avoid: BTreeMap<String, String>,
     /// How each fan-in that ran out of time goes on in an automatic resume (#3830).
@@ -2107,7 +2112,8 @@ pub struct Resume {
     /// The pull request steps of a run that resumes another whose branch, made by a step it
     /// reuses, the run makes again from that step's kept work (`runs/<id>/<step>.patch`) on a
     /// member that can take them, rather than wait for the member holding it to come back
-    /// (#2176).
+    /// (#2176). Not those whose branch no other online member can make: they wait for that
+    /// member (#4013).
     pub kept_branches: BTreeSet<String>,
 }
 

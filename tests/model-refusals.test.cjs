@@ -114,6 +114,15 @@ const told = `waiting: Copilot refused claude-opus-5.5 at 09:05 on w1: "${said}"
 const waiting = step({ status: "waiting", ...pinned, progress: { phase: "peer_paused", text: told } });
 assert.equal(skips(waiting), null);
 assert.equal(waiting.querySelector(".task-progress").textContent.startsWith(told), true);
+assert.equal(waiting.querySelector(".step-hint"), null);
+
+// A pull request step waiting for the offline peer that holds its branch: under what it waits
+// for, its card says what its owner can do meanwhile (#4013).
+const doMeanwhile = "w1 is offline: it holds this step's branch; start its machine, or Resume later";
+const held = step({ status: "waiting", progress: {
+  phase: "peer_paused", text: "waiting for w1 to reconnect: it holds the branch from step review", hint: doMeanwhile,
+} });
+assert.equal(held.querySelector(".step-hint").textContent, doMeanwhile);
 
 // Once the boss no longer reports a refusal, the cards say nothing of it.
 state.peers[0].model_warnings = [];

@@ -11,7 +11,9 @@
 //! does: only to a member that may receive them. If no member can make it again, or making it
 //! fails, even before its task is sent, the pull request step fails saying why, and the step
 //! that made the branch ends as it did in the run resumed, its kept work there for another
-//! resume.
+//! resume. The step waits for the member holding the branch instead (#4013) when no other
+//! online member can make that branch (see [`super::holder_waits::other_makes`]), or, in a run
+//! the boss resumed by itself, when none can take the kept work.
 
 use std::collections::{BTreeMap, HashMap};
 

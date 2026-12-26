@@ -1124,6 +1124,19 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   it over*), and so does an automatic resume's message.
   If an older receipt doesn't name the step folder's repository, the step waits for the
   original signer or a person. The boss doesn't move it or watch it on its own.
+- **A pull request step that needs the branch of an offline peer waits for it** (#4013). If a
+  pull request step that runs again needs the branch a step made on a peer that is offline,
+  say a hibernated Dev Box, the resume still starts, and only that step waits for the peer, as
+  a pinned step does; the others go on. Its card names the peer and the step whose branch it
+  holds (*waiting for belton-devbox2 to reconnect: it holds the branch from step review*).
+  While it waits, the branch stays on that peer and the steps that made it aren't run again.
+  The step runs once the peer is connected. On a squad, it doesn't wait if another online
+  member can take the work the run kept of the step that made the branch: the pull request
+  [ships from that work](pull-request-branch-holder.md#shipping-from-the-kept-work) there. For
+  a branch only that peer may make, give the step that makes it `pin=strict`. The run's card says what to do meanwhile (*belton-devbox2 is offline:
+  it holds this step's branch; start its machine, or Resume later*). How long the peer may
+  stay away before the run needs you is under
+  [What the boss does by itself](#what-the-boss-does-by-itself).
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
   step's work: the step it applies (`apply=`; for a [fan-in](evidence-driven-development.md#fan-in-steps), each step it
   applies that made work), else the model steps it runs after that
@@ -1269,7 +1282,14 @@ its card saying where and why ([a pinned step follows its squad](#plan-move)). W
 `pin=strict`, or for a pinned step that doesn't move, such as a pull request or team step,
 it fails as before, and the named peer has up to an hour from the stop to reconnect. A pull
 request step first waits up to 15 minutes for the member that holds its branch
-([more](pull-request-branch-holder.md)).
+([more](pull-request-branch-holder.md)). It doesn't hold back the resume: if no other online
+member can make that branch or take its kept work, or the step is pinned to that member, the
+new run starts, its other steps run, and that step waits for the member there. Meanwhile the
+branch isn't moved and its steps aren't run again. The automatic resume isn't spent while the member is away, and its
+card says to start that member's machine or Resume later. The run is yours only once the
+member has been away for 2 hours, or for as long as it [usually is](usual-absences.md) if that
+is longer ([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits), #4013).
+The feed then names the member and since when.
 Time a step or a pull request round spends merging main into its work or resolving the
 conflicts that brings counts apart from its `timeout=`, as queue time does, up to as long as
 its timeout. If its timeout still cancels it while it merges (it merged longer than its

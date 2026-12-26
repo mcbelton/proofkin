@@ -99,7 +99,8 @@ fn by_plan<'a>(
 pub struct PendingResume {
     /// The run that stopped.
     pub run: String,
-    /// When the resume is due; it may then wait up to an hour for the peers its steps need.
+    /// When the resume is due; it may then wait up to an hour for the peers its steps need. One
+    /// that holds a pull request step's branch, the resumed run itself waits for (#4013).
     pub due_unix: u64,
     /// Which automatic try it is, of how many.
     pub try_number: usize,
@@ -358,6 +359,14 @@ impl Retrier {
                         )
                     });
                 }
+                // Only that member can open its pull request: while it is away, the resumed run
+                // waits for it, its card saying so, until it stays away too long (#4013).
+                let holder = plan::holds_branch(&resumed.plan, step, &resumed.finished, &squads);
+                if let Some(holder) = &holder
+                    && !peers.iter().any(|peer| &peer.name == holder)
+                {
+                    return None;
+                }
                 match &step.target {
                     Target::Peer(name) if name != "me" => {
                         match peers.iter().find(|peer| &peer.name == name) {
@@ -372,9 +381,12 @@ impl Retrier {
                         }
                     }
                     Target::Squad(_) => {
-                        // The member that stopped can't unblock this retry by itself.
+                        // The member that stopped can't unblock this retry by itself, unless it
+                        // holds the step's branch: the step goes back to it.
                         let candidates;
-                        let peers = if let Some(stopped) = automatic.avoid.get(&step.id) {
+                        let avoid = automatic.avoid.get(&step.id);
+                        let avoid = avoid.filter(|stopped| holder.as_ref() != Some(*stopped));
+                        let peers = if let Some(stopped) = avoid {
                             candidates = peers
                                 .iter()
                                 .filter(|peer| &peer.name != stopped && admits_step(peer, step))

@@ -21,7 +21,10 @@ use super::conventions::Linked;
 use super::fan_in;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
-use super::holder_waits::{HolderWaits, Look, Presence, about_to_take, holder_of, presence};
+use super::holder_waits::{
+    Elsewhere, HolderWaits, Look, Presence, about_to_take, away_for, holder_of, other_makes,
+    patience, presence,
+};
 use super::live_squads::LiveSquads;
 use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
@@ -799,8 +802,22 @@ fn wait_for_peer(
     text: String,
     on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
 ) {
+    wait_for_peer_hinting(id, states, text, None, on_update);
+}
+
+/// [`wait_for_peer`], the step's card also saying what its owner can do meanwhile (`hint`).
+fn wait_for_peer_hinting(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    hint: Option<String>,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
     let waiting = StepState::WaitingForPeer {
-        progress: Progress::new(Phase::PeerPaused, text),
+        progress: Progress {
+            hint: hint.map(String::into_boxed_str),
+            ..Progress::new(Phase::PeerPaused, text)
+        },
     };
     if states[id] != waiting {
         on_update(id, &waiting, None);
@@ -2315,7 +2332,10 @@ pub(crate) async fn run_plan_reporting(
                     });
                     // Resumed, it doesn't wait for that member again (#2176): on a squad, the
                     // step that made its branch is made again from its kept work on a member that
-                    // can take it, and it opens its pull request from that branch.
+                    // can take it, and it opens its pull request from that branch. With none that
+                    // can make it, as when the member left once the resume was checked, it waits
+                    // for that member below (#4013).
+                    let mut cant_remake = false;
                     if pull.is_none()
                         && ctx.resume.kept_branches.contains(&step.id)
                         && let Some(held) = remakes::away_holder(
@@ -2326,6 +2346,7 @@ pub(crate) async fn run_plan_reporting(
                             &states,
                             squads,
                         )
+                        && other_makes(agent, plan, original, &step.target, &held.0, squads)
                         && let Some(made) = plan.steps.iter().find(|s| s.id == held.0.source)
                         && let Some(StepState::Done {
                             patch: Some(patch), ..
@@ -2341,19 +2362,25 @@ pub(crate) async fn run_plan_reporting(
                             remake: true,
                             ..StepRoute::default()
                         };
-                        holder_waits.end(&step.id);
-                        match pick_for_step(&remade, &states, Some(&route), &history) {
-                            Err(error)
-                                if pause_wait(&error).is_none() && !waits_for_member(&error) =>
-                            {
+                        let unplaced =
+                            pick_for_step(&remade, &states, Some(&route), &history).err();
+                        // The boss's own resume waits for that member meanwhile, not for one
+                        // that is paused, say, and isn't spent while it may come back (#4013).
+                        cant_remake =
+                            unplaced.is_some() && ctx.resume.automatic && held.1 != Presence::Gone;
+                        if !cant_remake {
+                            holder_waits.end(&step.id);
+                            let failed = unplaced.filter(|error| {
+                                pause_wait(error).is_none() && !waits_for_member(error)
+                            });
+                            if let Some(error) = failed {
                                 let mut state = StepState::from_error(None, &error);
                                 if let StepState::Failed { error, .. } = &mut state {
                                     *error = remakes::unplaced(&held.0, held.1, error);
                                 }
                                 on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
-                            }
-                            _ => {
+                            } else {
                                 let source = held.0.source.clone();
                                 let before = states[&source].clone();
                                 holder_waits.remakes.start(&step.id, held, patch, before);
@@ -2365,40 +2392,56 @@ pub(crate) async fn run_plan_reporting(
                                     wait_for_peer(&step.id, &mut states, text, &mut on_update);
                                 }
                             }
+                            changed = true;
+                            continue;
                         }
-                        changed = true;
-                        continue;
                     }
                     // In a block, so what it knows of that member isn't kept across the awaits
                     // below, in the run's future (#1532).
                     {
-                        let holder = (pull.is_none() && !waits_already)
+                        // On a squad, what the other members wait for, a pause say, doesn't count
+                        // while the only one that can take the step is away.
+                        let squad = matches!(step.target, Target::Squad(_));
+                        let holder = pull
+                            .is_none()
                             .then(|| holder_of(plan, original, &step.target, &states, squads))
                             .flatten()
                             .map(|holder| {
                                 let presence = presence(agent, &holder);
                                 (holder, presence)
+                            })
+                            .filter(|(_, presence)| {
+                                let away = matches!(presence, Presence::Away | Presence::Gone);
+                                !waits_already || (squad && away)
                             });
                         let held = holder.clone();
+                        // The boss's own resume waits longer for it before it is the owner's
+                        // (#4013).
+                        let grace = match &held {
+                            Some((holder, _)) if ctx.resume.automatic => patience(agent, holder),
+                            _ => agent.step_task_grace(),
+                        };
                         let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
-                        let gave_up = match holder_waits.look(
-                            &step.id,
-                            holder,
-                            placed,
-                            agent.step_task_grace(),
-                        ) {
+                        let gave_up = match holder_waits.look(&step.id, holder, placed, grace) {
                             Look::Go => false,
                             Look::Wait(text) => {
                                 line.look(step, squads, &agent.peers(), None);
-                                wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                                let hint = held.and_then(|(holder, at)| holder.hint(at));
+                                wait_for_peer_hinting(
+                                    &step.id,
+                                    &mut states,
+                                    text,
+                                    hint,
+                                    &mut on_update,
+                                );
                                 continue;
                             }
                             Look::GaveUp => true,
                         };
                         // Its branch's member didn't come back in time, or is no longer on the
                         // allowlist, and no member can take it: it fails, on a squad saying how
-                        // a resume ships it from the kept work on another member (#2176).
-                        let squad = matches!(step.target, Target::Squad(_));
+                        // a resume ships it from the kept work on another member (#2176), and in
+                        // the boss's own resume since when that member has been away (#4013).
                         let gone = held
                             .as_ref()
                             .is_some_and(|(_, presence)| *presence == Presence::Gone);
@@ -2406,15 +2449,41 @@ pub(crate) async fn run_plan_reporting(
                             && (gave_up || (squad && gone))
                         {
                             let mut state = StepState::from_error(None, error);
-                            if squad
+                            let stayed_away = ctx.resume.automatic && gave_up && !gone;
+                            if (squad || stayed_away)
                                 && let Some((held, presence)) = &held
-                                && let StepState::Failed { error, .. } = &mut state
+                                && let StepState::Failed {
+                                    error,
+                                    machine_stop,
+                                    ..
+                                } = &mut state
                             {
                                 let kept = matches!(
                                     states.get(&held.source),
                                     Some(StepState::Done { patch: Some(_), .. })
                                 );
-                                *error = held.stopped(&step.id, *presence, kept);
+                                // As the resume's plan check will say (#4013).
+                                let ships = || {
+                                    let target = &step.target;
+                                    squad
+                                        && !cant_remake
+                                        && other_makes(agent, plan, original, target, held, squads)
+                                };
+                                let elsewhere = if !kept {
+                                    Elsewhere::NoPatch
+                                } else if ships() {
+                                    Elsewhere::Ships
+                                } else {
+                                    Elsewhere::CantMake
+                                };
+                                *error = if stayed_away {
+                                    // It is its owner's now, not another automatic resume's.
+                                    *machine_stop = None;
+                                    let away = away_for(agent, held, grace);
+                                    held.stayed_away(&step.id, *presence, elsewhere, away)
+                                } else {
+                                    held.stopped(&step.id, *presence, elsewhere)
+                                };
                             }
                             on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);

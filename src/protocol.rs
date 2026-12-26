@@ -1847,6 +1847,11 @@ pub struct Progress {
     pub phase: Phase,
     /// In words, for people, e.g. "waiting for a free slot (1 task ahead)".
     pub text: String,
+    /// What its owner can do meanwhile, for a step that goes on without them (#4013): its card
+    /// says so, and it doesn't count as waiting for its owner. Set by the boss. Boxed, as
+    /// `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Box<str>>,
     /// The model attempt it is on, and how many it may make.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,

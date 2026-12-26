@@ -55,6 +55,13 @@ grace. Once the member it went to reports its own progress, the step's card in T
 the plan graph still says why it went there (its card's `placed`, see
 [the plan view's data](plan-view-data.md)).
 
+## Waiting for the member that holds a branch
+
+A run the boss resumed by itself waits for the offline member that holds a pull request
+step's branch until it has been away for 2 hours, or for the length of its usual absence if
+that is longer ([more](pull-request-branch-holder.md#how-long-an-automatic-resume-waits),
+#4013).
+
 ## In the Peers pane
 
 A connected peer's card in the Peers pane says when it is usually away after its version:

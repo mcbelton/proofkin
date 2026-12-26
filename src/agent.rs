@@ -2145,6 +2145,12 @@ impl Agent {
         self.inner.presence.usual()
     }
 
+    /// Since when peer `id` has been away, as this agent saw it (Unix seconds): also from
+    /// before it last started, if the peer hasn't connected since.
+    pub(crate) fn away_since(&self, id: &EndpointId) -> Option<u64> {
+        self.inner.presence.away_since(&id.to_string())
+    }
+
     /// The connected peers with their machines and the last hour of each, for
     /// `proofkin machines` (each check's typical costs are left for the caller to fill in
     /// from the profile's runs).

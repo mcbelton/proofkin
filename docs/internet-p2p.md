@@ -303,11 +303,13 @@ and `a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop
 
 A pull request step whose branch's member isn't connected, or installs or restarts onto an
 upgrade, doesn't go elsewhere or fail at once either: only that member has the branch, so the
-step waits for it within the same grace, its card saying so (**waiting for worker, which has
-the branch from step review, to come back**), and opens its pull request there once it is
+step waits for it within the same grace, its card saying so (**waiting for worker to
+reconnect: it holds the branch from step review**), and opens its pull request there once it is
 back. On a squad, one whose member isn't back in time, or was removed from the allowlist,
 fails saying how to ship it: a resume makes the branch again from the work the run kept, on
-another member, and opens the pull request there (#2176). Meanwhile the boss doesn't ask that
+another member, and opens the pull request there (#2176), or, if no other online member can
+make that branch, waits for its member again, for at least 2 hours of its absence if the boss
+resumed the run by itself (#4013). Meanwhile the boss doesn't ask that
 member to upgrade when idle while such a step is about to take its branch: it asks once the
 step has taken it (#2111, [When the member holding a pull request's branch is
 away](pull-request-branch-holder.md)).

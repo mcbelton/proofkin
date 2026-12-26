@@ -18,15 +18,23 @@ the member restarted, lost its connection or was taken offline by its owner. Thi
 step on a squad whose member made the branch, and for a step pinned to the member that made
 it. Its card says what it waits for:
 
-> waiting for belton-devbox-ai2, which has the branch from step review, to come back
+> waiting for belton-devbox-ai2 to reconnect: it holds the branch from step review
 
-Once the member is back, the step opens its pull request from it, as it would have. If the
-member isn't back in time, the step fails:
+While the member is offline, the card also says what you can do meanwhile:
+
+> belton-devbox-ai2 is offline: it holds this step's branch; start its machine, or Resume later
+
+Once the member is back, the step opens its pull request from it, as it would have. In a run
+the boss resumed by itself, the step [waits longer](#how-long-an-automatic-resume-waits). In
+any other, if the member isn't back in time, the step fails:
 
 - on a squad, saying how to ship it without that member: **belton-devbox-ai2 holds the branch
   from step review and is offline: resume with `ship: again` to ship it from the kept work on
   another member**. The boss doesn't resume this by itself: resume the run as it says, and the
-  step [ships from the kept work](#shipping-from-the-kept-work) on another member;
+  step [ships from the kept work](#shipping-from-the-kept-work) on another member. If no other
+  online member can make that branch, it says so instead (**…, and no other online member can
+  make that branch: resume once belton-devbox-ai2 is back**), as a resume would
+  [wait for that member again](#a-resume-waits-for-the-only-member-that-can-ship-it);
 - pinned to the member: **belton-devbox-ai2 is not connected**, a machine stop that the boss
   [resumes by itself](plans.md#what-the-boss-does-by-itself). Resumed, it waits for that
   member again: only a step on a squad ships from the kept work.
@@ -43,14 +51,69 @@ fails at once, even if it was already waiting for it. On a squad, it says so:
 resume with `ship: again` to ship it from the kept work on another member**. Pinned to the
 member, it fails at once as before.
 
+## A resume waits for the only member that can ship it
+
+Until #4013, a run whose pull request step is on a squad wasn't resumed, by the boss itself or
+by hand, while the member holding its branch was offline and no other online member could make
+that branch: the resume was refused with **belton-devbox can't make the branch in step
+review**, though that step was done. That is so when the step that made the branch has
+`pin=strict`, or the other members can't run it. Now the new run starts and its other steps
+run. Only the pull request step waits for the member, as [above](#the-step-waits-for-the-member)
+and with the same card: 15 minutes in a run you resume, and
+[longer](#how-long-an-automatic-resume-waits) in one the boss resumes by itself. So it does when
+no member of its squad is online, when the step is pinned to that member, and when the member
+leaves only once the new run has started. Once the member reconnects, the step opens its pull
+request there, with no alert to the owner. The branch stays on that member, and the step that
+made it isn't run again, even from its kept work.
+
+In a run the boss resumes by itself, the step waits for that member too while another member
+could make the branch but can't take its [kept work](#shipping-from-the-kept-work) now: it is
+paused, runs a release that is too old, or its folder isn't shared with `--worktrees`. If one
+can take it before the member is back, the pull request ships from the kept work there.
+
+If the step itself stopped on that member, an automatic resume, which keeps a squad step off
+the member it stopped on, still sends it back there: no other member has the branch.
+
+The resume is still refused if that member is no longer on the allowlist, or no longer in the
+step's squad.
+
+## How long an automatic resume waits
+
+Until #4013, a run the boss resumed by itself gave up on the member after 15 minutes, and
+became yours to resume, though the member was only asleep or its machine off. Now its pull
+request step, on a squad or pinned to the member, waits until the member has been away for
+the longer of:
+
+- 2 hours;
+- the member's [usual absence](usual-absences.md), if the boss has learned one: a night's
+  sleep, say. With several, the longest counts.
+
+The time counts from when the boss saw the member leave, not from the resume, and the step
+always waits at least 15 minutes: the member may be about to connect when the boss itself was
+down. Until then the run goes on: no other automatic resume is used up, you aren't alerted,
+and Tasks lists the step under **Waiting**, not **Needs you**. A step pinned to the member no
+longer holds the resume back for up to an hour either: the new run starts, and the step waits
+there.
+
+Past that limit the run is yours. The step fails, and the feed says `run <id> needs the
+owner:` with the same reason, which names the member and since when it has been away:
+
+> belton-devbox2 has been offline for 2 h 5 min (since 01:35): it holds the branch from step
+> review; resume once belton-devbox2 is back
+
+If another online member can make the branch and take its kept work, it ends with **resume with `ship: again` to ship
+it from the kept work on another member**. For a member that was installing an upgrade, it
+starts with **belton-devbox2 hasn't come back from its upgrade for …**. The boss doesn't resume
+the run again by itself.
+
 ## Shipping from the kept work
 
 A run keeps the work each step committed as a patch, `runs/<id>/<step>.patch` in the boss's
 profile folder, unless it is over 4 MB. A run that resumes a pull request step on a squad,
 reusing the step that made its branch, doesn't wait for the member holding that branch again
 while it is offline, hasn't come back from its upgrade, or is no longer on the allowlist
-(#2176). Another member makes the branch again from that patch, and the pull request opens
-there.
+(#2176), if another online member can make that branch. That member makes it again from that
+patch, and the pull request opens there.
 
 Resume the run with the pull request step run again where the plan put it, as its failure
 says (`ship: again`; see [resuming by hand](troubleshooting.md#resuming-by-hand)):
@@ -85,8 +148,8 @@ attempt left (`attempts=`), its model works on the next one, told what failed.
 While the member holding the branch is online, the resumed step opens its pull request there,
 as before: nothing is made again.
 
-If no member can make the branch again, or making it fails, the pull request step fails
-saying why. Step review then ends as it did in the run resumed, its kept work there for
+If no member can take the kept work in a run you resumed, or making the branch again fails,
+the pull request step fails saying why. Step review then ends as it did in the run resumed, its kept work there for
 another resume:
 
 - **belton-devbox-ai2 holds the branch from step review and is offline, and no member can make
@@ -239,6 +302,20 @@ tool](troubleshooting.md#a-step-or-round-without-the-checks-tool)).
 - `lib::agent::peer_upgrade::a_task_that_sets_its_work_aside_lets_an_upgrade_install_and_waits_for_it`
 - `lib::plan::holder_waits` and `lib::agent::upgrade_holds` unit tests (claims in
   `evidence/claims/2111-pull-request-branch-holder.json`).
+
+Waiting for the only member that can ship it (#4013, claims in
+`evidence/claims/4013-resume-waits-for-branch-holder.json`):
+
+- `upgrade::an_automatic_resume_waits_for_the_offline_member_holding_a_pull_requests_branch_as_other_steps_run`
+- `upgrade::a_resumed_pull_request_step_only_its_offline_member_can_ship_fails_saying_to_resume_once_it_is_back`
+- `lib::plan::checking::a_resumed_pull_request_step_waits_for_the_offline_member_holding_its_branch`
+- `upgrade::a_resumed_pull_request_step_waits_for_its_strictly_pinned_branchs_member_that_leaves_as_the_run_starts`
+- `upgrade::an_automatic_resume_waits_for_its_branchs_member_while_the_other_member_cant_take_the_kept_work`
+- `upgrade::an_automatic_resume_waits_for_the_member_holding_its_branch_past_the_grace_and_goes_on_once_it_is_back`
+- `upgrade::an_automatic_resume_is_the_owners_once_the_member_holding_its_branch_is_away_for_over_2_hours`
+- `upgrade::an_automatic_resume_gives_a_member_usually_away_for_longer_than_2_hours_its_usual_absence`
+- `ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top`
+- `ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it`
 
 Shipping from the kept work (#2176, claims in
 `evidence/claims/2176-pull-request-kept-work.json`):

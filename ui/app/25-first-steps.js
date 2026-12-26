@@ -1780,6 +1780,8 @@ function taskNode(t, planGoing = false) {
       const line = stepStatusLine(t.progress.text, stepRunsOn(t));
       const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
       node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
+      // What its owner can do while it waits for the peer holding its branch (#4013).
+      if (t.progress.hint) node.append(el("p", { class: "task-meta step-hint", text: t.progress.hint }));
     }
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as

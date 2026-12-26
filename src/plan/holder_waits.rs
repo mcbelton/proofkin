@@ -7,19 +7,28 @@
 //! what it waits for. Once the member is back, the step opens its pull request from it; if it
 //! isn't back in time, or is no longer on the allowlist, the step fails, on a squad saying how
 //! a resume ships it from the kept work on another member (#2176, see [`super::remakes`]).
-//! Meanwhile, the boss asks none of the members holding a branch one of the run's pull request
-//! steps is about to take to upgrade when idle, until the step has taken it (see
-//! [`about_to_take`]).
+//! In a run the boss resumed by itself, the step waits longer (#4013): until the member has been
+//! away for 2 hours, or for as long as it usually is (#1943) if that is longer (see
+//! [`patience`]). Only then is the run its owner's: the step fails saying since when the member
+//! has been away (see [`gave_up_on_holder`]). Meanwhile, the boss asks none of the members
+//! holding a branch one of the run's pull request steps is about to take to upgrade when idle,
+//! until the step has taken it (see [`about_to_take`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use super::checking::unable;
 use super::controls::Moves;
-use super::pull_requests::committed_branch;
+use super::pull_requests::{PullRequestRoutes, committed_branch};
 use super::remakes::Remakes;
 use super::routing::routed;
 use super::{Plan, SquadStore, Step, StepState, Target};
-use crate::agent::{Agent, BranchHold, BranchHolds};
+use crate::agent::{Agent, BranchHold, BranchHolds, PeerInfo};
+use crate::runs::unix_now;
+
+/// How long the member holding a step's branch stays away, at least, before an automatic resume
+/// gives up on it (#4013): longer for one usually away for longer (see [`patience`]).
+const STAYS_AWAY: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The member that holds the branch a pull request step opens its pull request from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +41,53 @@ pub(super) struct Holder {
 
 impl Holder {
     /// What the card of a step waiting for it says, while it is where `presence` says.
-    fn waiting(&self, presence: Presence) -> String {
-        let until = match presence {
-            Presence::Upgrading => "to finish its upgrade and come back",
-            Presence::Here | Presence::Away | Presence::Gone => "to come back",
+    pub(super) fn waiting(&self, presence: Presence) -> String {
+        let Self { peer, source } = self;
+        match presence {
+            Presence::Upgrading => format!(
+                "waiting for {peer}, which has the branch from step {source}, to finish its \
+                 upgrade and come back"
+            ),
+            Presence::Here | Presence::Away | Presence::Gone => {
+                format!("waiting for {peer} to reconnect: it holds the branch from step {source}")
+            }
+        }
+    }
+
+    /// What its owner can do while a step waits for it, if it is offline, where `presence` says.
+    pub(super) fn hint(&self, presence: Presence) -> Option<String> {
+        (presence == Presence::Away).then(|| {
+            format!(
+                "{} is offline: it holds this step's branch; start its machine, or Resume later",
+                self.peer
+            )
+        })
+    }
+
+    /// Why pull request step `step` of an automatic resume fails (#4013) once this member
+    /// stayed away too long, `away` for how long and since when (Unix seconds), and how to go
+    /// on. [`gave_up_on_holder`] reads it.
+    pub(super) fn stayed_away(
+        &self,
+        step: &str,
+        presence: Presence,
+        elsewhere: Elsewhere,
+        (time, since): (Duration, u64),
+    ) -> String {
+        let Self { peer, source } = self;
+        let stayed = match presence {
+            Presence::Upgrading => NOT_BACK,
+            _ => OFFLINE,
         };
-        format!(
-            "waiting for {}, which has the branch from step {}, {until}",
-            self.peer, self.source
-        )
+        let time = crate::check_history::span(time.as_secs() * 1000);
+        let since = crate::model_refusals::clock(since);
+        let go_on = match elsewhere {
+            Elsewhere::Ships => format!(
+                "resume with `{step}: again` to ship it from the kept work on another member"
+            ),
+            Elsewhere::NoPatch | Elsewhere::CantMake => format!("resume once {peer} is back"),
+        };
+        format!("{peer}{stayed}{time} (since {since}){HOLDS}{source}; {go_on}")
     }
 
     /// That it holds the branch while it is where `presence` says.
@@ -55,20 +102,54 @@ impl Holder {
 
     /// Why pull request step `step` fails while it is where `presence` says, and how to ship
     /// it: resumed, from the kept work of the step that made its branch, on another member
-    /// (#2176), if the run kept a patch of that work (`kept`).
-    pub(super) fn stopped(&self, step: &str, presence: Presence, kept: bool) -> String {
+    /// (#2176), if one can (`elsewhere`).
+    pub(super) fn stopped(&self, step: &str, presence: Presence, elsewhere: Elsewhere) -> String {
         let holds = self.holds(presence);
-        let none = "and the run kept no patch of that step's work for another member to ship it \
-                    from";
-        match (kept, presence) {
-            (true, _) => format!(
-                "{holds}: resume with `{step}: again` to ship it from the kept work on another \
-                 member"
-            ),
-            (false, Presence::Gone) => format!("{holds}, {none}"),
-            (false, _) => format!("{holds}, {none}: resume once {} is back", self.peer),
+        let none = match elsewhere {
+            Elsewhere::Ships => {
+                return format!(
+                    "{holds}: resume with `{step}: again` to ship it from the kept work on \
+                     another member"
+                );
+            }
+            Elsewhere::NoPatch => {
+                "and the run kept no patch of that step's work for another member to ship it from"
+            }
+            Elsewhere::CantMake => "and no other online member can make that branch",
+        };
+        match presence {
+            Presence::Gone => format!("{holds}, {none}"),
+            _ => format!("{holds}, {none}: resume once {} is back", self.peer),
         }
     }
+}
+
+// The words of [`Holder::stayed_away`] that [`gave_up_on_holder`] knows it by.
+const OFFLINE: &str = " has been offline for ";
+const NOT_BACK: &str = " hasn't come back from its upgrade for ";
+const HOLDS: &str = ": it holds the branch from step ";
+
+/// Whether `error`, a pull request step's in a run the boss resumed by itself, says that the
+/// member holding its branch stayed away too long (see [`Holder::stayed_away`]): the run is
+/// its owner's.
+pub(crate) fn gave_up_on_holder(error: &str) -> bool {
+    [OFFLINE, NOT_BACK].iter().any(|stayed| {
+        error.split_once(stayed).is_some_and(|(peer, rest)| {
+            !peer.is_empty() && !peer.contains(char::is_whitespace) && rest.contains(HOLDS)
+        })
+    })
+}
+
+/// Whether a resume can ship a pull request step on another member than the one holding its
+/// branch, from the kept work of the step that made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Elsewhere {
+    Ships,
+    /// The run kept no patch of that work.
+    NoPatch,
+    /// No other online member can make the branch, as when the step that made it has
+    /// `pin=strict`: resumed, the step waits for the member holding it again (#4013).
+    CantMake,
 }
 
 /// Where the member that holds a step's branch is (see [`presence`]).
@@ -110,6 +191,44 @@ pub(super) fn presence(agent: &Agent, holder: &Holder) -> Presence {
     }
 }
 
+/// How long a step of an automatic resume waits for `holder` from now (#4013): until it has
+/// been away for 2 hours, or for as long as it usually is, as `agent` learned it (#1943), if
+/// that is longer. At least the grace every step's peer has to come back: a member away for
+/// longer already as the wait starts, as when the boss was down, may be about to connect.
+pub(super) fn patience(agent: &Agent, holder: &Holder) -> Duration {
+    let id = agent
+        .trusted()
+        .get_by_name(&holder.peer)
+        .map(|peer| peer.id);
+    let usual = id
+        .and_then(|id| agent.usual_absences().remove(&id.to_string()))
+        .into_iter()
+        .flatten()
+        .map(|absence| Duration::from_secs(u64::from(absence.minutes()) * 60))
+        .max()
+        .unwrap_or_default();
+    let away = id
+        .and_then(|id| agent.away_since(&id))
+        .map_or(0, |since| unix_now().saturating_sub(since));
+    STAYS_AWAY
+        .max(usual)
+        .saturating_sub(Duration::from_secs(away))
+        .max(agent.step_task_grace())
+}
+
+/// How long `holder` has been away and since when (Unix seconds), as `agent` saw it leave, or
+/// for as long as the step `waited` for it if it didn't, as for one that never went offline to
+/// install an upgrade.
+pub(super) fn away_for(agent: &Agent, holder: &Holder, waited: Duration) -> (Duration, u64) {
+    let now = unix_now();
+    let since = agent
+        .trusted()
+        .get_by_name(&holder.peer)
+        .and_then(|peer| agent.away_since(&peer.id))
+        .unwrap_or_else(|| now.saturating_sub(waited.as_secs()));
+    (Duration::from_secs(now.saturating_sub(since)), since)
+}
+
 /// The member that holds the branch pull request step `step` opens its pull request from, as
 /// `states` says, when only it can take the step where `target` (the step's, as routed) sends
 /// it: the step is pinned to it, or it is a member of the step's squad.
@@ -140,6 +259,43 @@ pub(super) fn holder_of(
     })
 }
 
+/// Whether a connected member other than `holder` can both make the branch pull request step
+/// `step` opens and take that step where `target` (the step's, as routed) sends it, as the plan
+/// check has it: none can when the step that made the branch has `pin=strict`.
+pub(super) fn other_makes(
+    agent: &Agent,
+    plan: &Plan,
+    step: &Step,
+    target: &Target,
+    holder: &Holder,
+    squads: &SquadStore,
+) -> bool {
+    let mut plan = plan.clone();
+    let Some(at) = plan.steps.iter().position(|s| s.id == step.id) else {
+        return false;
+    };
+    plan.steps[at].target = target.clone();
+    let step = &plan.steps[at];
+    let routes = PullRequestRoutes::new(&plan, squads);
+    let makes = |peer: &PeerInfo| {
+        peer.name != holder.peer
+            && routes.includes(step, peer)
+            && unable(step, peer).is_none()
+            && routes.refusal(step, peer, None).is_none()
+    };
+    agent.peers().iter().any(makes)
+}
+
+/// The name of the member that [`holder_of`] finds for `step` where the plan sends it.
+pub(crate) fn holds_branch(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    squads: &SquadStore,
+) -> Option<String> {
+    holder_of(plan, step, &step.target, states, squads).map(|holder| holder.peer)
+}
+
 /// What a pull request step does about the member that holds its branch (see
 /// [`HolderWaits::look`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -168,8 +324,10 @@ impl Drop for Wait {
 
 /// The pull request steps of a run that wait for the member that holds their branch, by step,
 /// and the branches its pull request steps are about to take (see [`about_to_take`]). A resumed
-/// run's pull request step doesn't wait for that member again: it waits for its branch made
-/// again from its kept work (#2176, see [`Remakes`]).
+/// run's pull request step whose branch another member can make doesn't wait for that member
+/// again: it waits for its branch made again from its kept work (#2176, see [`Remakes`]). One
+/// whose branch no other member can make waits here too (#4013, see [`other_makes`] and
+/// [`super::checking::preflight_resumed`]).
 #[derive(Default)]
 pub(super) struct HolderWaits {
     waits: HashMap<String, Wait>,
@@ -376,9 +534,8 @@ mod tests {
     async fn a_pull_request_step_waits_for_the_member_holding_its_branch_up_to_its_grace() {
         let grace = Duration::from_secs(60);
         let away = || Some((w1(), Presence::Away));
-        let card = Look::Wait(
-            "waiting for w1, which has the branch from step review, to come back".into(),
-        );
+        let card =
+            Look::Wait("waiting for w1 to reconnect: it holds the branch from step review".into());
         let mut waits = HolderWaits::default();
         assert_eq!(waits.look("ship", away(), None, grace), card);
         tokio::time::sleep(grace / 2).await;
