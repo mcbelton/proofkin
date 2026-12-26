@@ -3047,12 +3047,13 @@ async fn a_resumed_pull_request_step_waiting_for_its_branchs_member_ships_on_ano
     ]);
     let first = saved_holder_run(&boss, &profile, &states);
     let mut connected = None;
-    let peers = async {
+    // Boxed: the run's future and the peers' are too large together for a test's stack.
+    let peers = Box::pin(async {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let other = connected.insert(kept_work_member(&boss, &other_key).await);
         ship_from_kept_work(other, &boss, &other_key).await;
-    };
-    let (second, cards) = resume_ship(&boss, &profile, &first.id, peers).await;
+    });
+    let (second, cards) = Box::pin(resume_ship(&boss, &profile, &first.id, peers)).await;
     assert_eq!(
         cards,
         [
