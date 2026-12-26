@@ -405,11 +405,13 @@ async function startGrant(scopes, button, error) {
 function startRepoAction(data) {
   const signedIn = Boolean(data.facts.github);
   const kind = startPage.kind;
+  const error = el("p", { class: "form-error", id: "start-repo-error", role: "alert" });
   const github = el("div", { class: "start-fields", id: "start-repo-fields", hidden: kind !== "github" },
     el("label", { for: "start-repo", text: "Repository" }),
     el("input", {
       type: "text", id: "start-repo", placeholder: "owner/repo", spellcheck: "false", autocapitalize: "off",
       autocomplete: "off", "aria-describedby": "start-repo-hint",
+      oninput: () => clearRepoLinkError(error),
     }),
     el("p", {
       class: "muted small", id: "start-repo-hint",
@@ -448,7 +450,6 @@ function startRepoAction(data) {
     }),
   ];
   for (const node of checks) node.hidden = kind === "new";
-  const error = el("p", { class: "form-error", id: "start-repo-error", role: "alert" });
   const button = el("button", {
     type: "button", class: "btn primary", id: "start-link",
     onclick: (e) => (startPage.kind === "new" ? startNewRepo(e.currentTarget) : startLink(e.currentTarget, error)),
@@ -463,7 +464,7 @@ function startRepoAction(data) {
         fresh.hidden = value !== "new";
         for (const node of checks) node.hidden = value === "new";
         button.textContent = START_REPO_BUTTONS[value];
-        error.textContent = "";
+        clearRepoLinkError(error);
       },
     }),
     el("span", { text }));
@@ -516,6 +517,7 @@ async function startSearch() {
         type: "button", class: "btn small link", "aria-label": `Use ${r.slug}`,
         onclick: () => {
           $("#start-repo").value = r.slug;
+          clearRepoLinkError($("#start-repo-error"));
           $("#start-repo").focus();
         },
       }, r.slug),
@@ -533,9 +535,10 @@ async function startSearch() {
 /** Links the repository, or shares the folder, with its checks. */
 async function startLink(button, error) {
   const folder = startPage.kind === "folder";
+  const repo = $("#start-repo").value.trim();
   const checks = $("#start-checks").value.split("\n");
   if (buttonBusy(button)) return;
-  error.textContent = "";
+  clearRepoLinkError(error);
   const restore = markBusy(button, folder ? "Sharing…" : "Cloning…");
   try {
     const res = folder
@@ -545,15 +548,16 @@ async function startLink(button, error) {
       })
       : await api("/api/repos", {
         method: "POST",
-        body: JSON.stringify({ repo: $("#start-repo").value.trim(), access: "workspace-write", checks }),
+        body: JSON.stringify({ repo, access: "workspace-write", checks }),
       });
     toast(folder ? `Shared as folder ${res.name}` : `Linked as folder ${res.name} (${res.branch})`);
     loadGithub().catch(() => {});
     await startSettle();
     startFocusNext();
   } catch (err) {
-    error.textContent = err.message;
     restore();
+    if (folder) error.textContent = err.message;
+    else if (startPage.kind === "github" && $("#start-repo")?.value.trim() === repo) showRepoLinkError(error, err, button);
   }
 }
 

@@ -26122,6 +26122,11 @@ fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api(
     settings_cases("sections");
 }
 
+#[test]
+fn link_repo_and_get_started_offer_connect_with_the_other_hosts_url_and_account_or_login_command() {
+    settings_cases("link");
+}
+
 /// Issues #2670 and #2672: a digital worker's Delete, which can't be undone and reaches its key,
 /// allowlist entry, squads and profile, asks first with the owner typing its name; another name
 /// keeps the dialog open with the error under the field. While it deletes, Delete is busy:
