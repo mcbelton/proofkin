@@ -813,8 +813,16 @@ async function attendeeCases() {
  await type(again, `${again.value} Raj`);
  await runTimers();
  assert.equal(options().length, 2);
- sandbox.workiq.people_search = false;
  routes["GET /api/workiq/agents"] = () => ({ body: { agents: [] } });
+ sandbox.syncChatWorkiq();
+ assert.equal(options().length, 2, "reloading the same account keeps its people");
+ sandbox.workiq.user = "other@contoso.example";
+ sandbox.syncChatWorkiq();
+ assert.equal(options().length, 0, "changing account clears the previous account's people");
+ await type(again, again.value);
+ await runTimers();
+ assert.equal(options().length, 2);
+ sandbox.workiq.people_search = false;
  sandbox.syncChatWorkiq();
  assert.equal(options().length, 0, "switching search off clears an open list");
  assert.equal(again.getAttribute("role"), null);

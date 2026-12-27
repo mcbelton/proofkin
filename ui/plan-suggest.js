@@ -596,9 +596,11 @@ const planSuggest = (() => {
     // Each search is a Work IQ call: none for a single letter (as in people.rs).
     if ([...query.trim()].length < 2) return;
     const text = input.value;
+    const account = c.people.account?.();
     const directory = {
       current: () => c.directory === directory && document.activeElement === input && input.value === text
-        && input.selectionStart === pos && input.selectionEnd === pos && c.people.allowed(),
+        && input.selectionStart === pos && input.selectionEnd === pos && c.people.allowed()
+        && c.people.account?.() === account,
     };
     c.directory = directory;
     directory.cancel = c.people.search(query, directory.current, (people, failed) => guard(c, () => {

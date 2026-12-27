@@ -656,16 +656,17 @@ function chatActionAttendeeAt(text, pos) {
   return { what: "attendee", typed, from: pos - name.length, to: pos + rest.length };
 }
 
-/** Work IQ may finish loading or turn off while the draft is open. */
+/** Work IQ may finish loading, turn off or change accounts while the draft is open. */
 function chatActionSuggestAttendees(input) {
   if (typeof planSuggest === "undefined" || typeof planText === "undefined") return;
   const on = workiqPeopleAvailable();
   const hint = chatActionHint("event_create", "attendees");
   input.parentElement.querySelector("p").textContent = on ? `${hint} Type a name for suggestions from Work IQ.` : hint;
   planSuggestions()?.on(input, on, null, { prose: true, people: {
-    allowed: () => input.isConnected && workiqPeopleAvailable(),
+    allowed: () => input.isConnected && workiqPeopleAvailable(), account: () => workiq.user,
     search: searchWorkiqPeople, attendeeAt: chatActionAttendeeAt,
   } });
+  planSuggestions()?.refreshPeople(input);
 }
 
 /** A draft as it is edited in its card: its recipients, subject and words (a step through the

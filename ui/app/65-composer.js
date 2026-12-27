@@ -182,7 +182,7 @@ function wireChatPeople() {
   const allowed = () => asking() && !composerBusy && workiqPeopleAvailable()
     && own(chatAskTargets().get(responder.value)) && !questionPeer(input.value);
   planSuggest.on(input, true, null, { people: {
-    allowed, search: searchWorkiqPeople,
+    allowed, account: () => workiq.user, search: searchWorkiqPeople,
     pick({ label, address }) {
       // Keep only the pick for this draft (including undo), not the search or title.
       // Match the address even after edits to the name or brackets, never part of
