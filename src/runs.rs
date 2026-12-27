@@ -794,7 +794,13 @@ impl RunRecord {
                     StepState::Waiting => ("waiting", None),
                     StepState::WaitingForPeer { progress } => (
                         if progress.phase == crate::protocol::Phase::PeerPaused
-                            && progress.waiting != Some(crate::protocol::Waiting::Holder)
+                            && !matches!(
+                                progress.waiting,
+                                Some(
+                                    crate::protocol::Waiting::Holder
+                                        | crate::protocol::Waiting::Upgrade
+                                )
+                            )
                         {
                             "paused"
                         } else {

@@ -165,6 +165,16 @@ assert.equal(byClass(planNode(held.plan, [{ ...held, status: "done" }]), "plan-h
   "only while the step waits");
 openPlans.delete(held.plan);
 
+// Even with Steps closed, the chip explains why a pinned model step hasn't started (#4163).
+const reason = "waits for worker to upgrade to v0.40.0 (2 steps still run there)";
+const pinned = step({ phase: "peer_paused", waiting: "upgrade", text: reason },
+  { status: "waiting", step: "build", target: "worker:app", pull_request: false });
+openPlans.set(pinned.plan, false);
+const chip = byClass(planNode(pinned.plan, [pinned]), "step-chip");
+assert.equal(chip.attrs.title, reason);
+assert.ok(chip.attrs["aria-label"].includes(reason));
+openPlans.delete(pinned.plan);
+
 // A wait for a person is the owner's: Needs you. A sign-off its peer waits for is that peer's
 // owner's, and one the asked reviewer gives, theirs: Waiting, with whom it waits for.
 waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" }),

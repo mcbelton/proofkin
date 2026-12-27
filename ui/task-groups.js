@@ -59,7 +59,7 @@ const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
 function taskGroupWaitsForYou(s) {
   if (!taskGroupGoing(s)) return false;
   if (s.paused?.step || s.paused?.plan || s.paused?.merge) return true;
-  if (s.status === "waiting" && s.progress?.phase === "peer_paused" && s.progress.waiting !== "holder") return true;
+  if (s.status === "waiting" && s.progress?.phase === "peer_paused" && !["holder", "upgrade"].includes(s.progress.waiting)) return true;
   if (s.approval_wait?.kind === "answer" && s.approval_wait.owner) return true;
   if (s.status === "running" && s.progress?.needs) return true;
   // A .proofkin/ change left to its owner to approve: Merge as owner… on its card (#3040).

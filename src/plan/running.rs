@@ -22,8 +22,8 @@ use super::fan_in;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
 use super::holder_waits::{
-    Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, disconnected, fails,
-    holder_of, other_makes, patience, presence,
+    Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, awaiting_upgrade,
+    disconnected, fails, holder_of, other_makes, patience, presence,
 };
 use super::live_squads::LiveSquads;
 use super::m365::{
@@ -31,8 +31,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card,
-    pause_wait, queued_folder, still_branch_here, waits_for_member,
+    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, UpgradeHold, add_note,
+    folder_queue_card, pause_wait, queued_folder, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -602,7 +602,7 @@ impl MachineWait {
 
 /// The clocks of steps pinned to a peer with a fallback squad (`@peer or #squad`, #1050), or
 /// that follow their folder's squad while their peer stays away (`away`, #1943): since when
-/// each waits on its peer, for a free slot or for the peer to resume (a step in `away` only
+/// each waits on its peer, for a free slot, resume or upgrade (a step in `away` only
 /// while its peer is away, see [`super::away::peer_away`]).
 #[derive(Default)]
 struct PinWaits(HashMap<String, std::time::Instant>);
@@ -826,6 +826,30 @@ fn wait_for_holder(
         ..Progress::new(Phase::PeerPaused, text)
     };
     show_wait(id, states, progress, on_update);
+}
+
+/// Step `id` waits for the peer it is pinned to to upgrade, its card saying so as `text`
+/// (#4163). It goes on by itself then, so it reads as waiting, not as paused.
+fn wait_for_upgrade(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let progress = Progress {
+        waiting: Some(Waiting::Upgrade),
+        ..Progress::new(Phase::PeerPaused, text)
+    };
+    show_wait(id, states, progress, on_update);
+}
+
+/// Whether step `step`, which waited for its peer to upgrade, waits on now that the peer went
+/// away to restart onto it (#4163), rather than go to its fallback squad at once: its
+/// `move-after=` still ends the wait.
+fn restarts_for(agent: &Agent, step: &Step, state: &StepState) -> bool {
+    let waited = matches!(state, StepState::WaitingForPeer { progress }
+        if progress.waiting == Some(Waiting::Upgrade));
+    waited && matches!(&step.target, Target::Peer(name) if agent.restarts_for_upgrade(name))
 }
 
 fn show_wait(
@@ -2572,6 +2596,13 @@ pub(crate) async fn run_plan_reporting(
                             changed = true;
                             continue;
                         }
+                        // Its peer drains: it waits here for the upgrade (#4163).
+                        Err(error) if error.is::<UpgradeHold>() => {
+                            line.look(step, squads, &agent.peers(), None);
+                            let text = error.to_string();
+                            wait_for_upgrade(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
                         Err(error) if pause_wait(&error).is_some() => {
                             line.look(step, squads, &agent.peers(), None);
                             let text = pause_wait(&error).expect("paused peer");
@@ -2592,6 +2623,14 @@ pub(crate) async fn run_plan_reporting(
                             line.look(step, squads, &agent.peers(), None);
                             let text = error.to_string();
                             wait_for_independent(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        // Its peer is away only to restart onto the upgrade it waits for.
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && step.fallback.is_some()
+                                && restarts_for(agent, step, &states[&step.id]) =>
+                        {
                             continue;
                         }
                         // A pinned step whose peer isn't connected goes to its fallback.
@@ -3471,6 +3510,7 @@ pub(crate) async fn run_plan_reporting(
                 || ctx.resume.pulls.contains_key(id)
                 || routes.get(id).is_some_and(|route| route.pull.is_some())
         }));
+        holder_waits.upgrades(awaiting_upgrade(plan, &states, &targets));
         // Its steps that wait for room keep their place in the boss's line; a step sent to a
         // member keeps when it began to wait until its model starts there, so its task waits
         // there at its place, and a squad step looks again while queued there. The others leave
@@ -5073,6 +5113,33 @@ mod tests {
                 "build".to_owned(),
                 Target::Squad("devboxes".into()),
                 "it waited 5 minutes on w1: w1 is paused".to_owned(),
+            )]
+        );
+
+        // Changing from a slot wait to an upgrade wait keeps the same move-after clock.
+        states.insert("build".into(), running(Phase::Queued, "waiting for a slot"));
+        assert!(
+            waits
+                .due(&plan, &no_away, &states, &none, start, minute)
+                .is_empty()
+        );
+        wait_for_upgrade(
+            "build",
+            &mut states,
+            "waits for w1 to upgrade".into(),
+            &mut |_, _, _| {},
+        );
+        assert!(
+            waits
+                .due(&plan, &no_away, &states, &none, almost, minute)
+                .is_empty()
+        );
+        assert_eq!(
+            waits.due(&plan, &no_away, &states, &none, start + 5 * minute, minute),
+            [(
+                "build".to_owned(),
+                Target::Squad("devboxes".into()),
+                "it waited 5 minutes on w1: waits for w1 to upgrade".to_owned(),
             )]
         );
     }

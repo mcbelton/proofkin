@@ -88,6 +88,27 @@ assert(shown.includes("draining to upgrade to v0.53.0 · 2 steps left · waited 
 shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, now: true, holds: [step] } }));
 assert(shown.includes("stopping its tasks to upgrade to v0.53.0 now · waited 1 h 5 min: step review of plan 2558 runs on it"), shown);
 
+// The steps pinned to it that wait for its upgrade as it drains (#4163), by their plans.
+shown = text(card({ upgrade_status: "waiting",
+  upgrade_wait: { ...waiting, draining: true, steps_left: 1, holds: [step] },
+  waiting_for_upgrade: [{ kind: "step", plan: 4, step: "docs" }] }));
+assert(shown.includes("1 step left · waited 1 h 5 min: step review of plan 2558 runs on it · step docs of plan 4 waits for the upgrade"), shown);
+shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, draining: true },
+  waiting_for_upgrade: [{ kind: "step", plan: 4, step: "docs" }, { kind: "step", step: "build" }] }));
+assert(shown.includes("step docs of plan 4 and step build wait for the upgrade"), shown);
+shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, draining: true }, waiting_for_upgrade: [] }));
+assert(!shown.includes("for the upgrade"), shown);
+
+// Installing and restarting still leave the pinned steps waiting, even once the request ends.
+const pinned = [{ kind: "step", plan: 4, step: "docs" }, { kind: "step", plan: 5, step: "docs" }];
+for (const [status, wait, words] of [
+  ["installing", { ...waiting, draining: true, installing: true }, "installing v0.53.0"],
+  ["restarting", null, "restarting on v0.53.0"],
+]) {
+  shown = text(card({ upgrade_status: status, upgrade_wait: wait, waiting_for_upgrade: pinned }));
+  assert(shown.includes(`${words} · step docs of plan 4 and step docs of plan 5 wait for the upgrade`), shown);
+}
+
 // Upgrade now only with control permission, and not while it is offline or already installing.
 const labels = (c) => buttons(c).map((b) => text(b));
 assert.deepEqual(labels(card({})).filter((l) => l.startsWith("Upgrade")), ["Upgrade to v0.53.0"]);

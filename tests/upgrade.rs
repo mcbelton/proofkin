@@ -1812,15 +1812,11 @@ async fn a_peer_drains_after_its_upgrade_request_waited_and_stops_draining_when_
     assert!(wait.since <= proofkin::runs::unix_now());
 
     boss.set_upgrade_drain(Some(Duration::ZERO));
-    assert_eq!(
-        boss.upgrade_drains(),
-        std::collections::HashMap::from([(
-            "worker".to_owned(),
-            "draining to upgrade to v0.40.0".to_owned()
-        )])
-    );
+    let drain = boss.upgrade_drains().remove("worker").unwrap();
+    assert_eq!(drain.version, PEER_UPGRADE);
+    assert!(!drain.failed && !drain.overdue, "{drain:?}");
     assert!(boss.upgrade_waits()[&worker.id()].draining);
-    let drains = "worker has waited less than a minute to upgrade to v0.40.0 when idle, so it drains: no new squad, #any or fallback steps go to it until it upgrades";
+    let drains = "worker has waited less than a minute to upgrade to v0.40.0 when idle, so it drains: no new squad, #any or fallback steps go to it until it upgrades, and steps pinned to it wait for the upgrade";
     peer_report(&boss, drains).await;
     boss.upgrade_drains();
     assert_eq!(
@@ -1842,12 +1838,19 @@ async fn a_peer_drains_after_its_upgrade_request_waited_and_stops_draining_when_
         .unwrap();
     assert_only_binary(&exe, PEER_NEW);
     peer_report(&boss, "worker is restarting on v0.40.0").await;
+    // Until it is gone to restart, the steps pinned to it wait on (#4163).
+    assert!(
+        boss.upgrade_drains()
+            .values()
+            .all(|drain| !drain.failed && !drain.overdue)
+    );
+    assert!(boss.upgrade_waits().is_empty());
+    worker.shutdown().await;
+    peer_listed(&boss, "worker", None).await;
     assert!(
         boss.upgrade_drains().is_empty(),
         "the drain ends with the upgrade"
     );
-    assert!(boss.upgrade_waits().is_empty());
-    worker.shutdown().await;
     boss.shutdown().await;
 }
 
@@ -2204,6 +2207,173 @@ async fn a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].run, run.id);
     assert_eq!(pending[0].reason, format!("ship stopped on worker: {why}"));
+    boss.shutdown().await;
+}
+
+/// A boss whose worker (`key`), on the release before, was asked to upgrade and waits to be
+/// idle, running step first of a plan whose run is returned: the worker, the ids of the upgrade
+/// request and of first's task. The boss drains it from now on.
+async fn draining_worker(
+    boss: &Agent,
+    key: &SecretKey,
+) -> (
+    StepPeer,
+    u64,
+    u64,
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+) {
+    let shares = json!([{"name": "data", "access": "read-only"}]);
+    let mut worker = StepPeer::connect_with(boss, key, "worker", PEER_CURRENT, shares, true).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let Message::UpgradeRequest { request_id, .. } = worker
+        .next(|message| matches!(message, Message::UpgradeRequest { .. }))
+        .await
+    else {
+        unreachable!("an upgrade request");
+    };
+    worker.say(upgrade_status(request_id, "waiting")).await;
+    peer_report(boss, "worker will upgrade to v0.40.0 when idle").await;
+    // It doesn't drain yet: a step pinned to it starts there, as before.
+    let (first, _) = run_pinned_step(boss, "first @worker Read the docs");
+    let task = worker.task().await;
+    boss.set_upgrade_drain(Some(Duration::ZERO));
+    (worker, request_id, task, first)
+}
+
+/// Runs `plan` with an immediate fallback clock (the PinWaits test checks the exact boundary)
+/// and sends each card that waits for a peer to the receiver.
+fn run_pinned_step(
+    boss: &Agent,
+    plan: &str,
+) -> (
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (cards, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let boss = boss.clone();
+    let plan = Plan::parse(plan).unwrap();
+    let run = tokio::spawn(async move {
+        let ctx = RunContext {
+            fallback_minute: Some(Duration::ZERO),
+            ..RunContext::default()
+        };
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["worker".into(), "other".into()])
+            .unwrap();
+        run_plan_with(&boss, &squads, &plan, &ctx, move |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                let _ = cards.send(progress.text.clone());
+            }
+        })
+        .await
+    });
+    (run, waiting)
+}
+
+/// The peer that did step `step` of `run`, once it ends.
+async fn done_on(
+    run: tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    step: &str,
+) -> String {
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the plan finished")
+        .unwrap();
+    match &states[step] {
+        StepState::Done { peer, .. } => peer.clone(),
+        _ => panic!("{states:?}"),
+    }
+}
+
+const ONE_STEP_LEFT: &str = "waits for worker to upgrade to v0.40.0 (1 step still runs there)";
+
+/// Issue #4163: a step pinned to a worker that drains to upgrade isn't sent to it, neither while
+/// another step runs there nor once that step ended: its card says it waits for the upgrade, and
+/// the peer names it. The worker upgrades and comes back, and the step starts there on the new
+/// release.
+#[tokio::test]
+async fn a_step_pinned_to_a_draining_peer_starts_there_once_it_has_upgraded() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let (mut worker, request_id, first_task, first) = draining_worker(&boss, &key).await;
+    let (run, mut waiting) = run_pinned_step(&boss, "build @worker Build it");
+    assert_eq!(next_card(&mut waiting).await, ONE_STEP_LEFT);
+    tokio::time::timeout(PEER_WAIT, async {
+        while boss.steps_waiting_for_upgrade("worker").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the peer names the step that waits for it");
+    worker.answer(first_task, true, "read", None).await;
+    assert_eq!(done_on(first, "first").await, "worker");
+    assert_eq!(
+        next_card(&mut waiting).await,
+        "waits for worker to upgrade to v0.40.0 (no step runs there now; this one starts there \
+         anyway if no upgrade comes within 30 minutes)"
+    );
+    assert_eq!(boss.pending_steps_to(key.public()), 0);
+    for state in ["installing", "restarting"] {
+        worker.say(upgrade_status(request_id, state)).await;
+    }
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    assert!(
+        boss.upgrade_drains()["worker"]
+            .pinned_wait("worker")
+            .is_some()
+    );
+    assert_eq!(boss.pending_steps_to(key.public()), 0);
+    worker.leave(&boss).await;
+    let mut worker = StepPeer::connect(&boss, &key, PEER_UPGRADE).await;
+    let task = worker.task().await;
+    worker.answer(task, true, "built", None).await;
+    assert_eq!(done_on(run, "build").await, "worker");
+    assert!(boss.steps_waiting_for_upgrade("worker").is_empty());
+    boss.shutdown().await;
+}
+
+/// Issue #4163: the upgrade a pinned step waits for fails after the worker went idle: the step
+/// starts there anyway, on the old release.
+#[tokio::test]
+async fn a_step_pinned_to_a_draining_peer_starts_there_once_its_upgrade_failed() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let (mut worker, request_id, first_task, first) = draining_worker(&boss, &key).await;
+    let (run, mut waiting) = run_pinned_step(&boss, "build @worker Build it");
+    assert_eq!(next_card(&mut waiting).await, ONE_STEP_LEFT);
+    worker.answer(first_task, true, "read", None).await;
+    assert_eq!(done_on(first, "first").await, "worker");
+    worker.say(upgrade_status(request_id, "installing")).await;
+    worker
+        .say(json!({"type": "upgrade_status", "request_id": request_id,
+            "status": {"state": "refused", "reason": "the download failed"}}))
+        .await;
+    let task = worker.task().await;
+    worker.answer(task, true, "built", None).await;
+    assert_eq!(done_on(run, "build").await, "worker");
+    boss.shutdown().await;
+}
+
+/// Issue #4163: a pinned step with a fallback squad that waits for its worker's upgrade moves to
+/// the squad after its `move-after=` minutes, as one that waits for a free slot does.
+#[tokio::test]
+async fn a_step_waiting_for_its_peers_upgrade_moves_to_its_squad_after_move_after_minutes() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let shares = json!([{"name": "data", "access": "read-only"}]);
+    let mut other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_UPGRADE, shares, false).await;
+    let (mut worker, _, first_task, first) = draining_worker(&boss, &key).await;
+    let (run, mut waiting) =
+        run_pinned_step(&boss, "build @worker or #devboxes move-after=1 Build it");
+    assert_eq!(next_card(&mut waiting).await, ONE_STEP_LEFT);
+    let task = other.task().await;
+    assert_eq!(boss.pending_steps_to(key.public()), 1, "only first");
+    other.answer(task, true, "built", None).await;
+    assert_eq!(done_on(run, "build").await, "other");
+    worker.answer(first_task, true, "read", None).await;
+    assert_eq!(done_on(first, "first").await, "worker");
     boss.shutdown().await;
 }
 

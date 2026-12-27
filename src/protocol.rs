@@ -2246,6 +2246,9 @@ pub enum Waiting {
     /// The member holding the branch a pull request step opens, which is offline or upgrades:
     /// the step goes on by itself once it is back (#4013).
     Holder,
+    /// The peer a step is pinned to, which drains to upgrade: the step goes on by itself once
+    /// it has (#4163).
+    Upgrade,
     /// Something else: a check's member other than the one that did the work it checks, when
     /// the only others are on the boss's machine, where work is kept off (#1671); or a wait
     /// from a newer version.
@@ -2263,6 +2266,7 @@ impl<'de> Deserialize<'de> for Waiting {
             "peer" => Waiting::Peer,
             "folder" => Waiting::Folder,
             "holder" => Waiting::Holder,
+            "upgrade" => Waiting::Upgrade,
             _ => Waiting::Other,
         })
     }

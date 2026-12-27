@@ -26,8 +26,9 @@ use super::pull_requests::{PullRequestRoutes, committed_branch};
 use super::remakes::Remakes;
 use super::routing::routed;
 use super::{Plan, SquadStore, Step, StepState, Target};
-use crate::agent::{Agent, BranchHold, BranchHolds, PeerInfo};
+use crate::agent::{Agent, BranchHold, BranchHolds, PeerInfo, PinnedWait};
 use crate::presence::UsualAbsence;
+use crate::protocol::Waiting;
 use crate::runs::unix_now;
 
 /// How long the member holding a step's branch stays away, at least, before an automatic resume
@@ -442,6 +443,14 @@ impl HolderWaits {
         }
     }
 
+    /// The run's steps that wait for the upgrade of the peer they are pinned to now (see
+    /// [`awaiting_upgrade`]).
+    pub(super) fn upgrades(&self, waits: Vec<PinnedWait>) {
+        if let Some(holds) = &self.holds {
+            holds.set_waiting(waits);
+        }
+    }
+
     /// What step `id` does now that its placement found it member `placed` (none: no member),
     /// with `holder` the member that holds its branch and where it is (none: no member holds
     /// one that only it can take). It waits while that member is away and no member took the
@@ -529,6 +538,29 @@ pub(super) fn about_to_take(
             })
         })
         .collect()
+}
+
+/// The steps of `plan` whose cards say they wait for the upgrade of the peer they are pinned
+/// to, where `moved` sends them (#4163).
+pub(super) fn awaiting_upgrade(
+    plan: &Plan,
+    states: &BTreeMap<String, StepState>,
+    moved: &Moves,
+) -> Vec<PinnedWait> {
+    let waits = |step: &&Step| {
+        matches!(states.get(&step.id), Some(StepState::WaitingForPeer { progress })
+            if progress.waiting == Some(Waiting::Upgrade))
+    };
+    let pinned = plan.steps.iter().filter(waits).filter_map(|step| {
+        let Target::Peer(peer) = routed(plan, step, moved, states).target.clone() else {
+            return None;
+        };
+        Some(PinnedWait {
+            peer,
+            step: step.id.clone(),
+        })
+    });
+    pinned.collect()
 }
 
 #[cfg(test)]

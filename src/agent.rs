@@ -78,12 +78,12 @@ pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
 pub(crate) use peer_upgrade::waited_text;
 pub use peer_upgrade::{
-    HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeWait, Work,
-    WorkKind,
+    HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeDrain,
+    UpgradeWait, Work, WorkKind,
 };
 pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
-pub use upgrade_holds::{BranchHold, BranchHolds};
+pub use upgrade_holds::{BranchHold, BranchHolds, PinnedWait};
 
 #[cfg(test)]
 use chat::ContextReleasePause;

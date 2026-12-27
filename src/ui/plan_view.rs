@@ -213,7 +213,8 @@ pub(super) struct StepWait {
     /// What for: `slot` (a free task slot on its peer), `folder` (a free folder), `ci` (its
     /// pull request's CI to finish or start), `github` (a review, or what GitHub reports),
     /// `merge`, `person`, `signoff`, `retry`, `peer` (its peer to finish its work),
-    /// `peer_paused` (its peer to resume), `approval` (a sign-off's answer) or `other`.
+    /// `peer_paused` (its peer to resume), `holder` (the member that holds its branch to come
+    /// back), `upgrade` (its peer to upgrade), `approval` (a sign-off's answer) or `other`.
     pub(super) kind: String,
     pub(super) since_ms: u128,
     /// When it stopped waiting for it; none while it still does.
@@ -590,6 +591,7 @@ fn wait_kind(progress: &Progress) -> Option<&'static str> {
         (Some(Waiting::Peer), _) => "peer",
         (Some(Waiting::Folder), _) => "folder",
         (Some(Waiting::Holder), _) => "holder",
+        (Some(Waiting::Upgrade), _) => "upgrade",
         (Some(Waiting::Other), _) => "other",
         (None, Phase::Queued) => "slot",
         (None, Phase::PeerPaused) => "peer_paused",

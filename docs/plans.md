@@ -900,8 +900,9 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
 - **A pinned step can have a fallback.** `build @belton-devbox-office2:proofkin or
   #devboxes move-after=15 Build it` runs on that peer, but goes to the squad instead:
   - at once, when the peer isn't connected, turns the step down, or goes away;
-  - after waiting there `move-after=` minutes (1 to 1440, default 10) for a free slot or
-    for the peer to resume, as a [held-back squad step](#squads-and-plans) moves. Its card
+  - after waiting there `move-after=` minutes (1 to 1440, default 10) for a free slot,
+    for the peer to resume or for
+    [its upgrade](internet-p2p.md#pinned-steps-wait-for-the-upgrade), as a [held-back squad step](#squads-and-plans) moves. Its card
     says **moved here**: *it waited 15 minutes on belton-devbox-office2: …*.
 
   The fallback takes no folder (the step keeps its own), and only a step pinned to a peer
@@ -1746,7 +1747,9 @@ because another agent of its install was upgrading it
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
 fallback steps until it upgrades, though it still takes the pull request and its rounds for
-a branch it holds (see `proofkin plans upgrade-drain`). The time it has waited survives the
+a branch it holds (see `proofkin plans upgrade-drain`). Steps pinned to it that become ready
+meanwhile [wait for its upgrade](internet-p2p.md#pinned-steps-wait-for-the-upgrade), for a
+limited time. The time it has waited survives the
 boss's restart, and its card and **Settings › Peers** say how long it has waited and what holds
 it: a step's own run, or a pull request round in progress. After a drain limit (3 h by
 default, configurable), its pull request rounds go to another member of its squad too, and

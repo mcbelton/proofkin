@@ -6,6 +6,8 @@
 //! the peer busy, so it upgrades once that is done. Upgrade now isn't held back. A peer that
 //! says it restarts onto an upgrade this boss asked for restarts until it connects again (see
 //! [`Agent::restarts_for_upgrade`]): a pull request step whose branch it holds waits for it.
+//! The runs' steps pinned to a peer that wait for its upgrade are kept here too, for the
+//! peer's card (#4163).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use iroh::EndpointId;
 
-use super::{Agent, Inner};
+use super::{Agent, Event, HeldBy, Inner};
 use crate::upgrade::Version;
 
 /// A branch a pull request step of a running plan is about to take from the member that holds
@@ -28,8 +30,17 @@ pub struct BranchHold {
     pub source: String,
 }
 
+/// A step of a running plan, pinned to a peer that drains, that waits for its upgrade (#4163).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedWait {
+    /// The peer, by name.
+    pub peer: String,
+    pub step: String,
+}
+
 /// The branches a plan run's pull request steps are about to take (see
-/// [`Agent::branch_holds`]). Once it is dropped, with its run, none is.
+/// [`Agent::branch_holds`]), and its steps that wait for their peer's upgrade. Once it is
+/// dropped, with its run, none is.
 pub struct BranchHolds {
     inner: Weak<Inner>,
     run: u64,
@@ -45,11 +56,19 @@ impl BranchHolds {
             inner.set_branch_holds(self.run, self.plan, holds);
         }
     }
+
+    /// The run's steps that wait for the upgrade of the peer they are pinned to now (#4163).
+    pub fn set_waiting(&self, waits: Vec<PinnedWait>) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.set_pinned_waits(self.run, self.plan, waits);
+        }
+    }
 }
 
 impl Drop for BranchHolds {
     fn drop(&mut self) {
         self.set(Vec::new());
+        self.set_waiting(Vec::new());
     }
 }
 
@@ -68,6 +87,12 @@ struct RunHolds {
     holds: Vec<BranchHold>,
 }
 
+/// A run's steps that wait for their peer's upgrade, and the id of its plan (#4163).
+struct RunPinned {
+    plan: Option<u64>,
+    waits: Vec<PinnedWait>,
+}
+
 /// What holds requests to upgrade back (#2111): the branches running plans' pull request steps
 /// are about to take, by run; the requests held back, by peer; and the peers that said they
 /// restart onto an upgrade, with their name and the connection they said it on.
@@ -77,6 +102,8 @@ pub(super) struct UpgradeHolds {
     runs: Mutex<HashMap<u64, RunHolds>>,
     held: Mutex<HashMap<EndpointId, HeldAsk>>,
     restarting: Mutex<HashMap<EndpointId, (String, u64)>>,
+    /// The steps that wait for their peer's upgrade, by run (#4163).
+    pinned: Mutex<HashMap<u64, RunPinned>>,
 }
 
 impl UpgradeHolds {
@@ -152,6 +179,26 @@ impl UpgradeHolds {
         true
     }
 
+    /// Sets run `run`'s steps that wait for their peer's upgrade: the peers whose waiting
+    /// steps changed, by name.
+    fn set_pinned(&self, run: u64, plan: Option<u64>, waits: Vec<PinnedWait>) -> Vec<String> {
+        let mut pinned = self.pinned.lock().unwrap();
+        let before = pinned.remove(&run).map(|run| run.waits);
+        let before = before.unwrap_or_default();
+        let mut changed: Vec<String> = before
+            .iter()
+            .filter(|wait| !waits.contains(wait))
+            .chain(waits.iter().filter(|wait| !before.contains(wait)))
+            .map(|wait| wait.peer.clone())
+            .collect();
+        changed.sort();
+        changed.dedup();
+        if !waits.is_empty() {
+            pinned.insert(run, RunPinned { plan, waits });
+        }
+        changed
+    }
+
     /// The requests held back whose peers no longer hold a branch a step is about to take.
     pub(super) fn released(&self) -> Vec<(EndpointId, HeldAsk)> {
         let holding: Vec<String> = {
@@ -207,7 +254,41 @@ fn and_list(items: &[&str]) -> String {
     }
 }
 
+impl Inner {
+    /// Sets run `run`'s steps that wait for their peer's upgrade (see
+    /// [`BranchHolds::set_waiting`]): the peers' cards show them.
+    fn set_pinned_waits(&self, run: u64, plan: Option<u64>, waits: Vec<PinnedWait>) {
+        let changed = self.upgrades.holds.set_pinned(run, plan, waits);
+        if changed.is_empty() {
+            return;
+        }
+        let peers = self.peers.lock().unwrap();
+        for (id, _) in peers.iter().filter(|(_, p)| changed.contains(&p.name)) {
+            let _ = self.events.send(Event::PeerBusy { id: *id });
+        }
+    }
+}
+
 impl Agent {
+    /// The running plans' steps pinned to peer `name` that wait for its upgrade (#4163).
+    pub fn steps_waiting_for_upgrade(&self, name: &str) -> Vec<HeldBy> {
+        let pinned = self.inner.upgrades.holds.pinned.lock().unwrap();
+        let mut steps: Vec<HeldBy> = pinned
+            .values()
+            .flat_map(|run| {
+                run.waits
+                    .iter()
+                    .filter(|wait| wait.peer == name)
+                    .map(|wait| HeldBy::Step {
+                        plan: run.plan,
+                        step: wait.step.clone(),
+                    })
+            })
+            .collect();
+        steps.sort();
+        steps
+    }
+
     /// The branches a plan run's pull request steps are about to take, as the run sets them
     /// (#2111), for plan `plan` (its id, none for a plan without one): while a member holds one,
     /// a request to upgrade it when idle waits for its step to take it.
@@ -363,6 +444,53 @@ mod tests {
             !boss.restarts_for_upgrade("worker"),
             "away again, not for its upgrade"
         );
+        boss.shutdown().await;
+    }
+
+    /// Issue #4163: the peer's card names the steps of every running plan that wait for its
+    /// upgrade, is drawn again only when they change, and names none of a plan whose run ended.
+    #[tokio::test]
+    async fn a_peer_shows_the_steps_of_running_plans_that_wait_for_its_upgrade() {
+        let mut config = crate::agent::tests::local_peer("boss");
+        config.version = "0.40.0".into();
+        let (boss, mut events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let _sent = worker_on(&boss, worker, 1, "0.39.0");
+        let mut redrawn = || {
+            let mut redrawn = false;
+            while let Ok(event) = events.try_recv() {
+                redrawn |= matches!(event, Event::PeerBusy { id } if id == worker);
+            }
+            redrawn
+        };
+        let wait = |peer: &str, step: &str| PinnedWait {
+            peer: peer.into(),
+            step: step.into(),
+        };
+        let step = |plan: Option<u64>, step: &str| HeldBy::Step {
+            plan,
+            step: step.into(),
+        };
+        redrawn();
+        let run = boss.branch_holds(Some(4));
+        run.set_waiting(vec![wait("worker", "docs"), wait("other", "build")]);
+        assert!(redrawn());
+        run.set_waiting(vec![wait("worker", "docs"), wait("other", "build")]);
+        assert!(!redrawn(), "nothing changed");
+        let second = boss.branch_holds(None);
+        second.set_waiting(vec![wait("worker", "fix")]);
+        let mut both = vec![step(Some(4), "docs"), step(None, "fix")];
+        both.sort();
+        assert_eq!(boss.steps_waiting_for_upgrade("worker"), both);
+        redrawn();
+        drop(second);
+        assert!(redrawn());
+        assert_eq!(
+            boss.steps_waiting_for_upgrade("worker"),
+            [step(Some(4), "docs")]
+        );
+        drop(run);
+        assert!(boss.steps_waiting_for_upgrade("worker").is_empty());
         boss.shutdown().await;
     }
 

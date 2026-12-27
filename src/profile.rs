@@ -963,6 +963,11 @@ pub struct BossLimits {
 /// How long a peer's upgrade request waits for an idle moment when nothing says otherwise.
 pub const DEFAULT_UPGRADE_DRAIN: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How long a step pinned to a peer that drains to upgrade waits for the upgrade once the
+/// peer's last running step ended (#4163). It then starts there on the old version. Fixed: no
+/// setting changes it.
+pub const UPGRADE_IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// How long a peer's upgrade request waits before its pull request rounds go to other members,
 /// when nothing says otherwise (#2898).
 pub const DEFAULT_UPGRADE_ROUND_DRAIN: std::time::Duration =
