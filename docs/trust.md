@@ -67,13 +67,17 @@ section is the source.
   it ([the compaction](skills.md#the-boss-offers-a-compaction-of-the-development-skill)).
 - **A peer that isn't yours repairs only after you confirm**
   ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
-  [#2854](https://github.com/mcbelton/proofkin/issues/2854)). The boss assigns repairs only to
-  [your own peers](internet-p2p.md#your-own-peers). A peer that isn't marked yours may push one
-  repair round to a lessons pull request's branch, with its own GitHub account, only after you
-  confirm it for that round, and under the same lessons-only scope checks and the merge gate.
-  The confirmation says what the peer then does and offers **Mark yours…**, with what that
-  grants (account-backed MCP offers, and linked repositories' folders without a GitHub
-  check). Proofkin never marks a peer yours by itself, and a confirmation marks nothing
+  [#2854](https://github.com/mcbelton/proofkin/issues/2854),
+  [#3995](https://github.com/mcbelton/proofkin/issues/3995)). The boss assigns repairs only to
+  [your own peers](internet-p2p.md#your-own-peers). When none of them can repair a lessons pull
+  request, **Address now…** is the light choice: it runs one round on a worker you pick, after
+  you confirm it for that round, and grants nothing lasting. The peer pushes to the pull
+  request's branch with its own GitHub account, under the same lessons-only scope checks and
+  the merge gate. Marking a peer yours is the heavier choice: repairs then start by themselves,
+  and it also grants that peer what your own peers get: Microsoft 365 as you, knowledge topics,
+  MCP servers and linked repositories' folders without a GitHub check. The confirmation
+  says what the peer then does and offers **Mark yours…**, with what that
+  grants. Proofkin never marks a peer yours by itself, and a confirmation marks nothing
   ([the repair mode and Address now](skills.md#the-repair-mode-and-address-now),
   [what each peer misses](skills.md#what-each-peer-misses)).
 - **Thread and mail text is data** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).

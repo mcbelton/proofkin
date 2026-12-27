@@ -630,7 +630,9 @@ what the page shows true, still while someone reads it, and honest when it can't
   the owner. The **Needs you** strip (`ui/app/27-needs-you.js`, #2619) pins it at the top of
   the tasks pane, above the approvals, the Inbox and Tasks, headed "N need you": approvals,
   merge holds, merges left to you or yours to make, steps that need a person, plans whose start
-  waits on you, and Inbox requests, sign-offs and drafts to grade. Each row says what, where, why and since when, with the Needs you chip
+  waits on you, lessons pull requests whose repair waits for you to pick a worker (#3995), and
+  Inbox requests, sign-offs and drafts to grade. Each row says what, where, why and since when
+  (where that is known), with the Needs you chip
   (never Failed), and goes to it; sign-offs and merges first, then questions, then grading,
   each oldest first, and past five the rest fold under "N more". It has no dismiss and no
   collapse: a row goes once it is resolved. Tasks still groups such work under **Needs you**.

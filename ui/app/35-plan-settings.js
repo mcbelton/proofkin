@@ -497,6 +497,35 @@ async function loadLessonsPulls() {
   renderLessonsPulls();
 }
 
+/** Whether lessons pull request `p` only waits for the boss to merge it at the commit its owner
+ * approved (#3995): nothing is left to say of a repair from before that. */
+function lessonsApproved(p) {
+  const pull = p.pull_request;
+  const state = pull.repair?.state;
+  return Boolean(pull.approved) && p.merge !== "off" && !pull.repair_needed && state !== "assigned" && state !== "running";
+}
+
+/** Why lessons pull request `p` waits, for its row, its worker picker and its repository's
+ * Lessons dialog: the boss's words when it last looked. While a worker can run a round its owner
+ * asks for, they never say that none can (#3995), as a peer may have connected since: they name
+ * Address now… and that worker, and keep the boss's warning of the skill's size. What marking a
+ * peer yours brings follows the repair setting now, which may have changed since too. */
+function lessonsWaitSaid(p) {
+  const then = `mark a peer yours so ${p.repairs === "automatic" ? "repairs start by themselves" : "Address now… needs no confirmation"}`;
+  const waiting = (p.pull_request.waiting ?? "")
+    .replace(/mark a peer yours so (?:repairs start by themselves|Address now… needs no confirmation)/, then);
+  const workers = p.workers ?? [];
+  const worker = workers.find((w) => w.eligible) ?? workers.find((w) => w.confirm);
+  const none = waiting.indexOf("no worker can repair it");
+  if (none < 0 || !worker || !lessonsRepairWanted(p)) return waiting;
+  const why = waiting.slice(0, none).replace(/[\s;:,.]+$/, "");
+  const round = `Address now… runs one round on a worker you pick, such as ${peerShown(worker.name)}`;
+  const trust = worker.eligible ? ""
+    : `, after you confirm; or ${then} (that also grants it Microsoft 365 as you, knowledge topics and MCP servers)`;
+  const size = /\. Warning: the development skill exceeds .*$/.exec(waiting)?.[0] ?? "";
+  return `${why ? `${why}. ` : ""}${round}${trust}${size}`;
+}
+
 /** A commit `sha` in short, with the whole of it in its tooltip. */
 function lessonsCommit(sha) {
   return el("span", { class: "mono", title: sha, text: String(sha).slice(0, 12) });
@@ -508,11 +537,11 @@ function lessonsCommit(sha) {
  * a row that left it as it was and when the next one starts; and, where its owner approves the
  * merge, that the repaired head still needs their approval; and, after the boss restarted
  * (#2848), that its worker keeps the round running, waiting for the boss to come back, or that
- * the boss rejoined it. None without a repair. */
+ * the boss rejoined it. None without a repair, nor once its owner approved the merge. */
 function lessonsRepairNodes(p) {
   const pull = p.pull_request;
   const r = pull.repair;
-  if (!r) return [];
+  if (!r || lessonsApproved(p)) return [];
   const limits = lessonsRepairLimits;
   const round = `Repair round ${r.round}${limits ? ` of ${limits.rounds}` : ""}`;
   const since = stamp(r.at_unix * 1000);
@@ -543,7 +572,8 @@ function lessonsRepairNodes(p) {
     head.push(` · ${r.tries}${most} ${r.tries === 1 && !limits ? "round" : "rounds"} in a row left it as it was`);
   }
   const retry = r.retry_unix * 1000;
-  if (r.state === "waiting" && !pull.asking) {
+  // Waiting for its owner to pick a worker, no next round starts by itself (#3995).
+  if (r.state === "waiting" && !pull.asking && !pull.waits_for_worker) {
     head.push(retry > Date.now() ? ` · next round not before ${stamp(retry)}` : " · next round when the boss next looks");
   }
   // Under ask, the head a repair ends on merges only once its owner approves it there.
@@ -561,19 +591,29 @@ function lessonsRepairNodes(p) {
 }
 
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
- * who merges it and why it waits, Address now… while it needs a repair and none runs, Approve
- * merge… when the boss asks, and Hold or Release… unless its owner merges it. A foreign
+ * who merges it, or the commit its owner approved, and why it waits, Address now… while it
+ * needs a repair and none runs, Approve merge… when the boss asks, and Hold or Release… unless
+ * its owner merges it. Needs you goes to the row itself, so it can take the focus. A foreign
  * compaction offers Decline… instead, with the boss's notice about fitting new lessons. */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
   const acting = lessonsActing.get(p.name);
-  const merge = [`Merged by ${lessonsMergeSaid(p.merge)}`];
+  let waiting = lessonsWaitSaid(p);
+  const merge = [];
+  if (lessonsApproved(p)) {
+    // The boss's own words for an approved merge join the line that says the commit.
+    const next = /^approved: (.+)$/.exec(waiting)?.[1];
+    if (next) waiting = "";
+    merge.push(`Approved at commit ${pull.approved.slice(0, 12)}: ${next ?? "the boss merges it once it's ready"}`);
+  } else {
+    merge.push(`Merged by ${lessonsMergeSaid(p.merge)}`);
+  }
   // The commit whose merge the boss asks to approve: the one to review on GitHub.
   if (pull.asking && pull.asked) merge.push(`at commit ${pull.asked.slice(0, 12)}`);
   // What the boss last said it waits for covers a hold; before it looks, the hold shows.
   const why = [];
-  if (pull.waiting) why.push(pull.waiting);
+  if (waiting) why.push(waiting);
   else if (pull.held) why.push(`held by ${pull.held}`);
   if (pull.next_look) why.push(`Looks again ${stamp(Date.parse(pull.next_look))}`);
   const checkWord = acting === "check" ? "Checking…" : "Check now";
@@ -583,7 +623,7 @@ function lessonsPullRow(p) {
   const holding = acting === "hold" || acting === "release";
   const held = Boolean(pull.held);
   const holdWord = holding ? (held ? "Releasing" : "Holding") : held ? "Release" : "Hold";
-  return el("li", { class: "merge-hold" },
+  return el("li", { class: "merge-hold", tabindex: "-1", "data-lessons-row": p.name },
     el("p", {}, externalLink(pull.url, `#${pull.number}`, `Lessons pull request ${name}`), ` · ${p.repository}`),
     pull.can_decline ? null : el("p", { class: "muted small", text: merge.join(" · ") }),
     why.length ? el("p", { class: "muted small lessons-wait", text: why.join(" · ") }) : null,
@@ -627,8 +667,8 @@ function lessonsPullRow(p) {
 function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
-  // The button that has focus keeps it when the list is drawn again.
-  const marks = ["data-approve-lessons", "data-decline-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons"];
+  // The button, or the row, that has focus keeps it when the list is drawn again.
+  const marks = ["data-approve-lessons", "data-decline-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons", "data-lessons-row"];
   const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
   const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
@@ -637,6 +677,31 @@ function renderLessonsPulls() {
     : [el("li", { class: "muted small", text: "None open." })]));
   if (key) (list.querySelector(`[${mark}="${CSS.escape(key)}"]`) ?? $("#lessons-pulls-h"))?.focus();
   $("#lessons-pulls-error").textContent = lessonsPullsError;
+}
+
+/** Goes to the row of repository folder `name`'s lessons pull request on Settings › GitHub and
+ * the tracker, in view and focused, or to its list's heading once it has none. Settings reads
+ * the list as its section shows (#3182): the heading has the focus until the row is there. */
+function showLessonsPull(name) {
+  const go = (node) => {
+    node?.scrollIntoView?.({ block: "nearest" });
+    node?.focus();
+  };
+  const show = async () => {
+    const row = () => $("#lessons-pulls")?.querySelector(`[data-lessons-row="${CSS.escape(name)}"]`);
+    const heading = $("#lessons-pulls-h");
+    go(row() ?? heading);
+    if (row()) return;
+    await settingsRead("lessons");
+    if (document.activeElement === heading && row()) go(row());
+  };
+  if (location.hash === "#settings/github") {
+    show();
+    return;
+  }
+  // After Settings' own listener, which moves the focus to the section's heading.
+  window.addEventListener("hashchange", show, { once: true });
+  location.hash = "#settings/github";
 }
 
 /** Does `act` on lessons pull request `p` by `request` (its path and options), after `ask`
@@ -788,7 +853,7 @@ function openLessonsRepair(p, opener) {
   const pull = p.pull_request;
   Object.assign(lessonsRepair, { pull: p, opener, worker: null, opened: lessonsRepair.opened + 1 });
   $("#lessons-repair-h").textContent = `Address lessons pull request #${pull.number} of ${p.repository} now`;
-  $("#lessons-repair-why").textContent = pull.waiting ? `It waits: ${pull.waiting}` : "Its checks failed or a review asked for changes.";
+  $("#lessons-repair-why").textContent = pull.waiting ? `It waits: ${lessonsWaitSaid(p)}` : "Its checks failed or a review asked for changes.";
   const workers = p.workers ?? [];
   const first = workers.find((w) => w.eligible);
   $("#lessons-repair-workers").replaceChildren(...(workers.length
