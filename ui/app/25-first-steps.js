@@ -136,12 +136,24 @@ function taskWait(t) {
     case "folder": return { kind: "external", text: "Waiting for a folder" };
     case "person": return { kind: "person", text: t.progress.needs ? "Waiting for you" : "Waiting for a person" };
     case "signoff": return { kind: "person", text: "Waiting for a sign-off" };
-    default: return !waiting && phase === "queued" ? { kind: "external", text: "Queued for a slot" } : null;
+    default: return !waiting && phase === "queued"
+      ? { kind: "external", text: holdWaitText(t.progress) ?? "Queued for a slot" } : null;
   }
+}
+
+/** What a queued step whose peer's machine holds it back waits for (#4247), on its card and on
+ * its plan's graph (ui/plan-graph.js): "Waiting for memory", "Waiting: machine at 5 of 5"; null
+ * for any other wait. */
+function holdWaitText(progress) {
+  const words = reportedHold(progress)?.words;
+  if (!words) return null;
+  return words.startsWith("waiting ") ? `W${words.slice(1)}` : `Waiting: ${words}`;
 }
 
 /** What a waiting step waits for, for its badge's tooltip. */
 function waitingTitle(progress) {
+  const hold = reportedHold(progress);
+  if (hold) return `Held by its peer's machine: ${hold.words}`;
   if (!progress?.waiting && progress?.phase === "queued") return "Waiting for a free task slot on its peer";
   return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
 }
@@ -154,7 +166,7 @@ function taskStatusText(t) {
  * beside Waiting), after a space so the card's text reads as one ("Waiting on GitHub"); null
  * when it waits for nothing more than its chip says. */
 function statusDetailNode(t) {
-  const text = taskWait(t)?.text.replace(/^Waiting (?=on |to |for )/, "");
+  const text = taskWait(t)?.text.replace(/^Waiting(?:: | (?=on |to |for ))/, "");
   return text && text !== "for you" ? [" ", el("span", { class: "status-detail", text })] : null;
 }
 
