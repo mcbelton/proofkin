@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-CHOICE-OF-WORKER-3995",
+      "area": "repo-lessons",
+      "claim": "When none of the owner's own workers can repair a lessons pull request but another connected peer can run a round they confirm, the boss says once why it needs a repair (one or several review threads, failed checks), that Address now… runs one round on a worker they pick, naming one, after they confirm, or that marking a peer theirs starts repairs by themselves and what that also grants. The lessons pull requests data says it waits for that choice in waits_for_worker, through an ask they haven't confirmed, until a confirmed round starts or it is held, and again at once when that round leaves it as it was. With repairs set to ask, the words promise no repair by itself, and waits_for_worker is false. The boss says no worker can repair it only when none can run even a confirmed round. The list of peers names, for one that misses only being its owner's, the confirmed round first and marking it theirs second, and offers neither for one that also misses something else.",
+      "tests": [
+        "lib::ui::repo_lessons::a_peer_that_meets_everything_but_isnt_yours_misses_only_that",
+        "lib::repo_lessons::repair::when_no_peer_is_yours_the_boss_names_them_and_says_how_to_mark_one",
+        "lib::repo_lessons::repair::the_row_waits_for_the_owners_choice_of_worker_until_a_confirmed_round_runs",
+        "lib::repo_lessons::repair::in_ask_mode_the_choice_of_worker_promises_no_repair_by_itself",
+        "lib::repo_lessons::repair::no_worker_can_repair_it_only_when_none_can_run_a_confirmed_round"
+      ]
+    },
+    {
+      "id": "LESSONS-APPROVED-HEAD-3995",
+      "area": "repo-lessons",
+      "claim": "As soon as its owner approves a lessons pull request's merge, the lessons data gives the head they approved in approved and no longer asks, also while a merge freeze holds it or its checks run again at that head. Once the head moves, by someone's push or the boss's own update, approved is left out, nothing merges, and the boss asks for an approval of the new head.",
+      "tests": [
+        "lib::repo_lessons::merge::the_row_reports_the_approved_head_at_once_until_the_head_moves"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-CHOICE-UI-3995",
+      "area": "web-ui",
+      "claim": "On the Merging card, a lessons pull request's row and the first line of its worker picker name Address now… first and marking a peer yours second, with what that also grants, and never say that no worker can repair it while a connected worker can run a round, even when the boss's saved words still do. The repository's Lessons dialog says why it waits in the same words, and they keep the boss's warning of the skill's size. When none can run even a round its owner confirms, the row and the picker say so and why. Right after Approve merge…, the row says only that it is approved, at the commit approved, with no line that it still needs approval and no verified head from before; once the head moves it asks again.",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-CHOICE-NEEDS-YOU-3995",
+      "area": "web-ui",
+      "claim": "The Needs you strip lists each lessons pull request whose repair waits for its owner to pick a worker, read as the page loads and again when the agent says they changed, though no page of Settings shows. One that waited as the page loaded isn't announced. Its button goes to the pull request's row on Settings › GitHub and the tracker and focuses it, also on Settings' first visit. It leaves the strip once a round starts or the wait ends, comes back when the round leaves it waiting again, and isn't listed when no worker can run even a confirmed round.",
+      "tests": [
+        "ui::needs_you_lists_a_lessons_pull_request_that_waits_for_a_worker_and_goes_to_its_row",
+        "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages"
+      ]
+    }
+  ]
+}

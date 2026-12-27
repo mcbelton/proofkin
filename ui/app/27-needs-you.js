@@ -3,8 +3,9 @@
 // The Needs you strip (#2619), pinned at the top of the tasks pane, above the approvals, the
 // Inbox and Tasks: everything that waits on the owner, in one place. Sign-offs (the approvals
 // waiting for you, and Inbox actions' changes to sign off), merge holds, merges left to you or yours,
-// pull request steps that need a person, plans whose start waits on them, and requests and
-// drafts in the Inbox. Each item says
+// pull request steps that need a person, plans whose start waits on them, lessons pull requests
+// whose repair waits for them to pick a worker (#3995), and requests and drafts in the Inbox.
+// Each item says
 // what, where, why and since when, with the closed set's Needs you chip (ui/app/12-status.js),
 // never Failed: what failed, timed out or lost contact doesn't wait on you here. No item has a
 // dismiss: it goes once it is resolved, and the strip with the last of them.
@@ -119,11 +120,19 @@ function needsYouInbox(inbox, counts = null) {
 /** Everything that waits on the owner, in the order the strip lists it: what it blocks first
  * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
- * ({ kind: "task" | "plan" | "approval" | "inbox" | "release" | "backlog", id }). From `tasks` (state.tasks), `approvals`
- * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null) and `counts` (the agent's
- * count of the Inbox's, state.inboxCounts). */
-function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], backlog = []) {
+ * ({ kind: "task" | "plan" | "approval" | "inbox" | "release" | "backlog" | "lessons", id }). From `tasks` (state.tasks), `approvals`
+ * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null), `counts` (the agent's
+ * count of the Inbox's, state.inboxCounts) and `lessons` (needsYouLessons). */
+function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], backlog = [], lessons = []) {
   const items = [];
+  for (const { name, repository, pull_request: pull } of lessons) {
+    if (!pull.waits_for_worker) continue;
+    items.push({
+      key: `lessons:${name}#${pull.number}`, rank: 1, what: `Lessons pull request #${pull.number}`, where: repository,
+      why: "Its repair waits for you: Address now… runs one round on a worker you pick", since_ms: null,
+      go: { kind: "lessons", id: name },
+    });
+  }
   for (const { repository, number, why, run } of backlog) {
     items.push({
       key: `backlog:${repository}#${number}`, rank: 0, what: `Backlog #${number}`,
@@ -184,6 +193,12 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
   return items.sort((a, b) => a.rank - b.rank || at(a) - at(b));
 }
 
+/** The linked repositories' open lessons pull requests as last read (lessonsPulls in
+ * ui/app/35-plan-settings.js), or undefined until they are. */
+function needsYouLessons() {
+  return typeof lessonsPulls === "undefined" ? undefined : lessonsPulls;
+}
+
 /** Opens card `card` of the tasks pane (its heading's id less "-h") if it is collapsed. */
 function needsYouOpenCard(card) {
   if (typeof setLayout !== "function" || typeof paneLayout === "undefined") return;
@@ -191,8 +206,13 @@ function needsYouOpenCard(card) {
 }
 
 /** Goes to what item `go` names ({ kind, id }): its step, task or plan in Tasks, its approval's
- * card, its release, or its request in the Inbox, open, in view and focused. */
+ * card, its release, its lessons pull request's row in Settings, or its request in the Inbox,
+ * open, in view and focused. */
 function needsYouGo(go) {
+  if (go.kind === "lessons") {
+    showLessonsPull(go.id);
+    return;
+  }
   if (go.kind === "backlog") {
     if (go.run) openRun(go.run);
     else openBacklog(go.repo, go.id);
@@ -329,14 +349,15 @@ function needsYouInboxLine(inbox) {
  * is collapsed). Its status line, outside the panes, says what entered or left it once the first
  * draw with tasks, approvals and the Inbox read has set what it had (#3142): that draw says
  * nothing, and waits for Resume while live updates' pause holds the tasks. An Inbox, or its
- * handlers' runs, that couldn't be read then join it unsaid once they are. A button that had
- * focus keeps it when the strip is drawn again. */
+ * handlers' runs, that couldn't be read then join it unsaid once they are, as do the lessons
+ * pull requests. A button that had focus keeps it when the strip is drawn again. */
 function renderNeedsYou() {
   const strip = $("#needs-you");
   if (!strip || typeof state === "undefined") return;
   renderReleaseFlows(state.releases);
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
-  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases, state.backlogNeedsYou);
+  const lessons = needsYouLessons();
+  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases, state.backlogNeedsYou, lessons);
   needsYouInboxLine(inbox);
   const now = new Map(items.map((i) => [i.key, { what: i.what, count: i.count ?? 1 }]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
@@ -346,6 +367,10 @@ function renderNeedsYou() {
   if (seen && read.inbox && !renderNeedsYou.inboxRead) {
     seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("inbox:"))]);
   }
+  if (seen && lessons && !renderNeedsYou.lessonsRead) {
+    seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("lessons:"))]);
+  }
+  renderNeedsYou.lessonsRead = Boolean(lessons);
   if (seen) {
     if (changed) $("#needs-you-status").textContent = needsYouChanges(seen, now);
     renderNeedsYou.seen = now;

@@ -721,12 +721,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   storage: see [Finding in the Tasks pane](tasks-find.md).
   The **Needs you** strip, pinned at the top of the pane above everything else, lists what
   waits on you in one place, headed *2 need you*: approvals waiting for you, merge holds and
-  merges left to you, held releases, pull request steps that need a person, and Inbox requests waiting for
+  merges left to you, held releases, pull request steps that need a person, lessons pull requests
+  whose repair waits for you to pick a worker (#3995), and Inbox requests waiting for
   an answer, a sign-off or a draft's grade. Each row says what, where, why and since when,
-  and its link goes to the step, approval, release card or request. Sign-offs and merges come
+  and its link goes to the step, approval, release card, request, or the lessons pull request's
+  row in Settings. Sign-offs and merges come
   first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
   It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
-  What failed, timed out or lost contact isn't in it. The strip's status line
+  What failed, timed out or lost contact isn't in it. A lessons pull request's button goes to its
+  row in Settings, whose **Address now…** runs one round on a worker you pick
+  ([when the strip lists one](skills.md#needs-you)). The strip's status line
   (`role="status"`) says what entered or left it, such as *Needs you now: …* and *No longer
   needs you: …* (#3142). After a reload it stays silent until tasks, approvals and the Inbox
   have all been read (or the Inbox is known to be unavailable), so the items already waiting
@@ -3269,7 +3273,7 @@ loopback. The page advances its own timers explicitly. The load budgets still me
 elapsed time. `tests/load-budget.test.cjs` loads the whole page against the test agent
 with the stream opened as the agent opens it. It counts uncompressed response bodies and
 checks for duplicate GETs by path, even with different queries. The whole-page tests also
-check the exact 11 first reads, task groups and cards, and document element count at each
+check the exact 12 first reads, task groups and cards, and document element count at each
 volume, so crossing midnight on the test machine can't silently change what they measure
 ([#3612](https://github.com/mcbelton/proofkin/issues/3612)).
 
@@ -3286,7 +3290,8 @@ separate from the report's peak across screens.
 After measuring the first view, `tests/load-budget.test.cjs` opens the relevant tabs and simulates scrolling
 each card into view by notifying the page's observers. The first reads of Tasks, Needs you
 and the Lead session list already counted in the first view count toward their own limits
-too. Opening Lead reuses that list. The Inbox's page reads nothing until it opens: the test
+too. Opening Lead reuses that list. Needs you also reads `/api/lessons/pulls` (#3995), which
+counts in the first view's budget only. The Inbox's page reads nothing until it opens: the test
 opens `#inbox` and counts what it reads then
 ([#3523](https://github.com/mcbelton/proofkin/issues/3523)).
 

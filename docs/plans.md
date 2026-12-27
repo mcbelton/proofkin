@@ -1385,10 +1385,15 @@ do under them, and the pull requests held one by one.
   neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
   thread asks for changes, the boss has one of your own peers
   [repair it](skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816), as the
-  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When no
-  worker can, the row names the condition each connected peer misses (#2854), and **Address
+  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When none
+  of your own workers can, the row says so, names **Address now…** first (one round on a worker
+  you pick, after you confirm, granting nothing lasting) and marking a peer yours second (repairs
+  then start by themselves, and the peer also gets Microsoft 365 as you, knowledge topics and
+  MCP servers), and names what your own peers miss (#3995); with **Automatic**, the **Needs
+  you** strip lists the pull request while it waits for this choice. **Address
   now** runs one round with a worker you pick
-  ([details](skills.md#the-repair-mode-and-address-now)). Under its
+  ([details](skills.md#the-repair-mode-and-address-now)). After **Approve merge…**, the row says
+  only that it is approved, at the head you approved. Under its
   row, the card shows the worker, the round, what the worker last said, the head the boss
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
@@ -1396,9 +1401,8 @@ do under them, and the pull requests held one by one.
   it says the repaired head still waits for your approval. A round survives the boss's restart
   (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
   once the boss rejoins it, that it rejoined after the boss restarted. When no peer can repair
-  it, the boss
-  says why for each connected peer that shares a folder linked to the repository, such as one
-  that isn't yours, with how to make it yours (#2854). Each repository's repair setting
+  it, not even with a round you confirm, the boss says why for each connected peer that shares a
+  folder linked to the repository, such as one that isn't yours and is paused (#2854). Each repository's repair setting
   (#2889), next to its merge setting, says whether the boss starts repairs by itself:
   `automatic` (the default), `ask` (the row says what needs a repair, and **Address now** runs
   one round) or `off` (the row says only why it waits); set it with the repository's **Lessons**

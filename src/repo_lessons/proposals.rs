@@ -199,12 +199,19 @@ pub struct OpenPull {
     /// approval names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// The commit whose merge its owner approved (#3995), as soon as they do, while the boss
+    /// knows its branch is still there: that merge needs no other approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
     /// Its repair assignment (#2816), if it has had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
     /// The boss found it needs a repair when it last looked (#2889): its checks failed or a
     /// review asks for changes, at the head GitHub checked. A round may run on it already.
     pub repair_needed: bool,
+    /// That repair waits for its owner to choose a worker for a round (#3995): none of their
+    /// own can run it, and another can once they confirm it. `waiting` names one.
+    pub waits_for_worker: bool,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -328,8 +335,10 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
+                approved: following.approved_head().map(str::to_owned),
                 repair: pull.repair.clone(),
                 repair_needed: following.needs_repair(),
+                waits_for_worker: following.waits_for_worker(),
             }
         }),
         lessons,

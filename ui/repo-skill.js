@@ -734,12 +734,13 @@ function repoLessonsWait(shown, lessons) {
  * and why it waits to merge. */
 function repoLessonsPull(shown) {
   const pull = shown.pull_request;
+  const waiting = lessonsWaitSaid(shown);
   const name = `Pull request #${pull.number}`;
   return [
     repoLessonsLink(pull.url, name, `${name} of ${shown.repository} on GitHub`) ?? name,
     " adds them to ", el("span", { class: "mono", text: pull.file }), `, opened ${stamp(pull.at_unix * 1000)}. `,
     "Review it on GitHub: edit a line to keep its lesson in your words, or remove it to reject the lesson. Closing it without merging rejects them all.",
-    ...(pull.waiting ? [` Its merge: ${pull.waiting}.`] : []),
+    ...(waiting ? [` Its merge: ${waiting}.`] : []),
   ];
 }
 

@@ -2214,7 +2214,7 @@ async function lessonsCases() {
   // The page loads them with the card's settings, once a page of them shows (#3182), and again
   // when the agent says they changed.
   assert.ok(app.includes('"merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,'), "app.js loads them");
-  assert.ok(app.includes('msg.type === "lessons") settingRead("lessons", loadLessonsPulls);'), "and again when they change");
+  assert.ok(app.includes('msg.type === "lessons") settingRead("lessons", loadLessonsPulls) ?? loadLessonsPulls();'), "and again when they change");
 
   // None open.
   answer("GET /api/lessons/pulls", { pulls: [] });
@@ -2703,7 +2703,7 @@ async function lessonsRepairCases() {
   assert.equal(confirm.getAttribute("role"), "alertdialog");
   assert.equal(words($("#lessons-repair-confirm-h")), "Let alice repair #31 of ada/app though it isn't yours?");
   assert.equal(words($("#lessons-repair-confirm-body")), "alice isn't yours. For this round only, it pushes to the lessons pull request's branch with its own GitHub account, under the lessons-only scope checks and the merge gate. It gets no other round by itself.");
-  assert.match(words($("#lessons-repair-confirm-own")), /^Or mark it yours, on its allowlist entry: .* may use account-backed MCP offers without being named on each one, and gets your linked repositories' folders without a GitHub check\.$/);
+  assert.match(words($("#lessons-repair-confirm-own")), /^Or mark it yours, on its allowlist entry: .* gets Microsoft 365 as you and knowledge topics, may use account-backed MCP offers without being named on each one, and gets your linked repositories' folders without a GitHub check\.$/);
   assert.deepEqual(confirm.querySelectorAll(".dialog-actions button").map(words), ["Cancel", "Mark yours…", "Run this round on alice"]);
   assert.equal(confirm.querySelector(".dialog-actions .primary"), $("#lessons-repair-confirm-ok"));
   assert.equal(document.activeElement, $("#lessons-repair-confirm-cancel"));

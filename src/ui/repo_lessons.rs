@@ -1362,8 +1362,8 @@ mod tests {
     }
 
     /// A connected peer that meets every condition of the repair but isn't its owner's own
-    /// (#2854) misses only that: it is named as not yours, with how to make it yours, and
-    /// gets no repair.
+    /// (#2854) misses only that: it is named as not yours, with the round its owner may confirm
+    /// first and how to make it theirs second (#3995), and gets no repair.
     #[test]
     fn a_peer_that_meets_everything_but_isnt_yours_misses_only_that() {
         let repo = app();
@@ -1372,9 +1372,10 @@ mod tests {
         assert_eq!(other.misses, Some(Misses::NotYours));
         assert_eq!(other.folder.as_deref(), Some("app"));
         assert!(
-            other
-                .said()
-                .starts_with("shares app but isn't yours: mark it yours in Settings › Peers"),
+            other.said().starts_with(
+                "shares app but isn't yours: Address now… runs one round on it, after you \
+                 confirm; or mark it yours in Settings › Peers"
+            ),
             "{}",
             other.said()
         );
@@ -1391,6 +1392,7 @@ mod tests {
             (Some(Misses::NotYours), Some(Misses::Paused))
         );
         assert!(!paused.confirmable());
+        assert_eq!(paused.said(), "shares app but isn't yours, and is paused");
         assert_eq!(candidate(&ready, &repo, true).otherwise, None);
     }
 

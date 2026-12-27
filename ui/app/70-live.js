@@ -333,8 +333,9 @@ async function loadState() {
     const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
     // The first view reads only what it shows (#3182): the Tasks pane's cards as they come into
     // view, the Inbox once its page shows (#3523), with only what Needs you lists of it before,
-    // and the agent's settings once a page of them shows (settingRead).
-    await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadWorkers(),
+    // the lessons pull requests, which Needs you lists too (#3995), and the agent's settings
+    // once a page of them shows (settingRead).
+    await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadLessonsPulls(), loadWorkers(),
       loadChats(), loadChatMemory(),
       typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
       typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
@@ -785,7 +786,8 @@ function applyEvent(msg) {
     Promise.resolve(skills).then((read) => read !== null && schedulePlanCheck()).catch(() => {});
   }
   else if (msg.type === "ops") Promise.resolve(liveOps()).catch((err) => toast(err.message, "error"));
-  else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls);
+  // Needs you lists those that wait for their owner (#3995), whether Settings shows them or not.
+  else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls) ?? loadLessonsPulls();
   else if (msg.type === "deps") settingRead("deps", loadDepsPulls);
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
   else if (msg.type === "invites") settingRead("invites", loadInvites);

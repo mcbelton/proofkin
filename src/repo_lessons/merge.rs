@@ -291,6 +291,13 @@ pub struct Following {
     /// says that, it needs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repairing: Option<String>,
+    /// That repair waits for its owner to choose a worker (#3995): none of their own can run
+    /// it, and another can once they confirm it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choose_worker: bool,
+    /// The head its branch was at when the boss last looked (#3995); none when it doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     /// GitHub says a compaction this boss didn't check merged, and the boss hasn't followed
     /// that up yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -329,6 +336,20 @@ impl Following {
     /// Whether the boss found it needs a repair when it last looked (#2889).
     pub fn needs_repair(&self) -> bool {
         self.held.is_none() && self.waiting.is_some() && self.waiting == self.repairing
+    }
+
+    /// Whether that repair waits for its owner to choose a worker for a round (#3995).
+    pub fn waits_for_worker(&self) -> bool {
+        self.needs_repair() && self.choose_worker
+    }
+
+    /// The head whose merge its owner approved, while the boss knows its branch is still there
+    /// (#3995): the head it asks about now, else the one it last saw.
+    pub fn approved_head(&self) -> Option<&str> {
+        let known = self.asking.as_ref().or(self.head.as_ref());
+        self.approved
+            .as_deref()
+            .filter(|approved| known.is_some_and(|head| head == approved))
     }
 }
 
@@ -597,6 +618,12 @@ impl Follow<'_> {
             (self.github, self.profile, self.repo, self.pull, self.now);
         let follow = self;
         if let Readiness::Waiting(why) = readiness {
+            // It names no head: an approval is shown only for the one the branch is at.
+            let head = match pull.following.approved {
+                Some(_) => github.fetch_branch(repo, &pull.branch).await.ok(),
+                None => None,
+            };
+            follow.saw(head)?;
             let why = match &pull.repair {
                 Some(r) if why.starts_with("waiting for GitHub checks") => match r.state {
                     super::RepairState::Assigned | super::RepairState::Running => {
@@ -611,6 +638,7 @@ impl Follow<'_> {
         }
         let base = github.fetch(repo).await?;
         let head = github.fetch_branch(repo, &pull.branch).await?;
+        follow.saw(Some(head.clone()))?;
         let lines = match follow.gate(&base, &head).await? {
             Gate::Left(reason) => {
                 if matches!(readiness, Readiness::Repair(_)) {
@@ -628,6 +656,10 @@ impl Follow<'_> {
                 fails(line, &pull.lessons[*lesson]).map(|why| (at, why))
             })
             .collect();
+        if !failing.is_empty() || matches!(readiness, Readiness::Outdated(_)) {
+            // The boss moves its head next.
+            follow.saw(None)?;
+        }
         if !failing.is_empty() {
             return follow.remove(&head, &lines, &failing).await;
         }
@@ -812,6 +844,12 @@ impl Follow<'_> {
                 .filter(|pull| pull.number == number)
                 .map(|pull| edit(&mut pull.following))
         })
+    }
+
+    /// Its branch is at `head`; none: the boss doesn't know.
+    fn saw(&self, head: Option<String>) -> Result<()> {
+        self.following(|following| following.head = head)?;
+        Ok(())
     }
 
     /// It isn't ready to merge, because of `why`.
@@ -2251,6 +2289,80 @@ mod tests {
             format!("Merged lessons pull request {URL} of acme/app: its owner approved its merge")
         );
         assert!(open_pull(&g).is_none());
+    }
+
+    /// Issue #3995: from the moment its owner approves it, the row reports the head they
+    /// approved and asks no more, while a freeze holds its merge or its checks run again there.
+    /// Once its head moves, whoever moved it, the approval shows no more, and the boss asks for
+    /// one at the new head.
+    #[tokio::test]
+    async fn the_row_reports_the_approved_head_at_once_until_the_head_moves() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let card = || {
+            super::super::listing(&g.profile, &g.repo)
+                .unwrap()
+                .pull_request
+                .unwrap()
+        };
+        let approve_it = |head: &str| approve(&g.profile, &g.repo, head, &owner(), "the web UI");
+        github.ready(31, "ready");
+        tend(&g, &github, MergeMode::Ask, now).await;
+        let first = github.branch(&branch).unwrap();
+        assert_eq!(card().asked.as_ref(), Some(&first));
+        assert_eq!(card().approved, None);
+
+        approve_it(&first).unwrap();
+        assert_eq!(card().approved.as_ref(), Some(&first));
+        assert!(!card().asking);
+
+        let mut frozen = g.profile.reload().unwrap();
+        frozen.config.plan_merge_freeze = Some(crate::plan::Pause {
+            by: "alice".into(),
+            at: 1,
+            from: None,
+        });
+        frozen.save().unwrap();
+        tend(&g, &github, MergeMode::Ask, now + 60).await;
+        assert_eq!(
+            card().waiting.as_deref(),
+            Some("ready to merge; held by alice until released")
+        );
+        assert_eq!(card().approved.as_ref(), Some(&first));
+        github.ready(31, "checking");
+        tend(&g, &github, MergeMode::Ask, now + 120).await;
+        assert_eq!(card().waiting.as_deref(), Some(CHECKING));
+        assert_eq!(card().approved.as_ref(), Some(&first));
+        frozen.config.plan_merge_freeze = None;
+        frozen.save().unwrap();
+
+        // Someone pushes: not approved there while its checks run, nor once it is ready.
+        let tree = format!("{first}^{{tree}}");
+        let retry = ["commit-tree", &tree, "-p", &first, "-m", "Retry"];
+        let second = run_git(&g.repo.path, &retry).await;
+        github.pushed_by_other(&branch, &second);
+        tend(&g, &github, MergeMode::Ask, now + 180).await;
+        assert_eq!(card().approved, None);
+        github.ready(31, "ready");
+        tend(&g, &github, MergeMode::Ask, now + 240).await;
+        assert!(card().asking);
+        assert_eq!(card().asked.as_ref(), Some(&second));
+        assert_eq!(card().approved, None);
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+
+        // The boss updates it with its base: it moved the head it was approved at itself.
+        approve_it(&second).unwrap();
+        assert_eq!(card().approved.as_ref(), Some(&second));
+        std::fs::write(g.repo.path.join("NOTES.md"), "Notes\n").unwrap();
+        run_git(&g.repo.path, &["add", "-A"]).await;
+        run_git(&g.repo.path, &["commit", "-q", "-m", "Add notes"]).await;
+        github.moved(&run_git(&g.repo.path, &["rev-parse", "HEAD"]).await);
+        github.ready(31, "outdated");
+        tend(&g, &github, MergeMode::Ask, now + 300).await;
+        assert_ne!(github.branch(&branch), Some(second));
+        assert_eq!(card().approved, None);
     }
 
     /// Tends as the web UI's hourly look does: with the repository's stored merge setting.
