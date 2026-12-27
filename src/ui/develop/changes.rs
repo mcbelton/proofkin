@@ -548,6 +548,7 @@ pub(super) async fn change_or_ask(
             outcome: None,
             decided_ms: None,
             error: None,
+            problem: None,
         },
     )?;
     let always = if releases && tools.mode == Mode::OnItsOwn {

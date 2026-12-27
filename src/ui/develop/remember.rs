@@ -1011,6 +1011,7 @@ mod tests {
             outcome: Some("I rejected your request.".to_owned()),
             decided_ms: Some(5_000),
             error: None,
+            problem: None,
         };
         let happened = develop::Event::new(develop::EventKind::PlanDone, "Ship on Sundays.", 3);
         let session = Session {
