@@ -132,6 +132,9 @@ pub(in crate::ui) async fn set_archived(
     if !develop::is_id(&id) {
         return Err(not_found());
     }
+    if body.archived {
+        routes::current(&s, &id).await?;
+    }
     let running = running(&s);
     let (session, other) = Sessions::of(&s.info.profile)
         .set_archived(&id, body.archived, now(), |id| running.contains(id))
@@ -227,6 +230,9 @@ pub(in crate::ui) async fn search(
     let mut found = Sessions::of(&s.info.profile).search(&q).map_err(internal)?;
     let more = found.len() > develop::MAX_FOUND;
     found.truncate(develop::MAX_FOUND);
+    for hit in found.iter_mut().filter(|hit| hit.session.waiting) {
+        hit.session = routes::current(&s, &hit.session.id).await?.summary();
+    }
     let running = running(&s);
     let found: Vec<Value> = found
         .into_iter()

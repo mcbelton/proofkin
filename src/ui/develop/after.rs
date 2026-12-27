@@ -449,9 +449,13 @@ pub(super) fn keep_live_checks(
 }
 
 /// Looks at each waiting plan's issue or pull request, and starts or drops the plans whose
-/// one closed; and at the peers live checks wait for.
+/// one closed; and at the peers live checks wait for. Check unanswered pull request approvals
+/// too, so an open page gets the change even when nobody reads the session again.
 pub(super) async fn check(s: &AppState) {
     let _one = s.develop.after.checking.lock().await;
+    if let Err(e) = super::holds::sessions(s).await {
+        s.system("warn", format!("{LEAD}: couldn't read the sessions: {e:#}"));
+    }
     let plans = match load(s) {
         Ok(plans) => plans,
         Err(e) => {

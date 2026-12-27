@@ -933,7 +933,9 @@ async function newToolCases() {
 
   // A lead holds a pull request's merge while it reviews it, and offers to file the findings of
   // a review whose pull request merged or closed meanwhile as an issue instead (#2339).
-  show(ask("a7", "hold_merge", { number: 12, repo: "acme/api" }));
+  const hold = ask("a7", "hold_merge", { number: 12, repo: "acme/api" });
+  D.developShow(view({ mode: "ask_first", limit: 20, total: 1, waiting: hold,
+    messages: [lead("Asking.", 700, { at: 0, approval: hold })] }));
   assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Hold a pull request's merge");
   assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["acme/api#12"]);
   assert.match(card().textContent, /the boss doesn't merge it while the lead reviews it/);
@@ -941,6 +943,32 @@ async function newToolCases() {
   assert.match(card().textContent, /Rejecting the review, or deleting this session, releases it too\./);
   assert.match(card().textContent, /So does the lead's turn ending with the review neither posted nor asked for, or archiving this session before it: the hold never outlasts its review\./);
   assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
+  assert.equal($("#develop-waiting").hidden, false);
+  const outcome = "acme/api#12 merged at 2026-12-25 19:37:00 UTC before you answered: nothing to hold.";
+  const ended = { id: "a7", tool: "hold_merge", state: "ended", arguments_left_out: true, outcome };
+  const text = "I asked to hold the merge.";
+  routes["POST /api/develop/approvals/a7"] = () => ({ body: {
+    ended: true, outcome,
+    session: view({ messages: [lead(text, 700, { approval: { ...hold, state: "ended", outcome } })] }),
+  } });
+  let beforeRefresh;
+  routes["GET /api/develop/sessions/s1?limit=20"] = () => {
+    beforeRefresh = card().textContent;
+    return { body: view({ limit: 20, total: 1, messages: [lead(text, 700, { at: 0, approval: ended })] }) };
+  };
+  await fire(button(card(), "Approve"), "click");
+  await tick();
+  assert.ok(beforeRefresh.includes(outcome));
+  assert.doesNotMatch(beforeRefresh, /Rejected|Waiting for your approval/);
+  assert.equal(toasts.at(-1), outcome);
+  assert.equal(card().querySelector("h3").textContent, "Ended: Hold a pull request's merge");
+  assert.equal(card().querySelector("p").textContent, outcome);
+  assert.doesNotMatch(card().textContent, /You rejected|You approved/);
+  assert.equal(card().querySelector("button"), null);
+  assert.equal($("#develop-waiting").hidden, true);
+  assert.doesNotMatch($("#develop-sessions").textContent, /Needs your approval/);
+  assert.equal(D.developComposer(true), "");
+  await D.developOpen(null);
   const merged = Date.now() - 6 * 60_000;
   const pullUrl = "https://github.com/acme/api/pull/12";
   show(ask("a8", "file_issue", {

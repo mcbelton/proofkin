@@ -4,6 +4,7 @@
 //! may run its turns on.
 
 use super::*;
+use tokio::sync::oneshot;
 
 fn trimmed(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
@@ -158,6 +159,12 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .get(id)
         .map_err(internal)?
         .ok_or_else(not_found)
+}
+
+pub(super) async fn current(s: &AppState, id: &str) -> Result<Session, ApiError> {
+    let mut session = find(s, id)?;
+    holds::refresh(s, &mut session).await;
+    Ok(session)
 }
 
 /// The plan waiting plan `id` started as, as its own start event says.
@@ -402,7 +409,7 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let kept = store.kept(s.clock.millis()).map_err(internal)?;
-    let sessions = store.list().map_err(internal)?;
+    let sessions = holds::sessions(&s).await.map_err(internal)?;
     let running = running(&s);
     let listed: Vec<Value> = sessions
         .iter()
@@ -540,7 +547,7 @@ pub(in crate::ui) async fn get(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find(&s, &id)?;
+    let session = current(&s, &id).await?;
     Ok(Json(view(&s, &session)))
 }
 
@@ -641,10 +648,9 @@ pub(in crate::ui) struct DecideBody {
 /// `POST /api/develop/approvals/{id}`: the owner approves the change the lead asked for or
 /// rejects it, with a note if they like. A decision the lead proposed to remember or update may
 /// be approved as the owner rewords it (`decision`). An approval is recorded and its change made
-/// in a task of this agent's own, not the request's (see [`approve_in_background`]): it answers
-/// at once with `approving` and the session, and a browser that stops waiting, or goes, doesn't
-/// stop the change. A rejection answers with what came of it, as [`decide`] does. What came of
-/// either is the lead's next turn, and reaches the page through the event stream.
+/// in a task of this agent's own, not the request's (see [`approve_in_background`]). A pull
+/// request that already ended answers with the reason instead of `approving`. A rejection
+/// answers with what came of it, as [`decide`] does.
 pub(in crate::ui) async fn approve(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -654,7 +660,8 @@ pub(in crate::ui) async fn approve(
     if matches!(answer, Answer::Reject(_)) {
         return decide(&s, &id, answer).await.map(Json);
     }
-    approve_in_background(&s, &id, answer).map(|(reply, _)| Json(reply))
+    let (reply, _) = approve_in_background(&s, &id, answer).await?;
+    Ok(Json(reply))
 }
 
 /// The owner's answer as `POST /api/develop/approvals/{id}`'s `body` gives it.
@@ -691,8 +698,7 @@ pub(in crate::ui) enum Answer {
     },
 }
 
-/// A request for approval claimed while the owner's answer to it is carried out: its session,
-/// and the request, which waits.
+/// A request for approval and its session, claimed while processing the owner's answer.
 struct Claimed {
     _deciding: Deciding,
     session: Session,
@@ -706,8 +712,7 @@ fn no_request() -> ApiError {
     )
 }
 
-/// Claims request `id`, which waits for the owner's answer: refused while it is being answered
-/// already, so that its change is never made twice at once.
+/// Claims request `id` before checking its saved state. Only one answer can proceed at a time.
 fn claim(s: &Shared, id: &str) -> Result<Claimed, ApiError> {
     if !develop::is_id(id) {
         return Err(no_request());
@@ -720,9 +725,6 @@ fn claim(s: &Shared, id: &str) -> Result<Claimed, ApiError> {
         .with_approval(id)
         .map_err(internal)?
         .ok_or_else(no_request)?;
-    if approval.state != Decision::Waiting {
-        return Err(bad_request("this request was answered already"));
-    }
     Ok(Claimed {
         _deciding: deciding,
         session,
@@ -753,26 +755,37 @@ pub(in crate::ui) type Approving = tokio::task::JoinHandle<Result<Value, ApiErro
 /// is the lead's next turn, as [`decide`] has it. A change that failed leaves the request
 /// waiting with its error, to be approved again or rejected. The task holds this agent busy
 /// until it ends, so that a restart waits for it, and while a restart waits none starts (see
-/// [`approval_work`]). Answers at once with `approving` and the session, its request
-/// `approving` (see [`view`]) until the task ends; and the task.
-pub(in crate::ui) fn approve_in_background(
+/// [`approval_work`]). Waits only for the pull request check: either the request ended,
+/// or the change proceeds in the background and the page gets `approving` and the session.
+pub(in crate::ui) async fn approve_in_background(
     s: &AppState,
     id: &str,
     answer: Answer,
-) -> Result<(Value, Approving), ApiError> {
+) -> Result<(Value, Option<Approving>), ApiError> {
     let claimed = claim(s, id)?;
+    // A read or the periodic check may have ended the request before the click arrived.
+    // Return the settled card too, so a page that missed the event can stop asking.
+    if matches!(answer, Answer::Approve(_)) && claimed.approval.state == Decision::Ended {
+        let reply = json!({
+            "ended": true,
+            "outcome": claimed.approval.outcome,
+            "session": view(s, &claimed.session),
+        });
+        return Ok((reply, None));
+    }
+    claimed.approval.check_waiting().map_err(bad_request)?;
     if let Answer::Reworded { decision, .. } = &answer {
         reworded(&claimed.approval, decision)?;
     }
     let work = approval_work(s)?;
-    let reply = json!({ "approving": true, "session": view(s, &claimed.session) });
+    let (started, reply) = oneshot::channel();
     let session = claimed.session.id.clone();
     let title = claimed.session.title.clone();
     s.send(json!({ "type": "develop", "session": session }));
     let shared = s.clone();
     let approving = tokio::spawn(async move {
         let _work = work;
-        let decided = settle(&shared, claimed, answer).await;
+        let decided = settle(&shared, claimed, answer, Some(started)).await;
         match &decided {
             Err((_, Json(error))) => shared.system(
                 "warn",
@@ -806,7 +819,11 @@ pub(in crate::ui) fn approve_in_background(
         shared.send(json!({ "type": "develop", "session": session }));
         decided
     });
-    Ok((reply, approving))
+    match reply.await {
+        Ok(reply) => Ok((reply, Some(approving))),
+        // The task finished before starting a change. Return its saved outcome directly.
+        Err(_) => Ok((approving.await.map_err(internal)??, None)),
+    }
 }
 
 /// Holds this agent busy while the change of an approval is made in the background (see
@@ -834,8 +851,9 @@ fn approval_work(s: &Shared) -> Result<crate::agent::Work, ApiError> {
 /// Answers the lead's request `id`: makes the change if the owner approves, records the
 /// answer in its session and starts the lead's next turn with it. Returns the session,
 /// what came of it (`outcome`, and `result` for a change made) and, if the next turn
-/// couldn't start, why (`next_turn`). A review whose pull request merged or closed meanwhile
-/// isn't posted: the session asks the owner instead to file its findings as an issue (see
+/// couldn't start, why (`next_turn`). An approval for a pull request already merged or
+/// closed ends with its reason instead (`ended`). If it closes after approval but before
+/// posting a review, the session asks the owner to file its findings as an issue (see
 /// [`holds::offer`]), and the lead's next turn waits for that answer (`offered`). A change
 /// that failed leaves the request waiting, with its error (`failed`, see [`kept_open`]).
 pub(in crate::ui) async fn decide(
@@ -844,17 +862,39 @@ pub(in crate::ui) async fn decide(
     answer: Answer,
 ) -> Result<Value, ApiError> {
     let claimed = claim(s, id)?;
-    settle(s, claimed, answer).await
+    claimed.approval.check_waiting().map_err(bad_request)?;
+    settle(s, claimed, answer, None).await
 }
 
 /// [`decide`], for request `claimed`.
-async fn settle(s: &AppState, claimed: Claimed, answer: Answer) -> Result<Value, ApiError> {
+async fn settle(
+    s: &AppState,
+    claimed: Claimed,
+    answer: Answer,
+    started: Option<oneshot::Sender<Value>>,
+) -> Result<Value, ApiError> {
     let Claimed {
         _deciding,
         session,
         approval,
     } = claimed;
     let id = approval.id.as_str();
+    // Check under the claim, even if the page just read the pull as open. A rejection
+    // doesn't depend on GitHub. Holds and reviews also check again at execution.
+    let checked = if matches!(answer, Answer::Approve(_)) {
+        holds::ended_request(s, &session.folder, &approval).await
+    } else {
+        Ok(None)
+    };
+    if let Ok(Some(pull)) = &checked {
+        return ended(s, &session.id, &approval, pull);
+    }
+    if let Some(started) = started {
+        let _ = started.send(json!({ "approving": true, "session": view(s, &session) }));
+    }
+    if let Err(e) = checked {
+        return kept_open(s, &session.id, id, &e);
+    }
     let store = Sessions::of(&s.info.profile);
     let origin = Origin::of(&session);
     let asked = &approval.summary;
@@ -887,6 +927,9 @@ async fn settle(s: &AppState, claimed: Claimed, answer: Answer) -> Result<Value,
                     }
                     None => match carry_out(s, &origin, &change, &approval.arguments).await {
                         Err(e) if !e.is::<holds::Closed>() => {
+                            if let Some(holds::NoMerge(pull)) = e.downcast_ref() {
+                                return ended(s, &session.id, &approval, pull);
+                            }
                             return kept_open(s, &session.id, id, &e);
                         }
                         outcome => outcome,
@@ -1011,6 +1054,19 @@ async fn settle(s: &AppState, claimed: Claimed, answer: Answer) -> Result<Value,
     Ok(reply)
 }
 
+/// The owner pressed Approve before the page learned the pull request had ended.
+fn ended(
+    s: &AppState,
+    session: &str,
+    approval: &Approval,
+    pull: &github::PullState,
+) -> Result<Value, ApiError> {
+    let (saved, reason) = holds::end_request(s, session, approval, pull)
+        .map_err(internal)?
+        .ok_or_else(not_found)?;
+    Ok(json!({ "ended": true, "outcome": reason, "session": view(s, &saved) }))
+}
+
 /// The change the owner approved for request `id` of session `session` failed with `error`:
 /// the request still waits, with the error, to be approved again or rejected, and the lead
 /// isn't told yet. Answers with the error (`failed`) and the session.
@@ -1120,9 +1176,9 @@ pub(in crate::ui) async fn send(
     Json(body): Json<MessageBody>,
 ) -> Result<Json<Value>, ApiError> {
     let text = develop::check_message(&body.text).map_err(|e| bad_request(format!("{e:#}")))?;
+    let session = current(&s, &id).await?;
     if !body.images.is_empty() {
         super::super::images::checked(&body.images)?;
-        let session = find(&s, &id)?;
         super::super::images::session_takes(&s, &session)
             .await
             .map_err(|e| super::super::images::refused(format!("{e:#}")))?;
@@ -1130,7 +1186,6 @@ pub(in crate::ui) async fn send(
     let attached = if body.attachments.is_empty() {
         Vec::new()
     } else {
-        find(&s, &id)?;
         crate::attachments::gather(&s.profile_now(), &body.attachments)
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?

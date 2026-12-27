@@ -439,6 +439,8 @@ pub(in crate::ui) mod tests {
         pub(super) issues: Mutex<HashMap<u64, Value>>,
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
+        /// A pull still open at approval, but closed by the time the review runs.
+        pub(super) open_once: Mutex<Option<u64>>,
         pub(super) held: tokio::sync::watch::Sender<bool>,
         /// While true, file_issue waits until it is false again.
         pub(super) filing_held: tokio::sync::watch::Sender<bool>,
@@ -809,7 +811,9 @@ pub(in crate::ui) mod tests {
             repo: Option<&str>,
             number: u64,
         ) -> Result<github::PullState> {
-            if let Some(pull) = self.pulls.lock().unwrap().get(&number) {
+            if self.open_once.lock().unwrap().take() != Some(number)
+                && let Some(pull) = self.pulls.lock().unwrap().get(&number)
+            {
                 return Ok(pull.clone());
             }
             let repo = repo.unwrap_or("acme/app").to_owned();
@@ -1439,9 +1443,13 @@ pub(in crate::ui) mod tests {
             if !approve {
                 return super::decide(&self.shared(), request, answer).await;
             }
-            let (reply, approving) = approve_in_background(&self.shared(), request, answer)?;
-            assert_eq!(reply["approving"], true, "{reply}");
-            approving.await.unwrap()
+            let (reply, approving) = approve_in_background(&self.shared(), request, answer).await?;
+            if let Some(approving) = approving {
+                assert_eq!(reply["approving"], true, "{reply}");
+                approving.await.unwrap()
+            } else {
+                Ok(reply)
+            }
         }
 
         /// The activity feed's lines the lead's changes made.

@@ -152,8 +152,10 @@ lines; or a decision of yours to remember, change or forget, in your own words, 
 message of yours they came from (**Show your message** goes to it) and the decision it
 changes, forgets or goes against, with when and where you said that one. Its buttons:
 
-- **Approve** makes the change. This agent makes it in a task of its own, not in your
-  browser's request: the card says **Approving…** at once, however long the change takes
+- **Approve** checks whether the pull request a change targets is still open. If it
+  merged or closed, the card says **Ended** and why. Otherwise the agent makes the
+  change in a task of its own, not in your browser's request. The card says
+  **Approving…** while the change runs, however long it takes
   (closing an issue, say, while GitHub is slow), and closing the tab or losing the
   connection doesn't stop it. The card shows what came of it once it is made, as the event
   stream says, even when that word reaches the page before the agent's answer to your
@@ -170,8 +172,8 @@ changes, forgets or goes against, with when and where you said that one. Its but
   **Approve as edited** approves the request with the decision as you word it there, one
   line of at most 300 characters (`"decision"` in the answer below).
 
-Either way, the outcome goes back to the lead as its next turn. A button says so while it
-runs ("Approving…"), an error shows under the card in the agent's words and keeps your
+Your answer goes back to the lead on its next turn. A button says what it's doing
+("Approving…"), an error shows under the card in the agent's words and keeps your
 note, and focus goes back to the text box. The pane follows
 [docs/ux-guidelines.md](ux-guidelines.md): every control has a label, the
 conversation is a log and the turn's status a polite status that screen readers announce,
@@ -252,7 +254,7 @@ the page doesn't need the answer's tool result or the start event
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
 | `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, estimate, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
 | `POST /api/develop/sessions/{id}/factory` | Asks the agent factory which agent fits the work, by its reuse rules (#3046): `{"goal"?}`, else the owner's latest message, each sentence a need. The session's `factory.suggestion.offer` is the one usable release that covers every need (`kind: "agent"`, with what it `covered`, its evaluation and `why`), the candidates when not exactly one does (`kind: "choice"`, `agents` best first with their `gaps` and `notes`, and a `draft`), or a new agent prefilled from the goal (`kind: "draft"`: `name`, `purpose`, `requirements`). `POST .../factory/use` (`{"suggestion", "confirm": true, "agent"?}`, `agent` naming one of a choice's) checks the release again and answers its plan step (`agent=name@version`); `POST .../factory/draft` (`{"suggestion", "confirm": true, "name"?}`) creates the draft in the owner's factory; `POST .../factory/dismiss` (`{"suggestion"}`) dismisses it. Without `confirm`, nothing changes; none of them grants access, releases or deploys anything. See [An agent for the work](develop-sessions.md#an-agent-for-the-work). |
-| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. A rejection answers with its `outcome`. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it: the change is made in a task of the agent's own, which a client that stops waiting doesn't cancel, and an approval sent while it runs is refused with 400. What came of it is saved in the session (`develop` event) and goes back to the lead as its next turn. A change that fails leaves the request waiting, with the agent's `error` on it: approving it again tries again. A review you approve whose pull request merged or closed meanwhile posts nothing: the offer to file its findings as an issue is the next request, which the lead's next turn waits for. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. A rejection answers with its `outcome`. If the approval check finds the pull request merged or closed, it answers with `{"ended": true, "outcome", "session"}` and makes no change. Otherwise an approval answers with `{"approving": true, "session"}`, the request `approving` in it: the change is made in a task of the agent's own, which a client that stops waiting doesn't cancel, and an approval sent while it runs is refused with 400. What came of it is saved in the session (`develop` event) and goes back to the lead as its next turn. A change that fails leaves the request waiting, with the agent's `error` on it: approving it again tries again. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
@@ -387,9 +389,9 @@ kept plans change.
     will merge, as **Hold merge** does, while the lead reviews it, and releases it once the
     review is dealt with (see
     [Pull requests a lead reviews](develop-sessions.md#pull-requests-a-lead-reviews)).
-  - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
-    account. On one that merged or closed meanwhile it posts nothing, and offers to file its
-    findings as an issue instead.
+  - `review_pull_request`: posts a review through the profile's GitHub account. If the
+    pull request has ended when the lead calls the tool, or ends between approval and
+    posting, the lead offers to file its findings as an issue instead.
   - `move_step`, `pause_step`, `resume_step`, `rerun_check` and `close_issue`: move a step
     that hasn't started, pause or resume a step, re-run a failed or cancelled check, and
     close an issue whose work merged (see [Keeping watch](#keeping-watch)).
@@ -408,7 +410,8 @@ kept plans change.
   `resume_step`, `rerun_check`, `close_issue`, `remember`, `update`, `forget` and the four
   release tools change things. While the session asks first (the default), such a call ends
   the lead's turn with a request for approval: the change isn't made until you approve it. One
-  request waits at a time, and the session takes no new message until you answer it.
+  request waits at a time, and the session takes no new message until you answer it or
+  the request ends.
   Approve it, or reject it with a note; for a plan, editing it in the plan editor and
   running it from there approves it too, and a decision to remember or change can be
   reworded as you approve it. Your answer, with what the change did, goes back to the lead
@@ -420,6 +423,16 @@ kept plans change.
   these instead (see [Keeping watch](#keeping-watch)). The issue a review offers to file
   instead, when its pull request merged or closed meanwhile, always waits for your approval
   too.
+- **When a pull request merges or closes** (issue
+  [#4177](https://github.com/mcbelton/proofkin/issues/4177)), an unanswered request to
+  hold its merge, post a review, re-run a check or keep a plan for its merge ends by
+  itself. The card says **Ended** and why, for example "acme/app#4045 merged at
+  2026-12-25 19:37:00 UTC before you answered: nothing to hold." The session loses
+  **Needs your approval**. The **Lead (needs you)** tab goes back to **Lead** if no
+  other session needs you. This doesn't count as your answer or start a turn. The lead
+  sees the reason on its next turn, even if you clicked **Approve** on a stale card.
+  A request to file findings as an issue or close an issue still waits for you: it
+  concerns the issue, not the pull request.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused (the turn lists them as
     failed, up to 10 refused calls a turn), and the lead is told to answer with what it has.
@@ -655,6 +668,14 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
 
 ## Reviews, recovery and plans that wait
 
+While an approval waits, the agent checks its pull request on session reads, on the
+two-minute waiting-plan check and again when you approve
+([#4177](https://github.com/mcbelton/proofkin/issues/4177)).
+If it merged or closed, the `hold_merge`, `review_pull_request`, `rerun_check` or
+`run_plan_after` (with `pull_request`) request becomes `ended`. Its `outcome` tells the
+card and the lead's next turn why. A late approval shows that reason without making
+the change. Rejecting a waiting request doesn't depend on GitHub.
+
 - **`hold_merge`** holds the merge of an open pull request that a step of a plan running
   here will merge, as **Hold merge** on its step's card does: the step keeps the pull
   request ready, and the boss doesn't merge it (issue
@@ -691,8 +712,9 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
   body and for each comment. The body and each comment go through the
   [outbound filter](security-model.md#outbound-markdown) when the lead calls the tool, as an issue's body,
   a closed issue's note and a release's notes do: what you approve is what is posted. It
-  reads the pull request's state when the lead calls it and
-  again when you approve it. On one that merged or closed meanwhile it posts nothing and
+  reads the pull request's state when the lead calls it and just before posting. If the
+  pull request has ended on the initial call or ends after approval but before posting,
+  it posts nothing and
   tells the lead when ("merged at 2026-12-12 19:09:31 UTC (6 minutes ago)"), and offers to
   file the review's findings as an issue instead (a bug when the review asked for changes,
   else a task): the lead's turn ends with the offer, or, when you approve the review, the
@@ -711,9 +733,11 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
 - **`run_plan_after`** keeps a plan, checked as `run_plan` checks it, until issue #N
   closes as completed (`issue`) or pull request #M merges (`pull_request`), in the
   tracker's repository or the session's folder's (or `repo`). This replaces scripts that
-  start one plan after another's work lands. One already closed as completed or merged
-  starts the plan at once; one closed otherwise refuses it. The plans are kept in the
-  profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
+  start one plan after another's work lands. A completed issue starts the plan at once.
+  So does a merged pull request when the lead acts on its own or the merge follows
+  approval. A merge **before** approval ends the request without starting the plan.
+  If the issue or pull request closed any other way, the plan won't run. Plans are kept
+  in the profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
   **Waiting to start**, with **Cancel**, and the lead's `state` among the plans waiting.
   Every 2 minutes, and sooner when the tracker sees issues close, the agent asks GitHub
   how each one's issue or pull request is. When the issue closes as completed or the pull

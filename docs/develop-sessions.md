@@ -159,16 +159,26 @@ stops waiting for one.
 
 ## Approving a request
 
+If a pull request merges or closes before you answer, a request to hold its merge, post a
+review, re-run a check or keep a plan for its merge ends automatically
+([#4177](https://github.com/mcbelton/proofkin/issues/4177)). Its card says **Ended** and
+why, the session no longer needs your approval, and the lead sees the reason on its next
+turn. **Approve** checks again, even if the card still says it's waiting. If the pull
+request has ended, you see the same reason and the change isn't made.
+This doesn't start a turn or count as your rejection. You can still reject a waiting
+request with a note. Plans you already approved still start on merge.
+
 When the lead asks for your approval (a decision to remember, a review to post, an issue to
 close, a plan to run after one), the request is a card in the conversation, and **Approve**
 makes the change (issue [#2349](https://github.com/mcbelton/proofkin/issues/2349)). This agent
 makes it in a task of its own, not in your browser's request, so a change that takes long (an
 issue to close while GitHub is slow) is never cut short by the page's wait:
 
-- **Approving.** The agent answers at once, and the card says **Approving…**, all its buttons
-  disabled, with a status that this agent is making the change and the lead is told what came
-  of it. **Send** says the lead answers once it's made, instead of asking you to approve or
-  reject. Closing the tab, or losing the connection, doesn't stop the change. An approval sent
+- **Approving.** After any pull request check, the agent answers at once. The card says
+  **Approving…**, all its buttons disabled, with a status that this agent is making the
+  change and the lead is told what came of it. **Send** says the lead answers once it's
+  made, instead of asking you to approve or reject. Closing the tab or losing the
+  connection doesn't stop the change. An approval sent
   while the change runs is refused, so it is never made twice at once. The change holds the
   agent busy: a restart you ask for (`proofkin --upgrade`) waits for it ("waiting for 1
   approved Develop change"), and an upgrade isn't installed meanwhile, so the change is never
@@ -406,7 +416,9 @@ it reviews, and a review that comes too late isn't posted:
   posted stays for what the review left to address, as above.
 - **The review reads the pull request's state when it runs.** `review_pull_request` asks
   GitHub how the pull request is when the lead calls it, even in a session that acts on its
-  own, and again when you approve it. If it merged, or closed without merging, meanwhile:
+  own, and just before posting an approved review. If it has already ended when you press
+  **Approve**, the [request ends](#approving-a-request) without a follow-up. If the lead
+  finds it closed on its initial call or it closes between approval and posting:
   - nothing is posted, and the merge hold taken for the review is released;
   - the lead is told when it ended ("pull request acme/app#12 merged at 2026-12-12 19:09:31
     UTC (6 minutes ago), before the review was posted"), and its turn ends with an offer to
@@ -421,9 +433,8 @@ it reviews, and a review that comes too late isn't posted:
     lines it is about, and ends with a Done when: each finding is fixed, or answered with
     why it stands. Approve it and the issue is filed, as any issue the lead files is; reject
     it, with a note, and the lead is told;
-  - when you approve a review whose pull request ended after the lead asked for it, your
-    approval answers `offered: true`, and the offer follows at once as the next request: the
-    lead's next turn waits for your answer to it.
+  - when the pull request ends between approval and posting, the offer follows at once as
+    the next request: the lead's next turn waits for your answer to it.
 
 ## Reading a large pull request
 
@@ -622,7 +633,7 @@ with `at_ms`, `role` and `snippet`, its words around the match.
 | `DELETE /api/develop/sessions/{id}` | Deletes a session; the answer says how long it can be undone (`undo_ms`, `undo_until_ms`). |
 | `POST /api/develop/sessions/{id}/undelete` | Undoes a deletion within ten minutes; 404 after. |
 | `GET /api/develop/search?q=…` | Searches the sessions' titles and messages. |
-| `POST /api/develop/approvals/{id}` | Answers a request for approval. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it, and the change is made in the background (see [Approving a request](#approving-a-request)); a second one while it runs is refused with 400, and a change that fails leaves the request waiting with its `error`. A rejection answers with its outcome. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval. If the approval check finds the pull request merged or closed, it returns `{"ended": true, "outcome", "session"}` with the reason. Otherwise an approval answers with `{"approving": true, "session"}`, the request `approving` in it, and the change is made in the background (see [Approving a request](#approving-a-request)); a second one while it runs is refused with 400, and a change that fails leaves the request waiting with its `error`. A rejection answers with its outcome. |
 | `POST /api/develop/sessions/{id}/scope` | Starts or stops keeping watch; the session's `watch.estimate` says what it costs a day (see [What keeping watch costs](#what-keeping-watch-costs)). |
 | `POST /api/develop/sessions/{id}/factory` | Suggests the proven agent that fits the work, or a new agent to draft: `{"goal"?}` (see [An agent for the work](#an-agent-for-the-work)). |
 | `POST /api/develop/sessions/{id}/factory/use`, `/factory/draft`, `/factory/dismiss` | Uses the suggested agent or creates its draft, with `"confirm": true`, or dismisses it: `{"suggestion", "confirm"?, "name"?}`. |

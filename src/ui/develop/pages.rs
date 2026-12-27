@@ -26,8 +26,7 @@ pub(in crate::ui) async fn read(
     let Some(asked) = Page::asked(&query, &[], None)? else {
         return get(State(s), Path(id)).await;
     };
-    let session = find(&s, &id)?;
-    let mut view = view(&s, &session);
+    let Json(mut view) = get(State(s), Path(id)).await?;
     // A refresh can push an open request past the newest page, even at the
     // maximum limit. Update retained rows by approval ID without their messages.
     if !query.contains_key("cursor")
@@ -56,7 +55,7 @@ pub(in crate::ui) async fn message(
     Path((id, at)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let at: usize = at.parse().map_err(|_| not_found())?;
-    let session = find(&s, &id)?;
+    let session = routes::current(&s, &id).await?;
     if at >= session.messages.len() {
         return Err(not_found());
     }
