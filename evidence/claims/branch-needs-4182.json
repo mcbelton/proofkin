@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-SAID",
+      "area": "housekeeping",
+      "claim": "A boss works out from its saved runs, and those going on, what they still need of the branch each done step's task left at its worker (#4182). Needed: while the run goes on; while it failed or stopped and may be resumed, even in a step after its pull request merged, saying which, and when the run didn't keep the step's patch or the step is pin=strict; and when it ended without its pull requests all merged. No longer needed, for pin=strict steps and unkept patches too: once every step of the run is done and each of its pull requests merged, by number and when the step that merged it ended, or once later plans did all its work, by run and when. The run that resumed a run last speaks for its branches.",
+      "tests": [
+        "lib::branch_needs::a_branch_is_said_needed_with_each_reason_a_run_may_have",
+        "lib::branch_needs::a_run_whose_pull_request_merged_needs_its_branches_while_a_later_step_may_be_resumed",
+        "lib::branch_needs::a_strict_step_and_an_unkept_patch_hold_a_branch_only_until_the_work_landed",
+        "lib::branch_needs::a_run_with_several_pull_requests_needs_its_branches_until_each_merged",
+        "lib::branch_needs::a_resumed_run_needs_its_branches_again_until_its_last_run_merged"
+      ]
+    },
+    {
+      "id": "BRANCH-NEEDS-KEPT",
+      "area": "housekeeping",
+      "claim": "The boss tells each connected worker what its runs need of its branches in the kept_steps message, from the runs' saved records (#4182): a worker offline when a run ended has the word once it is back, so its next pass removes the branch it kept until then, and runs that ended before the boss's agent started count, for more tasks than one message takes. The worker keeps the last word on each task in its profile, only for tasks its audit log has from that same boss; the same word again changes nothing and a newer one replaces it. A worker that knows kept_steps without branches reads the message as naming no step. A word a release can't read is left out without losing the message, and a reason it doesn't know keeps the branch.",
+      "tests": [
+        "lib::agent::branch_needs::a_worker_offline_when_the_run_ended_has_the_word_once_it_is_back",
+        "lib::agent::branch_needs::runs_that_ended_before_the_boss_started_are_told_in_several_messages",
+        "lib::agent::branch_needs::a_word_from_another_peer_than_the_tasks_boss_is_refused",
+        "lib::branch_needs::a_worker_keeps_the_last_word_on_each_task_its_boss_gave_it",
+        "lib::protocol::what_runs_need_of_branches_round_trips_and_older_workers_ignore_it"
+      ]
+    }
+  ]
+}

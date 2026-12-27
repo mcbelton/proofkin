@@ -16971,7 +16971,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::InboxRun(_)
             | AuditRecord::InboxAct(_)
             | AuditRecord::InboxDelete(_)
-            | AuditRecord::InboxDone(_) => None,
+            | AuditRecord::InboxDone(_)
+            | AuditRecord::BranchRemoved(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);

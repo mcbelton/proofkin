@@ -13,10 +13,25 @@
     {
       "id": "HOUSEKEEPING-2",
       "area": "agents",
-      "claim": "Housekeeping deletes a local `p2p/*` task branch of a folder shared with worktrees once its commit is on the folder's base branch, and once its task failed, was stopped or was done again by a later task more than 14 days ago (its owner's retention). It keeps a branch a running task works on, one a running pull request step follows, one on the repository (an open pull request may use it), one a resumable step's result names until the step's retention ends, one whose task's work is done and not merged, and one holding unfinished work until its retention ends; what it would remove, and why it keeps each other branch, is listed before it removes anything (#1614).",
+      "claim": "Housekeeping deletes a local `p2p/*` task branch of a folder shared with worktrees once its commit is on the folder's base branch, and once its task failed, was stopped or was done again by a later task at least 14 days ago (its owner's retention). A done task's branch goes, for a pin=strict step or one whose patch its run didn't keep too, once its boss said its run no longer needs it and the same retention passed since the run's last pull request merged or a later run superseded it (#4182). It keeps a branch a running task works on, one a running pull request step follows, one on the repository (an open pull request may use it), one a resumable step's result names until the step's retention ends, and one holding unfinished work until its retention ends, whatever the boss said; and a done task's branch while its run goes on, or failed or stopped and may be resumed, and when its boss gave no word on that task or the words can't be read. It removes only the local branch, never one on the repository; what it would remove, and why it keeps each other branch, is listed before it removes anything (#1614).",
       "tests": [
         "lib::housekeeping::a_merged_branch_goes_and_one_an_open_pull_request_a_resumable_step_or_young_unfinished_work_needs_stays",
+        "lib::housekeeping::a_done_steps_branch_goes_the_limit_after_its_run_merged_or_was_superseded",
+        "lib::housekeeping::a_done_steps_branch_is_kept_the_owners_limit_from_its_runs_last_merge",
+        "lib::housekeeping::a_strict_steps_branch_and_an_unkept_patchs_stay_only_while_their_run_may_be_resumed",
+        "lib::housekeeping::a_done_steps_branch_stays_with_its_reason_unless_its_boss_said_it_isnt_needed",
+        "lib::housekeeping::a_pass_never_removes_a_done_steps_branch_from_the_repository",
+        "lib::housekeeping::a_branch_in_use_or_with_unfinished_work_stays_though_its_boss_said_it_isnt_needed",
         "lib::agent::connections::housekeeping_keeps_what_running_tasks_and_waiting_plan_step_results_use"
+      ]
+    },
+    {
+      "id": "HOUSEKEEPING-5",
+      "area": "agents",
+      "claim": "The audit log records each task branch housekeeping removes, with its folder and the reason the dry run gives, such as its plan's pull request that merged and when; the audit log's page shows it in the same words. A pass that removes no branch, and a dry run, record none (#4182).",
+      "tests": [
+        "lib::housekeeping::a_done_steps_branch_goes_the_limit_after_its_run_merged_or_was_superseded",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
       ]
     },
     {

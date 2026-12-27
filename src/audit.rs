@@ -605,6 +605,28 @@ pub enum AuditRecord {
     InboxAct(Box<InboxActRecord>),
     InboxDelete(Box<InboxDeleteRecord>),
     InboxDone(Box<InboxDoneRecord>),
+    BranchRemoved(Box<BranchRemovedRecord>),
+}
+
+/// That this agent's housekeeping deleted a local task branch (#4182, see
+/// [`crate::housekeeping`]), and why. It never deletes one on the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchRemovedRecord {
+    pub ts_ms: u64,
+    /// The branch's name.
+    pub branch_removed: String,
+    /// The shared folder it was in.
+    pub folder: String,
+    pub why: String,
+}
+
+impl BranchRemovedRecord {
+    pub fn describe(&self) -> String {
+        format!(
+            "Housekeeping removed task branch {} of folder {}: {}",
+            self.branch_removed, self.folder, self.why
+        )
+    }
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -1861,6 +1883,14 @@ impl AuditLog {
 
     /// Notes requests the owner marked done or restored, by their IDs only.
     pub fn record_inbox_done(&self, mut record: InboxDoneRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a task branch housekeeping deleted, and why (see [`BranchRemovedRecord`]).
+    pub fn record_branch_removed(&self, mut record: BranchRemovedRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
