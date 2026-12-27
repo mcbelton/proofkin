@@ -23,7 +23,7 @@
     {
       "id": "PEER-QUEUE-HOLDS-4247-3",
       "area": "agents",
-      "claim": "While checks wait in its own Proofkin home, an agent tells its peers in its load report what holds them (issue #4247): memory, disk space or the processors past the limits it admits checks by, and its check slots once they are all in use. It tells none with no check waiting, for limits it doesn't look at (PROOFKIN_RESOURCE_FLOORS=off), for check slots when it doesn't know how many there are or one is free, or to a peer its machine's readings are withheld from.",
+      "claim": "While checks wait in its own Proofkin home, an agent tells its peers in its load report what holds them (issue #4247): memory, disk space (on the volume of its Proofkin home or of a folder a waiting check runs in) or the processors past the limits it admits checks by, and its check slots once they are all in use. It tells none with no check waiting, for limits it doesn't look at (PROOFKIN_RESOURCE_FLOORS=off), for check slots when it doesn't know how many there are or one is free, or to a peer its machine's readings are withheld from.",
       "tests": [
         "lib::check_slots::a_machine_says_what_holds_its_waiting_checks",
         "lib::agent::slots::a_boss_hears_what_holds_a_peers_waiting_checks"

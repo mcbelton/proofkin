@@ -232,18 +232,20 @@ impl Machine {
 
     /// Every reason the checks waiting in `load`, this machine's own report, can't start now
     /// (#4247): its memory, disk space or processors, unless this agent starts work without
-    /// looking at them (`PROOFKIN_RESOURCE_FLOORS=off`), then its check slots, all in use. Empty
+    /// looking at them (`PROOFKIN_RESOURCE_FLOORS=off`), then its check slots, all in use. Disk
+    /// space is that of the Proofkin home's volume and of those the waiting checks run on. Empty
     /// with no check waiting. `load` counts this Proofkin home's checks alone, as its slots do.
     pub fn check_holds(&self, load: &MachineInfo) -> Vec<String> {
         if load.checks_waiting == 0 {
             return Vec::new();
         }
         let mut holds = self.admission.as_ref().map_or_else(Vec::new, |gauge| {
-            gauge.holds_with(
-                Work::Check,
-                std::slice::from_ref(&self.home),
-                &self.limits(),
-            )
+            let mut volumes = vec![self.home.clone()];
+            match self.waiting_check_dirs() {
+                Ok(dirs) => volumes.extend(dirs),
+                Err(error) => eprintln!("could not read where checks wait to run: {error:#}"),
+            }
+            gauge.holds_with(Work::Check, &volumes, &self.limits())
         });
         if load
             .check_slots
@@ -252,6 +254,36 @@ impl Machine {
             holds.push(waiting_text(load.checks_running as usize));
         }
         holds
+    }
+
+    /// The folders the waiting checks run in, the first in line's first. A check of an older
+    /// release doesn't say.
+    fn waiting_check_dirs(&self) -> Result<Vec<PathBuf>> {
+        let _queue = lock_queue(&self.dir)?;
+        let mut tickets = Vec::new();
+        for entry in
+            fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?
+        {
+            if let Some(number) = entry?.file_name().to_str().and_then(ticket_number) {
+                tickets.push(number);
+            }
+        }
+        tickets.sort_unstable();
+        let mut dirs = Vec::new();
+        for number in tickets {
+            let path = ticket_path(&self.dir, number);
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            if try_lock_file(file, &path, File::try_lock_shared)?.is_some() {
+                continue;
+            }
+            let path = ticket_dir_path(&path);
+            match fs::read_to_string(&path) {
+                Ok(dir) => dirs.push(PathBuf::from(dir)),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+            }
+        }
+        Ok(dirs)
     }
 
     /// Why a task running here may be slowed by the machine's load (#3365): its memory or disk
@@ -707,6 +739,12 @@ impl CheckSlots {
                 .context("no check slot ticket numbers left")?;
             let path = ticket_path(dir, number);
             let lock = try_lock(&path)?.context("a new check slot ticket is already locked")?;
+            // Only the machine's report reads it: failing to write it holds no check back.
+            if let Some(check_dir) = check_dir
+                && let Err(error) = write_ticket_dir(&path, check_dir)
+            {
+                eprintln!("could not say where a waiting check runs: {error:#}");
+            }
             *ticket = Some(Ticket { number, lock });
         }
         if let Some(why) = held {
@@ -867,6 +905,20 @@ fn ticket_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("ticket-{number}.lock"))
 }
 
+/// Where the check holding the ticket at `ticket` runs. It has a file of its own because
+/// Windows lets no other process read a locked one.
+fn ticket_dir_path(ticket: &Path) -> PathBuf {
+    ticket.with_extension("dir")
+}
+
+fn write_ticket_dir(ticket: &Path, check_dir: &Path) -> Result<()> {
+    let path = ticket_dir_path(ticket);
+    // Another process reads it, with a working folder of its own.
+    let dir = std::path::absolute(check_dir).context("resolving the check's folder")?;
+    fs::write(&path, dir.to_string_lossy().as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 fn ticket_number(name: &str) -> Option<u64> {
     lock_number(name, "ticket-")
 }
@@ -989,6 +1041,7 @@ fn try_lock_file(
 fn remove_ticket(path: &Path, lock: Lock) -> Result<()> {
     // The queue lock still excludes other pollers, so it is safe to close and unlink.
     drop(lock);
+    let _ = fs::remove_file(ticket_dir_path(path));
     fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
 }
 
@@ -1054,13 +1107,18 @@ mod tests {
     }
 
     /// Issue #4247: while checks wait, a machine says what holds them: what its agent admits
-    /// checks by, and its check slots only when all are known to be in use.
+    /// checks by, on the volumes they run on too, and its check slots only when all are known to
+    /// be in use.
     #[tokio::test(start_paused = true)]
     async fn a_machine_says_what_holds_its_waiting_checks() {
-        use crate::resources::fake::Fake;
+        use crate::resources::fake::{Fake, GIB, tenths};
         let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
         let (fake, gauge) = Fake::gauge();
-        fake.set(|r| r.cpu = 95);
+        fake.set(|r| {
+            r.cpu = 95;
+            r.volumes = vec![(work.path().to_path_buf(), tenths(82), 50 * GIB)];
+        });
         for _ in 0..2 {
             tokio::time::advance(Duration::from_secs(30)).await;
             gauge.read(home.path(), None);
@@ -1084,6 +1142,15 @@ mod tests {
         assert!(holds(&unlooking).is_empty(), "it can't tell the slots");
         drop(check);
         assert_eq!(holds(&looking), [cpu], "a slot is free");
+
+        // The home's volume has room, but not the one another waiting check runs on.
+        let mut elsewhere = Box::pin(slots.acquire_with(Some(work.path()), false, |_| {}));
+        assert!(futures_util::poll!(&mut elsewhere).is_pending());
+        let disk = "waiting for disk space: 8.2 GiB free, the floor is 10 GiB";
+        assert_eq!(holds(&looking), [disk, cpu]);
+        assert!(holds(&unlooking).is_empty());
+        drop(elsewhere);
+        assert_eq!(holds(&looking), [cpu], "that check no longer waits");
     }
 
     #[test]
