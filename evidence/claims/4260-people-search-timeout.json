@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-PEOPLE-TIMEOUT-4260",
+      "area": "chat conversations",
+      "claim": "A search for people from Chat that times out while the Work IQ CLI reads the directory stops that CLI, so no read is left running when the next search starts. A CLI that is still starting is kept for the next search (#4260).",
+      "tests": [
+        "lib::workiq::people::a_search_that_times_out_stops_the_cli_reading_for_it_but_not_one_still_starting"
+      ]
+    }
+  ]
+}

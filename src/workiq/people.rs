@@ -102,8 +102,11 @@ pub(crate) async fn search(
     let Ok(pending) = audit.begin(&call, "fetch", &json!({ "query": "" })) else {
         return Ok(None);
     };
-    let result = tokio::time::timeout(WAIT, async {
+    let mut cli_reads = false;
+    let searched = tokio::time::timeout(WAIT, async {
         let client = Directory::client(kept, profile)?;
+        client.offered_tool("fetch").await?;
+        cli_reads = client.is_cli();
         let result = client.fetch(&[&directory_path(query)]).await?;
         ensure!(!result.is_error && !super::gateway::withheld_anywhere(&result));
         let response = result
@@ -119,7 +122,77 @@ pub(crate) async fn search(
             .context("Missing directory entries")?;
         Ok(Some(rows.iter().filter_map(person).take(LIMIT).collect()))
     })
-    .await?;
+    .await;
+    // The CLI goes on with a read nobody waits for, so stop it before another search starts.
+    // One still starting is kept: the next search may find it ready.
+    if searched.is_err() && cli_reads {
+        *kept = None;
+    }
+    let result = searched?;
     pending.finish_private(result.is_ok());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::profile::WorkIqConnection;
+    use crate::workiq::stdio::{NoToken, StdioTransport};
+
+    const SLOW_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/workiq_slow_mcp.py"
+    );
+
+    /// A profile signed in through the CLI, and its kept connection to Python run with
+    /// `args` in place of the CLI.
+    fn signed_in(root: &Path, args: &[&str]) -> (Profile, Option<Directory>) {
+        let account = WorkIqAccount {
+            connection: WorkIqConnection::Cli {
+                account: None,
+                program: None,
+            },
+            upn: "alice@contoso.com".into(),
+            display_name: "Alice Smith".into(),
+            tenant_id: "tenant".into(),
+            added: 0,
+        };
+        let mut profile = Profile::open_in(root, "alice").unwrap();
+        profile.config.workiq = Some(account.clone());
+        profile.save().unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let transport = StdioTransport::with_command(python, args, None);
+        let client = Client::with_transport(Arc::new(transport), Arc::new(NoToken));
+        (profile, Some(Directory { account, client }))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_that_times_out_stops_the_cli_reading_for_it_but_not_one_still_starting() {
+        let (slow, starting) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let plan = json!({ directory_path("Ana"): { "delay_ms": 11_000 } });
+        std::fs::write(slow.path().join("plan.json"), plan.to_string()).unwrap();
+        let (reader, mut reading) =
+            signed_in(slow.path(), &[SLOW_CLI, slow.path().to_str().unwrap()]);
+        let (starter, mut unready) =
+            signed_in(starting.path(), &["-c", "import time; time.sleep(60)"]);
+
+        let (read, started) = tokio::join!(
+            search(&mut reading, &reader, "Ana"),
+            search(&mut unready, &starter, "Ana"),
+        );
+        for late in [read.err(), started.err()] {
+            assert!(late.unwrap().is::<tokio::time::error::Elapsed>());
+        }
+        assert!(unready.is_some(), "a CLI still starting is kept");
+        assert!(reading.is_none(), "the next search starts another CLI");
+
+        // Past the time the CLI would have answered, had it gone on reading.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let record = std::fs::read_to_string(slow.path().join("calls.jsonl")).unwrap();
+        assert!(record.contains(r#""event": "received""#), "{record}");
+        assert!(!record.contains(r#""event": "answered""#), "{record}");
+    }
 }

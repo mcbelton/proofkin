@@ -190,7 +190,8 @@ suggests people in the owner's organization
   used up, `@` suggests peers and agents only; reload the page the next day to search again.
 - **One connection.** Searches share one Work IQ connection, with its access token in memory
   or its Work IQ CLI process. The agent drops it once it sees that you signed out, switched
-  accounts or can't search any more.
+  accounts or can't search any more. It also stops a CLI that is still reading the directory
+  when a search times out (after eight seconds); the next search starts it again.
 - **Not for a question to a peer.** Selecting or `@`-mentioning a peer stops suggestions
   from the directory and holds a question with picked addresses until you remove them or ask
   your own agent. A question with picked addresses skips shared-notes lookup too.
