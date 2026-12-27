@@ -64,7 +64,8 @@ const planSummary = (() => {
     const wait = String(w.wait ?? "");
     const open = w.open === true ? "open" : w.open === false ? "closed" : null;
     const by = w.by ? byText(wait, w.by) : null;
-    const ended = hasOwn(WAIT_STATES, w.state) ? WAIT_STATES[w.state] : null;
+    // One that ended before the plan it was for did (#4172) has a `why`: that plan isn't done.
+    const ended = w.state === "met" && w.why ? "wait over" : hasOwn(WAIT_STATES, w.state) ? WAIT_STATES[w.state] : null;
     return {
       wait, state: w.state ?? "waiting", open, by, ended,
       text: [wait, open, by, ended].filter(Boolean).join(" · "),

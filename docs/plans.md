@@ -594,7 +594,9 @@ fix @alice:app verify=test Build the settings form on the new page
   every minute.
 - `wait: plan N` holds it until plan N (its task number) has finished with every step
   done and its pull requests merged. If plan N is resumed, the plan waits for the run
-  that resumes it.
+  that resumes it. The line always waits for the whole plan, an owner's sign-off included,
+  also when a drafted plan has it for an overlap. A wait the check at a plan's start adds for
+  an overlap can end sooner (see below).
 - A waiting plan starts no step; its card says what it waits for, for example
   *Waiting for #1037 (Settings page) to merge* or *Waiting for plan 187 (Parser) to
   finish and merge its pull requests*, and the feed says when it starts.
@@ -617,6 +619,26 @@ fix @alice:app verify=test Build the settings form on the new page
   other waits still hold it; once none does, it reaches its start, and the check there doesn't
   make it wait for the same again, unless they share another file by then. **Start without
   waiting** still drops every wait.
+- A wait for a plan that the check at a plan's start added (`wait: overlapping` in the
+  conventions) ends before that plan does, once all its pull requests have merged and none of
+  its remaining steps can change files, so a plan waiting for its owner to try a release doesn't
+  hold the plans that overlap it
+  ([#4172](https://github.com/mcbelton/proofkin/issues/4172)). `@workiq` questions,
+  `access=read` steps and online, pause and offline steps change no files. Any other step can
+  change any file, whatever files its text names, so it holds the wait until it is done. A
+  sign-off can change files if asking for changes at it would run such a step again: the model
+  steps it directly follows, those whose work they apply, and the steps between them and it. So
+  `live after ship approve @me`, after the pull request step alone, changes no files, nor does a
+  sign-off with `changes=0`; but `ok after fix approve @me` holds the wait until it is answered,
+  as does `live after fix,ship approve @me`, and until then a plan that starts and changes a
+  file the text of `fix` names waits for it too, whatever its commit changed. The waiting plan's
+  card, also once it has ended, and the feed say why, for example *No longer waits for plan
+  175: plan 175's pull request #4166 merged; its remaining step `live` changes no files*. While
+  other waits still hold the plan, the feed says so as each of these ends (*Plan 3497 no longer
+  waits for plan 175: …*). If that plan
+  fails or is stopped, the wait goes on as above. A `wait: plan N` line and **Run after it** wait
+  for the whole plan, sign-offs included. A wait kept by a release from before this ends the same
+  way after an upgrade, if the check added it.
 - **Start without waiting**, **Start now** (which uses it), **Not a real overlap** and **Run
   after it** (`POST /api/plans/{id}/waits`) on a running plan are each audited as `plan_wait`,
   like a plan's priority: who did it (a local tab or the owner's GitHub sign-in is **you**,
@@ -636,7 +658,8 @@ fix @alice:app verify=test Build the settings form on the new page
   three minutes, for the run's issues on GitHub to catch up): a plan started then waits
   for it as for a running plan, until that record says how plan N finished.
 - Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`, those
-  cleared as not a real overlap in `paused.not_overlaps`, and all manual releases in
+  cleared as not a real overlap in `paused.not_overlaps`, those for an overlap that ended
+  before the other plan did, with why, in `paused.settled`, and all manual releases in
   `paused.released_waits`). A change made by hand is also kept in `paused.unaudited_waits`
   until it is in the audit log: if the agent stops in between, its next start writes the entry.
   After a restart the plan still waits for its remaining waits.
@@ -729,7 +752,8 @@ shares under it, those that both sides change for sure first
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
-without the shared docs, `blocked` when it waits for its owner, and `guesses`: for a wait for
+without the shared docs, `blocked` when it waits for its owner, `overlap` when the conventions'
+`wait: overlapping` added it, and `guesses`: for a wait for
 an overlap, each `step` whose `sentence` says it changes some of its `files`, with the `plan`
 it is of when it is the plan waited for; a wait cleared as not a real overlap is gone from
 them) and `overlaps` (each with its `files`, the `plan`
@@ -1386,10 +1410,15 @@ do under them, and the pull requests held one by one.
   neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
   thread asks for changes, the boss has one of your own peers
   [repair it](skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816), as the
-  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When no
-  worker can, the row names the condition each connected peer misses (#2854), and **Address
+  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When none
+  of your own workers can, the row says so, names **Address now…** first (one round on a worker
+  you pick, after you confirm, granting nothing lasting) and marking a peer yours second (repairs
+  then start by themselves, and the peer also gets Microsoft 365 as you, knowledge topics and
+  MCP servers), and names what your own peers miss (#3995); with **Automatic**, the **Needs
+  you** strip lists the pull request while it waits for this choice. **Address
   now** runs one round with a worker you pick
-  ([details](skills.md#the-repair-mode-and-address-now)). Under its
+  ([details](skills.md#the-repair-mode-and-address-now)). After **Approve merge…**, the row says
+  only that it is approved, at the head you approved. Under its
   row, the card shows the worker, the round, what the worker last said, the head the boss
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
@@ -1397,9 +1426,8 @@ do under them, and the pull requests held one by one.
   it says the repaired head still waits for your approval. A round survives the boss's restart
   (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
   once the boss rejoins it, that it rejoined after the boss restarted. When no peer can repair
-  it, the boss
-  says why for each connected peer that shares a folder linked to the repository, such as one
-  that isn't yours, with how to make it yours (#2854). Each repository's repair setting
+  it, not even with a round you confirm, the boss says why for each connected peer that shares a
+  folder linked to the repository, such as one that isn't yours and is paused (#2854). Each repository's repair setting
   (#2889), next to its merge setting, says whether the boss starts repairs by itself:
   `automatic` (the default), `ask` (the row says what needs a repair, and **Address now** runs
   one round) or `off` (the row says only why it waits); set it with the repository's **Lessons**
@@ -2115,7 +2143,9 @@ branch and resolves the conflict. Nor does a plan that hasn't started make anoth
 unless both reach their start at once: when it is about to start, the same check makes it
 wait for the overlapping plans that started before it, and for those that reach their start
 with it and come ahead of it ([plan priority](#plan-priority)), so whichever starts first
-goes first. The plan check shows both kinds of overlap as notes, with no fix to wait for
+goes first. A plan whose pull requests have merged and whose remaining steps, such as a
+sign-off, can't change files makes no plan wait. The plan check shows both kinds of
+overlap, only in shared docs and with a plan that hasn't started, as notes, with no fix to wait for
 them; those only in shared docs fold into one info note at its end, which names each of
 their plans and shared docs once, collapsed in the web UI until you open it. The warning
 about an overlap that makes a plan wait counts the files it shares and how many are shared
@@ -2625,7 +2655,8 @@ change in place, and its cards stay where they are under the pointer and the foc
   on the issue (the issue of one of its steps, or of its run), or from the plan the wait
   names, or the run that resumes that plan. A plan that waits for two issues gets two
   arrows. A met wait keeps its arrow, dotted ("· done"); a wait dropped when the plan started
-  without waiting has none ("· not waited for").
+  without waiting has none ("· not waited for"), nor has one for an overlap that ended before
+  the other plan did ("· wait over"), also once that plan ends.
 - **Flagged waits**: a wait no plan will meet is a card of its own, flagged with a flag and a
   border in the warning color, with a dashed arrow to each plan it holds. It is an open issue
   no running, waiting or paused plan works on (its plan failed, was cancelled, or ended while

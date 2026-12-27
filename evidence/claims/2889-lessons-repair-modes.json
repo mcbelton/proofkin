@@ -36,7 +36,7 @@
     {
       "id": "LESSONS-REPAIR-MODE-AUTOMATIC-NO-WORKER-2889",
       "area": "repo-lessons",
-      "claim": "In automatic mode, the default, with no worker that may repair a lessons pull request, its row names each connected peer with the first condition it misses, and Address now without a pick is refused with the same words.",
+      "claim": "In automatic mode, the default, with none of the owner's own workers able to repair a lessons pull request while another peer can once confirmed, its row says what each of the owner's own misses, and Address now without a pick is refused with the same words.",
       "tests": [
         "lib::repo_lessons::repair::in_automatic_mode_without_an_eligible_worker_the_row_names_what_each_peer_misses"
       ]

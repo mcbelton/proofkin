@@ -175,6 +175,17 @@ assert.equal(chip.attrs.title, reason);
 assert.ok(chip.attrs["aria-label"].includes(reason));
 openPlans.delete(pinned.plan);
 
+// Why a plan's wait for an overlap ended early (#4172) stays on its card once the plan has
+// ended, without a wait's buttons.
+const over = "No longer waits for plan 7: plan 7's pull request #5 merged; its remaining step `live` changes no files";
+const finished = planNode(3, [step(null, { status: "done", plan_run: { waits: [
+  { wait: "plan 3", state: "met", text: "plan 3 is done" },
+  { wait: "plan 7", state: "met", text: over, why: over.slice("No longer waits for plan 7: ".length) },
+] } })]);
+const overLine = byClass(finished, "plan-waits");
+assert.equal(overLine?.textContent, `Wait over${over}.`);
+assert.equal(find(finished, (n) => n.tag === "button" && n.textContent === "Start without waiting"), undefined);
+
 // A wait for a person is the owner's: Needs you. A sign-off its peer waits for is that peer's
 // owner's, and one the asked reviewer gives, theirs: Waiting, with whom it waits for.
 waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" }),

@@ -730,6 +730,9 @@ pub(super) struct WaitLine {
     pub(super) state: WaitState,
     /// What its card says of it.
     pub(super) text: String,
+    /// For a wait for an overlap that ended before the plan it was for did: why (#4172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) why: Option<String>,
     /// For an issue (or pull request): whether GitHub said it's open; none until asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) open: Option<bool>,
@@ -769,7 +772,8 @@ pub(super) struct PlanSeen {
 }
 
 /// A plan's wait lines: the waits it was started with (`asked`), then those `paused` adds,
-/// each waiting or waiting for its owner as `paused` says, met, cleared as not a real overlap
+/// each waiting or waiting for its owner as `paused` says, met (or, for an overlap, ended before
+/// the plan waited for did, with why, #4172), cleared as not a real overlap
 /// (#2346), or else dropped. `open` says whether an issue is open as GitHub last said, and `by`
 /// the plan that works on what a wait the plan still waits for waits for.
 pub(super) fn wait_lines(
@@ -797,10 +801,20 @@ pub(super) fn wait_lines(
                 .waits
                 .iter()
                 .find(|on| on.wait == *wait && !paused.cleared(wait));
+            let why = match on {
+                Some(_) => None,
+                None => paused.settled_by(wait),
+            };
             let (state, text) = match on {
                 Some(on) if on.blocked => (WaitState::Blocked, on.text.clone()),
                 Some(on) => (WaitState::Waiting, on.text.clone()),
-                None if paused.met.contains(wait) => (WaitState::Met, format!("{wait} is done")),
+                None if paused.met.contains(wait) => (
+                    WaitState::Met,
+                    match why {
+                        Some(why) => format!("No longer waits for {wait}: {why}"),
+                        None => format!("{wait} is done"),
+                    },
+                ),
                 None if paused.cleared(wait) => (
                     WaitState::Dropped,
                     format!("No longer waits for {wait}: not a real overlap"),
@@ -819,6 +833,7 @@ pub(super) fn wait_lines(
                 wait: wait.clone(),
                 state,
                 text,
+                why: why.map(str::to_owned),
                 open: is_open,
                 by: on.and_then(|_| by(wait)),
                 work: None,
@@ -1043,6 +1058,24 @@ pub(super) fn show_waits(shared: &Shared, plan: u64, lines: &[WaitLine]) {
             shared.update_task(id, |t| t.plan_run.waits = lines.to_vec());
         }
     }
+}
+
+/// Shows plan `plan`'s wait lines as it ends, as `paused` says: whether each issue is open, and
+/// the plan that works on it, as last shown.
+pub(super) fn show_last_waits(shared: &Shared, plan: u64, asked: &[Wait], paused: &Paused) {
+    let shown: Vec<WaitLine> = {
+        let tasks = shared.tasks.lock().unwrap();
+        let task = tasks.iter().find(|t| t.plan == Some(plan));
+        task.map(|t| t.plan_run.waits.clone()).unwrap_or_default()
+    };
+    let last = |wait: &Wait| shown.iter().find(|line| line.wait == *wait);
+    let lines = wait_lines(
+        asked,
+        paused,
+        |wait| last(wait)?.open,
+        |wait| last(wait)?.by.clone(),
+    );
+    show_waits(shared, plan, &lines);
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@
 // repository, which opens them: the switch that turns them on or off, who merges its lessons
 // pull requests (#2462), whether the boss repairs them by itself (#2889), and the lessons waiting,
 // in the open lessons pull request and rejected, each with its evidence, as GET and PUT
-// /api/repos/{name}/lessons answer. The card and the dialog load from ui/index.html on the small
+// /api/repos/{name}/lessons answer. The Merging card's row of an open lessons pull request and
+// its worker picker (ui/app/35-plan-settings.js) name the light action first, and an approved
+// one says only that (#3995). The cards and the dialogs load from ui/index.html on the small
 // fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
 // that records each request and answers as the agent would.
 "use strict";
@@ -33,7 +35,9 @@ async function api(p, options = {}) {
 }
 
 const toasts = [];
-const sandbox = Object.assign(loadApp({}, statement("let github =")), {
+const lessonsState = ["let lessonsPulls;", "let lessonsPullsLoad", "let lessonsPullsError", "const lessonsActing",
+  "const lessonsCheckErrors", "let lessonsRepairLimits", "const lessonsRepair ="].map(statement);
+const sandbox = Object.assign(loadApp({}, statement("let github ="), ...lessonsState), {
   document, Node, HTMLElement: Element, console, api,
   CSS: { escape: (s) => s },
   toast: (text, kind) => toasts.push({ text, kind }),
@@ -110,6 +114,117 @@ const all = [...waiting, ...proposed, ...rejected];
 const listing = (more = {}) => ({
   name: "app", repository: "acme/app", on: true, merge: "ask", repairs: "automatic", skills: true, pull_request: null, lessons: [], ...more,
 });
+
+/** #3995: what an open lessons pull request's row and worker picker say while its repair waits
+ * for its owner, and the row right after they approve its merge. */
+async function repairChoiceCases() {
+  mount(index, "section", 'class="card setting" aria-labelledby="setting-merge-h" data-setting="merge"');
+  mount(index, "dialog", 'id="lessons-repair-dialog"');
+  const pulls = $("#lessons-pulls");
+  const row = () => pulls.querySelector('[data-lessons-row="app"]');
+  const wait = () => words(row().querySelector(".lessons-wait"));
+  const address = () => row().querySelector("[data-repair-lessons]");
+  const picker = $("#lessons-repair-dialog");
+  const why = () => words($("#lessons-repair-why"));
+  const peer = (name, more) => ({ name, id: name, folder: "app", eligible: false, confirm: false, misses: [], said: "isn't yours", ...more });
+  const old = "0d".repeat(20);
+  const head = "4e".repeat(20);
+  const repair = { state: "waiting", worker: "bo", round: 1, tries: 0, at_unix: 100, head: old, retry_unix: 0 };
+  const open = { ...pull, asking: false, repair_needed: true, waits_for_worker: true, repair };
+  let current;
+  const show = async (more, workers) => {
+    current = { name: "app", repository: "acme/app", merge: "ask", repairs: "automatic", workers, pull_request: { ...open, ...more } };
+    answer = () => ({ body: { pulls: [current], repair: { rounds: 5, tries: 3 } } });
+    await sandbox.loadLessonsPulls();
+    requests.length = 0;
+  };
+  /** That `said` names Address now… first and the trust change second, and not that none can. */
+  const lightFirst = (said) => {
+    const light = said.indexOf("Address now… runs one round on a worker you pick, such as bo");
+    const trust = said.indexOf("mark a peer yours");
+    assert.ok(light > 0 && trust > light, said);
+    assert.match(said, /after you confirm/);
+    assert.match(said, /also grants it Microsoft 365 as you/);
+    assert.doesNotMatch(said, /no worker can repair it/);
+  };
+  const confirmable = [peer("cy", { said: "is offline" }), peer("bo", { confirm: true })];
+
+  // The boss's words, then the same from words it saved before `bo` could be confirmed.
+  const grants = "that also grants it Microsoft 365 as you, knowledge topics and MCP servers";
+  for (const waiting of [
+    `3 review threads open: none of your own workers can repair it by itself. Address now… runs one round on a worker you pick, such as bo, after you confirm; or mark a peer yours so repairs start by themselves (${grants})`,
+    "3 review threads open; no worker can repair it: bo isn't yours",
+  ]) {
+    await show({ waiting }, confirmable);
+    lightFirst(wait());
+    assert.match(wait(), /^3 review threads open/);
+    assert.doesNotMatch(words(row()), /next round/, "no round starts by itself while it waits for its owner");
+    await fire(address(), "click");
+    lightFirst(why());
+    assert.equal(why(), `It waits: ${wait()}`);
+    picker.close();
+  }
+
+  // The boss's warning of the skill's size stays after the words that replace its older ones.
+  const size = ". Warning: the development skill exceeds 90% of its 65536 byte limit (60000 bytes now, counting CRLF as LF)";
+  await show({ waiting: `checks failed; no worker can repair it: bo isn't yours${size}` }, confirmable);
+  lightFirst(wait());
+  assert.ok(wait().includes(`${grants})${size}`), wait());
+
+  // With repairs set to ask or off, no repair starts by itself, so none is promised, whatever the
+  // boss's saved words said under the setting it last looked with.
+  const choice = (then) => `checks failed: none of your own workers can repair it by itself. Address now… runs one round on a worker you pick, such as bo, after you confirm; or mark a peer yours so ${then} (${grants})`;
+  const itself = "repairs start by themselves";
+  const asked = "Address now… needs no confirmation";
+  for (const [repairs, then] of [["ask", asked], ["off", asked], ["automatic", itself]]) {
+    for (const waiting of [choice(itself), choice(asked), "checks failed; no worker can repair it: bo isn't yours"]) {
+      await show({ waiting }, confirmable);
+      current.repairs = repairs;
+      await sandbox.loadLessonsPulls();
+      requests.length = 0;
+      lightFirst(wait());
+      assert.ok(wait().includes(`mark a peer yours so ${then} (${grants})`), `${repairs}: ${wait()}`);
+      assert.ok(!wait().includes(then === itself ? asked : itself), `${repairs}: ${wait()}`);
+    }
+  }
+
+  // With a worker of its owner's able to, the old words give way too, with no trust change.
+  await show({ waiting: "checks failed; no worker can repair it: bo is offline", waits_for_worker: false }, [peer("bo", { eligible: true })]);
+  assert.equal(wait(), "checks failed. Address now… runs one round on a worker you pick, such as bo");
+
+  // None can run even a round its owner confirms: the row and the picker say so, and why.
+  const none = "checks failed; no worker can repair it: cy is offline";
+  await show({ waiting: none, waits_for_worker: false }, [confirmable[0]]);
+  assert.equal(wait(), none);
+  await fire(address(), "click");
+  assert.equal(why(), `It waits: ${none}`);
+  picker.close();
+
+  // Approve merge…: the row then says only that it is approved, at the commit approved.
+  const done = { waits_for_worker: false, repair_needed: false, repair: { ...repair, state: "ended" } };
+  await show({ ...done, asking: true, asked: head, waiting: "ready: waiting for your approval" }, []);
+  assert.match(words(row()), new RegExp(`waits for your approval at commit ${head.slice(0, 12)}`));
+  sandbox.confirmDialog = async () => true;
+  answer = (request) => {
+    if (request.startsWith("POST")) {
+      const { asked, ...rest } = current.pull_request;
+      current.pull_request = { ...rest, asking: false, approved: asked, waiting: "approved: the boss checks it again before merging" };
+      return { body: {} };
+    }
+    return { body: { pulls: [current], repair: { rounds: 5, tries: 3 } } };
+  };
+  await fire(row().querySelector("[data-approve-lessons]"), "click");
+  assert.deepEqual(requests.splice(0), [`POST /api/repos/app/lessons/approve {"head":"${head}"}`, "GET /api/lessons/pulls"]);
+  toasts.length = 0;
+  assert.deepEqual([...row().querySelectorAll("p")].map(words),
+    ["#40 · acme/app", `Approved at commit ${head.slice(0, 12)}: the boss checks it again before merging`],
+    "no other approval, and no head from before it");
+
+  // Once the head moved, the approval no longer covers it, and the row asks again.
+  await show({ ...done, asking: true, asked: old, waiting: "ready: waiting for your approval" }, []);
+  assert.doesNotMatch(words(row()), /Approved at/);
+  assert.match(words(row()), /Approve merge…/);
+}
 
 (async () => {
   // The switch is named by its setting, and reads out its state, why and what each choice does.
@@ -393,10 +508,10 @@ const listing = (more = {}) => ({
   // While its open pull request needs a repair (#2854), the dialog names each connected peer
   // that shares a folder linked to it, with whether it may or the first condition it misses, in
   // the agent's words; peers sharing no linked folder are left out. With none, it says so.
-  const needing = { ...pull, repair_needed: true, waiting: "an open review thread needs to be resolved" };
+  const needing = { ...pull, repair_needed: true, waiting: "1 review thread open; no worker can repair it: old runs a release older than 0.56.22" };
   const workers = [
-    { name: "laptop", misses: null, said: "may repair it, sharing app" },
-    { name: "belton-devbox", misses: "not_yours", said: "shares app but isn't yours: mark it yours in Settings › Peers and allowlist" },
+    { name: "laptop", eligible: true, misses: null, said: "may repair it, sharing app" },
+    { name: "belton-devbox", confirm: true, misses: "not_yours", said: "shares app but isn't yours: mark it yours in Settings › Peers and allowlist" },
     { name: "old", misses: "older", said: "runs a release older than 0.56.22" },
     { name: "desktop", misses: "no_folder", said: "shares no folder linked to it" },
   ];
@@ -406,11 +521,25 @@ const listing = (more = {}) => ({
   const peersOf = () => groups()[0].querySelector("[data-repo-lessons-workers]");
   assert.deepEqual(peersOf().querySelectorAll("li").map(words), [
     "laptop may repair it, sharing app",
-    "belton-devbox shares app but isn't yours: mark it yours in Settings › Peers and allowlist",
+    "belton-devbox shares app but isn't yours: Address now… runs one round on it, after you confirm; or mark it yours in Settings › Peers and allowlist",
     "old runs a release older than 0.56.22",
   ]);
   assert.equal(peersOf().querySelector("ul").getAttribute("aria-labelledby"), "repo-lessons-workers-h");
+  // Why it waits agrees with the row (#3995): it can't say that no worker can, as laptop may.
+  const said = $("#repo-lessons-list").textContent;
+  assert.match(said, /Its merge: 1 review thread open\. Address now… runs one round on a worker you pick, such as laptop\./);
+  assert.doesNotMatch(said, /no worker can repair it/);
   dialog.close();
+  // While a round runs, and after the boss's last one, Address now… can't run: the list says
+  // only how to make that peer its owner's (#3995).
+  vm.runInContext("lessonsRepairLimits = { rounds: 5, tries: 3 }", sandbox);
+  for (const repair of [{ state: "running", round: 1 }, { state: "waiting", round: 5 }]) {
+    answer = () => ({ body: listing({ pull_request: { ...needing, repair }, lessons: proposed, workers }) });
+    await fire(button(), "click");
+    assert.equal(words(peersOf().querySelectorAll("li")[1]),
+      "belton-devbox shares app but isn't yours: mark it yours in Settings › Peers and allowlist");
+    dialog.close();
+  }
   answer = () => ({ body: listing({ pull_request: needing, lessons: proposed, workers: [workers[3]] }) });
   await fire(button(), "click");
   requests.length = 0;
@@ -483,6 +612,8 @@ const listing = (more = {}) => ({
   refused({ status: 403, body: { error: "the web UI's session ended" } });
   await switched;
   assert.deepEqual(toasts.splice(0), [{ text: "the web UI's session ended", kind: "error" }]);
+
+  await repairChoiceCases();
 
   console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, and the merge setting sets who merges their pull requests, and the repair setting whether the boss repairs them by itself, each saying so meanwhile and showing a refusal in the server's words");
 })().catch((err) => {
