@@ -99,8 +99,9 @@ function scheduleRefresh() {
     again: false, skipped: false, reconcile: false,
     // The read left undrawn for its follow-up, { res, changed }, in case that fails.
     fallback: null,
-    // For each request in flight and the fallback, oldest first: what changed on screen since
-    // it started, and "row name" for each schedule in the reply to a request started after it.
+    // For each request in flight and the fallback, oldest first: what changed on screen or an
+    // action set since it started, and "row name" for each schedule in the reply to a request
+    // started after it.
     waiting: new Set(),
   };
 }
@@ -190,10 +191,11 @@ function mergeScheduleZones(shown, reply) {
   return { ...zone, offsets };
 }
 
-/** Draws a reply whole if nothing changed on screen since its request started, else merged. */
+/** Draws a reply whole if nothing changed on screen since its request started, or no list has
+ * shown yet, else merged. */
 function drawSchedules(res, changed) {
   let { schedules, time_zone: zone = state.scheduleZone } = res;
-  if (changed.size) {
+  if (changed.size && state.schedules) {
     zone = mergeScheduleZones(state.schedules, res);
     schedules = mergeSchedules(state.schedules, schedules, changed);
   }
@@ -207,6 +209,19 @@ function noteScheduleRows(schedules, changed) {
   for (const request of scheduleRefresh().waiting) {
     if (request === changed) return;
     for (const s of schedules) request.add(`row ${s.name}`);
+  }
+}
+
+/** Keeps the parts an action set from the other requests in flight and the fallback, even if its
+ * reply changes nothing on screen. Not a part that changed since it started: the screen keeps that. */
+function noteScheduleAction(path, init, changed) {
+  if (!init?.body) return;
+  const body = JSON.parse(init.body);
+  const name = body.name ?? decodeURIComponent(path.split("/").pop());
+  for (const [part] of scheduleParts()) {
+    const set = `${part} ${name}`;
+    if (!(part in body) || changed.has(set)) continue;
+    for (const request of scheduleRefresh().waiting) if (request !== changed) request.add(set);
   }
 }
 
@@ -241,6 +256,7 @@ async function scheduleRequest(path, init) {
     } else if (skip) {
       refresh.fallback = { res, changed };
     } else {
+      noteScheduleAction(path, init, changed);
       drawSchedules(res, changed);
       // Only a request sent after the fallback arrived is sure to have newer data.
       if (fallback && fallback === refresh.fallback) dropScheduleFallback();

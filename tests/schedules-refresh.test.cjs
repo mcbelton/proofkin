@@ -490,6 +490,52 @@ test("a skipped read drawn for its failed follow-up keeps what action replies sh
   assert.equal(card(), null, "the fresh read confirms the deletion");
 });
 
+test("a save confirming what is on screen keeps it over an overlapping skipped read", async () => {
+  const at = (hour) => ({ when: `daily ${hour}:00`, when_parts: { days: [], time: `${hour}:00` } });
+  const reply = hold();
+  const save = hold(`PUT ${path}/daily`);
+  events();
+  await settle();
+  await startSave();
+  events();
+  await reply(list({ ...at("11"), plan: "note @worker Read SECURITY.md", last_status: "passed", last_run_id: "run-42" }));
+  await save(list(at("09")));
+  await reply({ status: 503, body: { error: "Follow-up failed" } });
+  assert.equal(state().schedules[0].when, "daily 09:00", "the older read cannot undo the save");
+  assert.equal(state().schedules[0].plan, "note @worker Read SECURITY.md", "the save did not set the plan");
+  checkFinished();
+  await reply(active);
+});
+
+test("a schedule created before the first list shows when that list's read is skipped", async () => {
+  delete state().schedules;
+  delete state().scheduleZone;
+  const create = hold(`POST ${path}`);
+  const reply = hold();
+  answer("POST /api/schedule-check", {});
+  $("#composer-input").value = "note @worker Read README.md";
+  context.openScheduleDialog();
+  $("#schedule-name").value = "daily";
+  $("#when-repeat").value = "daily";
+  $("#when-time").value = "09:00";
+  $("#schedule-form").dispatchEvent(new Event("submit"));
+  await settle();
+  events();
+  await settle();
+  events();
+  await reply(list({ name: "other" }));
+  assert.equal(state().schedules, undefined, "the first list is left to the follow-up");
+  await create(list({}));
+  assert.equal($("#schedule-error").textContent, "");
+  assert.ok(!$("#schedule-dialog").open);
+  assert.ok(card());
+  assert.equal(state().scheduleZone.name, "Europe/Paris");
+  $("#composer-input").value = "";
+  await reply(active);
+  // The create overlapped the follow-up too, so the list is read once more.
+  await reply(active);
+});
+
 test("a late Pause reply shows with the same schedule's newer verdict", async () => {
   answer(get, running);
   events();
