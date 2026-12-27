@@ -112,6 +112,16 @@ pub(crate) fn check_run_conclusion(check: &Value) -> Option<String> {
     .then(|| conclusion.to_ascii_uppercase())
 }
 
+/// A check's `name` as a [`FailedCheck`] keeps it: redacted, on one line and without backticks.
+pub(crate) fn shown_name(name: &str) -> String {
+    crate::redact::redact(name)
+        .0
+        .replace(char::is_control, " ")
+        .replace('`', "'")
+        .trim()
+        .to_owned()
+}
+
 /// One failed check to fix, with a job ID only for a trusted Actions check, and a build ID
 /// only for an Azure Pipelines build validation.
 #[derive(Debug, Clone)]
@@ -255,14 +265,8 @@ pub(super) async fn failed_checks(
             continue;
         };
         let name = name.context("GitHub didn't name a failed check")?;
-        let name = crate::redact::redact(name)
-            .0
-            .replace(char::is_control, " ")
-            .replace('`', "'")
-            .trim()
-            .to_owned();
         let failed = FailedCheck {
-            name,
+            name: shown_name(name),
             job,
             build: None,
             millis: run_millis(&check),

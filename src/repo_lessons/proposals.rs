@@ -2108,6 +2108,7 @@ mod tests {
         let fact = Observed::ci_fix("test", LOG, &g.fix, &fixed);
         told(&trace, "ship", Some(number), fact);
         github.set(number, "MERGED", &g.merged);
+        github.ran(&g.fix, "test", 1, "success");
         let cites = json!([{ "pull_request": number, "round": "ci-1", "commit": &g.fix[..7] }]);
         let proposed: Vec<Value> = texts
             .iter()
@@ -3917,6 +3918,7 @@ mod tests {
         // On again, the same pull request is gathered.
         Store::update(&g.profile.dir, &g.repo, |store| store.lessons.clear()).unwrap();
         assert!(set_on(&g.profile, &g.repo, true, &owner(), "the command line").unwrap());
+        github.ran(&g.fix, "test", 1, "success");
         let model = Scripted::new(&[answer(json!([]))]);
         after_run(
             Some(&model),
@@ -3958,6 +3960,7 @@ mod tests {
             Observed::review(vec![thread], &review, &[]),
         );
         github.set(12, "MERGED", &g.merged);
+        github.ran(&g.fix, "build", 1, "success");
         let cites = |round: &str, commit: &str| json!([{ "pull_request": 12, "round": round, "commit": &commit[..7] }]);
         let model = Scripted::new(&[answer(json!([
             { "text": format!("Never paste a token such as {token} in the code: CI scans pushes."),
