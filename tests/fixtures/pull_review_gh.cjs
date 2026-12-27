@@ -170,13 +170,15 @@ if (args[0] === "-C") {
     fs.writeSync(2, state.pushFails + String.fromCharCode(10));
     process.exit(128);
   }
-  if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+  if ((state.pushRefusal || state.countPushes) && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
     const attempts = path.join(__dirname, "pushes");
-    const first = appendShared(attempts, String(process.hrtime.bigint()), "") === "";
-    if (first || state.alwaysRefusePush) {
-      if (state.moveHeadOnRefusal) {
-        execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
-      }
+    const earlier = appendShared(attempts, String(process.hrtime.bigint()), "");
+    if (state.pushRefusal && (earlier === "" || state.alwaysRefusePush)) {
+      // A list names the head for each refused push in turn.
+      const to = Array.isArray(state.moveHeadOnRefusal)
+        ? state.moveHeadOnRefusal[earlier.split(String.fromCharCode(10)).length - 1]
+        : state.moveHeadOnRefusal;
+      if (to) execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, to]);
       const kind = state.pushRefusal === "failed" ? "remote rejected" : "rejected";
       fs.writeSync(2, ` ! [${kind}] ${state.branch} -> ${state.branch} (${state.pushRefusal})`);
       process.exit(1);

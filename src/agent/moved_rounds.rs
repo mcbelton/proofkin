@@ -12,6 +12,7 @@ use iroh::EndpointId;
 use super::{Inner, PullAsks};
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
+use crate::pulls::maintenance::CommentUpdates;
 use crate::pulls::{MovedRound, Opened};
 use crate::worktree::{Handover, Worktree};
 
@@ -22,6 +23,8 @@ pub(super) struct RoundHere {
     head: String,
     check: Option<String>,
     threads: Vec<String>,
+    /// How often its model went on after its comments changed (#4181).
+    continued: usize,
     left: Arc<Handover>,
     answer: Option<Answer>,
     /// Why its try stopped, when it hands on its work for the round's next try here (#1677,
@@ -52,14 +55,22 @@ pub(super) struct Handed {
 
 impl PullAsks {
     /// Starts this step's review or CI-fix round on `head`: the CI fix of `check`, or a review
-    /// round of the threads whose latest comments are `threads`. Where its worktree hands on
-    /// what it changed, if its requester stops the step to move it before it ends.
-    fn begin_round(&self, head: &str, check: Option<&str>, threads: Vec<String>) -> Arc<Handover> {
+    /// round of the threads whose latest comments are `threads`, whose model went on
+    /// `continued` times after they changed. Where its worktree hands on what it changed, if
+    /// its requester stops the step to move it before it ends.
+    fn begin_round(
+        &self,
+        head: &str,
+        check: Option<&str>,
+        threads: Vec<String>,
+        continued: usize,
+    ) -> Arc<Handover> {
         let left = Arc::new(Handover::default());
         *self.round.lock().unwrap() = Some(RoundHere {
             head: head.to_owned(),
             check: check.map(str::to_owned),
             threads,
+            continued,
             left: Arc::clone(&left),
             answer: None,
             stopped: None,
@@ -78,11 +89,22 @@ impl PullAsks {
         }
     }
 
+    /// Whether the round's stopped try handed its edits on to the next ([`Self::keep_round`]).
+    pub(super) fn keeps_round(&self) -> bool {
+        let round = self.round.lock().unwrap();
+        round.as_ref().is_some_and(|round| round.stopped.is_some())
+    }
+
     /// What the round's last try here kept for its next try ([`Self::keep_round`]), once its
     /// worktree went: why it stopped, and the round, as a move hands one on. Taken once.
     fn take_kept(&self) -> Option<(String, MovedRound)> {
         let why = self.round.lock().unwrap().as_mut()?.stopped.take()?;
         Some((why, self.moved_round()?))
+    }
+
+    /// Forgets what the round's last try here kept: its next try starts without it.
+    pub(super) fn drop_kept(&self) {
+        self.take_kept();
     }
 
     /// The round's model answered and its checks run on that (`Some`), or its model works on
@@ -125,6 +147,7 @@ impl PullAsks {
             answer: answer.as_ref().map(|answer| answer.output.clone()),
             model: answer.as_ref().and_then(|answer| answer.model.clone()),
             provider: answer.and_then(|answer| answer.provider),
+            continued: round.continued,
         })
     }
 
@@ -149,19 +172,21 @@ impl Inner {
         Some(Arc::clone(asks))
     }
 
-    /// Has `wt` hand on the CI fix of `check` on `head` whose checked work an earlier try kept,
-    /// now that its model revises it (#4047): only a try that began with the model's run has
-    /// its worktree do so ([`Self::carry_round`]).
-    pub(super) fn carry_checked_fix(
+    /// Record a continuation, the round's `continued`th, under the inputs it now answers,
+    /// without applying a handover over the edits already in the worktree.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn carry_revised_round(
         &self,
         id: &EndpointId,
         task_id: u64,
         wt: &mut Worktree,
         head: &str,
-        check: &str,
+        check: Option<&str>,
+        threads: Vec<String>,
+        continued: usize,
     ) {
         if let Some(asks) = self.pull_asks(id, task_id) {
-            wt.hand_on(asks.begin_round(head, Some(check), Vec::new()));
+            wt.hand_on(asks.begin_round(head, check, threads, continued));
         }
     }
 
@@ -176,7 +201,8 @@ impl Inner {
     /// same way. None when nothing was handed on or kept for it, or it doesn't apply: the
     /// round starts over, and its card says why. The work may hold only the `.proofkin/` files
     /// this round may change now: those of its `pull_changes` and the owner's grants (`allow`,
-    /// see [`Inner::round_files`]), never one only the stopped round was granted.
+    /// see [`Inner::round_files`]), never one only the stopped round was granted. `updates`
+    /// takes over how often the round's model went on, whether its work applies or not.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn carry_round(
         &self,
@@ -189,19 +215,22 @@ impl Inner {
         check: Option<&str>,
         threads: Vec<String>,
         (pull_changes, allow): (&[String], &[String]),
+        updates: &mut CommentUpdates,
     ) -> Option<Handed> {
         let asks = self.pull_asks(id, task_id)?;
         // Taken before this round begins, as that replaces the last try's round.
         let kept = asks.take_kept();
-        wt.hand_on(asks.begin_round(head, check, threads.clone()));
-        let (from, moved, stopped) = match asks.take_handed(head, check) {
-            Some((from, moved)) => (from, moved, None),
-            None => {
-                let (why, moved) = kept
-                    .filter(|(_, moved)| moved.head == head && moved.check.as_deref() == check)?;
-                (self.name.clone(), moved, Some(why))
-            }
+        let handed = match asks.take_handed(head, check) {
+            Some((from, moved)) => Some((from, moved, None)),
+            None => kept
+                .filter(|(_, moved)| moved.head == head && moved.check.as_deref() == check)
+                .map(|(why, moved)| (self.name.clone(), moved, Some(why))),
         };
+        if let Some((_, moved, _)) = &handed {
+            updates.restore(moved.continued);
+        }
+        wt.hand_on(asks.begin_round(head, check, threads.clone(), updates.continued()));
+        let (from, moved, stopped) = handed?;
         let whose = match &stopped {
             Some(_) => "its last try".to_owned(),
             None => format!("{from}'s round"),

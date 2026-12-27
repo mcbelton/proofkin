@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PR-REVIEW-LIVE-POLICY-4181",
+      "area": "plans",
+      "claim": "A review round reads the folder owner's --review-from setting again whenever it reads the threads: the new comments of a login removed while its model runs don't reach the model's continuation, and those of the requester still do.",
+      "tests": [
+        "pull_reviews::a_reviewer_removed_while_a_review_runs_does_not_reach_its_continuation"
+      ]
+    },
+    {
+      "id": "PR-REVIEW-MOVED-LIMIT-4181",
+      "area": "plans",
+      "claim": "A round whose step moves to another peer hands over how often its model went on for changed comments, so the peer that goes on with it has only the rest of the round's limit.",
+      "tests": [
+        "pull_reviews::a_moved_review_round_does_not_get_new_continuations"
+      ]
+    },
+    {
+      "id": "PR-REVIEW-CLOSED-EDITS-4181",
+      "area": "plans",
+      "claim": "A new thread that arrives while a timed-out review round waits keeps that wait. If the threads behind the round's unchecked edits all closed, its next try starts without those edits and never pushes them.",
+      "tests": [
+        "pull_reviews::a_new_thread_waits_out_a_timed_out_reviews_delay_and_drops_a_closed_threads_edits"
+      ]
+    }
+  ]
+}

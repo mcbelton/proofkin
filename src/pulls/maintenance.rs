@@ -133,9 +133,9 @@ pub(crate) struct RetryRound {
     pub(crate) comments: super::ci::CiComments,
     /// Keep the model's inputs with the checked commit, even across a delayed push.
     pub(crate) ci_instructions: CiInstructions,
-    /// The comments changed after the checks of the work this round pushes (#4047): the next
-    /// round reads them.
-    pub(crate) ci_comments_left: bool,
+    pub(crate) updates: CommentUpdates,
+    pub(crate) review: ReviewChanges,
+    pub(crate) review_refusals: Option<crate::llm::policy::WriteRefusals>,
     /// An earlier CI fix here already pushed for free after its comments changed (#4047):
     /// this one counts if it does too.
     pub(crate) ci_free_push_used: bool,
@@ -155,17 +155,133 @@ pub(crate) struct RetryRound {
     pub(crate) loaded: Option<String>,
     /// The waits for the machine so far ([`Self::loaded`]).
     load_waits: usize,
-    /// The heads that clean merges of the base moved the pull request to during a review
-    /// round's tries (#3959), each of which cost it that try.
+    /// The heads that clean merges of the base moved the pull request to while a review round
+    /// ran (#3959): it carried its checked work onto each, or ran its model again there.
     base_merges: Vec<String>,
     /// The clean merge of the base a review round starts again on: until its next try checked
     /// what moved the head since, no other push is taken over (#3959).
     pub(crate) restarts_on: Option<String>,
 }
 
-/// How many times a review round starts again for free because its base was merged in while it
-/// ran (#3959): each time runs the model again, so a busy base can't restart it forever.
-const BASE_RESTARTS: usize = 2;
+/// How many times a review round goes on for free after its base was merged in while it ran
+/// (#3959): each time checks its work or runs the model again, so a busy base can't keep it
+/// going forever.
+const BASE_MOVES: usize = 2;
+
+/// A change of inputs revises the same round, not a new try or another budgeted round.
+/// Count across reads (before checks and before push) and delayed tries.
+#[derive(Default)]
+pub(crate) struct CommentUpdates {
+    continued: usize,
+    pub(crate) left: bool,
+}
+
+impl CommentUpdates {
+    pub(crate) fn take(&mut self, limit: usize, can_continue: bool) -> bool {
+        self.left = !can_continue || self.continued >= limit;
+        if !self.left {
+            self.continued += 1;
+        }
+        !self.left
+    }
+
+    pub(crate) fn review(&mut self, changes: &ThreadChanges, can_continue: bool) -> bool {
+        const MAX_CONTINUATIONS: usize = 2;
+        self.take(
+            MAX_CONTINUATIONS,
+            can_continue && changes.unavailable.is_empty() && changes.reopened.is_empty(),
+        )
+    }
+
+    pub(crate) fn continued(&self) -> usize {
+        self.continued
+    }
+
+    /// Counts the continuations the round had before its step moved here.
+    pub(crate) fn restore(&mut self, continued: usize) {
+        self.continued = self.continued.max(continued);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReviewChanges {
+    pub(crate) continued: Vec<ThreadChanges>,
+    pub(crate) left: ThreadChanges,
+    pub(crate) head_moved: bool,
+    /// The new head and who wrote it, when more than clean merges of the base moved it.
+    pub(crate) moved_to: Option<String>,
+    pub(crate) granted: bool,
+    /// The head and threads behind the edits a stopped try handed on before its checks passed.
+    pub(crate) edits: Option<(String, Vec<ReviewThread>)>,
+}
+
+/// A fresh snapshot for each new or changed concern. A resolved thread or one no
+/// longer eligible for the model is identified only by id.
+#[derive(Debug, Default)]
+pub(crate) struct ThreadChanges {
+    pub(crate) changed: Vec<ReviewThread>,
+    pub(crate) new: Vec<ReviewThread>,
+    pub(crate) unavailable: Vec<String>,
+    /// Threads whose unpushed fix the round dropped that are open again, for the next round.
+    pub(crate) reopened: Vec<String>,
+}
+
+impl ThreadChanges {
+    pub(crate) fn between(before: &[&ReviewThread], current: &ReviewThreads) -> Self {
+        let mut changes = Self::default();
+        for thread in before {
+            let now = current
+                .candidates
+                .iter()
+                .chain(&current.replied)
+                .find(|now| now.id == thread.id);
+            match now {
+                None => changes.unavailable.push(thread.id.clone()),
+                Some(now) if now.since(thread) == Since::Changed => {
+                    changes.changed.push(now.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        changes.new = current
+            .candidates
+            .iter()
+            .filter(|now| !before.iter().any(|old| old.id == now.id))
+            .cloned()
+            .collect();
+        changes
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changed.is_empty()
+            && self.new.is_empty()
+            && self.unavailable.is_empty()
+            && self.reopened.is_empty()
+    }
+
+    pub(crate) fn skips(&self, id: &str) -> bool {
+        self.changed.iter().any(|t| t.id == id)
+            || self.unavailable.iter().any(|t| t == id)
+            || self.reopened.iter().any(|t| t == id)
+    }
+
+    fn apply(&self, threads: &mut Vec<ReviewThread>) {
+        for thread in threads.iter_mut() {
+            if let Some(now) = self.changed.iter().find(|now| now.id == thread.id) {
+                thread.clone_from(now);
+            }
+        }
+        threads.extend_from_slice(&self.new);
+    }
+}
+
+impl fmt::Display for ThreadChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the threads changed while the model was addressing them")
+    }
+}
+
+impl std::error::Error for ThreadChanges {}
 
 #[derive(Default)]
 pub(crate) enum CiInstructions {
@@ -251,6 +367,11 @@ pub(crate) struct KeptReply {
     /// Whether someone answered the round's reply, or resolved the thread, before the round
     /// resolved it: the round then leaves the thread as they left it.
     pub(crate) answered: bool,
+    /// Whether the thread, already replied to, has a newer comment for the next round.
+    pub(crate) followed_up: bool,
+    /// Whether the thread's fix was dropped, unpushed, once the thread became unavailable: no
+    /// later try posts this reply, even if the thread is open again.
+    pub(crate) dropped: bool,
 }
 
 impl KeptReply {
@@ -326,29 +447,42 @@ impl KeptRound {
     /// Matches the round's replies with its threads as GitHub reports them now, `current`
     /// (#1588). A reply GitHub took, though its answer was lost, counts as made. A thread the
     /// round replied to, and still resolves, stays open once someone answered the reply or
-    /// resolved the thread meanwhile ([`KeptReply::answered`]). Fails when a thread the round
-    /// hasn't replied to changed, or is no longer open.
-    pub(crate) fn match_threads(&mut self, current: &ReviewThreads) -> anyhow::Result<()> {
-        for reply in self
-            .replies
-            .iter_mut()
-            .filter(|reply| !reply.replied || reply.resolves())
-        {
+    /// resolved the thread meanwhile ([`KeptReply::answered`]). Return any new work separately
+    /// from replies already taken by GitHub.
+    pub(crate) fn match_threads(&mut self, current: &ReviewThreads) -> Result<(), ThreadChanges> {
+        let before: Vec<_> = self.replies.iter().map(|reply| &reply.thread).collect();
+        let mut changes = ThreadChanges::between(&before, current);
+        for reply in &mut self.replies {
             let now = current
                 .candidates
                 .iter()
                 .chain(&current.replied)
                 .find(|thread| thread.id == reply.thread.id);
-            match (reply.replied, now.map(|now| now.since(&reply.thread))) {
-                (_, Some(Since::Replied)) => reply.replied = true,
-                (false, Some(Since::Unchanged)) => {}
-                (false, Some(Since::Changed) | None) => {
-                    anyhow::bail!("the threads changed while the model was addressing them")
+            if now.is_some_and(|t| t.since(&reply.thread) == Since::Replied) {
+                reply.replied = true;
+            } else if reply.replied && reply.resolves() {
+                reply.answered = true;
+            }
+            reply.followed_up = reply.replied
+                && changes.changed.iter().any(|t| t.id == reply.thread.id)
+                && current.candidates.iter().any(|t| t.id == reply.thread.id);
+            if reply.replied {
+                changes.changed.retain(|t| t.id != reply.thread.id);
+                changes.unavailable.retain(|id| *id != reply.thread.id);
+            } else if reply.dropped && !changes.skips(&reply.thread.id) {
+                let id = reply.thread.id.clone();
+                if current.candidates.iter().any(|thread| thread.id == id) {
+                    changes.reopened.push(id);
+                } else {
+                    changes.unavailable.push(id);
                 }
-                (true, _) => reply.answered = true,
             }
         }
-        Ok(())
+        if changes.is_empty() {
+            Ok(())
+        } else {
+            Err(changes)
+        }
     }
 }
 
@@ -391,6 +525,16 @@ impl RetryWait {
 }
 
 impl RetryRound {
+    pub(crate) fn revise_reviews(
+        &mut self,
+        threads: &mut Vec<ReviewThread>,
+        changes: ThreadChanges,
+    ) {
+        changes.apply(threads);
+        self.review.continued.push(changes);
+        self.failures.clear();
+    }
+
     pub(crate) fn requested() -> Self {
         Self {
             requested: true,
@@ -420,16 +564,42 @@ impl RetryRound {
     }
 
     /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
-    /// for the next try to go on with (#1588).
+    /// for the next try to go on with (#1588), checked or only edited.
     pub(crate) fn restart(&mut self) {
-        *self = Self {
-            kept: self.kept.take(),
-            ..Self::default()
-        };
+        if self.kept.is_some() {
+            // A request can bring the next try forward, not renew the continuation
+            // budget or forget denied edits belonging to the checked work.
+            self.stops = 0;
+            self.load_waits = 0;
+            self.wait = None;
+            self.done = false;
+            self.base_merges.clear();
+        } else if self.review.edits.is_some() {
+            // The grant belonged to the stopped request. The new one sets its own.
+            self.review.granted = false;
+            *self = Self {
+                updates: std::mem::take(&mut self.updates),
+                review: std::mem::take(&mut self.review),
+                review_refusals: self.review_refusals.take(),
+                ..Self::default()
+            };
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    /// Forgets a review round's earlier work, which its next model run starts without. The
+    /// round keeps its count of continuations.
+    pub(crate) fn discard_review_work(&mut self) {
+        self.kept = None;
+        self.review_refusals = None;
+        self.review.edits = None;
+        self.review.continued.clear();
+        self.review.left = ThreadChanges::default();
     }
 
     /// Starts the round's tries over because its head moved, not because a person asked: the
-    /// merges of its base still count ([`BASE_RESTARTS`]).
+    /// merges of its base still count ([`BASE_MOVES`]).
     pub(crate) fn follow_head(&mut self) {
         let base_merges = std::mem::take(&mut self.base_merges);
         let restarts_on = self.restarts_on.take();
@@ -438,24 +608,31 @@ impl RetryRound {
         self.restarts_on = restarts_on;
     }
 
-    /// Starts a review round's tries over on `head`, a clean merge of `base` made during its
-    /// try, without that try's unposted work. Fails once too many tries ended so. Work GitHub
-    /// has goes on without another model run, so it isn't counted.
+    /// Counts `head`, a clean merge of `base` made while a review round ran. Fails, naming the
+    /// merges, once the round has gone on after too many ([`BASE_MOVES`]).
+    pub(crate) fn count_base_merge(&mut self, base: &str, head: &str) -> anyhow::Result<()> {
+        self.base_merges.push(head.to_owned());
+        if self.base_merges.len() <= BASE_MOVES {
+            return Ok(());
+        }
+        let heads: Vec<String> = self
+            .base_merges
+            .iter()
+            .map(|head| format!("`{}`", head.chars().take(7).collect::<String>()))
+            .collect();
+        Err(WorkFailed::hold(anyhow::anyhow!(
+            "{base} was merged into the branch {} times while the round ran ({})",
+            heads.len(),
+            heads.join(", ")
+        )))
+    }
+
+    /// Starts a review round's tries over on `head`, a clean merge of `base` made during a try
+    /// that has no checked work to carry onto it. Work GitHub has goes on without another
+    /// model run, so it isn't counted.
     pub(crate) fn follow_base_merge(&mut self, base: &str, head: &str) -> anyhow::Result<()> {
         if !self.kept.as_ref().is_some_and(KeptRound::posted) {
-            self.base_merges.push(head.to_owned());
-            if self.base_merges.len() > BASE_RESTARTS {
-                let heads: Vec<String> = self
-                    .base_merges
-                    .iter()
-                    .map(|head| format!("`{}`", head.chars().take(7).collect::<String>()))
-                    .collect();
-                return Err(WorkFailed::hold(anyhow::anyhow!(
-                    "{base} was merged into the branch during each of the round's {} tries ({})",
-                    heads.len(),
-                    heads.join(", ")
-                )));
-            }
+            self.count_base_merge(base, head)?;
             self.kept = None;
         }
         self.follow_head();
@@ -480,7 +657,7 @@ impl RetryRound {
     }
 
     pub(crate) fn ci_comments_changed(&self) -> bool {
-        self.ci_comments_left
+        self.updates.left
             || matches!(
                 self.ci_instructions,
                 CiInstructions::Changed | CiInstructions::Stopped(_)
@@ -670,10 +847,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, WorkFailed, why_failed,
+        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, ThreadChanges, WorkFailed,
+        why_failed,
     };
     use crate::github::Transient;
     use crate::llm::Access;
+    use crate::llm::policy::WriteRefusals;
 
     #[test]
     fn smaller_test_batches_are_compared_with_the_base_again() {
@@ -871,6 +1050,51 @@ mod tests {
         retry.restart();
         assert!(retry.waiting().is_none() && !retry.already_tried());
         assert_eq!(retry.kept.map(|kept| kept.commit), Some(Some(commit)));
+    }
+
+    /// A person's retry of a review round keeps its two continuations and what its edits were
+    /// refused, whether the stopped try had checked work or only edits. Work dropped for a new
+    /// head takes its refusals with it, but not the count.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_keeps_the_continuation_limit_and_refusals_of_checked_or_edited_work() {
+        let head = "a".repeat(40);
+        let kept = KeptRound {
+            head: head.clone(),
+            check: None,
+            merged: None,
+            commit: Some("b".repeat(40)),
+            pushed: false,
+            access: Access::Full,
+            status: String::new(),
+            report: String::new(),
+            replies: Vec::new(),
+            fact: None,
+            late: None,
+        };
+        let stop: anyhow::Error = MachineStop("the model timed out".to_owned()).into();
+        let changes = ThreadChanges::default();
+        for (kept, edits) in [(Some(kept), None), (None, Some((head, Vec::new())))] {
+            let mut retry = RetryRound {
+                kept,
+                review_refusals: Some(WriteRefusals::new(true)),
+                ..RetryRound::default()
+            };
+            retry.review.edits = edits;
+            assert!(retry.updates.review(&changes, true));
+            assert!(retry.updates.review(&changes, true));
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
+
+            retry.restart();
+            assert!(retry.waiting().is_none() && !retry.already_tried());
+            assert!(retry.kept.is_some() || retry.review.edits.is_some());
+            assert!(retry.review_refusals.is_some());
+            assert!(!retry.updates.review(&changes, true));
+
+            retry.discard_review_work();
+            assert!(retry.kept.is_none() && retry.review.edits.is_none());
+            assert!(retry.review_refusals.is_none());
+            assert!(!retry.updates.review(&changes, true));
+        }
     }
 
     /// Issue #1588: a CI fix's try goes on with the fix an earlier try kept only for the failed

@@ -3,7 +3,7 @@
     {
       "id": "REVIEW-RESTART-LIMIT-3959",
       "area": "pull-requests",
-      "claim": "A review round whose base is merged in during each try stops after three model runs. It counts, leaves the comments to a person and names the merges, and so does a round the owner asked for (#3959).",
+      "claim": "A review round carries its checked work onto clean merges of the base at most twice. A third merge ends it after one model run: it counts, leaves the comments to a person and names the merges, and so does a round the owner asked for (#3959).",
       "tests": [
         "pull_reviews::main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges"
       ]

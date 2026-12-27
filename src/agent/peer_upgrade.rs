@@ -3775,6 +3775,7 @@ mod tests {
             answer: Some(answer.into()),
             model: None,
             provider: None,
+            continued: 0,
         };
         let task = |step: &str| LlmTask::new(Provider::Copilot, step);
 

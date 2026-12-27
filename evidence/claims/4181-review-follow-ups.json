@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "PR-REVIEW-MOVED-HEAD-4181",
+      "area": "plans",
+      "claim": "When the head moves during a review round before it posted anything, the round carries its checked work only onto clean merges of the base. After a person's commit, or a merge that holds more than Git's merge, it pushes and answers nothing, names the new head and its author on the card and in the comment, and leaves its threads untried (#3959).",
+      "tests": [
+        "pull_reviews::a_moved_head_keeps_the_contributors_push_and_the_fix_for_the_unchanged_thread",
+        "pull_reviews::a_head_moved_by_more_than_a_clean_merge_of_main_stops_the_review_and_names_who_moved_it"
+      ]
+    },
+    {
+      "id": "PR-REVIEW-DROPPED-FIX-4181",
+      "area": "plans",
+      "claim": "A review round that dropped an unpushed fix, as its thread was resolved, never announces that fix or resolves the thread in a later try, even if the thread is open again. The card and the comment then say the thread waits for the next round, not that they need a person, and the next round takes it.",
+      "tests": [
+        "pull_reviews::a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try"
+      ]
+    },
+    {
+      "id": "PR-REVIEW-FOLLOW-UPS-4181",
+      "area": "plans",
+      "claim": "A review round delayed or stopped while its threads or head change keeps its edits, its wait and its limit of two continuations, also when it timed out before its checks passed or a person retries it. It leaves threads it skipped untried, asks for no person while a follow-up waits for the next round, and says when a moved head stopped it. Three rounds in a row without a push or an answer wait for a person.",
+      "tests": [
+        "pull_reviews::a_moved_head_that_stops_a_review_round_is_reported_though_no_thread_changed",
+        "pull_reviews::three_review_rounds_in_a_row_without_an_answer_wait_for_a_person",
+        "pull_reviews::a_reply_to_a_posted_decline_goes_to_the_next_round_without_a_person_wait",
+        "pull_reviews::a_thread_skipped_by_a_round_github_stopped_stays_untried",
+        "pull_reviews::a_reply_while_a_timed_out_review_waits_keeps_its_edits_wait_and_continuation_limit",
+        "lib::pulls::maintenance::a_restart_keeps_the_continuation_limit_and_refusals_of_checked_or_edited_work",
+        "lib::pulls::reviews::three_unanswered_review_rounds_in_a_row_stop_the_automatic_ones",
+        "lib::pulls::reviews::edits_of_a_stopped_review_try_keep_their_retry_when_the_threads_change"
+      ]
+    }
+  ]
+}

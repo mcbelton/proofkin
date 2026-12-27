@@ -3,7 +3,7 @@
     {
       "id": "REVIEW-HEAD-MOVED-3959",
       "area": "pull-requests",
-      "claim": "Successive clean merges of main restart the review on the latest head without asking a person or spending extra rounds. An unrelated commit or a conflict resolution on the reviewed file, even one keeping the branch version, stops the round without pushing or replying. The card and comment name the commit and its author login. Closure takes precedence over a head move (#3959).",
+      "claim": "After successive clean merges of main, a review round carries its checked work onto the latest head with one model run, without asking a person or spending extra rounds. An unrelated commit or a conflict resolution on the reviewed file, even one keeping the branch version, stops the round without pushing or replying. The card and comment name the commit and its author login, and the next automatic round takes the threads. Closure takes precedence over a head move (#3959).",
       "tests": [
         "pull_reviews::a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_round",
         "pull_reviews::an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login",

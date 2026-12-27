@@ -511,6 +511,15 @@ pub struct MovedRound {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::llm::Provider>,
+    /// How often its model went on after its comments changed: the peer that goes on with it
+    /// has only the rest of the round's limit (#4181). Older peers leave it out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub continued: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl PullRequestAsk {

@@ -3,7 +3,7 @@
     {
       "id": "REVIEW-HEAD-READ-AGAIN-3959",
       "area": "pull-requests",
-      "claim": "If the base is merged in again between a review round's read of the moved head and its fetch of the branch, the round reads the head again and restarts on the latest one, without asking a person or spending another round (#3959).",
+      "claim": "If the base is merged in again between a review round's read of the moved head and its fetch of the branch, the round reads the head again and carries its checked work onto the latest one, without running the model again, asking a person or spending another round (#3959).",
       "tests": [
         "pull_reviews::main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review"
       ]

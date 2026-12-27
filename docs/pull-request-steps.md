@@ -620,7 +620,7 @@ ship after ok pr @alice:shop
   The folder's agent gives all new threads to its model together, in a worktree of the pull
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
-  only if the remote head is unchanged. The step replies with the short commit SHA and resolves
+  only onto the head it checked. The step replies with the short commit SHA and resolves
   fixed threads. It replies to declined threads too. Unless the workspace refused the edit,
   it resolves a decline on a Copilot thread, but leaves a person's thread open for them or
   the boss to judge. A reply on a resolved thread brings it back for another round
@@ -630,24 +630,30 @@ ship after ok pr @alice:shop
 - **The head moves during a round** (#3959). If the pull request's head moves while a round
   addresses comments, the step looks at what moved it:
   - **A clean merge of the base into the branch** (for example `gh pr update-branch`)
-    restarts the round on the new head without spending another round, up to twice. If the
-    base is merged in during the third try too, the round counts and its comments wait for a
-    person; the card and the pull request comment name the merges. **Address review
-    comments** starts the count again. The step checks up to 20 merges between reads. Each
-    must have the previous head as its first parent and a commit from the base as its second.
-    Git must merge them without conflicts and reproduce the whole tree exactly. The card says
-    why: ``head moved (main merged in): addressing the comments again on `1e4b681` ``. A round
-    that already pushed or replied goes on with that work instead of running its model again.
-    A round whose model or checks failed looks for such a merge too, before it asks a person.
-    If the branch moves again while the step looks at it, the step reads the head again, up
-    to three times in all. A push between that look and the restart is checked the same way.
+    doesn't cost the round its checked work. The step carries that work onto the new head,
+    checks it once there and pushes it, without running the model again or spending another
+    round (see [below](#threads-change-during-a-review-round)). The card says so:
+    ``head moved (main merged in): carrying the checked work onto `1e4b681` ``. A round whose
+    model or checks failed looks for such a merge too, before it asks a person, and addresses
+    the comments again on the new head. A round that already pushed or replied goes on with
+    that work.
+    - **Up to twice in one round.** If the base is merged in a third time, the round counts
+      and its comments wait for a person; the card and the pull request comment name the
+      merges. Only a person's new request, such as **Address review comments**, starts the
+      count again.
+    - **What counts as a clean merge.** The step checks up to 20 merges between reads. Each
+      must have the previous head as its first parent and a commit from the base as its
+      second. Git must merge them without conflicts and reproduce the whole tree exactly. If
+      the branch moves again while the step looks at it, the step reads the head again, up to
+      three times in all. A push between that look and a restart is checked the same way.
   - **Any other change stops the round.** That includes a separate commit or a conflict
     resolved by keeping one parent's file. The card and pull request comment name the new
-    commit and its author (the GitHub login when available). If GitHub refuses the round's push
-    because the head moved and then can't be read, the round stops too, without naming the
-    commit. For threads still open, the card
-    offers **Address review comments**. If the pull request closed or merged, the step says
-    that instead.
+    commit and its author (the GitHub login when available). The round pushes and answers
+    nothing, and its threads stay untried for the next automatic round. The step waits for a
+    person only if the round had already pushed or replied, or if GitHub can't confirm the
+    new head. If GitHub refuses the round's push because the head moved and then can't be
+    read, the round stops for a person too, without naming the commit. If the pull request
+    closed or merged, the step says that instead.
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
   reads it against the code and the tests: is it right, would the change break something that
   works, is it already done on the branch? It fixes only what holds and runs the checks and the
@@ -667,6 +673,48 @@ ship after ok pr @alice:shop
   clone lacks it. Its thread stays open for a person or the boss's delegated judgment.
   Threads shown already fixed don't count as declined, so the step's `proofkin` status is
   success without a new commit.
+- <a id="threads-change-during-a-review-round"></a>**Threads that change while a review
+  round runs** ([#4181](https://github.com/mcbelton/proofkin/issues/4181)). A person often
+  reviews after Copilot, so their comments land while the round's model is still working.
+  The round reads the threads again before its final checks and before pushing or replying.
+  The same rules about whose comments it acts on apply on every read, with the folder's
+  `--review-from` setting as it is then.
+  - **Up to two continuations in one round.** As with
+    [a comment while a CI fix runs](#a-comment-while-a-ci-fix-runs) (#4047), the model
+    keeps its edits in the same workspace. It takes new threads and replies together and
+    checks the combined work once. If comments arrive during checks, it checks the revised
+    work again. A delayed retry or a person's retry of the same work doesn't reset the
+    two-continuation limit, even if the last try timed out with only unchecked edits. Nor
+    does moving the step to another peer. New threads don't cut a delayed retry's wait
+    short, or restart one that waits for a person. If all the threads behind unchecked
+    edits closed meanwhile, the next try starts without those edits.
+  - **When it can't continue.** After two continuations, or if a thread closed or became
+    ineligible, the round pushes its checked work and replies only on unchanged threads.
+    If all its fixes were for threads that closed or became ineligible, it doesn't push, and
+    leaves those threads to the next round if they open again. If one is open again before
+    the round ends, the card and the comment say so and don't ask for a person.
+    A one-round file grant doesn't carry over to new comments.
+  - **If the head moved only by clean merges of the base**, the round keeps its work for
+    unchanged threads: it merges the work cleanly onto the new head, checks that merge once
+    and pushes it, without running the model again or using another round, up to twice. Every new commit
+    must be a merge of a base commit that holds just what Git's merge gives. The new head
+    must still be the branch tip at push time. A lessons repair or a round with a file grant
+    doesn't do this. Without a safe merge, the round pushes nothing and replies to no
+    threads. The card and the pull request comment say the head moved, even if no thread
+    changed.
+  - **If anything else moved the head**, such as a person's commit or a merge with a conflict
+    resolution or other edit, the round pushes nothing and replies to no threads (#3959). The
+    card and the pull request comment name the new head and its author. The threads stay
+    untried for the next automatic round.
+  - **What remains for the next round.** The card and the pull request comment say how
+    many threads changed or appeared and whether the model continued or left them for
+    another round. They don't ask for a person just because comments arrived. Skipped
+    threads stay untried. If the changes left the round with no push and no replies,
+    its comment marks it unanswered: none of the listed threads counts as tried (as
+    with a refused lessons repair, #3188), and it spends no review round. The next
+    automatic round takes all eligible open threads, even after a restart. After three
+    such rounds in a row, the step waits for a person, who can still use **Address
+    review comments**.
 - <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
   (#3363, #3386). If you disagree with a decline or a fix, reply on the GitHub review
   thread. You don't need to reopen it by hand. Even while CI runs, the step reopens
@@ -1299,7 +1347,8 @@ ship after ok pr @alice:shop
   after 10 minutes, then after 30 more, and the step's card says so (`waiting for GitHub:
   trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...`). It keeps
   its model's work once that passed its checks: the next try pushes it unless GitHub has
-  it, then replies to and resolves the threads it hasn't, without running the model again.
+  it, then replies to and resolves the threads it hasn't, without running the model again
+  unless [new comments need a continuation](#threads-change-during-a-review-round).
   If the pull request's head moved before the round pushed or replied, the next try runs
   the model again on the new head instead. The round comments only when it ends, so until
   then its review threads aren't marked as tried. If GitHub fails all three tries, the step

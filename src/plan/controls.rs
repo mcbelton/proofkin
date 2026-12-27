@@ -2129,6 +2129,7 @@ mod tests {
             answer: None,
             model: None,
             provider: None,
+            continued: 0,
         };
         // Its peer answers only once told to stop.
         let peer = |answer: Delivered| {

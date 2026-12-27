@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PR-REVIEW-THREAD-UPDATES-4181",
+      "area": "plans",
+      "claim": "The card and pull request comment report new threads and replies taken up in the same round or left for another, without asking for a person when work continues automatically. If the head and threads change and nothing is pushed or answered, every open thread remains eligible for the next automatic round, even after restart.",
+      "tests": [
+        "pull_reviews::the_card_and_comment_report_new_review_comments_without_asking_for_a_person",
+        "pull_reviews::after_two_review_continuations_the_round_pushes_and_leaves_the_latest_reply_open",
+        "pull_reviews::a_review_stopped_by_thread_and_head_changes_leaves_every_thread_for_the_next_automatic_round",
+        "pull_reviews::a_review_stopped_by_thread_changes_stays_untried_after_restart",
+        "pull_reviews::a_github_delay_keeps_the_checked_review_and_its_two_continuation_limit",
+        "pull_reviews::a_resolved_fix_and_a_decline_do_not_delay_a_new_thread_or_push_obsolete_edits"
+      ]
+    }
+  ]
+}
