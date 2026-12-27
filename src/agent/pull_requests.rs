@@ -4282,20 +4282,20 @@ impl Inner {
         wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
             .await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+        let read = || retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number));
         if remote != tip.commit {
             // The head moved: a deferred try could start on one we couldn't verify.
             let short: String = remote.chars().take(7).collect();
-            let current =
-                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "head moved to `{short}` while addressing comments; couldn't read \
-                             the pull request"
-                        )
-                    })
-                    .map_err(WorkFailed::hold)?;
-            if let Some(head) = review_head(&mut wt, &repo, &creds, tip, base, &current)
+            let current = read()
+                .await
+                .with_context(|| {
+                    format!(
+                        "head moved to `{short}` while addressing comments; couldn't read the \
+                         pull request"
+                    )
+                })
+                .map_err(WorkFailed::hold)?;
+            if let Some(head) = review_head(&mut wt, &repo, &creds, tip, base, current, read)
                 .await
                 .map_err(WorkFailed::hold)?
             {
@@ -4320,11 +4320,10 @@ impl Inner {
             }
         }
         let base_merged = async |wt: &mut Worktree| -> Result<Option<String>> {
-            let current =
-                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
+            let current = read().await?;
             // Once a move is known, even a failed fetch must not let a deferred try
             // discard the old head and start on one we couldn't verify.
-            review_head(wt, &repo, &creds, tip, base, &current)
+            review_head(wt, &repo, &creds, tip, base, current, read)
                 .await
                 .map_err(WorkFailed::hold)
         };

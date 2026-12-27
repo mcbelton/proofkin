@@ -639,6 +639,8 @@ ship after ok pr @alice:shop
     why: ``head moved (main merged in): addressing the comments again on `1e4b681` ``. A round
     that already pushed or replied goes on with that work instead of running its model again.
     A round whose model or checks failed looks for such a merge too, before it asks a person.
+    If the branch moves again while the step looks at it, the step reads the head again, up
+    to three times in all.
   - **Any other change stops the round.** That includes a separate commit or a conflict
     resolved by keeping one parent's file. The card and pull request comment name the new
     commit and its author (the GitHub login when available). For threads still open, the card

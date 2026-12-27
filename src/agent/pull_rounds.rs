@@ -14,7 +14,7 @@ use crate::evidence::{
     CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind,
     GitCommit, retry_prompt_with_ci, run_check_baseline, timed_out_note,
 };
-use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
+use crate::github::{GithubCredentials, Repeat, Repo, retry_transient, retry_wait};
 use crate::llm::policy::{Workspace, WriteRefusals};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
@@ -416,6 +416,11 @@ pub(super) enum ReviewPoll {
     Restart,
 }
 
+/// How often [`review_head`] reads a moved head: the branch can move again between a read and
+/// the fetch after it (#3959).
+const HEAD_READS: usize = 3;
+
+/// Whether the branch's head is a clean merge of the base, or None if it isn't `next`.
 /// Recreate each merge in the round's now obsolete worktree. Comparing a reviewed file
 /// with the parents would accept a conflict resolved by choosing one side, and reject
 /// a clean merge of edits to different lines.
@@ -426,55 +431,76 @@ async fn review_base_merge(
     tip: &PullHead,
     next: &PullHead,
     base: &str,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let head = creds.fetch_pr_branch(repo, &tip.branch).await?;
     if head != next.commit {
-        return Ok(false);
+        return Ok(None);
     }
     let fetched = creds.fetch_pr_branch(repo, base).await?;
-    wt.is_plain_merge_on(&head, &tip.commit, &fetched).await
+    wt.is_plain_merge_on(&head, &tip.commit, &fetched)
+        .await
+        .map(Some)
 }
 
 /// None: the round can publish. Some: the new head, a clean merge of the base, on which the
-/// round starts again.
-pub(super) async fn review_head(
+/// round starts again. `current` is the pull request as last read, and `reread` reads it again.
+pub(super) async fn review_head<F, Fut>(
     wt: &mut Worktree,
     repo: &Repo,
     creds: &GithubCredentials,
     tip: &PullHead,
     base: Option<&str>,
-    current: &crate::pulls::Status,
-) -> Result<Option<String>> {
-    match current.state.as_str() {
-        "OPEN" => {}
-        "CLOSED" => bail!("the pull request closed while addressing comments"),
-        "MERGED" => bail!("the pull request merged while addressing comments"),
-        _ => bail!("couldn't confirm the pull request is still open while addressing comments"),
-    }
-    let next = current
-        .head
-        .as_ref()
-        .context("the pull request's head is no longer available while addressing comments")?;
-    if next == tip {
-        return Ok(None);
-    }
-    let short: String = next.commit.chars().take(7).collect();
-    let author = current.head_author.as_deref().unwrap_or("unknown account");
-    let moved = format!(
-        "head moved to `{short}` by {} while addressing comments",
-        crate::outbound::code_span(author, 0)
-    );
-    if let Some(base) = base
-        && current.base.as_deref() == Some(base)
-        && next.id == tip.id
-        && next.branch == tip.branch
-        && review_base_merge(wt, repo, creds, tip, next, base)
+    mut current: crate::pulls::Status,
+    reread: F,
+) -> Result<Option<String>>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<crate::pulls::Status>>,
+{
+    let mut reads = 1;
+    loop {
+        match current.state.as_str() {
+            "OPEN" => {}
+            "CLOSED" => bail!("the pull request closed while addressing comments"),
+            "MERGED" => bail!("the pull request merged while addressing comments"),
+            _ => bail!("couldn't confirm the pull request is still open while addressing comments"),
+        }
+        let next = current
+            .head
+            .as_ref()
+            .context("the pull request's head is no longer available while addressing comments")?;
+        if next == tip {
+            return Ok(None);
+        }
+        let short: String = next.commit.chars().take(7).collect();
+        let author = current.head_author.as_deref().unwrap_or("unknown account");
+        let moved = format!(
+            "head moved to `{short}` by {} while addressing comments",
+            crate::outbound::code_span(author, 0)
+        );
+        let Some(base) = base.filter(|base| {
+            current.base.as_deref() == Some(*base) && next.id == tip.id && next.branch == tip.branch
+        }) else {
+            bail!("{moved}");
+        };
+        match review_base_merge(wt, repo, creds, tip, next, base)
             .await
             .with_context(|| format!("{moved}; couldn't verify the merge of {base}"))?
-    {
-        return Ok(Some(next.commit.clone()));
+        {
+            Some(true) => return Ok(Some(next.commit.clone())),
+            Some(false) => bail!("{moved}"),
+            None if reads == HEAD_READS => {
+                bail!("{moved}; the branch didn't match GitHub's reported head in {reads} reads")
+            }
+            None => {}
+        }
+        // GitHub can take a moment to report a push that a fetch already sees.
+        tokio::time::sleep(retry_wait(1)).await;
+        current = reread()
+            .await
+            .with_context(|| format!("{moved}; couldn't read the pull request again"))?;
+        reads += 1;
     }
-    bail!("{moved}")
 }
 
 pub(super) fn pull_request_progress(opened: &Opened, note: &str) -> Progress {

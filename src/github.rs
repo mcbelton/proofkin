@@ -52,7 +52,7 @@ pub(crate) use pull_requests::{
 };
 use pull_requests::{full_commit_id, safe_branch};
 pub(crate) use transient::{
-    Repeat, Transient, UNREADABLE, http_status, retry_transient, secondary_rate_limit,
+    Repeat, Transient, UNREADABLE, http_status, retry_transient, retry_wait, secondary_rate_limit,
     unparsable_json, unreadable,
 };
 

@@ -26,16 +26,17 @@ fn step_on_peer(origin: Option<&Origin>) -> Option<peer_upgrade::WorkKind> {
         .then_some(peer_upgrade::WorkKind::StepOnPeer)
 }
 
-/// The round a pull request step's owner asked its peer for, which goes along if the step
-/// moves before the round starts (#3962).
+/// The rounds a pull request step's owner asked its peer for, which go along if the step
+/// moves before they start (#3962).
 struct Asked {
-    /// A worker can return an unstarted request, not invent one for another peer.
-    request: Option<RoundRequest>,
-    /// The worker says `request` waits for a slot.
-    waiting: bool,
+    /// A worker can return an unstarted request, not invent one for another peer. It takes
+    /// several sent at once in its own order, or as one, so a later one replaces none.
+    requests: Vec<RoundRequest>,
+    /// The one of `requests` the worker says waits for a slot.
+    waiting: Option<RoundRequest>,
     /// It waited, and no longer does: its round's report ends it. A pause can also stop the
     /// round before it starts, and then the request waits again.
-    started: bool,
+    started: Option<RoundRequest>,
     /// What an older worker, which doesn't say what waits, may not have started.
     unsaid: Option<RoundRequest>,
     /// The request the last progress named, also while the worker is away.
@@ -45,23 +46,26 @@ struct Asked {
 impl Asked {
     fn new(request: Option<RoundRequest>) -> Self {
         Self {
-            request,
-            waiting: false,
-            started: false,
+            requests: request.into_iter().collect(),
+            waiting: None,
+            started: None,
             unsaid: request,
             queued: None,
         }
     }
 
     fn ask(&mut self, request: RoundRequest) {
-        *self = Self {
-            queued: self.queued,
-            ..Self::new(Some(request))
-        };
+        // The report of a round already asked for doesn't end the same request made again.
+        self.waiting = self.waiting.filter(|&waits| !request.allows(waits));
+        self.started = self.started.filter(|&ran| !request.allows(ran));
+        if !self.requests.contains(&request) {
+            self.requests.push(request);
+        }
+        self.unsaid = Some(request);
     }
 
     fn allows(&self, returned: RoundRequest) -> bool {
-        self.request.is_some_and(|asked| asked.allows(returned))
+        self.requests.iter().any(|asked| asked.allows(returned))
     }
 
     /// Follows what `progress` says of the request, and names in it the one that waits.
@@ -71,15 +75,16 @@ impl Asked {
             return;
         }
         if let Some(waits) = progress.asked_round {
-            self.waiting = self.allows(waits);
-            self.started = false;
+            self.waiting = self.allows(waits).then_some(waits);
+            self.started = None;
             progress.queued_request = Some(waits);
         } else if progress.pull.is_some() {
             // This boss's own notes on the task don't name its pull request.
-            self.started |= std::mem::take(&mut self.waiting);
-            if self.started && progress.last_round.is_some() {
-                self.started = false;
-                self.request = None;
+            self.started = self.waiting.take().or(self.started);
+            if progress.last_round.is_some()
+                && let Some(ran) = self.started.take()
+            {
+                self.requests.retain(|asked| !asked.allows(ran));
             }
             if progress.last_round.is_some() || progress.notice.is_some() {
                 self.unsaid = None;
@@ -1146,6 +1151,41 @@ mod tests {
         assert_eq!(step_on_peer(Some(&repair)), step_on);
         assert_eq!(step_on_peer(Some(&Origin::default())), None);
         assert_eq!(step_on_peer(None), None);
+    }
+
+    /// Issue #3962: Try another round and Address review comments are both sent before the
+    /// worker takes either. It can return either one, until that one's own round reports.
+    #[test]
+    fn a_later_ask_keeps_an_earlier_one_that_still_waits() {
+        use RoundRequest::{AddressReviews, GrantedReviews, RetryReviews};
+
+        let says = |waits: Option<RoundRequest>, report: Option<&str>| {
+            let mut progress = Progress::new(Phase::PullRequest, "following its pull request");
+            progress.pull = Some(crate::pulls::retry::PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            });
+            progress.asked_round = waits;
+            progress.last_round = report.map(str::to_owned);
+            progress
+        };
+        for (first, second) in [
+            (RetryReviews, AddressReviews),
+            (AddressReviews, RetryReviews),
+            (RetryReviews, GrantedReviews),
+        ] {
+            let mut asked = Asked::new(None);
+            asked.ask(first);
+            asked.ask(second);
+            assert!(asked.allows(first), "{first:?}, then {second:?}");
+            assert!(asked.allows(second), "{first:?}, then {second:?}");
+
+            asked.saw(&mut says(Some(first), None));
+            asked.saw(&mut says(None, None));
+            asked.saw(&mut says(None, Some("Addressed the comments")));
+            assert!(!asked.allows(first), "{first:?} ran");
+            assert!(asked.allows(second), "{second:?} still waits");
+        }
     }
 
     /// Issue #3962: a peer took over a pull request with a round its owner asked for, and the

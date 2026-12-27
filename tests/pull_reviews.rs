@@ -8812,6 +8812,53 @@ fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_
     );
 }
 
+/// Issue #3959: main is merged in again between the read of the moved head and the fetch of the
+/// branch. The round reads the head again and restarts on the latest one, without a person.
+#[test]
+fn main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review() {
+    with_fake_gh(
+        "main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let dir = f.contributor();
+            let first = f.merge_main_file(&dir, "first.txt");
+            let second = f.merge_main_file(&dir, "second.txt");
+            let branch = format!("refs/heads/{BRANCH}");
+            bare_git(&f.reviewer.origin, &["update-ref", &branch, &first]);
+            f.state["headMovesAfterRead"] = json!({ "from": first, "to": second });
+            f.save();
+            f.reviewer.release_run.notify_one();
+            wait_for("the review model on the latest head", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 2 || !f.summaries().is_empty()
+            })
+            .await;
+            assert!(f.summaries().is_empty(), "{:?}", f.summaries());
+            assert_eq!(f.calls("HeadMovedAfterRead").len(), 1);
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            let note = format!(
+                "head moved (main merged in): addressing the comments again on `{}`",
+                &second[..7]
+            );
+            assert!(progress.iter().any(|p| p.text.contains(&note)));
+            assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                f.parent_and_readme(&f.head()),
+                (second, "valid reviewed work".into())
+            );
+            assert_eq!(f.summaries().len(), 1);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #3959: main is merged in during each try of a review round, so none can publish. After
 /// three model runs the round counts and leaves its comments to a person, naming the merges; so
 /// does the round its owner then asks for.

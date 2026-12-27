@@ -1124,6 +1124,13 @@ switch (op) {
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });
+    // With `state.headMovesAfterRead`, someone pushes `to` right after the worker reads the
+    // head `from`, so its next fetch finds a newer head than GitHub just named (#3959).
+    if (!boss && state.headMovesAfterRead?.from === oid) {
+      execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+        state.headMovesAfterRead.to, oid]);
+      record({ op: "HeadMovedAfterRead", variables: state.headMovesAfterRead });
+    }
     break;
   }
   // The commit a pull request the boss merged left main at (#3115).
