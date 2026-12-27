@@ -8781,10 +8781,13 @@ fn a_moved_head_leaves_review_threads_to_people() {
     });
 }
 
+/// Two merges of main land while the model works, and another right before the round's push: the
+/// round carries its checked work onto each head, with one model run.
 #[test]
 fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_round() {
-    with_fake_gh(
+    with_fake_github(
         "a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_round",
+        true,
         async |gh| {
             let (mut f, run) = round_about_to_start(gh, false).await;
             wait_for("the review model", || {
@@ -8792,39 +8795,36 @@ fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_
             })
             .await;
             let dir = f.contributor();
-            // Two merges between reads, then another during the restarted round.
             f.merge_main_file(&dir, "before-first.txt");
-            let mut moves = Vec::new();
-            for file in ["first.txt", "second.txt"] {
-                moves.push(f.merge_main_file(&dir, file));
-                f.reviewer.release_run.notify_one();
-                wait_for("the review model on the merged head", || {
-                    f.reviewer.calls.load(Ordering::SeqCst) == moves.len() + 1
-                        || !f.summaries().is_empty()
-                })
-                .await;
-                assert!(f.summaries().is_empty(), "{:?}", f.summaries());
-                assert!(f.calls("ReplyToReviewThread").is_empty());
-            }
+            let first = f.merge_main_file(&dir, "first.txt");
+            let second = f.merge_main_file(&dir, "second.txt");
+            let branch = format!("refs/heads/{BRANCH}");
+            bare_git(&f.reviewer.origin, &["update-ref", &branch, &first]);
+            f.state["pushRefusal"] = json!("stale info");
+            f.state["moveHeadOnRefusal"] = json!(second);
+            f.save();
             f.reviewer.release_run.notify_one();
             wait_for("the review summary", || !f.summaries().is_empty()).await;
             let progress = f.finish(run, true).await;
-            let first = "review rounds 1 of 3, CI fixes 0 of 2): addressing";
             let mut cards = progress.iter();
-            for merged in &moves {
-                assert!(cards.any(|p| p.text.contains(first)));
+            for merged in [&first, &second] {
                 let note = format!(
-                    "head moved (main merged in): addressing the comments again on `{}`",
+                    "head moved (main merged in): carrying the checked work onto `{}`",
                     &merged[..7]
                 );
-                assert!(cards.any(|p| p.text.contains(&note)));
+                assert!(cards.any(|p| p.text.contains(&note)), "{note}");
             }
-            assert!(cards.any(|p| p.text.contains(first)));
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("review rounds 2 of 3"))
+            );
             assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            assert_eq!(push_attempts(gh).len(), 2);
             assert_eq!(
                 f.parent_and_readme(&f.head()),
-                (moves.pop().unwrap(), "valid reviewed work".into())
+                (second, "valid reviewed work".into())
             );
             assert_eq!(f.summaries().len(), 1);
             assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
@@ -8835,7 +8835,7 @@ fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_
 }
 
 /// Issue #3959: main is merged in again between the read of the moved head and the fetch of the
-/// branch. The round reads the head again and restarts on the latest one, without a person.
+/// branch. The round reads the head again and carries its work onto the latest one.
 #[test]
 fn main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review() {
     with_fake_gh(
@@ -8851,25 +8851,28 @@ fn main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review(
             let second = f.merge_main_file(&dir, "second.txt");
             let branch = format!("refs/heads/{BRANCH}");
             bare_git(&f.reviewer.origin, &["update-ref", &branch, &first]);
+            // The read before the round's checks sees the first merge. The next one, before its
+            // push, is followed by the second.
+            let pause = Arc::new(StatusPause::default());
+            *f.actions.pause_threads.lock().unwrap() = Some(pause.clone());
+            f.reviewer.release_run.notify_one();
+            timeout(TEST_WAIT, pause.read.notified()).await.unwrap();
+            *f.actions.pause_threads.lock().unwrap() = None;
             f.state["headMovesAfterRead"] = json!({ "from": first, "to": second });
             f.save();
-            f.reviewer.release_run.notify_one();
-            wait_for("the review model on the latest head", || {
-                f.reviewer.calls.load(Ordering::SeqCst) == 2 || !f.summaries().is_empty()
-            })
-            .await;
-            assert!(f.summaries().is_empty(), "{:?}", f.summaries());
-            assert_eq!(f.calls("HeadMovedAfterRead").len(), 1);
-            f.reviewer.release_run.notify_one();
+            pause.resume.notify_one();
             wait_for("the review summary", || !f.summaries().is_empty()).await;
+            assert_eq!(f.calls("HeadMovedAfterRead").len(), 1);
             let progress = f.finish(run, true).await;
-            let note = format!(
-                "head moved (main merged in): addressing the comments again on `{}`",
-                &second[..7]
-            );
-            assert!(progress.iter().any(|p| p.text.contains(&note)));
+            let carries = "head moved (main merged in): carrying the checked work onto";
+            let notes: Vec<_> = progress
+                .iter()
+                .filter(|p| p.text.contains(carries))
+                .collect();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].text.contains(&second[..7]), "{notes:?}");
             assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
             assert_eq!(
                 f.parent_and_readme(&f.head()),
                 (second, "valid reviewed work".into())
@@ -8881,13 +8884,14 @@ fn main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review(
     );
 }
 
-/// Issue #3959: main is merged in during each try of a review round, so none can publish. After
-/// three model runs the round counts and leaves its comments to a person, naming the merges; so
-/// does the round its owner then asks for.
+/// Issue #3959: main is merged in while a review round's model works and again before each of its
+/// pushes, so it can't publish. After carrying its work twice the round counts and leaves its
+/// comments to a person, naming the merges; so does the round its owner then asks for.
 #[test]
 fn main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges() {
-    with_fake_gh(
+    with_fake_github(
         "main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges",
+        true,
         async |gh| {
             let threads = vec![thread("fix", "writer", "User")];
             let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
@@ -8898,26 +8902,32 @@ fn main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges() 
             let run = f.decline_plan(&profile, "", "", RunContext::default());
             let api = UiApi::start(&mut f, &profile).await;
             let dir = f.contributor();
+            let branch = format!("refs/heads/{BRANCH}");
+            let mut on_refusals = Vec::new();
             for round in 1..=2 {
-                let mut merges = Vec::new();
-                for n in 1..=3 {
-                    let runs = (round - 1) * 3 + n;
-                    wait_for("the review model", || {
-                        f.reviewer.calls.load(Ordering::SeqCst) == runs
-                    })
-                    .await;
-                    assert_eq!(f.summaries().len(), round - 1, "{:?}", f.summaries());
-                    merges.push(f.merge_main_file(&dir, &format!("main-{runs}.txt")));
-                    f.reviewer.release_run.notify_one();
-                }
+                wait_for("the review model", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == round
+                })
+                .await;
+                assert_eq!(f.summaries().len(), round - 1, "{:?}", f.summaries());
+                let merges: Vec<_> = (1..=3)
+                    .map(|n| f.merge_main_file(&dir, &format!("main-{round}-{n}.txt")))
+                    .collect();
+                bare_git(&f.reviewer.origin, &["update-ref", &branch, &merges[0]]);
+                on_refusals.extend_from_slice(&merges[1..]);
+                f.state["pushRefusal"] = json!("stale info");
+                f.state["alwaysRefusePush"] = json!(true);
+                f.state["moveHeadOnRefusal"] = json!(on_refusals);
+                f.save();
+                f.reviewer.release_run.notify_one();
                 wait_for("the round left to a person", || {
                     f.summaries().len() == round
                 })
                 .await;
                 let shorts: Vec<_> = merges.iter().map(|m| format!("`{}`", &m[..7])).collect();
                 let why = format!(
-                    "need a person: main was merged into the branch during each of the round's 3 \
-                     tries ({})",
+                    "need a person: main was merged into the branch 3 times while the round ran \
+                     ({})",
                     shorts.join(", ")
                 );
                 let summary = f.summaries()[round - 1]["body"]
@@ -8927,7 +8937,8 @@ fn main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges() 
                 assert!(summary.contains(&why), "{why}: {summary}");
                 run.says(&why).await;
                 f.wait_polls(2).await;
-                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), round * 3);
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), round);
+                assert_eq!(push_attempts(gh).len(), round * 2);
                 assert_eq!(f.head(), merges[2], "nothing was pushed");
                 let card = run.updates.lock().unwrap().last().unwrap().clone();
                 assert!(card.address_reviews, "{card:?}");
@@ -9175,14 +9186,23 @@ enum ContributorChange {
     KeepOurs,
 }
 
+/// `change` moves the head while a round's model works: the round pushes and answers nothing and
+/// names who moved it, without a person, and the next one takes the thread on the new head.
 async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
-    let (mut f, run) = round_about_to_start(gh, false).await;
+    let after_merge = matches!(change, ContributorChange::CommitAfterMerge);
+    // Only a round whose model failed starts again on a merge of main.
+    let (mode, runs) = if after_merge {
+        (Mode::FirstTryFails, 2)
+    } else {
+        (Mode::HoldForStatus, 1)
+    };
+    let mut f = Fixture::new(gh, mode, vec![thread("fix", "writer", "User")]).await;
+    let run = f.start();
     wait_for("the review model", || {
         f.reviewer.calls.load(Ordering::SeqCst) == 1
     })
     .await;
     let dir = f.contributor();
-    let after_merge = matches!(change, ContributorChange::CommitAfterMerge);
     let commit = after_merge || matches!(change, ContributorChange::Commit);
     let merged = after_merge.then(|| f.merge_main_file(&dir, "from-main.txt"));
     if !commit {
@@ -9222,26 +9242,31 @@ async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
     f.state["headAuthor"] = json!("another-login");
     f.save();
     f.reviewer.release_run.notify_one();
-    wait_for("the stopped review's summary", || !f.summaries().is_empty()).await;
-    f.wait_polls(2).await;
-    let progress = f.finish(run, false).await;
-    let names_move = |text: &str| {
-        says_needs_person(text) && text.contains(&moved[..7]) && text.contains("another-login")
-    };
-    assert!(
-        progress
-            .iter()
-            .any(|p| p.waiting == Some(Waiting::Person) && names_move(&p.text))
+    let expected = format!(
+        "The pull request's head moved to `{}` by `another-login`. The round pushed nothing and \
+         answered no threads. It left all open threads for the next round.",
+        &moved[..7]
     );
-    let summaries = f.summaries();
-    assert_eq!(summaries.len(), 1);
-    let body = summaries[0]["body"].as_str().unwrap();
-    assert!(names_move(body), "{body}");
-    assert_eq!(tried_in(body), ["fix-initial"]);
-    assert_eq!(f.head(), moved);
-    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
-    assert!(f.calls("ReplyToReviewThread").is_empty());
-    assert!(f.calls("ResolveReviewThread").is_empty());
+    let (_, card) = f.says_after(0, &expected).await;
+    let body = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+    assert_review_update(&card, &body, &expected);
+    assert_eq!(review_marker(&body)["unanswered"], true);
+
+    wait_for("the next round's model", || {
+        f.reviewer.calls.load(Ordering::SeqCst) == runs + 1
+    })
+    .await;
+    f.reviewer.release_run.notify_one();
+    wait_for("the thread answered", || f.summaries().len() == 2).await;
+    let progress = f.finish(run, true).await;
+    assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), runs + 1);
+    assert_eq!(
+        f.parent_and_readme(&f.head()),
+        (moved, "valid reviewed work".into())
+    );
+    assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+    assert_eq!(f.calls("ResolveReviewThread").len(), 1);
     f.shutdown().await;
 }
 
@@ -9253,8 +9278,9 @@ fn an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login() {
     );
 }
 
-/// The round verified a clean merge of main, and a contributor pushes a commit on it before the
-/// step looks again: the round stops and names that commit, rather than starting again on it.
+/// A round whose model failed verified a clean merge of main, and a contributor pushes a commit
+/// on it before the step looks again: the round stops and names that commit, rather than
+/// starting again on it.
 #[test]
 fn a_commit_pushed_before_the_review_restarts_on_a_merge_of_main_stops_it() {
     with_fake_gh(
@@ -9263,14 +9289,16 @@ fn a_commit_pushed_before_the_review_restarts_on_a_merge_of_main_stops_it() {
     );
 }
 
-/// Main is merged in once more before the step looks again: the round starts on that merge, with
-/// its files in the worktree.
+/// Main is merged in once more before a round whose model failed starts again on the last merge:
+/// it starts on the new one, with its files in the worktree.
 #[test]
 fn main_merged_in_again_before_the_review_restarts_goes_into_that_restart() {
     with_fake_gh(
         "main_merged_in_again_before_the_review_restarts_goes_into_that_restart",
         async |gh| {
-            let (mut f, run) = round_about_to_start(gh, false).await;
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::FirstTryFails, threads).await;
+            let run = f.start();
             wait_for("the review model", || {
                 f.reviewer.calls.load(Ordering::SeqCst) == 1
             })
@@ -9283,19 +9311,13 @@ fn main_merged_in_again_before_the_review_restarts_goes_into_that_restart() {
             f.state["headMovesBeforeReread"] = json!({ "from": first, "to": second });
             f.save();
             f.reviewer.release_run.notify_one();
-            wait_for("the review model on the latest head", || {
-                f.reviewer.calls.load(Ordering::SeqCst) == 2 || !f.summaries().is_empty()
-            })
-            .await;
-            assert!(f.summaries().is_empty(), "{:?}", f.summaries());
-            f.reviewer.release_run.notify_one();
             wait_for("the review summary", || !f.summaries().is_empty()).await;
             let progress = f.finish(run, true).await;
             assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
             let restarts = "head moved (main merged in): addressing the comments again on";
             let notes = progress.iter().filter(|p| p.text.contains(restarts));
             assert_eq!(notes.count(), 1, "the second merge cost no try");
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
             assert_eq!(
                 f.parent_and_readme(&f.head()),
                 (second.clone(), "valid reviewed work".into())
@@ -10597,7 +10619,7 @@ fn a_head_moved_by_more_than_a_clean_merge_of_main_stops_the_review_and_names_wh
 
 /// The round drops its only fix, unpushed, as a person resolved that thread. GitHub then fails
 /// on its other reply, and the thread is open again before the later try: that try doesn't
-/// announce the dropped fix, and the next round takes the thread.
+/// announce the dropped fix or ask for a person, and the next round takes the thread.
 #[test]
 fn a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try() {
     with_fake_gh(
@@ -10619,18 +10641,29 @@ fn a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try
             f.state["threads"][0]["isResolved"] = json!(false);
             f.github_fails("ReplyToReviewThread:human", None);
 
-            wait_for("the round's comment", || f.summaries().len() == 1).await;
-            assert_eq!(
-                tried_in(f.summaries()[0]["body"].as_str().unwrap()),
-                ["human-initial"]
-            );
+            let expected = "1 thread whose fix wasn't pushed is open again for the next round.";
+            let (_, card) = f.says_after(0, expected).await;
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert_review_update(&card, body, expected);
+            assert_eq!(tried_in(body), ["human-initial"]);
             let replies = f.calls("ReplyToReviewThread");
             assert_eq!(replies.len(), 1, "{replies:?}");
             assert_eq!(replies[0]["id"], "human");
             assert!(f.calls("ResolveReviewThread").is_empty());
             assert_eq!(f.head(), f.signed);
 
-            f.update_review(2, |_| {}).await;
+            wait_for("the next round", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            let seen = f.seen.lock().unwrap().clone();
+            assert!(
+                seen.iter().all(|p| p.waiting != Some(Waiting::Person)),
+                "{seen:?}"
+            );
+            f.reviewer.release_run.notify_one();
             wait_for("the reopened thread answered", || f.summaries().len() == 2).await;
             let replies = f.calls("ReplyToReviewThread");
             assert_eq!(replies[1]["id"], "fix");

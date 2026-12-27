@@ -470,39 +470,31 @@ pub(super) enum ReviewPoll {
 
 pub(super) enum ReviewHead {
     Current,
+    /// Only clean merges of the base moved it, to this commit.
     BaseMerged(String),
-    Moved { to: String, by_login: bool },
+    /// Something else moved it: the new head, and who wrote it.
+    Moved(String),
 }
 
-impl ReviewHead {
-    /// Only a verified merge of the base can restart the same round.
-    pub(super) fn restart_on(self) -> Result<Option<String>> {
-        match self {
-            Self::Current => Ok(None),
-            Self::BaseMerged(head) => Ok(Some(head)),
-            Self::Moved { to, .. } => bail!("head moved to {to} while addressing comments"),
-        }
-    }
-}
-
-/// The host falls back to the Git author when it has no login. Only a distinct
-/// attribution identifies an account, regardless of how the Git name is spelled.
+/// The moved head `commit` and its author: the login or name the host reported, else the Git
+/// author if the clone has the commit.
 async fn moved_to(wt: &Worktree, commit: &str, reported: Option<&str>) -> ReviewHead {
     let short: String = commit.chars().take(7).collect();
-    let args = ["show", "-s", "--format=%an", commit, "--"];
-    let local = match crate::changed_tests::git(&wt.path, &args).await {
-        Ok(author) => Some(crate::runs::one_line(&author)),
-        Err(_) => None,
+    let author = match reported {
+        Some(author) => Some(author.to_owned()),
+        None => {
+            let args = ["show", "-s", "--format=%an", commit, "--"];
+            let local = crate::changed_tests::git(&wt.path, &args).await;
+            local.ok().map(|author| crate::runs::one_line(&author))
+        }
     };
-    let by_login = reported.is_some() && reported != local.as_deref();
-    let to = match reported.or(local.as_deref()) {
+    ReviewHead::Moved(match author {
         Some(author) => {
-            let author = crate::redact::redact(author).0;
+            let author = crate::redact::redact(&author).0;
             format!("`{short}` by {}", crate::outbound::code_span(&author, 0))
         }
         None => format!("`{short}`"),
-    };
-    ReviewHead::Moved { to, by_login }
+    })
 }
 
 /// How often [`review_head`] reads a moved head: the branch can move again between a read and
@@ -570,7 +562,7 @@ where
         let Some(base) = base.filter(|base| {
             current.base.as_deref() == Some(*base) && next.id == tip.id && next.branch == tip.branch
         }) else {
-            bail!("{moved}");
+            return Ok(moved_to(wt, &next.commit, current.head_author.as_deref()).await);
         };
         match only_base_merged(wt, repo, creds, tip, next, base)
             .await

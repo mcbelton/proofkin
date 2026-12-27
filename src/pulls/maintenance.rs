@@ -155,17 +155,18 @@ pub(crate) struct RetryRound {
     pub(crate) loaded: Option<String>,
     /// The waits for the machine so far ([`Self::loaded`]).
     load_waits: usize,
-    /// The heads that clean merges of the base moved the pull request to during a review
-    /// round's tries (#3959), each of which cost it that try.
+    /// The heads that clean merges of the base moved the pull request to while a review round
+    /// ran (#3959): it carried its checked work onto each, or ran its model again there.
     base_merges: Vec<String>,
     /// The clean merge of the base a review round starts again on: until its next try checked
     /// what moved the head since, no other push is taken over (#3959).
     pub(crate) restarts_on: Option<String>,
 }
 
-/// How many times a review round starts again for free because its base was merged in while it
-/// ran (#3959): each time runs the model again, so a busy base can't restart it forever.
-const BASE_RESTARTS: usize = 2;
+/// How many times a review round goes on for free after its base was merged in while it ran
+/// (#3959): each time checks its work or runs the model again, so a busy base can't keep it
+/// going forever.
+const BASE_MOVES: usize = 2;
 
 /// A change of inputs revises the same round, not a new try or another budgeted round.
 /// Count across reads (before checks and before push) and delayed tries.
@@ -188,7 +189,7 @@ impl CommentUpdates {
         const MAX_CONTINUATIONS: usize = 2;
         self.take(
             MAX_CONTINUATIONS,
-            can_continue && changes.unavailable.is_empty(),
+            can_continue && changes.unavailable.is_empty() && changes.reopened.is_empty(),
         )
     }
 
@@ -221,6 +222,8 @@ pub(crate) struct ThreadChanges {
     pub(crate) changed: Vec<ReviewThread>,
     pub(crate) new: Vec<ReviewThread>,
     pub(crate) unavailable: Vec<String>,
+    /// Threads whose unpushed fix the round dropped that are open again, for the next round.
+    pub(crate) reopened: Vec<String>,
 }
 
 impl ThreadChanges {
@@ -250,11 +253,16 @@ impl ThreadChanges {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.new.is_empty() && self.unavailable.is_empty()
+        self.changed.is_empty()
+            && self.new.is_empty()
+            && self.unavailable.is_empty()
+            && self.reopened.is_empty()
     }
 
     pub(crate) fn skips(&self, id: &str) -> bool {
-        self.changed.iter().any(|t| t.id == id) || self.unavailable.iter().any(|t| t == id)
+        self.changed.iter().any(|t| t.id == id)
+            || self.unavailable.iter().any(|t| t == id)
+            || self.reopened.iter().any(|t| t == id)
     }
 
     fn apply(&self, threads: &mut Vec<ReviewThread>) {
@@ -462,7 +470,12 @@ impl KeptRound {
                 changes.changed.retain(|t| t.id != reply.thread.id);
                 changes.unavailable.retain(|id| *id != reply.thread.id);
             } else if reply.dropped && !changes.skips(&reply.thread.id) {
-                changes.unavailable.push(reply.thread.id.clone());
+                let id = reply.thread.id.clone();
+                if current.candidates.iter().any(|thread| thread.id == id) {
+                    changes.reopened.push(id);
+                } else {
+                    changes.unavailable.push(id);
+                }
             }
         }
         if changes.is_empty() {
@@ -560,6 +573,7 @@ impl RetryRound {
             self.load_waits = 0;
             self.wait = None;
             self.done = false;
+            self.base_merges.clear();
         } else if self.review.edits.is_some() {
             // The grant belonged to the stopped request. The new one sets its own.
             self.review.granted = false;
@@ -585,7 +599,7 @@ impl RetryRound {
     }
 
     /// Starts the round's tries over because its head moved, not because a person asked: the
-    /// merges of its base still count ([`BASE_RESTARTS`]).
+    /// merges of its base still count ([`BASE_MOVES`]).
     pub(crate) fn follow_head(&mut self) {
         let base_merges = std::mem::take(&mut self.base_merges);
         let restarts_on = self.restarts_on.take();
@@ -594,24 +608,31 @@ impl RetryRound {
         self.restarts_on = restarts_on;
     }
 
-    /// Starts a review round's tries over on `head`, a clean merge of `base` made during its
-    /// try, without that try's unposted work. Fails once too many tries ended so. Work GitHub
-    /// has goes on without another model run, so it isn't counted.
+    /// Counts `head`, a clean merge of `base` made while a review round ran. Fails, naming the
+    /// merges, once the round has gone on after too many ([`BASE_MOVES`]).
+    pub(crate) fn count_base_merge(&mut self, base: &str, head: &str) -> anyhow::Result<()> {
+        self.base_merges.push(head.to_owned());
+        if self.base_merges.len() <= BASE_MOVES {
+            return Ok(());
+        }
+        let heads: Vec<String> = self
+            .base_merges
+            .iter()
+            .map(|head| format!("`{}`", head.chars().take(7).collect::<String>()))
+            .collect();
+        Err(WorkFailed::hold(anyhow::anyhow!(
+            "{base} was merged into the branch {} times while the round ran ({})",
+            heads.len(),
+            heads.join(", ")
+        )))
+    }
+
+    /// Starts a review round's tries over on `head`, a clean merge of `base` made during a try
+    /// that has no checked work to carry onto it. Work GitHub has goes on without another
+    /// model run, so it isn't counted.
     pub(crate) fn follow_base_merge(&mut self, base: &str, head: &str) -> anyhow::Result<()> {
         if !self.kept.as_ref().is_some_and(KeptRound::posted) {
-            self.base_merges.push(head.to_owned());
-            if self.base_merges.len() > BASE_RESTARTS {
-                let heads: Vec<String> = self
-                    .base_merges
-                    .iter()
-                    .map(|head| format!("`{}`", head.chars().take(7).collect::<String>()))
-                    .collect();
-                return Err(WorkFailed::hold(anyhow::anyhow!(
-                    "{base} was merged into the branch during each of the round's {} tries ({})",
-                    heads.len(),
-                    heads.join(", ")
-                )));
-            }
+            self.count_base_merge(base, head)?;
             self.kept = None;
         }
         self.follow_head();
