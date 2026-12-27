@@ -12,14 +12,22 @@ In this order:
 
 | Group | What is in it |
 |---|---|
-| **Needs you** | A failed step, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961; a step that timed out after making progress can also **Try again now**, #2962, and runs again at once inside its run); or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start waits on a failed wait or an overlap with other work. |
+| **Needs you** | A failed step, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961; a step that timed out after making progress can also **Try again now**, #2962, and runs again at once inside its run); or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start is blocked or waits on stuck work. |
 | **Running** | Work a model or check is doing now. |
 | **Waiting** | Queued, or waiting for other plans, pull requests, GitHub, a free slot or folder. |
 | **Ended** | Done, cancelled or resumed. Work that ended before today (by your clock) is in **Ended before today** inside it. |
 
 A plan and the runs that resume it are one card, in the group of its newest run: a plan
 that failed and is being resumed shows under **Running**. A card moves to its new group as
-its work changes.
+its work changes. A pull request step shows its number on the card, including when a
+resumed step is shown under the original plan.
+
+A plan waiting for overlapping work stays in **Waiting** unless it needs a decision
+(#1094, #4176). When Proofkin is following the pull request, the wait links to its step
+and shows the current plan, any plan it automatically resumed, the peer and the step's
+progress. If the step needs a person, failed without a resume, or needs an owner to merge,
+release a hold or sign off, the waiting plan moves to **Needs you** and says why.
+**Not a real overlap** and **Start without waiting** stay on the waiting plan in either group.
 
 Each group's heading is a button that collapses or expands it, with its count: *Running 3*,
 or *Running 1 of 3* while the filters or the find hide some. A group they hide all of says

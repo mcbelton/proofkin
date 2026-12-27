@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PULL-WAIT-4176",
+      "area": "plans",
+      "claim": "Tasks links a pull request wait to the step following that pull request in the same repository, preferring the running resume to the failed attempt. It names the plan, step, automatic predecessor, peer and current status. The step and the original plan's continuation line show the pull request number during checks. A moving overlap stays in Waiting; a step needing a person, a failed step without a resume, an owner merge or a sign-off makes its waiting plan count once in Needs you. Both groups keep Not a real overlap and Start without waiting on that plan.",
+      "tests": [
+        "lib::ui::live::an_overlap_wait_follows_the_automatic_resume_while_its_ship_step_runs_checks",
+        "lib::ui::live::an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume",
+        "lib::ui::live::a_whole_plan_overlap_follows_its_resumed_ship_or_an_owner_signoff",
+        "ui::the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top",
+        "ui::a_stopped_plans_card_leads_with_the_plan_its_work_goes_on_in",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

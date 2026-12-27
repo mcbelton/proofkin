@@ -3,6 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -460,7 +461,7 @@ struct TaskView {
     #[serde(skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
     /// For a step of a running plan: whether its owner paused the plan or the step (#1035).
-    #[serde(skip_serializing_if = "StepPauses::is_empty")]
+    #[serde(skip)]
     paused: StepPauses,
     /// For a plan step: what the plan view's step card, Timeline and table show of it beyond
     /// the fields above (#1399, see [`plan_view`]).
@@ -507,16 +508,36 @@ struct TaskView {
 struct TaskFields<'a> {
     #[serde(flatten, with = "TaskView")]
     task: &'a TaskView,
+    #[serde(skip_serializing_if = "StepPauses::is_empty")]
+    paused: Cow<'a, StepPauses>,
     state: Status,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     clear_keeps: bool,
 }
 
 impl TaskView {
+    fn wait_work(&self, wait: &crate::plan::Wait) -> Option<&crate::plan::waits::WaitWork> {
+        self.plan_run
+            .waits
+            .iter()
+            .find(|line| &line.wait == wait)?
+            .work
+            .as_deref()
+    }
+
     fn fields(&self) -> TaskFields<'_> {
         let state = self.state();
+        // Show the same live work on the card's active waits without writing
+        // another plan's progress into its pause controls or checkpoint.
+        let mut paused = Cow::Borrowed(&self.paused);
+        for (i, on) in self.paused.waits.iter().enumerate() {
+            if let Some(work) = self.wait_work(&on.wait) {
+                paused.to_mut().waits[i].work = Some(Box::new(work.clone()));
+            }
+        }
         TaskFields {
             task: self,
+            paused,
             state,
             clear_keeps: Self::keeps(self.finished(), state),
         }

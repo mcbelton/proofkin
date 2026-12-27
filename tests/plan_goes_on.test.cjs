@@ -21,7 +21,7 @@ const sandbox = Object.assign(loadApp({}), {
   signIn: Promise.resolve(), authLost: false, token: "token",
   fetch: async () => assert.fail("no request was expected"),
   toast: () => {},
-  state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], runSuperseded: [] },
+  state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], runSuperseded: [], mergeFreeze: null },
   autoResumeEnabled: true,
   openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),
   stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
@@ -86,6 +86,26 @@ function goesOnCases() {
   assert.match(chip.className, /\bresumed\b/);
   assert.equal(chip.textContent, "b local in plan 20");
   assert.equal(chip.getAttribute("aria-label"), "b, local, in plan 20: Resumed in plan 20. Go to plan 20");
+
+  // Checks needn't mention the pull request. Both the outer card and the resumed
+  // plan's own chip still name it, even with the steps closed.
+  const ship = step(4271, 4269, "ship", "running", {
+    pull_request: true, card: { continuing_pull: { number: 4170, url: "https://github.com/acme/app/pull/4170" } },
+    target: "belton-devbox2:app", peer: "belton-devbox2", progress: { text: "running check clippy (2 of 3)" },
+  });
+  sandbox.openPlans.set(4269, false);
+  show({
+    tasks: [step(4104, 4102, "ship", "failed", { run: "original" }),
+      step(4270, 4269, "docs", "running", { resumes: "original" }), { ...ship, resumes: "original" }],
+    runs: [{ id: "original" }],
+    runLinks: [{ id: "again", resumes: "original", automatic: { try_number: 1, tries: 3 } }],
+  });
+  assert.equal(lead(4102).textContent, "Its work goes on in plan 4269 · ship (#4170) runs there on belton-devbox2");
+  assert.ok(card(4269).querySelectorAll(".step-chip").some((chip) => chip.textContent.startsWith("ship (#4170) ")));
+  show({ tasks: [{ ...ship, pull: { number: 4171, url: "https://github.com/acme/app/pull/4171" } }] });
+  const standalone = card(4269).querySelector(".step-chip");
+  assert.match(standalone.textContent, /^ship \(#4171\) /);
+  assert.match(standalone.getAttribute("aria-label"), /^ship \(#4171\),/);
 
   // Plan 40's step was cancelled, and plan 41, a new plan on its issue, did the work and
   // merged pull request #9: the tracker says plan 41 superseded plan 40's run.

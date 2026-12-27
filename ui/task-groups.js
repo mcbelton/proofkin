@@ -1,7 +1,7 @@
 // Proofkin web UI: Tasks grouped by status (#2498). Each plan family (a plan and the runs that
 // resume it, ui/plan-family.js) and each task on its own is one item, in the group its newest
 // run says: Needs you (a failed or paused step, a held merge, a sign-off or question waiting for
-// the owner, a plan whose start waits for its owner or for an overlap; not a failed run a later
+// the owner, a plan whose start waits for its owner or for stuck work; not a failed run a later
 // plan superseded by doing its work, #2785, nor a failed step an automatic or queued resume
 // follows while its run goes on, #2961), Running, Waiting
 // (queued, or waiting for plans, pull requests or a slot), then Ended (done, cancelled or
@@ -53,7 +53,7 @@ const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
 
 /** Whether step or task `s`, still going, waits for its owner: paused (by its owner, or by its
  * peer), its merge held, a sign-off or question for the owner, a .proofkin/ change for the owner
- * to approve, or its plan's start held by a wait that failed or an overlap. A step that goes on
+ * to approve, or its plan's start held by a blocked wait or stuck work. A step that goes on
  * by itself once the peer holding its branch is back (its progress `waiting` for `holder`,
  * #4013) doesn't. */
 function taskGroupWaitsForYou(s) {
@@ -64,7 +64,7 @@ function taskGroupWaitsForYou(s) {
   if (s.status === "running" && s.progress?.needs) return true;
   // A .proofkin/ change left to its owner to approve: Merge as owner… on its card (#3040).
   if (s.status === "running" && s.progress?.owner_merge && !s.progress.owner_merge.approved) return true;
-  return (s.paused?.waits ?? []).some((w) => w.blocked || w.files?.length);
+  return (s.paused?.waits ?? []).some((w) => w.blocked || w.work?.stuck);
 }
 
 /** Whether the run of `steps` is one later plans superseded by finishing every issue it worked
@@ -99,7 +99,7 @@ function taskGroupOf(steps) {
  * else its pull request's or issue's. */
 function taskGroupRepoOf(t) {
   const of = typeof paneFindRepoOf === "function" ? paneFindRepoOf : () => null;
-  return t.shape?.repo ?? of(t.pull?.url) ?? of(t.issue?.url) ?? of(t.plan_issue?.url) ?? null;
+  return t.shape?.repo ?? of(planStepPull(t)?.url) ?? of(t.issue?.url) ?? of(t.plan_issue?.url) ?? null;
 }
 
 /** Midnight today, by `now`'s clock. */
@@ -180,7 +180,7 @@ function taskGroupItems(tasks, links = [], now = Date.now()) {
     item.repos = [...new Set(item.steps.map(taskGroupRepoOf).filter(Boolean))];
     item.priority = item.kind === "plan" ? item.newest[0]?.plan_run?.priority ?? "normal" : null;
     item.has = [
-      item.steps.some((s) => s.pull?.url || s.pull?.number != null) ? "pull" : null,
+      item.steps.some(planStepPull) ? "pull" : null,
       item.newest.some((s) => taskGroupGoing(s) && s.paused?.merge) ? "held" : null,
     ].filter(Boolean);
     item.total = item.newest.length;

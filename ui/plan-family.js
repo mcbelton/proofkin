@@ -287,10 +287,12 @@ function planGoesOn(p, plans, offer, superseded = []) {
   const resumed = planFamilyResume(p, plans, offer).resumedIn;
   if (resumed) {
     const where = resumed.plan != null ? `plan ${resumed.plan}` : resumed.run != null ? `run ${resumed.run}` : "a new run";
-    const running = resumed.plan != null ? plans?.get(resumed.plan)?.steps.find((s) => s.status === "running") : null;
-    const peer = running && (typeof peerShown === "function" ? peerShown(running.target) : running.target);
-    const more = running ? `${running.step} runs there${peer ? ` on ${peer}` : ""}` : null;
-    return { plan: resumed.plan, run: resumed.run, text: `Its work goes on in ${where}`, more, pulls: [] };
+    const active = plans?.get(resumed.plan)?.steps.filter((s) => s.status === "running") ?? [];
+    const running = active.find(planStepPull) ?? active[0];
+    const peer = running && peerShown(running.peer ?? running.target);
+    const more = running ? `${running.step}${planStepPullLabel(running)} runs there${peer ? ` on ${peer}` : ""}` : null;
+    const pulls = active.filter((s) => s !== running).map(planStepPull).filter(Boolean);
+    return { plan: resumed.plan, run: resumed.run, text: `Its work goes on in ${where}`, more, pulls };
   }
   const later = p.continuedIn ?? [];
   const continued = later.find((id) => plans?.get(id) && planFamilyNewest(plans, plans.get(id).root).steps.some(planFamilyGoing))
@@ -398,7 +400,7 @@ function planResumedLink(r) {
 }
 
 /** The line a stopped card leads with when its work goes on elsewhere (`g`, see planGoesOn):
- * "Its work goes on in plan 71 · ship runs there on worker", a link to where, with the pull
+ * "Its work goes on in plan 71 · ship (#4170) runs there on worker", a link to where, with the pull
  * requests that did the work; for a failed run no longer needed, "No longer needed: #2698
  * fixed by plan 74 (#2707)"; for a run later plans finished only some issues of, "#10
  * finished by plan 74 (#2707); still to do: #20". The issues other plans than the one named
@@ -421,7 +423,7 @@ function planGoesOnLine(g) {
       ...others);
   }
   const pulls = g.pulls?.length ? [" · pull request ", ...refs(g.pulls, "Pull request")] : [];
-  return el("p", { class: "task-meta plan-goes-on" }, planResumedLink(g), g.more ? ` · ${g.more}` : null, ...pulls);
+  return el("p", { class: "task-meta plan-goes-on" }, planResumedLink(g), g.more ? wholeWords(` · ${g.more}`) : null, ...pulls);
 }
 
 /** Plan `p`'s Resume… controls (`plans`, its family; `offer`, what resumeOffer says of it),
