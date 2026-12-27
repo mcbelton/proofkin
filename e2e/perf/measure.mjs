@@ -121,6 +121,7 @@ export class NetworkLog {
     // Time the stream's opening, not its lifetime. Use Chromium's clock so a backlog
     // of DevTools messages in the test runner can't hide or invent a slow answer.
     if (request.ms === null && (request.end !== null || (request.stream && request.status !== null))) {
+      request.answeredAt = at;
       request.ms = params.timestamp === undefined || request.timestamp === undefined
         ? at - request.start
         : (Math.round(params.timestamp * 1e6) - Math.round(request.timestamp * 1e6)) / 1000;
@@ -156,6 +157,26 @@ export class NetworkLog {
     }
   }
 
+  /** Read Chromium's copy after the measured window, not a second request to the boss.
+   * Keep each pair together: the longest wait needn't be on the slowest read. */
+  async readStateTimings(cdp, from, to) {
+    for (const r of this.requests.values()) {
+      if (r.endpoint !== "GET /api/state" || r.start < from || r.start > to
+          || r.failed || r.ms === null || r.answeredAt > to || r.status >= 400) continue;
+      // A conditional 304 has no JSON. Charge its whole time rather than guessing a wait.
+      if (r.status === 304) {
+        r.state = { ms: r.ms, own_ms: null, refresh_wait_ms: null, refresh_in_flight: null };
+        continue;
+      }
+      try {
+        const { body, base64Encoded } = await cdp.send("Network.getResponseBody", { requestId: r.id });
+        r.state = stateTiming(r.ms, JSON.parse(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body));
+      } catch (err) {
+        r.timingError = `could not measure refresh wait: ${err.message}`;
+      }
+    }
+  }
+
   /**
    * What the requests `filter` keeps cost from `from` to `to`: the requests that started then,
    * the bytes that came then (a stream opened before counts what it sent in the window), and
@@ -177,7 +198,10 @@ export class NetworkLog {
         e.requests += 1;
         requests += 1;
         if (r.failed || r.status >= 400) e.failure = r.failed ? "request failed" : `HTTP ${r.status}`;
-        if (r.ms === null) e.pending_ms = Math.max(e.pending_ms ?? 0, to - r.start);
+        if (r.timingError) e.failure = r.timingError;
+        if (r.state) (e.state_answers ??= []).push(r.state);
+        // A request can finish while we collect the trace and bodies after the quiet cap.
+        if (r.ms === null || r.answeredAt > to) e.pending_ms = Math.max(e.pending_ms ?? 0, to - r.start);
         else e.ms = Math.max(e.ms, r.ms);
       }
       e.bytes += got;
@@ -195,6 +219,19 @@ export class NetworkLog {
       .map(staticFile);
   }
 }
+
+/** A `GET /api/state` read that took `ms`, split by what its JSON `answer` says of the refresh. */
+export function stateTiming(ms, answer) {
+  const wait = answer.state_refresh_wait_ms;
+  if (!Number.isFinite(wait) || wait < 0 || wait > ms) throw new Error("invalid state_refresh_wait_ms");
+  const active = answer.state_refresh_in_flight;
+  if (typeof active !== "boolean") throw new Error("invalid state_refresh_in_flight");
+  return { ms, own_ms: ms - wait, refresh_wait_ms: wait, refresh_in_flight: active };
+}
+
+/** Whether a state read waited for a refresh. One that came too late, or that only saw a
+ * refresh for the state's age, measures no wait. */
+export const waited = (read) => read?.refresh_in_flight === true && read.refresh_wait_ms > 0;
 
 /**
  * A static file as the report shows it: whether it came compressed (judged only for types that

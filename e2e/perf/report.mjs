@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { waited } from "./measure.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -89,6 +90,39 @@ function describeFile(f, missing) {
   return `${f.path} (${f.type || "no type"}): Cache-Control ${f.cache_control || "none"}${f.etag ? "" : ", no ETag"}`;
 }
 
+/** Only the 10x steady-state budget excludes change waits. Judge every read, not just
+ * the slowest total. Old reports and bodyless answers still pay their full time. */
+function steadyEndpoint(e, timed) {
+  if (e.endpoint !== "GET /api/state" || e.failure || e.pending_ms != null) return e;
+  const answers = e.state_answers;
+  if (!timed && answers === undefined) return e;
+  const valid = (a) => Number.isFinite(a?.ms) && a.ms >= 0 && (
+    (a.refresh_wait_ms === null && a.own_ms === null && a.refresh_in_flight === null)
+    || (typeof a.refresh_in_flight === "boolean" && Number.isFinite(a.refresh_wait_ms)
+      && a.refresh_wait_ms >= 0 && a.refresh_wait_ms <= a.ms && a.own_ms === a.ms - a.refresh_wait_ms)
+  );
+  if (!Array.isArray(answers) || !answers.length || answers.length !== e.requests
+      || !answers.every(valid) || Math.max(...answers.map((a) => a.ms)) !== e.ms) {
+    return { ...e, failure: "incomplete state timings" };
+  }
+  return {
+    ...e, ms: Math.max(...answers.map((a) => a.own_ms ?? a.ms)),
+    refresh_wait_ms: Math.max(...answers.map((a) => a.refresh_wait_ms ?? 0)),
+  };
+}
+
+function budgetValue(results, b, path) {
+  const value = valueAt(results, path);
+  if (!Array.isArray(value)) return value;
+  const steady = (e) => steadyEndpoint(e, results.cold?.settle_ms != null);
+  if (b.id === "cold-slowest-endpoint") return value.map(steady);
+  // The wait the budget above leaves out.
+  if (b.id === "cold-refresh-wait") return value.filter((e) => e.endpoint === "GET /api/state").map(steady);
+  // A read that didn't wait never saw the change's refresh: it can't pass at 0 ms.
+  if (b.id === "after-change-refresh-wait") return value.filter(waited);
+  return value;
+}
+
 /** At most `n` of `list`, in its order: the first of each `kind` before a second of any, so
  * many long tasks of one kind (such as the frames a redraw lays out) don't hide another kind. */
 function eachKindFirst(list, kind, n) {
@@ -105,7 +139,7 @@ function eachKindFirst(list, kind, n) {
 function behind(results, b) {
   const lines = [];
   for (const from of b.behind ?? []) {
-    const value = valueAt(results, from.from);
+    const value = budgetValue(results, b, from.from);
     if (from.kind === "endpoints") {
       const key = from.by ?? "bytes";
       const list = (value ?? []).filter((e) => from.over_limit ? e.failure || e.pending_ms != null || e[key] > b.limit : e[key] > 0)
@@ -145,7 +179,7 @@ export function judge(results, budgets) {
     },
   ]);
   return checks.map((b) => {
-    let value = valueAt(results, b.measure);
+    let value = budgetValue(results, b, b.measure);
     if (b.max) {
       value = Array.isArray(value) && value.length && value.every((e) => Number.isFinite(e[b.max]) && !e.failure && e.pending_ms == null)
         ? Math.max(...value.map((e) => e[b.max])) : null;
@@ -224,6 +258,15 @@ function result(v) {
 
 const redrawCells = (r) => (r ? `${number(r.script)} / ${number(r.style)} / ${number(r.layout)} / ${number(r.paint)} ms` : "—");
 
+function stateTimings(answers) {
+  if (!Array.isArray(answers)) return "";
+  return table(["GET /api/state", "Total", "Own time", "Refresh wait", "Refresh in flight at read"],
+    answers.map((a, i) => [
+      `Read ${i + 1}`, amount(a?.ms, "ms"), amount(a?.own_ms, "ms"), amount(a?.refresh_wait_ms, "ms"),
+      typeof a?.refresh_in_flight === "boolean" ? (a.refresh_in_flight ? "yes" : "no") : "—",
+    ]));
+}
+
 /** The report in Markdown: the budgets' table, each missed budget with what is behind it, and
  * the numbers measured. */
 export function markdown(results, verdicts) {
@@ -261,15 +304,28 @@ export function markdown(results, verdicts) {
     if (run === results.live_shaped && run.fixture && run.viewport) {
       out.push(`${number(run.fixture.tasks)} tasks, ${number(run.fixture.runs)} runs at ${run.viewport.width} × ${run.viewport.height}.`, "");
     }
+    if (typeof c.refresh_in_flight === "boolean") {
+      out.push(`Refresh in flight before settling: **${c.refresh_in_flight ? "yes" : "no"}**.`
+        + ` Boss settle time: **${amount(c.settle_ms, "ms")}**.`, "");
+      if (run === results) {
+        out.push("The 10x budget uses the largest own time across all answers, excluding change-refresh waits.", "");
+      }
+    }
     out.push(
       `Interactive at ${number(c.interactive_ms)} ms (ready at ${number(c.ready_ms)} ms, first contentful paint at`
       + ` ${c.fcp_ms === null || c.fcp_ms === undefined ? "—" : `${number(c.fcp_ms)} ms`}, DOMContentLoaded at ${number(c.dcl_ms ?? 0)} ms);`
       + ` the API quiet at ${number(c.settled_ms)} ms${c.settled_capped ? " (it never went quiet: measured up to then)" : ""}.`
       + ` ${number(c.requests)} API requests, ${size(c.api_bytes)}; longest task ${amount(c.longest_task_ms, "ms")};`
       + ` redraw (script / style / layout / paint) ${redrawCells(c.redraw)}.`, "");
-    out.push(table(["Endpoint", "Requests", "Bytes", "Slowest"], (c.endpoints ?? [])
+    out.push(table(["Endpoint", "Requests", "Bytes", "Slowest total"], (c.endpoints ?? [])
       .map((e) => [e.endpoint, number(e.requests), size(e.bytes),
         e.pending_ms != null ? `pending after ${amount(e.pending_ms, "ms")}` : amount(e.ms, "ms")])), "");
+    out.push(stateTimings(c.endpoints?.find((e) => e.endpoint === "GET /api/state")?.state_answers), "");
+  }
+  if (results.after_change?.state) {
+    const state = results.after_change.state;
+    out.push("### Read after a change: 10x", "", stateTimings(state.state_answers), "");
+    if (state.failure || state.pending_ms != null) out.push(describeEndpoint(state, "ms"), "");
   }
   const live = results.live;
   if (live) {
