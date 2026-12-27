@@ -99,6 +99,7 @@ const sections = {
     // Its peer paused, a step is Paused; waiting for the peer holding its branch, it isn't (#4013).
     assert.equal(of({ status: "waiting", progress: { phase: "peer_paused" } }), "paused");
     assert.equal(of({ status: "waiting", progress: { phase: "peer_paused", waiting: "holder" } }), "waiting");
+    assert.equal(of({ status: "waiting", progress: { phase: "peer_paused", waiting: "upgrade" } }), "waiting"); // #4163
     // A task that ended is toasted as its chip says it: a timeout or a lost peer never as failed.
     const ended = (task) => [...run(`taskEndedToast(${JSON.stringify(task)})`)];
     assert.deepEqual(ended({ id: 4, status: "failed", state: "timed_out" }), ["Task #4 timed out", "error"]);

@@ -146,6 +146,17 @@ const settled = () => new Promise((resolve) => setImmediate(resolve));
   assert.equal(part("#move-submit").textContent, "Move step");
   assert.match(part("#move-intro").textContent, /^Send a step that hasn't started/);
 
+  // A pinned step waiting to upgrade moves without stopping anything on the draining peer.
+  const reason = "waits for worker to upgrade to v0.40.0 (2 steps still run there)";
+  const pinned = card.taskNode(model({
+    status: "waiting", progress: { phase: "peer_paused", waiting: "upgrade", text: reason },
+  }), true);
+  assert.ok(pinned.textContent.includes(reason), pinned.textContent);
+  const movePinned = button(pinned, "Move to…");
+  assert.equal(movePinned.attrs.title, unstarted.attrs.title);
+  movePinned.listeners.click({ currentTarget: movePinned });
+  assert.deepEqual(part("#move-to").children.map((o) => o.attrs.value), ["@worker2", "#devboxes"]);
+
   // A pull request step moves once its pull request is open: it is taken over there, and a review
   // or CI-fix round in progress goes on there (#1600).
   const round = { phase: "running", text: "conflict update with main at `abc1234` · attempt 1 of 2: the model is resolving conflicts" };

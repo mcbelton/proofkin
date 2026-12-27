@@ -70,8 +70,9 @@ function statusOfTask(t) {
   if (going && progress.waiting === "merge" && t.paused?.merge) return "needs_you";
   if (t.status === "running" && (progress.waiting === "person" || progress.merge_left || progress.merge_owner || progress.retry || (progress.owner_merge && !progress.owner_merge.approved))) return "needs_you";
   if (going && progress.phase === "reconnecting") return "lost_contact";
-  // One that waits for the peer holding its branch goes on by itself (#4013).
-  if (going && progress.phase === "peer_paused" && progress.waiting !== "holder") return "paused";
+  // One that waits for the peer holding its branch (#4013), or for its peer's upgrade (#4163),
+  // goes on by itself.
+  if (going && progress.phase === "peer_paused" && !["holder", "upgrade"].includes(progress.waiting)) return "paused";
   if (t.status === "waiting" && (t.paused?.plan || t.paused?.step)) return "paused";
   if (t.status === "running" && (progress.waiting || progress.phase === "queued")) return "waiting";
   return statusEntry(t.status) ? t.status : "waiting";

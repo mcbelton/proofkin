@@ -329,6 +329,7 @@ mod tests {
             rounds,
             now: false,
             installing: false,
+            running: 0,
             holds: Vec::new(),
         }
     }

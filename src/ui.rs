@@ -1563,7 +1563,7 @@ impl Shared {
                     .collect();
                 // The upgrade request it accepted and hasn't finished: since when (`since`, Unix
                 // seconds, kept across this boss's restart), whether it drains (no new squad or
-                // #any steps) with this boss's steps left, and what holds it (#2898): this
+                // #any steps) with the number still running, and what holds it (#2898): this
                 // boss's steps it runs and its pull request steps' rounds in progress there.
                 let upgrade_wait = upgrade_waits.get(&p.id).map(|wait| {
                     json!({
@@ -1574,7 +1574,7 @@ impl Shared {
                         "rounds_drain": wait.rounds,
                         "now": wait.now,
                         "installing": wait.installing,
-                        "steps_left": self.agent.pending_steps_to(p.id),
+                        "steps_left": if wait.draining { wait.running } else { self.agent.pending_steps_to(p.id) },
                         "holds": wait.holds,
                     })
                 });
@@ -1595,7 +1595,7 @@ impl Shared {
                         })
                     })
                     .collect();
-                json!({
+                let mut peer = json!({
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
@@ -1654,7 +1654,13 @@ impl Shared {
                     "models": p.models,
                     "offers": p.offers,
                     "model_warnings": model_warnings,
-                })
+                });
+                // Pinned steps still wait during a restart or retry, after the request ends.
+                let waiting = self.agent.steps_waiting_for_upgrade(&p.name);
+                if !waiting.is_empty() {
+                    peer["waiting_for_upgrade"] = json!(waiting);
+                }
+                peer
             })
             .collect();
         let allowlist = self.agent.trusted();

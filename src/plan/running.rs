@@ -22,8 +22,8 @@ use super::fan_in;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
 use super::holder_waits::{
-    Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, disconnected, fails,
-    holder_of, other_makes, patience, presence,
+    Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, awaiting_upgrade,
+    disconnected, fails, holder_of, other_makes, patience, presence,
 };
 use super::live_squads::LiveSquads;
 use super::m365::{
@@ -31,8 +31,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, add_note, folder_queue_card,
-    pause_wait, queued_folder, still_branch_here, waits_for_member,
+    BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, UpgradeHold, add_note,
+    folder_queue_card, pause_wait, queued_folder, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -378,8 +378,12 @@ impl UpgradeWait {
     /// The step's end when the peer didn't come back in time: a machine stop, which the boss
     /// resumes by itself.
     fn gave_up(&self) -> StepState {
+        self.stopped("was installing a Proofkin upgrade")
+    }
+
+    fn stopped(&self, did: &str) -> StepState {
         let why = format!(
-            "{} was installing a Proofkin upgrade and didn't come back within {} s",
+            "{} {did} and didn't come back within {} s",
             self.peer,
             self.grace.as_secs()
         );
@@ -398,6 +402,32 @@ impl UpgradeWait {
 impl Drop for UpgradeWait {
     fn drop(&mut self) {
         self.timer.abort();
+    }
+}
+
+/// The steps whose peer went away while they waited for its upgrade (#4163), by step: each
+/// waits on for the grace a lost connection gets, counted from when the peer went away.
+#[derive(Default)]
+struct UpgradeAways(HashMap<String, UpgradeWait>);
+
+impl UpgradeAways {
+    /// Whether step `id` waits on for `peer`, away now.
+    fn waits(&mut self, id: &str, peer: &str, grace: Duration) -> bool {
+        if self.0.get(id).is_none_or(|wait| wait.peer != peer) {
+            self.0.insert(id.to_owned(), UpgradeWait::new(peer, grace));
+        }
+        !self.0[id].over()
+    }
+
+    /// The end of step `id`, whose peer didn't come back in time: a machine stop.
+    fn gave_up(&mut self, id: &str) -> Option<StepState> {
+        let wait = self.0.remove(id)?;
+        Some(wait.stopped("went away while this step waited for its upgrade"))
+    }
+
+    /// When the peer that step `id` waited for went away, once it no longer waits for it here.
+    fn left(&mut self, id: &str) -> Option<std::time::Instant> {
+        self.0.remove(id).map(|wait| wait.refused)
     }
 }
 
@@ -603,7 +633,7 @@ impl MachineWait {
 
 /// The clocks of steps pinned to a peer with a fallback squad (`@peer or #squad`, #1050), or
 /// that follow their folder's squad while their peer stays away (`away`, #1943): since when
-/// each waits on its peer, for a free slot or for the peer to resume (a step in `away` only
+/// each waits on its peer, for a free slot, resume or upgrade (a step in `away` only
 /// while its peer is away, see [`super::away::peer_away`]).
 #[derive(Default)]
 struct PinWaits(HashMap<String, std::time::Instant>);
@@ -674,6 +704,14 @@ impl PinWaits {
             }
         }
         due
+    }
+
+    /// Step `id` waited through its grace for its peer to come back upgraded (#4163), and now
+    /// counts as one whose peer is away: since the peer went away, not since the grace ended.
+    fn count_grace(&mut self, id: &str, aways: &mut UpgradeAways) {
+        if let Some(left) = aways.left(id) {
+            self.0.insert(id.to_owned(), left);
+        }
     }
 
     fn any(&self) -> bool {
@@ -827,6 +865,39 @@ fn wait_for_holder(
         ..Progress::new(Phase::PeerPaused, text)
     };
     show_wait(id, states, progress, on_update);
+}
+
+/// Step `id` waits for the peer it is pinned to to upgrade, its card saying so as `text`
+/// (#4163). It goes on by itself then, so it reads as waiting, not as paused.
+fn wait_for_upgrade(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let progress = Progress {
+        waiting: Some(Waiting::Upgrade),
+        ..Progress::new(Phase::PeerPaused, text)
+    };
+    show_wait(id, states, progress, on_update);
+}
+
+/// The peer that step `step`, as its card `state` says, waits for to upgrade (#4163).
+fn upgrading_peer<'a>(step: &'a Step, state: &StepState) -> Option<&'a str> {
+    let waited = matches!(state, StepState::WaitingForPeer { progress }
+        if progress.waiting == Some(Waiting::Upgrade));
+    match &step.target {
+        Target::Peer(name) if waited => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether step `step`, which waited for its peer to upgrade, waits on now that the peer went
+/// away to restart onto it (#4163), rather than go to its squad at once or count as away: the
+/// `move-after=` of its own fallback, else the grace its peer has to come back
+/// ([`UpgradeAways`]), still ends the wait.
+fn restarts_for(agent: &Agent, step: &Step, state: &StepState) -> bool {
+    upgrading_peer(step, state).is_some_and(|name| agent.restarts_for_upgrade(name))
 }
 
 fn show_wait(
@@ -1386,6 +1457,7 @@ pub(crate) async fn run_plan_reporting(
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
+    let mut upgrade_aways = Box::<UpgradeAways>::default();
     // Pull request steps waiting for the member that holds their branch, and the branches its
     // pull request steps are about to take: the boss asks the members holding them to upgrade
     // when idle only once they are taken (#2111).
@@ -2348,6 +2420,10 @@ pub(crate) async fn run_plan_reporting(
                         .filter(Result::is_ok)
                         .unwrap_or_else(|| pick_for_step(step, &states, route, &history))
                         .map(Box::new);
+                    // Its peer is there again: away later, it has the whole grace again.
+                    if !matches!(&picked, Err(error) if error.is::<PeerGone>()) {
+                        upgrade_aways.0.remove(&step.id);
+                    }
                     if let Some(route) = routes.get_mut(&step.id) {
                         for name in &drain_tried {
                             route.tried.remove(name);
@@ -2587,6 +2663,13 @@ pub(crate) async fn run_plan_reporting(
                             changed = true;
                             continue;
                         }
+                        // Its peer drains: it waits here for the upgrade (#4163).
+                        Err(error) if error.is::<UpgradeHold>() => {
+                            line.look(step, squads, &agent.peers(), None);
+                            let text = error.to_string();
+                            wait_for_upgrade(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
                         Err(error) if pause_wait(&error).is_some() => {
                             line.look(step, squads, &agent.peers(), None);
                             let text = pause_wait(&error).expect("paused peer");
@@ -2607,6 +2690,22 @@ pub(crate) async fn run_plan_reporting(
                             line.look(step, squads, &agent.peers(), None);
                             let text = error.to_string();
                             wait_for_independent(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        // Its peer is away only to restart onto the upgrade it waits for: with a
+                        // fallback of its own, its `move-after=` ends the wait.
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && restarts_for(agent, step, &states[&step.id])
+                                && ((step.fallback.is_some()
+                                    && !targets.contains_key(&step.id))
+                                    || upgrading_peer(step, &states[&step.id]).is_some_and(
+                                        |peer| {
+                                            let grace = agent.step_task_grace();
+                                            upgrade_aways.waits(&step.id, peer, grace)
+                                        },
+                                    )) =>
+                        {
                             continue;
                         }
                         // A pinned step whose peer isn't connected goes to its fallback.
@@ -2660,7 +2759,24 @@ pub(crate) async fn run_plan_reporting(
                             // goes (#886).
                             let error = super::devbox_waits::pinned_wait(agent, peer, error);
                             let text = super::away::waiting_text(&error, peer, &away[&step.id]);
+                            pin_waits.count_grace(&step.id, &mut upgrade_aways);
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        // Its peer went away while it waited for its upgrade, and it has no
+                        // squad to go to: it stops once the peer had its grace to come back.
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && upgrading_peer(step, &states[&step.id]).is_some() =>
+                        {
+                            let peer = upgrading_peer(step, &states[&step.id]).expect("its peer");
+                            if !upgrade_aways.waits(&step.id, peer, agent.step_task_grace())
+                                && let Some(state) = upgrade_aways.gave_up(&step.id)
+                            {
+                                on_update(&step.id, &state, None);
+                                states.insert(step.id.clone(), state);
+                                changed = true;
+                            }
                             continue;
                         }
                         Err(error)
@@ -3500,6 +3616,7 @@ pub(crate) async fn run_plan_reporting(
                 || ctx.resume.pulls.contains_key(id)
                 || routes.get(id).is_some_and(|route| route.pull.is_some())
         }));
+        holder_waits.upgrades(awaiting_upgrade(plan, &states, &targets));
         // Its steps that wait for room keep their place in the boss's line; a step sent to a
         // member keeps when it began to wait until its model starts there, so its task waits
         // there at its place, and a squad step looks again while queued there. The others leave
@@ -5108,6 +5225,33 @@ mod tests {
                 "it waited 5 minutes on w1: w1 is paused".to_owned(),
             )]
         );
+
+        // Changing from a slot wait to an upgrade wait keeps the same move-after clock.
+        states.insert("build".into(), running(Phase::Queued, "waiting for a slot"));
+        assert!(
+            waits
+                .due(&plan, &no_away, &states, &none, start, minute)
+                .is_empty()
+        );
+        wait_for_upgrade(
+            "build",
+            &mut states,
+            "waits for w1 to upgrade".into(),
+            &mut |_, _, _| {},
+        );
+        assert!(
+            waits
+                .due(&plan, &no_away, &states, &none, almost, minute)
+                .is_empty()
+        );
+        assert_eq!(
+            waits.due(&plan, &no_away, &states, &none, start + 5 * minute, minute),
+            [(
+                "build".to_owned(),
+                Target::Squad("devboxes".into()),
+                "it waited 5 minutes on w1: waits for w1 to upgrade".to_owned(),
+            )]
+        );
     }
 
     /// Issue #1943: a step pinned to a peer with no fallback of its own waits on its peer while
@@ -5184,6 +5328,57 @@ mod tests {
                 "w1 stayed away for 10 minutes, so it moved to #devs: w1 dropped".to_owned(),
             )]
         );
+    }
+
+    /// Issue #4163: a step pinned to a peer with no fallback of its own, whose peer went away to
+    /// restart onto its upgrade and didn't come back within the grace, moves to its folder's
+    /// squad `move-after=` minutes after the peer went away: at once when they are over by
+    /// then, else once they are. While it waits for the upgrade, it never moves.
+    #[tokio::test]
+    async fn a_pinned_steps_move_after_counts_from_when_its_upgrading_peer_went_away() {
+        let minute = Duration::from_secs(60);
+        for (move_after, moves_at) in [("", 15), (" move-after=20", 20)] {
+            let plan = Plan::parse(&format!(
+                "build @w1:app{move_after} Build it\ntest #devs:app Test it"
+            ))
+            .unwrap();
+            let away = super::super::away::fallbacks(&plan, |_| None);
+            let mut states = BTreeMap::from([
+                ("build".to_owned(), StepState::Waiting),
+                ("test".to_owned(), StepState::Waiting),
+            ]);
+            let mut aways = UpgradeAways::default();
+            let mut waits = PinWaits::default();
+            let due = |waits: &mut PinWaits, states: &BTreeMap<String, StepState>, at| {
+                let moved = waits.due(&plan, &away, states, &Moves::new(), at, minute);
+                moved
+                    .into_iter()
+                    .map(|(id, to, _)| (id, to))
+                    .collect::<Vec<_>>()
+            };
+            let none: Vec<(String, Target)> = Vec::new();
+            let text = "waits for w1 to upgrade".into();
+            wait_for_upgrade("build", &mut states, text, &mut |_, _, _| {});
+            assert!(aways.waits("build", "w1", 15 * minute));
+            let left = aways.0["build"].refused;
+            let grace = left + 15 * minute;
+            let almost = grace - Duration::from_secs(1);
+            assert_eq!(due(&mut waits, &states, almost), none);
+
+            waits.count_grace("build", &mut aways);
+            let text = "w1 is not connected".into();
+            wait_for_peer("build", &mut states, text, &mut |_, _, _| {});
+            let moves = left + moves_at * minute;
+            if moves > grace {
+                let almost = moves - Duration::from_secs(1);
+                assert_eq!(due(&mut waits, &states, almost), none);
+            }
+            let squad = Target::Squad("devs".into());
+            assert_eq!(
+                due(&mut waits, &states, moves),
+                [("build".to_owned(), squad)]
+            );
+        }
     }
 
     /// A squad step waiting on its member's machine (memory, disk, processors or the task

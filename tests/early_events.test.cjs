@@ -133,6 +133,14 @@ async function earlyPeers() {
   send({ ...peersEvent, seq: 3, peers: [] });
   assert.equal(seen.peerRenders.length, 3);
   assert.equal(state.peers.length, 0);
+
+  // While the peer restarts, the request is over but its pinned steps still wait.
+  const restarting = { ...olderPeer, upgrade_status: "restarting", upgrade_wait: null,
+    waiting_for_upgrade: [{ kind: "step", plan: 4, step: "build" }] };
+  send({ ...peersEvent, seq: 4, peers: [restarting] });
+  assert.match(text(nodes["#peer-list"].rows[0]), /step build of plan 4 waits for the upgrade/);
+  send({ ...peersEvent, seq: 5, peers: [{ ...restarting, waiting_for_upgrade: [] }] });
+  assert.doesNotMatch(text(nodes["#peer-list"].rows[0]), /step build/);
 }
 
 async function earlyTasks() {

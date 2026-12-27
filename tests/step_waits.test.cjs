@@ -165,6 +165,16 @@ assert.equal(byClass(planNode(held.plan, [{ ...held, status: "done" }]), "plan-h
   "only while the step waits");
 openPlans.delete(held.plan);
 
+// Even with Steps closed, the chip explains why a pinned model step hasn't started (#4163).
+const reason = "waits for worker to upgrade to v0.40.0 (2 steps still run there)";
+const pinned = step({ phase: "peer_paused", waiting: "upgrade", text: reason },
+  { status: "waiting", step: "build", target: "worker:app", pull_request: false });
+openPlans.set(pinned.plan, false);
+const chip = byClass(planNode(pinned.plan, [pinned]), "step-chip");
+assert.equal(chip.attrs.title, reason);
+assert.ok(chip.attrs["aria-label"].includes(reason));
+openPlans.delete(pinned.plan);
+
 // Why a plan's wait for an overlap ended early (#4172) stays on its card once the plan has
 // ended, without a wait's buttons.
 const over = "No longer waits for plan 7: plan 7's pull request #5 merged; its remaining step `live` changes no files";

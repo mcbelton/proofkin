@@ -181,8 +181,13 @@ impl Status {
         }
         match progress.phase {
             Phase::Reconnecting => Some(Status::LostContact),
-            // It goes on by itself once the member holding its branch is back (#4013).
-            Phase::PeerPaused if progress.waiting == Some(Waiting::Holder) => Some(Status::Waiting),
+            // It goes on by itself once the member holding its branch is back (#4013), or its
+            // peer has upgraded (#4163).
+            Phase::PeerPaused
+                if matches!(progress.waiting, Some(Waiting::Holder | Waiting::Upgrade)) =>
+            {
+                Some(Status::Waiting)
+            }
             Phase::PeerPaused => Some(Status::Paused),
             Phase::Queued => Some(Status::Waiting),
             _ if progress.waiting.is_some() => Some(Status::Waiting),

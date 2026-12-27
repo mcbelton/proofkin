@@ -476,16 +476,30 @@ function upgradeHoldWords(hold) {
 // What holds a peer's upgrade off, all of it: "step review of plan 2558 runs on it", "a and b
 // run on it"; null when nothing does.
 function upgradeHoldsText(holds) {
+  return upgradeListText(holds, "runs on it", "run on it");
+}
+
+// `holds` in words, then what they do: `one` for a single one, else `many`; null for none.
+function upgradeListText(holds, one, many) {
   const words = (holds ?? []).map(upgradeHoldWords);
   if (!words.length) return null;
   const list = words.length === 1 ? words[0] : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
-  return `${list} ${words.length === 1 ? "runs" : "run"} on it`;
+  return `${list} ${words.length === 1 ? one : many}`;
 }
 
 // What its accepted upgrade request is doing, how long it has waited, what holds it (#2898)
-// and, while it drains, how many of this boss's steps it still has.
+// and, while it drains, how many steps still run there and which steps pinned to it
+// wait for the upgrade (#4163).
 function peerUpgradeWaitText(p, nowMs = Date.now()) {
+  const pinned = upgradeListText(p.waiting_for_upgrade, "waits for the upgrade", "wait for the upgrade");
+  const request = peerUpgradeRequestText(p, nowMs);
+  return [request, pinned].filter(Boolean).join(" · ") || null;
+}
+
+function peerUpgradeRequestText(p, nowMs) {
   const wait = p.upgrade_wait;
+  // Its request is over, and `upgrade_to` is this agent's release now, maybe a newer one.
+  if (p.upgrade_status === "restarting" && p.waiting_for_upgrade?.length) return "restarting onto its upgrade";
   if (!wait) return null;
   if (wait.installing) return `installing v${wait.version}`;
   const waited = upgradeWaited(wait.since_ms, nowMs);
@@ -506,7 +520,7 @@ function trustUpgradeWait(t) {
   const text = peer ? peerUpgradeWaitText(peer) : null;
   if (!text) return null;
   return el("span", {
-    class: peer.upgrade_wait.draining ? "trust-upgrade-wait warn-text" : "trust-upgrade-wait",
+    class: peer.upgrade_wait?.draining ? "trust-upgrade-wait warn-text" : "trust-upgrade-wait",
     "data-upgrade-wait": peer.id,
     text: upgradeWaitWords(text, true),
   });
@@ -822,9 +836,9 @@ function peerCard(p, boss) {
         }) : null,
         peerOwnerNode(p),
         upgradeWait ? el("span", {
-          class: p.upgrade_wait.draining ? "warn-text" : null,
-          title: p.upgrade_wait.draining
-            ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
+          class: p.upgrade_wait?.draining ? "warn-text" : null,
+          title: p.upgrade_wait?.draining
+            ? "No new squad, #any or fallback steps go to it. Pinned model steps wait up to 30 minutes after it goes idle. Work already there goes on."
             : null,
           "data-upgrade-wait": p.id,
           text: upgradeWaitWords(upgradeWait, false),

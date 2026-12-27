@@ -1578,6 +1578,8 @@ async function pagedMadeCases() {
   };
   sandbox.state.tasks = ["running", "waiting", "done", "done", "done", "done"]
     .map((status, id) => ({ id, plan: 3569, status }));
+  // A step waiting for its peer to upgrade counts as waiting, not paused.
+  sandbox.state.tasks[1].progress = { phase: "peer_paused", waiting: "upgrade" };
   const chips = $("#develop-made-list");
   const checkMade = (link = url) => {
     assert.ok(!$("#develop-made").hidden);

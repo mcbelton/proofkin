@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-STEP-UPGRADE-CLOCKS-4163",
+      "area": "peer upgrades",
+      "claim": "The clocks of a pinned step's wait for its peer's upgrade hold in between looks, requests and restarts (issue #4163). A boss that restarts while it waits to ask a peer again after a \"try again\" refusal asks it again once it is back, going on with its count of retries and, for a peer that drained, with its drain. A request replaced just before the drain time still drains its peer on time. The 30 minutes without a running step count though nothing looked before the next step ran. A step whose peer doesn't come back from its restart follows its squad once the grace and its `move-after=` minutes are over, both counted from when the peer went away.",
+      "tests": [
+        "lib::agent::peer_upgrade::a_retry_and_its_drain_go_on_after_the_boss_restarts",
+        "lib::agent::peer_upgrade::a_request_replaced_just_before_the_drain_time_still_drains_on_time",
+        "lib::agent::peer_upgrade::an_idle_wait_that_ran_out_unseen_counts_though_a_step_runs_by_the_next_look",
+        "lib::plan::running::a_pinned_steps_move_after_counts_from_when_its_upgrading_peer_went_away"
+      ]
+    },
+    {
+      "id": "PLAN-WAIT-UPGRADE-NOT-STUCK-4163",
+      "area": "plan waits",
+      "claim": "A plan that waits for another plan it overlaps doesn't need its owner while a step of that plan waits for its peer's upgrade, which goes on by itself (issue #4163). A step that waits for a paused peer still does.",
+      "tests": [
+        "lib::ui::live::a_whole_plan_overlap_isnt_stuck_while_a_step_waits_for_its_peers_upgrade"
+      ]
+    }
+  ]
+}

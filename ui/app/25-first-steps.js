@@ -1783,8 +1783,10 @@ function taskNode(t, planGoing = false) {
     } else {
       const line = stepStatusLine(t.progress.text, stepRunsOn(t));
       const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
-      // A wait for the peer holding its branch isn't a pause (#4013): it goes on by itself.
-      const phase = t.progress.waiting === "holder" ? "holder" : t.progress.phase ?? "";
+      // A wait for the peer holding its branch (#4013), or for its peer's upgrade (#4163), isn't
+      // a pause: it goes on by itself.
+      const goesOn = ["holder", "upgrade"].includes(t.progress.waiting);
+      const phase = goesOn ? t.progress.waiting : t.progress.phase ?? "";
       node.append(el("p", { class: `task-progress ${phase}` }, ...parts, progressTimeNode(t.progress)));
       // What its owner can do while it waits for the peer holding its branch (#4013).
       if (t.progress.hint) node.append(el("p", { class: "task-meta step-hint", text: t.progress.hint }));
@@ -2185,7 +2187,8 @@ function planNode(planId, steps, plans = null) {
           .filter(Boolean).join(" · ");
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const pausedBy = stepPause ? `paused by ${stepPause.by}` : null;
-        const progress = s.status === "running" ? (s.progress?.needs?.cause ?? s.progress?.text) : null;
+        const progress = s.status === "running" ? (s.progress?.needs?.cause ?? s.progress?.text)
+          : s.status === "waiting" && s.progress?.waiting === "upgrade" ? s.progress.text : null;
         const detail = [pausedBy, review, redo?.note, progress].filter(Boolean).join(" · ");
         // Its name starts with what it shows, its step, peer and review in words, then says
         // how it stands.

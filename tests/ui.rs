@@ -703,6 +703,132 @@ async fn peers_state_reports_upgrade_version_support_and_advertised_permission()
 }
 
 #[tokio::test]
+async fn pinned_step_and_peer_cards_agree_through_an_upgrade_and_a_move() {
+    use proofkin::protocol::UpgradeStatus;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, server) = signoff_page_with_config(profile, None, None, |config| {
+        config.version = "0.40.0".into();
+    })
+    .await;
+    let mut worker = ReleasePeer::connect_with_upgrade(
+        &boss,
+        "worker",
+        Some("0.39.0"),
+        SecretKey::generate(),
+        true,
+    )
+    .await;
+    boss.agent.set_upgrade_drain(Some(Duration::ZERO));
+    boss.agent.request_peer_upgrade("worker").unwrap();
+    let (request_id, _) = tokio::time::timeout(wait(), worker.upgrade_request())
+        .await
+        .unwrap();
+    let load = |running| {
+        serde_json::from_value(json!({
+            "type": "load", "running": running, "slots": 3, "queued": 0
+        }))
+        .unwrap()
+    };
+    let report = |status| proofkin::Message::UpgradeStatus { request_id, status };
+    worker.send(load(2)).await;
+    worker
+        .send(report(UpgradeStatus::Waiting {
+            instead_of: None,
+            now: false,
+        }))
+        .await;
+    wait_until("worker drains", || {
+        boss.agent.upgrade_drains().contains_key("worker")
+    })
+    .await;
+    let started = boss
+        .call(
+            "POST",
+            "/api/plans",
+            Some(json!({"text": "retro: off\nbuild @worker:app Build\ndocs @worker:app Write"})),
+        )
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    let build = json!({"kind": "step", "plan": plan, "step": "build"});
+    let docs = json!({"kind": "step", "plan": plan, "step": "docs"});
+    wait_until("both steps wait", || {
+        boss.agent.steps_waiting_for_upgrade("worker").len() == 2
+    })
+    .await;
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
+    assert_eq!(state["peers"][0]["upgrade_wait"]["steps_left"], 2);
+    assert_eq!(
+        state["peers"][0]["waiting_for_upgrade"],
+        json!([build, docs])
+    );
+    for step in ["build", "docs"] {
+        let card = step_of(state["tasks"].as_array().unwrap(), step);
+        assert_eq!(card["status"], "waiting");
+        assert_eq!(card["progress"]["waiting"], "upgrade");
+        assert_eq!(
+            card["progress"]["text"],
+            "waits for worker to upgrade to v0.40.0 (2 steps still run there)"
+        );
+    }
+    worker.send(load(1)).await;
+    until_step(&boss, "docs", "the count falls", |card| {
+        card["progress"]["text"]
+            == "waits for worker to upgrade to v0.40.0 (1 step still runs there)"
+    })
+    .await;
+
+    let mut other = ReleasePeer::connect(&boss, "other", Some("0.40.0")).await;
+    let moved = boss
+        .call(
+            "POST",
+            &format!("/api/plans/{plan}/steps/build/move"),
+            Some(json!({"to": "@other"})),
+        )
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let (task, _) = other.task().await;
+    other.result(task, None).await;
+    wait_until("only docs waits", || {
+        boss.agent.steps_waiting_for_upgrade("worker").len() == 1
+    })
+    .await;
+    worker.send(load(0)).await;
+    for (status, phase) in [
+        (UpgradeStatus::Installing, "installing"),
+        (UpgradeStatus::Restarting, "restarting"),
+    ] {
+        worker.send(report(status)).await;
+        let state = answer_until(boss.port, &boss.token, "/api/state", phase, |s| {
+            s["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "worker" && p["upgrade_status"] == phase)
+        })
+        .await;
+        for peer in state["peers"].as_array().unwrap() {
+            if peer["name"] == "worker" {
+                assert_eq!(peer["waiting_for_upgrade"], json!([docs]));
+            } else {
+                assert!(peer.get("waiting_for_upgrade").is_none(), "{peer}");
+            }
+        }
+    }
+    let path = format!("/api/tasks/{}", started.json()["steps"]["docs"]);
+    let cancelled = boss.call("DELETE", &path, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    wait_until("no step waits after cancellation", || {
+        boss.agent.steps_waiting_for_upgrade("worker").is_empty()
+    })
+    .await;
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_allowlist_grants_and_withdraws_upgrade_and_control_while_connected() {
     use proofkin::protocol::ControlStatus;
 
