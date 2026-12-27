@@ -22,8 +22,8 @@
 //! Plan conventions with `wait: overlapping` add those `wait:` lines themselves, but for an
 //! overlap only in their shared docs, or with a plan that hasn't started (#1593: see
 //! [`super::conventions::Linked::overlap_waits`]). Such a wait for a plan ends before that plan
-//! does once its pull requests have merged and none of its steps left may change the files, such
-//! as a sign-off that can't send back a step that does (#4172: see [`Running::settled`]).
+//! does once its pull requests have merged and none of its steps left may change files, such as
+//! a sign-off that can't send back a step that does (#4172: see [`Running::settled`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -237,7 +237,7 @@ pub struct WaitOn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guesses: Vec<Guess>,
     /// The plan conventions (`wait: overlapping`) added it for the files both change: a wait
-    /// for a plan then ends once nothing left of that plan may change them (#4172: see
+    /// for a plan then ends once nothing left of that plan may change files (#4172: see
     /// [`Running::settled`]). A `wait:` line, or a wait added by hand, waits for all of it.
     /// None: a run kept by a release before #4172 doesn't say (see [`WaitOn::is_overlap`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,8 +300,8 @@ pub enum Status {
     Blocked(String),
     /// Done: the plan stops waiting for it.
     Met,
-    /// The plan it waits for goes on, but nothing left of it may change the files the wait is
-    /// for (#4172): the plan stops waiting for it, and this says why.
+    /// The plan it waits for goes on, but nothing left of it may change files (#4172): the plan
+    /// stops waiting for it, and this says why.
     Settled(String),
 }
 
@@ -473,105 +473,49 @@ pub struct Running {
     /// The issues it works on (#1399): the one its run is tracked on, those its steps name or
     /// are tracked on, each in its repository where known.
     pub issues: Vec<NamedIssue>,
-    /// What is left of it once each pull request it opened has merged (#4172). None while one
-    /// hasn't, once a step failed or was stopped, or when that isn't known.
+    /// What is left of it once each pull request it opened has merged and none of its steps left
+    /// may change files (#4172: see [`may_change_files`]). None until then, once a step failed or
+    /// was stopped, with no step left (it is about to end, and how it ended says whether it is
+    /// done), or when that isn't known.
     pub left: Option<Left>,
 }
 
-/// What is left of a running plan whose pull requests have all merged (#4172).
+/// What is left of a running plan that changes no more files (see [`Running::left`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Left {
-    /// Its steps that haven't ended, in the plan's order, and what each may still change.
-    pub steps: Vec<(String, Changes)>,
+    /// Its steps that haven't ended, in the plan's order.
+    pub steps: Vec<String>,
     /// The pull requests that merged.
     pub merged: Vec<u64>,
 }
 
-/// The files a step that hasn't ended may still change (#4172).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Changes {
-    Nothing,
-    Files(BTreeSet<String>),
-    /// It can't be known: it may change any.
-    Unknown,
+/// Whether `step` of `plan`, which hasn't ended, may still change files (#4172). An availability
+/// step, a `@workiq` step and one that only reads change none; any other may change any,
+/// whatever files its text names, as it may change more. A sign-off may change what the steps
+/// that asking for changes at it runs again may (see [`may_rework`]): nothing where there are
+/// none.
+pub fn may_change_files(plan: &Plan, step: &Step) -> bool {
+    let changes = |step: &Step| {
+        !(step.approve || step.availability.is_some() || step.is_workiq() || step.read_only)
+    };
+    if step.approve {
+        may_rework(plan, step).into_iter().any(changes)
+    } else {
+        changes(step)
+    }
 }
 
-impl Changes {
-    /// What `step` of `plan`, which hasn't ended, may still change, `changed` being what the
-    /// plan's commits changed already. A sign-off may change what the steps that asking for
-    /// changes at it runs again may (see [`may_rework`]): nothing where there are none. An
-    /// availability step, a `@workiq` step and one that only reads change nothing; a model step
-    /// changes the files its text says it does (see [`changes_named`]), where that text is about
-    /// nothing else (see [`names_its_files`]). A pull request step, whose work isn't merged yet,
-    /// a team step, a step that starts from other work (`apply=`, `base=`) and one whose text
-    /// names no file, or may mean files it doesn't name, may change any.
-    pub fn of(plan: &Plan, step: &Step, changed: &ChangedFiles) -> Self {
-        if !step.approve {
-            return Self::of_run(step, changed.get(&step.id));
-        }
-        may_rework(plan, step)
-            .into_iter()
-            .map(|step| Self::of_run(step, changed.get(&step.id)))
-            .fold(Self::Nothing, Self::and)
-    }
-
-    /// What `step` may change as it runs, or runs again: a sign-off itself changes nothing.
-    fn of_run(step: &Step, changed: Option<&BTreeSet<String>>) -> Self {
-        if step.approve || step.availability.is_some() || step.is_workiq() || step.read_only {
-            return Self::Nothing;
-        }
-        let (named, complete) = read_changes(&step.prompt);
-        if !step.runs_model()
-            || !step.apply.is_empty()
-            || step.base.is_some()
-            || named.is_empty()
-            || !complete
-        {
-            return Self::Unknown;
-        }
-        let mut files: BTreeSet<String> = named.into_keys().collect();
-        files.extend(changed.into_iter().flatten().cloned());
-        Self::Files(files)
-    }
-
-    fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Nothing, may) | (may, Self::Nothing) => may,
-            (Self::Files(mut files), Self::Files(more)) => {
-                files.extend(more);
-                Self::Files(files)
-            }
-            _ => Self::Unknown,
-        }
-    }
-
-    fn may_change(&self, file: &str) -> bool {
-        match self {
-            Self::Nothing => false,
-            Self::Files(files) => files.iter().any(|named| same_file(named, file)),
-            Self::Unknown => true,
-        }
-    }
+/// Whether asking for changes at `signoff` may run `step` of `plan` again (see [`may_rework`]).
+pub fn may_run_again(plan: &Plan, signoff: &Step, step: &Step) -> bool {
+    signoff.approve && may_rework(plan, signoff).iter().any(|s| s.id == step.id)
 }
 
 impl Running {
-    /// Whether it may still change `file`, or has a change of it that isn't merged: false only
-    /// once its pull requests have merged and none of its steps left may change it. With no
-    /// step left it is about to end, and how it ended says whether it is done.
-    fn holds(&self, file: &str) -> bool {
-        self.left.as_ref().is_none_or(|left| {
-            left.steps.is_empty() || left.steps.iter().any(|(_, may)| may.may_change(file))
-        })
-    }
-
-    /// Why a wait for plan `waited` (this plan, or the one it resumes) that is for `files` ends
+    /// Why a wait for an overlap with plan `waited` (this plan, or the one it resumes) ends
     /// before the plan does (#4172), if it does: "plan 7's pull request #5 merged; its remaining
-    /// step `live` changes no files". None while the plan may still change one of them.
-    pub fn settled(&self, waited: u64, files: &[String]) -> Option<String> {
+    /// step `live` changes no files". None while the plan may still change files.
+    pub fn settled(&self, waited: u64) -> Option<String> {
         let left = self.left.as_ref()?;
-        if files.is_empty() || files.iter().any(|file| self.holds(file)) {
-            return None;
-        }
         let whose = if self.plan == waited {
             format!("plan {waited}'s")
         } else {
@@ -579,22 +523,17 @@ impl Running {
         };
         let merged: Vec<String> = left.merged.iter().map(|n| format!("#{n}")).collect();
         let done = match merged.len() {
-            0 => "steps that change the same files are done".to_owned(),
+            0 => "steps that change files are done".to_owned(),
             1 => format!("pull request {} merged", merged[0]),
             _ => format!("pull requests {} merged", listed(&merged)),
         };
-        let ids: Vec<String> = left.steps.iter().map(|(id, _)| format!("`{id}`")).collect();
+        let ids: Vec<String> = left.steps.iter().map(|id| format!("`{id}`")).collect();
         let (steps, verb) = match ids.len() {
             1 => ("step", "changes"),
             _ => ("steps", "change"),
         };
-        let what = if left.steps.iter().all(|(_, may)| *may == Changes::Nothing) {
-            "no files"
-        } else {
-            "none of the files both change"
-        };
         Some(format!(
-            "{whose} {done}; its remaining {steps} {} {verb} {what}",
+            "{whose} {done}; its remaining {steps} {} {verb} no files",
             listed(&ids)
         ))
     }
@@ -746,6 +685,32 @@ pub fn working_plan<'a>(
         )
         .filter(|by| seen.insert(by.id.clone()))?;
     }
+}
+
+/// Why a wait for an overlap, `wait`, ends before the plan it is for does, if it does (see
+/// [`Running::settled`]).
+pub fn overlap_settled(runs_dir: &Path, running: &[Running], wait: &Wait) -> Option<String> {
+    let Wait::Plan(n) = wait else {
+        return None;
+    };
+    working_plan(runs_dir, running, wait, None)?.settled(*n)
+}
+
+/// Where wait `on`, for plan `n`, is, as [`plan_status`] says; one for an overlap is over too
+/// once nothing left of that plan may change files (#4172).
+pub fn plan_wait_status(
+    runs_dir: &Path,
+    running: &[Running],
+    ending: &Ending,
+    on: &WaitOn,
+    n: u64,
+    was_running: Option<&str>,
+) -> Status {
+    let status = plan_status(runs_dir, running, ending, n, was_running);
+    if !on.is_overlap() || !matches!(status, Status::Waiting(_)) {
+        return status;
+    }
+    overlap_settled(runs_dir, running, &on.wait).map_or(status, Status::Settled)
 }
 
 /// Where a wait for plan `n` is: running here (or resumed by a plan running here), done with
@@ -1415,116 +1380,12 @@ struct Lead {
     text: String,
 }
 
-/// Words that mean files a sentence doesn't name (#4172): `update every file under src/`,
-/// `change docs/x.md and whatever else needs it`.
-const OPEN_ENDED_WORDS: &[&str] = &[
-    "across",
-    "all",
-    "any",
-    "anything",
-    "anywhere",
-    "codebase",
-    "corresponding",
-    "directories",
-    "directory",
-    "each",
-    "else",
-    "entire",
-    "etc",
-    "every",
-    "everything",
-    "everywhere",
-    "folder",
-    "folders",
-    "necessary",
-    "needed",
-    "other",
-    "others",
-    "related",
-    "relevant",
-    "remaining",
-    "repo",
-    "repository",
-    "rest",
-    "throughout",
-    "whatever",
-    "wherever",
-    "whole",
-];
-
-/// Words that add a part to a sentence, which may be about another file (#4172): `Change
-/// docs/x.md and fix the parser`.
-const PART_WORDS: &[&str] = &[
-    "along",
-    "alongside",
-    "also",
-    "and",
-    "but",
-    "including",
-    "or",
-    "plus",
-    "then",
-    "while",
-    "with",
-];
-
-/// Whether the sentence `words`, which says the step changes `changed` and `says` of a list
-/// under it, names each file it is about (#4172): each of its parts names a file the step
-/// changes or reads, and it names no folder and has no word for files it doesn't name
-/// ([`OPEN_ENDED_WORDS`]). The line above a list needs to name none in its last part, where it
-/// says what the step does with those listed. A guess that errs on the side of no.
-fn names_its_files(words: &[&str], changed: &[String], says: Says) -> bool {
-    let marks = ['"', '\'', '`', ')', ']', '*', '\u{201d}'];
-    let open_ended = words.iter().any(|word| {
-        OPEN_ENDED_WORDS.contains(&bare_word(word).as_str())
-            || (word.contains(['/', '\\']) && files_named(word).is_empty())
-    });
-    if open_ended {
-        return false;
-    }
-    let mut parts: Vec<Vec<&str>> = vec![Vec::new()];
-    for word in words {
-        let bare = bare_word(word);
-        let joins = bare.is_empty() || PART_WORDS.contains(&bare.as_str());
-        if joins || word.starts_with('(') {
-            parts.push(Vec::new());
-        }
-        if !joins && let Some(part) = parts.last_mut() {
-            part.push(word);
-        }
-        if word.trim_end_matches(marks).ends_with([',', ';']) {
-            parts.push(Vec::new());
-        }
-    }
-    parts.retain(|part| !part.is_empty());
-    let lead_in = words
-        .last()
-        .is_some_and(|word| word.trim_end_matches(marks).ends_with(':'));
-    if lead_in && says != Says::Other {
-        parts.pop();
-    }
-    parts.iter().all(|part| {
-        let files = files_named(&part.join(" "));
-        let reads = || {
-            let any = |of: &[&str]| part.iter().any(|w| of.contains(&bare_word(w).as_str()));
-            // Not `Read docs/x.md to fix the parser`.
-            any(READ_WORDS) && !any(CHANGE_WORDS)
-        };
-        // The next of a list: `Read src/a.rs, src/b.rs and src/c.rs`.
-        let listed = || part.iter().all(|word| !files_named(word).is_empty());
-        !files.is_empty()
-            && (files.iter().all(|file| changed.contains(file)) || reads() || listed())
-    })
-}
-
 /// A sentence of a step's text being read (see [`changes_named`]).
 #[derive(Debug, Default)]
 struct Open<'a> {
     words: Vec<&'a str>,
     /// The lead-in of the list it starts an item of.
     lead: Option<Lead>,
-    /// A sentence before it may mean files it doesn't name (see [`names_its_files`]).
-    open_ended: bool,
 }
 
 impl Open<'_> {
@@ -1538,7 +1399,6 @@ impl Open<'_> {
         }
         let start = lead.as_ref().map_or(Says::Other, |lead| lead.says);
         let (changed, says) = sentence_changes(&self.words, start);
-        self.open_ended |= !names_its_files(&self.words, &changed, says);
         let sentence = self.words.join(" ");
         self.words.clear();
         let text = match lead {
@@ -1589,12 +1449,6 @@ impl Open<'_> {
 /// A sentence goes on over a line break, but not into a list item or a heading, nor past a
 /// blank line.
 pub fn changes_named(text: &str) -> BTreeMap<String, String> {
-    read_changes(text).0
-}
-
-/// [`changes_named`], and whether each sentence of `text` names every file it is about (#4172:
-/// see [`names_its_files`]).
-fn read_changes(text: &str) -> (BTreeMap<String, String>, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = BTreeMap::new();
     let mut open = Open::default();
@@ -1648,7 +1502,7 @@ fn read_changes(text: &str) -> (BTreeMap<String, String>, bool) {
         }
     }
     open.close(&mut found);
-    (found, !open.open_ended)
+    found
 }
 
 /// The files `text` says a step changes: those of [`changes_named`].
@@ -1664,8 +1518,8 @@ pub struct PlanFiles {
     /// Those a commit or a pull request's diff changes, not guessed from a step's text.
     pub sure: BTreeSet<String>,
     /// Those the text of a step without a commit or a pull request names, or of one that runs
-    /// again after its commit: a step may still change them, whatever its plan's pull requests
-    /// change (#1582).
+    /// again after its commit, or may once a sign-off is answered (#4172): a step may still
+    /// change them, whatever its plan's pull requests change (#1582).
     pub named: BTreeSet<String>,
     /// For each of [`Self::named`] guessed from a step's text, the step and the sentence that
     /// says the step changes it, the first in the order of the steps: what made the guess
@@ -1896,7 +1750,7 @@ pub(super) fn listed(items: &[String]) -> String {
 pub fn both_change(mine: &PlanFiles, theirs: &Running) -> Vec<String> {
     let theirs = Running {
         pulls: Vec::new(),
-        // A wait names them even once nothing left of the plan may change them.
+        // A wait names them even once nothing left of the plan may change files.
         left: None,
         ..theirs.clone()
     };
@@ -2095,9 +1949,9 @@ impl Overlap {
 /// tracker repository, so that the plan can wait for one. Waiting for one of a running plan's
 /// pull requests leaves out the files it changes, but those its steps' text names; when the
 /// files come only from its pull requests, the overlap names them ([`Overlap::pulls`]), so that
-/// the plan can wait for them rather than the whole plan (#1582). The files of a running plan
-/// whose pull requests have merged and none of whose steps left may change them aren't shared
-/// with it any more (#4172).
+/// the plan can wait for them rather than the whole plan (#1582). A running plan whose pull
+/// requests have merged and none of whose steps left may change files overlaps with none
+/// (#4172).
 pub fn overlaps(
     files: &PlanFiles,
     waits: &[Wait],
@@ -2146,7 +2000,7 @@ pub fn overlaps(
             .collect();
         theirs.extend(own.iter().map(|p| p.number));
         let wait = Wait::Plan(plan.plan);
-        if waits.contains(&wait) {
+        if waits.contains(&wait) || plan.left.is_some() {
             continue;
         }
         let (waited, open): (Vec<&OpenPull>, Vec<&OpenPull>) =
@@ -2154,9 +2008,6 @@ pub fn overlaps(
         let mut touched = plan.files.without(&waited);
         for pull in &open {
             touched.add_sure(&pull.files);
-        }
-        if plan.left.is_some() {
-            touched = touched.without_files(|file| !plan.holds(file));
         }
         let (both, sure) = shared(&touched);
         if both.is_empty() {
@@ -3162,161 +3013,100 @@ mod tests {
         }
     }
 
-    /// Issue #4172: once plan 7's pull requests have merged, a wait for the file it changed ends
-    /// when none of its steps left may change it: a sign-off, a question, an availability step,
-    /// one that only reads and one whose text names another file don't hold it. A pull request
-    /// step, a team step, a step that starts from other work, one that names the file, one
-    /// that names none and one that may mean files it doesn't name do, as does a plan with a
-    /// pull request not known to be merged (no [`Running::left`]) or with no step left. A plan
-    /// that holds nothing isn't an overlap.
+    /// Issue #4172: an overlap wait for plan 7 ends only once none of its steps left may change
+    /// files: a sign-off, a question, an availability step and one that only reads don't hold it.
+    /// Any other step does, whatever its text names: it may change more than it names. A sign-off
+    /// does where asking for changes at it runs such a step again: one it follows, one between
+    /// them, or one an earlier sign-off asked again can send back.
     #[test]
-    fn a_wait_for_an_overlap_ends_once_no_step_left_may_change_its_files() {
-        let files = ["src/x.rs".to_owned()];
+    fn only_a_step_left_that_changes_no_files_lets_an_overlap_wait_end() {
         let fix = "fix @w:f Change src/x.rs";
-        let left = |steps: &str, merged: &[u64]| {
-            let plan = Plan::parse(&format!("{fix}\n{steps}")).unwrap();
-            Running {
-                left: Some(Left {
-                    steps: plan.steps[1..]
-                        .iter()
-                        .map(|step| {
-                            let may = Changes::of(&plan, step, &ChangedFiles::new());
-                            (step.id.clone(), may)
-                        })
-                        .collect(),
-                    merged: merged.to_vec(),
-                }),
-                ..running_text(7, "Parser", fix)
-            }
-        };
-        let mine = PlanFiles::guessed(files.clone());
-        let overlapping = |running: &Running| {
-            let running = std::slice::from_ref(running);
-            !overlaps(&mine, &[], running, &[], true).is_empty()
-        };
-
-        for (steps, merged, said) in [
+        for (steps, may) in [
+            ("live approve @me Is it live?", false),
+            ("back online @w", false),
+            ("ask @workiq Who decides?", false),
+            ("look @w:f access=read Read src/x.rs", false),
+            ("docs @w:f Change docs/x.md", true),
             (
-                "live approve @me Is it live?",
-                &[5][..],
-                "plan 7's pull request #5 merged; its remaining step `live` changes no files",
-            ),
-            (
-                "back online @w\nask @workiq Who decides?\nlook @w:f access=read Read src/x.rs",
-                &[1, 2],
-                "plan 7's pull requests #1 and #2 merged; its remaining steps `back`, `ask` and \
-                 `look` change no files",
-            ),
-            (
-                "docs @w:f Change docs/x.md",
-                &[],
-                "plan 7's steps that change the same files are done; its remaining step `docs` \
-                 changes none of the files both change",
-            ),
-            (
-                "docs @w:f Read src/plan.rs, then change docs/x.md and docs/y.md: say how it works.",
-                &[],
-                "plan 7's steps that change the same files are done; its remaining step `docs` \
-                 changes none of the files both change",
-            ),
-        ] {
-            let running = left(steps, merged);
-            assert_eq!(running.settled(7, &files).as_deref(), Some(said));
-            assert!(!overlapping(&running), "{steps}");
-            assert_eq!(both_change(&mine, &running), files, "a wait still names it");
-        }
-        let resumed = Running {
-            plan: 9,
-            ..left("live approve @me Is it live?", &[5])
-        };
-        assert_eq!(
-            resumed.settled(7, &files).as_deref(),
-            Some(
-                "plan 7 was resumed as plan 9, whose pull request #5 merged; its remaining step \
-                 `live` changes no files"
-            )
-        );
-
-        let mut held = vec![running_text(7, "Parser", fix)];
-        for steps in [
-            "",
-            "more @w:f Change src/x.rs",
-            "more @w:f Fix what the review found",
-            "more @w:f Change docs/x.md and update every file under src/",
-            "more @w:f Change docs/x.md and src/",
-            "more @w:f Change docs/x.md and fix the parser",
-            "more @w:f Change docs/x.md. Fix what the review found.",
-            "more @w:f Change docs/x.md. Adapt src/x.rs.",
-            "more @w:f Change docs/x.md. Read docs/y.md to fix the parser.",
-            "more after fix @w:f apply=fix Change docs/x.md",
-            "ship after fix pr @w:f",
-            "all team @w:f Change docs/x.md",
-            "ok approve @me Go on?\nmore @w:f Fix the rest",
-        ] {
-            held.push(left(steps, &[5]));
-        }
-        for running in held {
-            assert_eq!(running.settled(7, &files), None, "{:?}", running.left);
-            assert!(overlapping(&running), "{:?}", running.left);
-        }
-    }
-
-    /// Issue #4172: asking for changes at a sign-off runs the steps it follows again, so until it
-    /// is answered it may change what they may: those it can send back, those between them and
-    /// it, and those an earlier sign-off asked again can send back. With `changes=0`, or after a
-    /// pull request step alone, it changes nothing.
-    #[test]
-    fn a_sign_off_may_change_what_asking_for_changes_at_it_runs_again() {
-        let files = |files: &[&str]| Changes::Files(files.iter().map(|&f| f.into()).collect());
-        let fix = "fix @w:f Change src/x.rs";
-        let commit = BTreeSet::from(["src/z.rs".to_owned()]);
-        for (steps, commits, may) in [
-            ("ok after fix approve @me Ok?", false, files(&["src/x.rs"])),
-            (
-                "ok after fix approve @me Ok?",
+                "docs @w:f Change docs/x.md before refactoring the parser",
                 true,
-                files(&["src/x.rs", "src/z.rs"]),
             ),
-            (
-                "ok after fix approve @me changes=0 Ok?",
-                true,
-                Changes::Nothing,
-            ),
+            ("more @w:f Fix what the review found", true),
+            ("docs @w:f issue=#12 Change docs/x.md", true),
+            ("more after fix @w:f apply=fix Change docs/x.md", true),
+            ("ship after fix pr @w:f", true),
+            ("all team @w:f Change docs/x.md", true),
+            ("ok after fix approve @me Ok?", true),
+            ("ok after fix approve @me changes=0 Ok?", false),
             (
                 "ship after fix pr @w:f\nlive after ship approve @me Live?",
-                true,
-                Changes::Nothing,
+                false,
             ),
             (
                 "ship after fix pr @w:f\nlive after fix,ship approve @me Live?",
                 true,
-                Changes::Unknown,
             ),
             (
                 "look after fix @w:f access=read Read src/x.rs\nok after look approve @me Ok?",
+                false,
+            ),
+            (
+                "look @w:f access=read Read src/x.rs\nfirst after fix,look approve @me Ok?\n\
+                 last after look,first approve @me Ok?",
                 true,
-                Changes::Nothing,
-            ),
-            (
-                "review after fix @w:f apply=fix Change docs/x.md\n\
-                 ok after review approve @me Ok?",
-                false,
-                Changes::Unknown,
-            ),
-            (
-                "docs @w:f Change docs/x.md\nfirst after fix,docs approve @me Ok?\n\
-                 last after docs,first approve @me Ok?",
-                false,
-                files(&["docs/x.md", "src/x.rs"]),
             ),
         ] {
             let plan = Plan::parse(&format!("{fix}\n{steps}")).unwrap();
-            let mut changed = ChangedFiles::new();
-            if commits {
-                changed.insert("fix".to_owned(), commit.clone());
-            }
-            let sign_off = plan.steps.last().unwrap();
-            assert_eq!(Changes::of(&plan, sign_off, &changed), may, "{steps}");
+            let step = plan.steps.last().unwrap();
+            assert_eq!(may_change_files(&plan, step), may, "{steps}");
+        }
+    }
+
+    /// Issue #4172: a plan left with only steps that change no files isn't an overlap any more,
+    /// and a wait for it ends, saying why, but still names the files both change.
+    #[test]
+    fn a_plan_left_with_nothing_to_change_ends_a_wait_for_it_and_says_why() {
+        let files = ["src/x.rs".to_owned()];
+        let mine = PlanFiles::guessed(files.clone());
+        let holds = running_text(7, "Parser", "fix @w:f Change src/x.rs");
+        let left = |plan: u64, steps: &[&str], merged: &[u64]| Running {
+            plan,
+            left: Some(Left {
+                steps: steps.iter().map(|&step| step.to_owned()).collect(),
+                merged: merged.to_vec(),
+            }),
+            ..holds.clone()
+        };
+        let overlapping = |running: &Running| {
+            let running = std::slice::from_ref(running);
+            !overlaps(&mine, &[], running, &[], true).is_empty()
+        };
+        assert_eq!(holds.settled(7), None);
+        assert!(overlapping(&holds));
+        for (running, said) in [
+            (
+                left(7, &["live"], &[5]),
+                "plan 7's pull request #5 merged; its remaining step `live` changes no files",
+            ),
+            (
+                left(7, &["back", "ask", "look"], &[1, 2]),
+                "plan 7's pull requests #1 and #2 merged; its remaining steps `back`, `ask` and \
+                 `look` change no files",
+            ),
+            (
+                left(7, &["ok"], &[]),
+                "plan 7's steps that change files are done; its remaining step `ok` changes no \
+                 files",
+            ),
+            (
+                left(9, &["live"], &[5]),
+                "plan 7 was resumed as plan 9, whose pull request #5 merged; its remaining step \
+                 `live` changes no files",
+            ),
+        ] {
+            assert_eq!(running.settled(7).as_deref(), Some(said));
+            assert!(!overlapping(&running), "{said}");
+            assert_eq!(both_change(&mine, &running), files, "a wait still names it");
         }
     }
 

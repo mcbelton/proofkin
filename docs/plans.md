@@ -621,23 +621,24 @@ fix @alice:app verify=test Build the settings form on the new page
   waiting** still drops every wait.
 - A wait for a plan that the check at a plan's start added (`wait: overlapping` in the
   conventions) ends before that plan does, once all its pull requests have merged and none of
-  its remaining steps can change the shared files, so a plan waiting for its owner to try a
-  release doesn't hold the plans that overlap it
+  its remaining steps can change files, so a plan waiting for its owner to try a release doesn't
+  hold the plans that overlap it
   ([#4172](https://github.com/mcbelton/proofkin/issues/4172)). `@workiq` questions,
-  `access=read` steps and online, pause and offline steps change no files. A sign-off can change
-  what asking for changes at it would run again: the model steps it directly follows, those whose
-  work they apply, and the steps between them and it. So `live after ship approve @me`, after the
-  pull request step alone, changes no files, nor does a sign-off with `changes=0`; but
-  `ok after fix approve @me` holds the files `fix` changes until it is answered, and
-  `live after fix,ship approve @me` holds the wait, as it could open another pull request. Any
-  other step changes those its text names, and those its commit changed if it runs again, and
-  holds the wait if they can't be known: a pull request or team step, one with `apply=` or
-  `base=`, or one whose text names no file or may mean others than it names (*Change docs/x.md
-  and update every file under src/*). The waiting plan's card, also once it has ended, and the feed say why, for
-  example *No longer waits for plan 175: plan 175's pull request #4166 merged; its remaining
-  step `live` changes no files*. If that plan fails or is stopped, the wait goes on as above. A
-  `wait: plan N` line and **Run after it** wait for the whole plan, sign-offs included. A wait
-  kept by a release from before this ends the same way after an upgrade, if the check added it.
+  `access=read` steps and online, pause and offline steps change no files. Any other step can
+  change any file, whatever files its text names, so it holds the wait until it is done. A
+  sign-off can change files if asking for changes at it would run such a step again: the model
+  steps it directly follows, those whose work they apply, and the steps between them and it. So
+  `live after ship approve @me`, after the pull request step alone, changes no files, nor does a
+  sign-off with `changes=0`; but `ok after fix approve @me` holds the wait until it is answered,
+  as does `live after fix,ship approve @me`, and until then a plan that starts and changes a
+  file the text of `fix` names waits for it too, whatever its commit changed. The waiting plan's
+  card, also once it has ended, and the feed say why, for example *No longer waits for plan
+  175: plan 175's pull request #4166 merged; its remaining step `live` changes no files*. While
+  other waits still hold the plan, the feed says so as each of these ends (*Plan 3497 no longer
+  waits for plan 175: …*). If that plan
+  fails or is stopped, the wait goes on as above. A `wait: plan N` line and **Run after it** wait
+  for the whole plan, sign-offs included. A wait kept by a release from before this ends the same
+  way after an upgrade, if the check added it.
 - **Start without waiting**, **Start now** (which uses it), **Not a real overlap** and **Run
   after it** (`POST /api/plans/{id}/waits`) on a running plan are each audited as `plan_wait`,
   like a plan's priority: who did it (a local tab or the owner's GitHub sign-in is **you**,
@@ -2136,7 +2137,7 @@ unless both reach their start at once: when it is about to start, the same check
 wait for the overlapping plans that started before it, and for those that reach their start
 with it and come ahead of it ([plan priority](#plan-priority)), so whichever starts first
 goes first. A plan whose pull requests have merged and whose remaining steps, such as a
-sign-off, can't change those files makes no plan wait. The plan check shows both kinds of
+sign-off, can't change files makes no plan wait. The plan check shows both kinds of
 overlap, only in shared docs and with a plan that hasn't started, as notes, with no fix to wait for
 them; those only in shared docs fold into one info note at its end, which names each of
 their plans and shared docs once, collapsed in the web UI until you open it. The warning

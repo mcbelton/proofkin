@@ -179,8 +179,9 @@ const plansView = (() => {
   }
 
   /// The waits plan node `n`'s card shows, in its order: each of a plan that hasn't ended, and
-  /// of one that ended those an arrow still goes to (a wait it met).
-  const waitsShown = (n) => n.waits.filter((w) => n.live || w.from.length || w.hold);
+  /// of one that ended those an arrow still goes to (a wait it met) and those that ended before
+  /// the plan they were for did, which have no arrow (#4172).
+  const waitsShown = (n) => n.waits.filter((w) => n.live || w.from.length || w.hold || w.why);
 
   /// What became of wait `w` (WAIT_STATES), or null while it waits. One that ended before the
   /// plan it was for did (#4172) has a `why`: that plan isn't done.

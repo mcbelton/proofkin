@@ -457,14 +457,15 @@ never run at once. The plan check's note says so, for example: *Shares 1 file wi
 starts first goes first, and the other waits for it when it starts, as the plan conventions of
 proofkin (mcbelton/proofkin) say (wait: overlapping)*, with the file it shares under it.
 
-**With a plan that can't change the files any more.** Once every pull request a running plan
-opened has merged, and none of its remaining steps can change the shared files, it makes no
+**With a plan that can't change files any more.** Once every pull request a running plan
+opened has merged, and none of its remaining steps can change files, it makes no
 plan wait: a plan that only waits for a sign-off after its pull request step holds nobody. A
 wait the check at a plan's start added for it ends then too, and the waiting plan's card says why
 ([when it ends](plans.md#plans-that-wait-and-plans-that-touch-the-same-files),
 [#4172](https://github.com/mcbelton/proofkin/issues/4172)). A sign-off whose approver can send
-back a step that changes those files (it follows that step, and isn't `changes=0`) still holds
-them. A `wait: plan N` line, also one a
+back a step that can change files (it follows that step, and isn't `changes=0`) still makes
+them wait, as does any step left that can change files, whatever files its text names. A
+`wait: plan N` line, also one a
 draft got for an overlap, still waits for the whole plan.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.

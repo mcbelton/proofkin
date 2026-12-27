@@ -747,12 +747,13 @@ function labelsCases() {
   s.box.remove();
 
   // A wait for an overlap that ended while the plan it was for goes on (#4172) says it is over,
-  // not that the plan is done, and has no arrow, nor once that plan has ended well.
+  // not that the plan is done, and has no arrow, nor once that plan, or the one that waited,
+  // has ended well.
   const why = "plan 701's pull request #5 merged; its remaining step `live` changes no files";
-  const over = (first) => ({
+  const over = (first, second = { steps: [["docs", "running"]] }) => ({
     tasks: [
       ...plan(701, { title: "Parser", issue: 1501, started: 50, ...first }),
-      ...plan(702, { title: "Parser docs", issue: 1502, started: 5, steps: [["docs", "running"]], waits: [
+      ...plan(702, { title: "Parser docs", issue: 1502, started: 5, ...second, waits: [
         { wait: "plan 701", state: "met", text: `No longer waits for plan 701: ${why}`, why },
       ] }),
     ],
@@ -769,6 +770,10 @@ function labelsCases() {
     assert.equal(P.of(over(first), { now: NOW }).chains.length, 2, "a chain each");
     o.box.remove();
   }
+  const ended = viewOf(over({ steps: [["fix", "done"], ["live", "waiting"]] }, { ended: 1, steps: [["docs", "done"]] }));
+  assert.equal(ended.said("plan:702", "wait-0"), "Waited for plan 701 to finish and merge its pull requests · wait over");
+  assert.deepEqual(ended.laid.arrows, []);
+  ended.box.remove();
 }
 
 function flaggedCases() {

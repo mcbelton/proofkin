@@ -910,6 +910,24 @@ pub(super) fn show_waits(shared: &Shared, plan: u64, lines: &[WaitLine]) {
     }
 }
 
+/// Shows plan `plan`'s wait lines as it ends, as `paused` says: whether each issue is open, and
+/// the plan that works on it, as last shown.
+pub(super) fn show_last_waits(shared: &Shared, plan: u64, asked: &[Wait], paused: &Paused) {
+    let shown: Vec<WaitLine> = {
+        let tasks = shared.tasks.lock().unwrap();
+        let task = tasks.iter().find(|t| t.plan == Some(plan));
+        task.map(|t| t.plan_run.waits.clone()).unwrap_or_default()
+    };
+    let last = |wait: &Wait| shown.iter().find(|line| line.wait == *wait);
+    let lines = wait_lines(
+        asked,
+        paused,
+        |wait| last(wait)?.open,
+        |wait| last(wait)?.by.clone(),
+    );
+    show_waits(shared, plan, &lines);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
