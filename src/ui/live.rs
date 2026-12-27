@@ -1360,6 +1360,61 @@ mod tests {
         assert_eq!(follow(&sign).task, 4271);
     }
 
+    /// Issue #4163: a plan waits for another plan it overlaps, whose step waits for the peer it
+    /// is pinned to: for its upgrade, the step goes on by itself, so the waiting plan doesn't
+    /// need its owner; for a paused peer, it does.
+    #[test]
+    fn a_whole_plan_overlap_isnt_stuck_while_a_step_waits_for_its_peers_upgrade() {
+        use crate::plan::{Paused, Wait, WaitOn, waits::Running};
+        use crate::protocol::{Phase, Progress, Waiting};
+
+        let mut build = super::super::tests::task(4271, "waiting", Some(4269));
+        build.step = Some("build".into());
+        let paused = Paused {
+            waits: vec![WaitOn {
+                files: vec!["src/x.rs".into()],
+                ..WaitOn::new(Wait::Plan(4269))
+            }],
+            ..Paused::default()
+        };
+        let running = Running {
+            plan: 4269,
+            ..Running::default()
+        };
+        for (waiting, why) in [
+            (Some(Waiting::Upgrade), None),
+            (None, Some("The step is waiting for its peer")),
+        ] {
+            build.progress = Some(Progress {
+                waiting,
+                ..Progress::new(Phase::PeerPaused, "waits for w1")
+            });
+            let tasks = std::slice::from_ref(&build);
+            let mut lines = plan_view::wait_lines(
+                &[],
+                &paused,
+                |_| None,
+                |_| Some(plan_view::plan_seen(&running, tasks)),
+            );
+            plan_view::follow_work(
+                &mut lines[0],
+                4117,
+                "github.com",
+                None,
+                tasks,
+                std::slice::from_ref(&running),
+                false,
+                &[],
+                |_| false,
+            );
+            let work = lines.remove(0).work.unwrap();
+            assert_eq!(
+                (work.task, work.stuck, work.why),
+                (4271, why.is_some(), why)
+            );
+        }
+    }
+
     /// A failed or cancelled step's summary in `GET /api/state` says why it stopped (`reason`):
     /// its output's first line, cut at 200 characters, without its output (#3505). From those
     /// summaries alone the plan graph's card draws why a step failed, its model and its waits,

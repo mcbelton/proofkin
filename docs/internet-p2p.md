@@ -196,20 +196,53 @@ the peer is installing an upgrade, the boss waits for it to come back and sends 
 again, and the new release goes on following the same pull request from the same branch,
 its rounds where they were (#2782). Once its request has waited an hour, the boss **drains**
 it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
-can upgrade. Steps named for it (`@worker`) and the work it already has go on. So does
-work that follows its own and only it can run: the pull request step for a branch it
-holds, and the step following its open pull request again (its CI-fix, conflict and review
+can upgrade. A step a model runs or a team step named for it (`@worker`) that becomes ready then
+[waits for the upgrade](#pinned-steps-wait-for-the-upgrade) (#4163). The work it already has
+goes on. So does work that follows its own and only it can run: the pull request step for
+a branch it holds, and the step following its open pull request again (its CI-fix, conflict and review
 rounds). That step's card says **worker is draining to upgrade to v0.53.0, but takes this
 step: only it holds its branch**. A pull request another member can take over goes there
-instead. The peer's card says **draining to upgrade to v0.53.0 · 2 steps left** (this
-boss's steps it still has),
-the feed says so once, and a squad whose only members drain waits, saying why. The drain
-ends when the peer upgrades or its request ends. Change the time with
+instead. The peer's card says **draining to upgrade to v0.53.0 · 2 steps left** (including
+work it reports for other agents). The feed says so once, and a squad whose only members
+drain waits, saying why. The drain continues through a replacement request, retries and
+restart, and ends when the peer upgrades or the upgrade fails. Change the time with
 `proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
 `proofkin plans upgrade-drain off --profile boss`.
 
+<a id="pinned-steps-wait-for-the-upgrade"></a>
+**Steps pinned to a draining peer wait for its upgrade** (#4163), so that one after another
+they don't keep it on the old version. A step a model runs or a team step, pinned to the peer
+(`@worker`), that becomes ready while it drains isn't started there. Its card says
+**waits for worker to upgrade to v0.56.39 (2 steps still run there)**. With **Steps** closed,
+hover over the step to see why it waits. Use **Move to…** to send it elsewhere. The peer's
+card names the waiting steps by plan through installation and restart: **step docs of
+plan 4 waits for the upgrade**. A moved step leaves that list.
+Once the peer's running steps end, it upgrades, and the step starts there on the new version.
+The step starts on the old version anyway:
+
+- when the upgrade fails: the peer refuses it, can't restart onto it, gives up an installation
+  that isn't done after 12 minutes, or is still refused by another upgrade of its install after
+  the last retry. Squad steps may go to it again too;
+- when no upgrade has come 30 minutes after the peer's last running step ended. A step that
+  only waits in the peer's queue doesn't count as running; a team step that waits for its
+  members does, also another boss's. This time is fixed. The other steps pinned to the peer
+  then start there too, without waiting again.
+
+While the peer is away to restart onto the upgrade, a step with no fallback of its own waits
+on, for as long as a running step waits for a lost connection (900 s). If the peer isn't back
+by then, the step [follows its squad](plans.md#plan-move), as when its peer stays away, once
+its `move-after=` minutes are over too. Both count from when the peer went away. A
+`pin=strict` or team step, which follows none, stops, also when the peer went away before it
+said it restarts, and the boss resumes it by itself.
+
+A step with a fallback (`@worker or #devboxes`) moves to its squad after its `move-after=`
+minutes, as while it waits for a free slot. Time already spent waiting for a slot counts.
+Before the drain, steps start there as usual. Pull request steps don't wait for the upgrade
+this way.
+
 The boss keeps each wait in `peer-upgrades.json` in its profile, so a restart of the boss
-neither resets how long the peer has waited nor starts its drain hour again. It also keeps
+neither resets how long the peer has waited nor starts its drain hour again. A retry it was
+about to make goes on too, 30 seconds after the peer is connected again. It also keeps
 what holds the upgrade off (#2898): each of its plan steps the peer runs (plan and step),
 and each of its pull request steps' rounds in progress there (the pull request and the
 round, such as "review round 1 of 3"); a pull request step between its looks holds nothing.

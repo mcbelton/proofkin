@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-STEP-UPGRADE-WAIT-4163",
+      "area": "peer upgrades",
+      "claim": "A model step pinned to a peer that drains to upgrade isn't sent to it (issue #4163): it waits while other steps run there and until the peer has upgraded, then starts there on the new release. It starts on the old release anyway once the upgrade failed for good (a refusal the boss doesn't retry, the last retry refused, or a failed restart), or 30 minutes after the peer's last running step ended without an upgrade (a fixed time, no setting), as do the steps pinned to it that become ready after it. Before the drain, and for pull request steps, nothing changes.",
+      "tests": [
+        "upgrade::a_step_pinned_to_a_draining_peer_starts_there_once_it_has_upgraded",
+        "upgrade::a_step_pinned_to_a_draining_peer_starts_there_once_its_upgrade_failed",
+        "lib::plan::placement::a_step_pinned_to_a_draining_peer_waits_for_its_upgrade_until_it_fails_or_is_overdue",
+        "lib::agent::peer_upgrade::the_steps_pinned_to_a_draining_peer_wait_until_30_minutes_after_its_last_step",
+        "lib::agent::peer_upgrade::the_steps_pinned_to_a_draining_peer_start_once_its_upgrade_failed_for_good"
+      ]
+    },
+    {
+      "id": "PINNED-STEP-UPGRADE-FALLBACK-4163",
+      "area": "peer upgrades",
+      "claim": "A step pinned to a peer with a fallback squad (`@worker or #squad`) that waits for the peer's upgrade moves to the squad after its `move-after=` minutes, as it does while it waits for a free slot (issue #4163).",
+      "tests": [
+        "upgrade::a_step_waiting_for_its_peers_upgrade_moves_to_its_squad_after_move_after_minutes",
+        "lib::plan::running::a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes"
+      ]
+    },
+    {
+      "id": "PINNED-STEP-UPGRADE-CARDS-4163",
+      "area": "peer upgrades",
+      "claim": "The card of a step that waits for its peer's upgrade says so, with how many steps still run there (\"waits for w1 to upgrade to v0.54.0 (2 steps still run there)\"), and reads as waiting, not as paused or needing its owner. Move to… sends it elsewhere. The peer's card names the steps by plan through installation and restart, dropping steps moved away (issue #4163).",
+      "tests": [
+        "lib::plan::placement::a_step_pinned_to_a_draining_peer_waits_for_its_upgrade_until_it_fails_or_is_overdue",
+        "lib::agent::upgrade_holds::a_peer_shows_the_steps_of_running_plans_that_wait_for_its_upgrade",
+        "ui::pinned_step_and_peer_cards_agree_through_an_upgrade_and_a_move",
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "ui::a_peers_event_before_the_page_state_waits_and_renders_once_it_loads",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round",
+        "ui::peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control",
+        "ui::status_chips_come_from_the_set_and_roll_up_worst_first_in_words",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}

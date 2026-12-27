@@ -13,7 +13,7 @@ use super::forecast::{
     HeavyWork, by_forecast, clearly_roomier, held_back, lighter_machine, roomier, roomier_machine,
 };
 use super::{SquadStore, Step, Target};
-use crate::agent::{PeerGone, PeerInfo, PeerPaused};
+use crate::agent::{PeerGone, PeerInfo, PeerPaused, UpgradeDrain};
 use crate::check_history::{CheckHistory, sooner_text, timed_out_text};
 use crate::protocol::{Origin, Phase, Progress, Waiting};
 
@@ -90,6 +90,8 @@ pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
         Some(pause.waiting())
     } else if let Some(wait) = error.downcast_ref::<ModelWait>() {
         Some(wait.text.clone())
+    } else if let Some(wait) = error.downcast_ref::<UpgradeHold>() {
+        Some(wait.0.clone())
     } else {
         error.downcast_ref::<PausedSquad>().map(ToString::to_string)
     }
@@ -115,6 +117,19 @@ impl std::fmt::Display for ModelWait {
 }
 
 impl std::error::Error for ModelWait {}
+
+/// A model step pinned to a peer that drains waits at the boss for the peer's upgrade, saying
+/// so (#4163).
+#[derive(Debug)]
+pub(super) struct UpgradeHold(String);
+
+impl std::fmt::Display for UpgradeHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpgradeHold {}
 
 /// The model `peer` would run `step` with: the one it names, else the one the peer runs tasks
 /// that name none on (its default, or the first it allows: see
@@ -584,7 +599,9 @@ pub(super) fn add_note(text: &mut String, note: &str) {
 /// there rather than to the member that did the work it checks, and with work kept off it
 /// waits for a member elsewhere instead ([`IndependentWait`]). Only a pull request step whose
 /// branch a peer there holds (`holder`) still goes to that peer, while no member elsewhere can
-/// run it, its note saying so ([`BRANCH_HERE`], #3938).
+/// run it, its note saying so ([`BRANCH_HERE`], #3938). While a peer drains to upgrade
+/// (`draining`), a model or team step pinned to it waits for the upgrade ([`UpgradeHold`],
+/// #4163).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choose_peer_with(
     step: &Step,
@@ -597,7 +614,7 @@ pub(super) fn choose_peer_with(
     history: &CheckHistory,
     own_machine: Option<&str>,
     work_off: bool,
-    draining: &HashMap<String, String>,
+    draining: &HashMap<String, UpgradeDrain>,
     holder: Option<&str>,
     folders: Option<&HashMap<String, FolderUse>>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
@@ -625,6 +642,13 @@ pub(super) fn choose_peer_with(
             }
             if let Some(why) = other_refusal(peer) {
                 bail!("{why}");
+            }
+            // It drains to upgrade: started now, the step would hold the upgrade off (#4163).
+            // A pull request step for a branch it holds still goes there (#1249).
+            if (step.runs_model() || step.team.is_some())
+                && let Some(text) = draining.get(name).and_then(|drain| drain.pinned_wait(name))
+            {
+                return Err(UpgradeHold(text).into());
             }
             // Its queue is full: the step waits here until it has room, as it would refuse it.
             if let Some(full) = peer.load.and_then(|load| load.queue_full_text(name)) {
@@ -673,18 +697,24 @@ pub(super) fn choose_peer_with(
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
             // A pull request step for the branch it holds (`holder`) follows that work: it still
             // takes it when no other member can (#1249), as one that work is kept off can't.
+            // One whose upgrade failed drains no more.
+            let draining: HashMap<&str, String> = draining
+                .iter()
+                .filter(|(_, drain)| !drain.failed)
+                .map(|(peer, drain)| (peer.as_str(), drain.why()))
+                .collect();
             let follows = step.pr
                 && holder.is_some_and(|holder| {
                     draining.contains_key(holder)
                         && pool.iter().any(|p| p.name == holder)
                         && pool.iter().all(|p| {
                             p.name == holder
-                                || draining.contains_key(&p.name)
+                                || draining.contains_key(p.name.as_str())
                                 || (work_off && !off_machine(p, own_machine))
                         })
                 });
             let mut drained: Vec<String> = Vec::new();
-            pool.retain(|p| match draining.get(&p.name) {
+            pool.retain(|p| match draining.get(p.name.as_str()) {
                 Some(why) if follows && holder == Some(p.name.as_str()) => {
                     skipped.push(format!(
                         "{} is {why}, but takes this step: only it holds its branch",
@@ -2140,7 +2170,7 @@ mod tests {
                 &CheckHistory::default(),
                 Some("boss"),
                 work_off,
-                &HashMap::from([("w1".to_owned(), "it is upgrading".to_owned())]),
+                &w1_drains(1),
                 Some("w1"),
                 None,
                 |p: &PeerInfo| (!able.contains(&p.name.as_str())).then(|| "it can't".to_owned()),
@@ -2867,102 +2897,118 @@ mod tests {
         assert_eq!(moved(&peers), None);
     }
 
-    /// A peer draining so it can upgrade gets no new squad, `#any` or fallback step, though
-    /// it is the least busy, and the choice says why; a step pinned to it still goes to it,
-    /// and a squad of only draining members waits, saying why.
-    #[test]
-    fn a_draining_peer_gets_no_squad_or_any_steps_but_keeps_pinned_ones() {
-        let peers = checked_peers(&["w1", "w2"]);
-        let busy = HashMap::from([("w2".to_owned(), 2)]);
+    /// Where `step` goes among w1, idle, and w2, which runs two steps, with w1 `draining` or
+    /// not. Their folders take pull request steps.
+    fn place_by_drain(step: &Step, draining: &HashMap<String, UpgradeDrain>) -> Result<Choice> {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+            share.team = true;
+        }
         let mut squads = SquadStore::default();
         squads
             .set("devboxes", vec!["w1".into(), "w2".into()])
             .unwrap();
         squads.set("solo", vec!["w1".into()]).unwrap();
-        let history = CheckHistory::default();
-        let draining =
-            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.53.0".to_owned())]);
-        let choose = |text: &str, draining: &HashMap<String, String>| {
-            let step = Plan::parse(text).unwrap().steps.remove(0);
-            choose_peer_with(
-                &step,
-                &peers,
-                &squads,
-                &busy,
-                &HashMap::new(),
-                &[],
-                None,
-                &history,
-                None,
-                false,
-                draining,
-                None,
-                None,
-                |_| None,
-            )
-        };
-        let none = HashMap::new();
-        assert_eq!(
-            choose("work #any:app check it", &none).unwrap().peer.name,
-            "w1"
-        );
-        for text in ["work #any:app check it", "work #devboxes:app check it"] {
-            let choice = choose(text, &draining).unwrap();
-            assert_eq!(choice.peer.name, "w2", "{text}");
-            assert!(
-                choice
-                    .why
-                    .as_deref()
-                    .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.53.0")),
-                "{:?}",
-                choice.why
-            );
-        }
-        // A pinned step with a fallback squad goes to its peer; moved to the squad, it is
-        // placed like any squad step.
-        assert_eq!(
-            choose("work @w1:app or #devboxes check it", &draining)
-                .unwrap()
-                .peer
-                .name,
-            "w1"
-        );
-        let mut moved = Plan::parse("work @w1:app or #devboxes check it")
-            .unwrap()
-            .steps
-            .remove(0);
-        moved.target = Target::Squad(moved.fallback.take().unwrap().squad);
-        let choice = choose_peer_with(
-            &moved,
+        choose_peer_with(
+            step,
             &peers,
             &squads,
-            &busy,
+            &HashMap::from([("w2".to_owned(), 2)]),
             &HashMap::new(),
             &[],
             None,
-            &history,
+            &CheckHistory::default(),
             None,
             false,
-            &draining,
+            draining,
             None,
             None,
             |_| None,
         )
-        .unwrap();
-        assert_eq!(choice.peer.name, "w2");
+    }
 
-        assert_eq!(
-            choose("work @w1:app check it", &draining)
-                .unwrap()
-                .peer
-                .name,
-            "w1"
-        );
-        let error = choose("work #solo:app check it", &draining).unwrap_err();
+    /// A peer draining so it can upgrade gets no new squad, `#any` or fallback step, though
+    /// it is the least busy, and the choice says why; a squad of only draining members waits,
+    /// saying why. Once its upgrade failed, it takes them again.
+    #[test]
+    fn a_draining_peer_gets_no_squad_any_or_fallback_steps_until_its_upgrade_fails() {
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let mut moved = step("work @w1:app or #devboxes check it");
+        moved.target = Target::Squad(moved.fallback.take().unwrap().squad);
+        let draining = w1_drains(0);
+        let mut failed = w1_drains(0);
+        failed.get_mut("w1").unwrap().failed = true;
+        for step in [
+            step("work #any:app check it"),
+            step("work #devboxes:app check it"),
+            moved,
+        ] {
+            let choice = place_by_drain(&step, &draining).unwrap();
+            assert_eq!(choice.peer.name, "w2", "{:?}", step.target);
+            assert!(
+                choice
+                    .why
+                    .as_deref()
+                    .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.54.0")),
+                "{:?}",
+                choice.why
+            );
+            for draining in [&HashMap::new(), &failed] {
+                let choice = place_by_drain(&step, draining).unwrap();
+                assert_eq!(choice.peer.name, "w1", "{:?}", step.target);
+            }
+        }
+        let solo = step("work #solo:app check it");
+        let error = place_by_drain(&solo, &draining).unwrap_err();
         assert_eq!(
             pause_wait(&error).as_deref(),
             Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
         );
+        assert_eq!(place_by_drain(&solo, &failed).unwrap().peer.name, "w1");
+    }
+
+    /// Issue #4163: a model or team step pinned to a draining peer waits for its upgrade, saying
+    /// how many steps still run there; so does one with a fallback squad. It starts there if the
+    /// peer doesn't drain, if its upgrade failed or if none came in time.
+    #[test]
+    fn a_step_pinned_to_a_draining_peer_waits_for_its_upgrade_until_it_fails_or_is_overdue() {
+        let mut failed = w1_drains(0);
+        failed.get_mut("w1").unwrap().failed = true;
+        // The first step to start there once it is overdue runs: the next ones start too.
+        let mut overdue = w1_drains(1);
+        overdue.get_mut("w1").unwrap().overdue = true;
+        for text in [
+            "work @w1:app check it",
+            "work @w1:app or #devboxes check it",
+            "work team @w1:app check it",
+        ] {
+            let step = Plan::parse(text).unwrap().steps.remove(0);
+            for (running, state) in [
+                (2, "2 steps still run there"),
+                (1, "1 step still runs there"),
+                (
+                    0,
+                    "no step runs there now; this one starts there anyway if no upgrade comes \
+                     within 30 minutes",
+                ),
+            ] {
+                let error = place_by_drain(&step, &w1_drains(running)).unwrap_err();
+                assert_eq!(
+                    pause_wait(&error),
+                    Some(format!("waits for w1 to upgrade to v0.54.0 ({state})")),
+                    "{text}"
+                );
+            }
+            for draining in [&HashMap::new(), &failed, &overdue] {
+                let choice = place_by_drain(&step, draining).unwrap();
+                assert_eq!(choice.peer.name, "w1", "{text}: {draining:?}");
+            }
+        }
+        // A pull request step pinned to it follows the branch it holds there (#1249).
+        let plan = Plan::parse("build @w1:app Build it\nship after build pr @w1:app").unwrap();
+        let choice = place_by_drain(&plan.steps[1], &w1_drains(1)).unwrap();
+        assert_eq!(choice.peer.name, "w1");
     }
 
     /// Signed work `peer` committed to branch p2p/boss/1-1 in folder "app".
@@ -2987,6 +3033,16 @@ mod tests {
         evidence
     }
 
+    /// w1 drains to upgrade while `running` steps run there.
+    fn w1_drains(running: usize) -> HashMap<String, UpgradeDrain> {
+        let drain = UpgradeDrain {
+            version: "0.54.0".into(),
+            running,
+            ..Default::default()
+        };
+        HashMap::from([("w1".to_owned(), drain)])
+    }
+
     /// Where a step of #devboxes (w1 and w2) or #solo (w1) goes while w1 drains to upgrade,
     /// with `holder` holding its branch and `route` refusing members as a run's routes do.
     fn place_while_w1_drains(
@@ -3000,8 +3056,6 @@ mod tests {
             .set("devboxes", vec!["w1".into(), "w2".into()])
             .unwrap();
         squads.set("solo", vec!["w1".into()]).unwrap();
-        let draining =
-            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.54.0".to_owned())]);
         choose_peer_with(
             step,
             peers,
@@ -3013,7 +3067,7 @@ mod tests {
             &CheckHistory::default(),
             None,
             false,
-            &draining,
+            &w1_drains(1),
             holder,
             None,
             route,

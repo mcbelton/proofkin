@@ -279,7 +279,8 @@ is kept on the pull request itself.
 ## A peer that holds branches upgrades between rounds
 
 A draining peer (the boss gives it no new squad, `#any` or fallback steps once its request
-has waited an hour: `proofkin plans upgrade-drain`) still takes the work only it can do: the
+has waited an hour: `proofkin plans upgrade-drain`, and the steps a model runs pinned to it
+[wait for its upgrade](internet-p2p.md#pinned-steps-wait-for-the-upgrade)) still takes the work only it can do: the
 pull request step and the rounds (CI fix, conflict, review) of a branch it holds.
 
 Its pull request steps don't hold off its upgrade between their looks ([above](#the-member-upgrades-while-it-follows-the-pull-request)),

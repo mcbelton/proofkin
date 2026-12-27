@@ -78,11 +78,11 @@ pub(super) fn fallbacks(
 
 /// Whether a step's card (`progress`) says it waits because its peer is away: not connected,
 /// paused or on standby (its machine asleep drops its connection), or its connection dropped
-/// while it was there. Not a wait for a free slot, a folder, its turn or a sign-off: its peer
-/// is there, only busy.
+/// while it was there. Not a wait for a free slot, a folder, its turn, a sign-off or its peer's
+/// upgrade (#4163): its peer is there, only busy.
 pub(super) fn peer_away(progress: &Progress) -> bool {
     matches!(progress.phase, Phase::PeerPaused | Phase::Reconnecting)
-        && progress.waiting != Some(Waiting::Signoff)
+        && !matches!(progress.waiting, Some(Waiting::Signoff | Waiting::Upgrade))
 }
 
 /// What the card of a step whose peer `peer` isn't connected says while it waits for it
@@ -152,7 +152,7 @@ mod tests {
     }
 
     /// Only a wait for its peer to come back counts toward a pinned step's move: not one for a
-    /// free slot or a folder, nor for its owner's approval.
+    /// free slot or a folder, nor for its owner's approval or its peer's upgrade (#4163).
     #[test]
     fn only_a_peer_away_counts_not_one_that_is_busy() {
         assert!(peer_away(&Progress::new(
@@ -172,6 +172,11 @@ mod tests {
             ..Progress::new(Phase::PeerPaused, "waiting for your approval")
         };
         assert!(!peer_away(&approval));
+        let upgrade = Progress {
+            waiting: Some(Waiting::Upgrade),
+            ..Progress::new(Phase::PeerPaused, "waits for w1 to upgrade")
+        };
+        assert!(!peer_away(&upgrade));
     }
 
     /// While its peer isn't connected, a pinned step's card says where it goes if the peer stays

@@ -70,6 +70,13 @@ assert.ok(ended.querySelector("button[data-activity]"));
 assert.equal(sandbox.taskNode(step({ status: "running", card: {} })).querySelector(".step-log"), null);
 assert.equal(sandbox.taskNode(step({ status: "running", card: undefined })).querySelector(".step-log"), null);
 
+const upgrade = "waits for w1 to upgrade to v0.40.0 (1 step still runs there)";
+const pinned = sandbox.taskNode(step({ status: "waiting", title: "Build", card: {},
+  progress: { phase: "peer_paused", waiting: "upgrade", text: upgrade } }));
+assert.equal(pinned.querySelector(".task-progress").textContent, upgrade);
+assert.equal(pinned.querySelector(".status").textContent, "Waiting");
+assert.doesNotMatch(pinned.textContent, /Paused|Starting…/);
+
 // The CI fix's own check, not the peer's current default or an earlier attempt.
 const clippy = line(8, "check clippy passed", {
   kind: "check", ok: true, toolchain: { rustc: "1.100.1", clippy: "0.1.100" },

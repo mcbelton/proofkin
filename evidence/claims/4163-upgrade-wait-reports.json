@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-STEP-UPGRADE-REPORTS-4163",
+      "area": "peer upgrades",
+      "claim": "The 30 minutes steps pinned to a draining peer wait for its upgrade start as the peer accepts the request, when it is idle already, though it reports nothing more (issue #4163). A team step that waits for its members there, also another boss's, counts as running. A peer that reconnects while the boss waits to ask it again after a \"try again\" refusal goes on draining, with the times counted before.",
+      "tests": [
+        "lib::agent::peer_upgrade::the_idle_wait_of_a_peer_idle_already_counts_from_its_answer",
+        "lib::agent::peer_upgrade::a_team_step_waiting_for_its_members_keeps_the_steps_pinned_to_its_peer_waiting",
+        "lib::agent::peer_upgrade::a_peer_that_reconnects_before_its_retry_goes_on_draining"
+      ]
+    }
+  ]
+}
