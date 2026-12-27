@@ -773,6 +773,8 @@ pub enum Decision {
     Waiting,
     Approved,
     Rejected,
+    /// The request no longer applies. No one answered it; `outcome` says why.
+    Ended,
 }
 
 /// A change the lead asked the owner to approve: its tool and arguments, what it does in
@@ -799,6 +801,23 @@ pub struct Approval {
     /// approved again or rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why GitHub couldn't be asked about its pull request the last time, if it couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl Approval {
+    /// Give a late answer the same reason the owner sees on the ended card.
+    pub(crate) fn check_waiting(&self) -> Result<()> {
+        match self.state {
+            Decision::Waiting => Ok(()),
+            Decision::Ended => {
+                let reason = self.outcome.as_deref().unwrap_or("this request ended");
+                bail!("{reason}")
+            }
+            Decision::Approved | Decision::Rejected => bail!("this request was answered already"),
+        }
+    }
 }
 
 /// Who wrote a message.
@@ -1185,6 +1204,53 @@ impl Session {
             .filter(|a| a.state == Decision::Waiting)
     }
 
+    /// Ends only the request that was still waiting when checked. Don't add an answer in
+    /// the owner's name or spend a turn: the next turn reads the outcome with the request.
+    pub(crate) fn end_request(&mut self, id: &str, reason: &str, at_ms: u64) -> bool {
+        let Some((approval, text)) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find_map(|m| Some((m.approval.as_mut()?, &mut m.text)))
+        else {
+            return false;
+        };
+        if approval.id != id || approval.state != Decision::Waiting {
+            return false;
+        }
+        approval.state = Decision::Ended;
+        approval.outcome = Some(reason.to_owned());
+        approval.decided_ms = Some(at_ms);
+        approval.error = None;
+        approval.problem = None;
+        *text = format!("I asked to {}.", approval.summary);
+        self.updated_ms = at_ms;
+        true
+    }
+
+    /// Records why request `id`'s pull request couldn't be checked (none: it was), if the
+    /// request still waits. Whether the check started failing now.
+    pub(crate) fn check_problem(&mut self, id: &str, problem: Option<String>) -> bool {
+        let Ok(approval) = self.waiting_approval_mut(id) else {
+            return false;
+        };
+        let started = approval.problem.is_none() && problem.is_some();
+        approval.problem = problem;
+        started
+    }
+
+    /// Recheck the request under the session lock before saving an answer or a failed attempt.
+    fn waiting_approval_mut(&mut self, id: &str) -> Result<&mut Approval> {
+        let approval = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find_map(|m| m.approval.as_mut().filter(|a| a.id == id))
+            .context("there is no such request for approval")?;
+        approval.check_waiting()?;
+        Ok(approval)
+    }
+
     /// Records the owner's answer to request `id` (`state`, with `note` and the `outcome`
     /// the lead is told) and adds `message`, their answer, if the session has room for it
     /// and the lead's next answer. Whether it added it.
@@ -1196,20 +1262,13 @@ impl Session {
         message: Message,
     ) -> Result<bool> {
         let at_ms = message.at_ms;
-        let approval = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find_map(|m| m.approval.as_mut().filter(|a| a.id == id))
-            .context("there is no such request for approval")?;
-        if approval.state != Decision::Waiting {
-            bail!("this request was answered already");
-        }
+        let approval = self.waiting_approval_mut(id)?;
         approval.state = state;
         approval.note = note;
         approval.outcome = Some(message.text.clone());
         approval.decided_ms = Some(at_ms);
         approval.error = None;
+        approval.problem = None;
         self.updated_ms = at_ms;
         if self.messages.len() + 2 > MAX_MESSAGES {
             return Ok(false);
@@ -1221,15 +1280,7 @@ impl Session {
     /// Records that the change of request `id`, which the owner approved, failed with `error`:
     /// the request still waits, to be approved again or rejected.
     pub fn failed(&mut self, id: &str, error: &str, at_ms: u64) -> Result<()> {
-        let approval = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find_map(|m| m.approval.as_mut().filter(|a| a.id == id))
-            .context("there is no such request for approval")?;
-        if approval.state != Decision::Waiting {
-            bail!("this request was answered already");
-        }
+        let approval = self.waiting_approval_mut(id)?;
         approval.error = Some(error.to_owned());
         self.updated_ms = at_ms;
         Ok(())
@@ -1528,6 +1579,16 @@ fn shown(message: &Message) -> String {
         (Role::Lead, None) if message.approval.is_some() => {
             // Asking ends the turn before the model can reliably read the tool's reply.
             let mut request = message.text.clone();
+            if let Some(approval) = &message.approval
+                && approval.state == Decision::Ended
+                && let Some(reason) = &approval.outcome
+            {
+                let note = format!("{request}\n\n{reason}");
+                return format!(
+                    "### Your approval request ended without an answer\n\n{}",
+                    boundary::wrap("your earlier request and why it ended", &note)
+                );
+            }
             if let Some(approval) = &message.approval
                 && matches!(approval.tool.as_str(), "run_plan" | "run_plan_after")
                 && let Some(why) = &approval.why
@@ -2944,6 +3005,7 @@ mod tests {
             outcome: None,
             decided_ms: None,
             error: None,
+            problem: None,
         }
     }
 
