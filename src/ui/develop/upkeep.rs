@@ -1084,6 +1084,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_check_rerun_waiting_for_approval_ends_when_its_pull_closes() {
+        let f = fixture(false).await;
+        let (id, _) = watching(&f).await;
+        opened_by_a_plan(&f.shared(), 12);
+        let run = check(12, "1111111aaaa", "failure");
+        let pull = github::PullState {
+            repo: run.repo.clone(),
+            number: run.number,
+            url: run.pull_url.clone(),
+            title: String::new(),
+            state: after::ItemState::ClosedUnmerged,
+            closed_ms: None,
+        };
+        f.github.checks.lock().unwrap().insert(12, run);
+        let asking = tools_of(&f, &id, Mode::AskFirst);
+        let args = json!({ "number": 12, "check": "test" });
+        let (failed, said) = use_tool(&f, &asking, "rerun_check", args).await;
+        assert!(!failed, "{said}");
+        let (request, _) = super::super::tests::save_asked(&f, &asking);
+        f.github.pulls.lock().unwrap().insert(12, pull);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            "acme/app#12 closed without merging before you answered: no check re-run."
+        );
+        assert!(reply["session"]["waiting"].is_null());
+        assert!(f.github.reran.lock().unwrap().is_empty());
+        f.agent.shutdown().await;
+    }
+
     /// Issue #1814: the session keeping watch re-runs a failed or cancelled check of a pull
     /// request a plan of this agent opened, once per check and head commit: under Ask me first
     /// once the owner approves, under Act on its own at once. Each re-run is audited and on the

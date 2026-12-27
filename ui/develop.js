@@ -901,7 +901,14 @@ function developShow(session) {
   if (paged) {
     const targets = Object.fromEntries(session.messages.filter((m) => m.approval?.tasks !== undefined)
       .map((m) => [m.approval.id, m.approval.tasks]));
-    const messages = developRefreshTargets(shown.messages, targets);
+    // The change's reply can end a waiting request without adding a message. Show
+    // the reason now, even if the page refresh is slow or fails.
+    const messages = developRefreshTargets(shown.messages, targets).map((row) => {
+      if (row.approval?.state !== "waiting") return row;
+      const saved = session.messages[row.at];
+      if (saved?.approval?.id !== row.approval.id || saved.approval.state !== "ended") return row;
+      return { ...row, text: saved.text, approval: saved.approval };
+    });
     developState.open = { ...session, messages, total: shown.total, next: shown.next, limit: shown.limit };
   } else {
     developState.open = session;
@@ -1822,7 +1829,8 @@ function developMessageNode(m, session) {
       m.images?.length ? imageShownList(m.images, mine ? "Images you sent" : "Images") : null,
       m.attachments?.length ? attachmentShownList(m.attachments, mine ? "What you attached" : "Attached") : null,
       m.tools?.length ? developToolsNode(m) : null,
-      m.approval && !m.approval.arguments_left_out ? developApprovalNode(m.approval, session) : null));
+      m.approval && (!m.approval.arguments_left_out || m.approval.state === "ended")
+        ? developApprovalNode(m.approval, session) : null));
 }
 
 /** What happened to what the session made (or, while it keeps watch, in what the boss runs),
@@ -2019,6 +2027,14 @@ function developApprovalNode(approval, session) {
   const id = approval.id;
   const head = `develop-approval-${id}`;
   const waiting = approval.state === "waiting" && session.waiting?.id === id;
+  const ended = approval.state === "ended";
+  const label = ended ? "Ended" : waiting ? "Waiting for your approval" : approval.state === "approved" ? "Approved" : "Rejected";
+  const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
+    el("h3", { id: `${head}-h`, tabindex: "-1" }, `${label}: `, DEVELOP_TOOLS[approval.tool] ?? approval.tool));
+  if (ended) {
+    card.append(el("p", { text: approval.outcome }));
+    if (approval.arguments_left_out) return card;
+  }
   const args = approval.arguments ?? {};
   const what = [];
   if (approval.tool === "file_issue") {
@@ -2054,7 +2070,7 @@ function developApprovalNode(approval, session) {
       inTasks
         ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(args.task_id) }, "Show it in Tasks")] : null));
   } else if (approval.tool === "run_plan_after") {
-    what.push(el("p", { text: developAfterWords(args) }));
+    if (!ended) what.push(el("p", { text: developAfterWords(args) }));
     what.push(el("pre", { class: "develop-plan mono", "aria-label": "The plan", tabindex: "0", text: args.plan ?? "" }));
     if (waiting) {
       const box = el("div", { class: "plan-problems", id: `${head}-check`, role: "status" });
@@ -2088,7 +2104,7 @@ function developApprovalNode(approval, session) {
         el("span", { class: "mono", text: `${c?.path ?? ""}:${c?.start_line ? `${c.start_line}-` : ""}${c?.line ?? ""}` }),
         el("div", { class: "develop-issue-body" }, markdownShown.note(c?.body ?? ""))))));
     }
-    what.push(el("p", { class: "muted small", text: "Posted through this profile's GitHub account. A lead never approves or merges a pull request." }));
+    if (!ended) what.push(el("p", { class: "muted small", text: "Posted through this profile's GitHub account. A lead never approves or merges a pull request." }));
   } else if (DEVELOP_RELEASE_TOOLS.has(approval.tool)) {
     what.push(...developReleaseNodes(approval.tool, args, waiting, head, id));
   } else if (DEVELOP_DECISION_TOOLS.has(approval.tool)) {
@@ -2097,11 +2113,8 @@ function developApprovalNode(approval, session) {
     what.push(...developUpkeepNodes(approval.tool, args));
   }
   if (approval.why) what.push(el("p", { class: "muted small", text: approval.why }));
-  const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
-    el("h3", { id: `${head}-h`, tabindex: "-1" },
-      waiting ? "Waiting for your approval: " : approval.state === "approved" ? "Approved: " : "Rejected: ",
-      DEVELOP_TOOLS[approval.tool] ?? approval.tool),
-    ...what);
+  card.append(...what);
+  if (ended) return card;
   if (!waiting) {
     if (approval.state === "waiting") {
       card.append(el("p", { class: "muted small", text: "No longer asked: the lead moved on." }));
@@ -2195,6 +2208,9 @@ function developApprovalNode(approval, session) {
     const decision = text === words.trim() ? null : reword.input.value;
     await developDecide(approval, { approve: true, decision }, { error, pressed: reword.send, buttons });
   });
+  if (approval.problem) {
+    card.append(el("p", { class: "warn-text small", text: `Couldn't check its pull request: ${approval.problem}. This agent checks again later.` }));
+  }
   card.append(rejectForm, ...(reword ? [reword.form] : []), error, ...(edited ? [edited] : []),
     ...(approval.approving ? [el("p", { class: "muted small", role: "status", text: "Approving: this agent is making the change. The lead is told what came of it." })] : []),
     el("div", { class: "develop-actions" }, reject, edit, reword?.open, approve));
@@ -2342,7 +2358,10 @@ async function developDecide(approval, { approve, note = "", decision = null }, 
       $("#develop-input").focus();
       return;
     }
-    toast(!approve ? "Rejected: the lead is told, with your note"
+    if (res.ended) {
+      toast(res.outcome);
+      if (developState.open?.waiting?.id !== approval.id) return;
+    } else toast(!approve ? "Rejected: the lead is told, with your note"
       : res.offered ? "Approved, but its pull request merged or closed meanwhile, so nothing was posted: answer the offer to file its findings as an issue"
         : decision === null ? "Approved: the lead is told what came of it"
           : "Approved as you edited it: the lead is told what came of it");
