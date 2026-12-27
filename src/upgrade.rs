@@ -39,10 +39,11 @@ const LOCK_SUFFIX: &str = ".upgrade.lock";
 /// How long an agent waits while another process, such as another agent of the same install,
 /// installs a release where it runs from, before it refuses with "try again".
 pub const INSTALL_WAIT: Duration = Duration::from_secs(120);
-/// How long an agent's installation may take: less than [`crate::profile::UPGRADE_IDLE_WAIT`],
-/// so an agent stuck in one takes tasks again before the steps pinned to it come (#4163).
-const INSTALL_LIMIT: Duration = Duration::from_secs(25 * 60);
-const _: () = assert!(INSTALL_LIMIT.as_secs() < crate::profile::UPGRADE_IDLE_WAIT.as_secs());
+/// How long an agent's installation may take: less than [`crate::agent::STEP_TASK_GRACE`], which
+/// a step it refuses meanwhile waits before it fails. Whenever the installation starts, an agent
+/// stuck in it takes that step again in time (#4163).
+const INSTALL_LIMIT: Duration = Duration::from_secs(12 * 60);
+const _: () = assert!(INSTALL_LIMIT.as_secs() < crate::agent::STEP_TASK_GRACE.as_secs());
 /// How often an agent that waits for another process's install looks again.
 const INSTALL_POLL: Duration = Duration::from_millis(250);
 /// How an upgrade refused because another process installs a release at the same path ends:

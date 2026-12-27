@@ -12,7 +12,7 @@
     {
       "id": "PINNED-STEP-UPGRADE-STUCK-INSTALL-4163",
       "area": "peer upgrades",
-      "claim": "An agent stuck installing a release gives up after 25 minutes, with nothing changed, says so and takes tasks again: a step pinned to it that waited for the upgrade runs there on the release it has (issue #4163).",
+      "claim": "An agent stuck installing a release gives up after 12 minutes, with nothing changed, says so and takes tasks again: a step pinned to it that waited for the upgrade runs there on the release it has (issue #4163).",
       "tests": [
         "agents::a_worker_stuck_installing_gives_up_and_runs_the_step_that_waited_for_it"
       ]

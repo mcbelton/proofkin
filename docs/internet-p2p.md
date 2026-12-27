@@ -221,11 +221,12 @@ Once the peer's running steps end, it upgrades, and the step starts there on the
 The step starts on the old version anyway:
 
 - when the upgrade fails: the peer refuses it, can't restart onto it, gives up an installation
-  that isn't done after 25 minutes, or is still refused by another upgrade of its install after
+  that isn't done after 12 minutes, or is still refused by another upgrade of its install after
   the last retry. Squad steps may go to it again too;
 - when no upgrade has come 30 minutes after the peer's last running step ended. A step that
-  only waits in the peer's queue doesn't count as running. This time is fixed. The other steps
-  pinned to the peer then start there too, without waiting again.
+  only waits in the peer's queue doesn't count as running; a team step that waits for its
+  members does, also another boss's. This time is fixed. The other steps pinned to the peer
+  then start there too, without waiting again.
 
 While the peer is away to restart onto the upgrade, a step with no fallback of its own waits
 on, for as long as a running step waits for a lost connection (900 s). If the peer isn't back
