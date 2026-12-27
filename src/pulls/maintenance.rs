@@ -133,9 +133,9 @@ pub(crate) struct RetryRound {
     pub(crate) comments: super::ci::CiComments,
     /// Keep the model's inputs with the checked commit, even across a delayed push.
     pub(crate) ci_instructions: CiInstructions,
-    /// The comments changed after the checks of the work this round pushes (#4047): the next
-    /// round reads them.
-    pub(crate) ci_comments_left: bool,
+    pub(crate) updates: CommentUpdates,
+    pub(crate) review: ReviewChanges,
+    pub(crate) review_refusals: Option<crate::llm::policy::WriteRefusals>,
     /// An earlier CI fix here already pushed for free after its comments changed (#4047):
     /// this one counts if it does too.
     pub(crate) ci_free_push_used: bool,
@@ -156,6 +156,101 @@ pub(crate) struct RetryRound {
     /// The waits for the machine so far ([`Self::loaded`]).
     load_waits: usize,
 }
+
+/// A change of inputs revises the same round, not a new try or another budgeted round.
+/// Count across reads (before checks and before push) and delayed tries.
+#[derive(Default)]
+pub(crate) struct CommentUpdates {
+    continued: usize,
+    pub(crate) left: bool,
+}
+
+impl CommentUpdates {
+    pub(crate) fn take(&mut self, limit: usize, can_continue: bool) -> bool {
+        self.left = !can_continue || self.continued >= limit;
+        if !self.left {
+            self.continued += 1;
+        }
+        !self.left
+    }
+
+    pub(crate) fn review(&mut self, changes: &ThreadChanges, can_continue: bool) -> bool {
+        const MAX_CONTINUATIONS: usize = 2;
+        self.take(
+            MAX_CONTINUATIONS,
+            can_continue && changes.unavailable.is_empty(),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReviewChanges {
+    pub(crate) continued: Vec<ThreadChanges>,
+    pub(crate) left: ThreadChanges,
+    pub(crate) head_moved: bool,
+    pub(crate) granted: bool,
+}
+
+/// A fresh snapshot for each new or changed concern. A resolved thread or one no
+/// longer eligible for the model is identified only by id.
+#[derive(Debug, Default)]
+pub(crate) struct ThreadChanges {
+    pub(crate) changed: Vec<ReviewThread>,
+    pub(crate) new: Vec<ReviewThread>,
+    pub(crate) unavailable: Vec<String>,
+}
+
+impl ThreadChanges {
+    pub(crate) fn between(before: &[&ReviewThread], current: &ReviewThreads) -> Self {
+        let mut changes = Self::default();
+        for thread in before {
+            let now = current
+                .candidates
+                .iter()
+                .chain(&current.replied)
+                .find(|now| now.id == thread.id);
+            match now {
+                None => changes.unavailable.push(thread.id.clone()),
+                Some(now) if now.since(thread) == Since::Changed => {
+                    changes.changed.push(now.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        changes.new = current
+            .candidates
+            .iter()
+            .filter(|now| !before.iter().any(|old| old.id == now.id))
+            .cloned()
+            .collect();
+        changes
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.new.is_empty() && self.unavailable.is_empty()
+    }
+
+    pub(crate) fn skips(&self, id: &str) -> bool {
+        self.changed.iter().any(|t| t.id == id) || self.unavailable.iter().any(|t| t == id)
+    }
+
+    fn apply(&self, threads: &mut Vec<ReviewThread>) {
+        for thread in threads.iter_mut() {
+            if let Some(now) = self.changed.iter().find(|now| now.id == thread.id) {
+                thread.clone_from(now);
+            }
+        }
+        threads.extend_from_slice(&self.new);
+    }
+}
+
+impl fmt::Display for ThreadChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the threads changed while the model was addressing them")
+    }
+}
+
+impl std::error::Error for ThreadChanges {}
 
 #[derive(Default)]
 pub(crate) enum CiInstructions {
@@ -316,29 +411,32 @@ impl KeptRound {
     /// Matches the round's replies with its threads as GitHub reports them now, `current`
     /// (#1588). A reply GitHub took, though its answer was lost, counts as made. A thread the
     /// round replied to, and still resolves, stays open once someone answered the reply or
-    /// resolved the thread meanwhile ([`KeptReply::answered`]). Fails when a thread the round
-    /// hasn't replied to changed, or is no longer open.
-    pub(crate) fn match_threads(&mut self, current: &ReviewThreads) -> anyhow::Result<()> {
-        for reply in self
-            .replies
-            .iter_mut()
-            .filter(|reply| !reply.replied || reply.resolves())
-        {
+    /// resolved the thread meanwhile ([`KeptReply::answered`]). Return any new work separately
+    /// from replies already taken by GitHub.
+    pub(crate) fn match_threads(&mut self, current: &ReviewThreads) -> Result<(), ThreadChanges> {
+        let before: Vec<_> = self.replies.iter().map(|reply| &reply.thread).collect();
+        let mut changes = ThreadChanges::between(&before, current);
+        for reply in &mut self.replies {
             let now = current
                 .candidates
                 .iter()
                 .chain(&current.replied)
                 .find(|thread| thread.id == reply.thread.id);
-            match (reply.replied, now.map(|now| now.since(&reply.thread))) {
-                (_, Some(Since::Replied)) => reply.replied = true,
-                (false, Some(Since::Unchanged)) => {}
-                (false, Some(Since::Changed) | None) => {
-                    anyhow::bail!("the threads changed while the model was addressing them")
-                }
-                (true, _) => reply.answered = true,
+            if now.is_some_and(|t| t.since(&reply.thread) == Since::Replied) {
+                reply.replied = true;
+            } else if reply.replied && reply.resolves() {
+                reply.answered = true;
+            }
+            if reply.replied {
+                changes.changed.retain(|t| t.id != reply.thread.id);
+                changes.unavailable.retain(|id| *id != reply.thread.id);
             }
         }
-        Ok(())
+        if changes.is_empty() {
+            Ok(())
+        } else {
+            Err(changes)
+        }
     }
 }
 
@@ -381,6 +479,16 @@ impl RetryWait {
 }
 
 impl RetryRound {
+    pub(crate) fn revise_reviews(
+        &mut self,
+        threads: &mut Vec<ReviewThread>,
+        changes: ThreadChanges,
+    ) {
+        changes.apply(threads);
+        self.review.continued.push(changes);
+        self.failures.clear();
+    }
+
     pub(crate) fn requested() -> Self {
         Self {
             requested: true,
@@ -412,10 +520,16 @@ impl RetryRound {
     /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
     /// for the next try to go on with (#1588).
     pub(crate) fn restart(&mut self) {
-        *self = Self {
-            kept: self.kept.take(),
-            ..Self::default()
-        };
+        if self.kept.is_some() {
+            // A request can bring the next try forward, not renew the continuation
+            // budget or forget denied edits belonging to the checked work.
+            self.stops = 0;
+            self.load_waits = 0;
+            self.wait = None;
+            self.done = false;
+        } else {
+            *self = Self::default();
+        }
     }
 
     pub(crate) fn waiting(&self) -> Option<&RetryWait> {
@@ -435,7 +549,7 @@ impl RetryRound {
     }
 
     pub(crate) fn ci_comments_changed(&self) -> bool {
-        self.ci_comments_left
+        self.updates.left
             || matches!(
                 self.ci_instructions,
                 CiInstructions::Changed | CiInstructions::Stopped(_)

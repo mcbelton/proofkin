@@ -25,10 +25,10 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, Stop, WorkFailed, failed_checks,
-    why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, Stop, ThreadChanges, WorkFailed,
+    failed_checks, why_failed,
 };
-use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
+use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
 use crate::pulls::{
     CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
@@ -50,7 +50,53 @@ pub(super) enum PullTask<'a> {
     /// A fix commit after the merge of the named base, whose resolution failed its checks.
     Fix(&'a str, &'a UnverifiedMerge),
     /// The threads and this request's additional files, never shared with other rounds.
-    Reviews(&'a [&'a ReviewThread], &'a [String]),
+    Reviews(
+        &'a [&'a ReviewThread],
+        &'a [String],
+        Option<&'a ReviewWatch<'a>>,
+    ),
+}
+
+pub(super) struct ReviewWatch<'a> {
+    pub(super) pulls: &'a dyn PullRequests,
+    pub(super) number: u64,
+    pub(super) tip: &'a PullHead,
+    pub(super) acts_on: &'a [String],
+    pub(super) skipped: Vec<&'a ReviewThread>,
+}
+
+impl ReviewWatch<'_> {
+    pub(super) async fn read(&self, share: &str) -> Result<(crate::pulls::Status, ReviewThreads)> {
+        let current =
+            retry_transient(Repeat::Safe, || self.pulls.status(share, self.number)).await?;
+        let mut reviews = retry_transient(Repeat::Safe, || {
+            self.pulls.review_threads(share, &self.tip.id, false)
+        })
+        .await?
+        .context("the pull request's review threads are no longer available")?;
+        reviews.hold_others(self.acts_on);
+        // A candidate left out as already tried isn't a new thread.
+        reviews.candidates.retain(|now| {
+            !self
+                .skipped
+                .iter()
+                .any(|old| now.since(old) == Since::Unchanged)
+        });
+        Ok((current, reviews))
+    }
+}
+
+impl RetryRound {
+    /// Undo a late merge and expose the whole checked change as edits again. The revised
+    /// model run and checks must see the original edits as well as any new ones (#4047).
+    pub(super) async fn resume_edits(&mut self, wt: &mut Worktree) -> Result<Option<String>> {
+        let kept = self.kept.as_ref().expect("the checked work is kept");
+        let from = kept.merged.as_deref().unwrap_or(&kept.head);
+        wt.reset_to(kept.commit.as_deref().unwrap_or(from)).await?;
+        wt.continue_from(from).await?;
+        self.failures.clear();
+        Ok(self.kept.take().and_then(|kept| kept.merged))
+    }
 }
 
 /// A merge whose conflicts were resolved, but whose result needs a fix commit: its checks
@@ -206,7 +252,7 @@ impl PullTask<'_> {
         if matches!(self, Self::Fix(..)) && !changed {
             bail!("the model didn't change any files to fix the merge");
         }
-        let Self::Reviews(threads, _) = self else {
+        let Self::Reviews(threads, ..) = self else {
             return Ok(Vec::new());
         };
         let mut answers = reviews::answers(output, threads)?;
@@ -413,6 +459,7 @@ pub(super) enum ReviewPoll {
     NeedsPerson,
     Pushed(String),
     RefreshHead,
+    RefreshThreads,
 }
 
 pub(super) fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
@@ -458,7 +505,7 @@ fn ci_continued(retry: &RetryRound) -> String {
     } else {
         "The model continued from the checked fix with the new comments and ran the checks again."
     };
-    let left = if retry.ci_comments_left {
+    let left = if retry.updates.left {
         " The newest comments are left to the next round."
     } else {
         ""
@@ -2026,7 +2073,7 @@ impl Inner {
             let comments = |base| CiComments::read(&repo, &creds, &tip.id, &tip.commit, base);
             if retry.kept.is_none() {
                 retry.comments = retry_transient(Repeat::Safe, || comments(None)).await?;
-                retry.ci_comments_left = false;
+                retry.updates.left = false;
             }
             let failures = if retry.main.waiting() {
                 let report = format!(
@@ -2409,20 +2456,18 @@ impl Inner {
                 // of the base alone goes only to a pull request that still has that base.
                 let merged_base = base.filter(|_| kept.commit.is_none());
                 let latest = retry_transient(Repeat::Safe, || comments(merged_base)).await?;
-                retry.ci_comments_left = false;
+                retry.updates.left = false;
                 if latest == retry.comments {
                     break;
                 }
-                let prior = std::mem::replace(&mut retry.ci_instructions, CiInstructions::Changed);
-                let (failures, caused) = match prior {
-                    CiInstructions::Checked { failures, caused } => (failures, caused),
-                    // The fix was revised once already, or there is only a merge. Push the
-                    // checked work: the next round reads the newest comments.
-                    prior => {
-                        retry.ci_instructions = prior;
-                        retry.ci_comments_left = true;
-                        break;
-                    }
+                let checked = matches!(retry.ci_instructions, CiInstructions::Checked { .. });
+                if !retry.updates.take(1, checked) {
+                    break;
+                }
+                let CiInstructions::Checked { failures, caused } =
+                    std::mem::replace(&mut retry.ci_instructions, CiInstructions::Changed)
+                else {
+                    unreachable!("only a checked fix can continue")
                 };
                 if self.pull_update_access(id, share)?.0 < kept.access {
                     bail!("the requester's access changed while fixing CI");
@@ -2440,18 +2485,14 @@ impl Inner {
                 report(&format!(
                     "{round}: {CI_COMMENT} Continuing from the checked fix with the new comments."
                 ));
-                // Undo the late merge and expose the entire fix as edits again. New
-                // limits and all checks must apply to the original edits too.
-                let commit = kept.commit.as_deref().expect("a checked CI fix");
-                wt.reset_to(commit).await?;
-                wt.continue_from(kept.merged.as_deref().unwrap_or(&tip.commit)).await?;
+                let merged = retry.resume_edits(&mut wt).await?;
                 if !carried {
-                    self.carry_checked_fix(id, task_id, &mut wt, &tip.commit, &checks);
+                    self.carry_revised_round(
+                        id, task_id, &mut wt, &tip.commit, Some(&checks), Vec::new(),
+                    );
                 }
-                model = Some((failures, caused, kept.merged.take(), None));
-                retry.kept = None;
+                model = Some((failures, caused, merged, None));
                 retry.comments = latest;
-                retry.failures.clear();
             }
             let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
             let (commit, late) = kept.ci_commits()?;
@@ -3511,6 +3552,52 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         })
     }
 
+    /// A concurrent push can't be overwritten. Only carry the checked work onto a
+    /// descendant by a clean merge, and verify that exact merge before leasing the new tip.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn review_on_new_head(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        wt: &mut Worktree,
+        signed: &Evidence,
+        (repo, creds): (&Repo, &GithubCredentials),
+        head: &PullHead,
+        kept: &KeptRound,
+        timeout: Duration,
+    ) -> Result<Option<(String, Vec<CheckResult>)>> {
+        let Some(commit) = kept.tip() else {
+            return Ok(None);
+        };
+        if creds.fetch_pr_branch(repo, &head.branch).await? != head.commit
+            || wt.commit_on(&kept.head, &head.commit).await?.is_none()
+        {
+            return Ok(None);
+        }
+        let BaseMerge::Merged(merged) = wt
+            .merge_base_into(&head.commit, commit, "Merge checked review changes")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let checked = Box::pin(self.check_clean_merge(
+            id,
+            task_id,
+            kept.access,
+            share,
+            wt,
+            signed,
+            &head.commit,
+            &mut RetryRound::default(),
+            timeout,
+            MergeTimeout::LeaveToCi,
+        ))
+        .await?;
+        Ok((checked.unverified.is_none() && checked.changed.is_empty())
+            .then_some((merged, checked.timed_out)))
+    }
+
     /// Merges the latest commit of the pull request's `base` branch into `on`, the commit a
     /// round, or the step opening the pull request, is about to push, in `wt` (#2804): CI
     /// then builds what the merge queue merges. A clean merge runs the step's own verify
@@ -4090,9 +4177,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
 
     /// A timeout on a loaded machine waits without spending a try ([`RetryRound::loaded`]).
     /// A review round or CI fix (`here`) keeps the model's work and answer; the first push
-    /// already has its signed commit, so it only needs to retry the merge. A CI fix its model
-    /// revises for new comments (#4047) keeps its edits after any timeout, for the next try's
-    /// model to go on from.
+    /// already has its signed commit, so it only needs to retry the merge. A round revised
+    /// for new comments keeps its edits after any timeout for the next try's model.
     async fn check_stop(
         &self,
         here: Option<&PullAsks>,
@@ -4120,9 +4206,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .into();
         }
         if let Some(here) = here
-            && retry.ci_comments_changed()
+            && (retry.ci_comments_changed() || !retry.review.continued.is_empty())
         {
-            // The checked fix is now only edits in this worktree.
+            // The earlier work is now only edits in this worktree.
             here.round_answered(None);
             let files = left_count(wt, true).await;
             return MachineStop(kept_for_next_try(Some(here), &why, files)).into();
@@ -4207,7 +4293,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .context("this agent serves no model provider")?;
         let workspace = Workspace::new(&wt.path)?;
         let allow = match work {
-            PullTask::Reviews(_, allow) => allow,
+            PullTask::Reviews(_, allow, _) => allow,
             _ => &[],
         };
         let (changes, granted) =
@@ -4222,7 +4308,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // Only a review round's answers need the record: other rounds run on older bridges too.
         // Its attempts share it: a later one goes on from work an earlier one was refused an
         // edit in, and may say it fixed the thread without trying that edit again.
-        let refusals = WriteRefusals::new(matches!(work, PullTask::Reviews(..)));
+        let refusals = if matches!(work, PullTask::Reviews(..)) {
+            retry
+                .review_refusals
+                .get_or_insert_with(|| WriteRefusals::new(true))
+                .clone()
+        } else {
+            WriteRefusals::new(false)
+        };
         let workspace = workspace.with_changes(&changes).recording(&refusals);
         if let PullTask::Conflicts(merge) = work {
             for path in &merge.conflicts {
@@ -4616,11 +4709,35 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 };
                 (prompt, failed_check.as_str(), "CI fix")
             }
-            PullTask::Reviews(threads, _) => (
-                reviews::prompt(threads, &guidance, in_ci),
-                "addressing pull request review comments",
-                "review changes",
-            ),
+            PullTask::Reviews(threads, ..) => {
+                let mut guidance = guidance;
+                if let Some(update) = retry.review.continued.last() {
+                    let positions: Vec<_> = threads
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| {
+                            update
+                                .changed
+                                .iter()
+                                .chain(&update.new)
+                                .any(|n| n.id == t.id)
+                        })
+                        .map(|(i, _)| (i + 1).to_string())
+                        .collect();
+                    guidance += &format!(
+                        "\nContinue from your edits in this worktree. New comments or threads \
+                         arrived at list positions {} (counting from 1). Keep your other fixes, \
+                         revise only as needed and return answers for the whole list, including \
+                         your earlier work.",
+                        positions.join(", ")
+                    );
+                }
+                (
+                    reviews::prompt(threads, &guidance, in_ci),
+                    "addressing pull request review comments",
+                    "review changes",
+                )
+            }
         };
         let attempts = 2;
         let mut asked_checks: Vec<String> =
@@ -4645,7 +4762,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // normal context window where the model has a long-context tier (#2269).
         let about = match work {
             PullTask::Ci(..) => Some(About::ci_fix(claims_fix.is_some())),
-            PullTask::Reviews(threads, _) => Some(About::review(
+            PullTask::Reviews(threads, ..) => Some(About::review(
                 threads.iter().map(|thread| thread.path.as_str()),
             )),
             PullTask::Conflicts(_) | PullTask::Fix(..) => None,
@@ -4953,6 +5070,27 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     && answers.iter().all(|a| a.answer != Decision::Fixed)
                 {
                     wt.stage_pull_changes(&workspace, |_| true).await?;
+                }
+                // Look before even the deps check. If this early look fails, keep the
+                // checked work for #1588 and require the authoritative read before push.
+                if let PullTask::Reviews(threads, allow, Some(watch)) = work {
+                    match watch.read(&share.name).await {
+                        Ok((status, current)) if status.head.as_ref() == Some(watch.tip) => {
+                            let changes = ThreadChanges::between(threads, &current);
+                            if !changes.is_empty()
+                                && retry.updates.review(&changes, allow.is_empty())
+                            {
+                                return Err(changes.into());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if Stop::of(&error).is_none() => return Err(error),
+                        Err(error) => log.push(
+                            EventKind::Tool,
+                            Some(false),
+                            &format!("Couldn't refresh reviews before checks: {error:#}"),
+                        ),
+                    }
                 }
                 // A move can hand on the model's answer (#1600), but not this worker's
                 // policy records. In that case hand on just the work for another look.
@@ -6523,7 +6661,7 @@ mod tests {
                 Access::Full,
                 &share,
                 &wt,
-                PullTask::Reviews(&threads, &allow),
+                PullTask::Reviews(&threads, &allow, None),
                 "review round",
                 &signed,
                 &mut retry,
@@ -6663,7 +6801,7 @@ mod tests {
             }
             let found = threads_on(paths);
             let threads: Vec<_> = found.candidates.iter().collect();
-            PullTask::Reviews(&threads, &[]).answers(&fixed_answers(paths), true, &refusals)
+            PullTask::Reviews(&threads, &[], None).answers(&fixed_answers(paths), true, &refusals)
         };
         for (paths, refused, unplaced) in [
             (&["a.txt", "b.txt"][..], &[SKILL][..], &[SKILL][..]),
@@ -6747,7 +6885,7 @@ mod tests {
             Access::Full,
             &share,
             &wt,
-            PullTask::Reviews(&threads, &[]),
+            PullTask::Reviews(&threads, &[], None),
             "review round",
             &signed,
             &mut RetryRound::default(),
@@ -7434,7 +7572,7 @@ mod tests {
         let reports = [
             run(PullTask::Ci(&claims_alone, None, &head)).await,
             run(PullTask::Ci(&build, None, &head)).await,
-            run(PullTask::Reviews(&threads, &[])).await,
+            run(PullTask::Reviews(&threads, &[], None)).await,
         ];
         let asked = model.asked.lock().unwrap().clone();
         let asked: Vec<(Option<&str>, Option<&str>, Option<&str>)> = asked
@@ -7736,7 +7874,7 @@ mod tests {
             Access::Full,
             &share,
             &wt,
-            PullTask::Reviews(&threads, &[]),
+            PullTask::Reviews(&threads, &[], None),
             "review round 1 of 3",
             &signed,
             &mut retry,
@@ -8041,7 +8179,7 @@ mod tests {
         // The round's worktree goes when it stops, as a stopped task's does.
         let running = async move {
             let mut retry = RetryRound::default();
-            let work = PullTask::Reviews(on, &[]);
+            let work = PullTask::Reviews(on, &[], None);
             let done = inner1
                 .run_pull_task(
                     &requester,
@@ -8116,7 +8254,7 @@ mod tests {
                 Access::Full,
                 &share(check.to_owned()),
                 &wt,
-                PullTask::Reviews(&threads, &[]),
+                PullTask::Reviews(&threads, &[], None),
                 round,
                 &signed,
                 &mut retry,

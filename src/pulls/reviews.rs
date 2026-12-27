@@ -1495,6 +1495,9 @@ pub(crate) async fn unresolve(api: &GhApi, thread: &str) -> Result<()> {
 pub(crate) struct ReviewRound {
     id: String,
     tried: Vec<String>,
+    /// Thread changes left the round with no replies to post (#4181).
+    #[serde(default)]
+    unanswered: bool,
     /// The actual tip pushed, including any merge just before the push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pushed: Option<String>,
@@ -1526,6 +1529,16 @@ impl ReviewRound {
             {
                 round.pushed = Some(head.to_owned());
             }
+        }
+        // Before #4181 a stopped round listed every thread, even unchanged ones.
+        if round.pushed.is_none()
+            && body.lines().next()
+                == Some(
+                    "review comments need a person: the threads changed while the model was \
+                     addressing them",
+                )
+        {
+            round.unanswered = true;
         }
         round.refused = lessons_refusal(body);
         (!round.tried.is_empty() && uuid::Uuid::parse_str(&round.id).is_ok()).then_some(round)
@@ -1804,13 +1817,17 @@ impl MaintenanceRounds {
     }
 
     fn remember(&mut self, round: &ReviewRound) {
+        // Re-reading the marker after a restart must not spend a round that posted nothing.
+        if round.unanswered && round.pushed.is_none() {
+            return;
+        }
         if self.ids.insert(round.id.clone()) {
             if let Some(head) = &round.pushed {
                 self.review_heads.insert(head.clone());
             }
             // A lessons repair round whose change was refused answered none of its threads,
             // though its comment lists them (#3188): the next round tries them again.
-            if round.refused.is_none() {
+            if round.refused.is_none() && !round.unanswered {
                 self.tried.extend(round.tried.iter().cloned());
             }
             self.refused.clone_from(&round.refused);
@@ -2089,15 +2106,18 @@ impl MaintenanceRounds {
         self.review_retries.entry(review_key(threads)).or_default()
     }
 
-    /// The threads of a review round that replied to some of them before its try stopped
-    /// (#1588), as it read them when it began: its next try goes on with them before any other
-    /// round, though its replies took them out of the threads that wait for one.
-    pub(crate) fn kept_threads(&self) -> Option<Vec<ReviewThread>> {
-        let kept = self
-            .review_retries
-            .values()
-            .filter_map(|retry| retry.kept.as_ref())
-            .find(|kept| kept.replied())?;
+    /// Find checked work by its original inputs, even when a reply or a new thread
+    /// changed the current key during the retry delay. Reconcile it before pushing.
+    /// An unpublished fix on a different head still starts over (#1588). For a
+    /// one-off grant, only an exact match on the fresh key can reuse unpublished work.
+    pub(crate) fn kept_threads(&self, head: &str) -> Option<Vec<ReviewThread>> {
+        let kept = self.review_retries.values().find_map(|retry| {
+            retry.kept.as_ref().filter(|kept| {
+                kept.posted()
+                    || (!retry.review.granted && kept.head == head)
+                    || kept.tip().is_some_and(|tip| tip == head)
+            })
+        })?;
         Some(
             kept.replies
                 .iter()
@@ -2140,12 +2160,14 @@ impl MaintenanceRounds {
         &mut self,
         threads: &[&ReviewThread],
         pushed: Option<String>,
+        unanswered: bool,
     ) -> ReviewRound {
         let tried = review_key(threads);
         self.review_retries.remove(&tried);
         let round = ReviewRound {
             id: uuid::Uuid::new_v4().simple().to_string(),
             tried,
+            unanswered,
             pushed,
             refused: None,
         };
@@ -2858,6 +2880,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    unanswered: false,
                     pushed: None,
                     refused: None,
                 })
@@ -2874,7 +2897,7 @@ mod tests {
         let thread = thread_by("fix", &[Some("writer")]);
         let mut live = MaintenanceRounds::default();
         live.sync(&ReviewThreads::default());
-        let round = live.start(&[&thread], Some(head.clone()));
+        let round = live.start(&[&thread], Some(head.clone()), false);
         assert!(live.can_fix_ci(&head));
         live.end_ci(&head, false);
         assert_eq!(
@@ -2972,7 +2995,7 @@ mod tests {
             ci_heads: spent.to_vec(),
             ..ReviewThreads::default()
         });
-        let round = live.start(&[&thread], Some(head.clone()));
+        let round = live.start(&[&thread], Some(head.clone()), false);
         let stopped = live.ci_retries.entry(head.clone()).or_default();
         (stopped.done, stopped.needs_person) = (true, true);
         live.end_ci(&head, true);
@@ -3165,6 +3188,7 @@ mod tests {
             ReviewRound {
                 id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                 tried: vec![tried.latest().to_owned()],
+                unanswered: false,
                 pushed: None,
                 refused: None,
             }
@@ -3204,7 +3228,8 @@ mod tests {
 
     /// Issue #1588: the round whose try stopped after it replied to some of its threads goes
     /// on with all of them first, as it read them, and its pushed commit is this step's own.
-    /// Without a reply, its threads are found as they wait; once it ends, nothing is kept.
+    /// Even before the first reply, use the inputs of its checked work. Nothing remains
+    /// once it ends.
     /// A round that fixed none but replied goes on only while the head has the one it read.
     #[test]
     fn the_round_that_replied_before_its_try_stopped_goes_on_with_its_threads_first() {
@@ -3239,16 +3264,19 @@ mod tests {
         };
         let mut rounds = MaintenanceRounds::default();
         rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), false));
-        assert_eq!(rounds.kept_threads(), None);
+        assert_eq!(
+            rounds.kept_threads(&commit),
+            Some(vec![fix.clone(), second.clone()])
+        );
         assert!(rounds.kept_push(&commit) && !rounds.kept_push(&head));
 
         rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), true));
         assert_eq!(
-            rounds.kept_threads(),
+            rounds.kept_threads(&commit),
             Some(vec![fix.clone(), second.clone()])
         );
-        rounds.start(&[&fix, &second], Some(commit.clone()));
-        assert_eq!(rounds.kept_threads(), None);
+        rounds.start(&[&fix, &second], Some(commit.clone()), false);
+        assert_eq!(rounds.kept_threads(&commit), None);
         assert!(!rounds.kept_push(&commit));
 
         let mut declined = kept(None, true);

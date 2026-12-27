@@ -170,10 +170,10 @@ if (args[0] === "-C") {
     fs.writeSync(2, state.pushFails + String.fromCharCode(10));
     process.exit(128);
   }
-  if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+  if ((state.pushRefusal || state.countPushes) && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
     const attempts = path.join(__dirname, "pushes");
     const first = appendShared(attempts, String(process.hrtime.bigint()), "") === "";
-    if (first || state.alwaysRefusePush) {
+    if (state.pushRefusal && (first || state.alwaysRefusePush)) {
       if (state.moveHeadOnRefusal) {
         execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
       }

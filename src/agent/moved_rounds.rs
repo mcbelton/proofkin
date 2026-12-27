@@ -140,19 +140,19 @@ impl Inner {
         Some(Arc::clone(asks))
     }
 
-    /// Has `wt` hand on the CI fix of `check` on `head` whose checked work an earlier try kept,
-    /// now that its model revises it (#4047): only a try that began with the model's run has
-    /// its worktree do so ([`Self::carry_round`]).
-    pub(super) fn carry_checked_fix(
+    /// Record a continuation under the inputs it now answers, without applying a
+    /// handover over the edits already in the worktree.
+    pub(super) fn carry_revised_round(
         &self,
         id: &EndpointId,
         task_id: u64,
         wt: &mut Worktree,
         head: &str,
-        check: &str,
+        check: Option<&str>,
+        threads: Vec<String>,
     ) {
         if let Some(asks) = self.pull_asks(id, task_id) {
-            wt.hand_on(asks.begin_round(head, Some(check), Vec::new()));
+            wt.hand_on(asks.begin_round(head, check, threads));
         }
     }
 

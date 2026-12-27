@@ -617,7 +617,7 @@ ship after ok pr @alice:shop
   The folder's agent gives all new threads to its model together, in a worktree of the pull
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
-  only if the remote head is unchanged. The step replies with the short commit SHA and resolves
+  only onto the head it checked. The step replies with the short commit SHA and resolves
   fixed threads. It replies to declined threads too. Unless the workspace refused the edit,
   it resolves a decline on a Copilot thread, but leaves a person's thread open for them or
   the boss to judge. A reply on a resolved thread brings it back for another round
@@ -643,6 +643,32 @@ ship after ok pr @alice:shop
   clone lacks it. Its thread stays open for a person or the boss's delegated judgment.
   Threads shown already fixed don't count as declined, so the step's `proofkin` status is
   success without a new commit.
+- <a id="threads-change-during-a-review-round"></a>**Threads that change while a review
+  round runs** ([#4181](https://github.com/mcbelton/proofkin/issues/4181)). A person often
+  reviews after Copilot, so their comments land while the round's model is still working.
+  The round reads the threads again before its final checks and before pushing or replying.
+  The same rules about whose comments it acts on apply on every read.
+  - **Up to two continuations in one round.** As with
+    [a comment while a CI fix runs](#a-comment-while-a-ci-fix-runs) (#4047), the model
+    keeps its edits in the same workspace. It takes new threads and replies together and
+    checks the combined work once. If comments arrive during checks, it checks the revised
+    work again. A delayed GitHub retry doesn't reset the two-continuation limit.
+  - **When it can't continue.** After two continuations, or if a thread closed or became
+    ineligible, the round pushes its checked work and replies only on unchanged threads.
+    If all its fixes were for threads that closed or became ineligible, it doesn't push.
+    A one-round file grant doesn't carry over to new comments.
+  - **If someone pushed meanwhile**, the round can keep work for unchanged threads by
+    merging it cleanly onto the new head and checking that merge. The new head must
+    descend from the old one and still be the branch tip at push time. A lessons repair
+    or a round with a file grant doesn't do this. Without a safe merge, the round pushes
+    nothing and replies to no threads.
+  - **What remains for the next round.** The card and the pull request comment say how
+    many threads changed or appeared and whether the model continued or left them for
+    another round. They don't ask for a person just because comments arrived. Skipped
+    threads stay untried. If the changes left the round with no push and no replies,
+    its comment marks it unanswered: none of the listed threads counts as tried (as
+    with a refused lessons repair, #3188), and it spends no review round. The next
+    automatic round takes all eligible open threads, even after a restart.
 - <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
   (#3363, #3386). If you disagree with a decline or a fix, reply on the GitHub review
   thread. You don't need to reopen it by hand. Even while CI runs, the step reopens
@@ -1264,7 +1290,8 @@ ship after ok pr @alice:shop
   after 10 minutes, then after 30 more, and the step's card says so (`waiting for GitHub:
   trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...`). It keeps
   its model's work once that passed its checks: the next try pushes it unless GitHub has
-  it, then replies to and resolves the threads it hasn't, without running the model again.
+  it, then replies to and resolves the threads it hasn't, without running the model again
+  unless [new comments need a continuation](#threads-change-during-a-review-round).
   If the pull request's head moved before the round pushed or replied, the next try runs
   the model again on the new head instead. The round comments only when it ends, so until
   then its review threads aren't marked as tried. If GitHub fails all three tries, the step

@@ -92,6 +92,7 @@ enum Mode {
     ProtectedCi,
     ReportActivity,
     HoldForStatus,
+    ReviewUpdates,
     StopOnce,
     FailingCheck,
     CheckTimeout,
@@ -360,6 +361,15 @@ impl Executor for Reviewer {
         let (data, _) = content[2..].split_once("</external_content>").unwrap();
         assert_eq!(content.matches("</external_content>").count(), 1);
         let threads: Vec<Value> = serde_json::from_str(data.trim()).unwrap();
+        if self.mode == Mode::ReviewUpdates {
+            let path = ctx.workspace.join("README.md");
+            let mut text = fs::read_to_string(&path)?;
+            for thread in &threads {
+                let last = thread["comments"].as_array().unwrap().last().unwrap();
+                text.push_str(&format!("{}: {}\n", thread["id"], last["body"]));
+            }
+            fs::write(path, text)?;
+        }
         let mut ids = Vec::new();
         let mut answers = Vec::new();
         for thread in threads {
@@ -463,7 +473,11 @@ impl Executor for Reviewer {
                 "all new threads in one task"
             );
         }
-        if answers.iter().any(|answer| answer["answer"] == "fixed") {
+        if self.mode == Mode::ReviewUpdates {
+            if attempt == 1 {
+                fs::write(ctx.workspace.join("other.txt"), "first edit")?;
+            }
+        } else if answers.iter().any(|answer| answer["answer"] == "fixed") {
             let text = match self.mode {
                 Mode::Replies if ids.iter().any(|id| id == "breaks") => "broken",
                 Mode::FailingCheck => "broken",
@@ -479,7 +493,8 @@ impl Executor for Reviewer {
                 | Mode::ModelTimeout
                 | Mode::RoundChecks
                 | Mode::ModelConnectionReset => "valid reviewed work",
-                Mode::NoModel
+                Mode::ReviewUpdates
+                | Mode::NoModel
                 | Mode::Off
                 | Mode::StopOnce
                 | Mode::ManyCiFiles
@@ -522,7 +537,7 @@ impl Executor for Reviewer {
                 // The requester has to see the summary before the model finishes.
                 self.release_run.notified().await;
             }
-            Mode::HoldForStatus => self.release_run.notified().await,
+            Mode::HoldForStatus | Mode::ReviewUpdates => self.release_run.notified().await,
             Mode::StopOnce if self.calls.load(Ordering::SeqCst) == 1 => {
                 activity.unwrap().record(Some(STOP_NOTE), |summary| {
                     summary.checks.push(ActivityCheck {
@@ -9230,17 +9245,465 @@ async fn round_about_to_start(gh: &Path, ci: bool) -> (Fixture, Run) {
     (f, run)
 }
 
-/// The comments a review round's summary `body` marks as tried, in the marker on its last line.
-fn tried_in(body: &str) -> Vec<String> {
+fn review_marker(body: &str) -> Value {
     let encoded = body
         .lines()
         .last()
         .and_then(|line| line.strip_prefix("<!-- proofkin-review-round: "))
         .and_then(|line| line.strip_suffix(" -->"))
         .unwrap_or_else(|| panic!("no review round marker: {body}"));
-    let round: Value =
-        serde_json::from_slice(&BASE64URL_NOPAD.decode(encoded.as_bytes()).unwrap()).unwrap();
+    serde_json::from_slice(&BASE64URL_NOPAD.decode(encoded.as_bytes()).unwrap()).unwrap()
+}
+
+/// The comments a review round's summary `body` marks as tried, in the marker on its last line.
+fn tried_in(body: &str) -> Vec<String> {
+    let round = review_marker(body);
+    assert_ne!(round["unanswered"], true, "{body}");
     serde_json::from_value(round["tried"].clone()).unwrap()
+}
+
+fn assert_review_update(card: &Progress, body: &str, expected: &str) {
+    assert_ne!(card.waiting, Some(Waiting::Person));
+    for text in [&card.text, card.last_round.as_deref().unwrap(), body] {
+        assert!(text.contains(expected), "{text}");
+        assert!(!says_needs_person(text), "{text}");
+    }
+}
+
+impl Fixture {
+    async fn update_review(&mut self, attempt: usize, update: impl FnOnce(&mut Vec<Value>)) {
+        wait_for("the review model to be at work", || {
+            self.reviewer.calls.load(Ordering::SeqCst) == attempt
+        })
+        .await;
+        update(self.state["threads"].as_array_mut().unwrap());
+        self.save();
+        self.reviewer.release_run.notify_one();
+    }
+
+    async fn review_push(&self, tried: &[&str], expected_parent: &str) -> String {
+        wait_for("the review summary", || !self.summaries().is_empty()).await;
+        let summaries = self.summaries();
+        assert_eq!(summaries.len(), 1);
+        let body = summaries[0]["body"].as_str().unwrap();
+        assert_eq!(tried_in(body), tried, "{body}");
+        let head = self.head();
+        let (parent, text) = self.parent_and_readme(&head);
+        assert_eq!(parent, expected_parent);
+        assert_eq!(
+            bare_git(
+                &self.reviewer.origin,
+                &["show", &format!("{head}:other.txt")]
+            ),
+            "first edit"
+        );
+        text
+    }
+}
+
+#[test]
+fn the_card_and_comment_report_new_review_comments_without_asking_for_a_person() {
+    with_fake_gh(
+        "the_card_and_comment_report_new_review_comments_without_asking_for_a_person",
+        async |gh| {
+            let threads = vec![
+                thread("fix", COPILOT, "Bot"),
+                thread("second", COPILOT, "Bot"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            let run = f.start();
+            f.update_review(1, |threads| {
+                for thread in threads.iter_mut() {
+                    let id = format!("{}-reply", thread["id"].as_str().unwrap());
+                    thread["comments"].as_array_mut().unwrap().push(comment(
+                        &id,
+                        "writer",
+                        "User",
+                        "Please check this too.",
+                    ));
+                }
+                threads.push(thread("third", "writer", "User"));
+            })
+            .await;
+            f.update_review(2, |_| {}).await;
+            let (_, card) = f.says_after(0, "waiting for GitHub checks on").await;
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            assert_review_update(
+                &card,
+                summaries[0]["body"].as_str().unwrap(),
+                "2 threads got new comments and 1 new thread appeared while the model worked. \
+                 It went on in the same round.",
+            );
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| { p.waiting != Some(Waiting::Person) && !says_needs_person(&p.text) })
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_review_stopped_by_thread_and_head_changes_leaves_every_thread_for_the_next_automatic_round() {
+    with_fake_gh(
+        "a_review_stopped_by_thread_and_head_changes_leaves_every_thread_for_the_next_automatic_round",
+        async |gh| {
+            // No fix commit to carry onto the contributor's new head. One of the
+            // original threads gets no new comment, so its old key still matches.
+            let threads = vec![
+                thread("already", COPILOT, "Bot"),
+                thread("copilot", COPILOT, "Bot"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            let run = f.start();
+            wait_for("the first review", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let moved = f.merge_main_as_contributor();
+            let mut reply = comment("more", "writer", "User", "Check the latest commit.");
+            reply["originalCommit"] = json!({"oid": f.signed});
+            f.update_review(1, |threads| {
+                threads[0]["comments"].as_array_mut().unwrap().push(reply);
+                threads.push(thread("fix", "writer", "User"));
+            })
+            .await;
+            let (at, card) = f
+                .says_after(0, "pushed nothing and answered no threads")
+                .await;
+            let summaries = f.summaries();
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert_review_update(&card, body, "It left all open threads for the next round.");
+            assert_eq!(review_marker(body)["unanswered"], true);
+            let (_, next) = f.says_after(at, "addressing 3 review comments").await;
+            assert!(next.text.contains("review rounds 1 of 3"), "{}", next.text);
+            assert!(!next.text.contains("asked for"));
+            assert_eq!(f.head(), moved);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            f.update_review(2, |_| {}).await;
+            wait_for("all three threads answered", || f.summaries().len() == 2).await;
+            assert_eq!(
+                tried_in(f.summaries()[1]["body"].as_str().unwrap()),
+                ["copilot-initial", "fix-initial", "more"]
+            );
+            assert_eq!(f.calls("ResolveReviewThread").len(), 3);
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_review_stopped_by_thread_changes_stays_untried_after_restart() {
+    with_fake_gh(
+        "a_review_stopped_by_thread_changes_stays_untried_after_restart",
+        async |gh| {
+            let threads = vec![
+                thread("fix", COPILOT, "Bot"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::Replies, threads).await;
+            let mut legacy = recorded_review_round("fix-initial");
+            legacy["body"] = json!(format!(
+                "review comments need a person: the threads changed while the model was \
+                 addressing them\n\n{}",
+                legacy["body"].as_str().unwrap()
+            ));
+            let mut stopped = recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "second-initial");
+            let mut marker = review_marker(stopped["body"].as_str().unwrap());
+            marker["unanswered"] = json!(true);
+            let encoded = BASE64URL_NOPAD.encode(marker.to_string().as_bytes());
+            stopped["body"] = json!(format!("<!-- proofkin-review-round: {encoded} -->"));
+            f.state["conversation"] = json!([legacy, stopped]);
+            let run = f.start();
+            let (_, card) = f.says_after(0, "addressing 2 review comments").await;
+            assert!(card.text.contains("review rounds 1 of 3"), "{}", card.text);
+            wait_for("the new summary", || !f.summaries().is_empty()).await;
+            assert_eq!(
+                tried_in(f.summaries()[0]["body"].as_str().unwrap()),
+                ["fix-initial", "second-initial"]
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_review_round_continues_with_a_reply_before_checks_and_pushes_both_fixes_once() {
+    with_fake_github(
+        "a_review_round_continues_with_a_reply_before_checks_and_pushes_both_fixes_once",
+        true,
+        async |gh| {
+            let threads = vec![
+                thread("fix", COPILOT, "Bot"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            let run = f.start();
+            f.state["countPushes"] = json!(true);
+            f.update_review(1, |threads| {
+                threads[0]["comments"].as_array_mut().unwrap().push(comment(
+                    "more",
+                    "writer",
+                    "User",
+                    "Here is the missing evidence.",
+                ));
+            })
+            .await;
+            f.update_review(2, |_| {}).await;
+            let text = f.review_push(&["more", "second-initial"], &f.signed).await;
+            assert_eq!(push_attempts(gh).len(), 1);
+            assert!(text.contains("Here is the missing evidence."), "{text}");
+            assert_eq!(
+                f.calls("ResolveReviewThread"),
+                [json!({"id":"fix"}), json!({"id":"second"})]
+            );
+            let progress = f.finish(run, true).await;
+            assert_eq!(check_runs(&progress), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_thread_joins_the_review_round_without_losing_its_earlier_edits() {
+    with_fake_gh(
+        "a_new_thread_joins_the_review_round_without_losing_its_earlier_edits",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::ReviewUpdates,
+                vec![thread("fix", "writer", "User")],
+            )
+            .await;
+            let run = f.start();
+            wait_for("the first review", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            // The early read already has its answer. Only the last read can see the new thread.
+            let pause = Arc::new(StatusPause::default());
+            *f.actions.pause_threads.lock().unwrap() = Some(pause.clone());
+            f.update_review(1, |_| {}).await;
+            timeout(TEST_WAIT, pause.read.notified()).await.unwrap();
+            *f.actions.pause_threads.lock().unwrap() = None;
+            f.state["threads"]
+                .as_array_mut()
+                .unwrap()
+                .push(thread("second", "writer", "User"));
+            f.save();
+            pause.resume.notify_one();
+            f.update_review(2, |_| {}).await;
+            let text = f
+                .review_push(&["fix-initial", "second-initial"], &f.signed)
+                .await;
+            assert!(text.contains("\"second\": "), "{text}");
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 2);
+            let progress = f.finish(run, true).await;
+            assert_eq!(check_runs(&progress), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_two_review_continuations_the_round_pushes_and_leaves_the_latest_reply_open() {
+    with_fake_gh(
+        "after_two_review_continuations_the_round_pushes_and_leaves_the_latest_reply_open",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            let run = f.start();
+            for n in 1..=3 {
+                f.update_review(n, |threads| {
+                    threads[0]["comments"].as_array_mut().unwrap().push(comment(
+                        &format!("reply-{n}"),
+                        "writer",
+                        "User",
+                        &format!("More evidence {n}"),
+                    ));
+                })
+                .await;
+            }
+            let text = f.review_push(&["second-initial"], &f.signed).await;
+            assert!(
+                text.contains("More evidence 1") && text.contains("More evidence 2"),
+                "{text}"
+            );
+            assert!(!text.contains("More evidence 3"));
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            let (_, card) = f.says_after(0, "waiting for GitHub checks on").await;
+            assert_review_update(
+                &card,
+                f.summaries()[0]["body"].as_str().unwrap(),
+                "The round pushed fixes and replied only to unchanged threads. \
+                 It left the new comments for the next round.",
+            );
+            f.update_review(4, |_| {}).await;
+            wait_for("a second round", || f.summaries().len() == 2).await;
+            assert_eq!(
+                tried_in(f.summaries()[1]["body"].as_str().unwrap()),
+                ["reply-3"]
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_github_delay_keeps_the_checked_review_and_its_two_continuation_limit() {
+    with_fake_gh(
+        "a_github_delay_keeps_the_checked_review_and_its_two_continuation_limit",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::ReviewUpdates,
+                vec![thread("fix", "writer", "User")],
+            )
+            .await;
+            let run = f.start();
+            for n in 1..=2 {
+                f.update_review(n, |threads| {
+                    threads[0]["comments"].as_array_mut().unwrap().push(comment(
+                        &format!("reply-{n}"),
+                        "writer",
+                        "User",
+                        &format!("Evidence {n}"),
+                    ));
+                })
+                .await;
+            }
+            let before = f.try_without_github(3).await;
+            f.put_off_after(before).await;
+            f.state["threads"]
+                .as_array_mut()
+                .unwrap()
+                .push(thread("second", "writer", "User"));
+            f.github_fails("PullRequestState", None);
+            let text = f.review_push(&["reply-2"], &f.signed).await;
+            assert!(text.contains("Evidence 2") && !text.contains("\"second\""));
+            let (_, card) = f.says_after(before, "waiting for GitHub checks on").await;
+            assert_review_update(
+                &card,
+                f.summaries()[0]["body"].as_str().unwrap(),
+                "1 new thread appeared while the model worked.",
+            );
+            assert!(card.text.contains("It went on twice in the same round."));
+            f.update_review(4, |_| {}).await;
+            wait_for("the next review", || f.summaries().len() == 2).await;
+            assert_eq!(
+                tried_in(f.summaries()[1]["body"].as_str().unwrap()),
+                ["second-initial"]
+            );
+            let progress = f.finish(run, true).await;
+            assert_eq!(check_runs(&progress), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_resolved_fix_and_a_decline_do_not_delay_a_new_thread_or_push_obsolete_edits() {
+    with_fake_gh(
+        "a_resolved_fix_and_a_decline_do_not_delay_a_new_thread_or_push_obsolete_edits",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("human", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            let run = f.start();
+            f.update_review(1, |threads| {
+                threads[0]["isResolved"] = json!(true);
+                threads.push(thread("second", "writer", "User"));
+            })
+            .await;
+            let (_, card) = f.says_after(0, "replied only to unchanged threads").await;
+            let summaries = f.summaries();
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert_review_update(&card, body, "It left the new comments for the next round.");
+            assert_eq!(tried_in(body), ["human-initial"]);
+            assert_eq!(f.head(), f.signed);
+            assert_eq!(f.calls("ReplyToReviewThread")[0]["id"], "human");
+            f.update_review(2, |_| {}).await;
+            wait_for("the next review", || f.summaries().len() == 2).await;
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_moved_head_keeps_the_contributors_push_and_the_fix_for_the_unchanged_thread() {
+    with_fake_gh(
+        "a_moved_head_keeps_the_contributors_push_and_the_fix_for_the_unchanged_thread",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            let run = f.start();
+            wait_for("the first review", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let moved = f.merge_main_as_contributor();
+            f.update_review(1, |threads| {
+                threads[0]["comments"].as_array_mut().unwrap().push(comment(
+                    "late",
+                    "writer",
+                    "User",
+                    "One more concern.",
+                ));
+            })
+            .await;
+            f.review_push(&["second-initial"], &moved).await;
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
+            f.update_review(2, |_| {}).await;
+            wait_for("the new concern", || f.summaries().len() == 2).await;
+            assert_eq!(
+                tried_in(f.summaries()[1]["body"].as_str().unwrap()),
+                ["late"]
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_thread_resolved_during_review_is_left_alone_without_dropping_the_other_fix() {
+    with_fake_gh(
+        "a_thread_resolved_during_review_is_left_alone_without_dropping_the_other_fix",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            let run = f.start();
+            f.update_review(1, |threads| threads[0]["isResolved"] = json!(true))
+                .await;
+            f.review_push(&["second-initial"], &f.signed).await;
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
 }
 
 impl Fixture {
