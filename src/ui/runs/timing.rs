@@ -669,7 +669,7 @@ async fn a_proof_is_of_the_files_hashed_for_it_not_of_ones_swapped_in_while_it_w
     *tampered.last_mut().unwrap() ^= 1;
 
     write_unnoticed(&patch, &tampered);
-    let files = Files::of(&dir, &text).unwrap();
+    let files = Files::of(&dir, &run, &text).unwrap();
     write_unnoticed(&patch, &signed);
     let ((_, checks), proof) = files.prove(&run, &dir);
     let why = checks[0].1.as_ref().unwrap_err().to_string();
@@ -685,12 +685,63 @@ async fn a_proof_is_of_the_files_hashed_for_it_not_of_ones_swapped_in_while_it_w
     };
     run.workiq.insert("work2".into(), work);
     fs::write(&context, "another").unwrap();
-    let files = Files::of(&dir, &text).unwrap();
+    let files = Files::of(&dir, &run, &text).unwrap();
     write_unnoticed(&context, b"genuine");
     let ((_, checks), proof) = files.prove(&run, &dir);
     let why = checks[1].1.as_ref().unwrap_err().to_string();
     assert!(why.contains("doesn't have the hash it records"), "{why}");
     assert!(proof.is_none());
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proof_is_of_the_record_read_even_if_it_was_gone_when_the_folder_was_listed() {
+    use crate::resume::kept::Files;
+
+    let boss = live_boss().await;
+    let dir = boss.server.shared.info.profile.runs_dir().join("live");
+    let text = fs::read_to_string(dir.join("run.json")).unwrap();
+    let run: RunRecord = serde_json::from_str(&text).unwrap();
+    fs::remove_file(dir.join("run.json")).unwrap();
+    let files = |record: &str| Files::of(&dir, &run, record).unwrap();
+    assert!(files(&text) == files(&text));
+    assert!(files(&text) != files(&format!("{text} ")), "another record");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_opens_no_file_of_an_unrecorded_step_and_nothing_but_regular_files() {
+    let boss = live_boss().await;
+    let dir = boss.server.shared.info.profile.runs_dir().join("live");
+    // Opening it as a file fails, and then no proof is kept.
+    fs::create_dir(dir.join("unused.patch")).unwrap();
+    assert_eq!(verifying(&boss, LIVE).await.1, 3);
+    assert_eq!(verifying(&boss, LIVE).await.1, 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Opening a pipe nobody writes to never returns.
+        let pipe = |name: &str| {
+            let path = std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        };
+        let signatures = || {
+            let kept = Kept::of(&boss.server.shared.info.profile);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (report, work) = counted(|| kept.reverified("live", &|_| {}));
+                let _ = tx.send(report.map(|_| work.signatures).unwrap());
+            });
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("no pipe is opened")
+        };
+        pipe("orphan.patch");
+        assert_eq!((signatures(), signatures()), (3, 0));
+        fs::remove_file(dir.join("work3.patch")).unwrap();
+        pipe("work3.patch");
+        assert_eq!((signatures(), signatures()), (3, 3), "no proof is kept");
+    }
     boss.agent.shutdown().await;
 }
 

@@ -13,7 +13,7 @@
 //! [`super::prepare_profile`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -72,7 +72,9 @@ pub(crate) struct Proof {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Files {
     listed: Listed,
-    /// Of those verifying it reads, and of its ledger.
+    /// Of the text its record was parsed from, whether or not `run.json` was still listed.
+    record: String,
+    /// Of the other files verifying it reads, and of its ledger.
     hashes: BTreeMap<OsString, String>,
 }
 
@@ -114,11 +116,17 @@ fn stamp(meta: &Metadata) -> std::io::Result<Stamp> {
     Ok((meta.modified()?, meta.len()))
 }
 
-/// Whether verifying a run reads file `name` of its folder: its record, its steps' patches and
-/// the Work IQ context they were sent. In any case, as some file systems ignore it.
-fn verified(name: &OsStr) -> bool {
-    let name = name.to_string_lossy().to_ascii_lowercase();
-    name == "run.json" || name.ends_with(".patch") || name.ends_with(".workiq.md")
+/// The files verifying `run` may read beside its record: its steps' patches and the Work IQ
+/// context they were sent. In lower case, as some file systems ignore it.
+fn inputs(run: &RunRecord) -> BTreeSet<OsString> {
+    run.steps
+        .iter()
+        .flat_map(|step| {
+            let id = &step.step.id;
+            [format!("{id}.patch"), format!("{id}.workiq.md")]
+        })
+        .map(|name| name.to_ascii_lowercase().into())
+        .collect()
 }
 
 fn listed(dir: &Path) -> std::io::Result<Listed> {
@@ -132,15 +140,14 @@ fn listed(dir: &Path) -> std::io::Result<Listed> {
 }
 
 impl Files {
-    /// The files in `dir` now, whose `run.json` was just read as `record`.
-    pub fn of(dir: &Path, record: &str) -> std::io::Result<Self> {
+    /// The files in `dir` now, whose `run.json` was just read as `record` and parsed as `run`.
+    pub fn of(dir: &Path, run: &RunRecord, record: &str) -> std::io::Result<Self> {
         let listed = listed(dir)?;
+        let inputs = inputs(run);
         let mut hashes = BTreeMap::new();
         for name in listed.keys() {
             let path = dir.join(name);
-            let hash = if name.eq_ignore_ascii_case("run.json") {
-                sha256_hex(record.as_bytes())
-            } else if verified(name) {
+            let hash = if inputs.contains(&name.to_ascii_lowercase()) {
                 sha256_hex(&read_counts::read(&path)?)
             } else if name.eq_ignore_ascii_case(run_ledger::FILE) {
                 // One no reader takes, such as a huge one, goes by its size and time only.
@@ -153,7 +160,11 @@ impl Files {
             };
             hashes.insert(name.clone(), hash);
         }
-        Ok(Self { listed, hashes })
+        Ok(Self {
+            listed,
+            record: sha256_hex(record.as_bytes()),
+            hashes,
+        })
     }
 
     /// The hash the file at `path`, in this folder, had. It may be listed in another case where
@@ -305,7 +316,7 @@ impl Kept {
         }
         let slot = self.slot(id);
         let mut kept = lock(&slot);
-        let Ok(files) = Files::of(dir, text) else {
+        let Ok(files) = Files::of(dir, &run, text) else {
             *kept = None;
             return run.reverified(Some(dir));
         };

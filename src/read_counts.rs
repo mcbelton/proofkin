@@ -77,12 +77,22 @@ pub(crate) fn count_file(bytes: usize) {
     });
 }
 
-/// [`std::fs::read`], counted.
+/// Refuses what isn't a regular file before it is opened: a named pipe would block.
+fn regular(path: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        return Ok(());
+    }
+    Err(std::io::Error::other("not a regular file"))
+}
+
+/// [`std::fs::read`] of a regular file, counted.
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    regular(path)?;
     std::fs::read(path).inspect(|bytes| count_file(bytes.len()))
 }
 
-/// [`std::fs::read_to_string`], counted.
+/// [`std::fs::read_to_string`] of a regular file, counted.
 pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
+    regular(path)?;
     std::fs::read_to_string(path).inspect(|text| count_file(text.len()))
 }
