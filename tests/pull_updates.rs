@@ -99,6 +99,9 @@ enum Case {
     BossOpenThread,
     BossOwner,
     BossPaused,
+    /// Main is failing (#3), and the plan is tracked on that issue by its number alone, in the
+    /// repository its folder's is mapped to rather than the linked tracker (#4183).
+    BossFixesMain,
     WrongReportedRepo,
     WrongSavedRepo,
     LegacyReceipt,
@@ -282,6 +285,7 @@ impl Case {
                 self,
                 Self::BossMerge
                     | Self::BossPaused
+                    | Self::BossFixesMain
                     | Self::BossNoChecks
                     | Self::BossCiNotStarted
                     | Self::BossConflicts
@@ -1325,6 +1329,16 @@ fn the_boss_merges_a_green_pull_request_when_no_peer_can_take_over() {
     );
 }
 
+/// Issue #4183: a resumed run's bare `track: #3` names the issue of the tracker its work
+/// repository is mapped to, so while main is failing on that issue, its fix still merges.
+#[test]
+fn a_resumed_plan_tracked_on_the_failing_main_issue_of_its_mapped_repository_merges() {
+    with_fake_gh(
+        "a_resumed_plan_tracked_on_the_failing_main_issue_of_its_mapped_repository_merges",
+        &[Case::BossFixesMain],
+    );
+}
+
 /// Issue #2454: the merge hold its owner put on a pull request step carries over to the run
 /// that resumes automatically after the step's member stops: with CI green, the boss doesn't
 /// merge it until the hold is released, and the audit names the earlier plan's run.
@@ -1585,8 +1599,13 @@ impl StoppedPull<'_> {
         fs::write(self.gh.join("created-branches.txt"), "").unwrap();
         fs::write(self.gh.join("merge-calls.txt"), "").unwrap();
 
+        let track = if self.case == Case::BossFixesMain {
+            "track: #3"
+        } else {
+            "track: off"
+        };
         let text = [
-            "track: off",
+            track,
             "claim: checked The signed work passes its checks",
             "make @worker:app verify=both-intents claim=checked Signed work",
             "ok after make approve @me Sign off on the work",
@@ -1710,6 +1729,47 @@ impl StoppedPull<'_> {
         run.peer_ids = proofkin::runs::peer_ids(self.boss);
         run.save(&self.profile.runs_dir()).unwrap();
         run
+    }
+
+    /// Main of acme/app is failing (#3), as the boss's last look found it; acme/app's runs are
+    /// tracked in its own issues, others' in acme/tracking.
+    fn fail_main(&self) {
+        let app = json!({"host": "github.com", "slug": "acme/app", "tracker": {"kind": "own"}});
+        for (path, text) in [
+            (
+                self.profile.tracker_path(),
+                json!({"host": "github.com", "repo": "acme/tracking"}),
+            ),
+            (
+                self.profile.dir.join(proofkin::tracker::TRACKERS_FILE),
+                json!({"repos": [app]}),
+            ),
+            (
+                proofkin::fix_main::State::path(self.profile),
+                json!({"repos": {"acme/app": {"issues": {"3": {
+                    "title": "CI is failing on main",
+                    "url": "https://github.com/acme/app/issues/3",
+                    "taken_ms": 1,
+                    "source": {"by": "workflow", "run": 100},
+                    "open": true,
+                    "verdict": "real",
+                }}}}}),
+            ),
+        ] {
+            fs::write(path, text.to_string()).unwrap();
+        }
+        // The worker is gone, so its folder's repository is the one the boss knows it by.
+        RepoStore {
+            repos: vec![Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: self.other_clone.to_owned(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&self.profile.repos_path())
+        .unwrap();
     }
 
     fn open_count(&self) -> usize {
@@ -2838,6 +2898,9 @@ impl StoppedPull<'_> {
             }
             stopped.save(&self.profile.runs_dir()).unwrap();
         }
+        if self.case == Case::BossFixesMain {
+            self.fail_main();
+        }
         if self.case == Case::WrongReportedRepo {
             let error = proofkin::pulls::retry::request(self.profile, "7")
                 .err()
@@ -3124,6 +3187,7 @@ impl StoppedPull<'_> {
             | Case::BossNoChecks
             | Case::BossCiNotStarted
             | Case::BossPaused
+            | Case::BossFixesMain
             | Case::HeldMerge
             | Case::HeldStep
             | Case::HeldFallback

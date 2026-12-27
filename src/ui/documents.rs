@@ -265,9 +265,17 @@ async fn documents(
         let creds = profile
             .github()
             .map_err(|e| bad_request(format!("{e:#}")))?;
+        let host = creds.host.clone();
         api = crate::tracker::GhApi::new(creds);
         let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
-        for slug in &project.repos {
+        for repo in &project.repos {
+            let slug = &match crate::project::slug_on(repo, &host) {
+                Ok(slug) => slug,
+                Err(e) => {
+                    unread.push(format!("{repo}: {e:#}"));
+                    continue;
+                }
+            };
             let branch = linked
                 .repos
                 .iter()

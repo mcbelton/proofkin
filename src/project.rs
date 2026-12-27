@@ -1,7 +1,9 @@
-//! Projects of several repositories (#1158). An app is often several repositories: a web
-//! frontend, an API, workers, infrastructure. A project links them, names the repository its
+//! Projects of one or more repositories (#1158). An app is often several repositories: a web
+//! frontend, an API, workers, infrastructure. A project links them, names the tracker its
 //! plans are tracked in, and the order their changes land in (the API before the web app
-//! that calls it). A plan is in one with `project: NAME` (see [`crate::plan::FORMAT`]):
+//! that calls it). A repository names its host (`host/owner/repo`, or an Azure Repos URL), or
+//! is `owner/repo` on any host (#4183). A plan is in one with `project: NAME` (see
+//! [`crate::plan::FORMAT`]):
 //!
 //! - its run is tracked in the project's tracker, unless the plan names another;
 //! - the drafter and the lead get the project's repositories in their order, with the
@@ -13,34 +15,163 @@
 //! A profile keeps its projects in `projects.json`. They aren't GitHub Projects, the boards a
 //! tracker adds its issues to (`proofkin tracker link --project`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::PeerInfo;
 use crate::plan::{Plan, Problem, SquadStore, Step, StepState, Target};
 use crate::profile::Profile;
+use crate::repo_account::{AzureRepo, RepoHost};
 
 /// The most repositories a project links.
 pub const MAX_REPOS: usize = 20;
 
-/// Several repositories planned together.
+/// The host [`Named::given`] parses a repository with, to tell one that names none: no
+/// repository can name it, as a host has a dot.
+const ANY_HOST: &str = "any-host";
+
+/// A repository as a project names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Named {
+    /// None when it names none: it is the repository of its slug on any host.
+    host: Option<String>,
+    /// `owner/repo`, or `organization/project/repository` on Azure Repos.
+    slug: String,
+}
+
+impl Named {
+    fn bare(slug: &str) -> Self {
+        Self {
+            host: None,
+            slug: slug.to_owned(),
+        }
+    }
+
+    /// The repository `text` names, in the forms `proofkin tracker link --repo` takes.
+    fn given(text: &str) -> Result<Self> {
+        let unknown = || {
+            anyhow!(
+                "{text:?} isn't a repository: write owner/repo, host/owner/repo or an Azure \
+                 Repos URL (https://dev.azure.com/<organization>/<project>/_git/<repository>)"
+            )
+        };
+        let repo = match crate::tracker::parse_named_repository(text, ANY_HOST) {
+            Ok(repo) => repo,
+            Err(e) if RepoHost::of_remote(text) == RepoHost::AzureRepos => return Err(e),
+            Err(_) => return Err(unknown()),
+        };
+        if repo.host == ANY_HOST {
+            // A URL always has a host, so this one leaves out its owner.
+            if text.contains("://") {
+                return Err(unknown());
+            }
+            return Ok(Self::bare(&repo.slug));
+        }
+        if repo.host_kind() == RepoHost::AzureRepos
+            && AzureRepo::of_linked(&repo.host, &repo.slug).is_err()
+        {
+            return Err(unknown());
+        }
+        Ok(Self {
+            host: Some(repo.host),
+            slug: repo.slug,
+        })
+    }
+
+    /// The repository a saved project names as `text`.
+    fn saved(text: &str) -> Self {
+        if crate::github::valid_repo_slug(text) {
+            return Self::bare(text);
+        }
+        Self::given(text).unwrap_or_else(|_| Self::bare(text))
+    }
+
+    /// How a project saves it, which [`Named::saved`] reads back.
+    fn text(&self) -> String {
+        match &self.host {
+            None => self.slug.clone(),
+            Some(host) => AzureRepo::of_linked(host, &self.slug)
+                .map_or_else(|_| format!("{host}/{}", self.slug), |repo| repo.web_url()),
+        }
+    }
+
+    /// Whether it is repository `slug` on `host` (none: not known).
+    fn is(&self, host: Option<&str>, slug: &str) -> bool {
+        self.slug.eq_ignore_ascii_case(slug)
+            && self
+                .host
+                .as_deref()
+                .is_none_or(|own| host.is_some_and(|host| same_host(own, host)))
+    }
+}
+
+/// Whether `a` and `b` are the same host: Azure Repos has several.
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
+    let azure = |host| RepoHost::of_host(host) == RepoHost::AzureRepos;
+    a.eq_ignore_ascii_case(b) || (azure(a) && azure(b))
+}
+
+/// The Azure Boards of `repo`'s project, as `tracker:` names them.
+fn boards_of(repo: &AzureRepo) -> String {
+    format!(
+        "{}{}/{}",
+        crate::tracker::BOARDS_PREFIX,
+        repo.organization,
+        repo.project
+    )
+}
+
+/// The tracker `text` names, in the forms a plan's `tracker:` takes.
+fn given_tracker(text: &str) -> Result<String> {
+    let host = text.split_once('/').map_or("", |(host, _)| host);
+    if RepoHost::of_remote(text) == RepoHost::AzureRepos
+        || RepoHost::of_host(host) == RepoHost::AzureRepos
+    {
+        let boards = AzureRepo::parse_remote(text)
+            .map(|repo| format!(": {}", boards_of(&repo)))
+            .unwrap_or_default();
+        bail!(
+            "the tracker {text:?} is an Azure Repos repository, which has no issues: write \
+             ado:<organization>/<project> for its project's Azure Boards{boards}"
+        );
+    }
+    crate::plan::parse_tracker(text).map_err(|e| anyhow!("the tracker {e:#}"))
+}
+
+/// Repositories planned together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
-    /// Its repositories (`owner/repo`) in the order their changes land: a pull request in
-    /// one merges after the plan's pull requests in those before it.
+    /// Its repositories in the order their changes land: a pull request in one merges after
+    /// the plan's pull requests in those before it. Each is `owner/repo` (on any host),
+    /// `host/owner/repo` or an Azure Repos repository's web URL.
     pub repos: Vec<String>,
-    /// The repository its plans' runs are tracked in.
-    pub tracker: String,
+    /// What its plans' runs are tracked in: `owner/repo`, `host/owner/repo` or
+    /// `ado:<organization>/<project>`. None when it was created without one (see
+    /// [`Project::tracker_or_first`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker: Option<String>,
+    /// The repository given first, when the project has no tracker and another lands first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first: Option<String>,
+}
+
+/// The repository a step works in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRepo {
+    /// None when the members of the step's squad share it from several hosts.
+    pub host: Option<String>,
+    /// `owner/repo`, or `organization/project/repository` on Azure Repos.
+    pub slug: String,
 }
 
 impl Project {
-    /// Project `name` of `repos`, whose changes land in `order` (the repositories that land
-    /// first, in order; the others follow as `repos` gives them), tracked in `tracker` (by
-    /// default the first repository given).
+    /// Project `name` of `repos` (each as `proofkin tracker link --repo` names it), whose
+    /// changes land in `order` (the repositories that land first, in order; the others follow
+    /// as `repos` gives them), tracked in `tracker`, if given.
     pub fn new(
         name: &str,
         repos: &[String],
@@ -51,56 +182,161 @@ impl Project {
         if !crate::profile::name_ok(name) {
             bail!("project names use letters, digits, '-', '_' or '.' (got {name:?})");
         }
-        let mut given: Vec<String> = Vec::new();
+        let mut given: Vec<Named> = Vec::new();
         for repo in repos.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
-            if !crate::github::valid_repo_slug(repo) {
-                bail!("{repo:?} isn't a repository: write owner/repo");
+            let named = Named::given(repo)?;
+            for other in &given {
+                if !other.slug.eq_ignore_ascii_case(&named.slug) {
+                    continue;
+                }
+                match (&other.host, &named.host) {
+                    (Some(a), Some(b)) if !same_host(a, b) => {}
+                    (Some(_), Some(_)) | (None, None) => bail!("{repo} is given twice"),
+                    _ => bail!(
+                        "{} is given with and without a host, and without one it is on any \
+                         host: name the host of each",
+                        named.slug
+                    ),
+                }
             }
-            if given.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
-                bail!("{repo} is given twice");
-            }
-            given.push(repo.to_owned());
+            given.push(named);
         }
-        if given.len() < 2 {
-            bail!("a project links several repositories: give at least two");
+        if given.is_empty() {
+            bail!("a project links repositories: give at least one");
         }
         if given.len() > MAX_REPOS {
             bail!("a project links at most {MAX_REPOS} repositories");
         }
-        let mut landing: Vec<String> = Vec::new();
+        let mut landing: Vec<&Named> = Vec::new();
         for repo in order.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
-            let Some(known) = given.iter().find(|r| r.eq_ignore_ascii_case(repo)) else {
+            let known = Named::given(repo).ok().and_then(|named| {
+                given.iter().find(|known| {
+                    known.host.is_some() == named.host.is_some()
+                        && known.is(named.host.as_deref(), &named.slug)
+                })
+            });
+            let Some(known) = known else {
                 bail!("the order names {repo}, which isn't one of the project's repositories");
             };
-            if landing.contains(known) {
+            if landing.contains(&known) {
                 bail!("the order names {repo} twice");
             }
-            landing.push(known.clone());
+            landing.push(known);
         }
-        let rest: Vec<String> = given
-            .iter()
-            .filter(|r| !landing.contains(r))
-            .cloned()
-            .collect();
+        let rest: Vec<&Named> = given.iter().filter(|r| !landing.contains(r)).collect();
         landing.extend(rest);
         let tracker = tracker
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or(&given[0]);
-        if !crate::github::valid_repo_slug(tracker) {
-            bail!("the tracker {tracker:?} isn't a repository: write owner/repo");
-        }
+            .map(given_tracker)
+            .transpose()?;
+        let first = (tracker.is_none() && landing[0] != &given[0]).then(|| given[0].text());
         Ok(Self {
             name: name.to_owned(),
-            repos: landing,
-            tracker: tracker.to_owned(),
+            repos: landing.into_iter().map(Named::text).collect(),
+            tracker,
+            first,
         })
+    }
+
+    /// It, still tracked as `first`, the repository it was given first before a change, while
+    /// that is one of its repositories in any form, with or without its host, and it names no
+    /// tracker.
+    pub(crate) fn still_first(mut self, first: &str) -> Self {
+        let was = Named::saved(first);
+        let at = self.repos.iter().position(|repo| {
+            let now = Named::saved(repo);
+            now.is(was.host.as_deref(), &was.slug) || was.is(now.host.as_deref(), &now.slug)
+        });
+        if self.tracker.is_none()
+            && let Some(at) = at
+        {
+            self.first = (at > 0).then(|| self.repos[at].clone());
+        }
+        self
+    }
+
+    /// The tracker it names, else the first repository it was given.
+    pub fn tracker_or_first(&self) -> &str {
+        self.tracker
+            .as_deref()
+            .or(self.first.as_deref())
+            .or(self.repos.first().map(String::as_str))
+            .unwrap_or_default()
+    }
+
+    /// Where its plans' runs are tracked: the tracker it names, else the first repository it was
+    /// given, or its project's Azure Boards on Azure Repos. People and models are told
+    /// [`crate::tracker::project_tracked_in`], which knows the tracker that repository is
+    /// mapped to.
+    pub fn tracked_in(&self) -> String {
+        let named = self.tracker_or_first();
+        if self.tracker.is_none()
+            && let Some(host) = Named::saved(named).host
+            && let Ok(repo) = AzureRepo::of_linked(&host, &Named::saved(named).slug)
+        {
+            return boards_of(&repo);
+        }
+        named.to_owned()
+    }
+
+    /// The repository whose tracker is the project's: the first it was given, with its host if
+    /// it names one. None when the project names a tracker.
+    pub(crate) fn tracked_as(&self) -> Option<StepRepo> {
+        if self.tracker.is_some() {
+            return None;
+        }
+        let Named { host, slug } = Named::saved(self.tracker_or_first());
+        Some(StepRepo { host, slug })
+    }
+
+    /// What the owner is told of repository `slug`, which the project names without a host and
+    /// which is known on each of `hosts`, from linked folders or the profile's records.
+    pub(crate) fn asks_host(&self, slug: &str, hosts: &[String]) -> String {
+        let forms: Vec<String> = hosts.iter().map(|host| format!("{host}/{slug}")).collect();
+        let name = &self.name;
+        format!(
+            "project {name} names {slug} without its host, and {slug} is on {}: name the host in \
+             the project, as {} (proofkin project create {name} with its repositories again \
+             replaces it)",
+            hosts.join(" and "),
+            forms.join(" or ")
+        )
     }
 
     /// Where `repo` comes in the order the project's changes land (0: first); none when it
     /// isn't one of its repositories.
-    pub fn rank(&self, repo: &str) -> Option<usize> {
-        self.repos.iter().position(|r| r.eq_ignore_ascii_case(repo))
+    pub fn rank(&self, repo: &StepRepo) -> Option<usize> {
+        self.repos
+            .iter()
+            .position(|r| Named::saved(r).is(repo.host.as_deref(), &repo.slug))
+    }
+
+    /// Each place `repo` may come in that order, earliest first: its [`Self::rank`], or, while
+    /// its host isn't known, that of each of the project's repositories of its name.
+    fn possible_ranks(&self, repo: &StepRepo) -> Vec<usize> {
+        if let Some(rank) = self.rank(repo) {
+            return vec![rank];
+        }
+        if repo.host.is_some() {
+            return Vec::new();
+        }
+        let named = |text: &str| Named::saved(text).slug.eq_ignore_ascii_case(&repo.slug);
+        (0..self.repos.len())
+            .filter(|n| named(&self.repos[*n]))
+            .collect()
+    }
+
+    /// `repo`, which isn't one of the project's, as a message names it: with its host when
+    /// only that tells it from one of the project's.
+    fn outside_name(&self, repo: &StepRepo) -> String {
+        let slug = &repo.slug;
+        let alike = |r: &String| Named::saved(r).slug.eq_ignore_ascii_case(slug);
+        match &repo.host {
+            _ if !self.repos.iter().any(alike) => slug.clone(),
+            Some(host) => format!("{host}/{slug}"),
+            None => format!("{slug} on several hosts"),
+        }
     }
 }
 
@@ -172,26 +408,39 @@ pub fn of_plan(profile: &Profile, plan: &Plan) -> Result<Option<Project>> {
         .map(Some)
 }
 
-/// The repository (`owner/repo`) step `step` works in: the one linked to its folder, as its
-/// peer shares it, or as every connected member of its squad that shares it does. None when
-/// that isn't known.
-pub fn step_repo(step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Option<String> {
+/// The repository step `step` works in: the one linked to its folder, as its peer shares it,
+/// or as every connected member of its squad that shares it does. None when that isn't known.
+pub fn step_repo(step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Option<StepRepo> {
     let folder = step.share.as_deref()?;
     let linked = |peer: &PeerInfo| {
         peer.shares
             .iter()
             .find(|share| share.name == folder)
             .and_then(|share| share.repo_parts())
-            .map(|(_, slug)| slug.to_owned())
+            .map(|(host, slug)| StepRepo {
+                host: Some(host.to_owned()),
+                slug: slug.to_owned(),
+            })
     };
     match &step.target {
         Target::Peer(name) => peers.iter().find(|p| &p.name == name).and_then(linked),
         Target::Squad(name) => {
             let mut repos = squads.online(name, peers)?.into_iter().filter_map(linked);
-            let first = repos.next()?;
-            repos
-                .all(|repo| repo.eq_ignore_ascii_case(&first))
-                .then_some(first)
+            let mut first = repos.next()?;
+            for repo in repos {
+                if !repo.slug.eq_ignore_ascii_case(&first.slug) {
+                    return None;
+                }
+                let same = first
+                    .host
+                    .as_deref()
+                    .zip(repo.host.as_deref())
+                    .is_some_and(|(a, b)| same_host(a, b));
+                if !same {
+                    first.host = None;
+                }
+            }
+            Some(first)
         }
         Target::Workiq => None,
     }
@@ -203,36 +452,96 @@ pub fn plan_repos(
     plan: &Plan,
     peers: &[PeerInfo],
     squads: &SquadStore,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, StepRepo> {
     plan.steps
         .iter()
         .filter_map(|step| Some((step.id.clone(), step_repo(step, peers, squads)?)))
         .collect()
 }
 
-/// The folders connected `peers` share that are linked to `repo`, as steps name them
-/// (`@peer:folder`).
-pub fn folders_of(repo: &str, peers: &[PeerInfo]) -> Vec<String> {
+/// Each folder connected `peers` share that is linked to `repo`, as steps name it
+/// (`@peer:folder`), with the host its repository is on.
+fn linked_to<'a>(repo: &Named, peers: &'a [PeerInfo]) -> Vec<(String, &'a str)> {
     peers
         .iter()
         .filter(|peer| crate::profile::name_ok(&peer.name))
-        .flat_map(|peer| {
-            peer.shares
-                .iter()
-                .filter(|share| crate::profile::name_ok(&share.name))
-                .filter(|share| {
-                    share
-                        .repo_parts()
-                        .is_some_and(|(_, slug)| slug.eq_ignore_ascii_case(repo))
-                })
-                .map(move |share| format!("@{}:{}", peer.name, share.name))
+        .flat_map(|peer| peer.shares.iter().map(move |share| (peer, share)))
+        .filter(|(_, share)| crate::profile::name_ok(&share.name))
+        .filter_map(|(peer, share)| {
+            let (host, slug) = share.repo_parts()?;
+            repo.is(Some(host), slug)
+                .then(|| (format!("@{}:{}", peer.name, share.name), host))
         })
         .collect()
 }
 
+/// The folders connected `peers` share that are linked to `repo`, one of a project's
+/// repositories, as steps name them (`@peer:folder`).
+pub fn folders_of(repo: &str, peers: &[PeerInfo]) -> Vec<String> {
+    linked_to(&Named::saved(repo), peers)
+        .into_iter()
+        .map(|(folder, _)| folder)
+        .collect()
+}
+
+/// The slug of `repo`, one of a project's repositories (`owner/repo`, or
+/// `organization/project/repository` on Azure Repos), and the hosts it is on, in order: the
+/// one it names, else each that folders of connected `peers` linked to it report.
+pub fn slug_and_hosts(repo: &str, peers: &[PeerInfo]) -> (String, Vec<String>) {
+    let named = Named::saved(repo);
+    let hosts = match &named.host {
+        Some(host) => vec![host.clone()],
+        None => linked_hosts(&named, peers),
+    };
+    (named.slug, hosts)
+}
+
+/// The `owner/repo` of `repo`, one of a project's repositories, on GitHub's `host`: it names that
+/// host, or none. An error when it is on another.
+pub(crate) fn slug_on(repo: &str, host: &str) -> Result<String> {
+    let named = Named::saved(repo);
+    if !named.is(Some(host), &named.slug) {
+        bail!("it isn't on {host}, the only host documents are read from");
+    }
+    Ok(named.slug)
+}
+
+/// The hosts that folders of connected `peers` linked to `repo` report, in order, once each.
+fn linked_hosts(repo: &Named, peers: &[PeerInfo]) -> Vec<String> {
+    let hosts: BTreeSet<String> = linked_to(repo, peers)
+        .into_iter()
+        .map(|(_, host)| host.to_ascii_lowercase())
+        .collect();
+    hosts.into_iter().collect()
+}
+
+/// The repositories `project` names without a host that folders of connected `peers` are
+/// linked to on more than one, each with those hosts in order.
+pub fn on_several_hosts(project: &Project, peers: &[PeerInfo]) -> Vec<(String, Vec<String>)> {
+    project
+        .repos
+        .iter()
+        .filter_map(|repo| {
+            let named = Named::saved(repo);
+            if named.host.is_some() {
+                return None;
+            }
+            let hosts = linked_hosts(&named, peers);
+            (hosts.len() > 1).then(|| (repo.clone(), hosts))
+        })
+        .collect()
+}
+
+/// The hosts, in order, that folders of connected `peers` linked to repository `slug` report it
+/// on.
+pub(crate) fn hosts_of(slug: &str, peers: &[PeerInfo]) -> Vec<String> {
+    linked_hosts(&Named::bare(slug), peers)
+}
+
 /// What a model that plans work in `project` is told of it: its repositories in the order
-/// their changes land, with the folders of connected `peers` linked to each, and its tracker.
-pub fn prompt_text(project: &Project, peers: &[PeerInfo]) -> String {
+/// their changes land, with the folders of connected `peers` linked to each, and what its runs
+/// are `tracked_in` (see [`crate::tracker::project_tracked_in`]).
+pub fn prompt_text(project: &Project, peers: &[PeerInfo], tracked_in: &str) -> String {
     let mut text = format!(
         "Project {} links these repositories, in the order their changes land:\n",
         project.name
@@ -246,7 +555,7 @@ pub fn prompt_text(project: &Project, peers: &[PeerInfo]) -> String {
         };
         text += &format!("{}. {repo}: {where_}\n", n + 1);
     }
-    text += &format!("Its runs are tracked in {}.", project.tracker);
+    text += &format!("Its runs are tracked in {tracked_in}.");
     text
 }
 
@@ -256,20 +565,18 @@ pub fn prompt_text(project: &Project, peers: &[PeerInfo]) -> String {
 pub fn pull_order(
     project: &Project,
     plan: &Plan,
-    repos: &BTreeMap<String, String>,
+    repos: &BTreeMap<String, StepRepo>,
 ) -> Vec<(String, Vec<String>)> {
     project
         .repos
         .iter()
-        .filter_map(|repo| {
+        .enumerate()
+        .filter_map(|(n, repo)| {
             let steps: Vec<String> = plan
                 .steps
                 .iter()
                 .filter(|step| {
-                    step.pr
-                        && repos
-                            .get(&step.id)
-                            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                    step.pr && repos.get(&step.id).and_then(|r| project.rank(r)) == Some(n)
                 })
                 .map(|step| step.id.clone())
                 .collect();
@@ -284,7 +591,7 @@ pub fn pull_order(
 pub fn inversion(
     project: &Project,
     plan: &Plan,
-    repos: &BTreeMap<String, String>,
+    repos: &BTreeMap<String, StepRepo>,
 ) -> Option<(String, String)> {
     let rank = |id: &str| repos.get(id).and_then(|repo| project.rank(repo));
     plan.steps.iter().filter(|s| s.pr).find_map(|step| {
@@ -340,17 +647,18 @@ impl Hold {
 /// Why pull request step `step` of `plan` doesn't merge yet in `project`'s order: the
 /// plan's pull requests in repositories that land before its own merge first, the one that
 /// ended without merging first of all, then the earliest. None when they have merged, or
-/// when the plan orders them itself (`after`, or an [`inversion`]). `repos` are the steps'
-/// repositories ([`plan_repos`]) and `states` their states.
+/// when the plan orders them itself (`after`, or an [`inversion`]). One whose repository's host
+/// isn't known yet counts as in the earliest it may be in, though never before one it waits
+/// for itself, so that no two wait for each other. `repos` are the steps' repositories
+/// ([`plan_repos`]) and `states` their states.
 pub fn hold(
     project: &Project,
     plan: &Plan,
     step: &str,
-    repos: &BTreeMap<String, String>,
+    repos: &BTreeMap<String, StepRepo>,
     states: &BTreeMap<String, StepState>,
 ) -> Option<Hold> {
-    let lands = repos.get(step)?;
-    let own = project.rank(lands)?;
+    let own = project.rank(repos.get(step)?)?;
     if inversion(project, plan, repos).is_some() {
         return None;
     }
@@ -361,7 +669,25 @@ pub fn hold(
         .filter(|(_, other)| other.pr && other.id != step && !before.contains(&other.id))
         .filter_map(|(index, other)| {
             let repo = repos.get(&other.id)?;
-            let rank = project.rank(repo).filter(|rank| *rank < own)?;
+            let rank = match project.rank(repo) {
+                Some(rank) => rank,
+                None => {
+                    let waits_for = crate::plan::ancestors(plan, &other.id);
+                    let after = plan
+                        .steps
+                        .iter()
+                        .filter(|s| s.pr && waits_for.contains(&s.id))
+                        .filter_map(|s| project.rank(repos.get(&s.id)?))
+                        .max();
+                    project
+                        .possible_ranks(repo)
+                        .into_iter()
+                        .find(|rank| after.is_none_or(|after| *rank >= after))?
+                }
+            };
+            if rank >= own {
+                return None;
+            }
             let stopped = match states.get(&other.id) {
                 Some(StepState::Done { .. }) => return None,
                 Some(
@@ -373,8 +699,8 @@ pub fn hold(
             };
             let hold = Hold {
                 step: other.id.clone(),
-                repo: repo.clone(),
-                lands: lands.clone(),
+                repo: project.repos[rank].clone(),
+                lands: project.repos[own].clone(),
                 project: project.name.clone(),
                 stopped,
             };
@@ -385,7 +711,8 @@ pub fn hold(
 }
 
 /// What the plan check says of `plan` in `project`, with `peers` connected and `squads`:
-/// warnings for a step whose folder is linked to a repository outside the project, a pull
+/// warnings for a repository the project names without a host while linked folders are in it on
+/// several, for a step whose folder is linked to a repository outside the project, a pull
 /// request step whose repository isn't known (it doesn't merge in the project's order), and
 /// a plan that orders its pull requests against the project's order.
 pub fn warnings(
@@ -395,8 +722,8 @@ pub fn warnings(
     squads: &SquadStore,
 ) -> Vec<Problem> {
     let repos = plan_repos(plan, peers, squads);
-    let warning = |step: &str, message: String| Problem {
-        step: Some(step.to_owned()),
+    let about = |step: Option<&str>, message: String| Problem {
+        step: step.map(str::to_owned),
         claim: None,
         code: None,
         error: false,
@@ -405,15 +732,20 @@ pub fn warnings(
         message,
         fixes: Vec::new(),
     };
+    let warning = |step: &str, message: String| about(Some(step), message);
     let name = &project.name;
-    let mut problems = Vec::new();
+    let mut problems: Vec<Problem> = on_several_hosts(project, peers)
+        .iter()
+        .map(|(repo, hosts)| about(None, project.asks_host(repo, hosts)))
+        .collect();
     for step in &plan.steps {
         match repos.get(&step.id) {
             Some(repo) if project.rank(repo).is_none() => problems.push(warning(
                 &step.id,
                 format!(
-                    "its folder is linked to {repo}, which isn't one of project {name}'s \
+                    "its folder is linked to {}, which isn't one of project {name}'s \
                      repositories ({})",
+                    project.outside_name(repo),
                     project.repos.join(", ")
                 ),
             )),
@@ -428,13 +760,18 @@ pub fn warnings(
         }
     }
     if let Some((step, later)) = inversion(project, plan, &repos) {
+        let named = |id: &str| {
+            let rank = project.rank(&repos[id]);
+            rank.map_or("", |rank| project.repos[rank].as_str())
+        };
         problems.push(warning(
             &step,
             format!(
                 "it waits for step {later}'s pull request in {}, which lands after {} in \
                  project {name}: the plan's order wins, so its pull requests don't merge in \
                  the project's order",
-                repos[&later], repos[&step]
+                named(&later),
+                named(&step)
             ),
         ));
     }
@@ -442,7 +779,7 @@ pub fn warnings(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::llm::{Access, Provider};
     use crate::plan::merge_queue::{self, Entry};
@@ -464,8 +801,18 @@ mod tests {
         .unwrap()
     }
 
+    /// Saves project shop of `repos`, tracked in `tracker`, in `profile`.
+    pub(crate) fn save_shop(profile: &Profile, repos: &[&str], tracker: Option<&str>) {
+        let shop = project(repos, tracker).unwrap();
+        ProjectStore::update(&profile.projects_path(), |store| {
+            store.set(shop);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// A connected peer sharing `folders` (name, linked repository) for pull requests.
-    fn peer(name: &str, folders: &[(&str, &str)]) -> PeerInfo {
+    pub(crate) fn peer(name: &str, folders: &[(&str, &str)]) -> PeerInfo {
         PeerInfo {
             name: name.into(),
             version: None,
@@ -522,9 +869,14 @@ mod tests {
         let shop = shop();
         assert_eq!(shop.repos, ["acme/infra", "acme/api", "acme/web"]);
         // Without a tracker, the first repository given tracks its runs.
-        assert_eq!(shop.tracker, "acme/web");
-        assert_eq!(shop.rank("ACME/API"), Some(1));
-        assert_eq!(shop.rank("acme/other"), None);
+        assert_eq!(shop.tracker, None);
+        assert_eq!(shop.tracker_or_first(), "acme/web");
+        let on_github = |slug: &str| StepRepo {
+            host: Some("github.com".into()),
+            slug: slug.into(),
+        };
+        assert_eq!(shop.rank(&on_github("ACME/API")), Some(1));
+        assert_eq!(shop.rank(&on_github("acme/other")), None);
         let tracked = Project::new(
             " shop ",
             &strings(&["acme/web", "acme/api", " acme/infra "]),
@@ -534,7 +886,7 @@ mod tests {
         .unwrap();
         assert_eq!(tracked.name, "shop");
         assert_eq!(tracked.repos, ["acme/web", "acme/api", "acme/infra"]);
-        assert_eq!(tracked.tracker, "acme/planning");
+        assert_eq!(tracked.tracker.as_deref(), Some("acme/planning"));
 
         let refused = |name: &str, repos: &[&str], order: &[&str], tracker: Option<&str>| {
             let error = Project::new(name, &strings(repos), &strings(order), tracker).unwrap_err();
@@ -542,8 +894,8 @@ mod tests {
         };
         let three = ["acme/web", "acme/api", "acme/infra"];
         assert_eq!(
-            refused("shop", &["acme/web"], &[], None),
-            "a project links several repositories: give at least two"
+            refused("shop", &[" "], &[], None),
+            "a project links repositories: give at least one"
         );
         assert_eq!(
             refused("shop", &["acme/web", "Acme/Web"], &[], None),
@@ -606,7 +958,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            prompt_text(&shop, &peers),
+            prompt_text(&shop, &peers, &shop.tracked_in()),
             "Project shop links these repositories, in the order their changes land:\n\
              1. acme/infra: @ops:infra\n\
              2. acme/api: @dev:api\n\
@@ -614,7 +966,8 @@ mod tests {
              Its runs are tracked in acme/web."
         );
         let alone = [peer("ops", &[("infra", "acme/infra")])];
-        assert!(prompt_text(&shop, &alone).contains("3. acme/web: no folder you may use"));
+        let asked = prompt_text(&shop, &alone, &shop.tracked_in());
+        assert!(asked.contains("3. acme/web: no folder you may use"));
     }
 
     const PLAN: &str = "project: shop
@@ -639,9 +992,9 @@ web-pr after web pr @dev:web
         ];
         let squads = SquadStore::default();
         let repos = plan_repos(&plan, &peers, &squads);
-        assert_eq!(repos["infra-pr"], "acme/infra");
-        assert_eq!(repos["api-b"], "acme/api");
-        assert_eq!(repos["web-pr"], "acme/web");
+        assert_eq!(repos["infra-pr"].slug, "acme/infra");
+        assert_eq!(repos["api-b"].slug, "acme/api");
+        assert_eq!(repos["web-pr"].slug, "acme/web");
         assert_eq!(
             pull_order(&shop, &plan, &repos),
             [
@@ -676,7 +1029,7 @@ web-pr after web pr @dev:web
                 {
                     continue;
                 }
-                let (repo, n) = (&repos[step], number(step));
+                let (repo, n) = (&repos[step].slug, number(step));
                 let url = format!("https://github.com/{repo}/pull/{n}");
                 let entry = Entry::new("github.com", repo, n, &url, "run-1", step);
                 entries = merge_queue::join(&queue, entry).unwrap();
@@ -774,5 +1127,351 @@ web-pr after web pr @dev:web
             && message.starts_with("its folder is linked to acme/other")));
         assert!(about.iter().any(|(step, message)| *step == "web-pr"
             && message.starts_with("the repository linked to its folder isn't known")));
+    }
+
+    const AZURE_API: &str = "https://dev.azure.com/acme/Shop%20App/_git/api";
+
+    fn project(repos: &[&str], tracker: Option<&str>) -> Result<Project> {
+        Project::new("shop", &strings(repos), &[], tracker)
+    }
+
+    /// Why a project of `repos` tracked in `tracker` is refused.
+    fn refusal(repos: &[&str], tracker: Option<&str>) -> String {
+        format!("{:#}", project(repos, tracker).unwrap_err())
+    }
+
+    #[test]
+    fn a_changed_project_stays_tracked_as_its_first_repository_in_any_form() {
+        let first = |repos: &[&str], tracker: Option<&str>, was: &str| {
+            project(repos, tracker).unwrap().still_first(was).first
+        };
+        let hosted = "acme.ghe.com/acme/web";
+        for (now, was, kept) in [
+            (
+                "git@ssh.dev.azure.com:v3/acme/Shop%20App/api",
+                AZURE_API,
+                AZURE_API,
+            ),
+            (
+                "https://acme.visualstudio.com/Shop%20App/_git/api",
+                AZURE_API,
+                AZURE_API,
+            ),
+            ("https://acme.ghe.com/acme/web.git", hosted, hosted),
+            (hosted, "acme/web", hosted),
+            ("Acme/Web", hosted, "Acme/Web"),
+        ] {
+            let first = first(&["acme/infra", now], None, was);
+            assert_eq!(first.as_deref(), Some(kept), "{now}");
+        }
+        // Landing first, gone or on another host, or with a tracker named, none is kept.
+        assert_eq!(first(&["acme/web", "acme/api"], None, "acme/web"), None);
+        assert_eq!(first(&["acme/infra", "acme/api"], None, "acme/web"), None);
+        let other = "github.com/acme/web";
+        assert_eq!(first(&["acme/infra", other], None, hosted), None);
+        let tracked = first(&["acme/infra", "acme/web"], Some("acme/tasks"), "acme/web");
+        assert_eq!(tracked, None);
+    }
+
+    #[test]
+    fn an_azure_repos_repository_matches_its_folder_and_merges_in_the_projects_order() {
+        // Any form of its URL names it, and what is saved reads back as the same repository.
+        let ssh = "git@ssh.dev.azure.com:v3/acme/Shop%20App/api";
+        let shop = project(&[ssh, "acme/web"], None).unwrap();
+        assert_eq!(shop.repos, [AZURE_API, "acme/web"]);
+        assert_eq!(project(&[AZURE_API, "acme/web"], None).unwrap(), shop);
+        assert_eq!(
+            refusal(&[AZURE_API, ssh], None),
+            format!("{ssh} is given twice")
+        );
+
+        let peers = [
+            peer(
+                "dev",
+                &[
+                    ("api", "dev.azure.com/Acme/shop app/API"),
+                    ("web", "acme/web"),
+                ],
+            ),
+            peer("ops", &[("api", "dev.azure.com/acme/Other/api")]),
+        ];
+        assert_eq!(folders_of(&shop.repos[0], &peers), ["@dev:api"]);
+        // Its first repository has no issues: its project's Azure Boards track the runs.
+        assert_eq!(shop.tracked_in(), "ado:acme/Shop App");
+        assert!(
+            prompt_text(&shop, &peers, &shop.tracked_in())
+                .ends_with("Its runs are tracked in ado:acme/Shop App.")
+        );
+
+        let plan = "project: shop
+web @dev:web Show orders
+api @dev:api Add the orders endpoint
+web-pr after web pr @dev:web
+api-pr after api pr @dev:api
+";
+        let plan = Plan::parse(plan).unwrap();
+        let squads = SquadStore::default();
+        assert!(warnings(&shop, &plan, &peers, &squads).is_empty());
+        let repos = plan_repos(&plan, &peers, &squads);
+        assert_eq!(
+            pull_order(&shop, &plan, &repos),
+            [
+                (AZURE_API.to_owned(), strings(&["api-pr"])),
+                ("acme/web".to_owned(), strings(&["web-pr"])),
+            ]
+        );
+        let mut states = BTreeMap::from([("api-pr".to_owned(), running())]);
+        assert_eq!(hold(&shop, &plan, "api-pr", &repos, &states), None);
+        let held = hold(&shop, &plan, "web-pr", &repos, &states).unwrap();
+        assert_eq!(
+            (held.step.as_str(), held.repo.as_str()),
+            ("api-pr", AZURE_API)
+        );
+        states.insert("api-pr".into(), done());
+        assert_eq!(hold(&shop, &plan, "web-pr", &repos, &states), None);
+    }
+
+    #[test]
+    fn a_named_host_matches_only_the_folders_of_its_own_host() {
+        // The same name on two hosts is two repositories.
+        let repos = ["Acme.GHE.com/acme/web", "https://github.com/acme/web"];
+        let shop = project(&repos, None).unwrap();
+        assert_eq!(shop.repos, ["acme.ghe.com/acme/web", "github.com/acme/web"]);
+        let peers = [
+            peer("ent", &[("web", "acme.ghe.com/acme/web")]),
+            peer("pub", &[("web", "acme/web")]),
+            peer("else", &[("web", "other.ghe.com/acme/web")]),
+        ];
+        assert_eq!(folders_of(&shop.repos[0], &peers), ["@ent:web"]);
+        assert_eq!(folders_of(&shop.repos[1], &peers), ["@pub:web"]);
+        assert_eq!(on_several_hosts(&shop, &peers), []);
+
+        let mut squads = SquadStore::default();
+        squads.set("both", strings(&["ent", "pub"])).unwrap();
+        let plan = "project: shop
+a @pub:web Change the public one
+b @ent:web Change the enterprise one
+c @else:web Change another
+d #both:web Change either
+a-pr after a pr @pub:web
+b-pr after b pr @ent:web
+";
+        let plan = Plan::parse(plan).unwrap();
+        let repos = plan_repos(&plan, &peers, &squads);
+        // The squad's members share it from two hosts, so its host isn't known.
+        assert_eq!(repos["d"].host, None);
+        let states = BTreeMap::new();
+        assert_eq!(
+            hold(&shop, &plan, "a-pr", &repos, &states).unwrap().words(),
+            "waits for the pull request of step b-pr in acme.ghe.com/acme/web to merge first: \
+             acme.ghe.com/acme/web lands before github.com/acme/web in project shop"
+        );
+        let warned = warnings(&shop, &plan, &peers, &squads);
+        let about: Vec<(&str, &str)> = warned
+            .iter()
+            .map(|p| {
+                let message = p.message.split(", which").next().unwrap_or("");
+                (p.step.as_deref().unwrap_or(""), message)
+            })
+            .collect();
+        assert_eq!(
+            about,
+            [
+                ("c", "its folder is linked to other.ghe.com/acme/web"),
+                ("d", "its folder is linked to acme/web on several hosts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_waits_for_one_whose_host_isnt_known_yet_at_its_earliest_place() {
+        let shop = project(
+            &["corp.ghe.com/acme/web", "acme/api", "github.com/acme/web"],
+            None,
+        )
+        .unwrap();
+        let peers = [
+            peer("ent", &[("web", "corp.ghe.com/acme/web")]),
+            peer("pub", &[("web", "acme/web"), ("api", "acme/api")]),
+        ];
+        let mut squads = SquadStore::default();
+        squads.set("both", strings(&["ent", "pub"])).unwrap();
+        let plan = |after: &str| {
+            let text = format!(
+                "project: shop\na @pub:api Change the API\nb #both:web Change either\n\
+                 api-pr after a pr @pub:api\neither-pr after {after} pr #both:web\n"
+            );
+            Plan::parse(&text).unwrap()
+        };
+        let free = plan("b");
+        let mut repos = plan_repos(&free, &peers, &squads);
+        assert_eq!(repos["either-pr"].host, None);
+        let states = BTreeMap::from([("either-pr".to_owned(), running())]);
+        assert_eq!(
+            hold(&shop, &free, "api-pr", &repos, &states)
+                .unwrap()
+                .words(),
+            "waits for the pull request of step either-pr in corp.ghe.com/acme/web to merge \
+             first: corp.ghe.com/acme/web lands before acme/api in project shop"
+        );
+        // Once a member takes it, its host is that member's.
+        for (host, held) in [("github.com", false), ("corp.ghe.com", true)] {
+            repos.get_mut("either-pr").unwrap().host = Some(host.into());
+            let hold = hold(&shop, &free, "api-pr", &repos, &states);
+            assert_eq!(hold.is_some(), held, "{host}");
+        }
+
+        // One that waits for the pull request itself doesn't hold it: neither would merge.
+        let waits = plan("b,api-pr");
+        let repos = plan_repos(&waits, &peers, &squads);
+        assert_eq!(
+            hold(&shop, &waits, "api-pr", &repos, &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_bare_name_matches_on_any_host_and_the_hosts_it_is_on_are_told() {
+        let shop = project(&["acme/web", "acme/api", "acme/.github"], None).unwrap();
+        assert_eq!(shop.repos, ["acme/web", "acme/api", "acme/.github"]);
+        let peers = [
+            peer("pub", &[("web", "acme/web"), ("api", "acme/api")]),
+            peer("ent", &[("web", "Acme.ghe.com/Acme/Web")]),
+            peer("two", &[("web", "github.com/acme/web")]),
+        ];
+        assert_eq!(
+            folders_of("acme/web", &peers),
+            ["@pub:web", "@ent:web", "@two:web"]
+        );
+        assert_eq!(
+            on_several_hosts(&shop, &peers),
+            [(
+                "acme/web".to_owned(),
+                strings(&["acme.ghe.com", "github.com"])
+            )]
+        );
+        assert_eq!(on_several_hosts(&shop, &peers[..1]), []);
+        // Each form the owner is told to write is taken, and tells the two apart.
+        let peers = [
+            peer("pub", &[("meta", "acme/.github")]),
+            peer("ent", &[("meta", "corp.ghe.com/acme/.github")]),
+        ];
+        let several = on_several_hosts(&shop, &peers);
+        let [(slug, hosts)] = &several[..] else {
+            panic!("{several:?}");
+        };
+        let forms = ["corp.ghe.com/acme/.github", "github.com/acme/.github"];
+        let asked = shop.asks_host(slug, hosts);
+        assert!(asked.contains(&forms.join(" or ")), "{asked}");
+        assert_eq!(project(&forms, None).unwrap().repos, forms);
+        assert_eq!(folders_of(forms[0], &peers), ["@ent:meta"]);
+        assert_eq!(folders_of(forms[1], &peers), ["@pub:meta"]);
+        // Both would be the one on acme.ghe.com.
+        let both = refusal(&["acme/web", "acme.ghe.com/acme/web"], None);
+        assert!(both.contains("name the host of each"), "{both}");
+    }
+
+    #[test]
+    fn a_projects_documents_are_read_only_from_the_host_asked_for() {
+        for ours in ["acme/web", "corp.ghe.com/acme/web"] {
+            assert_eq!(slug_on(ours, "Corp.GHE.com").unwrap(), "acme/web");
+        }
+        for other in ["github.com/acme/web", AZURE_API] {
+            let error = slug_on(other, "corp.ghe.com").unwrap_err().to_string();
+            assert!(error.starts_with("it isn't on corp.ghe.com"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_projects_repositories_are_refused_with_the_forms_they_take() {
+        for wrong in [
+            "web",
+            "dev.azure.com/acme/shop",
+            "https://acme/web",
+            "a/b/c",
+        ] {
+            let error = refusal(&["acme/api", wrong], None);
+            assert!(
+                error.starts_with(&format!("{wrong:?} isn't a repository: write owner/repo, "))
+                    && error.contains("host/owner/repo")
+                    && error.contains("/_git/<repository>"),
+                "{error}"
+            );
+        }
+        let error = refusal(&["https://dev.azure.com/acme/shop"], None);
+        assert!(error.contains("/_git/<repository>"), "{error}");
+    }
+
+    #[test]
+    fn a_saved_projects_file_loads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let saved = r#"{
+  "projects": [
+    {
+      "name": "shop",
+      "repos": [
+        "acme/infra",
+        "Acme/web"
+      ],
+      "tracker": "Acme/web"
+    }
+  ]
+}"#;
+        std::fs::write(&path, saved).unwrap();
+        let store = ProjectStore::load(&path).unwrap();
+        let shop = store.find("shop").unwrap();
+        assert_eq!(shop.repos, ["acme/infra", "Acme/web"]);
+        assert_eq!(shop.tracker.as_deref(), Some("Acme/web"));
+        let peers = [peer("dev", &[("web", "acme.ghe.com/acme/web")])];
+        assert_eq!(folders_of(&shop.repos[1], &peers), ["@dev:web"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        // Another project's change keeps it as it was.
+        assert_eq!(serde_json::to_string_pretty(&store).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_project_of_one_repository_is_created_and_its_plan_checks_out() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let solo = project(&["acme/web"], None).unwrap();
+        ProjectStore::update(&profile.projects_path(), |store| {
+            store.set(solo.clone());
+            Ok(())
+        })
+        .unwrap();
+        let saved = std::fs::read_to_string(profile.projects_path()).unwrap();
+        assert!(!saved.contains("tracker"), "{saved}");
+
+        let plan = "project: shop\nwork @dev:web issue=#7 Fix it\nship after work pr @dev:web\n";
+        let plan = Plan::parse(plan).unwrap();
+        assert_eq!(of_plan(&profile, &plan).unwrap(), Some(solo.clone()));
+        crate::tracker::check_plan(&profile, &plan, &Default::default()).unwrap();
+        let peers = [peer("dev", &[("web", "acme/web")])];
+        assert!(warnings(&solo, &plan, &peers, &SquadStore::default()).is_empty());
+    }
+
+    #[test]
+    fn a_projects_tracker_takes_the_forms_of_a_plans_tracker_and_no_azure_repos_url() {
+        let error = refusal(&["acme/web"], Some(AZURE_API));
+        assert!(
+            error.contains("write ado:<organization>/<project>"),
+            "{error}"
+        );
+        let form = error.rsplit(": ").next().unwrap();
+        assert_eq!(form, "ado:acme/Shop App");
+        for tracker in [form, "acme/tasks", "acme.ghe.com/acme/tasks"] {
+            let shop = project(&["acme/web"], Some(tracker)).unwrap();
+            assert_eq!(shop.tracker.as_deref(), Some(tracker));
+        }
+        let error = refusal(&["acme/web"], Some("dev.azure.com/acme/shop"));
+        assert!(
+            error.contains("write ado:<organization>/<project>"),
+            "{error}"
+        );
+        let error = refusal(&["acme/web"], Some("tasks"));
+        for form in ["owner/repo", "host/owner/repo", "ado:<organization>"] {
+            assert!(error.contains(form), "{error}");
+        }
     }
 }

@@ -1944,6 +1944,12 @@ function auditItem(e) {
       el("span", { class: "task-title", text }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: housekeeping deleted a local task branch (#4182), and why.
+  if (e.branch_removed) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.branch_removed_text ?? `Housekeeping removed task branch ${e.branch_removed}: ${e.why}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   if (e.requested_by || e.event) {
     const status = e.status;
     const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

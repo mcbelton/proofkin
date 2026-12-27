@@ -1,6 +1,8 @@
 //! Linking and opening a profile's trackers, and where a plan's run is tracked.
 
+use super::mapping::{Mapped, of_project, own_host};
 use super::*;
+use crate::repo_account::RepoRef;
 
 /// Checks a repository and optional board before linking it, with the account the tracker will
 /// act with (see [`TrackerConfig::credentials`]). A board that doesn't work is in the returned
@@ -309,60 +311,100 @@ pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -
 }
 
 /// The plans' tracker repository of `plan`: the one it names (`tracker:` or `track:`), else
-/// its project's tracker (`project:`), else the linked tracker's that would track it. Its
-/// `wait: #N` lines name issues there. None for a run tracked in Azure Boards.
-pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>> {
+/// its project's tracker (`project:`, as [`Slot::for_run`] finds it for a run that works in
+/// `repos`), else the linked tracker's that would track it. Its `wait: #N` lines name issues
+/// there. None for a run tracked in Azure Boards.
+pub fn plans_repository(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+) -> Result<Option<String>> {
+    Ok(plans_tracker(profile, plan, repos)?.map(|tracker| tracker.slug))
+}
+
+/// [`plans_repository`] with the host it is on.
+pub(crate) fn plans_tracker(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+) -> Result<Option<RepoRef>> {
     if plan.boards_tracker().is_some() {
         return Ok(None);
     }
-    if let Some(repo) = plan.tracking_repo() {
-        return Ok(Some(repo.to_owned()));
+    if let Some(named) = named_tracker(profile, plan) {
+        return Ok(Some(named));
     }
-    if let Some(project) = crate::project::of_plan(profile, plan)? {
-        return Ok(Some(project.tracker));
+    match of_project(profile, plan, repos)? {
+        Some(Mapped::Github { host, repo, .. }) => Ok(Some(RepoRef { host, slug: repo })),
+        Some(_) => Ok(None),
+        None => Ok(
+            Slot::default_for_plan(profile, plan)?.map(|(_, config)| RepoRef {
+                host: config.host,
+                slug: config.repo,
+            }),
+        ),
     }
-    Ok(Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo))
 }
 
-/// The repository whose issues the bare numbers of a run of `plan` that works in `work` name
-/// (none: in no one repository): the one the plan names, else its tracker's, as
-/// [`Slot::for_run`] finds it, which `work` may map to. None for a run nothing tracks on GitHub.
-pub fn run_repository(
+/// The repository `plan` names as its tracker, on the host it names, else the profile's.
+fn named_tracker(profile: &Profile, plan: &Plan) -> Option<RepoRef> {
+    Some(RepoRef {
+        slug: plan.tracking_repo()?.to_owned(),
+        host: plan
+            .tracking_host()
+            .map_or_else(|| own_host(profile), str::to_ascii_lowercase),
+    })
+}
+
+/// The repository whose issues the bare numbers of a run of `plan` that works in `repos` name:
+/// the one the plan names, else its tracker's, as [`Slot::for_run`] finds it. None for a run
+/// nothing tracks on GitHub.
+pub fn run_repository(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<Option<String>> {
+    Ok(run_tracker(profile, plan, repos)?.map(|tracker| tracker.slug))
+}
+
+/// [`run_repository`] with the host it is on.
+pub(crate) fn run_tracker(
     profile: &Profile,
     plan: &Plan,
-    work: Option<&crate::repo_account::RepoRef>,
-) -> Result<Option<String>> {
-    if let Some(repo) = plan.tracking_repo() {
-        return Ok(Some(repo.to_owned()));
+    repos: &WorkRepos,
+) -> Result<Option<RepoRef>> {
+    if let Some(named) = named_tracker(profile, plan) {
+        return Ok(Some(named));
     }
-    Ok(Slot::for_run(profile, plan, work)?.map(|(_, config)| config.repo))
+    Ok(
+        Slot::for_run(profile, plan, repos)?.map(|(_, config)| RepoRef {
+            host: config.host,
+            slug: config.repo,
+        }),
+    )
 }
 
 /// Checks issue references without needing to connect to GitHub, and that the project the
-/// plan names (`project:`) is one of the profile's. A run the profile's link tracks in Azure
-/// Boards names no GitHub issue.
-pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
-    let project = crate::project::of_plan(profile, plan)?;
-    if plan.names_issues()
-        && let Some(link) = boards::for_plan(profile, plan)?
-    {
+/// plan names (`project:`) is one of the profile's, whose tracker is on one host for a run that
+/// works in `repos` (see [`Slot::for_run`]). A run its project or the profile's link tracks in
+/// Azure Boards names no GitHub issue.
+pub fn check_plan(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<()> {
+    crate::project::of_plan(profile, plan)?;
+    if plan.track == Some(Track::Off) {
+        return check_issue_destination(plan, None);
+    }
+    let project = of_project(profile, plan, repos)?;
+    if !plan.names_issues() {
+        return check_issue_destination(plan, None);
+    }
+    let boards = match &project {
+        Some(Mapped::Boards { project, .. }) => Some(project.clone()),
+        Some(_) => None,
+        None => boards::for_plan(profile, plan)?.map(|link| link.project),
+    };
+    if let Some(boards) = boards {
         bail!(
-            "the run is tracked in Azure Boards ({}), where track: #N and issue= can't name \
-             GitHub issues: leave them out, or track the run on GitHub with tracker: owner/repo",
-            link.project
+            "the run is tracked in Azure Boards ({boards}), where track: #N and issue= can't name \
+             GitHub issues: leave them out, or track the run on GitHub with tracker: owner/repo"
         );
     }
-    let default = if plan.track != Some(Track::Off)
-        && plan.tracking_repo().is_none()
-        && plan.names_issues()
-    {
-        match project {
-            Some(project) => Some(project.tracker),
-            None => Slot::default_for_plan(profile, plan)?.map(|(_, config)| config.repo),
-        }
-    } else {
-        None
-    };
+    let default = plans_repository(profile, plan, repos)?;
     check_issue_destination(plan, default.as_deref())
 }
 
@@ -371,7 +413,7 @@ pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
 /// would be public. A run that works in repositories, or in folders whose repositories are
 /// unknown, gets the privacy guard's errors instead (see [`super::guard_problems`]).
 pub async fn check(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<Problem> {
-    if let Err(err) = check_plan(profile, plan) {
+    if let Err(err) = check_plan(profile, plan, repos) {
         return Some(Problem {
             step: None,
             claim: None,
@@ -386,7 +428,7 @@ pub async fn check(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<
     if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) || !repos.none() {
         return None;
     }
-    match Slot::for_plan(profile, plan) {
+    match Slot::for_run(profile, plan, repos) {
         Ok(Some((_, config))) => config.destination(profile).await.warning(plan),
         Ok(None) => None,
         Err(_) => Destination {

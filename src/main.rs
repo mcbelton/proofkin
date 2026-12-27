@@ -269,8 +269,8 @@ enum Command {
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
-    /// Projects of several repositories (an app and its services): their plans are tracked
-    /// in one repository, and their pull requests merge in the order their changes land.
+    /// Projects of one or more repositories (an app and its services): their plans are tracked
+    /// in one place, and their pull requests merge in the order their changes land.
     #[command(subcommand)]
     Project(ProjectCommand),
     /// Evidence runs: saved plan runs with a verdict per claim and signed evidence.
@@ -853,7 +853,13 @@ impl HousekeepingArgs {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
+    // Clap's code for the whole command tree and the frame that holds every command's future
+    // each take much of a debug build's stack on Windows: they don't run on top of each other.
     let cli = Cli::parse();
+    Box::pin(dispatch(cli)).await
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
     proofkin::resources::hold_work_for_resources();
     proofkin::work_folders::antivirus::watch_checks();
     if let Some(version) = cli.upgrade {

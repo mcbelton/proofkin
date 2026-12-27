@@ -1303,7 +1303,11 @@ impl Inner {
         if task_ids.is_empty() && repairs.is_empty() {
             return;
         }
-        let _ = tx.send(Message::KeptSteps { task_ids, repairs });
+        let _ = tx.send(Message::KeptSteps {
+            task_ids,
+            repairs,
+            branches: Vec::new(),
+        });
     }
 
     /// Cancels the tasks this agent gave its peers, except those a plan run waits for
@@ -2298,8 +2302,14 @@ async fn run_connection(
                 }
                 // Its requester's kept runs still wait for these steps (#1991), and it for
                 // these lessons repairs (#2848).
-                Message::KeptSteps { task_ids, repairs } => {
+                Message::KeptSteps {
+                    task_ids,
+                    repairs,
+                    branches,
+                } => {
                     inner.keep_named_steps(peer_id, conn_id, &task_ids, &repairs);
+                    // And what its runs still need of its tasks' branches here (#4182).
+                    inner.hear_branch_needs(peer_id, conn_id, branches);
                 }
                 // Its requester changed where its task waits in the queue (#1839).
                 Message::TaskRank { task_id, rank } => inner.rerank((peer_id, task_id), rank),
@@ -3226,6 +3236,7 @@ pub(super) mod tests {
             Some(Message::KeptSteps {
                 task_ids: Vec::new(),
                 repairs: vec![11, 12],
+                branches: Vec::new(),
             })
         );
         assert_eq!(
@@ -3233,6 +3244,7 @@ pub(super) mod tests {
             Some(Message::KeptSteps {
                 task_ids: vec![4],
                 repairs: vec![7],
+                branches: Vec::new(),
             })
         );
 
@@ -3249,6 +3261,7 @@ pub(super) mod tests {
             Some(Message::KeptSteps {
                 task_ids: vec![4],
                 repairs: Vec::new(),
+                branches: Vec::new(),
             })
         );
         // One the boss rejoins isn't named on the next connection.
@@ -3267,6 +3280,7 @@ pub(super) mod tests {
             Some(Message::KeptSteps {
                 task_ids: Vec::new(),
                 repairs: vec![11],
+                branches: Vec::new(),
             })
         );
     }
@@ -4293,6 +4307,7 @@ pub(super) mod tests {
                     followed.to_owned(),
                     "a running pull request step follows it".to_owned(),
                 )]),
+                ..InUse::default()
             }
         );
 
@@ -4337,6 +4352,7 @@ pub(super) mod tests {
                     (followed.to_owned(), waits.to_owned()),
                     (made.to_owned(), waits.to_owned()),
                 ]),
+                ..InUse::default()
             }
         );
 

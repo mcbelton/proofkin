@@ -142,6 +142,11 @@ async function check() {
   entries = [{ ts_ms: 12, plan_wait: "start_without_waiting", plan: 3497, plan_wait_text: line }];
   await page.loadAudit();
   assert.deepEqual(items()[0].children.map((n) => n.textContent), [line, "at 12"]);
+  // A task branch housekeeping removed (#4182): the agent's words, with why.
+  const removed = "Housekeeping removed task branch p2p/boss/1-2 of folder app: its plan's pull request #9 merged 15 days ago; such branches are kept 14 days";
+  entries = [{ ts_ms: 13, branch_removed: "p2p/boss/1-2", folder: "app", why: "…", branch_removed_text: removed }];
+  await page.loadAudit();
+  assert.deepEqual(items()[0].children.map((n) => n.textContent), [removed, "at 13"]);
   console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, chat conversations and chat actions in words, and carried holds with the run they came from");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

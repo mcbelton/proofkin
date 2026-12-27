@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-STEP-HOSTS-4183",
+      "area": "plans",
+      "claim": "A step of a plan in a project keeps the host of the repository it works in beside its owner/repo, so the plan card shows the same owner/repo on two hosts as two repositories, each in its own place in the project's merge order (issue #4183).",
+      "tests": [
+        "lib::ui::a_project_plans_step_shape_keeps_the_host_of_its_repository",
+        "ui::a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order"
+      ]
+    }
+  ]
+}

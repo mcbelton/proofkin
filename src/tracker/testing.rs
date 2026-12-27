@@ -53,7 +53,7 @@ impl Visibility for Seen {
 pub(super) fn known(repo: &crate::repo_account::RepoRef) -> WorkRepos {
     WorkRepos {
         known: vec![repo.clone()],
-        unknown: Vec::new(),
+        ..WorkRepos::default()
     }
 }
 

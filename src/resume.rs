@@ -2086,6 +2086,7 @@ pub async fn connect(
         "Tasks › the run's card › Resume…",
     )
     .await?;
+    agent.say_branch_needs(profile);
     let trust = profile.trust()?;
     for peer in &trust.peers {
         let (agent, addr) = (agent.clone(), peer.addr());
@@ -2346,17 +2347,17 @@ impl ReadyResume {
             resume.escalated.clone_from(&automatic.escalated);
         }
         let run_id = crate::runs::new_run_id();
+        let going = agent.resume_in_progress(&run_id, &resumed.earlier.id);
+        let repos = crate::tracker::work_repositories(
+            &self.profile,
+            &resumed.plan,
+            &agent.peers(),
+            &self.squads,
+        );
         let tracking = match resumed.tracked() {
             None => None,
             Some(tracked) => {
                 let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
-                let peers = agent.peers();
-                let repos = crate::tracker::work_repositories(
-                    &self.profile,
-                    &resumed.plan,
-                    &peers,
-                    &self.squads,
-                );
                 let info = crate::tracker::PlanInfo {
                     text: Some(resumed.earlier.plan_text.clone()),
                     started: Some(crate::runs::unix_now()),
@@ -2366,8 +2367,7 @@ impl ReadyResume {
                         reused: resumed.reused.clone(),
                     }),
                     ended: resumed.finished.clone(),
-                    work: repos.one(),
-                    repos,
+                    repos: repos.clone(),
                     ..crate::tracker::PlanInfo::default()
                 };
                 match crate::tracker::take_up(
@@ -2401,6 +2401,7 @@ impl ReadyResume {
         }
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
+            repos,
             issues: tracking
                 .as_ref()
                 .map(|t| t.refs.clone())
@@ -2481,6 +2482,7 @@ impl ReadyResume {
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
+        drop(going);
         ctx.ledger.finish(&run);
         plan::save_knowledge(
             &self.kb,

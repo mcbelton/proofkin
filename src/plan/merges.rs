@@ -91,7 +91,7 @@ pub(super) struct Merges {
     project: Option<Option<crate::project::Project>>,
     /// The repository each step works in, as far as the plan has seen: a step whose peer
     /// disconnects keeps its place in the project's order.
-    repos: BTreeMap<String, String>,
+    repos: BTreeMap<String, crate::project::StepRepo>,
     /// Steps that ended while a batch merged their pull requests, before the batch said so:
     /// the plan records each merge once the batch says what it did, and the run goes on until
     /// then (#1878).
@@ -1117,8 +1117,8 @@ impl Merges {
                     .any(|id| states.get(id).and_then(ready_in).is_some())
             });
         let landing = project.map(|project| {
-            self.repos
-                .extend(landing_repos(agent, profile, plan, &self.pulls));
+            let now = landing_repos(agent, profile, plan, &self.pulls);
+            keep_repos(&mut self.repos, now, states);
             (project, self.repos.clone())
         });
         for step in &plan.steps {
@@ -2442,7 +2442,7 @@ impl ThroughHold {
     fn of(profile: &Profile, ctx: &RunContext, plan: &Plan, step: &str) -> Self {
         Self {
             released: ctx.pauses.merged_anyway(step),
-            tracked: crate::fix_main::hold::tracked(profile, plan, ctx.work.as_ref()),
+            tracked: crate::fix_main::hold::tracked(profile, plan, &ctx.repos),
             run: ctx.run_id.clone(),
         }
     }
@@ -2690,17 +2690,33 @@ fn landing_repos(
     profile: &Profile,
     plan: &Plan,
     pulls: &HashMap<String, Pull>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, crate::project::StepRepo> {
     let squads = super::SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let mut repos = crate::project::plan_repos(plan, &agent.peers(), &squads);
     for (id, pull) in pulls {
         if let SentWork::Task { task, .. } = &pull.sent.work
-            && let Ok((_, slug)) = repository(agent, &pull.sent, task)
+            && let Ok((host, slug)) = repository(agent, &pull.sent, task)
         {
-            repos.insert(id.clone(), slug);
+            let host = Some(host);
+            repos.insert(id.clone(), crate::project::StepRepo { host, slug });
         }
     }
     repos
+}
+
+/// Takes into `kept` the repositories the steps work in `now`. An ended step's pull request is
+/// no longer followed, so its squad alone may not tell the host: the one it was on stays.
+fn keep_repos(
+    kept: &mut BTreeMap<String, crate::project::StepRepo>,
+    now: BTreeMap<String, crate::project::StepRepo>,
+    states: &BTreeMap<String, StepState>,
+) {
+    for (id, repo) in now {
+        let ended = states.get(&id).is_some_and(StepState::finished);
+        if repo.host.is_some() || !ended || !kept.contains_key(&id) {
+            kept.insert(id, repo);
+        }
+    }
 }
 
 fn repository(agent: &Agent, sent: &SentStep, task: &LlmTask) -> Result<(String, String)> {
@@ -5773,6 +5789,31 @@ mod tests {
         Progress {
             ci: Some(Ci::Pending),
             ..Progress::new(Phase::PullRequest, "waiting for CI")
+        }
+    }
+
+    /// The pull request step of a squad on two hosts merged where its member was: as it ends,
+    /// its squad no longer tells which, and it stays there.
+    #[test]
+    fn an_ended_steps_known_host_outlasts_its_squads_unknown_one() {
+        let on = |host: Option<&str>| {
+            let repo = crate::project::StepRepo {
+                host: host.map(str::to_owned),
+                slug: "acme/web".into(),
+            };
+            BTreeMap::from([("ship".to_owned(), repo)])
+        };
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "you".into(),
+            why: None,
+        };
+        let going = running(ci_pending());
+        for (state, host) in [(cancelled, Some("corp.ghe.com")), (going, None)] {
+            let mut kept = on(Some("corp.ghe.com"));
+            let states = BTreeMap::from([("ship".to_owned(), state)]);
+            keep_repos(&mut kept, on(None), &states);
+            assert_eq!(kept["ship"].host.as_deref(), host);
         }
     }
 

@@ -155,6 +155,7 @@ impl<'a> Retries<'a> {
                     let done = tracked.completed.get_or_insert_default();
                     if !done.contains(&reference) {
                         done.push(reference.clone());
+                        tracked.completed_late.insert(reference.url.clone(), now);
                     }
                     if is_parent && just_closed {
                         parents.closed.push(reference.number);
@@ -205,6 +206,7 @@ impl<'a> Retries<'a> {
                     saved.pending_closes = tracked.pending_closes;
                     saved.pending_since = tracked.pending_since;
                     saved.close_problems = tracked.close_problems;
+                    saved.completed_late.extend(tracked.completed_late);
                     let done = saved.completed.get_or_insert_default();
                     for issue in tracked.completed.into_iter().flatten() {
                         if !done.contains(&issue) {

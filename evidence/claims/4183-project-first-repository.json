@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-FIRST-HOST-4183",
+      "area": "plans",
+      "claim": "The first repository of a project with no tracker, named without a host and with no linked folder online or recorded, is on the host the profile's accounts and tracker mappings name it on, else on the one GitHub host of the repositories the run works in. When accounts and mappings name it on several hosts and the run's repositories don't settle which, its host is asked for (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::a_projects_bare_first_repository_whose_folder_is_offline_is_on_the_host_known_for_it"
+      ]
+    },
+    {
+      "id": "PROJECT-TRACKED-IN-4183",
+      "area": "plans",
+      "claim": "Where a project with no tracker is said to be tracked is where its first repository is mapped: a shared tracker, Azure Boards or none for off, else that repository. The model that drafts a plan in it is told the same (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::a_project_with_no_tracker_is_said_to_be_tracked_where_its_first_repository_is_mapped",
+        "lib::plan_draft::a_project_drafts_check_finds_its_runs_tracker_and_asks_once_for_a_host"
+      ]
+    }
+  ]
+}

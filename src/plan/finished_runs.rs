@@ -1,14 +1,14 @@
 //! The work of earlier runs: a step's start from an earlier run's commit (`base=`), and what a
 //! finished run's work can open a pull request from.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use serde::Serialize;
 
-use super::pull_requests::{chain_ends, pr_sources, reviewers_for};
+use super::pull_requests::{applies, chain_ends, pr_sources, reviewers_for};
 use super::{Plan, Recipients, Step, StepState, ancestors};
 
 /// The patch of the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
@@ -166,6 +166,28 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         supersedes: Vec::new(),
         priority: None,
     }
+}
+
+/// The steps of `run` whose work its pull request steps `prs` ship: those steps, their sources
+/// (see [`pr_sources`]), and the steps whose work a source starts from, in any folder.
+pub(crate) fn shipped_by(run: &crate::runs::RunRecord, prs: &BTreeSet<&str>) -> BTreeSet<String> {
+    let plan = plan_of(run);
+    let sources: Vec<&Step> = plan
+        .steps
+        .iter()
+        .filter(|s| prs.contains(s.id.as_str()))
+        .flat_map(|pr| pr_sources(&plan, pr))
+        .collect();
+    plan.steps
+        .iter()
+        .filter(|s| {
+            prs.contains(s.id.as_str())
+                || sources
+                    .iter()
+                    .any(|source| source.id == s.id || applies(&plan, source, &s.id))
+        })
+        .map(|s| s.id.clone())
+        .collect()
 }
 
 /// The work of finished run `run` a pull request can be opened from: each signed commit a
