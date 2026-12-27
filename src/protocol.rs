@@ -1899,6 +1899,14 @@ pub struct Progress {
     /// A pull request step always sends it, except from workers older than #4022.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_answer: Option<u64>,
+    /// Set locally by the boss so it can name the request even if the worker
+    /// disconnects without confirming cancellation.
+    #[serde(skip)]
+    pub queued_request: Option<crate::pulls::RoundRequest>,
+    /// For a pull request step: the round its owner asked for that waits for its first slot
+    /// (#3962). Every progress says so while it waits. Older agents don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_round: Option<crate::pulls::RoundRequest>,
     /// The pull request step's CI didn't start on its head: its owner may ask it to start
     /// it again now (#1367).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

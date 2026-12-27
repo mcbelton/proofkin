@@ -557,9 +557,19 @@ impl Inner {
         task_id: u64,
         folder: &str,
         round: &str,
+        request: Option<crate::pulls::RoundRequest>,
     ) -> Place<'_> {
-        self.wait_for_slot(peer, task_id, Some(folder), Some(round))
-            .await
+        let asks = request.and_then(|_| self.pull_asks(peer, task_id));
+        if let Some(asks) = &asks {
+            *asks.pending_round.lock().unwrap() = request;
+        }
+        let slot = self
+            .wait_for_slot(peer, task_id, Some(folder), Some(round))
+            .await;
+        if let Some(asks) = asks {
+            asks.pending_round.lock().unwrap().take();
+        }
+        slot
     }
 
     /// Why this agent's machine is loaded while one of its tasks runs (#3365): every one of its

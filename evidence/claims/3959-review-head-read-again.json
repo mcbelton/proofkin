@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-HEAD-READ-AGAIN-3959",
+      "area": "pull-requests",
+      "claim": "If the base is merged in again between a review round's read of the moved head and its fetch of the branch, the round reads the head again and restarts on the latest one, without asking a person or spending another round (#3959).",
+      "tests": [
+        "pull_reviews::main_merged_in_again_between_the_head_read_and_the_fetch_restarts_the_review"
+      ]
+    },
+    {
+      "id": "REQUESTED-ROUNDS-TOGETHER-3962",
+      "area": "pull-requests",
+      "claim": "When the owner asks for Try another round and Address review comments before the worker takes either, the boss accepts either one back when the step moves, until that request's own round reports (#3962).",
+      "tests": [
+        "lib::agent::delegation::a_later_ask_keeps_an_earlier_one_that_still_waits"
+      ]
+    }
+  ]
+}
