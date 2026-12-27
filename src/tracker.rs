@@ -180,7 +180,8 @@ pub use linking::{
 pub(crate) use mapping::parse_named_repository;
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
-    TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, work_repositories,
+    TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, project_tracked_in,
+    work_repositories,
 };
 use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};

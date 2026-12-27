@@ -176,7 +176,7 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
                 profile.name,
                 project.name,
                 project.repos.join(", "),
-                project.tracked_in()
+                proofkin::tracker::project_tracked_in(&profile, &project, &[])
             );
         }
         ProjectCommand::List { profile } => {
@@ -193,7 +193,7 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
                     "  {:<12} {}; tracked in {}",
                     project.name,
                     project.repos.join(", "),
-                    project.tracked_in()
+                    proofkin::tracker::project_tracked_in(&profile, &project, &[])
                 );
             }
         }

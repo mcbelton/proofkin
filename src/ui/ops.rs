@@ -823,8 +823,8 @@ mod tests {
             assert_eq!(asked[0].error, error, "{text}");
             assert!(
                 asked[0].message.starts_with(
-                    "project shop names acme/api without its host, and linked folders are in \
-                     acme/api on corp.ghe.com and github.com: name the host in the project, as \
+                    "project shop names acme/api without its host, and acme/api is on \
+                     corp.ghe.com and github.com: name the host in the project, as \
                      corp.ghe.com/acme/api or github.com/acme/api"
                 ),
                 "{}",

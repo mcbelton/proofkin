@@ -253,9 +253,9 @@ fn own(repo: &RepoRef) -> Result<Mapped> {
 /// How the project `plan` is in tracks its run, which works in `repos`: in the tracker the
 /// project names (on the host it names, else the profile's), else as its first repository is
 /// mapped, else in that repository's own tracker. A first repository named without a host is on
-/// the one its linked folders report ([`WorkRepos::project_hosts`]), else on the profile's; on
-/// several, the project must name it. None when the plan names a tracker of its own, or is in no
-/// project. `track: off` is the caller's to check.
+/// the one known for it ([`WorkRepos::project_hosts`]), else on the profile's; on several, the
+/// project must name it. None when the plan names a tracker of its own, or is in no project.
+/// `track: off` is the caller's to check.
 pub(super) fn of_project(
     profile: &Profile,
     plan: &Plan,
@@ -294,6 +294,50 @@ pub(super) fn of_project(
     match of_repo(profile, &first)? {
         Some(mapped) => Ok(Some(mapped)),
         None => own(&first).map(Some),
+    }
+}
+
+/// Where the runs of `project`'s plans are tracked, as people and models are told: as
+/// [`crate::project::Project::tracked_in`] says, but for a project with no tracker whose first
+/// repository `profile` maps to another tracker, or to off, that one. A first repository named
+/// without a host is on the one known for it, with `peers` connected; its mapping is left out
+/// while that is several.
+pub fn project_tracked_in(
+    profile: &Profile,
+    project: &crate::project::Project,
+    peers: &[PeerInfo],
+) -> String {
+    let named = project.tracked_in();
+    let Some(first) = project.tracked_as() else {
+        return named;
+    };
+    let trackers = RepoTrackers::load(profile).unwrap_or_default();
+    let mut mapped = trackers.repos.iter();
+    if !mapped.any(|m| m.repo.slug.eq_ignore_ascii_case(&first.slug)) {
+        return named;
+    }
+    let hosts = match first.host {
+        Some(host) => vec![host],
+        None => first_hosts(profile, &first.slug, peers, &[]),
+    };
+    let [host] = hosts.as_slice() else {
+        return named;
+    };
+    let first = RepoRef {
+        host: host.to_ascii_lowercase(),
+        slug: first.slug,
+    };
+    match trackers.of_repo(&first) {
+        Some(tracker @ (TrackerRef::Github { .. } | TrackerRef::Boards { .. })) => {
+            tracker.to_string()
+        }
+        Some(TrackerRef::Off) => {
+            format!(
+                "no tracker ({} is mapped to off)",
+                project.tracker_or_first()
+            )
+        }
+        Some(TrackerRef::Own) | None => named,
     }
 }
 
@@ -375,9 +419,10 @@ pub struct WorkRepos {
     /// profile has no record of it. The privacy guard tracks the run only in a private tracker
     /// then (see [`super::guard`]).
     pub unknown: Vec<String>,
-    /// The hosts, in order, that linked folders report the first repository of the plan's
-    /// project on, when its tracker is the project's and the project names no host for it (see
-    /// [`Slot::for_run`]).
+    /// The hosts, in order, that the first repository of the plan's project is known to be on,
+    /// when its tracker is the project's and the project names no host for it (see
+    /// [`Slot::for_run`]): as linked folders report it, else as the profile's accounts and
+    /// tracker mappings name it, else the one host of all the repositories the run works in.
     pub project_hosts: Vec<String>,
 }
 
@@ -410,6 +455,18 @@ pub fn work_repositories(
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> WorkRepos {
+    let mut repos = folder_repositories(profile, plan, peers, squads);
+    repos.project_hosts = project_hosts(profile, plan, peers, &repos.known);
+    repos
+}
+
+/// [`work_repositories`] without the hosts of its project's first repository.
+fn folder_repositories(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> WorkRepos {
     let reported = crate::plan::work_folders(plan, peers, squads);
     let mut repos = WorkRepos {
         known: reported
@@ -421,7 +478,7 @@ pub fn work_repositories(
             })
             .collect(),
         unknown: Vec::new(),
-        project_hosts: project_hosts(profile, plan, peers),
+        project_hosts: Vec::new(),
     };
     if reported.unreported.is_empty() {
         return repos;
@@ -446,9 +503,14 @@ pub fn work_repositories(
     repos
 }
 
-/// [`WorkRepos::project_hosts`] of a run of `plan`: from the folders of connected `peers`, else
-/// from those `profile` recorded. A project it can't read gives none; [`of_project`] says why.
-fn project_hosts(profile: &Profile, plan: &Plan, peers: &[PeerInfo]) -> Vec<String> {
+/// [`WorkRepos::project_hosts`] of a run of `plan` that works in the repositories `known`. A
+/// project it can't read gives none; [`of_project`] says why.
+fn project_hosts(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    known: &[RepoRef],
+) -> Vec<String> {
     if names_tracker(plan) {
         return Vec::new();
     }
@@ -459,16 +521,74 @@ fn project_hosts(profile: &Profile, plan: &Plan, peers: &[PeerInfo]) -> Vec<Stri
     else {
         return Vec::new();
     };
-    let reported = crate::project::hosts_of(&first.slug, peers);
+    first_hosts(profile, &first.slug, peers, known)
+}
+
+/// The hosts, in order, that GitHub repository `slug`, a project's first and named without one,
+/// is known to be on: those the folders of connected `peers` report, else those of the folders
+/// `profile` recorded, else those its accounts and tracker mappings name it on, else the one
+/// host of all the repositories `known` that the run works in, which also settles several
+/// accounts and mappings.
+fn first_hosts(
+    profile: &Profile,
+    slug: &str,
+    peers: &[PeerInfo],
+    known: &[RepoRef],
+) -> Vec<String> {
+    let reported = crate::project::hosts_of(slug, peers);
     if !reported.is_empty() {
         return reported;
     }
-    let recorded: std::collections::BTreeSet<String> = recorded_folders(profile)
-        .into_iter()
-        .filter(|linked| linked.slug.eq_ignore_ascii_case(&first.slug))
-        .map(|linked| linked.host.to_ascii_lowercase())
+    let on_hosts = |repos: Vec<(String, String)>| -> Vec<String> {
+        let hosts: std::collections::BTreeSet<String> = repos
+            .into_iter()
+            .filter(|(_, named)| named.eq_ignore_ascii_case(slug))
+            .map(|(host, _)| host.to_ascii_lowercase())
+            .collect();
+        hosts.into_iter().collect()
+    };
+    let folders = recorded_folders(profile).into_iter();
+    let recorded = on_hosts(folders.map(|linked| (linked.host, linked.slug)).collect());
+    if !recorded.is_empty() {
+        return recorded;
+    }
+    let named = on_hosts(named_repositories(profile));
+    let shared = known
+        .first()
+        .filter(|one| one.host_kind() == RepoHost::Github)
+        .map(|one| one.host.to_ascii_lowercase())
+        .filter(|host| known.iter().all(|r| r.host.eq_ignore_ascii_case(host)));
+    match shared {
+        Some(host) if named.is_empty() || named.contains(&host) => vec![host],
+        _ => named,
+    }
+}
+
+/// The host and slug of each repository `profile` names with its host: those it was connected to
+/// an account for, those mapped to a tracker, and the GitHub trackers they are mapped to. A
+/// record it can't read gives none.
+fn named_repositories(profile: &Profile) -> Vec<(String, String)> {
+    let accounts = profile
+        .account_profile()
+        .and_then(|owner| RepoAccounts::load(&owner.dir))
+        .unwrap_or_default();
+    let trackers = RepoTrackers::load(profile).unwrap_or_default();
+    let connected = accounts.accounts.into_iter().map(|c| c.repo);
+    let mapped = trackers.repos.into_iter().map(|m| m.repo);
+    let mut named: Vec<(String, String)> = connected
+        .chain(mapped)
+        .map(|repo| (repo.host, repo.slug))
         .collect();
-    recorded.into_iter().collect()
+    named.extend(
+        trackers
+            .trackers
+            .into_iter()
+            .filter_map(|d| match d.tracker {
+                TrackerRef::Github { host, repo } => Some((host, repo)),
+                _ => None,
+            }),
+    );
+    named
 }
 
 /// The folders `profile` recorded the repositories of: its own linked repositories, its digital
@@ -1282,6 +1402,94 @@ api @dev:api Add the orders endpoint
         store.save(&profile.repos_path()).unwrap();
         let works = work_repositories(&profile, &plan, &[], &SquadStore::default());
         assert_eq!(tracked_in(&profile, &plan, &works), on(GHE, "acme/web"));
+    }
+
+    #[tokio::test]
+    async fn a_projects_bare_first_repository_whose_folder_is_offline_is_on_the_host_known_for_it()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        crate::project::tests::save_shop(&profile, &["acme/web", "acme/api"], None);
+        let plan = Plan::parse("project: shop\napi @ops:api Add the orders endpoint").unwrap();
+        // The peer that shares acme/web is offline, and the profile has no record of it.
+        let ops = |repo: &str| [crate::project::tests::peer("ops", &[("api", repo)])];
+        let works =
+            |peers: &[PeerInfo]| work_repositories(&profile, &plan, peers, &SquadStore::default());
+        let on_ghe = ops("corp.ghe.com/acme/api");
+
+        // The run works only on GHE: so is its tracker, and the guard allows it.
+        let ghe = works(&on_ghe);
+        assert_eq!(tracked_in(&profile, &plan, &ghe), on(GHE, "acme/web"));
+        let seen = Seen::new(&[
+            ("corp.ghe.com/acme/web", Readers::Private),
+            ("corp.ghe.com/acme/api", Readers::Private),
+        ]);
+        let api = repo(GHE, "acme/api");
+        let problems = problems_seen(&profile, &plan, Some(&api), &ghe, &seen).await;
+        assert_eq!(problems, []);
+
+        // An account for acme/web itself says more than where the run's other repositories are.
+        connect(&profile, repo(GHE, "acme/web"), "bob");
+        let public = works(&ops("github.com/acme/api"));
+        assert_eq!(tracked_in(&profile, &plan, &public), on(GHE, "acme/web"));
+        // With acme/web named on two hosts, the run's repositories settle which, else it is asked.
+        map(
+            &profile,
+            repo("github.com", "acme/web"),
+            TrackerRef::Own,
+            None,
+        );
+        assert_eq!(
+            tracked_in(&profile, &plan, &works(&on_ghe)),
+            on(GHE, "acme/web")
+        );
+        let err = of_project(&profile, &plan, &works(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("as corp.ghe.com/acme/web or github.com/acme/web"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_project_with_no_tracker_is_said_to_be_tracked_where_its_first_repository_is_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        let shop = |repos: &[&str], tracker: Option<&str>| {
+            crate::project::tests::save_shop(&profile, repos, tracker);
+            let store = crate::project::ProjectStore::load(&profile.projects_path()).unwrap();
+            store.find("shop").unwrap().clone()
+        };
+        let hosted = shop(&["corp.ghe.com/acme/web", "corp.ghe.com/acme/api"], None);
+        let named = shop(&["corp.ghe.com/acme/web"], Some("acme/tasks"));
+        let bare = shop(&["acme/web", "acme/api"], None);
+        let said = |project, peers: &[PeerInfo]| project_tracked_in(&profile, project, peers);
+        assert_eq!(said(&hosted, &[]), "corp.ghe.com/acme/web");
+
+        let web = repo(GHE, "acme/web");
+        for (tracker, hosted_in, bare_in) in [
+            (
+                "corp.ghe.com/acme/tracking",
+                "corp.ghe.com/acme/tracking",
+                "corp.ghe.com/acme/tracking",
+            ),
+            ("ado:acme/shop", "ado:acme/shop", "ado:acme/shop"),
+            ("own", "corp.ghe.com/acme/web", "acme/web"),
+            (
+                "off",
+                "no tracker (corp.ghe.com/acme/web is mapped to off)",
+                "no tracker (acme/web is mapped to off)",
+            ),
+        ] {
+            let tracker = TrackerRef::parse(tracker, "github.com").unwrap();
+            map(&profile, web.clone(), tracker, None);
+            assert_eq!(said(&hosted, &[]), hosted_in);
+            assert_eq!(said(&bare, &[dev()]), bare_in);
+            assert_eq!(said(&named, &[]), "acme/tasks", "the tracker it names");
+        }
+        // Its folder is linked to the one on github.com, which has no mapping.
+        let public = crate::project::tests::peer("dev", &[("web", "github.com/acme/web")]);
+        assert_eq!(said(&bare, &[public]), "acme/web");
     }
 
     #[test]

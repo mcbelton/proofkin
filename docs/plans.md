@@ -3149,7 +3149,12 @@ proofkin project remove shop --profile boss
   tracked as the first `--repo` is: in the tracker that repository
   [maps to](lifecycle.md#tracked-work), else in its own issues (its project's Azure Boards on
   Azure Repos), on its own host and with its account. A first `--repo` that names no host is on
-  the one its linked folders report, else on the profile's.
+  the one its linked folders report, also those the profile recorded while their peers are
+  offline. With none, it is on the host the profile's accounts and tracker mappings name it on,
+  else on the one GitHub host of all the repositories the run works in, else on the profile's.
+  When accounts and mappings name it on several and the run's repositories don't settle it, the
+  plan check asks for its host. `create`, `list`, the card, the lead and the drafter name the
+  tracker that repository maps to, or no tracker when it is mapped to `off`.
 - **Not followed yet:** the **Documents** view reads only repositories on the profile's GitHub
   host, named with it or as `owner/repo`, and names the others as not read. A plan's
   `wait: #N` lines are read on the profile's GitHub host, even when its project is tracked on
@@ -3170,8 +3175,9 @@ proofkin project remove shop --profile boss
 - **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
   or replaces one, and `DELETE /api/projects/{name}` removes it. A `400` answer's `field` says
   which of `name`, `repos` and `tracker` its `error` is about. `GET /api/state` lists them as
-  `projects`, each with its `name`, its `tracker` (when it names none, the first repository, or
-  its project's `ado:` Azure Boards on Azure Repos, and `names_tracker` is false), the `first`
+  `projects`, each with its `name`, its `tracker` (when it names none, the tracker its first
+  repository maps to, `no tracker (…)` for `off`, else that repository, or its project's `ado:`
+  Azure Boards on Azure Repos, and `names_tracker` is false), the `first`
   repository it was given when it names no tracker and another lands before it (else null) and
   its `repos` in the order they land:
   `{repo, slug, host, folders}`, where `slug` is `repo` without its host. `host` is null while

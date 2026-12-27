@@ -248,8 +248,10 @@ impl Project {
             .unwrap_or_default()
     }
 
-    /// Where its plans' runs are tracked, as people and models are told: the tracker it names,
-    /// else the first repository it was given, or its project's Azure Boards on Azure Repos.
+    /// Where its plans' runs are tracked: the tracker it names, else the first repository it was
+    /// given, or its project's Azure Boards on Azure Repos. People and models are told
+    /// [`crate::tracker::project_tracked_in`], which knows the tracker that repository is
+    /// mapped to.
     pub fn tracked_in(&self) -> String {
         let named = self.tracker_or_first();
         if self.tracker.is_none()
@@ -272,14 +274,14 @@ impl Project {
     }
 
     /// What the owner is told of repository `slug`, which the project names without a host and
-    /// linked folders report on each of `hosts`.
+    /// which is known on each of `hosts`, from linked folders or the profile's records.
     pub(crate) fn asks_host(&self, slug: &str, hosts: &[String]) -> String {
         let forms: Vec<String> = hosts.iter().map(|host| format!("{host}/{slug}")).collect();
         let name = &self.name;
         format!(
-            "project {name} names {slug} without its host, and linked folders are in {slug} on \
-             {}: name the host in the project, as {} (proofkin project create {name} with its \
-             repositories again replaces it)",
+            "project {name} names {slug} without its host, and {slug} is on {}: name the host in \
+             the project, as {} (proofkin project create {name} with its repositories again \
+             replaces it)",
             hosts.join(" and "),
             forms.join(" or ")
         )
@@ -505,8 +507,9 @@ pub(crate) fn hosts_of(slug: &str, peers: &[PeerInfo]) -> Vec<String> {
 }
 
 /// What a model that plans work in `project` is told of it: its repositories in the order
-/// their changes land, with the folders of connected `peers` linked to each, and its tracker.
-pub fn prompt_text(project: &Project, peers: &[PeerInfo]) -> String {
+/// their changes land, with the folders of connected `peers` linked to each, and what its runs
+/// are `tracked_in` (see [`crate::tracker::project_tracked_in`]).
+pub fn prompt_text(project: &Project, peers: &[PeerInfo], tracked_in: &str) -> String {
     let mut text = format!(
         "Project {} links these repositories, in the order their changes land:\n",
         project.name
@@ -520,7 +523,7 @@ pub fn prompt_text(project: &Project, peers: &[PeerInfo]) -> String {
         };
         text += &format!("{}. {repo}: {where_}\n", n + 1);
     }
-    text += &format!("Its runs are tracked in {}.", project.tracked_in());
+    text += &format!("Its runs are tracked in {tracked_in}.");
     text
 }
 
@@ -904,7 +907,7 @@ pub(crate) mod tests {
             ),
         ];
         assert_eq!(
-            prompt_text(&shop, &peers),
+            prompt_text(&shop, &peers, &shop.tracked_in()),
             "Project shop links these repositories, in the order their changes land:\n\
              1. acme/infra: @ops:infra\n\
              2. acme/api: @dev:api\n\
@@ -912,7 +915,8 @@ pub(crate) mod tests {
              Its runs are tracked in acme/web."
         );
         let alone = [peer("ops", &[("infra", "acme/infra")])];
-        assert!(prompt_text(&shop, &alone).contains("3. acme/web: no folder you may use"));
+        let asked = prompt_text(&shop, &alone, &shop.tracked_in());
+        assert!(asked.contains("3. acme/web: no folder you may use"));
     }
 
     const PLAN: &str = "project: shop
@@ -1110,7 +1114,10 @@ web-pr after web pr @dev:web
         assert_eq!(folders_of(&shop.repos[0], &peers), ["@dev:api"]);
         // Its first repository has no issues: its project's Azure Boards track the runs.
         assert_eq!(shop.tracked_in(), "ado:acme/Shop App");
-        assert!(prompt_text(&shop, &peers).ends_with("Its runs are tracked in ado:acme/Shop App."));
+        assert!(
+            prompt_text(&shop, &peers, &shop.tracked_in())
+                .ends_with("Its runs are tracked in ado:acme/Shop App.")
+        );
 
         let plan = "project: shop
 web @dev:web Show orders

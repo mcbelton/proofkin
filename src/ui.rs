@@ -1764,9 +1764,12 @@ impl Shared {
 
     /// The profile's projects (see [`listed_projects`]).
     fn projects_json(&self, peers: &[PeerInfo]) -> Value {
-        let store = crate::project::ProjectStore::load(&self.info.profile.projects_path())
-            .unwrap_or_default();
-        listed_projects(&store.projects, peers)
+        let profile = &self.info.profile;
+        let store =
+            crate::project::ProjectStore::load(&profile.projects_path()).unwrap_or_default();
+        listed_projects(&store.projects, peers, |project| {
+            crate::tracker::project_tracked_in(profile, project, peers)
+        })
     }
 
     /// An evidence run was saved: pages list it, and the Squads card says again how long
@@ -4456,12 +4459,16 @@ impl PlanProgress {
 }
 
 /// `projects` as the page lists them: each one's repositories in the order their changes land,
-/// with the folders of connected `peers` linked to each, and its tracker (`names_tracker`:
-/// whether it names one, else it is the first repository, or its project's Azure Boards on Azure
-/// Repos; `first`: that repository, when another lands before it). A repository has its `slug`
-/// and its `host`: the one it names, else the one its folders report. That is null while none
-/// reports one, and when they report several, which `hosts` lists.
-fn listed_projects(projects: &[crate::project::Project], peers: &[PeerInfo]) -> Value {
+/// with the folders of connected `peers` linked to each, and what its runs are `tracked_in` (see
+/// [`crate::tracker::project_tracked_in`]; `names_tracker`: whether it names that tracker, else
+/// it is its first repository's; `first`: that repository, when another lands before it). A
+/// repository has its `slug` and its `host`: the one it names, else the one its folders report.
+/// That is null while none reports one, and when they report several, which `hosts` lists.
+fn listed_projects(
+    projects: &[crate::project::Project],
+    peers: &[PeerInfo],
+    tracked_in: impl Fn(&crate::project::Project) -> String,
+) -> Value {
     projects
         .iter()
         .map(|project| {
@@ -4483,7 +4490,7 @@ fn listed_projects(projects: &[crate::project::Project], peers: &[PeerInfo]) -> 
                 .collect();
             json!({
                 "name": project.name,
-                "tracker": project.tracked_in(),
+                "tracker": tracked_in(project),
                 "names_tracker": project.tracker.is_some(),
                 "first": project.first,
                 "repos": repos,
@@ -4594,7 +4601,7 @@ mod tests {
             slugs.iter().map(|s| (*s).to_owned()).zip(on).collect()
         };
 
-        let listed = listed_projects(&projects, &[]);
+        let listed = listed_projects(&projects, &[], Project::tracked_in);
         let (ghe, ado) = (json!("acme.ghe.com"), json!("dev.azure.com"));
         let named = expect([ghe.clone(), ado.clone(), Value::Null, Value::Null]);
         assert_eq!(hosts(&listed), named, "no folder is linked to any");
@@ -4605,7 +4612,7 @@ mod tests {
         assert_eq!(listed[1]["tracker"], "ado:acme/Shop App");
         assert_eq!(listed[1]["repos"].as_array().unwrap().len(), 1);
         let books = Project::new("books", &[azure.to_owned()], &[], None).unwrap();
-        let books = &listed_projects(&[books], &[])[0];
+        let books = &listed_projects(&[books], &[], Project::tracked_in)[0];
         assert_eq!(books["tracker"], "ado:acme/Shop App");
         assert_eq!(books["names_tracker"], false);
         assert_eq!(books["first"], Value::Null);
@@ -4613,7 +4620,7 @@ mod tests {
         let web = "https://dev.azure.com/acme/Shop%20App/_git/web";
         let given = [azure.to_owned(), web.to_owned()];
         let later = Project::new("later", &given, &given[1..], None).unwrap();
-        let later = &listed_projects(&[later], &[])[0];
+        let later = &listed_projects(&[later], &[], Project::tracked_in)[0];
         assert_eq!(later["repos"][0]["repo"], web);
         assert_eq!(later["first"], azure);
 
@@ -4623,7 +4630,7 @@ mod tests {
             // Not the project's acme/web, which is on acme.ghe.com.
             peer("else", &[("web", "github.com/acme/web")]),
         ];
-        let listed = listed_projects(&projects, &peers);
+        let listed = listed_projects(&projects, &peers, Project::tracked_in);
         let (other, public) = (json!("other.ghe.com"), json!("github.com"));
         assert_eq!(
             hosts(&listed),
@@ -4637,7 +4644,7 @@ mod tests {
             peer("dev", &[("infra", infra)]),
             peer("ops", &[("infra", "github.com/acme/infra")]),
         ];
-        let listed = listed_projects(&projects, &peers);
+        let listed = listed_projects(&projects, &peers, Project::tracked_in);
         assert_eq!(hosts(&listed), expect([ghe, ado, Value::Null, Value::Null]));
         assert_eq!(
             listed[0]["repos"][2]["hosts"],

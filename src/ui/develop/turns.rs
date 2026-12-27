@@ -330,9 +330,12 @@ fn turn_limit(s: &Shared, settings: &Settings) -> Duration {
 /// it.
 fn project_text(s: &Shared, session: &Session) -> Option<String> {
     let name = session.project.as_deref()?;
-    let projects = crate::project::ProjectStore::load(&s.profile_now().projects_path()).ok()?;
+    let profile = s.profile_now();
+    let projects = crate::project::ProjectStore::load(&profile.projects_path()).ok()?;
     let project = projects.get(name)?;
-    Some(crate::project::prompt_text(project, &s.agent.peers()))
+    let peers = s.agent.peers();
+    let tracked_in = crate::tracker::project_tracked_in(&profile, project, &peers);
+    Some(crate::project::prompt_text(project, &peers, &tracked_in))
 }
 
 /// Where a turn runs: on this agent, with its executor or one started for the turn (see

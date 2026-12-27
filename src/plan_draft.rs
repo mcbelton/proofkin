@@ -1222,6 +1222,10 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     }
     if let Some(project) = &request.project {
         let name = &project.name;
+        let tracked_in = match &available.profile {
+            Some(profile) => tracker::project_tracked_in(profile, project, &available.peers),
+            None => project.tracked_in(),
+        };
         text += &format!(
             "## The project\n\nThe plan is in project {name}, of one or more repositories:\n\n{}\n\n\
              Write `project: {name}` first. Put each step in a folder linked to the repository \
@@ -1232,12 +1236,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              for a `pr` step in another repository with `after` only when its work needs \
              that change merged first (the web app's work that calls the API's new \
              endpoint), and never make a `pr` step wait for one in a repository that lands \
-             after its own. Leave out `tracker:`: the run is tracked in {}.\n\n",
+             after its own. Leave out `tracker:`: the run is tracked in {tracked_in}.\n\n",
             wrap(
                 "the project",
-                &crate::project::prompt_text(project, &available.peers)
+                &crate::project::prompt_text(project, &available.peers, &tracked_in)
             ),
-            project.tracked_in(),
         );
     }
     if !request.attached.is_empty() {
@@ -3509,6 +3512,26 @@ mod tests {
             check(&["corp.ghe.com/acme/api"]),
             (Some("acme/api".into()), vec![])
         );
+
+        // Its first repository is mapped to a shared tracker: the model is told that one.
+        tracker::RepoTrackers::update(&profile, |trackers| {
+            let api = tracker::parse_named_repository("corp.ghe.com/acme/api", "github.com")?;
+            let shared = tracker::TrackerRef::parse("corp.ghe.com/acme/tracking", "github.com")?;
+            trackers.map(api, shared, None);
+            Ok(())
+        })
+        .unwrap();
+        let request = Request {
+            project: f.available.projects.get("shop").cloned(),
+            ..goal("Add the orders endpoint")
+        };
+        let asked = prompt(&request, &f.available);
+        for said in [
+            "Its runs are tracked in corp.ghe.com/acme/tracking.",
+            "Leave out `tracker:`: the run is tracked in corp.ghe.com/acme/tracking.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
     }
 
     #[tokio::test]
