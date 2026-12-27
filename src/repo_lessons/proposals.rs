@@ -338,7 +338,8 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 approved: following.approved_head().map(str::to_owned),
                 repair: pull.repair.clone(),
                 repair_needed: following.needs_repair(),
-                waits_for_worker: following.waits_for_worker(),
+                // The setting may have changed since the boss last looked.
+                waits_for_worker: store.repairs.is_automatic() && following.waits_for_worker(),
             }
         }),
         lessons,

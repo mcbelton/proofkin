@@ -846,9 +846,16 @@ impl Follow<'_> {
         })
     }
 
-    /// Its branch is at `head`; none: the boss doesn't know.
+    /// Its branch is at `head`; none: the boss doesn't know. What it asked about another head
+    /// counts no more, even if the rest of this look fails.
     fn saw(&self, head: Option<String>) -> Result<()> {
-        self.following(|following| following.head = head)?;
+        self.following(|following| {
+            if following.asking.is_some() && following.asking != head {
+                following.asking = None;
+                following.waiting = Some(RECHECK.into());
+            }
+            following.head = head;
+        })?;
         Ok(())
     }
 
@@ -2363,6 +2370,49 @@ mod tests {
         tend(&g, &github, MergeMode::Ask, now + 300).await;
         assert_ne!(github.branch(&branch), Some(second));
         assert_eq!(card().approved, None);
+    }
+
+    /// A force-push to unrelated history fails the look at the new head: the approval of the
+    /// head before it shows no more all the same, nor can that head be approved again.
+    #[tokio::test]
+    async fn an_approval_shows_no_more_when_the_look_at_a_new_head_fails() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let card = || {
+            super::super::listing(&g.profile, &g.repo)
+                .unwrap()
+                .pull_request
+                .unwrap()
+        };
+        github.ready(31, "ready");
+        tend(&g, &github, MergeMode::Ask, now).await;
+        let first = github.branch(&branch).unwrap();
+        approve(&g.profile, &g.repo, &first, &owner(), "the web UI").unwrap();
+        assert_eq!(card().approved.as_ref(), Some(&first));
+
+        let tree = format!("{first}^{{tree}}");
+        let unrelated = run_git(&g.repo.path, &["commit-tree", &tree, "-m", "Rewrite"]).await;
+        github.pushed_by_other(&branch, &unrelated);
+        let failed = tend_as(
+            &github,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            MergeMode::Ask,
+            now + 60,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("no common ancestor"),
+            "{failed:#}"
+        );
+        assert_eq!(card().approved, None);
+        assert_eq!(card().asked, None);
+        assert_eq!(card().waiting.as_deref(), Some(RECHECK));
+        assert!(approve(&g.profile, &g.repo, &first, &owner(), "the web UI").is_err());
     }
 
     /// Tends as the web UI's hourly look does: with the repository's stored merge setting.

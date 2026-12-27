@@ -2664,6 +2664,31 @@ mod tests {
         assert!(!listed(&g).waits_for_worker);
     }
 
+    /// Once its owner turns automatic repairs off, the row waits for no choice of a worker at
+    /// once, before the boss looks again; back on automatic, it does again.
+    #[tokio::test]
+    async fn the_row_waits_for_no_choice_of_worker_as_soon_as_repairs_arent_automatic() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::default();
+        *workers.others.lock().unwrap() = vec![missing("devbox", Some("app"), Misses::NotYours)];
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert!(listed(&g).waits_for_worker);
+        for (mode, waits) in [
+            (RepairMode::Ask, false),
+            (RepairMode::Off, false),
+            (RepairMode::Automatic, true),
+        ] {
+            set_repairs(&g.profile, &g.repo, mode, &owner(), "the web UI").unwrap();
+            let row = listed(&g);
+            assert!(row.repair_needed);
+            assert_eq!(row.waits_for_worker, waits, "{mode:?}");
+        }
+    }
+
     /// Its owner asks for a repair round now, with Address now on its row (#2889), as of
     /// lessons pull request #31: what became of it.
     async fn address_now(
