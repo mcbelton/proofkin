@@ -32,30 +32,35 @@ name a squad of yours).")]
 
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
-    /// Create or replace a project of several linked repositories.
+    /// Create or replace a project of one or more linked repositories.
     #[command(after_help = "\
 examples:
   proofkin project create shop --repo acme/web --repo acme/api --repo acme/infra --order acme/infra,acme/api
+  proofkin project create shop --repo acme.ghe.com/acme/web --repo https://dev.azure.com/acme/shop/_git/api --tracker ado:acme/shop
+A repository without a host (acme/web) is the one of that name on any host its folders are on.
 A plan with `project: shop` is tracked in the project's tracker (by default its first --repo),
-and its pull requests merge in the project's order: here acme/infra's first, then acme/api's,
-then acme/web's. Draft one with proofkin plan draft --project shop.")]
+and its pull requests merge in the project's order: in the first example acme/infra's first,
+then acme/api's, then acme/web's. Draft one with proofkin plan draft --project shop.")]
     Create {
         name: String,
-        /// A repository it links, in the order their changes land unless --order says
-        /// (repeatable, or comma-separated): at least two.
+        /// A repository it links: owner/repo (on any host), host/owner/repo or an Azure Repos
+        /// URL. Their changes land in this order unless --order says (repeatable, or
+        /// comma-separated).
         #[arg(
             long,
             value_delimiter = ',',
             required = true,
-            value_name = "OWNER/REPO"
+            value_name = "REPOSITORY"
         )]
         repo: Vec<String>,
-        /// The repositories whose changes land first, in order (comma-separated); the
-        /// others follow in the order --repo gives them.
-        #[arg(long, value_delimiter = ',', value_name = "OWNER/REPO")]
+        /// The repositories whose changes land first, in order, each as --repo names it
+        /// (comma-separated); the others follow in the order --repo gives them.
+        #[arg(long, value_delimiter = ',', value_name = "REPOSITORY")]
         order: Vec<String>,
-        /// The repository its plans' runs are tracked in (default: the first --repo).
-        #[arg(long, value_name = "OWNER/REPO")]
+        /// Where its plans' runs are tracked: owner/repo (on the profile's GitHub host),
+        /// host/owner/repo, or ado:<organization>/<project> for Azure Boards (default: the
+        /// first --repo).
+        #[arg(long, value_name = "TRACKER")]
         tracker: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
@@ -171,7 +176,7 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
                 profile.name,
                 project.name,
                 project.repos.join(", "),
-                project.tracker
+                project.tracked_in()
             );
         }
         ProjectCommand::List { profile } => {
@@ -188,7 +193,7 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
                     "  {:<12} {}; tracked in {}",
                     project.name,
                     project.repos.join(", "),
-                    project.tracker
+                    project.tracked_in()
                 );
             }
         }

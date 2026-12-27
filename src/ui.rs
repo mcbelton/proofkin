@@ -694,6 +694,9 @@ fn project_repos(s: &Shared, plan: &Plan) -> BTreeMap<String, String> {
     }
     let squads = s.squads.lock().unwrap().clone();
     crate::project::plan_repos(plan, &s.agent.peers(), &squads)
+        .into_iter()
+        .map(|(step, repo)| (step, repo.slug))
+        .collect()
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -1751,27 +1754,11 @@ impl Shared {
         self.publish_peers(false);
     }
 
-    /// The profile's projects of several repositories (see [`crate::project`]): each one's
-    /// repositories in the order their changes land, with the folders of connected `peers`
-    /// linked to each, and its tracker.
+    /// The profile's projects (see [`listed_projects`]).
     fn projects_json(&self, peers: &[PeerInfo]) -> Value {
         let store = crate::project::ProjectStore::load(&self.info.profile.projects_path())
             .unwrap_or_default();
-        store
-            .projects
-            .iter()
-            .map(|project| {
-                let repos: Vec<Value> = project
-                    .repos
-                    .iter()
-                    .map(|repo| {
-                        let folders = crate::project::folders_of(repo, peers);
-                        json!({ "repo": repo, "folders": folders })
-                    })
-                    .collect();
-                json!({ "name": project.name, "tracker": project.tracker, "repos": repos })
-            })
-            .collect()
+        listed_projects(&store.projects, peers)
     }
 
     /// An evidence run was saved: pages list it, and the Squads card says again how long
@@ -4460,6 +4447,41 @@ impl PlanProgress {
     }
 }
 
+/// `projects` as the page lists them: each one's repositories in the order their changes land,
+/// with the folders of connected `peers` linked to each, and its tracker (`names_tracker`:
+/// whether it names one, else it is the first repository, or its project's Azure Boards on Azure
+/// Repos). A repository has its `slug` and its `host`: the one it names, else the one its folders
+/// report. That is null while none reports one, and when they report several, which `hosts` lists.
+fn listed_projects(projects: &[crate::project::Project], peers: &[PeerInfo]) -> Value {
+    projects
+        .iter()
+        .map(|project| {
+            let repos: Vec<Value> = project
+                .repos
+                .iter()
+                .map(|repo| {
+                    let (slug, hosts) = crate::project::slug_and_hosts(repo, peers);
+                    let folders = crate::project::folders_of(repo, peers);
+                    let mut listed =
+                        json!({ "repo": repo, "slug": slug, "host": null, "folders": folders });
+                    match &hosts[..] {
+                        [] => {}
+                        [host] => listed["host"] = json!(host),
+                        several => listed["hosts"] = json!(several),
+                    }
+                    listed
+                })
+                .collect();
+            json!({
+                "name": project.name,
+                "tracker": project.tracked_in(),
+                "names_tracker": project.tracker.is_some(),
+                "repos": repos,
+            })
+        })
+        .collect()
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -4508,6 +4530,101 @@ mod tests {
         );
         assert!(rows[2].get("warning").is_none());
         assert!(rows[3].get("warning").is_none());
+    }
+
+    /// Issue #4183: a repository that names its host, on Azure Repos too, is listed on it with
+    /// or without a folder; one that names none is on the host its linked folders report, on
+    /// none while no folder reports one, and on none but with its hosts when they differ.
+    #[test]
+    fn listed_projects_give_each_repositorys_host() {
+        use crate::project::Project;
+        use crate::shares::ShareInfo;
+
+        let peer = |name: &str, folders: &[(&str, &str)]| PeerInfo {
+            name: name.into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: Vec::new(),
+            shares: folders
+                .iter()
+                .map(|(folder, repo)| ShareInfo {
+                    name: (*folder).into(),
+                    repo: Some((*repo).into()),
+                    ..Default::default()
+                })
+                .collect(),
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+            refusals: Vec::new(),
+        };
+        let azure = "https://dev.azure.com/acme/Shop%20App/_git/api";
+        let repos = ["acme.ghe.com/acme/web", azure, "acme/infra", "acme/docs"];
+        let shop = Project::new("shop", &repos.map(String::from), &[], None).unwrap();
+        let solo = ["acme/docs".to_owned()];
+        let solo = Project::new("solo", &solo, &[], Some("ado:acme/Shop App")).unwrap();
+        let projects = [shop, solo];
+        let hosts = |listed: &Value| -> Vec<(String, Value)> {
+            let repos = listed[0]["repos"].as_array().unwrap();
+            repos
+                .iter()
+                .map(|r| (r["slug"].as_str().unwrap().to_owned(), r["host"].clone()))
+                .collect()
+        };
+        let slugs = ["acme/web", "acme/Shop App/api", "acme/infra", "acme/docs"];
+        let expect = |on: [Value; 4]| -> Vec<(String, Value)> {
+            slugs.iter().map(|s| (*s).to_owned()).zip(on).collect()
+        };
+
+        let listed = listed_projects(&projects, &[]);
+        let (ghe, ado) = (json!("acme.ghe.com"), json!("dev.azure.com"));
+        let named = expect([ghe.clone(), ado.clone(), Value::Null, Value::Null]);
+        assert_eq!(hosts(&listed), named, "no folder is linked to any");
+        assert_eq!(listed[0]["repos"][1]["repo"], azure);
+        assert_eq!(listed[0]["names_tracker"], false);
+        assert_eq!(listed[0]["tracker"], "acme.ghe.com/acme/web");
+        assert_eq!(listed[1]["names_tracker"], true);
+        assert_eq!(listed[1]["tracker"], "ado:acme/Shop App");
+        assert_eq!(listed[1]["repos"].as_array().unwrap().len(), 1);
+        let books = Project::new("books", &[azure.to_owned()], &[], None).unwrap();
+        let books = &listed_projects(&[books], &[])[0];
+        assert_eq!(books["tracker"], "ado:acme/Shop App");
+        assert_eq!(books["names_tracker"], false);
+
+        let infra = "Other.ghe.com/acme/infra";
+        let peers = [
+            peer("dev", &[("infra", infra), ("docs", "github.com/acme/docs")]),
+            // Not the project's acme/web, which is on acme.ghe.com.
+            peer("else", &[("web", "github.com/acme/web")]),
+        ];
+        let listed = listed_projects(&projects, &peers);
+        let (other, public) = (json!("other.ghe.com"), json!("github.com"));
+        assert_eq!(
+            hosts(&listed),
+            expect([ghe.clone(), ado.clone(), other, public])
+        );
+        assert_eq!(listed[0]["repos"][0]["folders"], json!([]));
+        assert_eq!(listed[0]["repos"][2]["folders"], json!(["@dev:infra"]));
+        assert_eq!(listed[0]["repos"][2]["hosts"], Value::Null, "only one");
+
+        let peers = [
+            peer("dev", &[("infra", infra)]),
+            peer("ops", &[("infra", "github.com/acme/infra")]),
+        ];
+        let listed = listed_projects(&projects, &peers);
+        assert_eq!(hosts(&listed), expect([ghe, ado, Value::Null, Value::Null]));
+        assert_eq!(
+            listed[0]["repos"][2]["hosts"],
+            json!(["github.com", "other.ghe.com"])
+        );
     }
 
     const PULL: &str = "https://github.com/acme/app/pull/9";

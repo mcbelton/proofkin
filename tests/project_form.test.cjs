@@ -1,0 +1,214 @@
+// Cases for the project form in Settings (#4183), run by tests/ui.rs: ui/index.html's own
+// #project-dialog with openProjectDialog and submitProject (ui/app/30-squads.js), on the small
+// fake page of tests/fake-page.cjs. It takes one repository or more, each as owner/repo,
+// host/owner/repo or an Azure Repos URL, and a tracker as owner/repo, host/owner/repo or
+// ado:organization/project, and sends them as typed. What is missing or refused shows by its
+// field. Lead on a project then picks the folder linked to its repository on the host it names
+// (developPickProject, ui/develop.js).
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, body, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+const AZURE = "https://dev.azure.com/acme/Shop%20App/_git/api";
+
+/** A form's reset, as the browser's: each field empty again. */
+Element.prototype.reset = function reset() {
+  for (const field of this.querySelectorAll("input, textarea")) field.value = "";
+};
+
+const sent = [];
+let answer = async () => ({});
+const sandbox = { document, Node, HTMLElement: Element, console, state: { projects: [] } };
+loadApp(sandbox, statement("let projectEditing"), statement("let projectOpener"), statement("let projectRefused"));
+Object.assign(sandbox, {
+  prepareDialog() {},
+  toast() {},
+  api: async (url, options) => {
+    assert.equal(`${options.method} ${url}`, "POST /api/projects");
+    sent.push(JSON.parse(options.body));
+    return answer();
+  },
+});
+mount(index, "dialog", 'id="project-dialog"');
+$("#project-form").addEventListener("submit", sandbox.submitProject);
+const [name, repos, tracker] = ["name", "repos", "tracker"].map((field) => $(`#project-${field}`));
+const opener = new Element("button");
+body.append(opener);
+
+const problem = (field) => $(`#project-${field}-problem`)?.textContent ?? null;
+const open = () => $("#project-dialog").hasAttribute("open");
+const save = async () => {
+  sent.length = 0;
+  await fire($("#project-form"), "submit");
+  return sent;
+};
+const refuse = (field, error) => async () => {
+  throw Object.assign(new Error(error), { status: 400, body: { error, ...(field ? { field } : {}) } });
+};
+
+async function forms() {
+  sandbox.openProjectDialog(null, opener);
+  name.value = "solo";
+  repos.value = "acme/web";
+  assert.deepEqual(await save(), [{ name: "solo", repos: ["acme/web"] }], "one repository is enough");
+  assert.equal(open(), false, "saved, it closes");
+
+  for (const given of ["acme/tasks", "acme.ghe.com/acme/tasks", "ado:acme/Shop App"]) {
+    sandbox.openProjectDialog(null, opener);
+    name.value = "shop";
+    repos.value = `acme/infra\n acme.ghe.com/acme/web \n${AZURE}\n`;
+    tracker.value = ` ${given} `;
+    assert.deepEqual(await save(),
+      [{ name: "shop", repos: ["acme/infra", "acme.ghe.com/acme/web", AZURE], tracker: given }]);
+  }
+
+  // Each field's hint, read as its description, says the forms it takes.
+  const hint = (field) => $(`#${field.getAttribute("aria-describedby")}`).textContent;
+  for (const form of ["One or more", "owner/repo", "host/owner/repo", "Azure Repos URL"]) assert.ok(hint(repos).includes(form), form);
+  for (const form of ["owner/repo", "host/owner/repo", "ado:organization/project"]) assert.ok(hint(tracker).includes(form), form);
+}
+
+async function errors() {
+  // Nothing typed: each field says what it needs, the first has the focus, and nothing is sent.
+  sandbox.openProjectDialog(null, opener);
+  assert.deepEqual(await save(), []);
+  assert.equal(problem("name"), "Project name: enter a name");
+  assert.equal(problem("repos"), "Repositories: enter at least one repository");
+  assert.equal(document.activeElement, name);
+
+  // The agent refuses an Azure Repos URL as the tracker: its words show by that field alone.
+  const words = `the tracker "${AZURE}" is an Azure Repos repository, which has no issues: write `
+    + "ado:<organization>/<project> for its project's Azure Boards: ado:acme/Shop App";
+  answer = refuse("tracker", words);
+  name.value = "shop";
+  repos.value = AZURE;
+  tracker.value = AZURE;
+  assert.equal((await save()).length, 1);
+  assert.equal(problem("tracker"), `Tracker (optional): ${words}`);
+  assert.equal(problem("name"), null);
+  assert.equal(problem("repos"), null);
+  assert.equal($("#project-error").textContent, "");
+  assert.equal(tracker.getAttribute("aria-invalid"), "true");
+  assert.equal(tracker.getAttribute("aria-describedby"), "project-tracker-hint project-tracker-problem");
+  assert.equal(document.activeElement, tracker);
+  assert.ok(open(), "it stays open");
+  assert.equal(tracker.value, AZURE, "with what was typed");
+  // Another field's change leaves it; the tracker's own clears it, and then it is saved.
+  await fire(name, "input");
+  assert.notEqual(problem("tracker"), null);
+  tracker.value = "ado:acme/Shop App";
+  await fire(tracker, "input");
+  assert.equal(problem("tracker"), null);
+  assert.equal(tracker.hasAttribute("aria-invalid"), false);
+  answer = async () => ({});
+  assert.equal((await save())[0].tracker, "ado:acme/Shop App");
+  assert.equal(open(), false);
+
+  // A refused repository or name shows by its own field, and is sent again when asked again.
+  sandbox.openProjectDialog(null, opener);
+  name.value = "my shop";
+  repos.value = "web";
+  answer = refuse("repos", '"web" isn\'t a repository');
+  await save();
+  assert.equal(problem("repos"), 'Repositories: "web" isn\'t a repository');
+  answer = refuse("name", "project names use letters");
+  assert.equal((await save()).length, 1);
+  assert.equal(problem("name"), "Project name: project names use letters");
+  assert.equal(problem("repos"), null);
+  // One about no field shows in the form's own error; opened again, the form has none.
+  answer = refuse(null, "the disk is full");
+  await save();
+  assert.equal($("#project-error").textContent, "the disk is full");
+  assert.equal(problem("name"), null);
+  answer = refuse("name", "project names use letters");
+  await save();
+  sandbox.openProjectDialog(null, opener);
+  assert.equal(problem("name"), null);
+  assert.equal(name.hasAttribute("aria-invalid"), false);
+  assert.equal($("#project-error").textContent, "");
+
+  // A new project can't take the name of one there is.
+  sandbox.state.projects = [{ name: "shop", tracker: "acme/web", repos: [] }];
+  name.value = "shop";
+  repos.value = "acme/web";
+  assert.deepEqual(await save(), []);
+  assert.match(problem("name"), /there is already a project shop: use Change… on it instead/);
+  sandbox.state.projects = [];
+  answer = async () => ({});
+}
+
+/** Change… shows each repository as the project names it, and its tracker only if it has one:
+ * the first repository used for want of one stays unnamed. */
+async function changes() {
+  const listed = (repo) => ({ repo, slug: repo === AZURE ? "acme/Shop App/api" : repo, host: null, folders: [] });
+  const project = (list, more) => ({ name: "shop", repos: list.map(listed), ...more });
+  const hosted = project(["acme/api", "acme/web"], { tracker: "acme/web", names_tracker: false });
+  hosted.repos[1].host = "acme.ghe.com";
+  const cases = [
+    [project([AZURE, "acme/web"], { tracker: "ado:acme/Shop App", names_tracker: false }), ""],
+    [project(["acme/web", AZURE], { tracker: "ado:acme/Shop App", names_tracker: false }), "ado:acme/Shop App"],
+    // On the host its folders report: a tracker without one is on the profile's.
+    [hosted, "acme.ghe.com/acme/web"],
+    [project(["acme/web"], { tracker: "acme/web", names_tracker: false }), ""],
+    [project(["acme/web"], { tracker: "acme/web", names_tracker: true }), "acme/web"],
+    // Named by none, but the first repository given isn't the first that lands.
+    [project(["acme/api", "acme/web"], { tracker: "acme/web", names_tracker: false }), "acme/web"],
+    [project(["acme/web"], { tracker: "ado:acme/Shop App", names_tracker: true }), "ado:acme/Shop App"],
+  ];
+  for (const [changed, shown] of cases) {
+    sandbox.openProjectDialog(changed, opener);
+    assert.equal(tracker.value, shown);
+    const names = changed.repos.map((r) => r.repo);
+    assert.equal(repos.value, names.join("\n"));
+    assert.deepEqual(await save(), [{ name: "shop", repos: names, ...(shown ? { tracker: shown } : {}) }]);
+  }
+}
+
+/** Lead on a project: the folder linked to its repository, on the host it names. */
+function lead() {
+  const select = (id, values) => {
+    const node = new Element("select");
+    node.id = id;
+    node.append(...values.map((value) => sandbox.el("option", { value }, value)));
+    body.append(node);
+    return node;
+  };
+  vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
+  const D = vm.runInContext("({ developState, developFolders, developPickProject, developUnwant })", sandbox);
+  D.developState.lead = D.developFolders([
+    { name: "notes", slug: "acme/notes", host: "github.com" },
+    { name: "public", slug: "acme/web", host: "github.com" },
+    { name: "work", slug: "Acme/Web", host: "acme.ghe.com" },
+    { name: "boards", slug: "acme/Shop App/api", host: "acme.visualstudio.com" },
+  ], null);
+  const folder = select("develop-folder", ["notes", "public", "work", "boards"]);
+  const chosen = select("develop-project", ["solo"]);
+  chosen.value = "solo";
+  const picked = (repo) => {
+    sandbox.state.projects = [{ name: "solo", repos: [repo] }];
+    folder.value = "notes";
+    D.developPickProject();
+    return folder.value;
+  };
+  assert.equal(picked({ repo: "acme.ghe.com/acme/web", slug: "acme/web", host: "acme.ghe.com" }), "work");
+  assert.equal(picked({ repo: "acme/web", slug: "acme/web", host: null }), "public");
+  assert.equal(picked({ repo: AZURE, slug: "acme/Shop App/api", host: "dev.azure.com" }), "boards");
+  assert.equal(picked({ repo: "other.ghe.com/acme/web", slug: "acme/web", host: "other.ghe.com" }), "notes");
+}
+
+(async () => {
+  await forms();
+  await errors();
+  await changes();
+  lead();
+  console.log("ok: the project form's repositories, trackers and errors, and Lead's folder");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -218,8 +218,8 @@ const SETTINGS = [
   },
   {
     id: "projects", section: "github", name: "Projects",
-    what: "Apps of several repositories planned together: a lead reads them all, each step goes to its repository, one repository tracks their plans, and their pull requests merge in the order the changes land.",
-    words: "project repositories repos app services frontend api web infra order landing merge develop documents 1158",
+    what: "Apps of one or more repositories, on any host, planned together: a lead reads them all, each step goes to its repository, one tracker has their plans, and their pull requests merge in the order the changes land.",
+    words: "project repositories repos app services frontend api web infra order landing merge develop documents host enterprise azure repos boards ado tracker 1158 4183",
     value: ({ projects }) => projects && settingsCount(projects.length, "project", "None yet"),
   },
   {

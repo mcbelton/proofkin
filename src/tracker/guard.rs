@@ -450,17 +450,17 @@ fn written(plan: &Plan, place: &Place) -> Vec<Place> {
     places
 }
 
-/// Where `plan`'s run, which works in `work` (none: in no one repository), is tracked when it
-/// starts (see [`Slot::for_run`] and [`boards::for_run`]); none when nothing tracks it.
+/// Where `plan`'s run, which works in `repos`, is tracked when it starts (see [`Slot::for_run`]
+/// and [`boards::for_run`]); none when nothing tracks it.
 pub(super) fn run_place(
     profile: &Profile,
     plan: &Plan,
-    work: Option<&RepoRef>,
+    repos: &WorkRepos,
 ) -> Result<Option<Place>> {
-    if let Some(link) = boards::for_run(profile, plan, work)? {
+    if let Some(link) = boards::for_run(profile, plan, repos)? {
         return Ok(Some(Place::Boards(link.project)));
     }
-    Ok(Slot::for_run(profile, plan, work)?.map(|(_, config)| Place::of_config(&config)))
+    Ok(Slot::for_run(profile, plan, repos)?.map(|(_, config)| Place::of_config(&config)))
 }
 
 /// The tracker the plan check holds `plan`'s run to.
@@ -473,19 +473,19 @@ enum Checked {
 }
 
 /// The tracker the plan check holds `plan`'s run to (see [`Checked`]); none when nothing would
-/// track it and no linked tracker is on another host.
-fn checked_place(
-    profile: &Profile,
-    plan: &Plan,
-    work: Option<&RepoRef>,
-) -> Result<Option<Checked>> {
-    if let Some(place) = run_place(profile, plan, work)? {
+/// track it and no linked tracker is on another host. The linked tracker never tracks a project's
+/// run, so one whose project's first repository is mapped to off is held to none.
+fn checked_place(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<Option<Checked>> {
+    if let Some(place) = run_place(profile, plan, repos)? {
         return Ok(Some(Checked::Tracked(place)));
     }
-    let Some(work) = work else {
+    let Some(work) = repos.one() else {
         return Ok(None);
     };
-    if plan.track == Some(Track::Off) || super::mapping::of_repo(profile, work)?.is_some() {
+    if plan.track == Some(Track::Off)
+        || plan.project.is_some()
+        || super::mapping::of_repo(profile, &work)?.is_some()
+    {
         return Ok(None);
     }
     for slot in Slot::defaults(plan.kind) {
@@ -539,7 +539,7 @@ pub(super) async fn problems_seen(
     if repos.none() || plan.track == Some(Track::Off) {
         return Vec::new();
     }
-    let place = match checked_place(profile, plan, work) {
+    let place = match checked_place(profile, plan, repos) {
         Ok(Some(Checked::Tracked(place))) => place,
         Ok(Some(Checked::Untracked(place))) => {
             return work
@@ -614,8 +614,8 @@ pub(super) async fn at_filing(
         bail!("this run isn't tracked (track: off), so no issue is filed about it");
     }
     let work = repos.one();
-    let Some((_, config)) = Slot::for_run(profile, plan, work.as_ref())? else {
-        return match (&work, checked_place(profile, plan, work.as_ref())?) {
+    let Some((_, config)) = Slot::for_run(profile, plan, repos)? else {
+        return match (&work, checked_place(profile, plan, repos)?) {
             (Some(work), Some(Checked::Untracked(place))) => Err(untracked(work, &place).into()),
             (_, Some(Checked::Tracked(place))) => {
                 bail!(
@@ -676,7 +676,6 @@ mod tests {
 
     fn working_in(repo: &RepoRef) -> PlanInfo {
         PlanInfo {
-            work: Some(repo.clone()),
             repos: known(repo),
             ..PlanInfo::default()
         }
@@ -818,7 +817,7 @@ mod tests {
         assert_eq!(refused(&err).unwrap().code, "tracker_readers");
 
         // A step's issue named in a public repository is written to as well.
-        let place = run_place(&profile, &plan, Some(&docs)).unwrap().unwrap();
+        let place = run_place(&profile, &plan, &known(&docs)).unwrap().unwrap();
         let private_tracker = Seen::new(&[
             ("github.com/acme/app", Readers::Private),
             ("github.com/acme/site", Readers::Public),
@@ -1076,7 +1075,6 @@ mod tests {
     /// What a run that works in `repos` tells its tracking.
     fn info_of(repos: &WorkRepos) -> PlanInfo {
         PlanInfo {
-            work: repos.one(),
             repos: repos.clone(),
             ..PlanInfo::default()
         }
@@ -1097,6 +1095,7 @@ mod tests {
             WorkRepos {
                 known: Vec::new(),
                 unknown: vec!["app".into()],
+                project_hosts: Vec::new(),
             }
         );
 
@@ -1146,7 +1145,7 @@ mod tests {
         }
 
         // A private tracker tracks it, and track: off clears the check.
-        let place = run_place(&profile, &plan, None).unwrap().unwrap();
+        let place = run_place(&profile, &plan, &repos).unwrap().unwrap();
         seen.set("github.com/acme/app", Readers::Private);
         at_start(&profile, &plan, &place, &repos, &seen)
             .await

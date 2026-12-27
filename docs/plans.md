@@ -3119,33 +3119,61 @@ feature team @alice:app claims=F-1 Add CSV export to the report page
 
 An app is often several repositories: a web app, an API, workers, infrastructure. A
 **project** links them (#1158). It names its repositories, the order their changes usually
-land in (the API before the web app that calls it), and the repository its plans are
-tracked in. A profile keeps its projects in `projects.json`. They aren't the GitHub
+land in (the API before the web app that calls it), and where its plans are tracked. One
+repository is enough: an app of one repository gets the card, **Lead** and **Documents**
+too. A profile keeps its projects in `projects.json`. They aren't the GitHub
 Projects boards a [tracker](lifecycle.md#tracked-work) adds its issues to.
 
 ```powershell
 proofkin project create shop --repo acme/web --repo acme/api --repo acme/infra --order acme/infra,acme/api --profile boss
+proofkin project create ledger --repo corp.ghe.com/acme/web --repo corp.ghe.com/acme/api --profile boss
+proofkin project create books --repo https://dev.azure.com/fabrikam/books/_git/web --repo https://dev.azure.com/fabrikam/books/_git/api --tracker ado:fabrikam/books --profile boss
 proofkin project list --profile boss
 proofkin project remove shop --profile boss
 ```
 
-- `--repo` names a repository (`owner/repo`): at least two, at most 20. Repeat it, or
-  separate them with commas. Their changes land in the order given, unless `--order` names
-  those that land first: here acme/infra's, then acme/api's, then acme/web's.
-- `--tracker owner/repo` is where its plans' runs are tracked; by default, the first `--repo`.
+- `--repo` names a repository: at least one, at most 20, none twice. Repeat it, or separate
+  them with commas. Their changes land in the order given, unless `--order` names those that
+  land first, each as `--repo` names it: here acme/infra's, then acme/api's, then acme/web's.
+- A repository may name its host (#4183), as `proofkin tracker link --repo` takes it:
+  - `host/owner/repo`, such as `acme.ghe.com/acme/web`: only folders linked to it on that host
+    are the project's. The same `owner/repo` on two hosts is two repositories.
+  - an Azure Repos URL, such as `https://dev.azure.com/acme/shop/_git/api`.
+  - `owner/repo` names no host: it matches the folders linked to a repository of that name on
+    any host.
+- `--tracker` is where its plans' runs are tracked, in the forms a plan's `tracker:` takes:
+  `owner/repo` (on the profile's GitHub host), `host/owner/repo`, or
+  `ado:<organization>/<project>` for Azure Boards. An Azure Repos URL is refused, as a
+  repository there has no issues. A tracker on another host than the profile's acts with the
+  account mapped to it there. Without `--tracker`, the project saves none, and its runs are
+  tracked as the first `--repo` is: in the tracker that repository
+  [maps to](lifecycle.md#tracked-work), else in its own issues (its project's Azure Boards on
+  Azure Repos), on its own host and with its account. A first `--repo` that names no host is on
+  the one its linked folders report, else on the profile's.
+- **Not followed yet:** the **Documents** view reads only repositories on the profile's GitHub
+  host, named with it or as `owner/repo`, and names the others as not read. A plan's
+  `wait: #N` lines are read on the profile's GitHub host, even when its project is tracked on
+  another.
 - `create` with a project's name again replaces it. A removed project's plans no longer
   check out.
 - **In the web UI:** Settings › GitHub and the tracker › **Projects** lists each project's
-  repositories in the order they land, with the folders of connected peers linked to each
-  (`@bob:api`), or a warning that none is, so no step can work there yet. **New project**
-  (also a step of **Get started**) and **Change…** open a form: its name, its repositories
-  one per line in the order they land, and its tracker. Each project also has **Lead**,
+  repositories in the order they land, with each one's host and the folders of connected
+  peers linked to it (`@bob:api`), or a warning that none is, so no step can work there yet. A
+  repository that names no host shows the one its linked folders report, and none while no
+  folder reports it. **New project** (also a step of **Get started**) and **Change…** open a
+  form: its name, its repositories one per line in the order they land (one is enough), and
+  its tracker, each in the forms above. What the form or the agent refuses shows by its
+  field. Each project also has **Lead**,
   which opens a new [lead session](lead-sessions.md#the-lead-tab) on it, and **Documents**, which shows
   [its repositories' documents](specs-and-design.md#the-documents-view).
 - **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
-  or replaces one, and `DELETE /api/projects/{name}` removes it. `GET /api/state` lists them
-  as `projects`, each with its `name`, `tracker` and `repos` (`{repo, folders}`, in the order
-  they land).
+  or replaces one, and `DELETE /api/projects/{name}` removes it. A `400` answer's `field` says
+  which of `name`, `repos` and `tracker` its `error` is about. `GET /api/state` lists them as
+  `projects`, each with its `name`, its `tracker` (when it names none, the first repository, or
+  its project's `ado:` Azure Boards on Azure Repos, and `names_tracker` is false) and its
+  `repos` in the order they land:
+  `{repo, slug, host, folders}`, where `slug` is `repo` without its host. `host` is null while
+  it isn't known; when the linked folders report several, `hosts` lists them.
 
 **A plan in a project** says so with `project: shop`:
 
@@ -3160,7 +3188,9 @@ ship-web after web pr @bob:web
 ```
 
 - Its run is tracked in the project's tracker, unless `tracker:`, `track: owner/repo#N` or
-  `track: ado:organization/project#N` names another. Its `wait: #N` lines name issues there.
+  `track: ado:organization/project#N` names another. Without a project tracker, it is
+  tracked where its first repository's runs are, on that repository's host and with its
+  account. Its `wait: #N` lines name issues there.
 - With [automatic merges](#what-the-boss-does-by-itself) on, its pull requests merge in the
   project's order. A ready pull request in a repository that lands later waits, out of its
   [merge queue](#the-merge-queue), until the plan's pull requests in the repositories that
@@ -3177,6 +3207,11 @@ ship-web after web pr @bob:web
 - The plan check warns about a step whose folder is linked to a repository outside the
   project, a pull request step whose repository isn't known (its peer isn't connected), and
   a plan that orders its pull requests against the project's order.
+- The plan check asks for the host of a repository the project names as `owner/repo` when
+  linked folders are in it on two hosts, naming both and the forms to write, such as
+  `acme.ghe.com/acme/api` or `github.com/acme/api`. It is an error where the run's tracker
+  depends on it (the first `--repo` of a project with no tracker), else a warning, also with
+  `track: off` unless the plan has `wait:` lines.
 - Its card in Tasks groups its pull requests by repository, in the order they merge: each
   with its step, how it stands, its pull request and, while it waits, its turn.
 

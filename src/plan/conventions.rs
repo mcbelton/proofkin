@@ -956,7 +956,7 @@ impl Linked {
             Some(repo) => self
                 .repos
                 .iter()
-                .find(|r| r.repo.eq_ignore_ascii_case(&repo)),
+                .find(|r| r.repo.eq_ignore_ascii_case(&repo.slug)),
             None => self.repos.iter().find(|r| r.folder == folder),
         }
     }

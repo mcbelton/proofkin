@@ -189,7 +189,8 @@ function developResumeWords(go) {
 /** The folders a lead may read: those this agent shares that are linked to a repository
  * (GitHub › linked repositories), the tracker's repository first choice, else the first. */
 function developFolders(repos, trackerRepo) {
-  const folders = (repos ?? []).filter((r) => r?.name && r.slug).map((r) => ({ name: r.name, slug: r.slug }));
+  const folders = (repos ?? []).filter((r) => r?.name && r.slug)
+    .map((r) => ({ name: r.name, slug: r.slug, ...(r.host ? { host: r.host } : {}) }));
   const wanted = trackerRepo?.toLowerCase();
   const preferred = folders.find((f) => wanted && f.slug.toLowerCase() === wanted) ?? folders[0];
   return { folders, preferred: preferred?.name ?? "" };
@@ -1276,17 +1277,26 @@ function developRenderProjects() {
   $("#develop-project-hint").hidden = !projects.length;
 }
 
+/** Whether folder `f` ({ slug, host }) is linked to `r`, one of a project's repositories: by its
+ * slug, on the host it names, if it names one. Azure Repos has several hosts, and only its slugs
+ * have three parts, so there the slug says it all. */
+function developLinkedTo(r, f) {
+  const slug = (r.slug ?? r.repo).toLowerCase();
+  if (f.slug.toLowerCase() !== slug) return false;
+  const anyHost = r.repo.toLowerCase() === slug || slug.split("/").length > 2;
+  return anyHost || !f.host || f.host.toLowerCase() === r.host?.toLowerCase();
+}
+
 /** A project chosen for the new session: the lead reads a folder linked to one of its
  * repositories, the first in the order their changes land, unless it reads one already. */
 function developPickProject() {
   const project = (state.projects ?? []).find((p) => p.name === $("#develop-project").value);
   const folders = developState.lead?.folders ?? [];
   if (!project || !folders.length) return;
-  const repos = project.repos.map((r) => r.repo.toLowerCase());
-  const linked = (f) => repos.includes(f.slug.toLowerCase());
+  const linked = (f) => project.repos.some((r) => developLinkedTo(r, f));
   const folder = $("#develop-folder");
   if (folders.some((f) => f.name === folder.value && linked(f))) return;
-  const first = repos.map((repo) => folders.find((f) => f.slug.toLowerCase() === repo)).find(Boolean);
+  const first = project.repos.map((r) => folders.find((f) => developLinkedTo(r, f))).find(Boolean);
   if (first) {
     folder.value = first.name;
     developUnwant("folder");

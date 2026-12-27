@@ -76,9 +76,8 @@ impl ReadyPlan {
         if plan.tracking_repo().is_some() || !bare(&plan).any(|n| n == number) {
             return None;
         }
-        let work =
-            crate::tracker::work_repositories(profile, &plan, &live.peers, &live.squads).one();
-        let repo = crate::tracker::run_repository(profile, &plan, work.as_ref()).ok()??;
+        let repos = crate::tracker::work_repositories(profile, &plan, &live.peers, &live.squads);
+        let repo = crate::tracker::run_repository(profile, &plan, &repos).ok()??;
         (!repo.eq_ignore_ascii_case(&config.repo)).then(|| {
             format!(
                 "#{number} in the plan means {repo}#{number}; write {}#{number}",

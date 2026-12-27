@@ -300,7 +300,7 @@ impl Kept {
 /// Starts tracking `plan`'s run `run_id` (by agent `agent`) with `profile`'s tracker
 /// and its account: sets up its issues before its steps start, and posts its plan
 /// record (`info`). The tracker is the one the plan names, else its project's, else the one
-/// the repository it works in (`info.work`) maps to, else the linked tracker for a repository
+/// the repository it works in (`info.repos`) maps to, else the linked tracker for a repository
 /// on its host (see [`Slot::for_run`]). A run tracked in Azure Boards gets its work item and
 /// Tasks there instead (see [`boards`]). None if the plan says `track: off` or nothing tracks it.
 /// The privacy guard reads who can read the tracker and the repositories the run works in
@@ -326,17 +326,16 @@ pub(super) async fn start_seen(
     info: &PlanInfo,
     seen: &dyn guard::Visibility,
 ) -> Result<Option<Tracking>> {
-    check_plan(profile, plan)?;
-    let work = info.work.as_ref();
-    if let Some(place) = guard::run_place(profile, plan, work)? {
+    check_plan(profile, plan, &info.repos)?;
+    if let Some(place) = guard::run_place(profile, plan, &info.repos)? {
         guard::at_start(profile, plan, &place, &info.repos, seen).await?;
     }
-    if let Some(link) = boards::for_run(profile, plan, work)? {
+    if let Some(link) = boards::for_run(profile, plan, &info.repos)? {
         return boards::start(profile, &link, plan, run_id, agent, info)
             .await
             .map(Some);
     }
-    let Some((store, config)) = Slot::for_run(profile, plan, work)? else {
+    let Some((store, config)) = Slot::for_run(profile, plan, &info.repos)? else {
         return Ok(None);
     };
     start_planned(

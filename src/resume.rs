@@ -2366,7 +2366,6 @@ impl ReadyResume {
                         reused: resumed.reused.clone(),
                     }),
                     ended: resumed.finished.clone(),
-                    work: repos.one(),
                     repos,
                     ..crate::tracker::PlanInfo::default()
                 };

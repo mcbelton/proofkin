@@ -355,19 +355,20 @@ pub async fn boards_status(
 /// of a link to that project if the profile has one (else the main tracker's plan details), or
 /// else the link of the slot that would track it, as a GitHub tracker link would (see
 /// [`Slot::defaults`]). None for `track: off`, and for a run tracked on GitHub: one whose plan
-/// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`) or a project of
-/// several repositories (`project:`), or that a GitHub tracker link tracks.
+/// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`), or that a GitHub
+/// tracker link tracks.
 pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLink>> {
-    for_run(profile, plan, None)
+    for_run(profile, plan, &WorkRepos::default())
 }
 
-/// [`for_plan`] for a run that works in repository `work` (none: in no one repository): when the
-/// plan names no tracker, the Azure Boards `work` maps to (see [`super::mapping`]), else the
-/// linked slot's, for a run that works in no repository or in one on Azure Repos.
+/// [`for_plan`] for a run that works in `repos`: when the plan names no tracker, the Azure Boards
+/// its project (see [`super::mapping::of_project`]) or the one repository it works in (see
+/// [`super::mapping`]) is tracked in, else the linked slot's, for a run that works in no one
+/// repository or in one on Azure Repos.
 pub(super) fn for_run(
     profile: &Profile,
     plan: &Plan,
-    work: Option<&RepoRef>,
+    repos: &WorkRepos,
 ) -> Result<Option<BoardsLink>> {
     if plan.track == Some(Track::Off) {
         return Ok(None);
@@ -375,18 +376,21 @@ pub(super) fn for_run(
     if let Some(named) = plan.boards_tracker() {
         return named_link(profile, BoardsProject::parse(named)?, plan.kind).map(Some);
     }
-    if plan.tracking_repo().is_some() || plan.project.is_some() {
+    if plan.tracking_repo().is_some() {
         return Ok(None);
     }
-    if let Some(work) = work {
-        match super::mapping::of_repo(profile, work)? {
-            Some(super::mapping::Mapped::Boards(project)) => {
-                return named_link(profile, project, plan.kind).map(Some);
-            }
-            Some(_) => return Ok(None),
-            None if work.host_kind() != RepoHost::AzureRepos => return Ok(None),
-            None => {}
+    match super::mapping::of_run(profile, plan, repos)? {
+        Some(super::mapping::Mapped::Boards(project)) => {
+            return named_link(profile, project, plan.kind).map(Some);
         }
+        Some(_) => return Ok(None),
+        None => {}
+    }
+    if repos
+        .one()
+        .is_some_and(|work| work.host_kind() != RepoHost::AzureRepos)
+    {
+        return Ok(None);
     }
     for slot in Slot::defaults(plan.kind) {
         if let Some(link) = boards_link(profile, *slot)? {

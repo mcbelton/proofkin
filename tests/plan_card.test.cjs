@@ -184,6 +184,13 @@ const cases = {
     assert.deepEqual(card.pulls(moved).children[1].children.map((li) => li.children[0].textContent), ["acme/api", "acme/old"]);
     assert.equal(card.pulls(steps.map(({ shape: _, ...s }) => s)), null);
     assert.equal(card.pulls([steps[0], steps[2]]), null);
+
+    // The project's repositories may name their hosts (#4183); a step's is its owner/repo.
+    context.state.projects[0].repos = ["infra", "api", "web"].map((name) => ({
+      repo: `acme.ghe.com/acme/${name}`, slug: `acme/${name}`, host: "acme.ghe.com", folders: [],
+    }));
+    assert.deepEqual(card.pulls(steps).children[1].children.map((li) => li.children[0].textContent),
+      ["acme/infra", "acme/api", "acme/web"]);
     return "a project plan's card groups its pull requests by repository in the order they merge";
   },
 };

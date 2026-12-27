@@ -2325,7 +2325,7 @@ function planPullGroups(steps) {
   const pulls = steps.filter((s) => s.pull_request && s.shape?.project && s.shape?.repo);
   if (!pulls.length) return null;
   const name = pulls[0].shape.project;
-  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => r.repo.toLowerCase()) ?? [];
+  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => (r.slug ?? r.repo).toLowerCase()) ?? [];
   const rank = (repo) => {
     const i = order.indexOf(repo.toLowerCase());
     return i < 0 ? order.length : i;

@@ -1129,8 +1129,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 };
                 let parsed = text.and_then(|text| {
                     let plan = Plan::parse(&text)?;
-                    proofkin::tracker::check_plan(&profile, &plan)?;
                     let peers = agent.peers();
+                    let repos =
+                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
+                    proofkin::tracker::check_plan(&profile, &plan, &repos)?;
                     let mut problems = proofkin::plan::preflight(
                         &plan,
                         &peers,
@@ -1191,8 +1193,6 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                     let ready = plan.prepare(&kb, &skills)?;
                     let work = proofkin::plan::work_context(&profile, &plan)?;
-                    let repos =
-                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
                     Ok((text, plan, ready, work, track_plan, repos))
                 });
                 match parsed {
@@ -1224,15 +1224,13 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 let _work = doing_work;
                                 let _awake = agent.plan_in_progress();
                                 let started = proofkin::runs::unix_now();
-                                let works_in = repos.one();
                                 // Terminal plans that don't use repository addressing keep
                                 // running untracked, as before.
                                 let tracking = if track_plan {
                                     let info = proofkin::tracker::PlanInfo {
                                         text: Some(text.clone()),
                                         started: Some(started),
-                                        work: works_in.clone(),
-                                        repos,
+                                        repos: repos.clone(),
                                         ..proofkin::tracker::PlanInfo::default()
                                     };
                                     match proofkin::tracker::start(
@@ -1261,7 +1259,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 };
                                 let ctx = proofkin::plan::RunContext {
                                     run_id: Some(run_id.clone()),
-                                    work: works_in,
+                                    repos,
                                     issues: tracking
                                         .as_ref()
                                         .map(|t| t.refs.clone())

@@ -91,7 +91,7 @@ pub(super) struct Merges {
     project: Option<Option<crate::project::Project>>,
     /// The repository each step works in, as far as the plan has seen: a step whose peer
     /// disconnects keeps its place in the project's order.
-    repos: BTreeMap<String, String>,
+    repos: BTreeMap<String, crate::project::StepRepo>,
     /// Steps that ended while a batch merged their pull requests, before the batch said so:
     /// the plan records each merge once the batch says what it did, and the run goes on until
     /// then (#1878).
@@ -2440,7 +2440,7 @@ impl ThroughHold {
     fn of(profile: &Profile, ctx: &RunContext, plan: &Plan, step: &str) -> Self {
         Self {
             released: ctx.pauses.merged_anyway(step),
-            tracked: crate::fix_main::hold::tracked(profile, plan, ctx.work.as_ref()),
+            tracked: crate::fix_main::hold::tracked(profile, plan, &ctx.repos),
             run: ctx.run_id.clone(),
         }
     }
@@ -2688,14 +2688,15 @@ fn landing_repos(
     profile: &Profile,
     plan: &Plan,
     pulls: &HashMap<String, Pull>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, crate::project::StepRepo> {
     let squads = super::SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let mut repos = crate::project::plan_repos(plan, &agent.peers(), &squads);
     for (id, pull) in pulls {
         if let SentWork::Task { task, .. } = &pull.sent.work
-            && let Ok((_, slug)) = repository(agent, &pull.sent, task)
+            && let Ok((host, slug)) = repository(agent, &pull.sent, task)
         {
-            repos.insert(id.clone(), slug);
+            let host = Some(host);
+            repos.insert(id.clone(), crate::project::StepRepo { host, slug });
         }
     }
     repos

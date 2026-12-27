@@ -554,14 +554,44 @@ async function removeSquad(name) {
 }
 
 // ---------- projects ----------
-// Projects of several repositories (#1158): the project the dialog changes (null: a new
-// one), and the button that opened it.
+// Projects of one or more repositories (#1158, #4183): the project the dialog changes (null: a
+// new one), the button that opened it, and what the agent refused of the form last: { field (its
+// id), value, text }.
 let projectEditing = null;
 let projectOpener = null;
+let projectRefused = null;
 
-/** The Projects card: each project's repositories in the order their changes land, with the
- * folders linked to each, its tracker, and what to do with it. Drawn while it shows, else once
- * it shows again (#2332). */
+/** A project's repository in the Projects card: its owner/repo (organization/project/repository
+ * on Azure Repos), the host it is on when known, and the folders linked to it. */
+function projectRepoRow(r) {
+  return el("li", {},
+    el("span", { class: "mono", text: r.slug ?? r.repo }),
+    r.host ? el("span", { class: "muted small", text: ` on ${r.host}` }) : null,
+    r.folders.length
+      ? el("span", { class: "muted small", text: ` · ${r.folders.join(", ")}` })
+      : el("span", { class: "warn-text small", text: " · no folder linked to it: share one that is, so steps can work in it" }),
+    r.hosts?.length
+      ? el("span", { class: "warn-text small", text: ` · on several hosts, ${r.hosts.join(" and ")}: name one in Change…, as host/${r.slug}` })
+      : null);
+}
+
+/** What the tracker field shows for project `p`: the tracker it names, or nothing when its first
+ * repository is used for want of one. Another repository used so (the first it was given, though
+ * it lands later) is shown, on its host, as saving the form would make the first one it. */
+function projectTrackerField(p) {
+  if (p.names_tracker) return p.tracker;
+  // On Azure Repos (organization/project/repository), its project's Azure Boards.
+  const used = p.repos.find((r) => {
+    const parts = (r.slug ?? r.repo).split("/");
+    return p.tracker === (parts.length > 2 ? `ado:${parts[0]}/${parts[1]}` : r.repo);
+  });
+  if (used === p.repos[0]) return "";
+  return used?.host && used.repo === used.slug ? `${used.host}/${used.slug}` : p.tracker;
+}
+
+/** The Projects card: each project's repositories in the order their changes land, with their
+ * hosts and the folders linked to each, its tracker, and what to do with it. Drawn while it
+ * shows, else once it shows again (#2332). */
 function renderProjects() {
   if (deferUntilSettings(renderProjects)) return;
   const list = $("#project-list");
@@ -570,12 +600,11 @@ function renderProjects() {
   list.replaceChildren(...projects.map((p) => el("li", { class: "project" },
     el("div", { class: "who" },
       el("span", { class: "name", text: p.name }),
-      el("span", { class: "sub", text: `Tracked in ${p.tracker} · its pull requests merge in this order:` }),
-      el("ol", { class: "project-repos" }, ...p.repos.map((r) => el("li", {},
-        el("span", { class: "mono", text: r.repo }),
-        r.folders.length
-          ? el("span", { class: "muted small", text: ` · ${r.folders.join(", ")}` })
-          : el("span", { class: "warn-text small", text: " · no folder linked to it: share one that is, so steps can work in it" }))))),
+      el("span", {
+        class: "sub",
+        text: `Tracked in ${p.tracker}${p.repos.length > 1 ? " · its pull requests merge in this order:" : ""}`,
+      }),
+      el(p.repos.length > 1 ? "ol" : "ul", { class: "project-repos" }, ...p.repos.map(projectRepoRow))),
     el("div", { class: "row-actions" },
       el("button", {
         type: "button", class: "btn small", "aria-label": `Lead on project ${p.name}`,
@@ -595,7 +624,7 @@ function renderProjects() {
         onclick: () => removeProject(p.name),
       }, icon(ICONS.trash))))));
   if (!projects.length) {
-    list.append(el("li", { class: "empty" }, "An app of several repositories? Link them in a project: a lead plans them together, and the pull requests merge in order."));
+    list.append(el("li", { class: "empty" }, "Link an app's repositories, one or more, in a project: a lead plans them together, and their pull requests merge in order."));
   }
 }
 
@@ -603,35 +632,54 @@ function openProjectDialog(project = null, opener = $("#add-project-btn")) {
   prepareDialog("#project-dialog");
   projectEditing = project;
   projectOpener = opener;
+  projectRefused = null;
   $("#project-form").reset();
+  drawFormProblems($("#project-form"), []);
   $("#project-error").textContent = "";
   $("#project-h").textContent = project ? `Change project ${project.name}` : "New project";
   const name = $("#project-name");
   name.value = project?.name ?? "";
   name.readOnly = !!project;
   $("#project-repos").value = (project?.repos ?? []).map((r) => r.repo).join("\n");
-  $("#project-tracker").value = project?.tracker ?? "";
+  $("#project-tracker").value = project ? projectTrackerField(project) : "";
   $("#project-dialog").showModal();
   (project ? $("#project-repos") : name).focus();
 }
 
+/** The repositories the project form names, in order. */
+function projectFormRepos() {
+  return $("#project-repos").value.split(/[\s,]+/).filter(Boolean);
+}
+
+/** What keeps the project form from being saved (see formReady): what is missing, and what the
+ * agent refused while that field still says it. */
+function projectProblems() {
+  const name = $("#project-name").value.trim();
+  const problems = [];
+  if (!name) {
+    problems.push({ field: "project-name", text: "enter a name" });
+  } else if (!projectEditing && (state.projects ?? []).some((p) => p.name === name)) {
+    problems.push({ field: "project-name", text: `there is already a project ${name}: use Change… on it instead` });
+  }
+  if (!projectFormRepos().length) {
+    problems.push({ field: "project-repos", text: "enter at least one repository" });
+  }
+  if (projectRefused && $(`#${projectRefused.field}`).value === projectRefused.value) problems.push(projectRefused);
+  return problems;
+}
+
 async function submitProject(e) {
   e.preventDefault();
+  const form = $("#project-form");
   const error = $("#project-error");
   const submit = $("#project-submit");
-  const name = $("#project-name").value.trim();
-  const repos = $("#project-repos").value.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean);
-  const tracker = $("#project-tracker").value.trim();
-  error.textContent = "";
-  if (!name || repos.length < 2) {
-    error.textContent = "Enter a name and at least two repositories, one owner/repo per line.";
-    return;
-  }
-  if (!projectEditing && (state.projects ?? []).some((p) => p.name === name)) {
-    error.textContent = `There is already a project ${name}: use Change… on it instead.`;
-    return;
-  }
   if (buttonBusy(submit)) return;
+  error.textContent = "";
+  projectRefused = null;
+  if (!formReady(form, projectProblems)) return;
+  const name = $("#project-name").value.trim();
+  const repos = projectFormRepos();
+  const tracker = $("#project-tracker").value.trim();
   try {
     await busyButton(submit, "Saving…", () => api("/api/projects", {
       method: "POST", body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : {}) }),
@@ -639,7 +687,13 @@ async function submitProject(e) {
     $("#project-dialog").close();
     toast(`Project ${name} saved`);
   } catch (err) {
-    error.textContent = err.message;
+    const field = { name: "project-name", repos: "project-repos", tracker: "project-tracker" }[err.body?.field];
+    if (!field) {
+      error.textContent = err.message;
+      return;
+    }
+    projectRefused = { field, value: $(`#${field}`).value, text: err.message };
+    formReady(form, projectProblems);
   }
 }
 

@@ -348,10 +348,13 @@ pub(super) fn start_resumed(
     let mut images = plan_images::carry(s, earlier_plan, plan_id, &ids, |step| {
         !resumed.finished.contains_key(step)
     });
+    let profile = s.profile_now();
+    let squads = s.squads.lock().unwrap().clone();
+    let works = crate::tracker::work_repositories(&profile, &resumed.plan, &peers, &squads);
     // It waits for nothing: the run it resumes did.
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
-        p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
+        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &resumed.plan, &works),
         ..PlanRunView::starting(s.clock.ms(), &[])
     };
     let mut views = Vec::with_capacity(resumed.plan.steps.len());
@@ -475,12 +478,16 @@ pub(super) fn spawn_plan(
         progress.started.saturating_mul(1000),
         progress.order.clone(),
     );
-    let repo = {
+    let (repo, repos) = {
         let squads = shared.squads.lock().unwrap().clone();
-        crate::plan::work_repo(&plan, &shared.agent.peers(), &squads)
-            .map(|(_, slug)| slug.to_ascii_lowercase())
+        let peers = shared.agent.peers();
+        let repo = crate::plan::work_repo(&plan, &peers, &squads)
+            .map(|(_, slug)| slug.to_ascii_lowercase());
+        let profile = shared.profile_now();
+        let repos = crate::tracker::work_repositories(&profile, &plan, &peers, &squads);
+        (repo, repos)
     };
-    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
+    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan, &repos)
         .ok()
         .flatten();
     // Start now and Start without waiting pass the start check even if another pause keeps
@@ -1161,7 +1168,6 @@ async fn run_plan_here(
         }),
         ended: progress.finished.clone(),
         paused: pauses.now().pauses_only(),
-        work: repos.one(),
         repos,
         runs: Some(runs_dir.clone()),
     };
@@ -1374,7 +1380,7 @@ async fn run_plan_here(
     }
     // What it waits for holds it until met (#1094); the plans and open pull requests that
     // touch its files show on its card as it starts.
-    let wait_repo = crate::tracker::plans_repository(&profile, &plan)
+    let wait_repo = crate::tracker::plans_repository(&profile, &plan, &info.repos)
         .ok()
         .flatten();
     // A run that resumes another waits for nothing: that run did.
@@ -1453,7 +1459,7 @@ async fn run_plan_here(
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
         plan: Some(plan_id),
-        work: info.work.clone(),
+        repos: info.repos.clone(),
         chain: Vec::new(),
         record_pull_request_checks: true,
         issues: tracking
