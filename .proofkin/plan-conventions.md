@@ -3,6 +3,7 @@ squad: devboxes
 checks: ci
 verify: fmt, clippy
 wait: overlapping
+fan_in_timeout: 45m
 pr_labels: windows
 shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 ---
@@ -49,8 +50,8 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   one pull request that don't need each other's work (code in one area, the web UI, the docs)
   get a step each with no `after` between them, then a fan-in step on a light model
   (`after a,b,c apply=a,b,c model=claude-haiku-5.5 effort=low timeout=45m`) joins their work in
-  one branch (#2309). It gets at least `timeout=45m`, plus 5 minutes for each
-  branch past three: a fan-in of N branches needs at least 45m + 5m x max(0, N - 3).
+  one branch (#2309). It gets at least `timeout=45m` (`fan_in_timeout:`), plus 5 minutes for each
+  branch past three: a fan-in of N branches needs at least fan_in_timeout + 5m x max(0, N - 3).
   Joins on a busy worker have a p90 of 28.7 minutes, so 15 to 20 minutes fails about one in ten,
   and each timeout runs the whole join again (#3827).
   A fan-in escalates to the code model after a failed check or a timeout.

@@ -4629,18 +4629,14 @@ mod tests {
     /// Issue #3827: a repository's conventions give a fan-in step at least 45 minutes
     /// (`fan_in_timeout:`), plus 5 for each branch past three. The drafter is told so by them
     /// and by its guidance, and a draft that follows the guidance's example keeps that timeout
-    /// on its fan-in, and on no other step. The conventions are this repository's own with that
-    /// line, which their file leaves out until every agent knows the key (#3970).
+    /// on its fan-in, and on no other step. The conventions are this repository's own.
     #[tokio::test]
     async fn a_drafted_fan_in_step_gets_the_conventions_timeout() {
         use crate::plan::conventions::{Conventions, RepoConventions};
 
-        let mut conventions =
+        let conventions =
             Conventions::parse(include_str!("../.proofkin/plan-conventions.md")).unwrap();
-        let least = Conventions::parse("---\nfan_in_timeout: 45m\n---\n")
-            .unwrap()
-            .fan_in_timeout;
-        conventions.fan_in_timeout = least;
+        let least = conventions.fan_in_timeout;
         assert_eq!(least, Some(45 * 60));
         let mut f = checked();
         let share = &mut f.available.peers[0].shares[0];
