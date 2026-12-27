@@ -877,6 +877,8 @@ mod tests {
                     folders: None,
                     housekeeping: None,
                     queue: Vec::new(),
+                    queue_holds: Vec::new(),
+                    check_holds: Vec::new(),
                     quota: None,
                 })
                 .unwrap();

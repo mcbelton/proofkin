@@ -6,8 +6,9 @@
 // test agent has no Work IQ to propose steps or make them, so the page gets this conversation from
 // routes of its own, as GET /api/chat/conversations lists it and GET /api/chat/conversations/{id}
 // answers with it (src/ui/chats.rs, `Action::view` in src/chat_actions.rs), and the Send of one
-// draft as the agent refuses a draft edited since its card showed it (409, in another tab); every
-// other request reaches the test agent. Its words have no hyphen, so none can break at one.
+// draft as the agent refuses a draft edited since its card showed it (409, in another tab), and
+// the switch of a reminder to a meeting and back (#4261); every other request reaches the test
+// agent. Its words have no hyphen, so none can break at one.
 import { expect } from "@playwright/test";
 
 const CONVERSATION = "17450000c0ffee01";
@@ -23,6 +24,7 @@ export const NEXT_STEPS = {
   unavailable: "1745000000000b02",
   flagged: "1745000000000b03",
   uncertain: "1745000000000b04",
+  reminder: "1745000000000b05",
 };
 const CHANGED = "this draft changed since its card showed it: check it, then sign it off again";
 const LAUNCH = "https://teams.microsoft.com/l/message/19:launch@thread.v2/1700000000000";
@@ -48,6 +50,32 @@ function action(id, task, n, kind, kindText, verb, more) {
 /** How an action that ended shows: signed off, never editable or available. */
 function ended(state, n, text, more = {}) {
   return { state, signed_off: { digest: digest(n), at_ms: 0 }, ended: { at_ms: 0, text, ...more }, available: false };
+}
+
+/** What changes in the reminder's card with its kind: the reminder, or the meeting it is made, which
+ * has no attendees yet, in the shape the agent answers an edit with `kind` in. */
+function reminderOr(kind, now) {
+  const meeting = kind === "event_create";
+  const subject = "Verify the install checksums";
+  const words = "Check the hashes in the install guide before the launch.";
+  const facts = ["Version 6 changed two of them.", "The page is public.", "Ana wrote it."];
+  const from = "From: Install guide, version 6";
+  const text = meeting
+    ? `Agenda:\n${[words, ...facts].map((line, at) => `${at + 1}. ${line}`).join("\n")}\n\n${from}`
+    : `${words}\n\nKey facts:\n${facts.join("\n")}\n\n${from}`;
+  return {
+    kind, kind_text: meeting ? "Create an event" : "Create a reminder", digest: digest(meeting ? 21 : 10),
+    switches_to: meeting ? "reminder_create" : "event_create", needs_attendee: meeting,
+    change: { tool: "create_entity", path: "/me/events", body: {
+      subject, start: at(now, 1, 11), end: at(now, 1, 11, 30), body: { contentType: "text", content: text },
+      ...(meeting ? { showAs: "busy", isOnlineMeeting: true } : { showAs: "free", isReminderOn: true, reminderMinutesBeforeStart: 15 }),
+    } },
+    fields: { subject, text, ...(meeting ? { attendees: [] } : {}) },
+    editable: meeting ? ["subject", "text", "attendees"] : ["subject", "text"],
+    copy: `Subject: ${subject}\n\n${text}`,
+    available: !meeting, missing_kind: meeting ? "attendee" : null,
+    missing: meeting ? "This meeting has no attendees yet: add at least one with Edit, then create it" : null,
+  };
 }
 
 /** The conversation as GET /api/chat/conversations/{id} answers with it, as of `now`. */
@@ -135,15 +163,20 @@ function conversation(now) {
         fields: { subject: "Prepare the demo", text: "", attendees: [] }, copy: "Subject: Prepare the demo",
         ...ended("uncertain", 9, "outcome unknown: the create_entity tool answered 504. Check in Microsoft 365 whether it was made before trying again"),
       }),
+      action(ids.reminder, second, 10, "reminder_create", "Create a reminder", "Create", {
+        target: "your calendar", summary: "Remind you to check the hashes before the launch", ...reminderOr("reminder_create", now),
+      }),
     ],
     proposing: [],
   };
 }
 
-/** Serves the conversation to `page`: in the list of conversations at hand, read whole, and the
- * Send of its draft edited elsewhere refused as the agent refuses it, the draft changed. */
+/** Serves the conversation to `page`: in the list of conversations at hand, read whole, the Send of
+ * its draft edited elsewhere refused as the agent refuses it, the draft changed, and its reminder
+ * switched to a meeting and back. */
 async function serveNextSteps(page) {
-  const kept = conversation(Date.now());
+  const now = Date.now();
+  const kept = conversation(now);
   const last = Math.max(...kept.messages.map((m) => m.at_ms));
   await page.route((url) => url.pathname === "/api/chat/conversations", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
@@ -166,6 +199,11 @@ async function serveNextSteps(page) {
       change: { ...kept.actions[at].change, body: { comment: text } },
     };
     return route.fulfill({ status: 409, json: { error: CHANGED, reason: "changed" } });
+  });
+  await page.route((url) => url.pathname === `/api/chat/conversations/${CONVERSATION}/actions/${NEXT_STEPS.reminder}`, (route) => {
+    const at = kept.actions.findIndex((a) => a.id === NEXT_STEPS.reminder);
+    kept.actions[at] = { ...kept.actions[at], edited: true, ...reminderOr(route.request().postDataJSON().kind, now) };
+    return route.fulfill({ json: kept.actions[at] });
   });
 }
 

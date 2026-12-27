@@ -22274,7 +22274,8 @@ fn a_waiting_pull_requests_plan_graph_card_warns_of_the_check_it_left_to_ci() {
 /// A waiting step's card on the plan graph says what it waits for (#1399), for each kind of
 /// wait: the plan's wait: issues and whether each is open, and the plans it waits for (or that
 /// it waits for you); the steps before it that haven't ended; its owner's pause of the step or
-/// the plan; a free slot on its peer, CI, a person, the merge, GitHub, a sign-off's approver
+/// the plan; a free slot on its peer, or what its peer's machine holds it for in the words of
+/// the peer's badge (#4247); CI, a person, the merge, GitHub, a sign-off's approver
 /// (or you) and the steps a sign-off sent back; each with how long it has waited where that is
 /// known, its waiting icon, and the same in its accessible name.
 #[test]
@@ -26111,7 +26112,8 @@ fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
 }
 
 /// Connected peers distinguishes busy and off-slot work, colors waits on GitHub or its
-/// team apart from waits for its owner, and shows your task progress.
+/// team apart from waits for its owner, and shows your task progress. A peer with free slots
+/// says what holds its queue (#4247).
 #[test]
 fn peer_badges_show_work_waiting_outside_task_slots() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -31288,8 +31290,10 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
 /// after, after a reload too, nothing sends it again. The card says how it ended or what it
 /// lacks, with its draft to copy and its item to open. A reply card that read around its message
 /// shows what it used, and its Context… redrafts it with the sources ticked, saying
-/// "Redrafting…", keeping them on a refusal (#2826) (tests/chat_action_cards.test.cjs, run in
-/// node).
+/// "Redrafting…", keeping them on a refusal (#2826). Until its sign-off, a reminder's card makes it
+/// a meeting and a meeting's a reminder; a meeting without attendees asks who to invite and can't
+/// be signed off until it has one, and an address added that no one named is flagged (#4261)
+/// (tests/chat_action_cards.test.cjs, run in node).
 #[test]
 fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
     let cases =

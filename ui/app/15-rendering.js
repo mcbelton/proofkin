@@ -279,7 +279,50 @@ function peerReportsPause(peer) {
   return report == null ? !!peer.load?.paused : report !== "online";
 }
 
-/** How busy the peer says it is, with the latest progress of our own tasks there. */
+/** What holds a queued task back on its peer's machine, in the words the peer's badge, the
+ * squad's line and Tasks share (#4247). `kind` is memory, disk, cpu, budget or check; `used` is
+ * how much of its task budget the machine runs ("5 of 5"), when known. */
+function holdWords(kind, used) {
+  if (kind === "budget") return used ? `machine at ${used}` : "machine at its task budget";
+  return `waiting for ${{ memory: "memory", disk: "disk", cpu: "CPU", check: "a check slot" }[kind]}`;
+}
+
+/** The hold a queued task's progress line reports: { kind, words }, or null for any other wait.
+ * A pull request step's line may name its round first ("CI fix 1 of 3: waiting for memory: …").
+ * A line saying why a step left another peer names that peer's hold, so it doesn't count. */
+function reportedHold(progress) {
+  if (progress?.phase !== "queued" || progress.waiting) return null;
+  const said = (progress.text ?? "").match(/^(?:(?:review round|CI fix|conflict update|update with|merge before) .*?: )?waiting for (?:(memory|disk space|the processors|a check slot)\b|a free slot on this machine\b(?:: (\d+ of \d+) in use)?)/);
+  if (!said) return null;
+  const kind = { memory: "memory", "disk space": "disk", "the processors": "cpu", "a check slot": "check" }[said[1]] ?? "budget";
+  return { kind, words: holdWords(kind, said[2]) };
+}
+
+/** What holds the queue of `peer`, which has free slots of its own: `queue`, the words for the
+ * next queued task first, and `checks`, those for what holds only its machine's checks. Only the
+ * peer knows what holds either: this agent's tasks there (`own`) report it, and its load says it
+ * whoever's work waits (`queue.holds`, `queue.check_holds`; not from an older release). Its
+ * machine's readings can't tell: its tasks may wait only for a folder, it may start work whatever
+ * its floors and ceiling, and its budget and check slots count its own Proofkin home's work, while
+ * the readings of a Windows host and its WSL guests are counted together (#2268). */
+function peerQueueHolds(peer, own) {
+  const places = peer.queue?.tasks ?? [];
+  const place = (t) => places.find(({ origin }) => origin && (t.step
+    ? origin.plan === t.plan && origin.step === t.step : origin.task === t.id))?.place ?? Number.MAX_SAFE_INTEGER;
+  const waiting = own.filter((t) => t.progress?.phase === "queued").sort((a, b) => place(a) - place(b));
+  const reports = [...waiting.map((t) => t.progress),
+    ...(peer.queue?.holds ?? []).map((text) => ({ phase: "queued", text }))];
+  const queue = new Map();
+  for (const hold of reports.map(reportedHold).filter(Boolean)) {
+    if (!queue.has(hold.kind)) queue.set(hold.kind, hold.words);
+  }
+  const checks = (peer.queue?.check_holds ?? []).map((text) => reportedHold({ phase: "queued", text }))
+    .filter((hold) => hold && !queue.has(hold.kind));
+  return { queue: [...queue.values()], checks: checks.map(({ words }) => words) };
+}
+
+/** How busy the peer says it is, with the latest progress of our own tasks there, and what
+ * holds its queue while it has free slots of its own (#4247). */
 function peerState(peer, tasks) {
   const control = availabilityNotice(peer.availability);
   if (control) return { kind: "paused", text: control, squad: control, title: control };
@@ -318,10 +361,17 @@ function peerState(peer, tasks) {
     const text = finishing ? `paused · finishing ${finishing}` : "paused";
     return { kind: "paused", text, squad: text, title: lines.join(String.fromCharCode(10)) };
   }
+  const holds = queued && running < slots ? peerQueueHolds(peer, own) : { queue: [], checks: [] };
+  const [next, ...others] = holds.queue;
+  if (others.length) lines.push(`Also holding its queue: ${others.join("; ")}`);
+  if (holds.checks.length) lines.push(`Holding its machine's checks: ${holds.checks.join("; ")}`);
   const title = lines.join(String.fromCharCode(10));
   if (running || queued) {
     const details = waits.map(([n, where]) => `${n} ${where}`);
-    if (queued) details.unshift(limit != null ? `${queued} of ${limit} queued` : `${queued} queued`);
+    if (queued) {
+      const count = limit != null ? `${queued} of ${limit} queued` : `${queued} queued`;
+      details.unshift(next ? `${count}: ${next}` : count);
+    }
     return { kind: "busy", text: [`${running}/${slots} busy`, ...details].join(" · "),
       squad: [`${running} running`, ...details].join(" · "), title };
   }
