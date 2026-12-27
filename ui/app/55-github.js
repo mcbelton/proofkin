@@ -29,6 +29,7 @@ function renderGithubCard() {
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
   renderReleaseRepos();
+  if (typeof peerReviews !== "undefined" && peerReviews) renderPeerReviewFolders();
   const fresh = loadGithub.fresh;
   loadGithub.fresh = false;
   const previous = loadGithub.branches;

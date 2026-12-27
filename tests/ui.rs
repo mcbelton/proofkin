@@ -3450,6 +3450,69 @@ fn the_cli_forbids_auto_approvals_and_confirms_another_persons_agent() {
     assert_eq!(policy("bob").mode, ApproveMode::Auto);
 }
 
+#[tokio::test]
+async fn choosing_default_clears_the_saved_review_model_without_changing_other_peers() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let (page, _server) = signoff_page(profile.clone(), None).await;
+    let save = |body: Value| page.call("POST", "/api/reviews", Some(body));
+    let body = json!({
+        "repo": "acme/app", "on": true, "requesters": ["bob"], "model": "retired",
+        "engine": "skill:code-review", "approve": "ask",
+    });
+    let saved = save(body).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let mut body = json!({ "repo": "acme/app", "on": true, "requesters": ["carol"] });
+    let added = save(body.clone()).await;
+    assert_eq!(added.json()["offers"][0]["model"], "retired");
+    body["model"] = json!("");
+    let cleared = save(body).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    let offer = &cleared.json()["offers"][0];
+    assert_eq!(offer["model"], Value::Null);
+    assert_eq!(offer["requesters"], json!(["bob", "carol"]));
+    assert_eq!(offer["approve"]["bob"]["mode"], "ask");
+    assert_eq!(profile.shares().unwrap().reviews[0].model, None);
+}
+
+/// Issue #4263: `me.shares` is empty while the agent doesn't serve, so the reviews name the
+/// linked folders and their access themselves.
+#[tokio::test]
+async fn the_reviews_list_linked_folders_with_their_access_without_serving() {
+    use proofkin::github::{Repo, RepoStore};
+    let home = tempfile::tempdir().unwrap();
+    let (linked, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let ((), shares) = profile
+        .update_shares(|shares| {
+            shares.add("app", linked.path(), Access::WorkspaceWrite)?;
+            shares.add("notes", other.path(), Access::Full)?;
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: linked.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let (page, _server) =
+        signoff_page_with_config(profile, None, None, |config| config.shares = shares).await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["me"]["serving"], false);
+    assert_eq!(state["me"]["shares"], json!([]));
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["folders"], json!(["app"]));
+    assert_eq!(info["folder_access"], json!({ "app": "workspace-write" }));
+}
+
 /// Issue #1209: while this profile forbids automatic approvals, `POST /api/reviews` refuses
 /// `auto`, saying by what, and `GET /api/reviews` says so (ask is still allowed); comment-only
 /// goes only with auto; turning auto on for another person's agent needs that person's GitHub
@@ -27008,6 +27071,31 @@ fn the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state() {
 #[test]
 fn the_peers_card_badges_peers_that_review_pull_requests() {
     peer_review_ui_cases("badge");
+}
+
+#[test]
+fn pull_request_reviews_offer_local_models_and_keep_a_saved_model_no_longer_offered() {
+    peer_review_ui_cases("models");
+}
+
+#[test]
+fn review_for_groups_peers_by_connection_and_keeps_choices_and_focus_on_updates() {
+    peer_review_ui_cases("requesters");
+}
+
+#[test]
+fn review_repositories_support_keyboard_selection_and_save_once_per_repository() {
+    peer_review_ui_cases("repositories");
+}
+
+#[test]
+fn partial_review_saves_report_each_outcome_and_retry_only_failed_repositories() {
+    peer_review_ui_cases("retry");
+}
+
+#[test]
+fn existing_reviews_can_only_be_edited_one_repository_at_a_time() {
+    peer_review_ui_cases("edit");
 }
 
 /// The reviewing peer's audit log shows each review it did for a peer (#1127), in words,

@@ -374,7 +374,7 @@ answer("GET /api/plans/settings", () => {
 // The reviews this agent does for peers (#1127): one repository, for one peer.
 const reviewsInfo = {
   offers: [{ repo: "ada/site", folder: false, requesters: ["alice"], engine: "skill:code-review", engine_label: "code-review", model: null }],
-  folders: ["app"], peers: ["alice", "carol"], login: "ada-bot", skills: ["code-review", "security-review"],
+  folders: ["app"], folder_access: { app: "read-only" }, peers: ["alice", "carol"], login: "ada-bot", skills: ["code-review", "security-review"],
   agents: ["security"], serving: true,
   never_approve: [".github/**", "CODEOWNERS", "**/CODEOWNERS"], max_lines: 1000, per_hour: 10,
 };
@@ -429,8 +429,6 @@ const sandbox = {
   // Busy buttons (busyButton) take an idempotency key from the browser's random numbers.
   crypto: require("node:crypto").webcrypto,
   authLost: false,
-  modelsSummary: () => "the defaults",
-  openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
   state: { me, trusted: [{ name: "alice", id: "a1" }], squads: [{ name: "any", built_in: true }], projects: [], peers: [], tasks: [] },
   deferWhileMenuOpen: () => false, ICONS: {},
   // The parts of the page whose scripts these cases don't load: their values as they would know them.
@@ -440,9 +438,12 @@ const sandbox = {
   tools: { loaded: true, plugins: [], mcp: { shares: [] }, skills: [] },
 };
 loadApp(sandbox);
+vm.runInContext(read("models.js"), sandbox, { filename: "models.js" });
 // The page's functions these cases replace: the API, and what draws outside the settings.
 Object.assign(sandbox, {
   api,
+  modelsSummary: () => "the defaults",
+  openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => new Date(ms).toISOString(),
   copy: async () => {},
@@ -821,11 +822,11 @@ async function routesCases() {
   assert.equal($("#ticket").textContent, me.ticket);
   assert.equal($("#plan-keep-awake").value, "always", "a newer live value wins before the first visit");
   assert.match(words($("#workiq")), /ada@contoso.com/);
-  const field = $("#peer-reviews-repo");
+  const field = $("#peer-reviews-other");
   field.value = "my unfinished edit";
   go("#");
   go("#settings");
-  assert.equal($("#peer-reviews-repo"), field);
+  assert.equal($("#peer-reviews-other"), field);
   assert.equal(field.value, "my unfinished edit");
   await loadAll();
 
@@ -1109,6 +1110,9 @@ async function limitsCases() {
 
 // ---------- reviews ----------
 async function reviewsCases() {
+  me.offers = { copilot: [{ id: "claude-opus-5.5" }] };
+  sandbox.github.repos = [{ name: "app", host: "github.com", slug: "ada/app" }];
+  sandbox.state.trusted.push({ name: "carol", id: "c3" });
   S.initSettings(win);
   go("#settings/agent");
   await tick();
@@ -1120,16 +1124,16 @@ async function reviewsCases() {
 
   // What it reviews now, for whom and how, and the account it posts with; never approvals.
   assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
-  assert.deepEqual(field("list").querySelectorAll("li").map(words), ["ada/site for alice · code-review Stop"]);
+  assert.deepEqual(field("list").querySelectorAll("li").map(words), ["ada/site for alice · code-review Edit Stop"]);
   assert.equal(nowValue("pull-request-reviews"), "ada/site for alice");
   // The form: linked folders to pick, the allowlisted peers unchecked (off by default), the
   // code-review skill with a model by default.
-  assert.deepEqual(field("folders").querySelectorAll("option").map((o) => o.getAttribute("value")), ["app"]);
+  assert.deepEqual(field("folders").querySelectorAll('input[type="checkbox"]').map((o) => o.value), ["app"]);
   assert.deepEqual(field("peers").querySelectorAll("input").map((i) => [i.value, i.checked]), [["alice", false], ["carol", false]]);
   assert.equal(field("engine").value, "code-review");
   assert.ok(field("name-field").hidden, "the built-in skill needs no name");
   assert.ok(!field("model-field").hidden);
-  for (const id of ["repo", "engine", "model"]) {
+  for (const id of ["other", "engine", "model"]) {
     const label = field(id).parentNode;
     assert.equal(label.localName, "label", `${id} has its label`);
     assert.equal(label.childNodes.find((n) => n.localName).localName, "span", `${id}'s label is above it`);
@@ -1139,10 +1143,11 @@ async function reviewsCases() {
   assert.deepEqual(actions.map((b) => b.id), ["peer-reviews-cancel", "peer-reviews-save"], "Cancel, then the primary button on the right");
 
   // Missing parts are named inline, nothing is sent, and what was typed stays.
-  field("repo").value = "app";
+  field("folders").querySelector("input").checked = true;
   assert.deepEqual(await writes(() => fire(field("form"), "submit")), []);
   assert.equal(words(field("error")), "Choose at least one peer to review for.");
-  assert.equal(field("repo").value, "app");
+  assert.equal(document.activeElement, peer("alice"));
+  assert.ok(field("folders").querySelector("input").checked);
   peer("carol").checked = true;
   field("engine").value = "agent";
   await fire(field("engine"), "change");
@@ -1155,7 +1160,9 @@ async function reviewsCases() {
   // Opting in sends the folder, the peers and the engine; while it saves, its button is busy
   // (aria-disabled, keeping its focus) and says so.
   field("name").value = "security";
+  assert.equal(field("model").localName, "select");
   field("model").value = "claude-opus-5.5";
+  await fire(field("model"), "change");
   let during;
   answer("POST /api/reviews", (body) => {
     during = { busy: busy(save), text: save.textContent };
@@ -1171,17 +1178,17 @@ async function reviewsCases() {
   assert.equal(save.textContent, "Review pull requests");
   assert.equal(words(field("error")), "");
   assert.deepEqual(field("list").querySelectorAll("li").map(words), [
-    "ada/site for alice · code-review Stop",
-    "app for carol · security agent (claude-opus-5.5) · runs the folder's checks Stop",
+    "ada/site for alice · code-review Edit Stop",
+    "app for carol · security agent (claude-opus-5.5) · runs the folder's checks Edit Stop",
   ]);
-  assert.equal(field("repo").value, "", "the form clears once it is saved");
+  assert.equal(field("folders").querySelector("input").checked, false, "the form clears once it is saved");
   assert.equal(peer("carol").checked, false);
   S.settingsRefresh();
   assert.equal(nowValue("pull-request-reviews"), "ada/site for alice · app for carol");
 
   // Copilot code review needs no model; the agent's refusal shows inline, in its words,
   // keeping what was typed.
-  field("repo").value = "ada/other";
+  field("other").value = "ada/other";
   peer("alice").checked = true;
   field("engine").value = "copilot-review";
   await fire(field("engine"), "change");
@@ -1193,14 +1200,14 @@ async function reviewsCases() {
   assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body),
     [{ repo: "ada/other", on: true, requesters: ["alice"], engine: "copilot-review" }]);
   assert.equal(words(field("error")), "\"ada/other\" isn't a GitHub owner/repo");
-  assert.equal(field("repo").value, "ada/other");
+  assert.equal(field("other").value, "ada/other");
   assert.equal(peer("alice").checked, true);
   await fire(field("cancel"), "click");
-  assert.equal(field("repo").value, "");
+  assert.equal(field("other").value, "");
   assert.equal(words(field("error")), "");
 
   // Stop asks first, then turns it off for the peers it reviewed for.
-  const stop = field("list").querySelectorAll("button")[0];
+  const stop = field("list").querySelector('button[aria-label^="Stop reviewing"]');
   assert.equal(stop.getAttribute("aria-label"), "Stop reviewing ada/site's pull requests");
   answer("POST /api/reviews", (body) => {
     reviewsInfo.offers = reviewsInfo.offers.filter((o) => o.repo !== body.repo);
@@ -1212,14 +1219,14 @@ async function reviewsCases() {
   confirmWith(false);
   assert.deepEqual(await sent, [], "Cancel keeps it");
   sent = writes(async () => {
-    const clicked = fire(field("list").querySelectorAll("button")[0], "click");
+    const clicked = fire(field("list").querySelector('button[aria-label^="Stop reviewing"]'), "click");
     await tick();
     confirmWith(true);
     await clicked;
   });
   assert.deepEqual(await sent, [{ method: "POST", path: "/api/reviews", body: { repo: "ada/site", on: false, requesters: ["alice"] } }]);
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
-    ["app for carol · security agent (claude-opus-5.5) · runs the folder's checks Stop"]);
+    ["app for carol · security agent (claude-opus-5.5) · runs the folder's checks Edit Stop"]);
 
   // Signed out of GitHub: it says peers' reviews can't be posted.
   reviewsInfo.login = null;
@@ -1290,6 +1297,7 @@ async function proposalsCases() {
 
 // ---------- approve ----------
 async function approveCases() {
+  sandbox.state.trusted.push({ name: "carol", id: "c3" });
   S.initSettings(win);
   go("#settings/agent");
   await tick();
@@ -1297,6 +1305,7 @@ async function approveCases() {
   const peer = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
 
   // Off by default: no limits to fill, and the account never approves.
+  await fire(field("list").querySelector('button[aria-label="Edit reviews for ada/site"]'), "click");
   assert.equal(field("approve").value, "off");
   assert.ok(!shown(field("approve-limits")), "the limits show only once it approves");
   const label = field("approve").parentNode;
@@ -1316,7 +1325,6 @@ async function approveCases() {
   assert.equal(words(field("per-hour-hint")), "Empty: 10. Once reached, it declines until an hour has passed.");
 
   // A wrong limit is named inline; nothing is sent and what was typed stays.
-  field("repo").value = "ada/site";
   peer("carol").checked = true;
   field("max-lines").value = "0";
   assert.deepEqual(await writes(() => fire(field("form"), "submit")), []);
@@ -1343,12 +1351,12 @@ async function approveCases() {
   assert.equal(toasts.at(-1).text, "Reviews ada/site's pull requests for carol; approves them automatically");
   // The list says how it approves for whom; the account says it approves where listed.
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
-    ["ada/site for alice, carol · code-review · approves automatically for carol Stop approving Stop"]);
+    ["ada/site for alice, carol · code-review · approves automatically for carol Edit Stop approving Stop"]);
   assert.equal(words(field("account")),
     "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes, and approvals where a repository below says so.");
 
   // Ask mode sends just the mode.
-  field("repo").value = "ada/site";
+  await fire(field("list").querySelector('button[aria-label="Edit reviews for ada/site"]'), "click");
   peer("alice").checked = true;
   field("approve").value = "ask";
   await fire(field("approve"), "change");
@@ -1359,10 +1367,10 @@ async function approveCases() {
   assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body),
     [{ repo: "ada/site", on: true, requesters: ["alice"], engine: "skill:code-review", approve: "ask" }]);
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
-    ["ada/site for alice, carol · code-review · approves automatically for carol; asks you before approving for alice Stop approving Stop"]);
+    ["ada/site for alice, carol · code-review · approves automatically for carol; asks you before approving for alice Edit Stop approving Stop"]);
 
   // Stop approving asks first, then turns approving off (declining what waits) and keeps reviewing.
-  const stop = field("list").querySelectorAll("button")[0];
+  const stop = field("list").querySelector('button[aria-label^="Stop approving"]');
   assert.equal(stop.getAttribute("aria-label"), "Stop approving ada/site's pull requests");
   answer("POST /api/reviews", () => {
     delete reviewsInfo.offers[0].approve;
@@ -1376,7 +1384,7 @@ async function approveCases() {
   });
   assert.deepEqual(await sent, [], "Cancel keeps it");
   sent = writes(async () => {
-    const clicked = fire(field("list").querySelectorAll("button")[0], "click");
+    const clicked = fire(field("list").querySelector('button[aria-label^="Stop approving"]'), "click");
     await tick();
     assert.match(words($("#confirm-dialog")), /Approval requests waiting for you are declined now\./);
     confirmWith(true);
@@ -1384,12 +1392,13 @@ async function approveCases() {
   });
   assert.deepEqual(await sent, [{ method: "POST", path: "/api/reviews",
     body: { repo: "ada/site", on: true, requesters: ["carol", "alice"], approve: "off" } }]);
-  assert.deepEqual(field("list").querySelectorAll("li").map(words), ["ada/site for alice, carol · code-review Stop"]);
+  assert.deepEqual(field("list").querySelectorAll("li").map(words), ["ada/site for alice, carol · code-review Edit Stop"]);
   assert.equal(words(field("account")), "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
 }
 
 // ---------- approve-policy ----------
 async function approvePolicyCases() {
+  sandbox.state.trusted.push({ name: "carol", id: "c3" });
   // The enterprise forbids automatic approvals (#1209); carol is another person's agent.
   reviewsInfo.auto_forbidden_by = "PROOFKIN_APPROVE_AUTO";
   reviewsInfo.people = { carol: "carol-gh" };
@@ -1407,7 +1416,7 @@ async function approvePolicyCases() {
     "Approving automatically is forbidden by PROOFKIN_APPROVE_AUTO: choose Ask me or Don't approve. Where it was on, this agent asks you instead.");
   assert.ok(field("approve").getAttribute("aria-describedby").split(" ").includes("peer-reviews-approve-forbidden"));
   // The agent refuses it too: its words show inline, keeping what was typed.
-  field("repo").value = "ada/site";
+  await fire(field("list").querySelector('button[aria-label="Edit reviews for ada/site"]'), "click");
   peer("alice").checked = true;
   field("approve").value = "auto";
   await fire(field("approve"), "change");
@@ -1416,7 +1425,7 @@ async function approvePolicyCases() {
   });
   assert.deepEqual((await writes(() => fire(field("form"), "submit"))).map((r) => r.body.approve), ["auto"]);
   assert.equal(words(field("error")), "automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: choose ask or off");
-  assert.equal(field("repo").value, "ada/site");
+  assert.match(words(field("editing")), /ada\/site/);
   await fire(field("cancel"), "click");
 
   // Allowed again: auto can be chosen, and only with auto may its decisions be comments.
@@ -1424,6 +1433,7 @@ async function approvePolicyCases() {
   await S.loadPeerReviews();
   assert.equal(auto.disabled, false);
   assert.ok(!shown(field("approve-forbidden")));
+  await fire(field("list").querySelector('button[aria-label="Edit reviews for ada/site"]'), "click");
   assert.ok(!shown(field("comment-only-field")));
   field("approve").value = "ask";
   await fire(field("approve"), "change");
@@ -1438,7 +1448,6 @@ async function approvePolicyCases() {
 
   // Carol is @carol-gh's agent: turning auto on for her asks first, naming that person and
   // what such approvals can meet. Cancel sends nothing and keeps what was typed.
-  field("repo").value = "ada/site";
   peer("carol").checked = true;
   answer("POST /api/reviews", (body) => {
     const offer = reviewsInfo.offers[0];
@@ -1457,7 +1466,7 @@ async function approvePolicyCases() {
     await submitted;
   });
   assert.deepEqual(await sent, [], "Cancel sends nothing");
-  assert.equal(field("repo").value, "ada/site");
+  assert.match(words(field("editing")), /ada\/site/);
   assert.equal(peer("carol").checked, true);
 
   // As comments, the question says they count toward no required review. Confirmed, the
@@ -1478,13 +1487,13 @@ async function approvePolicyCases() {
   }]);
   assert.equal(toasts.at(-1).text, "Reviews ada/site's pull requests for carol; comments automatically, never approving");
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
-    ["ada/site for alice, carol · code-review · comments automatically for carol, never approving Stop approving Stop"]);
+    ["ada/site for alice, carol · code-review · comments automatically for carol, never approving Edit Stop approving Stop"]);
   assert.equal(words(field("account")),
     "Posts reviews as @ada-bot, its own GitHub account, with comments or requested changes; never approvals.");
 
   // Already approving automatically for her, changing its limits asks no more; without
   // comment-only it sends none.
-  field("repo").value = "ada/site";
+  await fire(field("list").querySelector('button[aria-label="Edit reviews for ada/site"]'), "click");
   peer("carol").checked = true;
   field("approve").value = "auto";
   await fire(field("approve"), "change");
@@ -1499,7 +1508,7 @@ async function approvePolicyCases() {
   }]);
   assert.ok(!$("#confirm-dialog").open);
   assert.deepEqual(field("list").querySelectorAll("li").map(words),
-    ["ada/site for alice, carol · code-review · approves automatically for carol Stop approving Stop"]);
+    ["ada/site for alice, carol · code-review · approves automatically for carol Edit Stop approving Stop"]);
 }
 
 // ---------- link ----------

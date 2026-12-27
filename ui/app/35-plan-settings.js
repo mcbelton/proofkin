@@ -1951,7 +1951,7 @@ async function resetBossLimits() {
 // This agent › Pull request reviews (#1127): the repositories whose pull requests this agent
 // reviews for which peers, how, and the form that opts it in. It posts with its own GitHub
 // account, never approving.
-let peerReviews;
+let peerReviews = null;
 let savingPeerReviews = false;
 const PEER_REVIEW_HOW = {
   "code-review": { engine: () => "skill:code-review", name: null },
@@ -2001,13 +2001,11 @@ function peerApproveLimit(text) {
 
 /** The form's request, or what is wrong with it: { body } or { problem }. */
 function peerReviewsBody(typed) {
-  const repo = typed.repo.trim();
-  if (!repo) return { problem: "Name a shared folder or an owner/repo." };
   if (!typed.requesters.length) return { problem: "Choose at least one peer to review for." };
   const how = PEER_REVIEW_HOW[typed.how];
   const name = typed.name.trim();
   if (how.name && !name) return { problem: `Name the ${how.name.toLowerCase()} that reviews.` };
-  const body = { repo, on: true, requesters: typed.requesters, engine: how.engine(name) };
+  const body = { on: true, requesters: typed.requesters, engine: how.engine(name) };
   const model = typed.model.trim();
   if (model && typed.how !== "copilot-review") body.model = model;
   // Approving is off unless chosen: then the limits typed, the agent's defaults otherwise.
@@ -2029,9 +2027,9 @@ function peerReviewsBody(typed) {
 
 /** The peers `body` newly turns approving automatically on for that are another person's
  * agents (#1209), with that person's GitHub login: [{ name, login }]. */
-function peerReviewsPeople(info, body) {
+function peerReviewsPeople(info, body, editing) {
   if (body.approve !== "auto") return [];
-  const offer = (info?.offers ?? []).find((o) => o.repo.toLowerCase() === body.repo.toLowerCase());
+  const offer = info.offers.find((o) => o.repo === editing);
   return body.requesters.filter((name) => info?.people?.[name] && offer?.approve?.[name]?.mode !== "auto")
     .map((name) => ({ name, login: info.people[name] }));
 }
@@ -2052,6 +2050,182 @@ function peerReviewsConfirmation(people, commentOnly) {
     irreversible: true,
     focusFallback: () => $("#peer-reviews-save"),
   };
+}
+
+function renderPeerReviewModel() {
+  const picker = renderPeerReviewModel.picker;
+  if (!picker || savingPeerReviews) return;
+  // Both skills and agent roles use the executor's first provider (peer_review.rs).
+  const me = state.me;
+  picker.render([me], me?.providers?.[0] ?? "", true);
+}
+
+// Offers store either a folder name (so reviews can run its checks) or a diff-only
+// owner/repo. Compare their destinations, but always send the original name.
+function peerReviewRepositories() {
+  const links = new Map(linkedGithubRepos().map((r) => [r.name, r]));
+  const host = github?.account?.host ?? "github.com";
+  const key = (repo) => {
+    const link = links.get(repo);
+    return `${link?.host ?? host}/${link?.slug ?? repo}`.toLowerCase();
+  };
+  const offers = peerReviews?.offers ?? [];
+  const reviewed = new Set(offers.map((o) => key(o.repo)));
+  // Until GitHub's data has the folder's link, what it reviews isn't known. One linked to
+  // another host (Azure DevOps) can't be the same repository as one on GitHub.
+  const loaded = new Set((github?.repos ?? []).map((r) => r.name));
+  const unresolved = offers.some((o) => o.folder && peerReviews.folders.includes(o.repo) && !loaded.has(o.repo));
+  const folders = new Map();
+  for (const name of peerReviews?.folders ?? []) {
+    const link = links.get(name);
+    if (!link?.slug) continue;
+    const repo = link.host && link.host !== host ? `${link.host}/${link.slug}` : link.slug;
+    const id = key(name);
+    folders.set(name, { name, repo, access: peerReviews.folder_access?.[name], key: id, reviewed: reviewed.has(id) });
+  }
+  return { folders, key, reviewed, unresolved };
+}
+
+function renderPeerReviewFolders() {
+  const list = $("#peer-reviews-folders");
+  const { folders } = peerReviewRepositories();
+  const focused = document.activeElement;
+  const hadFocus = list.contains(focused);
+  // A refresh may temporarily lack the share or its GitHub link. Keep a pending choice
+  // tied to its original destination, never silently move it to a newly linked repo.
+  for (const box of list.querySelectorAll("input:checked")) {
+    const folder = folders.get(box.value);
+    if (!folder || folder.key !== box.dataset.repo) {
+      folders.set(box.value, { name: box.value, key: box.dataset.repo, unavailable: true, reviewed: false });
+    }
+  }
+  const label = (f) => f.unavailable ? `${f.name} · Link unavailable. Clear this choice or wait for the link to return.`
+    : folderChoiceLabel(f) + (f.reviewed ? " · Already reviewing" : "");
+  reconcileList(list, [...folders.values()], {
+    key: (f) => JSON.stringify([f.name, f.key, f.reviewed]),
+    create: (f) => el("label", { class: "check" },
+      el("input", { type: "checkbox", value: f.name, disabled: f.reviewed, "data-repo": f.key }),
+      el("span", { text: label(f) })),
+    update: (row, f) => {
+      const span = row.querySelector("span");
+      const text = label(f);
+      if (span.textContent !== text) span.textContent = text;
+    },
+  });
+  if (hadFocus && !focused.isConnected) $("#peer-reviews-repo").focus();
+  if (!folders.size) list.append(el("span", { class: "muted small", text: !peerReviews ? "Loading…"
+    : peerReviews.folders?.length ? "Linked folder details are unavailable." : "No shared folders linked to GitHub yet." }));
+}
+
+/** Why `repo` can't be reviewed besides `others`, or "": the agent ignores case in an offer's
+ * name, so saving folder "app" would change the offer for folder "App" instead of adding one. */
+function peerReviewNameClash(repo, others) {
+  const other = others.find((o) => o.repo.toLowerCase() === repo.toLowerCase());
+  return other ? `Can't review both ${other.repo} and ${repo}: their names differ only in capitals. Share one of the folders under another name.` : "";
+}
+
+function peerReviewTargets() {
+  const group = $("#peer-reviews-repo");
+  const editing = $("#peer-reviews-editing").dataset.repo;
+  if (editing) {
+    if (!peerReviews.offers.some((o) => o.repo === editing)) {
+      return { field: group, text: "This review no longer exists. Cancel to choose another repository." };
+    }
+    return { editing, targets: [{ repo: editing, label: editing }] };
+  }
+  const { folders, key, reviewed, unresolved } = peerReviewRepositories();
+  const field = $("#peer-reviews-other");
+  const repo = field.value.trim();
+  if (unresolved) {
+    return { field: repo ? field : group, text: "Can't check existing reviews until the linked repositories load. Try again." };
+  }
+  const chosen = new Map();
+  for (const input of group.querySelectorAll("input:checked")) {
+    const folder = folders.get(input.value);
+    if (!folder || folder.reviewed || folder.key !== input.dataset.repo) {
+      return { field: group, text: "The linked repositories changed. Choose the folders again." };
+    }
+    const clash = peerReviewNameClash(folder.name, [...peerReviews.offers, ...chosen.values()]);
+    if (clash) return { field: group, text: clash };
+    chosen.set(folder.key, { repo: folder.name, label: `${folder.name} (${folder.repo})`, input, id: folder.key });
+  }
+  if (repo) {
+    if (!/^[a-z0-9-]+\/(?!\.{1,2}$)[a-z0-9_.-]+$/i.test(repo)) {
+      return { field, text: "Enter a GitHub repository as owner/repo." };
+    }
+    const id = key(repo);
+    if (reviewed.has(id)) return { field, text: `Already reviewing ${repo}. Use Edit to change it.` };
+    if (chosen.has(id)) return { field, text: "Choose the linked folder or enter its repository, not both." };
+    chosen.set(id, { repo, label: repo, input: field, id });
+  }
+  if (!chosen.size) return { field: group, text: "Choose at least one repository." };
+  return { targets: [...chosen.values()] };
+}
+
+function peerReviewModelProblem() {
+  const field = $("#peer-reviews-model-name");
+  const missing = $("#peer-reviews-engine").value !== "copilot-review"
+    && $("#peer-reviews-model").value === OTHER_MODEL && !field.value.trim();
+  return missing ? { field, text: "Name the model, or choose one from the list." } : {};
+}
+
+function editPeerReview(offer) {
+  resetPeerReviews();
+  const editing = $("#peer-reviews-editing");
+  editing.dataset.repo = offer.repo;
+  editing.textContent = `Editing ${offer.repo}. Choose the peers to add or update.`;
+  editing.hidden = false;
+  $("#peer-reviews-choices").hidden = true;
+  $("#peer-reviews-repo-hint").hidden = true;
+  $("#peer-reviews-repo").setAttribute("aria-describedby", editing.id);
+  const [engine, name] = offer.engine.split(":");
+  $("#peer-reviews-engine").value = offer.engine === "skill:code-review" ? "code-review" : engine;
+  $("#peer-reviews-name").value = name ?? "";
+  renderPeerReviewModel.picker.choose(offer);
+  renderPeerReviewsHow();
+  $("#peer-reviews-repo").focus();
+}
+
+function peerReviewConnection(peer) {
+  if (peer.connected) return { text: "Connected" };
+  const since = peer.away_since_ms;
+  if (!Number.isFinite(since)) return { text: "Offline" };
+  if (Date.now() - since > 7 * 86_400_000) return { text: "Not seen for over 7 days", stale: true };
+  return { text: `Away since ${stamp(since)}` };
+}
+
+function renderPeerReviewPeers() {
+  const list = $("#peer-reviews-peers");
+  const online = [], offline = [];
+  for (const peer of state.trusted) {
+    const status = peerReviewConnection(peer);
+    (peer.connected ? online : offline).push({ ...status, name: peer.name, id: peer.id });
+  }
+  const items = [...online];
+  if (offline.length) items.push({ text: "Not connected" }, ...offline);
+  if (!items.length) items.push({ text: "No peers on the allowlist yet." });
+  const focused = document.activeElement;
+  const active = list.contains(focused) && focused.closest("[data-key]")?.dataset.key;
+  const checked = new Set([...list.querySelectorAll("input:checked")].map((i) => i.closest("[data-key]").dataset.key));
+  const rows = reconcileList(list, items, {
+    key: (item) => item.id ?? item.text,
+    ...keyedRows(({ name, id, text, stale }) => {
+      if (!name) return el("span", { class: "muted small", text });
+      return el("div", { class: "peer-reviews-peer" },
+        el("label", { class: "check" },
+          el("input", { type: "checkbox", value: name, checked: checked.has(id), "data-focus": "review" }),
+          el("span", {}, peerNameNode(name), " ", el("span", { class: "muted small", text }))),
+        stale ? el("a", {
+          href: `#settings/peers/${id}`, text: "View in allowlist", class: "small",
+          "aria-label": `View in allowlist: ${peerShown(name)}`, "data-focus": "allowlist",
+        }) : null);
+    }, (item) => JSON.stringify([item, peerShown(item.name)])),
+  });
+  // The focused link disappears when its peer returns, or the peer itself was removed.
+  if (active && !focused.isConnected && !list.contains(document.activeElement)) {
+    const row = rows.find((node) => node.dataset.key === active);
+    (row?.querySelector("input") ?? list.querySelector("input") ?? $("#peer-reviews-engine")).focus();
+  }
 }
 
 function renderPeerReviewsHow() {
@@ -2086,44 +2260,90 @@ function renderPeerReviews() {
   $("#peer-reviews-approve-forbidden").textContent = forbidden
     ? `Approving automatically is forbidden by ${forbidden}: choose Ask me or Don't approve. Where it was on, this agent asks you instead.`
     : "";
-  $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
+  const list = $("#peer-reviews-list");
+  const focused = document.activeElement;
+  const hadFocus = list.contains(focused);
+  reconcileList(list, info?.offers ?? [], {
+    key: (o) => o.repo,
+    ...keyedRows(peerReviewOfferRow, (o) => JSON.stringify([o, savingPeerReviews])),
+  });
+  if (hadFocus && !list.contains(document.activeElement)) $("#peer-reviews-repo").focus();
+  renderPeerReviewFolders();
+  renderPeerReviewPeers();
+  renderPeerReviewsHow();
+  renderPeerReviewsControls();
+  renderPeerReviewModel();
+}
+
+function peerReviewOfferRow(o) {
+  return el("li", { class: "peer-reviews-offer" },
     el("span", { class: "small", text: peerReviewOfferText(o) }),
+    el("button", {
+      type: "button", class: "btn small", "data-icon": "edit", "aria-disabled": savingPeerReviews && "true",
+      "aria-label": `Edit reviews for ${o.repo}`, "data-focus": "edit",
+      onclick: () => savingPeerReviews ? undefined : editPeerReview(o),
+    }, "Edit"),
     peerApproveText(o) ? el("button", {
       type: "button", class: "btn small", "aria-disabled": savingPeerReviews && "true",
-      "aria-label": `Stop approving ${o.repo}'s pull requests`,
+      "aria-label": `Stop approving ${o.repo}'s pull requests`, "data-focus": "stop-approving",
       onclick: () => savingPeerReviews ? undefined : stopPeerApproving(o),
     }, "Stop approving") : null,
     el("button", {
       type: "button", class: "btn small", "aria-disabled": savingPeerReviews && "true",
-      "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
+      "aria-label": `Stop reviewing ${o.repo}'s pull requests`, "data-focus": "stop",
       onclick: () => savingPeerReviews ? undefined : stopPeerReviews(o),
-    }, "Stop"))));
-  $("#peer-reviews-folders").replaceChildren(...(info?.folders ?? []).map((value) => el("option", { value })));
-  const checked = new Set([...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value));
-  $("#peer-reviews-peers").replaceChildren(...(info?.peers?.length ? info.peers.map((name) => el("label", { class: "check" },
-    el("input", { type: "checkbox", value: name, checked: checked.has(name) }), el("span", { text: name })))
-    : [el("span", { class: "muted small", text: "No peers on the allowlist yet." })]));
-  renderPeerReviewsHow();
-  renderPeerReviewsControls();
+    }, "Stop"));
 }
 
 function renderPeerReviewsControls() {
   const save = $("#peer-reviews-save");
   $("#peer-reviews-cancel").disabled = savingPeerReviews;
+  for (const field of $("#peer-reviews-form").querySelectorAll("fieldset, select, input")) {
+    if (!field.parentElement.closest("fieldset")) field.disabled = savingPeerReviews;
+  }
   // Busy, it keeps its focus and says "Saving…" (busyButton, #2670).
   if (buttonBusy(save)) return;
   save.disabled = !peerReviews;
   save.textContent = "Review pull requests";
 }
 
-async function loadPeerReviews() {
+async function requestPeerReviews(options) {
+  const info = await api("/api/reviews", options);
+  if (!Array.isArray(info?.offers)) throw new Error("Could not read the list of reviews.");
+  return info;
+}
+
+/** `fresh`: doesn't share a read made earlier in the page's load, which can predate a save. */
+async function loadPeerReviews({ fresh = false } = {}) {
+  const request = loadPeerReviews.request = (loadPeerReviews.request ?? 0) + 1;
+  const before = peerReviews;
+  loadPeerReviews.again = false;
+  let info, problem = "";
   try {
-    peerReviews = await api("/api/reviews");
-    settingReadMessage("#peer-reviews-error", "");
+    info = await requestPeerReviews(fresh ? { answered: {} } : undefined);
   } catch (err) {
-    if (!peerReviews) settingReadMessage("#peer-reviews-error", err.message);
+    problem = err.message;
   }
+  if (request !== loadPeerReviews.request) return;
+  // Each POST publishes a tools event. A read that overlaps a save must not replace the last
+  // POST's complete list, but it may hold another client's later change: read it again.
+  if (savingPeerReviews) {
+    loadPeerReviews.again = true;
+    return;
+  }
+  if (before !== peerReviews) {
+    await loadPeerReviews({ fresh: true });
+    return;
+  }
+  if (info) peerReviews = info;
+  settingReadMessage("#peer-reviews-load-error", problem);
   renderPeerReviews();
+}
+
+function peerReviewsSaveEnded() {
+  savingPeerReviews = false;
+  renderPeerReviews();
+  if (loadPeerReviews.again) loadPeerReviews({ fresh: true });
 }
 
 async function savePeerReviews(event) {
@@ -2131,12 +2351,16 @@ async function savePeerReviews(event) {
   if (savingPeerReviews || !peerReviews) return;
   const error = $("#peer-reviews-error");
   error.textContent = "";
+  const form = $("#peer-reviews-form");
+  const { targets, editing } = peerReviewTargets();
+  if (!formReady(form, () => [peerReviewTargets(), peerReviewModelProblem()])) return;
+  const peers = $("#peer-reviews-peers");
+  const requesters = [...peers.querySelectorAll("input:checked")].map((i) => i.value);
   const { body, problem } = peerReviewsBody({
-    repo: $("#peer-reviews-repo").value,
-    requesters: [...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value),
+    requesters,
     how: $("#peer-reviews-engine").value,
     name: $("#peer-reviews-name").value,
-    model: $("#peer-reviews-model").value,
+    model: renderPeerReviewModel.picker.selected().model ?? "",
     approve: $("#peer-reviews-approve").value,
     never: $("#peer-reviews-never").value,
     maxLines: $("#peer-reviews-max-lines").value,
@@ -2145,38 +2369,104 @@ async function savePeerReviews(event) {
   });
   if (!body) {
     error.textContent = problem;
+    if (!requesters.length) (peers.querySelector("input") ?? peers.closest("fieldset")).focus();
     return;
   }
+  // Omission keeps the old model (including when only approvals change).
+  if (editing && body.engine !== "copilot-review" && !body.model
+      && peerReviews.offers.find((o) => o.repo === editing)?.model) body.model = "";
   // Another person's agent: its owner confirms, naming that person, before this agent decides
   // on their changes automatically with its GitHub account (#1209).
-  const people = peerReviewsPeople(peerReviews, body);
+  const people = peerReviewsPeople(peerReviews, body, editing);
   if (people.length) {
     if (!await confirmDialog(peerReviewsConfirmation(people, body.comment_only))) return;
     body.confirm_person = [...new Set(people.map((p) => p.login))];
   }
   savingPeerReviews = true;
+  // Enter in a field submits too: disabling that field would lose the focus.
+  if (form.contains(document.activeElement)) $("#peer-reviews-save").focus();
   renderPeerReviewsControls();
   try {
+    const saved = [], failed = [], unconfirmed = [];
     await busyButton($("#peer-reviews-save"), "Saving…", async () => {
-      peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+      // A timed-out POST may already have saved its offer. Check before retrying.
+      if (!editing && savePeerReviews.recheck) {
+        try {
+          peerReviews = await requestPeerReviews({ answered: {} });
+          savePeerReviews.recheck = false;
+        } catch (err) {
+          failed.push(`Could not check existing reviews: ${err.message}`);
+          return;
+        }
+      }
+      // Each reply lists all offers, including changes made while this save was running.
+      for (const { repo, label, input, id } of targets) {
+        if (!editing) {
+          const { reviewed, unresolved, key, folders } = peerReviewRepositories();
+          if (unresolved || key(repo) !== id || (input !== $("#peer-reviews-other") && !folders.has(repo))) {
+            failed.push(`${label}: The linked repositories changed. Check your choices and try again.`);
+            continue;
+          }
+          if (reviewed.has(id)) {
+            failed.push(`Already reviewing ${label}. Use Edit to check the settings.`);
+            continue;
+          }
+          const clash = peerReviewNameClash(repo, peerReviews.offers);
+          if (clash) {
+            failed.push(clash);
+            continue;
+          }
+        }
+        try {
+          peerReviews = await requestPeerReviews({ method: "POST", body: JSON.stringify({ ...body, repo }) });
+        } catch (err) {
+          // Without the agent's refusal, the offer may be saved though its reply was lost.
+          const unknown = !err.status || err.status >= 500;
+          if (!editing && unknown) savePeerReviews.recheck = true;
+          (unknown ? unconfirmed : failed).push(targets.length === 1 ? err.message : `${label}: ${err.message}`);
+          continue;
+        }
+        saved.push(label);
+        if (input === $("#peer-reviews-other")) input.value = "";
+        else if (input) input.checked = false;
+      }
     });
-    $("#peer-reviews-form").reset();
-    for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
+    if (failed.length || unconfirmed.length) {
+      const outcomes = [`Saved: ${saved.join(", ") || "none"}`];
+      if (failed.length) outcomes.push(`Not saved: ${failed.join("; ").replace(/\.$/, "")}`);
+      if (unconfirmed.length) {
+        outcomes.push(`Not confirmed, check the existing reviews before trying again: ${unconfirmed.join("; ").replace(/\.$/, "")}`);
+      }
+      error.textContent = targets.length === 1 ? failed[0] ?? unconfirmed[0] : `${outcomes.join(". ")}.`;
+      return;
+    }
+    resetPeerReviews();
     const approving = body.comment_only ? "; comments automatically, never approving"
       : { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
-    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}${approving}`);
-  } catch (err) {
-    error.textContent = err.message;
+    const what = saved.length === 1 ? `${targets[0].repo}'s pull requests` : `pull requests in ${saved.join(", ")}`;
+    toast(`Reviews ${what} for ${body.requesters.join(", ")}${approving}`);
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
   }
 }
 
-function cancelPeerReviews() {
-  $("#peer-reviews-form").reset();
+function resetPeerReviews() {
+  const form = $("#peer-reviews-form");
+  form.reset();
+  drawFormProblems(form, []);
+  $("#peer-reviews-editing").removeAttribute("data-repo");
+  $("#peer-reviews-editing").hidden = true;
+  $("#peer-reviews-choices").hidden = false;
+  $("#peer-reviews-repo-hint").hidden = false;
+  $("#peer-reviews-repo").setAttribute("aria-describedby", "peer-reviews-repo-hint");
   for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
   $("#peer-reviews-error").textContent = "";
+}
+
+function cancelPeerReviews() {
+  resetPeerReviews();
+  renderPeerReviewFolders();
+  renderPeerReviewModel();
   renderPeerReviewsHow();
 }
 
@@ -2193,15 +2483,15 @@ async function stopPeerReviews(offer) {
   savingPeerReviews = true;
   renderPeerReviews();
   try {
-    peerReviews = await api("/api/reviews", {
+    peerReviews = await requestPeerReviews({
       method: "POST", body: JSON.stringify({ repo: offer.repo, on: false, requesters: offer.requesters }),
     });
+    if ($("#peer-reviews-editing").dataset.repo === offer.repo) resetPeerReviews();
     $("#peer-reviews-error").textContent = "";
   } catch (err) {
     $("#peer-reviews-error").textContent = err.message;
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
     // Its Stop button left with it: focus goes on to the form.
     if (focusLost()) $("#peer-reviews-repo").focus();
   }
@@ -2221,20 +2511,29 @@ async function stopPeerApproving(offer) {
   savingPeerReviews = true;
   renderPeerReviews();
   try {
-    peerReviews = await api("/api/reviews", {
+    peerReviews = await requestPeerReviews({
       method: "POST", body: JSON.stringify({ repo: offer.repo, on: true, requesters: approving, approve: "off" }),
     });
     $("#peer-reviews-error").textContent = "";
   } catch (err) {
     $("#peer-reviews-error").textContent = err.message;
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
     if (focusLost()) $("#peer-reviews-repo").focus();
   }
 }
 
 function initPeerReviews() {
+  renderPeerReviewModel.picker = modelPicker("peer-reviews-", { modelOnly: true });
+  renderPeerReviewModel();
+  $("#peer-reviews-folders").addEventListener("change", ({ target }) => {
+    if (target.checked) {
+      for (const box of $("#peer-reviews-folders").querySelectorAll("input:checked")) {
+        if (box !== target && box.dataset.repo === target.dataset.repo) box.checked = false;
+      }
+    }
+    renderPeerReviewFolders();
+  });
   $("#peer-reviews-form").addEventListener("submit", savePeerReviews);
   $("#peer-reviews-approve").addEventListener("change", renderPeerReviewsHow);
   $("#peer-reviews-cancel").addEventListener("click", cancelPeerReviews);
