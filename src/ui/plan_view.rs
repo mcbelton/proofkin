@@ -65,6 +65,10 @@ pub(super) struct StepCard {
     /// `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pull: Option<PullSeen>,
+    /// Display only until the peer reports its pull. `TaskView::pull` also drives
+    /// overlap detection and the controls for a step already following a pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) continuing_pull: Option<crate::pulls::retry::PullRef>,
     /// The issue references sent to this pull request step, including work it carries.
     #[serde(skip)]
     pub(super) closes: Vec<String>,
@@ -561,6 +565,9 @@ pub(super) fn show_state(
     {
         t.pull = Some(pull.link());
     }
+    if t.pull.is_some() {
+        t.card.continuing_pull = None;
+    }
     if t.card.saw(state, t.pull.is_some(), at)
         && let Some(info) = t.card.peer.as_deref().and_then(peer)
     {
@@ -661,6 +668,9 @@ pub(super) struct PlanRunView {
     /// names it (#1499); none for a team run this agent leads.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) title: String,
+    /// The immediate predecessor of an automatic resume, even if its tasks are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resumes_plan: Option<u64>,
     /// When it started, and when it ended (none while it runs), by this agent's clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) started_ms: Option<u128>,
@@ -688,6 +698,7 @@ impl PlanRunView {
         };
         Self {
             title: String::new(),
+            resumes_plan: None,
             started_ms: Some(at),
             ended_ms: None,
             waits: wait_lines(waits, &paused, |_| None, |_| None),
@@ -726,6 +737,10 @@ pub(super) struct WaitLine {
     /// plan is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) by: Option<PlanSeen>,
+    /// The specific task following a pull request, including a stopped task whose
+    /// plan is no longer among the running plans.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(super) work: Option<Box<crate::plan::waits::WaitWork>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -806,6 +821,7 @@ pub(super) fn wait_lines(
                 text,
                 open: is_open,
                 by: on.and_then(|_| by(wait)),
+                work: None,
             }
         })
         .collect()
@@ -825,6 +841,138 @@ pub(super) fn plan_seen(running: &crate::plan::waits::Running, tasks: &[TaskView
         done: count("done"),
         failed: count("failed"),
     }
+}
+
+/// Follow a particular pull across resumes, or the plan an overlap waits for.
+/// For a whole plan, show a step holding it up before one still making progress.
+/// `frozen` says whether every merge is held, `settling` names the plans whose run ended but
+/// whose resume isn't known yet, and `resumes` says whether a saved run is still resumed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn follow_work(
+    line: &mut WaitLine,
+    waiting_plan: u64,
+    host: &str,
+    repo: Option<&str>,
+    tasks: &[TaskView],
+    running: &[crate::plan::waits::Running],
+    frozen: bool,
+    settling: &[u64],
+    resumes: impl Fn(&str) -> bool,
+) {
+    use crate::plan::waits::{WaitWork, pull_stuck};
+    use crate::resume::retries::RetryKind;
+
+    if line.state != WaitState::Waiting {
+        return;
+    }
+    let whole_plan = matches!(line.wait, Wait::Plan(_));
+    // A sign-off asked for while the pull request step still runs doesn't run after it, so it
+    // holds the merge. One that ended without approval holds it until its owner steps in.
+    let signoff_due = |plan: u64| {
+        tasks.iter().filter(|t| t.plan == Some(plan)).any(|t| {
+            matches!(t.approval_wait, Some(ApprovalWait::Answer { owner: true }))
+                || (t.approval && t.finished() && t.status != "done")
+        })
+    };
+    let no_resume = |plan: u64, t: &TaskView| {
+        let why = match t.status {
+            "failed" => "The step failed with no resume",
+            "cancelled" => "The step was cancelled with no resume",
+            "skipped" => "The step was skipped with no resume",
+            _ => return None,
+        };
+        // While its run goes on, only the plan's failed steps say what follows it, a moment
+        // after they end.
+        let mut retries = tasks
+            .iter()
+            .filter(|t| t.plan == Some(plan))
+            .filter_map(|t| t.retry.as_ref())
+            .peekable();
+        let unknown = retries.peek().is_none() && running.iter().any(|r| r.plan == plan);
+        let coming = settling.contains(&plan)
+            || retries.any(|r| r.kind != RetryKind::Offer)
+            || t.run.as_deref().map_or(unknown, &resumes);
+        (!coming).then_some(why)
+    };
+    // As in ui/task-groups.js: a step waiting for the peer that holds its branch goes on by
+    // itself (#4013).
+    let peer_away = |t: &TaskView| {
+        t.status == "waiting"
+            && t.progress
+                .as_ref()
+                .is_some_and(|p| p.phase == Phase::PeerPaused && p.waiting != Some(Waiting::Holder))
+    };
+    let Some((plan, step, task, pull, why)) = tasks
+        .iter()
+        .filter(|t| t.plan != Some(waiting_plan))
+        .filter_map(|t| {
+            let (plan, step) = (t.plan?, t.step.as_ref()?);
+            let pull = t.pull.as_ref().or(t.card.continuing_pull.as_ref());
+            if whole_plan {
+                if line.by.as_ref()?.plan != plan || (t.finished() && t.status != "failed") {
+                    return None;
+                }
+            } else if !t.pull_request || !line.wait.matches_pull(host, repo, pull?) {
+                return None;
+            }
+            let why = if matches!(t.approval_wait, Some(ApprovalWait::Answer { owner: true })) {
+                Some("Waiting for a sign-off")
+            } else {
+                let held = frozen || t.paused.merge.is_some();
+                let ended = no_resume(plan, t);
+                pull_stuck(t.progress.as_ref(), held, signoff_due(plan), ended).or_else(|| {
+                    if t.finished() {
+                        None
+                    } else if t.paused.plan.is_some() {
+                        Some("The plan is paused")
+                    } else if t.paused.step.is_some() {
+                        Some("The step is paused")
+                    } else {
+                        peer_away(t).then_some("The step is waiting for its peer")
+                    }
+                })
+            };
+            Some((plan, step, t, pull, why))
+        })
+        .max_by_key(|(plan, _, t, pull, why)| {
+            (
+                whole_plan && why.is_some(),
+                !t.finished(),
+                *plan,
+                t.status == "running",
+                pull.is_some(),
+            )
+        })
+    else {
+        return;
+    };
+    if task.status == "done" {
+        return;
+    }
+    let status = task
+        .progress
+        .as_ref()
+        .map(|p| p.needs.as_ref().map_or(&p.text, |n| &n.cause))
+        .filter(|text| !text.is_empty())
+        .or(task.card.failure.as_ref())
+        .cloned()
+        .unwrap_or_else(|| task.state().word().to_owned());
+    line.by = running
+        .iter()
+        .find(|r| r.plan == plan)
+        .map(|r| plan_seen(r, tasks));
+    line.work = Some(Box::new(WaitWork {
+        plan,
+        task: task.id,
+        step: step.clone(),
+        pull: pull.filter(|_| whole_plan).map(|p| p.number),
+        running: task.status == "running" && why.is_none(),
+        resumes_plan: task.plan_run.resumes_plan,
+        peer: task.peer_and_folder().0.to_owned(),
+        status,
+        stuck: why.is_some(),
+        why,
+    }));
 }
 
 /// The issues plan `written` works on: the one its run is tracked on (`track: #N`), those its

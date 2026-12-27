@@ -20,7 +20,7 @@ const sandbox = Object.assign(loadApp({},
   statement("const ACTIVITY_OPEN_LINES"), statement("const ACTIVITY_MAX_LINES")), {
   document, Node, HTMLElement: Element,
   toast: () => {},
-  state: { tasks: [], runs: [] },
+  state: { tasks: [], runs: [], mergeFreeze: null },
   openResults: new Map(), stepRetryRequests: new Set(), stepRetryErrors: new Map(),
   stamp: (ms) => `T${ms}`, duration: () => "5 min", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", icon: () => null, ICONS: {}, openRun: () => {},
@@ -91,8 +91,10 @@ const previous = { round: "review", lines: [
   line(6, "following again: rejected", { kind: "placement" }),
 ] };
 const following = ship(previous);
+following.pull = { number: 4170, url: "https://github.com/acme/app/pull/4170" };
 following.progress = { head: "new", waiting: "github", text: "Waiting for CI" };
 const followingCard = sandbox.taskNode(following);
+assert.match(followingCard.querySelector(".task-title").textContent, /Pull request #4170/);
 assert.doesNotMatch(followingCard.textContent, /rejected/);
 assert.ok(followingCard.querySelector("button[data-activity]"));
 assert.match(sandbox.activityRoundNode(previous, true).textContent, /git push failed: rejected/);
