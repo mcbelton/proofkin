@@ -21,6 +21,8 @@
 //! `review_pull_request` reads its pull request's state when it runs (see [`closed`]): when the
 //! pull request merged or closed meanwhile, nothing is posted, and the owner is offered to file
 //! the review's findings as an issue instead ([`offer`]), even when the session acts on its own.
+//! So they are when it ends while the review still waits for the owner's approval (see
+//! [`end_request`]).
 
 use super::github::PullState;
 use super::*;
@@ -61,6 +63,163 @@ impl Hold {
             self.repo.as_deref().unwrap_or_default(),
             self.number
         )
+    }
+}
+
+/// The pull request that `approval` no longer applies to, as it ended. Only requests about one
+/// pull request: `close_issue` cites already merged work and `file_issue` can offer findings
+/// from a closed pull request; neither targets the pull. A merge is what `run_plan_after` waits
+/// for, so only a pull request closed without merging ends it: approved after the merge, its
+/// plan starts at once (see [`after::keep`]).
+pub(super) async fn ended_request(
+    s: &Shared,
+    folder: &str,
+    approval: &Approval,
+) -> Result<Option<PullState>> {
+    let args = &approval.arguments;
+    let number = match approval.tool.as_str() {
+        TOOL | "review_pull_request" | "rerun_check" => number_arg(args)?,
+        "run_plan_after" if !args["pull_request"].is_null() => {
+            number_value(&args["pull_request"]).context("missing pull request number")?
+        }
+        _ => return Ok(None),
+    };
+    let pull = s
+        .develop
+        .github()
+        .pull_request_state(&s.profile_now(), folder, repo_arg(args)?, number)
+        .await?;
+    let ends = match pull.state {
+        ItemState::ClosedUnmerged => true,
+        ItemState::Merged => approval.tool != "run_plan_after",
+        _ => false,
+    };
+    Ok(ends.then_some(pull))
+}
+
+/// The caller has claimed the request. Recheck its identity under the session lock:
+/// another check or the owner may have settled it while GitHub was answering. A review's
+/// findings are offered as an issue instead, as the session's next request (see [`offer`]).
+pub(super) fn end_request(
+    s: &AppState,
+    session: &str,
+    approval: &Approval,
+    pull: &PullState,
+) -> Result<Option<(Session, String)>> {
+    let effect = match approval.tool.as_str() {
+        TOOL => "nothing to hold",
+        "review_pull_request" => "no review posted",
+        "rerun_check" => "no check re-run",
+        "run_plan_after" => "no plan kept or started",
+        _ => bail!("this request isn't about a pull request"),
+    };
+    let mut reason = format!(
+        "{}#{} {} before you answered: {effect}.",
+        pull.repo,
+        pull.number,
+        ended(pull, None)
+    );
+    let instead = match Change::asked(&approval.tool, &approval.arguments) {
+        Ok(Change::ReviewPullRequest { review, .. }) => Some(offer(&Closed {
+            pull: pull.clone(),
+            review,
+        })),
+        _ => None,
+    };
+    let saved = Sessions::of(&s.info.profile).update(session, |session| {
+        let instead = instead.filter(|_| session.messages.len() < develop::MAX_MESSAGES);
+        if instead.is_some() {
+            reason.push_str(" Its findings are offered as an issue instead.");
+        }
+        let changed = session.end_request(&approval.id, &reason, now());
+        let offered = changed && instead.is_some();
+        if let Some(offer) = instead.filter(|_| changed) {
+            session.answer(Message::asking(offer, Vec::new(), now()));
+        }
+        Ok((changed, offered))
+    })?;
+    let Some((session, (changed, offered))) = saved else {
+        return Ok(None);
+    };
+    if changed {
+        if approval.tool == "review_pull_request" {
+            release_closed(s, &session.id, pull);
+        }
+        s.send(json!({ "type": "develop", "session": session.id }));
+        // The owner answers the offer before the lead's next turn.
+        if !offered {
+            follow::after_turn(s, &session.id);
+        }
+    }
+    Ok(Some((session, reason)))
+}
+
+/// Never claim an approval across the GitHub read: the owner can still answer it.
+async fn check(s: &AppState, session: &mut Session) {
+    let Some(approval) = session.waiting() else {
+        return;
+    };
+    if s.develop.is_deciding(&approval.id) {
+        return;
+    }
+    let id = approval.id.clone();
+    let result = ended_request(s, &session.folder, approval)
+        .await
+        .and_then(|pull| {
+            let Some(pull) = pull else { return Ok(None) };
+            let Some(_claim) = s.develop.deciding(&approval.id) else {
+                return Ok(None);
+            };
+            end_request(s, &session.id, approval, &pull)
+        });
+    match result {
+        Ok(Some((saved, _))) => *session = saved,
+        Ok(None) => check_problem(s, session, &id, None),
+        Err(e) => {
+            let problem = crate::redact::redact(&format!("{e:#}")).0;
+            check_problem(s, session, &id, Some(problem));
+        }
+    }
+}
+
+/// Keeps on request `id` why its last check failed (none: it didn't). The feed says so once,
+/// when the check starts failing: it runs again and again while the request waits.
+fn check_problem(s: &Shared, session: &mut Session, id: &str, problem: Option<String>) {
+    if session
+        .waiting()
+        .is_none_or(|approval| approval.problem == problem)
+    {
+        return;
+    }
+    let saved = Sessions::of(&s.info.profile).update(&session.id, |session| {
+        Ok(session.check_problem(id, problem.clone()))
+    });
+    let warn = |why: &str| {
+        s.system(
+            "warn",
+            format!(
+                "{LEAD}: couldn't check the request in session \"{}\": {why}",
+                session.title
+            ),
+        );
+    };
+    match saved {
+        Ok(Some((saved, started))) => {
+            if started {
+                warn(problem.as_deref().unwrap_or_default());
+            }
+            s.send(json!({ "type": "develop", "session": saved.id }));
+            *session = saved;
+        }
+        Ok(None) => {}
+        Err(e) => warn(&format!("{e:#}")),
+    }
+}
+
+/// Checks the requests `sessions` wait on.
+pub(super) async fn check_all(s: &AppState, sessions: &mut [Session]) {
+    for batch in sessions.chunks_mut(4) {
+        futures_util::future::join_all(batch.iter_mut().map(|session| check(s, session))).await;
     }
 }
 
@@ -231,6 +390,25 @@ pub(super) struct Found {
     step: String,
 }
 
+/// Keep GitHub's answer when an approval races the merge, rather than leaving a retry.
+#[derive(Debug)]
+pub(super) struct NoMerge(pub(super) PullState);
+
+impl std::fmt::Display for NoMerge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pull = &self.0;
+        write!(
+            f,
+            "pull request {}#{} {}: there is no merge to hold",
+            pull.repo,
+            pull.number,
+            ended(pull, Some(now()))
+        )
+    }
+}
+
+impl std::error::Error for NoMerge {}
+
 /// Pull request `hold` names, as `hold_merge` would hold it for session `origin`: refused
 /// unless it is open, a pull request step of a plan running here merges it, and its merge
 /// isn't held already.
@@ -245,13 +423,10 @@ pub(super) async fn holdable(s: &Shared, origin: &Origin, hold: &Hold) -> Result
             hold.number,
         )
         .await?;
-    let named = format!("{}#{}", pull.repo, pull.number);
     if pull.state != ItemState::Open {
-        bail!(
-            "pull request {named} {}: there is no merge to hold",
-            ended(&pull, Some(now()))
-        );
+        return Err(NoMerge(pull).into());
     }
+    let named = format!("{}#{}", pull.repo, pull.number);
     let (plan, run, step) = merging_step(s, &pull).with_context(|| {
         format!(
             "no plan running here merges pull request {named}, so nothing would merge it while \
@@ -610,13 +785,17 @@ pub(super) async fn closed(
     if pull.state == ItemState::Open {
         return Ok(None);
     }
-    for held in take(s, |h| h.of(&origin.session, &pull.repo, pull.number)) {
-        release(s, &held, Cause::Closed);
-    }
+    release_closed(s, &origin.session, &pull);
     Ok(Some(Closed {
         pull,
         review: review.clone(),
     }))
+}
+
+fn release_closed(s: &Shared, session: &str, pull: &PullState) {
+    for held in take(s, |h| h.of(session, &pull.repo, pull.number)) {
+        release(s, &held, Cause::Closed);
+    }
 }
 
 /// The request that offers the owner to file the findings of `closed`'s review as an issue
@@ -667,6 +846,7 @@ pub(super) fn offer(closed: &Closed) -> Approval {
         outcome: None,
         decided_ms: None,
         error: None,
+        problem: None,
     }
 }
 
@@ -852,6 +1032,374 @@ mod tests {
         assert!(reply.get("next_turn").is_none(), "{reply}");
         let session = f.messages(&tools.session, messages + 2).await;
         (reply, request_of(&session))
+    }
+
+    async fn waiting_hold(f: &Fixture) -> (String, String, RunPauses) {
+        let pauses = merging_twelve(f);
+        let id = f.session().await;
+        f.script(vec![vec![(TOOL, json!({ "number": 12 }))]]);
+        let _ = f.ask(&id, "Hold #12 for review").await.unwrap();
+        let request = request_of(&f.messages(&id, 2).await);
+        (id, request, pauses)
+    }
+
+    #[tokio::test]
+    async fn a_merge_ends_the_waiting_hold_and_clears_the_session_list_badge() {
+        let f = fixture(false).await;
+        let (id, request, pauses) = waiting_hold(&f).await;
+        let Json(before) = list(State(f.shared())).await.unwrap();
+        assert_eq!(before["sessions"][0]["state"], "waiting");
+        let at = ended_pull(&f, 12, ItemState::Merged, 6);
+        after::check(&f.shared()).await;
+        let Json(after) = list(State(f.shared())).await.unwrap();
+        assert_eq!(after["sessions"][0]["state"], "idle");
+        assert_eq!(after["sessions"][0]["waiting"], false);
+        let reason = format!(
+            "acme/app#12 merged at {} UTC before you answered: nothing to hold.",
+            crate::runs::utc(at / 1000)
+        );
+        let session = f.messages(&id, 2).await;
+        assert!(session["waiting"].is_null());
+        let card = &session["messages"][1]["approval"];
+        assert_eq!(card["state"], "ended");
+        assert_eq!(card["outcome"], reason);
+        assert!(card["decided_ms"].is_number());
+        assert_eq!(session["messages"].as_array().unwrap().len(), 2);
+        let late = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(late["ended"], true);
+        assert_eq!(late["outcome"], reason);
+        assert_eq!(late["session"]["messages"][1]["approval"], *card);
+        assert!(late["session"]["waiting"].is_null());
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(kept(&f).is_empty());
+        f.agent.shutdown().await;
+    }
+
+    /// The list, a session, a page of it, one of its messages and a search show the sessions as
+    /// saved, without asking GitHub; the periodic check ends the requests.
+    #[tokio::test]
+    async fn session_reads_never_ask_github_and_the_periodic_check_ends_the_requests() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let mut ids = Vec::new();
+        // More than one batch of checks.
+        for _ in 0..5 {
+            let id = f.session().await;
+            f.script(vec![vec![(
+                "review_pull_request",
+                json!({ "number": 12, "body": "Checked the change." }),
+            )]]);
+            let _ = f.ask(&id, "Review #12").await.unwrap();
+            request_of(&f.messages(&id, 2).await);
+            ids.push(id);
+        }
+        ended_pull(&f, 12, ItemState::Merged, 1);
+        let asked = || f.github.pulls_asked.load(Ordering::SeqCst);
+        let before = asked();
+        let query = super::super::kept::SearchQuery {
+            q: "Review #12".to_owned(),
+        };
+        let Json(listed) = list(State(s.clone())).await.unwrap();
+        let Json(whole) = get(State(s.clone()), Path(ids[0].clone())).await.unwrap();
+        let path = format!("/api/develop/sessions/{}?limit=1", ids[0]);
+        let (_, _, page) = crate::ui::pages::http_get(&s, &path, None).await;
+        let path = format!("/api/develop/sessions/{}/messages/1", ids[0]);
+        let (_, _, message) = crate::ui::pages::http_get(&s, &path, None).await;
+        let Json(found) = search(State(s.clone()), axum::extract::Query(query))
+            .await
+            .unwrap();
+        let listed = listed["sessions"].as_array().unwrap();
+        assert_eq!(listed.len(), 5);
+        assert!(listed.iter().all(|session| session["state"] == "waiting"));
+        assert!(whole["waiting"].is_object());
+        assert!(page["waiting"].is_object());
+        assert_eq!(message["approval"]["state"], "waiting");
+        let found = found["found"].as_array().unwrap();
+        assert_eq!(found.len(), 5);
+        assert!(found.iter().all(|hit| hit["session"]["state"] == "waiting"));
+        assert_eq!(asked(), before, "no read asked GitHub");
+
+        after::check(&s).await;
+        assert_eq!(asked(), before + 5);
+        for id in &ids {
+            let session = find(&s, id).unwrap();
+            let review = session.messages[1].approval.as_ref().unwrap();
+            assert_eq!(review.state, Decision::Ended);
+        }
+        f.agent.shutdown().await;
+    }
+
+    /// A check that keeps failing leaves the request waiting with the error, which the feed
+    /// says once; it goes once a check works, and is said again when they start failing again.
+    #[tokio::test]
+    async fn a_failing_check_is_kept_on_the_request_and_warned_of_once() {
+        let f = fixture(false).await;
+        let (id, request, _) = waiting_hold(&f).await;
+        let s = f.shared();
+        let fail = |why: Option<&str>| {
+            *f.github.pulls_fail.lock().unwrap() = why.map(str::to_owned);
+        };
+        let warned = || {
+            f.feed()
+                .iter()
+                .filter(|line| line.contains("couldn't check the request"))
+                .count()
+        };
+        fail(Some("the token expired"));
+        for _ in 0..3 {
+            after::check(&s).await;
+            let _ = list(State(s.clone())).await.unwrap();
+        }
+        let Json(page) = get(State(s.clone()), Path(id.clone())).await.unwrap();
+        assert_eq!(page["waiting"]["id"], request);
+        assert_eq!(page["waiting"]["problem"], "the token expired");
+        assert_eq!(warned(), 1, "{:?}", f.feed());
+
+        fail(Some("the machine is offline"));
+        after::check(&s).await;
+        let kept = find(&s, &id).unwrap().waiting().unwrap().problem.clone();
+        assert_eq!(kept.as_deref(), Some("the machine is offline"));
+        assert_eq!(warned(), 1, "it was failing already");
+
+        fail(None);
+        after::check(&s).await;
+        assert_eq!(find(&s, &id).unwrap().waiting().unwrap().problem, None);
+        fail(Some("the token expired"));
+        after::check(&s).await;
+        assert_eq!(warned(), 2);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn approving_a_hold_after_the_merge_ends_it_without_a_hold_or_retry() {
+        let f = fixture(false).await;
+        let (id, request, pauses) = waiting_hold(&f).await;
+        let at = ended_pull(&f, 12, ItemState::Merged, 1);
+        // Still open at the approval check, merged when holdable checks before taking it.
+        *f.github.open_once.lock().unwrap() = Some(12);
+        let reply = decide(&f.shared(), &request, Answer::Approve(None))
+            .await
+            .unwrap();
+        assert_eq!(reply["ended"], true);
+        let reason = format!(
+            "acme/app#12 merged at {} UTC before you answered: nothing to hold.",
+            crate::runs::utc(at / 1000)
+        );
+        assert_eq!(reply["outcome"], reason);
+        assert!(reply["session"]["waiting"].is_null());
+        assert_eq!(
+            reply["session"]["messages"][1]["approval"]["state"],
+            "ended"
+        );
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(kept(&f).is_empty());
+        assert!(audited_holds(&f).is_empty());
+        f.script(vec![vec![]]);
+        let _ = f.ask(&id, "Did you hold it?").await.unwrap();
+        f.messages(&id, 4).await;
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(prompt.contains(&reason));
+        assert!(!prompt.contains("The owner answered your request"));
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn approve_returns_the_merge_reason_instead_of_starting_a_hold() {
+        let f = fixture(false).await;
+        let (id, request, pauses) = waiting_hold(&f).await;
+        let Json(page) = get(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(page["waiting"]["id"], request);
+        let at = ended_pull(&f, 12, ItemState::Merged, 1);
+        let body = super::super::routes::DecideBody {
+            approve: true,
+            note: None,
+            decision: None,
+        };
+        let Json(reply) = approve(State(f.shared()), Path(request), Json(body))
+            .await
+            .unwrap();
+        let reason = format!(
+            "acme/app#12 merged at {} UTC before you answered: nothing to hold.",
+            crate::runs::utc(at / 1000)
+        );
+        assert_eq!(reply["ended"], true);
+        assert!(reply.get("approving").is_none());
+        assert_eq!(reply["outcome"], reason);
+        assert!(reply["session"]["waiting"].is_null());
+        let saved = find(&f.shared(), &id).unwrap();
+        assert_eq!(saved.messages.len(), 2);
+        let card = saved.messages[1].approval.as_ref().unwrap();
+        assert_eq!(card.state, Decision::Ended);
+        assert_eq!(card.outcome.as_deref(), Some(reason.as_str()));
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(kept(&f).is_empty());
+        assert!(audited_holds(&f).is_empty());
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn approving_an_already_closed_review_ends_it_and_offers_its_findings_as_an_issue() {
+        let f = fixture(false).await;
+        let (id, request, pauses) = waiting_hold(&f).await;
+        let finding = "Say what the flag does.";
+        f.script(vec![vec![(
+            "review_pull_request",
+            json!({
+                "number": 12,
+                "body": "Checked the docs: one finding.",
+                "comments": [{ "path": "README.md", "line": 3, "body": finding }],
+            }),
+        )]]);
+        f.answer(&request, true, None).await.unwrap();
+        let review = request_of(&f.messages(&id, 4).await);
+        assert!(pauses.merge_hold("ship").is_some());
+        let at = ended_pull(&f, 12, ItemState::ClosedUnmerged, 1);
+        let reply = f.answer(&review, true, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "acme/app#12 closed without merging at {} UTC before you answered: no review \
+                 posted. Its findings are offered as an issue instead.",
+                crate::runs::utc(at / 1000)
+            )
+        );
+        assert_eq!(
+            reply["session"]["messages"][3]["approval"]["state"],
+            "ended"
+        );
+        let offer = &reply["session"]["waiting"];
+        assert_eq!(offer["tool"], "file_issue");
+        assert_eq!(offer["arguments"]["title"], TITLE);
+        let body = offer["arguments"]["body"].as_str().unwrap();
+        assert!(body.contains("Checked the docs: one finding."), "{body}");
+        assert!(
+            body.contains(&format!("### `README.md`, line 3\n\n{finding}\n")),
+            "{body}"
+        );
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(f.github.reviews.lock().unwrap().is_empty());
+        assert!(f.github.filed.lock().unwrap().is_empty(), "it asks first");
+        // Approving the stale card again makes no second offer.
+        let again = f.answer(&review, true, None).await.unwrap();
+        assert_eq!(again["outcome"], reply["outcome"]);
+        assert_eq!(again["session"]["waiting"]["id"], offer["id"]);
+        f.script(vec![vec![]]);
+        let offer = offer["id"].as_str().unwrap();
+        f.answer(offer, true, None).await.unwrap();
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        f.messages(&id, 7).await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_next_turn_hears_why_the_request_ended_without_an_owner_answer() {
+        let f = fixture(false).await;
+        let (id, _, _) = waiting_hold(&f).await;
+        let at = ended_pull(&f, 12, ItemState::ClosedUnmerged, 3);
+        after::check(&f.shared()).await;
+        let session = find(&f.shared(), &id).unwrap();
+        assert!(session.waiting().is_none());
+        assert_eq!(session.messages.len(), 2);
+        f.script(vec![vec![]]);
+        let _ = f.ask(&id, "What happened?").await.unwrap();
+        f.messages(&id, 4).await;
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(prompt.contains("Your approval request ended without an answer"));
+        assert!(prompt.contains(&format!(
+            "acme/app#12 closed without merging at {} UTC before you answered: nothing to hold.",
+            crate::runs::utc(at / 1000)
+        )));
+        assert!(!prompt.contains("The owner answered your request"));
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_pull_ends_a_waiting_review_and_releases_its_hold_without_posting() {
+        let f = fixture(false).await;
+        let (id, request, pauses) = waiting_hold(&f).await;
+        f.script(vec![vec![(
+            "review_pull_request",
+            json!({ "number": 12, "body": "Checked the change." }),
+        )]]);
+        f.answer(&request, true, None).await.unwrap();
+        let review = request_of(&f.messages(&id, 4).await);
+        assert!(pauses.merge_hold("ship").is_some());
+        ended_pull(&f, 12, ItemState::ClosedUnmerged, 1);
+        after::check(&f.shared()).await;
+        let path = format!("/api/develop/sessions/{id}?limit=2");
+        let (_, _, page) = crate::ui::pages::http_get(&f.shared(), &path, None).await;
+        let card = &page["messages"][1]["approval"];
+        assert_eq!(card["id"], review);
+        assert_eq!(card["state"], "ended");
+        assert!(
+            card["outcome"]
+                .as_str()
+                .unwrap()
+                .contains("no review posted")
+        );
+        let offer = &page["messages"][0]["approval"];
+        assert_eq!(offer["tool"], "file_issue");
+        assert_eq!(page["waiting"]["id"], offer["id"]);
+        // Its findings are offered once.
+        after::check(&f.shared()).await;
+        assert_eq!(find(&f.shared(), &id).unwrap().messages.len(), 5);
+        assert!(pauses.merge_hold("ship").is_none());
+        assert!(f.github.reviews.lock().unwrap().is_empty());
+        f.agent.shutdown().await;
+    }
+
+    /// A merge is what `run_plan_after` waits for: its request keeps waiting, and approving it
+    /// starts the plan. One whose pull request closed without merging ends.
+    #[tokio::test]
+    async fn a_merge_keeps_a_plan_request_waiting_and_approving_it_starts_the_plan() {
+        let f = fixture(false).await;
+        let plan = "ok approve @me Approve the release";
+        let mut requests = Vec::new();
+        for on in [
+            json!({ "plan": plan, "pull_request": "#12" }),
+            json!({ "plan": plan, "pull_request": 13 }),
+            json!({ "plan": plan, "issue": 13 }),
+        ] {
+            let id = f.session().await;
+            f.script(vec![vec![("run_plan_after", on)]]);
+            let _ = f.ask(&id, "Release after it").await.unwrap();
+            let request = request_of(&f.messages(&id, 2).await);
+            requests.push((id, request));
+        }
+        ended_pull(&f, 12, ItemState::Merged, 1);
+        ended_pull(&f, 13, ItemState::ClosedUnmerged, 1);
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::PullRequest, 12), ItemState::Merged);
+        after::check(&f.shared()).await;
+        let [(merged, request), (closed, _), (issue, other)] = &requests[..] else {
+            panic!("three requests");
+        };
+        assert_eq!(&request_of(&f.messages(merged, 2).await), request);
+        assert_eq!(&request_of(&f.messages(issue, 2).await), other);
+        let session = f.messages(closed, 2).await;
+        assert!(session["waiting"].is_null());
+        let card = &session["messages"][1]["approval"];
+        assert_eq!(card["state"], "ended");
+        let why = card["outcome"].as_str().unwrap();
+        assert!(why.ends_with("no plan kept or started."), "{why}");
+        assert!(f.shared().tasks.lock().unwrap().is_empty());
+
+        f.script(vec![vec![]]);
+        let reply = f.answer(request, true, None).await.unwrap();
+        let started = reply["result"]["plan"].as_u64().expect("the plan started");
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I approved your request to run a plan of 1 step once pull request #12 merges: \
+                 ran plan {started}, as pull request acme/app#12 merged already."
+            )
+        );
+        assert!(after::lines(&f.shared()).is_empty());
+        f.messages(merged, 4).await;
+        f.agent.shutdown().await;
     }
 
     /// HOLD-1 (#2339): in a session that asks first, the lead's hold of a pull request a plan's
@@ -1190,6 +1738,8 @@ mod tests {
         assert!(!failed, "{said}");
         let (request, messages) = save_asked(&f, &asking);
         f.script(vec![vec![]]);
+        // A rejection still reaches the lead even if the pull just closed.
+        ended_pull(&f, 12, ItemState::ClosedUnmerged, 1);
         let reply = f
             .answer(&request, false, Some("Not this one."))
             .await
@@ -1207,6 +1757,7 @@ mod tests {
         assert!(f.github.reviews.lock().unwrap().is_empty());
         f.messages(&id, messages + 2).await;
 
+        f.github.pulls.lock().unwrap().remove(&12);
         let (failed, said) = use_tool(&f, &holding, TOOL, hold.clone()).await;
         assert!(!failed, "{said}");
         assert!(pauses.release_merge("ship"));
@@ -1491,7 +2042,7 @@ mod tests {
         f.agent.shutdown().await;
     }
 
-    /// HOLD-2 (#2339): a pull request that closed without merging while the owner read the
+    /// HOLD-2 (#2339): a pull request that closed without merging after the owner approved the
     /// review gets the same offer: approving the review posts nothing and says when it closed,
     /// and the session asks the owner to file the findings as an issue instead, with no turn of
     /// the lead's until they answer; the merge hold taken for the review is released. A review
@@ -1515,6 +2066,7 @@ mod tests {
         assert!(!failed, "{said}");
         let (request, messages) = save_asked(&f, &asking);
         let closed = ended_pull(&f, 12, ItemState::ClosedUnmerged, 2);
+        *f.github.open_once.lock().unwrap() = Some(12);
         let reply = f.answer(&request, true, None).await.unwrap();
         let at = crate::runs::utc(closed / 1000);
         assert_eq!(
