@@ -104,6 +104,8 @@ pub(super) struct Slots {
     /// How many tasks joined the queue so far.
     arrivals: u64,
     pub(super) machine: Option<MachineInfo>,
+    /// What holds the checks waiting on the machine, as of `machine` ([`Machine::check_holds`]).
+    check_holds: Vec<String>,
     machine_load_failed: bool,
     /// Why the next task waits with a slot free, what it waits for first: the machine is short
     /// of resources, or runs as many tasks as its budget allows. Empty when neither holds it.
@@ -355,8 +357,13 @@ impl Slots {
                 None
             }
         };
-        let changed = self.machine != next;
+        let check_holds = next
+            .as_ref()
+            .map(|load| machine.check_holds(load))
+            .unwrap_or_default();
+        let changed = self.machine != next || self.check_holds != check_holds;
         self.machine = next;
+        self.check_holds = check_holds;
         changed
     }
 
@@ -440,6 +447,7 @@ impl Slots {
             } else {
                 self.held.clone()
             },
+            check_holds: self.check_holds.clone(),
             quota: None,
         }
     }
@@ -490,7 +498,7 @@ impl Slots {
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
     /// withheld from it (#1214): its slots and whether there's room, without the machine, what
-    /// it holds the queue for or what the agent's work keeps on it.
+    /// it holds the queue or its checks for, or what the agent's work keeps on it.
     fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
         let mut load = self.load_for(peer, serves, paused);
         if let Message::Load {
@@ -499,6 +507,7 @@ impl Slots {
             machine_withheld,
             housekeeping,
             queue_holds,
+            check_holds,
             ..
         } = &mut load
         {
@@ -507,6 +516,7 @@ impl Slots {
             *machine_withheld = true;
             *housekeeping = None;
             queue_holds.clear();
+            check_holds.clear();
         }
         load
     }
@@ -1389,6 +1399,62 @@ mod tests {
         drop(running);
         wait_for(&[]).await;
         started.await.expect("the task starts");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4247: a boss knows what holds the checks waiting on a peer's machine, and that
+    /// nothing does once they run; a peer its readings are withheld from (#1214) isn't told.
+    #[tokio::test]
+    async fn a_boss_hears_what_holds_a_peers_waiting_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let report = Machine::open(home.path()).unwrap().load().unwrap().unwrap();
+        let limit = std::num::NonZeroUsize::new(report.check_slots.unwrap() as usize).unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        worker.machine_home = Some(home.path().to_path_buf());
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_path_buf(),
+            limit,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let every_slot = slots.acquire_with(None, true, |_| {}).await.unwrap();
+        let waiter = tokio::spawn(async move { slots.acquire(|_| {}).await });
+        let (view, id) = (&boss, worker.id());
+        let wait_for = |holds: Vec<String>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while view
+                    .queue_at(&id)
+                    .is_none_or(|queue| queue.check_holds != holds)
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the boss knows what holds the peer's checks");
+        };
+        wait_for(vec![crate::check_slots::waiting_text(limit.get())]).await;
+        let withheld = {
+            let slots = worker.inner.slots.lock().unwrap();
+            slots.load_without_machine(&boss.id(), true, false)
+        };
+        let Message::Load { check_holds, .. } = withheld else {
+            panic!("a load report");
+        };
+        assert!(check_holds.is_empty());
+        drop(every_slot);
+        waiter.await.unwrap().unwrap();
+        wait_for(Vec::new()).await;
         boss.shutdown().await;
         worker.shutdown().await;
     }

@@ -300,12 +300,11 @@ function reportedHold(progress) {
 
 /** What holds the queue of `peer`, which has free slots of its own: `queue`, the words for the
  * next queued task first, and `checks`, those for what holds only its machine's checks. Only the
- * peer knows what holds its queue: this agent's tasks there (`own`) report it, and its load says
- * it whoever's tasks wait (`queue.holds`; not from an older release). Its machine's readings
- * can't tell: its tasks may wait only for a folder, it may start them whatever its floors, and
- * its budget counts its own Proofkin home's tasks, not its WSL guests'. They tell what holds the
- * checks waiting there, except for an agent in WSL counted with its Windows host (#2268), which
- * `budgets` leaves out: those are the host's. */
+ * peer knows what holds either: this agent's tasks there (`own`) report it, and its load says it
+ * whoever's work waits (`queue.holds`, `queue.check_holds`; not from an older release). Its
+ * machine's readings can't tell: its tasks may wait only for a folder, it may start work whatever
+ * its floors and ceiling, and its budget and check slots count its own Proofkin home's work, while
+ * the readings of a Windows host and its WSL guests are counted together (#2268). */
 function peerQueueHolds(peer, own) {
   const places = peer.queue?.tasks ?? [];
   const place = (t) => places.find(({ origin }) => origin && (t.step
@@ -317,15 +316,9 @@ function peerQueueHolds(peer, own) {
   for (const hold of reports.map(reportedHold).filter(Boolean)) {
     if (!queue.has(hold.kind)) queue.set(hold.kind, hold.words);
   }
-  const checks = [];
-  const m = peer.machine;
-  const itsOwn = m?.budgets?.enforced?.[peer.name] != null || m?.budgets?.without?.includes(peer.name);
-  // The processors and check slots never keep a task from starting, only a check that waits.
-  if (itsOwn && m.checks_waiting > 0) {
-    if (machineCrossings(m).some(({ kind }) => kind === "cpu")) checks.push("cpu");
-    if (m.check_slots == null || m.checks_running >= m.check_slots) checks.push("check");
-  }
-  return { queue: [...queue.values()], checks: checks.filter((kind) => !queue.has(kind)).map((kind) => holdWords(kind)) };
+  const checks = (peer.queue?.check_holds ?? []).map((text) => reportedHold({ phase: "queued", text }))
+    .filter((hold) => hold && !queue.has(hold.kind));
+  return { queue: [...queue.values()], checks: checks.map(({ words }) => words) };
 }
 
 /** How busy the peer says it is, with the latest progress of our own tasks there, and what
@@ -1480,8 +1473,8 @@ function machineNotes(peers) {
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
  * defaults (as the agent holds work back): memory and disk under their floors, CPU over its
- * ceiling, each as its `kind` and the warning's `text`. */
-function machineCrossings(m) {
+ * ceiling. */
+function machineWarnings(m) {
   const r = m.resources;
   if (!r) return [];
   const GIB = 2 ** 30;
@@ -1491,28 +1484,24 @@ function machineCrossings(m) {
     const tenths = Math.ceil((bytes * 10) / GIB);
     return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
   };
-  const crossings = [];
+  const warnings = [];
   if (n(r.memory_total) && n(r.memory_available) && r.memory_total > 0) {
     const min = limits.memory_floor ?? Math.max(Math.floor(r.memory_total / 10), 2 * GIB);
     if (r.memory_available < min) {
-      crossings.push({ kind: "memory", text: `Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}` });
+      warnings.push(`Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}`);
     }
   }
   for (const disk of [r.home_disk, ...(r.worktree_disks || [])].filter(Boolean)) {
     const min = limits.disk_floor ?? Math.max(Math.floor(disk.total / 10), 10 * GIB);
     if (disk.total > 0 && disk.free < min) {
-      crossings.push({ kind: "disk", text: `Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}` });
+      warnings.push(`Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}`);
     }
   }
   const ceiling = limits.cpu_ceiling ?? 90;
   if (n(r.cpu_percent) && r.cpu_percent > ceiling) {
-    crossings.push({ kind: "cpu", text: `CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%` });
+    warnings.push(`CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%`);
   }
-  return crossings;
-}
-
-function machineWarnings(m) {
-  return machineCrossings(m).map(({ text }) => text);
+  return warnings;
 }
 
 /** A machine's row in the connected peers list: its heading with its mark (#1816), that this

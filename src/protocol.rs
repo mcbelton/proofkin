@@ -290,6 +290,12 @@ pub enum Message {
         /// for a folder, and when its machine's readings are withheld. Older agents omit it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queue_holds: Vec<String>,
+        /// What holds the checks waiting in the sender's own Proofkin home, in the words of a
+        /// waiting check's progress (#4247): the floors and ceiling it looks at, then its check
+        /// slots, all in use. Empty with none waiting, when it can't tell, and when its machine's
+        /// readings are withheld. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        check_holds: Vec<String>,
         /// The receiver's hourly task quota on the sender (#2205): none when the receiver may
         /// not delegate to it. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3223,6 +3229,7 @@ mod tests {
                 housekeeping: None,
                 queue: Vec::new(),
                 queue_holds: Vec::new(),
+                check_holds: Vec::new(),
                 quota: None,
             }
         );
@@ -3248,6 +3255,7 @@ mod tests {
             housekeeping: None,
             queue: Vec::new(),
             queue_holds: Vec::new(),
+            check_holds: Vec::new(),
             quota: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();

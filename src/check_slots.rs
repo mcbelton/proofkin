@@ -230,6 +230,30 @@ impl Machine {
         gauge.holds_with(Work::Task, &volumes, &self.limits())
     }
 
+    /// Every reason the checks waiting in `load`, this machine's own report, can't start now
+    /// (#4247): its memory, disk space or processors, unless this agent starts work without
+    /// looking at them (`PROOFKIN_RESOURCE_FLOORS=off`), then its check slots, all in use. Empty
+    /// with no check waiting. `load` counts this Proofkin home's checks alone, as its slots do.
+    pub fn check_holds(&self, load: &MachineInfo) -> Vec<String> {
+        if load.checks_waiting == 0 {
+            return Vec::new();
+        }
+        let mut holds = self.admission.as_ref().map_or_else(Vec::new, |gauge| {
+            gauge.holds_with(
+                Work::Check,
+                std::slice::from_ref(&self.home),
+                &self.limits(),
+            )
+        });
+        if load
+            .check_slots
+            .is_some_and(|slots| load.checks_running >= slots)
+        {
+            holds.push(waiting_text(load.checks_running as usize));
+        }
+        holds
+    }
+
     /// Why a task running here may be slowed by the machine's load (#3365): its memory or disk
     /// space is under its floor, or its agents run as many tasks as its budget allows, others
     /// besides that task among them. None when neither, or it can't tell.
@@ -1027,6 +1051,39 @@ mod tests {
         drop(two);
         drop(check);
         assert_eq!(counts(), (0, 0, 0));
+    }
+
+    /// Issue #4247: while checks wait, a machine says what holds them: what its agent admits
+    /// checks by, and its check slots only when all are known to be in use.
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_says_what_holds_its_waiting_checks() {
+        use crate::resources::fake::Fake;
+        let home = tempfile::tempdir().unwrap();
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.cpu = 95);
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            gauge.read(home.path(), None);
+        }
+        let mut looking = Machine::open(home.path()).unwrap().with_gauge(gauge);
+        // As with PROOFKIN_RESOURCE_FLOORS=off.
+        let mut unlooking = Machine::open(home.path()).unwrap();
+        (looking.check_slots, unlooking.check_slots) = (Some(1), Some(1));
+        let holds = |machine: &Machine| machine.check_holds(&machine.load().unwrap().unwrap());
+        let slots = one_slot(home.path());
+        let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        assert!(holds(&looking).is_empty(), "no check waits");
+
+        let mut waiting = Box::pin(slots.acquire(|_| {}));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let cpu = "waiting for the processors: 95% busy over the last minute, the ceiling is 90%";
+        let full = "waiting for a check slot on this machine (1 check running)";
+        assert_eq!(holds(&looking), [cpu, full]);
+        assert_eq!(holds(&unlooking), [full]);
+        unlooking.check_slots = None;
+        assert!(holds(&unlooking).is_empty(), "it can't tell the slots");
+        drop(check);
+        assert_eq!(holds(&looking), [cpu], "a slot is free");
     }
 
     #[test]

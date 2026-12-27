@@ -217,8 +217,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   The peer itself says what holds its queue, whoever's tasks wait there; one on an older
   release, or one that withholds its machine's readings, says it only of your own tasks.
   Busy processors ("waiting for CPU") and full check slots ("waiting for a check slot") hold
-  a machine's checks, not its queued tasks, so while checks wait there the tooltip gives them
-  apart, after "Holding its machine's checks". The squad's line, and a queued step's card and
+  a machine's checks, not its queued tasks, so the tooltip gives what the peer says holds the
+  checks waiting there apart, after "Holding its machine's checks". A peer on an older release
+  doesn't say it. The squad's line, and a queued step's card and
   plan graph in **Tasks** ("Waiting for memory", "Waiting: machine at 5 of 5"), use the same
   words. A peer whose own slots are all busy, or that reports nothing holding its queue, shows
   only its counts, as in "4/4 busy · 2 queued".

@@ -3,7 +3,7 @@
     {
       "id": "PEER-QUEUE-HOLDS-4247-1",
       "area": "ui",
-      "claim": "A connected peer with queued tasks and free task slots of its own says on its badge, after the queue's count, what holds the next queued task (issue #4247), such as 1/4 busy · 1 queued: waiting for memory. The hold is the one the boss's own next task in that queue reports, else the one the peer reports for its queue, whoever's tasks wait there: memory or disk space under its floor, or its task budget in use (machine at 5 of 5). The machine's readings alone never say its queue is held. Any other hold is in the tooltip, with what holds only the machine's checks while checks wait there (the processors or a check slot). An agent in WSL counted with its Windows host isn't held by the host's readings or budget. The squad's line, a queued task's waiting text in Tasks and its card on the plan graph use the same words, and the task's progress line keeps what was measured. The badge reads as before with every slot busy, with nothing queued, with only tasks waiting for a folder, and for a peer that reports no hold, an older release among them.",
+      "claim": "A connected peer with queued tasks and free task slots of its own says on its badge, after the queue's count, what holds the next queued task (issue #4247), such as 1/4 busy · 1 queued: waiting for memory. The hold is the one the boss's own next task in that queue reports, else the one the peer reports for its queue, whoever's tasks wait there: memory or disk space under its floor, or its task budget in use (machine at 5 of 5). The machine's readings alone never say its queue is held. Any other hold is in the tooltip, with what the peer says holds only its machine's checks (such as the processors or a check slot), never guessed from the machine's readings. An agent in WSL counted with its Windows host isn't held by the host's readings or budget. The squad's line, a queued task's waiting text in Tasks and its card on the plan graph use the same words, and the task's progress line keeps what was measured. The badge reads as before with every slot busy, with nothing queued, with only tasks waiting for a folder, and for a peer that reports no hold, an older release among them.",
       "tests": [
         "ui::peer_badges_show_work_waiting_outside_task_slots",
         "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
@@ -18,6 +18,15 @@
       "tests": [
         "lib::agent::slots::a_load_tells_what_the_machine_holds_the_queue_for",
         "lib::agent::slots::a_boss_hears_what_holds_another_bosss_queued_task"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-HOLDS-4247-3",
+      "area": "agents",
+      "claim": "While checks wait in its own Proofkin home, an agent tells its peers in its load report what holds them (issue #4247): memory, disk space or the processors past the limits it admits checks by, and its check slots once they are all in use. It tells none with no check waiting, for limits it doesn't look at (PROOFKIN_RESOURCE_FLOORS=off), for check slots when it doesn't know how many there are or one is free, or to a peer its machine's readings are withheld from.",
+      "tests": [
+        "lib::check_slots::a_machine_says_what_holds_its_waiting_checks",
+        "lib::agent::slots::a_boss_hears_what_holds_a_peers_waiting_checks"
       ]
     }
   ]

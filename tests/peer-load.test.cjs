@@ -150,12 +150,27 @@ const two = held(machineWith(), [later, queuedStep(forMemory)], "waiting for mem
   { load: { ...load4, queued: 2 }, queue: { ranked: true, tasks: places } });
 assert(two.includes("Also holding its queue: waiting for disk"));
 
-// The processors and check slots hold checks, not a task's start: readings of them alone leave
-// the badge as it was, and the tooltip says them.
-const checks = held(machineWith({ checks_running: 2, checks_waiting: 1 }, { cpu_percent: 95 }), [], null);
-assert(checks.includes("Holding its machine's checks: waiting for CPU; waiting for a check slot"));
-assert(!held(machineWith({}, { cpu_percent: 95 }), [], null).includes("Holding its machine's checks"),
-  "busy processors hold nothing with no check waiting");
+// The processors and check slots hold checks, not a task's start: the peer says what holds its
+// machine's checks, which leaves the badge as it was and is in the tooltip.
+const cpuHold = "waiting for the processors: 95% busy over the last minute, the ceiling is 90%";
+const slotHold = "waiting for a check slot on this machine (2 checks running)";
+const checksLine = (machine, ...check_holds) =>
+  held(machine, [], null, { queue: { ranked: true, tasks: [], check_holds } })
+    .match(/Holding its machine's checks: .*/)?.[0];
+const busyChecks = machineWith({ checks_running: 2, checks_waiting: 1 }, { cpu_percent: 95 });
+assert.equal(checksLine(busyChecks, cpuHold, slotHold),
+  "Holding its machine's checks: waiting for CPU; waiting for a check slot");
+// It starts checks however busy its processors are (PROOFKIN_RESOURCE_FLOORS=off).
+assert.equal(checksLine(busyChecks, slotHold), "Holding its machine's checks: waiting for a check slot");
+// A Windows host's two check slots are full; the two of its idle WSL guest are counted with them.
+assert.equal(checksLine(machineWith({ checks_running: 2, checks_waiting: 1, check_slots: 4 }), slotHold),
+  "Holding its machine's checks: waiting for a check slot");
+// A peer on an older release doesn't say, and its readings can't tell.
+assert.equal(checksLine(busyChecks), undefined);
+assert.equal(checksLine(machineWith({ checks_waiting: 1, check_slots: undefined })), undefined);
+// What holds its queue too is said once.
+assert(!held(machineWith({ checks_waiting: 1 }, lowMemory), [], "waiting for memory",
+  { queue: { ranked: true, tasks: [], holds: [memoryHold], check_holds: [memoryHold] } }).includes("machine's checks"));
 
 // As before: every slot busy, nothing queued, only folder waits, or no hold reported (an older
 // peer).

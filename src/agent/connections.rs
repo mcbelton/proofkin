@@ -1966,6 +1966,7 @@ async fn run_connection(
         relays_events,
         queue: Vec::new(),
         queue_holds: Vec::new(),
+        check_holds: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
@@ -2504,6 +2505,7 @@ async fn run_connection(
                     housekeeping,
                     queue,
                     queue_holds,
+                    check_holds,
                     quota,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
@@ -2519,10 +2521,13 @@ async fn run_connection(
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
                         // Where this agent's tasks wait in its queue (#1839), and what its machine
-                        // holds that queue for (#4247).
-                        let requeued = handle.queue != queue || handle.queue_holds != queue_holds;
+                        // holds that queue and its checks for (#4247).
+                        let requeued = handle.queue != queue
+                            || handle.queue_holds != queue_holds
+                            || handle.check_holds != check_holds;
                         handle.queue = queue;
                         handle.queue_holds = queue_holds;
+                        handle.check_holds = check_holds;
                         let reported = requeued || handle.housekeeping != housekeeping;
                         handle.housekeeping = housekeeping;
                         let load = Some(PeerLoad {
@@ -2990,6 +2995,7 @@ pub(super) mod tests {
                 relays_events: false,
                 queue: Vec::new(),
                 queue_holds: Vec::new(),
+                check_holds: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,
                 tx,
