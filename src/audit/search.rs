@@ -43,6 +43,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("inbox_act", Kind::InboxAct),
     ("inbox_delete", Kind::InboxDelete),
     ("inbox_done", Kind::InboxDone),
+    ("branch_removed", Kind::BranchRemoved),
 ];
 
 /// What an entry is about (see [`KINDS`]).
@@ -73,6 +74,7 @@ pub enum Kind {
     InboxAct,
     InboxDelete,
     InboxDone,
+    BranchRemoved,
 }
 
 impl Kind {
@@ -177,6 +179,7 @@ impl AuditRecord {
             Self::InboxAct(r) => r.ts_ms,
             Self::InboxDelete(r) => r.ts_ms,
             Self::InboxDone(r) => r.ts_ms,
+            Self::BranchRemoved(r) => r.ts_ms,
         }
     }
 
@@ -208,6 +211,7 @@ impl AuditRecord {
             Self::InboxAct(_) => Kind::InboxAct,
             Self::InboxDelete(_) => Kind::InboxDelete,
             Self::InboxDone(_) => Kind::InboxDone,
+            Self::BranchRemoved(_) => Kind::BranchRemoved,
         }
     }
 
@@ -224,6 +228,7 @@ impl AuditRecord {
             Self::InboxDelete(_) | Self::InboxDone(_) => By::You,
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
+            Self::BranchRemoved(_) => By::Boss,
             Self::MergeHold(r) => match r.from {
                 Some(PlanActionFrom::Lead) => By::Lead,
                 // The plan's own merge=hold.
@@ -336,6 +341,7 @@ impl AuditRecord {
             Self::InboxAct(r) => r.describe(),
             Self::InboxDelete(r) => r.describe(),
             Self::InboxDone(r) => r.describe(),
+            Self::BranchRemoved(r) => r.describe(),
         }
     }
 

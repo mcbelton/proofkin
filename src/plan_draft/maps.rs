@@ -188,8 +188,13 @@ pub(super) fn section(
 ) -> String {
     let wanted = |key: &str| {
         project.is_none_or(|project| {
-            let slug = key.split_once('/').map_or(key, |(_, slug)| slug);
-            project.repos.iter().any(|r| r.eq_ignore_ascii_case(slug))
+            key.split_once('/').is_some_and(|(host, slug)| {
+                let repo = crate::project::StepRepo {
+                    host: Some(host.to_owned()),
+                    slug: slug.to_owned(),
+                };
+                project.rank(&repo).is_some()
+            })
         })
     };
     let mut bodies: Vec<_> = maps

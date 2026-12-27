@@ -96,6 +96,8 @@ pub struct IndexedRun {
     pub(crate) backlog: crate::backlog::follow::Saved,
     /// The merged pull of a version bump, for the next release's redraft.
     pub(crate) bump: Option<crate::pulls::retry::PullRef>,
+    /// What its workers are told of the branches its steps left there (#4182).
+    pub(crate) branches: crate::branch_needs::RunBranches,
 }
 
 impl IndexedRun {
@@ -107,6 +109,7 @@ impl IndexedRun {
             superseding: RunFacts::of(run),
             backlog: crate::backlog::follow::Saved::of(run),
             bump: crate::repo_lessons::release_flow::merged_bump(run),
+            branches: crate::branch_needs::RunBranches::of(run),
         }
     }
 

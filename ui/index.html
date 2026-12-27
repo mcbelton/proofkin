@@ -3151,21 +3151,21 @@
   <template>
     <form method="dialog" id="project-form" novalidate>
       <h2 id="project-h">New project</h2>
-      <p class="muted small">A project plans an app's repositories together, such as its web app, API and infrastructure. In a plan, <span class="mono">project: name</span> tracks the run in the project's tracker, and its pull requests merge in the project's order: one in a repository waits until the plan's pull requests in the repositories above it merge.</p>
+      <p class="muted small">A project plans an app's repositories together, such as its web app, API and infrastructure; one repository is enough. In a plan, <span class="mono">project: name</span> tracks the run in the project's tracker, and its pull requests merge in the project's order: one in a repository waits until the plan's pull requests in the repositories above it merge.</p>
       <label class="field">
         <span>Project name</span>
-        <input id="project-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. shop">
+        <input id="project-name" type="text" maxlength="64" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="e.g. shop">
       </label>
       <label class="field">
-        <span>Repositories, in the order their changes land</span>
-        <textarea id="project-repos" rows="4" spellcheck="false" autocomplete="off" aria-describedby="project-repos-hint" placeholder="acme/infra&#10;acme/api&#10;acme/web"></textarea>
+        <span>Repositories</span>
+        <textarea id="project-repos" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="project-repos-hint" placeholder="acme/infra&#10;acme.ghe.com/acme/api&#10;https://dev.azure.com/acme/shop/_git/web"></textarea>
       </label>
-      <p class="muted small" id="project-repos-hint">One owner/repo per line, at least two. Put first the one whose changes others depend on: the API before the web app that calls it.</p>
+      <p class="muted small" id="project-repos-hint">One or more, one per line, in the order their changes land: the API before the web app that calls it. Write <span class="mono">owner/repo</span> for that name on any host, <span class="mono">host/owner/repo</span> for the one on that host, or an Azure Repos URL.</p>
       <label class="field">
         <span>Tracker <span class="muted">(optional)</span></span>
-        <input id="project-tracker" type="text" spellcheck="false" autocomplete="off" placeholder="owner/repo" aria-describedby="project-tracker-hint">
+        <input id="project-tracker" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="acme/tasks" aria-describedby="project-tracker-hint">
       </label>
-      <p class="muted small" id="project-tracker-hint">The repository whose issues track the project's plans. Empty: the first repository.</p>
+      <p class="muted small" id="project-tracker-hint">Where the project's plans are tracked: a repository's issues, as <span class="mono">owner/repo</span> or <span class="mono">host/owner/repo</span>, or Azure Boards, as <span class="mono">ado:organization/project</span>. Empty: <span id="project-tracker-first">the first repository</span>, or its project's Azure Boards if it is on Azure Repos.</p>
       <p class="form-error" id="project-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="project-cancel">Cancel</button>

@@ -3131,6 +3131,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         state: state_of(pr).unwrap_or("OPEN").to_owned(),
         conflict,
         head,
+        head_author: None,
         base,
         base_commit: None,
         merge_state: merge_state.map(str::to_owned),

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-CONVENTIONS-HOST-4183",
+      "area": "plans",
+      "claim": "A plan's step follows the plan conventions of its folder's repository on that repository's own host: the same owner/repo linked on two hosts is two repositories, each with its own conventions, and Azure Repos' several hosts are one (issue #4183).",
+      "tests": [
+        "lib::plan::conventions::a_step_follows_the_conventions_of_its_repository_on_its_own_host"
+      ]
+    },
+    {
+      "id": "PROJECT-STILL-FIRST-4183",
+      "area": "plans",
+      "claim": "A project that names no tracker, changed in Settings, stays tracked as the repository it was given first while that is one of its repositories, also when another now lands before it, its URL is written in another form, or its host is named or left out (issue #4183).",
+      "tests": [
+        "lib::project::a_changed_project_stays_tracked_as_its_first_repository_in_any_form",
+        "ui::settings_makes_and_removes_a_project_of_three_repositories",
+        "ui::the_project_form_takes_hosts_and_shows_each_error_by_its_field"
+      ]
+    }
+  ]
+}

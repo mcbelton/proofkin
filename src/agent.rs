@@ -24,6 +24,7 @@ use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
 
 mod approvals;
+mod branch_needs;
 mod cancelled_checks;
 mod catalogs;
 mod chat;
@@ -337,6 +338,9 @@ pub struct AgentConfig {
     /// worktree build caches, this agent cleans by itself, hourly and when one of its tasks
     /// ends, by its owner's limits (see [`crate::housekeeping`]). None: it cleans none.
     pub housekeeping: Option<crate::profile::Profile>,
+    /// The profile whose runs it tells its workers of: what they still need of the branches
+    /// their steps' tasks left there (see [`crate::branch_needs`]). None: it tells none.
+    pub branch_needs: Option<crate::profile::Profile>,
 }
 
 impl AgentConfig {
@@ -408,6 +412,7 @@ impl AgentConfig {
             commit_author: None,
             repo_link_profile: None,
             housekeeping: None,
+            branch_needs: None,
         }
     }
 }
@@ -1238,6 +1243,8 @@ struct PullAsks {
     /// Run a review round now on every open thread, the declined ones included (#1388).
     /// `Some` holds that round's grants (empty for an ordinary ask).
     address_reviews: Mutex<Option<Vec<String>>>,
+    /// Taken on acquiring the first slot, or returned after cancellation, never both.
+    pending_round: Mutex<Option<crate::pulls::RoundRequest>>,
     /// Report only, never permissions: the grants to include in the step's signed output.
     round_grants: Mutex<Vec<String>>,
     /// Whether `round_grants` has those of the rounds before this step moved here or its agent
@@ -1448,6 +1455,11 @@ struct Inner {
     served_finished: Notify,
     /// Wakes its housekeeping when one of its tasks ends (see [`AgentConfig::housekeeping`]).
     housekeeping_due: Notify,
+    /// What its bosses' runs still need of its tasks' branches (#4182).
+    heard: branch_needs::Heard,
+    /// Its runs going on that resume others, but the web UI's (see
+    /// [`Agent::resume_in_progress`]).
+    resuming: watch::Sender<branch_needs::Resuming>,
     /// Peers reported via `PeerConnected` and not yet via `PeerDisconnected`.
     announced: Mutex<HashSet<EndpointId>>,
     /// Alerts for allowlisted peers that weren't connected, with when they were
@@ -1749,6 +1761,8 @@ impl Agent {
             served: Mutex::default(),
             served_finished: Notify::new(),
             housekeeping_due: Notify::new(),
+            heard: branch_needs::Heard::new(config.housekeeping.clone()),
+            resuming: watch::Sender::default(),
             announced: Mutex::new(HashSet::new()),
             held: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(first_task_id(config.task_ids.as_deref())),
@@ -1855,6 +1869,10 @@ impl Agent {
         }
         if let Some(profile) = config.housekeeping {
             tokio::spawn(inner.clone().watch_housekeeping(profile));
+            tokio::spawn(inner.clone().keep_branch_needs());
+        }
+        if let Some(profile) = config.branch_needs {
+            tokio::spawn(inner.clone().watch_branch_needs(profile));
         }
         // When it is up, and the allowlisted peers that don't connect once it starts (#1943).
         let started = inner.presence.start();

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{State, Verdict, key};
 use crate::plan::Plan;
 use crate::profile::Profile;
-use crate::repo_account::RepoRef;
+use crate::tracker::WorkRepos;
 
 /// What the card of a held pull request says, and its merge's reason: "held: main is failing
 /// (#7)".
@@ -98,14 +98,14 @@ pub fn holding_run(
     state.holds(slug, closes)
 }
 
-/// The issue plan `plan`, whose run works in repository `work`, tracks its run on (`track: #N`),
+/// The issue plan `plan`, whose run works in `repos`, tracks its run on (`track: #N`),
 /// as `owner/repo#N`, if it names one: its pull requests fix it, though their Closes name the
 /// run's step issues instead (#3851).
-pub fn tracked(profile: &Profile, plan: &Plan, work: Option<&RepoRef>) -> Option<String> {
+pub fn tracked(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<String> {
     let issue = plan.run_issue()?;
     let repo = match issue.repo() {
         Some(repo) => repo.to_owned(),
-        None => crate::tracker::run_repository(profile, plan, work)
+        None => crate::tracker::run_repository(profile, plan, repos)
             .ok()
             .flatten()?,
     };
@@ -213,10 +213,10 @@ pub struct PlanIssue {
     pub verdict: Option<Verdict>,
 }
 
-/// The `P0` issue the boss took that plan `plan` works on (see [`super::plan_issue`]), if it
-/// works on one.
-pub fn issue_of_plan(profile: &Profile, plan: &Plan) -> Option<PlanIssue> {
-    let tracker = crate::tracker::plans_repository(profile, plan)
+/// The `P0` issue the boss took that plan `plan`, whose run works in `repos`, works on (see
+/// [`super::plan_issue`]), if it works on one.
+pub fn issue_of_plan(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<PlanIssue> {
+    let tracker = crate::tracker::plans_repository(profile, plan, repos)
         .ok()
         .flatten();
     let (repo, number) = super::plan_issue(plan, tracker.as_deref())?;

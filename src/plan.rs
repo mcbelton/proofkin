@@ -141,6 +141,7 @@ pub(crate) use escalation::Escalations;
 pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
+pub(crate) use finished_runs::shipped_by;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
@@ -148,7 +149,10 @@ pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
-pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at, with_agent};
+pub(crate) use parsing::{
+    continuation_after, is_option, parse_timeout, parse_tracker, split_tracker_host, step_text_at,
+    with_agent,
+};
 pub use placement::{Choice, choose_peer, model_wait};
 pub(crate) use placement::{off_machine, pause_wait};
 pub use priority::{
@@ -1866,9 +1870,9 @@ pub struct RunContext {
     /// The plan's ID (see [`crate::runs::RunRecord::plan`]), sent with each step as well:
     /// a pull request step's description names it.
     pub plan: Option<u64>,
-    /// The repository its steps work in, when it is one: its tracker may be the one that
-    /// repository maps to (see [`crate::tracker::run_repository`]).
-    pub work: Option<crate::repo_account::RepoRef>,
+    /// The repositories its steps work in: its tracker may be the one they or its project map to
+    /// (see [`crate::tracker::run_repository`]).
+    pub repos: crate::tracker::WorkRepos,
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,
@@ -2241,6 +2245,8 @@ struct StepRoute {
     /// The open pull request of a moved pull request step, which it takes over where it
     /// moved (#1309).
     pull: Option<crate::resume::ContinuedPull>,
+    /// The request whose queued worker we asked to stop, not permission to replay it.
+    queued_request: Option<crate::pulls::RoundRequest>,
     /// The member of its squad the boss moved a step to (#1670, #1714): a pull request step, for
     /// a round its peer couldn't start, or a squad step queued on its member, as one that can
     /// start it now. It goes there while that member can take it and its owner hasn't moved it

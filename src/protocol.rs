@@ -333,6 +333,16 @@ pub enum Message {
         /// after the grace. Older peers ignore it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         repairs: Vec<u64>,
+        /// What the requester's runs still need of the branches its done steps' tasks left at
+        /// this worker (#4182), at most a hundred a message: sent, with no steps or repairs,
+        /// once the worker connects and again when it changes. The worker keeps the last word
+        /// on each task the requester gave it. Older peers ignore it.
+        #[serde(
+            default,
+            deserialize_with = "crate::branch_needs::readable",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        branches: Vec<crate::branch_needs::BranchNeed>,
     },
     /// The requester's new rank for its task `task_id` (#1839): its plan's priority changed,
     /// its owner moved it in line by hand, or it moved up for waiting past the limit. The
@@ -1889,6 +1899,14 @@ pub struct Progress {
     /// A pull request step always sends it, except from workers older than #4022.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_answer: Option<u64>,
+    /// Set locally by the boss so it can name the request even if the worker
+    /// disconnects without confirming cancellation.
+    #[serde(skip)]
+    pub queued_request: Option<crate::pulls::RoundRequest>,
+    /// For a pull request step: the round its owner asked for that waits for its first slot
+    /// (#3962). Every progress says so while it waits. Older agents don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_round: Option<crate::pulls::RoundRequest>,
     /// The pull request step's CI didn't start on its head: its owner may ask it to start
     /// it again now (#1367).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3380,6 +3398,7 @@ mod tests {
         let message = Message::KeptSteps {
             task_ids: vec![1285, 1301],
             repairs: Vec::new(),
+            branches: Vec::new(),
         };
         let wire = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
@@ -3387,6 +3406,76 @@ mod tests {
             serde_json::from_str::<Older>(&wire).unwrap(),
             Older::Unknown
         );
+    }
+
+    /// Issue #4182: a worker that knows kept steps but not what runs need of its branches reads
+    /// the message as one that names no step, so it goes on as before; a boss older than that
+    /// says nothing of them; and a word this release can't read is left out, not the message.
+    #[test]
+    fn what_runs_need_of_branches_round_trips_and_older_workers_ignore_it() {
+        use crate::branch_needs::{BranchNeed, MergedPull, Need};
+
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            KeptSteps {
+                task_ids: Vec<u64>,
+                #[serde(default)]
+                repairs: Vec<u64>,
+            },
+        }
+
+        let word = |task_id, need| BranchNeed {
+            task_id,
+            run: "20261001-120000-abcd".into(),
+            step: "build".into(),
+            ended: 1_790_000_000,
+            need,
+        };
+        let pulls = vec![MergedPull {
+            number: 42,
+            at: 1_790_000_600,
+        }];
+        let (run, at) = ("20261002-120000-abcd".to_owned(), 1_790_090_000);
+        let message = Message::KeptSteps {
+            task_ids: Vec::new(),
+            repairs: Vec::new(),
+            branches: vec![
+                word(3, Need::Merged { pulls }),
+                word(4, Need::Superseded { run, at }),
+                word(5, Need::Going),
+                word(
+                    6,
+                    Need::MayResume {
+                        stopped: true,
+                        patch_not_kept: true,
+                        strict: false,
+                    },
+                ),
+                word(7, Need::NotMerged),
+            ],
+        };
+        let wire = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
+        assert_eq!(
+            serde_json::from_str::<Older>(&wire).unwrap(),
+            Older::KeptSteps {
+                task_ids: Vec::new(),
+                repairs: Vec::new(),
+            }
+        );
+
+        // From a newer boss: a reason this release doesn't know keeps the branch.
+        let newer = r#"{"type":"kept_steps","task_ids":[],"branches":[
+            {"task_id":3,"run":"r1","step":"build","need":{"state":"on_hold","by":"Ann"}},
+            {"task_id":"four"},
+            {"task_id":5,"run":"r1","step":"test","need":{"state":"going"}}]}"#;
+        let Message::KeptSteps { branches, .. } = serde_json::from_str(newer).unwrap() else {
+            panic!("not kept steps");
+        };
+        let read: Vec<_> = branches.iter().map(|w| (w.task_id, &w.need)).collect();
+        assert_eq!(read, [(3, &Need::Unknown), (5, &Need::Going)]);
+        assert!(branches.iter().all(BranchNeed::needed));
     }
 
     #[test]
@@ -3405,6 +3494,7 @@ mod tests {
         let message = Message::KeptSteps {
             task_ids: vec![3],
             repairs: vec![7],
+            branches: Vec::new(),
         };
         let wire = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
@@ -3418,6 +3508,7 @@ mod tests {
             Message::KeptSteps {
                 task_ids: vec![3],
                 repairs: Vec::new(),
+                branches: Vec::new(),
             }
         );
 

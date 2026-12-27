@@ -79,7 +79,7 @@ impl Planner for WebUi {
         };
         Ok(WorkRepos {
             known: vec![repo_ref(repo)],
-            unknown: Vec::new(),
+            ..WorkRepos::default()
         })
     }
 

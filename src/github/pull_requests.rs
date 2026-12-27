@@ -140,15 +140,18 @@ impl GithubCredentials {
                         baseRefChanges: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }
                         author { login }
                         mergedBy { login }
-                        commits(last: 1) { nodes { commit { oid statusCheckRollup { state
-                            contexts(first: 100) { pageInfo { hasNextPage } nodes {
-                                ... on CheckRun {
-                                    name status conclusion completedAt detailsUrl
-                                    checkSuite { status app { slug } }
-                                }
-                                ... on StatusContext { context state }
-                            } }
-                        } } } }
+                        commits(last: 1) { nodes { commit { oid
+                            author { name user { login } } committer { user { login } }
+                            statusCheckRollup { state
+                                contexts(first: 100) { pageInfo { hasNextPage } nodes {
+                                    ... on CheckRun {
+                                        name status conclusion completedAt detailsUrl
+                                        checkSuite { status app { slug } }
+                                    }
+                                    ... on StatusContext { context state }
+                                } }
+                            }
+                        } } }
                     } }
                 }",
                 serde_json::json!({ "owner": owner, "name": name, "number": number }),

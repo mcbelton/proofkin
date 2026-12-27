@@ -545,14 +545,29 @@ impl Available {
         if plan.boards_tracker().is_some() {
             return None;
         }
+        if let Some(repo) = plan.tracking_repo() {
+            return Some(repo.to_owned());
+        }
         let project = plan
             .project
             .as_deref()
             .and_then(|name| self.projects.get(name));
-        plan.tracking_repo()
-            .map(str::to_owned)
-            .or_else(|| project.map(|project| project.tracker.clone()))
-            .or_else(|| self.default_destination(plan).map(|dest| dest.repo.clone()))
+        match project {
+            Some(project) => self.project_tracker(plan, project).ok().flatten(),
+            None => self.default_destination(plan).map(|dest| dest.repo.clone()),
+        }
+    }
+
+    /// The repository that tracks `plan`, in `project` and naming no tracker, as its run finds
+    /// it (see [`tracker::plans_repository`]); none in Azure Boards, or when nothing tracks it.
+    fn project_tracker(&self, plan: &Plan, project: &Project) -> Result<Option<String>> {
+        let Some(profile) = &self.profile else {
+            let named = project.tracked_in();
+            let (_, repo) = crate::plan::split_tracker_host(&named);
+            return Ok((!tracker::names_boards(&named)).then(|| repo.to_owned()));
+        };
+        let repos = tracker::work_repositories(profile, plan, &self.peers, &self.squads);
+        tracker::plans_repository(profile, plan, &repos)
     }
 
     /// Plan `text` with the plan conventions of its folders applied (see
@@ -661,12 +676,15 @@ impl Available {
                     None => None,
                 };
                 let default = match project {
-                    Some(project) => Some(project.tracker.as_str()),
-                    None => self
+                    Some(_) if plan.track == Some(crate::plan::Track::Off) => Ok(None),
+                    Some(project) => self.project_tracker(&plan, project),
+                    None => Ok(self
                         .default_destination(&plan)
-                        .map(|dest| dest.repo.as_str()),
+                        .map(|dest| dest.repo.clone())),
                 };
-                if let Err(err) = tracker::check_issue_destination(&plan, default) {
+                let checked = default
+                    .and_then(|repo| tracker::check_issue_destination(&plan, repo.as_deref()));
+                if let Err(err) = checked {
                     problems.push(error(format!("{err:#}")));
                 }
                 // A run in repositories, or in folders whose repositories are unknown, is held
@@ -690,12 +708,9 @@ impl Available {
                     ));
                 }
                 if let Some(project) = project {
-                    problems.extend(crate::project::warnings(
-                        project,
-                        &plan,
-                        &self.peers,
-                        &self.squads,
-                    ));
+                    let warnings =
+                        crate::project::warnings(project, &plan, &self.peers, &self.squads);
+                    Problem::add_new(&mut problems, warnings);
                 }
                 problems
             }
@@ -719,16 +734,14 @@ impl Available {
             .project
             .as_deref()
             .and_then(|name| self.projects.get(name));
-        match plan
-            .tracking_repo()
-            .or(project.map(|project| project.tracker.as_str()))
-        {
-            Some(repo) => [self.tracker.as_ref(), self.tasks_tracker.as_ref()]
-                .into_iter()
-                .flatten()
-                .find(|dest| dest.repo.eq_ignore_ascii_case(repo)),
-            None => self.default_destination(plan),
+        if plan.tracking_repo().is_none() && project.is_none() {
+            return self.default_destination(plan);
         }
+        let repo = self.plans_tracker(plan)?;
+        [self.tracker.as_ref(), self.tasks_tracker.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|dest| dest.repo.eq_ignore_ascii_case(&repo))
     }
 
     /// What it holds, for the model: names, never contents.
@@ -1209,8 +1222,12 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     }
     if let Some(project) = &request.project {
         let name = &project.name;
+        let tracked_in = match &available.profile {
+            Some(profile) => tracker::project_tracked_in(profile, project, &available.peers),
+            None => project.tracked_in(),
+        };
         text += &format!(
-            "## The project\n\nThe plan is in project {name}, of several repositories:\n\n{}\n\n\
+            "## The project\n\nThe plan is in project {name}, of one or more repositories:\n\n{}\n\n\
              Write `project: {name}` first. Put each step in a folder linked to the repository \
              its work changes: a work step, then a `pr` step in the same folder, in each \
              repository the work changes. The plan's pull requests merge in the project's \
@@ -1219,12 +1236,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              for a `pr` step in another repository with `after` only when its work needs \
              that change merged first (the web app's work that calls the API's new \
              endpoint), and never make a `pr` step wait for one in a repository that lands \
-             after its own. Leave out `tracker:`: the run is tracked in {}.\n\n",
+             after its own. Leave out `tracker:`: the run is tracked in {tracked_in}.\n\n",
             wrap(
                 "the project",
-                &crate::project::prompt_text(project, &available.peers)
+                &crate::project::prompt_text(project, &available.peers, &tracked_in)
             ),
-            project.tracker,
         );
     }
     if !request.attached.is_empty() {
@@ -3429,7 +3445,7 @@ mod tests {
             ("web", "acme/web"),
             ("ship-web", "acme/web"),
         ] {
-            assert_eq!(steps.get(step).map(String::as_str), Some(repo), "{step}");
+            assert_eq!(steps[step].slug, repo, "{step}");
         }
         assert_eq!(
             crate::project::pull_order(&shop, &plan, &steps),
@@ -3462,6 +3478,60 @@ mod tests {
         let infra_merged = BTreeMap::from([("ship-infra".to_owned(), merged)]);
         assert_eq!(held("ship-api", &infra_merged), None);
         assert_eq!(held("ship-web", &infra_merged), None);
+    }
+
+    /// Issue #4183: a draft in a project is checked against the tracker its run gets: its bare
+    /// issue number has none until the project names the host of a repository on two.
+    #[tokio::test]
+    async fn a_project_drafts_check_finds_its_runs_tracker_and_asks_once_for_a_host() {
+        use crate::project::tests::{peer, save_shop};
+        let mut f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        f.available.profile = Some(profile.clone());
+        f.available.peers = vec![
+            peer("pub", &[("api", "acme/api")]),
+            peer("ent", &[("api", "corp.ghe.com/acme/api")]),
+        ];
+        let text = "project: shop\napi @ent:api issue=#7 Add it";
+        let mut check = |repos: &[&str]| {
+            save_shop(&profile, repos, None);
+            f.available.projects = ProjectStore::load(&profile.projects_path()).unwrap();
+            let plan = Plan::parse(text).unwrap();
+            let asked: Vec<bool> = f
+                .available
+                .check(text)
+                .iter()
+                .filter(|p| p.message.contains("without its host"))
+                .map(|p| p.error)
+                .collect();
+            (f.available.plans_tracker(&plan), asked)
+        };
+        assert_eq!(check(&["acme/api"]), (None, vec![true]));
+        assert_eq!(
+            check(&["corp.ghe.com/acme/api"]),
+            (Some("acme/api".into()), vec![])
+        );
+
+        // Its first repository is mapped to a shared tracker: the model is told that one.
+        tracker::RepoTrackers::update(&profile, |trackers| {
+            let api = tracker::parse_named_repository("corp.ghe.com/acme/api", "github.com")?;
+            let shared = tracker::TrackerRef::parse("corp.ghe.com/acme/tracking", "github.com")?;
+            trackers.map(api, shared, None);
+            Ok(())
+        })
+        .unwrap();
+        let request = Request {
+            project: f.available.projects.get("shop").cloned(),
+            ..goal("Add the orders endpoint")
+        };
+        let asked = prompt(&request, &f.available);
+        for said in [
+            "Its runs are tracked in corp.ghe.com/acme/tracking.",
+            "Leave out `tracker:`: the run is tracked in corp.ghe.com/acme/tracking.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
     }
 
     #[tokio::test]

@@ -11,9 +11,9 @@ use tokio::sync::{Notify, watch};
 use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
-    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, ReviewWatch,
-    VerifiedPullTask, ci_push_note, merge_wait_on, merged_base_note, moved_to, on_heap,
-    only_base_merged, pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
+    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewHead, ReviewPoll, ReviewWatch,
+    VerifiedPullTask, ci_push_note, merge_wait_on, merged_base_note, on_heap,
+    pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait, review_head,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
@@ -31,7 +31,7 @@ use crate::pulls::maintenance::{
 use crate::pulls::reviews::{self, Actions, Ask, Decision, MaintenanceRounds, ReviewThread};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
-    PullRequestAsk, PullRequests, Resumed, ReviewThreads, Updated,
+    PullRequestAsk, PullRequests, Resumed, ReviewThreads, RoundRequest, Updated,
 };
 use crate::shares::Share;
 use crate::worktree::{Worktree, conflicts_named};
@@ -301,11 +301,13 @@ struct ReviewTry {
 /// How a try of a review round ended. All but `Done` pushed and answered nothing.
 enum ReviewEnd {
     Done(Box<ReviewTry>),
+    /// The round tries again on a verified merge of the base (#3959).
+    Restart,
     /// Only clean merges of the base moved the head, but the work couldn't go onto it.
     BaseMerged,
     /// Something else moved the head: the new one, and who wrote it.
     HeadMoved(String),
-    /// The pull request closed or changed its base.
+    /// The pull request changed its base.
     Unanswered,
 }
 
@@ -1307,10 +1309,15 @@ impl Inner {
         // The boss's lessons pull request it repairs (#2816), whose rounds are checked first.
         *asks.lessons.lock().unwrap() = ask.lessons.as_deref().cloned();
         // The round in progress where the step moved from, which goes on here (#1600).
+        let mut carried = None;
         if let Some(takeover) = &ask.takeover
             && let Some(round) = &takeover.round
         {
-            *asks.handed.lock().unwrap() = Some((takeover.from.clone(), (**round).clone()));
+            if let Some(request) = round.pending {
+                carried = Some((request, round.head.clone()));
+            } else {
+                *asks.handed.lock().unwrap() = Some((takeover.from.clone(), (**round).clone()));
+            }
         }
         self.served.lock().unwrap().pulls.insert(
             (*id, task_id),
@@ -1498,6 +1505,35 @@ impl Inner {
         // takes the ask; and whether its card last offered that. A lessons repair round its
         // owner asked for with Address now asks so from the start (#3188).
         let mut address_requested = retry_requested.then(Vec::new);
+        // A cancelled wait has no patch. Restore the action, not the previous worker's
+        // offer number, file permissions or round budget.
+        let mut carried_update = false;
+        if let Some((request, at)) = carried {
+            match request {
+                RoundRequest::AddressReviews => address_requested = Some(Vec::new()),
+                RoundRequest::RetryReviews => {
+                    retrying_reviews = Some(RequestedReview {
+                        head: at,
+                        comments: Vec::new(),
+                        allow: Vec::new(),
+                        started: false,
+                        asked: true,
+                    });
+                }
+                RoundRequest::RetryCi => ci_retry.asked = Some(at),
+                RoundRequest::RetryUpdate => {
+                    if at == head {
+                        carried_update = true;
+                        asks.update.store(true, Ordering::SeqCst);
+                    } else {
+                        notice("Try another round couldn't be carried over: the head changed");
+                    }
+                }
+                RoundRequest::GrantedReviews => {
+                    notice("Address review comments couldn't be carried over with file grants");
+                }
+            }
+        }
         let mut address_sent = false;
         let mut needs_sent = None;
         // A lessons repair the boss sends with the refusal of its last round's change (#3032)
@@ -1975,7 +2011,7 @@ impl Inner {
                         let retry = tried
                             .entry((head.clone(), base.commit.clone()))
                             .or_default();
-                        let mut update_asked = false;
+                        let mut update_asked = std::mem::take(&mut carried_update);
                         if (retry_requested && retry.already_tried())
                             || (requested.is_some() && retry.done)
                         {
@@ -1998,6 +2034,7 @@ impl Inner {
                                 opened,
                                 conflict,
                                 requested.is_some(),
+                                update_asked,
                                 base,
                                 &ask.commit,
                                 signed,
@@ -2015,6 +2052,7 @@ impl Inner {
                             let round = match unless_paused(&mut paused, round).await {
                                 Ok(round) => round,
                                 Err(began) => {
+                                    asks.pending_round.lock().unwrap().take();
                                     if !began && update_asked {
                                         notice(
                                             "Retry didn't start its update yet: the step is \
@@ -2118,8 +2156,16 @@ impl Inner {
                     Err(began) => {
                         if began {
                             // Resumed, it addresses the comments in a new round, which says so.
+                            rounds.forget_restarts();
+                            let waited = asks.pending_round.lock().unwrap().take().is_some();
                             if let Some(request) = &mut retrying_reviews {
-                                request.allow.clear();
+                                if waited {
+                                    // Its round never got a slot: the request still stands, and
+                                    // goes with the step if it moves (#3962).
+                                    request.started = false;
+                                } else {
+                                    request.allow.clear();
+                                }
                             }
                             review_note.clear();
                             let stopped = "review round".to_owned();
@@ -2147,6 +2193,11 @@ impl Inner {
                         // The comment event may already have arrived while the model ran.
                         poll_after = Duration::ZERO;
                         last_wait.clear();
+                        continue;
+                    }
+                    Ok(ReviewPoll::Restart) => {
+                        review_note.clear();
+                        poll_after = Duration::ZERO;
                         continue;
                     }
                     Err(wait) => {
@@ -2466,6 +2517,7 @@ impl Inner {
                         let fixed = match fixed {
                             Ok(fixed) => fixed,
                             Err(began) => {
+                                asks.pending_round.lock().unwrap().take();
                                 if !began && ci_asked {
                                     notice(
                                         "Retry didn't start its CI fix yet: the step is paused, \
@@ -2631,6 +2683,7 @@ impl Inner {
                 if std::mem::take(&mut run_ci_requested) {
                     notice("Run CI again didn't run: the step pushed a new head");
                 }
+                rounds.pushed_before_restart(&tip.commit, &commit);
                 head = commit;
                 approvals_watch.pushed(&head);
                 if rounds.loaded {
@@ -2689,6 +2742,7 @@ impl Inner {
                                 pushed_round =
                                     Some((commit.clone(), CI_RESTART_SUBJECT.to_owned()));
                                 approvals_watch.pushed(&commit);
+                                rounds.pushed_before_restart(&tip.commit, &commit);
                                 head = commit;
                                 last_wait.clear();
                                 continue;
@@ -4094,7 +4148,7 @@ impl Inner {
         } else if moved_on && !matches!(&retry.review.edits, Some((head, _)) if *head == tip.commit)
         {
             // While only the threads changed, the edits on this head keep their wait.
-            retry.restart();
+            retry.follow_head();
         }
         if let Some(wait) = retry.waiting() {
             return Err(wait.clone());
@@ -4121,6 +4175,21 @@ impl Inner {
                 return Ok(ReviewPoll::RefreshHead);
             }
         };
+        // Work a try already posted goes on, so its wait for a slot isn't an unstarted request:
+        // another peer would take that as a new round and reply again to the threads it answered.
+        let posted = retry.kept.as_ref().is_some_and(KeptRound::posted);
+        let request = retrying
+            .as_ref()
+            .filter(|r| !r.started && !posted)
+            .map(|r| {
+                if !r.allow.is_empty() {
+                    RoundRequest::GrantedReviews
+                } else if r.asked {
+                    RoundRequest::RetryReviews
+                } else {
+                    RoundRequest::AddressReviews
+                }
+            });
         if retrying.as_ref().is_some_and(RequestedReview::unanswered)
             && let Some(asks) = self.pull_asks(id, task_id)
         {
@@ -4158,6 +4227,7 @@ impl Inner {
                 signed,
                 &mut reviewing,
                 allow,
+                request,
                 &round,
                 retry,
                 statuses,
@@ -4168,6 +4238,15 @@ impl Inner {
         // The round's comment names the commit it pushed, also when it then ends needing a
         // person (#1588).
         let (based_on, pushed, head, summary, mark, needs_person, fact) = match result {
+            Ok(ReviewEnd::Restart) => {
+                // Keep a manual ask past the round limit, but never its old head's file grants.
+                if let Some(request) = retrying {
+                    request.started = false;
+                    request.allow.clear();
+                }
+                rounds.move_review_retry(&pending, &tried);
+                return Ok(ReviewPoll::Restart);
+            }
             Ok(
                 ended @ (ReviewEnd::BaseMerged | ReviewEnd::HeadMoved(_) | ReviewEnd::Unanswered),
             ) => {
@@ -4346,7 +4425,8 @@ impl Inner {
         handed.then(|| (tip.commit.clone(), threads.to_vec()))
     }
 
-    /// A try of a review round.
+    /// A try of a review round, which can start again on a clean merge of the base or
+    /// go on with its kept work if it already pushed or replied.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -4360,12 +4440,19 @@ impl Inner {
         signed: &Evidence,
         reviewing: &mut Vec<ReviewThread>,
         allow: &[String],
+        request: Option<RoundRequest>,
         round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Result<ReviewEnd> {
         let pulls = watch.pulls;
         let tip = watch.tip;
+        // From here a pause or a move finds the request still waiting, not a round that began.
+        if request.is_some()
+            && let Some(asks) = self.pull_asks(id, task_id)
+        {
+            *asks.pending_round.lock().unwrap() = request;
+        }
         let plural = if reviewing.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -4374,12 +4461,26 @@ impl Inner {
                 &format!("Addressing {} review comment{plural}", reviewing.len()),
             )
             .await;
-        let _slot = self.take_round_slot(id, task_id, &share.name, round).await;
+        if request.is_some() {
+            self.pull_progress(
+                id,
+                task_id,
+                opened,
+                &format!(
+                    "review round asked for: waiting for a slot on {}",
+                    self.name
+                ),
+            );
+        }
+        let _slot = self
+            .take_round_slot(id, task_id, &share.name, round, request)
+            .await;
         let (access, active) = self.pull_update_access(id, share)?;
         let (repo, creds) = pulls.merge_repository(&share.name).await?;
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
+        let remote = creds.fetch_pr_branch(&repo, &tip.branch).await?;
         let mut wt = Worktree::for_pull_request(
             &repo.path,
             &self.worktrees_dir.join(&share.name),
@@ -4390,6 +4491,54 @@ impl Inner {
         wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
             .await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+        let read = || retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number));
+        let restart = |head: String, retry: &mut RetryRound| {
+            let base = base.unwrap_or("the base branch");
+            retry.follow_base_merge(base, &head)?;
+            let short: String = head.chars().take(7).collect();
+            let note = format!(
+                "head moved ({base} merged in): addressing the comments again on `{short}`"
+            );
+            self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
+            Ok(ReviewEnd::Restart)
+        };
+        // A round that starts again on a clean merge of the base takes over only that head: a
+        // push since then is checked against it, though the step already follows the new one.
+        let mut verified = PullHead {
+            id: tip.id.clone(),
+            branch: tip.branch.clone(),
+            commit: retry
+                .restarts_on
+                .clone()
+                .unwrap_or_else(|| tip.commit.clone()),
+        };
+        if remote != tip.commit || verified.commit != tip.commit {
+            // The head moved: a deferred try could start on one we couldn't verify.
+            let short: String = remote.chars().take(7).collect();
+            let current = read()
+                .await
+                .with_context(|| {
+                    format!(
+                        "head moved to `{short}` while addressing comments; couldn't read the \
+                         pull request"
+                    )
+                })
+                .map_err(WorkFailed::hold)?;
+            match review_head(&mut wt, &repo, &creds, &verified, base, current, read)
+                .await
+                .and_then(ReviewHead::restart_on)
+                .map_err(WorkFailed::hold)?
+            {
+                // Only clean merges of the base since: the try starts on the head it follows.
+                Some(head) if head == tip.commit => {
+                    wt.reset_to(&head).await?;
+                    verified.commit = head;
+                }
+                Some(head) => return restart(head, retry),
+                None => bail!("the fetched branch is not at GitHub's reported review head"),
+            }
+        }
+        retry.restarts_on = None;
         // A try that a failure stopped after the model's checked work goes on with that work,
         // without running the model again (#1588).
         match retry.kept.as_mut().map(|kept| kept.on_head(&tip.commit)) {
@@ -4407,6 +4556,15 @@ impl Inner {
                 }
             }
         }
+        let base_merged = async |wt: &mut Worktree, on: &PullHead| -> Result<Option<String>> {
+            let current = read().await?;
+            // Once a move is known, even a failed fetch must not let a deferred try
+            // discard the old head and start on one we couldn't verify.
+            review_head(wt, &repo, &creds, on, base, current, read)
+                .await
+                .and_then(ReviewHead::restart_on)
+                .map_err(WorkFailed::hold)
+        };
         let (mut merged, mut handed) = if retry.kept.is_some() {
             let note = format!(
                 "{round}: going on with its last try's checked work, without running the model \
@@ -4480,79 +4638,98 @@ impl Inner {
         };
         loop {
             if retry.kept.is_none() {
-                let threads: Vec<_> = reviewing.iter().collect();
-                if !retry.review.continued.is_empty() {
-                    self.carry_revised_round(
-                        id,
-                        task_id,
-                        &mut wt,
-                        &tip.commit,
-                        None,
-                        reviews::review_key(&threads),
-                        retry.updates.continued(),
-                    );
-                }
                 // A lessons repair pushes only what its rules allow, and replies to nothing when
                 // it doesn't (#2816): its model runs again, told why, when its change breaks a
                 // lesson line rule (#3032), as often in all of the round's tries.
-                let result = Box::pin(self.run_pull_task(
-                    id,
-                    task_id,
-                    access,
-                    &active,
-                    &wt,
-                    PullTask::Reviews(&threads, allow, Some(watch)),
-                    round,
-                    signed,
-                    retry,
-                    pulls.maintenance_check_timeout(),
-                    handed.take(),
-                ))
-                .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let changes = error
-                            .downcast::<ThreadChanges>()
-                            .map_err(WorkFailed::hold)?;
-                        if self.pull_update_access(id, share)?.0 < access {
-                            bail!("the requester's access changed while addressing comments");
+                let worked: Result<KeptRound> = Box::pin(async {
+                    loop {
+                        let threads: Vec<_> = reviewing.iter().collect();
+                        if !retry.review.continued.is_empty() {
+                            self.carry_revised_round(
+                                id,
+                                task_id,
+                                &mut wt,
+                                &tip.commit,
+                                None,
+                                reviews::review_key(&threads),
+                                retry.updates.continued(),
+                            );
                         }
-                        retry.revise_reviews(reviewing, changes);
-                        continue;
-                    }
-                };
-                let trusted = self.trusted_review_logins(&creds.user);
-                let kept = kept_review(
-                    &wt,
-                    tip,
-                    &opened.url,
-                    self.endpoint.secret_key(),
-                    base,
-                    &threads,
-                    merged.clone(),
-                    result,
-                    access,
-                    &trusted,
-                )
-                .await?;
-                let from = merged.as_deref().unwrap_or(&tip.commit);
-                if let Some(commit) = &kept.commit
-                    && self
-                        .check_lessons_round(
-                            id,
-                            task_id,
-                            opened,
+                        let result = self
+                            .run_pull_task(
+                                id,
+                                task_id,
+                                access,
+                                &active,
+                                &wt,
+                                PullTask::Reviews(&threads, allow, Some(watch)),
+                                round,
+                                signed,
+                                retry,
+                                pulls.maintenance_check_timeout(),
+                                handed.take(),
+                            )
+                            .await;
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                let changes = error
+                                    .downcast::<ThreadChanges>()
+                                    .map_err(WorkFailed::hold)?;
+                                if self.pull_update_access(id, share)?.0 < access {
+                                    bail!(
+                                        "the requester's access changed while addressing comments"
+                                    );
+                                }
+                                retry.revise_reviews(reviewing, changes);
+                                continue;
+                            }
+                        };
+                        let trusted = self.trusted_review_logins(&creds.user);
+                        let kept = kept_review(
                             &wt,
-                            from,
-                            commit,
-                            &mut retry.lessons_retried,
+                            tip,
+                            &opened.url,
+                            self.endpoint.secret_key(),
+                            base,
+                            &threads,
+                            merged.clone(),
+                            result,
+                            access,
+                            &trusted,
                         )
-                        .await?
-                {
-                    retry.failures.clear();
-                    continue;
-                }
+                        .await?;
+                        let from = merged.as_deref().unwrap_or(&tip.commit);
+                        if let Some(commit) = &kept.commit
+                            && self
+                                .check_lessons_round(
+                                    id,
+                                    task_id,
+                                    opened,
+                                    &wt,
+                                    from,
+                                    commit,
+                                    &mut retry.lessons_retried,
+                                )
+                                .await?
+                        {
+                            retry.failures.clear();
+                            continue;
+                        }
+                        return Ok(kept);
+                    }
+                })
+                .await;
+                let kept = match worked {
+                    Ok(kept) => kept,
+                    Err(error) if Stop::of(&error).is_some() => return Err(error),
+                    // A move or closure meanwhile matters more than why the work failed.
+                    Err(error) => match base_merged(&mut wt, &verified).await {
+                        Ok(Some(head)) => return restart(head, retry),
+                        Err(moved) if moved.is::<WorkFailed>() => return Err(moved),
+                        Ok(None) | Err(_) => return Err(error),
+                    },
+                };
                 retry.kept = Some(kept);
             }
             let kept = retry
@@ -4560,8 +4737,13 @@ impl Inner {
                 .as_mut()
                 .expect("the round's checked work is kept");
 
+            // Don't resolve conflicts or run checks for a late merge on an obsolete head.
+            let mut status = read().await?;
             if let Some(commit) = kept.commit.clone()
                 && !kept.pushed
+                && status.state == "OPEN"
+                && status.head.as_ref() == Some(&verified)
+                && (!retry.review.head_moved || status.base.as_deref() == base)
             {
                 // The base's latest commit goes in right before the push (#2804): a later try,
                 // after a push that failed, merges it again if it moved on.
@@ -4594,45 +4776,49 @@ impl Inner {
                     }
                 }
                 kept.late = Some(late);
+                status = read().await?;
             }
             // The model's checked work is kept if a call to GitHub fails for a moment now: each is
             // made again a few times first, and a later try goes on with the work (#1588). The
             // merge's checks took their time too.
-            let (status, current) = watch.read(&share.name).await?;
+            let retargeted = retry.review.head_moved && status.base.as_deref() != base;
+            let checked = review_head(&mut wt, &repo, &creds, &verified, base, status, read)
+                .await
+                .map_err(WorkFailed::hold)?;
+            let current = match watch.threads(&share.name).await {
+                Ok(current) => current,
+                Err(error) => match checked.restart_on().map_err(WorkFailed::hold)? {
+                    Some(head) => return restart(head, retry),
+                    None => return Err(error),
+                },
+            };
             let (still_allowed, _) = self.pull_update_access(id, share)?;
             if still_allowed < kept.access {
                 bail!("the requester's access changed while addressing comments");
             }
             let changes = kept.match_threads(&current).err();
-            let expected = if retry.review.head_moved && !kept.posted() {
-                &kept.head
-            } else {
-                &tip.commit
-            };
-            if (retry.review.head_moved && status.base.as_deref() != base)
-                || !status.head.as_ref().is_some_and(|head| {
-                    head.id == tip.id && head.branch == tip.branch && head.commit == *expected
-                })
-            {
+            if retargeted || !matches!(checked, ReviewHead::Current) {
                 retry.review.left = changes.unwrap_or_default();
-                if kept.posted() {
-                    bail!("the pull request closed or its head changed while addressing comments");
+                let revised = !retry.review.left.is_empty() || !retry.review.continued.is_empty();
+                // A contributor's login identifies a push that stops an ordinary round. With
+                // only a Git author or changed threads, leave the unposted work unanswered.
+                if let ReviewHead::Moved { to, by_login } = &checked
+                    && !kept.posted()
+                    && (revised || !by_login)
+                {
+                    return Ok(ReviewEnd::HeadMoved(to.clone()));
                 }
-                let Some(head) = status.head.filter(|head| head.commit != *expected) else {
+                let Some(head) = checked.restart_on().map_err(WorkFailed::hold)? else {
+                    if kept.posted() {
+                        bail!("the pull request's base changed while addressing comments");
+                    }
                     return Ok(ReviewEnd::Unanswered);
                 };
-                let base_merged = match base {
-                    Some(base)
-                        if head.id == tip.id
-                            && head.branch == tip.branch
-                            && status.base.as_deref() == Some(base) =>
-                    {
-                        only_base_merged(&mut wt, (&repo, &creds), expected, &head, base).await?
-                    }
-                    _ => false,
-                };
-                if !base_merged {
-                    return Ok(ReviewEnd::HeadMoved(moved_to(&wt, &head.commit).await));
+                // Restart an ordinary fix, or resume posted work. With changed threads,
+                // carry only checked work that still has an unchanged thread to answer.
+                if kept.posted() || (!revised && kept.commit.is_some() && !retry.review.head_moved)
+                {
+                    return restart(head, retry);
                 }
                 let carries = !retry.review.head_moved
                     && kept
@@ -4650,7 +4836,7 @@ impl Inner {
                     &active,
                     &mut wt,
                     signed,
-                    &head.commit,
+                    &head,
                     kept,
                     &mut retry.loaded,
                     pulls.maintenance_check_timeout(),
@@ -4670,7 +4856,8 @@ impl Inner {
                         }
                     }
                 }
-                kept.head = head.commit;
+                verified.commit.clone_from(&head);
+                kept.head = head;
                 kept.merged = None;
                 kept.commit = Some(merged);
                 kept.late = None;
@@ -4716,10 +4903,31 @@ impl Inner {
             if !kept.pushed {
                 let merged = kept.merged.as_deref();
                 let late = kept.late.as_ref().and_then(|late| late.commit.as_deref());
-                creds
+                if let Err(error) = creds
                     .push_pr_commit(&repo, &tip.branch, &kept.head, merged, &commit, late)
                     .await
-                    .inspect_err(|error| self.log_failed_push(id, task_id, &kept.head, error))?;
+                {
+                    self.log_failed_push(id, task_id, &kept.head, &error);
+                    // The lease can catch a push after the last read of the head.
+                    let why = error.to_string();
+                    if (why.contains("stale info") || why.contains("non-fast-forward"))
+                        && let Some(head) =
+                            base_merged(&mut wt, &verified).await.map_err(|error| {
+                                if error.is::<WorkFailed>() {
+                                    return error;
+                                }
+                                // The head moved, though GitHub doesn't say what moved it: a later
+                                // try would take it over unseen.
+                                WorkFailed::hold(error.context(
+                                    "head moved while addressing comments: GitHub refused the \
+                                     round's push; couldn't read the pull request",
+                                ))
+                            })?
+                    {
+                        return restart(head, retry);
+                    }
+                    return Err(error);
+                }
                 kept.pushed = true;
                 let pushed = kept.tip().cloned().unwrap_or_else(|| commit.clone());
                 self.log_push(id, task_id, &pushed, &tip.branch);

@@ -142,6 +142,16 @@ impl RunFacts {
             Ended::Failed(_) => None,
         }
     }
+
+    /// When the issue at `at` was finished by the plan it did, in Unix seconds, if it was: as
+    /// the run ended, or later (see [`TrackedRun::completed_late`]).
+    fn finished_issue(&self, at: &Place) -> Option<u64> {
+        let done = &self.done_by()?.done;
+        let issue = done.iter().find(|i| place(i).as_ref() == Some(at))?;
+        let late = &self.tracked.as_ref()?.run.completed_late;
+        let late = late.get(&issue.url).copied().unwrap_or_default();
+        Some(late.max(self.finished_unix))
+    }
 }
 
 /// An ended run that a later plan superseded, whole or in part: its ID, its plan's ID, the
@@ -482,6 +492,26 @@ impl<'a> Saved<'a> {
         }
         chain
     }
+
+    /// The plans other than `by` that finished the issue at `at` by the time `by` ended, after
+    /// `run` ended, without resuming it.
+    fn others_on(
+        &self,
+        at: &Place,
+        run: &RunFacts,
+        by: &DoneBy,
+    ) -> impl Iterator<Item = &'a RunFacts> {
+        let doers = self.doers_on.get(at).into_iter().flatten();
+        doers
+            .map(move |&d| &self.doers[d])
+            .filter(move |(doer, resumes)| {
+                doer.id != by.run
+                    && by.finished.is_none_or(|ended| doer.finished_unix <= ended)
+                    && doer.finished_unix >= run.finished_unix
+                    && !resumes.contains(&run.id)
+            })
+            .map(|(doer, _)| *doer)
+    }
 }
 
 /// The ended runs among `saved` that `by` superseded, whole or in part (#2975): those with an
@@ -511,20 +541,7 @@ pub(super) fn superseded_among(saved: &Saved, by: &DoneBy) -> Vec<Superseded> {
             continue;
         }
         let tracked = &facts.run;
-        // Another plan that finished the issue by then, after the run ended, without resuming it.
-        let done_since = |at: &Place| {
-            saved.doers_on.get(at).is_some_and(|doers| {
-                doers
-                    .iter()
-                    .map(|&d| &saved.doers[d])
-                    .any(|(doer, resumes)| {
-                        doer.id != by.run
-                            && by_then(doer)
-                            && doer.finished_unix >= run.finished_unix
-                            && !resumes.contains(&run.id)
-                    })
-            })
-        };
+        let done_since = |at: &Place| saved.others_on(at, run, by).next().is_some();
         let is_done =
             |issue: &IssueRef| place(issue).is_some_and(|at| now.contains(&at) || done_since(&at));
         let (done, left): (Vec<IssueRef>, Vec<IssueRef>) =
@@ -566,6 +583,9 @@ pub struct SupersededBy {
     pub issues: Vec<IssueRef>,
     pub others: Vec<IssueRef>,
     pub left: Vec<IssueRef>,
+    /// When the last issue of the run's work was finished, in Unix seconds, once none is left:
+    /// it may be after `by` ended (see [`TrackedRun::completed_late`]).
+    pub at: Option<u64>,
 }
 
 /// The plan that superseded each saved run in `runs_dir` that a later plan superseded, whole or
@@ -616,6 +636,7 @@ pub fn superseded_in<'a>(
                         issues,
                         others,
                         left,
+                        at: None,
                     });
                 }
                 Entry::Occupied(mut entry) => {
@@ -632,6 +653,17 @@ pub fn superseded_in<'a>(
             }
         }
     }
+    let by_id: HashMap<&str, &RunFacts> = saved.iter().map(|run| (run.id.as_str(), *run)).collect();
+    for (id, whole) in found.iter_mut().filter(|(_, s)| s.left.is_empty()) {
+        let (run, by) = (by_id[id.as_str()], by_id[whole.by.run.as_str()]);
+        let finished = |at: Place| {
+            let doers = facts.others_on(&at, run, &whole.by).chain([by]);
+            doers.filter_map(|doer| doer.finished_issue(&at)).min()
+        };
+        let issues = whole.issues.iter().chain(&whole.others);
+        let last = issues.filter_map(place).filter_map(finished).max();
+        whole.at = last.filter(|_| whole.by.finished.is_some());
+    }
     found
 }
 
@@ -641,7 +673,10 @@ pub fn superseded_in<'a>(
 /// before #2975, which doesn't say what it finished, counts as having finished it already.
 pub fn keep_finished(runs_dir: &Path, run: &str, issue: &IssueRef) -> Result<()> {
     RunRecord::update_saved(runs_dir, run, |record| {
-        let Some(done) = record.tracked.as_mut().and_then(|t| t.completed.as_mut()) else {
+        let Some(tracked) = record.tracked.as_mut() else {
+            return Ok(false);
+        };
+        let Some(done) = tracked.completed.as_mut() else {
             return Ok(false);
         };
         let at = place(issue);
@@ -652,6 +687,8 @@ pub fn keep_finished(runs_dir: &Path, run: &str, issue: &IssueRef) -> Result<()>
             return Ok(false);
         }
         done.push(issue.clone());
+        let now = crate::runs::unix_now();
+        tracked.completed_late.insert(issue.url.clone(), now);
         Ok(true)
     })
 }
@@ -1708,6 +1745,43 @@ mod tests {
         assert_eq!(found["r1"].by.run, "r2");
         assert_eq!(found["r1"].issues, [issue(10)]);
         assert!(found["r1"].left.is_empty());
+    }
+
+    /// Issue #4182: an issue found finished once its run ended, as Fix main first finds one, is
+    /// kept with when, once; the runs that plan superseded are superseded from then.
+    #[test]
+    fn an_issue_finished_after_its_run_ended_is_kept_with_when() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let broke = BTreeMap::from([("fix".to_owned(), failed())]);
+        let fixed = BTreeMap::from([
+            ("fix".to_owned(), done("worker", None)),
+            ("ship".to_owned(), merged()),
+        ]);
+        let on = |own: u64, completed: Option<Vec<IssueRef>>| TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(issue(own)),
+            steps: BTreeMap::from([("fix".to_owned(), issue(10))]),
+            completed,
+            ..TrackedRun::default()
+        };
+        save(runs, "r1", text, &broke, on(11, None), None, 1);
+        save(runs, "r2", text, &fixed, on(12, Some(Vec::new())), None, 2);
+        assert!(superseded_by(runs).is_empty());
+
+        let before = crate::runs::unix_now();
+        keep_finished(runs, "r2", &issue(10)).unwrap();
+        let late = || {
+            let tracked = RunRecord::load(runs, "r2").unwrap().tracked.unwrap();
+            tracked.completed_late
+        };
+        let kept = late();
+        let at = kept[&issue(10).url];
+        assert!(at >= before, "{kept:?}");
+        assert_eq!(superseded_by(runs)["r1"].at, Some(at));
+        keep_finished(runs, "r2", &issue(10)).unwrap();
+        assert_eq!(late(), kept);
     }
 
     /// A plan that passed without merging a pull request didn't do its issues' work as the

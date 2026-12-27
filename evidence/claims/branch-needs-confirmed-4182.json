@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-CONFIRMED",
+      "area": "housekeeping",
+      "claim": "A superseded run may be resumed while its boss is away from the worker, so the word that later plans superseded it frees a branch only while that boss is connected and has said it again of that task on that connection (#4182): a worker's older kept word deletes nothing, and the branch stays with that reason. A resume says otherwise as it starts, and a word the worker has no room for leaves its task's branch kept. A worker in standby hears these words too, though it still discards the steps a message names. A merged run's branch needs no such word.",
+      "tests": [
+        "lib::housekeeping::a_superseded_runs_branch_goes_only_once_its_connected_boss_said_so_again",
+        "lib::agent::branch_needs::a_superseded_run_frees_its_branches_only_while_its_boss_is_connected_and_says_so",
+        "lib::agent::branch_needs::a_word_there_is_no_room_for_leaves_its_branch_kept",
+        "lib::agent::peer_control::standby_hears_what_runs_need_of_branches"
+      ]
+    },
+    {
+      "id": "BRANCH-NEEDS-SUPERSEDED-WHEN",
+      "area": "housekeeping",
+      "claim": "A run counts as superseded from when the last issue of its work was completed (#4182). An issue whose close was retried after the later run ended, or that Fix main first found resolved then, is kept on that run's record with when that was, so a branch's retention starts there and not as that run ended.",
+      "tests": [
+        "lib::branch_needs::a_run_is_superseded_from_when_its_last_issue_was_completed",
+        "lib::tracker::superseding::an_issue_finished_after_its_run_ended_is_kept_with_when",
+        "lib::tracker::settling::settle_retries_a_server_error_on_later_passes_and_logs_each_close"
+      ]
+    }
+  ]
+}

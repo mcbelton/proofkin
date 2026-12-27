@@ -101,12 +101,14 @@ pub struct ReadyRun {
 /// it; fails with every problem if it can't run now.
 pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Result<ReadyRun> {
     let plan = Plan::parse(text)?;
-    crate::tracker::check_plan(profile, &plan)?;
+    let peers = agent.peers();
+    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
+    crate::tracker::check_plan(profile, &plan, &repos)?;
     let kb = profile.knowledge();
     let skills = profile.skills();
-    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let recipients = Recipients::of(agent, profile);
-    let errors: Vec<String> = preflight(&plan, &agent.peers(), &squads, &kb, &skills, &recipients)
+    let errors: Vec<String> = preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
         .into_iter()
         .filter(|p| p.error)
         .map(|p| match p.step {
@@ -169,7 +171,6 @@ impl ReadyRun {
         let info = crate::tracker::PlanInfo {
             text: Some(self.text.clone()),
             started: Some(started),
-            work: repos.one(),
             repos,
             ..crate::tracker::PlanInfo::default()
         };
@@ -197,7 +198,7 @@ impl ReadyRun {
         }
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
-            work: info.work.clone(),
+            repos: info.repos.clone(),
             chain: Vec::new(),
             issues: tracking
                 .as_ref()
@@ -838,6 +839,18 @@ fn show_wait(
     if states[id] != waiting {
         on_update(id, &waiting, None);
         states.insert(id.to_owned(), waiting);
+    }
+}
+
+/// The owner's request a running step last waited for a slot with, for a move whose peer may
+/// not confirm it (#3962).
+fn queued_request(state: &StepState) -> Option<crate::pulls::RoundRequest> {
+    match state {
+        StepState::Running {
+            progress: Some(progress),
+            ..
+        } => progress.queued_request,
+        _ => None,
     }
 }
 
@@ -1548,6 +1561,8 @@ pub(crate) async fn run_plan_reporting(
                     if taken || stopped {
                         if let Some(Ok(takeover)) = handover {
                             handing.insert(id.clone(), takeover);
+                            routes.entry(id.clone()).or_default().queued_request =
+                                queued_request(&states[&id]);
                         }
                         moving.insert(id, (to, why, true));
                     } else {
@@ -3142,7 +3157,10 @@ pub(crate) async fn run_plan_reporting(
                                         squads,
                                     );
                                 }
-                                if let Some(takeover) = &ask.takeover {
+                                if let Some(takeover) = &mut ask.takeover {
+                                    let queued =
+                                        routes.get(&step.id).and_then(|route| route.queued_request);
+                                    skipped.extend(takeover.lost_request(&peer, queued));
                                     note = Some(still_branch_here(
                                         note.as_deref(),
                                         takeover.assignment_note(&peer.name),
@@ -3295,6 +3313,17 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
                         route.member = None;
+                        route.queued_request = None;
+                        // Never attach an already dispatched request to another attempt.
+                        if let Some(pull) = &mut route.pull
+                            && pull
+                                .request
+                                .round
+                                .as_ref()
+                                .is_some_and(|r| r.pending.is_some())
+                        {
+                            pull.request.round = None;
+                        }
                     }
                     // What a move hands on with the pull request it follows (#1519).
                     if let Some(ask) = pull_ask {
@@ -3734,6 +3763,8 @@ pub(crate) async fn run_plan_reporting(
                                     peer: member,
                                     drained_from: None,
                                 });
+                                routes.entry(id.clone()).or_default().queued_request =
+                                    queued_request(&states[&id]);
                                 moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                 round_waits.moved_off(&id, &peer, now);
                             }
@@ -3845,6 +3876,8 @@ pub(crate) async fn run_plan_reporting(
                                             peer: member,
                                             drained_from: Some(peer.clone()),
                                         });
+                                    routes.entry(id.clone()).or_default().queued_request =
+                                        queued_request(&states[&id]);
                                     moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                     round_drains.moved(&id);
                                 }

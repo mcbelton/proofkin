@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-TRACKED-HOST-4183",
+      "area": "plans",
+      "claim": "A project's runs are tracked on the right host. A tracker the project names is on the host it names, with the account mapped to it there, or on the profile's host without one, and ado:<organization>/<project> is Azure Boards, as in a plan's tracker: line. A project with no tracker is tracked as its first repository is mapped, else in that repository's own issues or Azure Boards, on its host and with its account; a first repository named without a host is on the one its linked folders report. So a project of two GHE.com repositories in a profile on github.com is tracked on the GHE.com host, and its plan check passes. A plan's own tracker: or track: wins, and the plan's bare issue numbers name the same tracker as its run (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::a_projects_run_in_two_ghe_repositories_is_tracked_there_with_their_account_and_checks_out",
+        "lib::tracker::mapping::a_projects_bare_first_repository_is_on_the_host_its_folder_was_recorded_on_else_the_profiles",
+        "lib::tracker::mapping::a_project_with_no_tracker_is_tracked_as_its_first_repository_is_mapped",
+        "lib::tracker::mapping::a_projects_tracker_is_on_the_host_it_names_and_a_plans_own_tracker_wins",
+        "lib::tracker::mapping::a_projects_run_is_tracked_in_the_azure_boards_it_names_or_its_first_repositorys"
+      ]
+    },
+    {
+      "id": "PROJECT-TRACKER-GUARD-4183",
+      "area": "plans",
+      "claim": "The privacy guard still refuses a project's tracker on another host than its repositories', at the plan check and as the run starts, though the tracker is private (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::the_guard_refuses_a_projects_tracker_on_another_host_than_its_repositories"
+      ]
+    },
+    {
+      "id": "PROJECT-HOST-ASKED-4183",
+      "area": "plans",
+      "claim": "When linked folders report a repository the project names without a host on two hosts, the plan check asks once for its host, naming the repository, both hosts and the forms to write: an error where the run's tracker or its wait: lines depend on it, else a warning, also for a track: off plan. The check of a drafted plan says the same (issue #4183).",
+      "tests": [
+        "lib::ui::ops::the_plan_check_asks_a_project_for_the_host_of_a_repository_its_folders_report_on_two",
+        "lib::plan_draft::a_project_drafts_check_finds_its_runs_tracker_and_asks_once_for_a_host"
+      ]
+    }
+  ]
+}

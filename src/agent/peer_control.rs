@@ -124,6 +124,13 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             quota: _,
         }
         | Message::Goodbye => true,
+        // What its boss's runs need of its tasks' branches (#4182): the boss says it once on a
+        // connection, which may outlast standby.
+        Message::KeptSteps {
+            task_ids,
+            repairs,
+            branches: _,
+        } => task_ids.is_empty() && repairs.is_empty(),
         _ => false,
     }
 }
@@ -1439,6 +1446,26 @@ mod tests {
             .unwrap();
         worker.refresh_pause(&profile).unwrap();
         (home, profile, boss, worker)
+    }
+
+    /// Issue #4182: a worker in standby hears what its boss's runs need of its branches, which
+    /// the boss says once on a connection, and discards the steps a message names as before.
+    #[test]
+    fn standby_hears_what_runs_need_of_branches() {
+        let kept = |task_ids, repairs| Message::KeptSteps {
+            task_ids,
+            repairs,
+            branches: Vec::new(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (message, heard) in [
+            (kept(vec![], vec![]), true),
+            (kept(vec![7], vec![]), false),
+            (kept(vec![], vec![7]), false),
+        ] {
+            assert_eq!(accept_in_standby(&message, &tx), heard, "{message:?}");
+        }
+        assert!(rx.try_recv().is_err(), "it answers none");
     }
 
     /// `boss`'s drain to take its worker offline once it is idle.

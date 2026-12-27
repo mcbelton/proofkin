@@ -2122,6 +2122,23 @@ impl MaintenanceRounds {
         self.review_retries.entry(review_key(threads)).or_default()
     }
 
+    /// This step pushed `to` on `from`: a review round about to start again on `from` starts on
+    /// `to` instead, as its own push isn't someone else's move (#3959).
+    pub(crate) fn pushed_before_restart(&mut self, from: &str, to: &str) {
+        for retry in self.review_retries.values_mut() {
+            if retry.restarts_on.as_deref() == Some(from) {
+                retry.restarts_on = Some(to.to_owned());
+            }
+        }
+    }
+
+    /// A review round was paused: once resumed, it is a new round on the head it then finds.
+    pub(crate) fn forget_restarts(&mut self) {
+        for retry in self.review_retries.values_mut() {
+            retry.restarts_on = None;
+        }
+    }
+
     /// Find checked work by its original inputs, even when a reply or a new thread
     /// changed the current key during the retry delay. Reconcile it before pushing.
     /// An unpublished fix on a different head still starts over (#1588). For a

@@ -1029,7 +1029,9 @@ if (!boss && timedOut < (state.tlsTimeouts?.[op] ?? 0)) {
 // "ReplyToReviewThread:<thread id>", each of the worker's calls of it fails, the GitHub CLI saying
 // what it gives: GitHub's connection that keeps failing, or a refused sign-in (#1588).
 const fails = boss ? undefined
-  : state.githubFails?.[op] ?? state.githubFails?.[`${op}:${variables.id}`];
+  : state.githubFails?.[op] ?? state.githubFails?.[`${op}:${variables.id}`]
+    // `state.failsAfterRefusal` does so only once the fake git refused a push (#3959).
+    ?? (fs.existsSync(path.join(__dirname, "pushes")) ? state.failsAfterRefusal?.[op] : undefined);
 if (fails) {
   record({ op: "GithubFailed", variables: { op, said: fails } });
   fs.writeSync(2, fails + String.fromCharCode(10));
@@ -1056,6 +1058,7 @@ switch (op) {
     break;
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
+    assert.ok(query.includes("author { name user { login } } committer { user { login } }"));
     assert.ok(query.includes("baseRef { target { oid } }"));
     assert.ok(query.includes("timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }"));
     if (other(variables.number)) {
@@ -1078,6 +1081,17 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
+    // With `state.headMovesBeforeReread`, someone pushes `to` once the worker read the head
+    // `from` and acted on it, right before it reads the pull request again (#3959).
+    const moves = state.headMovesBeforeReread;
+    if (!boss && moves && head() === moves.from) {
+      if (prior.some((c) => c.op === "MovingHeadRead")) {
+        execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+          moves.to, moves.from]);
+      } else {
+        record({ op: "MovingHeadRead", variables: moves });
+      }
+    }
     const current = visibleHead();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
@@ -1119,9 +1133,17 @@ switch (op) {
       baseRefChanges: { totalCount: 2 * prior.filter((c) => c.op === "RetargetedAndBack").length },
       baseRefOid: state.conflict?.base ?? updateConflict?.variables.base ?? state.baseRefOid ?? base,
       commits: { nodes: [{ commit: { oid,
+        author: { name: "Other Contributor", user: state.headAuthor ? user(state.headAuthor) : null },
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });
+    // With `state.headMovesAfterRead`, someone pushes `to` right after the worker reads the
+    // head `from`, so its next fetch finds a newer head than GitHub just named (#3959).
+    if (!boss && state.headMovesAfterRead?.from === oid) {
+      execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+        state.headMovesAfterRead.to, oid]);
+      record({ op: "HeadMovedAfterRead", variables: state.headMovesAfterRead });
+    }
     break;
   }
   // The commit a pull request the boss merged left main at (#3115).

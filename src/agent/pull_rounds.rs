@@ -14,7 +14,7 @@ use crate::evidence::{
     CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind,
     GitCommit, retry_prompt_with_ci, run_check_baseline, timed_out_note,
 };
-use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
+use crate::github::{GithubCredentials, Repeat, Repo, retry_transient, retry_wait};
 use crate::llm::policy::{Workspace, WriteRefusals};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
@@ -32,7 +32,7 @@ use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewTh
 use crate::pulls::round_model::{About, RoundPick};
 use crate::pulls::{
     CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
-    TRY_ANOTHER_ROUND, Updated,
+    RoundRequest, TRY_ANOTHER_ROUND, Updated,
 };
 use crate::shares::{Share, effective_access};
 use crate::step_activity::EventKind;
@@ -70,6 +70,10 @@ impl ReviewWatch<'_> {
     pub(super) async fn read(&self, share: &str) -> Result<(crate::pulls::Status, ReviewThreads)> {
         let current =
             retry_transient(Repeat::Safe, || self.pulls.status(share, self.number)).await?;
+        Ok((current, self.threads(share).await?))
+    }
+
+    pub(super) async fn threads(&self, share: &str) -> Result<ReviewThreads> {
         let mut reviews = retry_transient(Repeat::Safe, || {
             self.pulls.review_threads(share, &self.tip.id, false)
         })
@@ -83,7 +87,7 @@ impl ReviewWatch<'_> {
                 .iter()
                 .any(|old| now.since(old) == Since::Unchanged)
         });
-        Ok((current, reviews))
+        Ok(reviews)
     }
 }
 
@@ -461,34 +465,132 @@ pub(super) enum ReviewPoll {
     Pushed(String),
     RefreshHead,
     RefreshThreads,
+    Restart,
 }
 
-/// Whether only clean merges of `base` moved the pull request's head from `from` to `head`.
-/// The worktree is at another commit after.
-pub(super) async fn only_base_merged(
-    wt: &mut Worktree,
-    (repo, creds): (&Repo, &GithubCredentials),
-    from: &str,
-    head: &PullHead,
-    base: &str,
-) -> Result<bool> {
-    if creds.fetch_pr_branch(repo, &head.branch).await? != head.commit {
-        return Ok(false);
+pub(super) enum ReviewHead {
+    Current,
+    BaseMerged(String),
+    Moved { to: String, by_login: bool },
+}
+
+impl ReviewHead {
+    /// Only a verified merge of the base can restart the same round.
+    pub(super) fn restart_on(self) -> Result<Option<String>> {
+        match self {
+            Self::Current => Ok(None),
+            Self::BaseMerged(head) => Ok(Some(head)),
+            Self::Moved { to, .. } => bail!("head moved to {to} while addressing comments"),
+        }
     }
-    let base = creds.fetch_pr_branch(repo, base).await?;
-    wt.is_plain_merge_on(&head.commit, from, &base).await
 }
 
-/// The head `commit` a pull request moved to, and its author when the clone has it.
-pub(super) async fn moved_to(wt: &Worktree, commit: &str) -> String {
+/// The host falls back to the Git author when it has no login. Only a distinct
+/// attribution identifies an account, regardless of how the Git name is spelled.
+async fn moved_to(wt: &Worktree, commit: &str, reported: Option<&str>) -> ReviewHead {
     let short: String = commit.chars().take(7).collect();
     let args = ["show", "-s", "--format=%an", commit, "--"];
-    match crate::changed_tests::git(&wt.path, &args).await {
-        Ok(author) => {
-            let author = crate::redact::redact(&crate::runs::one_line(&author)).0;
+    let local = match crate::changed_tests::git(&wt.path, &args).await {
+        Ok(author) => Some(crate::runs::one_line(&author)),
+        Err(_) => None,
+    };
+    let by_login = reported.is_some() && reported != local.as_deref();
+    let to = match reported.or(local.as_deref()) {
+        Some(author) => {
+            let author = crate::redact::redact(author).0;
             format!("`{short}` by {}", crate::outbound::code_span(&author, 0))
         }
-        Err(_) => format!("`{short}`"),
+        None => format!("`{short}`"),
+    };
+    ReviewHead::Moved { to, by_login }
+}
+
+/// How often [`review_head`] reads a moved head: the branch can move again between a read and
+/// the fetch after it (#3959).
+const HEAD_READS: usize = 3;
+
+/// Whether the branch's head is a clean merge of the base, or None if it isn't `next`.
+/// Recreate each merge in the round's now obsolete worktree. Comparing a reviewed file
+/// with the parents would accept a conflict resolved by choosing one side, and reject
+/// a clean merge of edits to different lines.
+async fn only_base_merged(
+    wt: &mut Worktree,
+    repo: &Repo,
+    creds: &GithubCredentials,
+    tip: &PullHead,
+    next: &PullHead,
+    base: &str,
+) -> Result<Option<bool>> {
+    let head = creds.fetch_pr_branch(repo, &tip.branch).await?;
+    if head != next.commit {
+        return Ok(None);
+    }
+    let fetched = creds.fetch_pr_branch(repo, base).await?;
+    wt.is_plain_merge_on(&head, &tip.commit, &fetched)
+        .await
+        .map(Some)
+}
+
+/// What moved the head since `tip`. `current` is the pull request as last read, and `reread`
+/// reads it again if the fetched branch disagrees.
+pub(super) async fn review_head<F, Fut>(
+    wt: &mut Worktree,
+    repo: &Repo,
+    creds: &GithubCredentials,
+    tip: &PullHead,
+    base: Option<&str>,
+    mut current: crate::pulls::Status,
+    reread: F,
+) -> Result<ReviewHead>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<crate::pulls::Status>>,
+{
+    let mut reads = 1;
+    loop {
+        match current.state.as_str() {
+            "OPEN" => {}
+            "CLOSED" => bail!("the pull request closed while addressing comments"),
+            "MERGED" => bail!("the pull request merged while addressing comments"),
+            _ => bail!("couldn't confirm the pull request is still open while addressing comments"),
+        }
+        let next = current
+            .head
+            .as_ref()
+            .context("the pull request's head is no longer available while addressing comments")?;
+        if next == tip {
+            return Ok(ReviewHead::Current);
+        }
+        let short: String = next.commit.chars().take(7).collect();
+        let author = current.head_author.as_deref().unwrap_or("unknown account");
+        let moved = format!(
+            "head moved to `{short}` by {} while addressing comments",
+            crate::outbound::code_span(author, 0)
+        );
+        let Some(base) = base.filter(|base| {
+            current.base.as_deref() == Some(*base) && next.id == tip.id && next.branch == tip.branch
+        }) else {
+            bail!("{moved}");
+        };
+        match only_base_merged(wt, repo, creds, tip, next, base)
+            .await
+            .with_context(|| format!("{moved}; couldn't verify the merge of {base}"))?
+        {
+            Some(true) => return Ok(ReviewHead::BaseMerged(next.commit.clone())),
+            Some(false) => {
+                return Ok(moved_to(wt, &next.commit, current.head_author.as_deref()).await);
+            }
+            None if reads == HEAD_READS => {
+                bail!("{moved}; the branch didn't match GitHub's reported head in {reads} reads")
+            }
+            None => {}
+        }
+        // GitHub can take a moment to report a push that a fetch already sees.
+        tokio::time::sleep(retry_wait(1)).await;
+        current = reread()
+            .await
+            .with_context(|| format!("{moved}; couldn't read the pull request again"))?;
+        reads += 1;
     }
 }
 
@@ -2006,13 +2108,16 @@ impl Inner {
                 names.sort();
                 names
             };
+            let request = retry.requested.then_some(RoundRequest::RetryCi);
             let (_slot, failing) = loop {
                 let work = if retry.main.waiting() {
                     "update with main's fix"
                 } else {
                     round
                 };
-                let slot = self.take_round_slot(id, task_id, &share.name, work).await;
+                let slot = self
+                    .take_round_slot(id, task_id, &share.name, work, request)
+                    .await;
                 // CI may have changed while the round waited for its slot (#2086).
                 let failing = match current_checks().await? {
                     // A re-run can start between the poll and this recheck.
@@ -2241,6 +2346,12 @@ impl Inner {
                     Some(failures)
                 }
             };
+            if creds.fetch_pr_branch(&repo, &tip.branch).await? != tip.commit {
+                return Ok(CiWork::Dropped(
+                    format!("{round}: the remote head moved; checking CI on the new head"),
+                    false,
+                ));
+            }
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
@@ -2916,6 +3027,7 @@ impl Inner {
         opened: &Opened,
         conflict: &Conflict,
         requested: bool,
+        update_asked: bool,
         fetched: FetchedPullBranch,
         original: &str,
         signed: &Evidence,
@@ -2955,18 +3067,50 @@ impl Inner {
         let mut files = String::new();
         // A round whose merge needs a fix commit: the resolution's failed attempts.
         let mut merge_failures: Vec<String> = Vec::new();
-        let result = async {
-            let _slot = self.take_round_slot(id, task_id, &share.name, &round).await;
+        let mut based_on = conflict.head_commit.clone();
+        let mut attempt = async |first: bool, head: &mut String, rejected: &mut bool| {
+            let request = (first && update_asked).then_some(RoundRequest::RetryUpdate);
+            let _slot = self
+                .take_round_slot(id, task_id, &share.name, &round, request)
+                .await;
             // What it reports from now on names this round, as a model's attempt names its
             // own: a clean update that only merges and checks holds its peer's upgrade off by
             // it (#2898), and its checks are logged under it.
             self.start_log(id, task_id, Some(&round), None);
             let (access, active) = self.pull_update_access(id, share)?;
+            let remote = creds.fetch_pr_branch(&repo, branch).await?;
+            if remote != *head {
+                if crate::github::pull_head_author(&repo.path, original, &remote)
+                    .await?
+                    .is_none()
+                {
+                    bail!("the remote branch no longer contains the signed work");
+                }
+                let current = pulls.status(&share.name, opened.number).await?;
+                if current.state != "OPEN"
+                    || current.base.as_ref() != Some(base)
+                    || !current.head.is_some_and(|now| {
+                        now.id == conflict.id && now.branch == *branch && now.commit == remote
+                    })
+                {
+                    return Ok(None);
+                }
+                *head = remote;
+            }
+            if !first {
+                progress(&format!(
+                    "{kind}: push rejected; merging {base} again on `{head}`"
+                ));
+                *retry = RetryRound::default();
+                retry.done = true;
+                merge_failures.clear();
+                files.clear();
+            }
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
                 branch,
-                &conflict.head_commit,
+                head,
             )
             .await?;
             wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
@@ -2978,9 +3122,7 @@ impl Inner {
                 return Ok(None);
             };
             let moved_note = moved.as_ref().map(|moved| moved.summary(base));
-            retry.pull_changes = wt
-                .pull_proofkin_files(Some(&fetched), &conflict.head_commit)
-                .await?;
+            retry.pull_changes = wt.pull_proofkin_files(Some(&fetched), head).await?;
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
             let round_checks = pull_round_checks(signed, &active, access, &[], &[]).0;
@@ -3063,9 +3205,7 @@ impl Inner {
                 if !checks.is_empty() {
                     pending += &format!(", then {checks}");
                 }
-                statuses
-                    .set(&conflict.head_commit, CommitStatus::Pending, &pending)
-                    .await;
+                statuses.set(head, CommitStatus::Pending, &pending).await;
                 let resolution = Box::pin(self.run_pull_task(
                     id,
                     task_id,
@@ -3220,14 +3360,14 @@ impl Inner {
                     && current.head.is_some_and(|now| {
                         now.id == conflict.id
                             && now.branch == conflict.branch
-                            && now.commit == conflict.head_commit
+                            && now.commit == *head
                     })
             } else {
                 current.conflict.is_some_and(|now| {
                     now.id == conflict.id
                         && now.base == conflict.base
                         && now.branch == conflict.branch
-                        && now.head_commit == conflict.head_commit
+                        && now.head_commit == *head
                 })
             };
             if !current_ok {
@@ -3238,14 +3378,16 @@ impl Inner {
                 .push_pr_commit(
                     &repo,
                     branch,
-                    &conflict.head_commit,
+                    head,
                     fixed_merge.as_deref(),
                     &commit,
                     late.commit.as_deref(),
                 )
                 .await
                 .inspect_err(|error| {
-                    self.log_failed_push(id, task_id, &conflict.head_commit, error);
+                    self.log_failed_push(id, task_id, head, error);
+                    let why = error.to_string();
+                    *rejected = why.contains("non-fast-forward") || why.contains("stale info");
                 })?;
             let commit = late.commit.unwrap_or(commit);
             self.log_push(id, task_id, &commit, branch);
@@ -3259,8 +3401,12 @@ impl Inner {
                 .set(&commit, CommitStatus::Success, &finished)
                 .await;
             Ok::<_, anyhow::Error>(Some((commit, note, local)))
+        };
+        let mut rejected = false;
+        let mut result = Box::pin(attempt(true, &mut based_on, &mut rejected)).await;
+        if rejected {
+            result = Box::pin(attempt(false, &mut based_on, &mut rejected)).await;
         }
-        .await;
         if result
             .as_ref()
             .is_err_and(|error| retry.defer(error, pulls))
@@ -3296,7 +3442,7 @@ impl Inner {
             Ok(None) => {
                 statuses
                     .set(
-                        &conflict.head_commit,
+                        &based_on,
                         CommitStatus::Failure,
                         "Merge stopped: the reported conflict is out of date",
                     )
@@ -3325,7 +3471,7 @@ impl Inner {
                 };
                 statuses
                     .set(
-                        &conflict.head_commit,
+                        &based_on,
                         CommitStatus::Failure,
                         &format!("Merge needs a person: {what}. {error:#}"),
                     )
@@ -3385,7 +3531,7 @@ All three machine tries stopped. The last stopped because {}.",
         };
         retry.needs_person = head.is_none();
         let report = crate::redact::redact(&report).0;
-        let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref(), merger);
+        let mut basis = pull_work_basis(original, &based_on, head.as_deref(), merger);
         if head.is_none() {
             let boss = if crate::profile::name_ok(boss) {
                 boss
@@ -3777,7 +3923,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             if opened.is_none() && slot.is_none() {
                 slot = Some(
-                    self.take_round_slot(id, task_id, &share.name, "merge before opening")
+                    self.take_round_slot(id, task_id, &share.name, "merge before opening", None)
                         .await,
                 );
                 match creds.fetch_pr_branch(repo, base).await {
@@ -6239,6 +6385,8 @@ mod tests {
         let patch = left.take().expect("what the round changed");
         assert!(!patch.contains("__pycache__"), "{patch}");
         let moved = |check: &str, answer: Option<&str>| crate::pulls::MovedRound {
+            pending: None,
+            unmatched: false,
             head: head.clone(),
             check: Some(check.to_owned()),
             threads: Vec::new(),
@@ -7002,6 +7150,8 @@ mod tests {
             (&[], &[], false),
         ] {
             let moved = crate::pulls::MovedRound {
+                pending: None,
+                unmatched: false,
                 head: head.clone(),
                 check: None,
                 threads: Vec::new(),
