@@ -441,6 +441,8 @@ pub(in crate::ui) mod tests {
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
         /// A pull still open at approval, but closed by the time the review runs.
         pub(super) open_once: Mutex<Option<u64>>,
+        /// While true, pull_request_state waits until it is false again.
+        pub(super) pulls_held: tokio::sync::watch::Sender<bool>,
         pub(super) held: tokio::sync::watch::Sender<bool>,
         /// While true, file_issue waits until it is false again.
         pub(super) filing_held: tokio::sync::watch::Sender<bool>,
@@ -811,6 +813,7 @@ pub(in crate::ui) mod tests {
             repo: Option<&str>,
             number: u64,
         ) -> Result<github::PullState> {
+            let _ = self.pulls_held.subscribe().wait_for(|held| !held).await;
             if self.open_once.lock().unwrap().take() != Some(number)
                 && let Some(pull) = self.pulls.lock().unwrap().get(&number)
             {

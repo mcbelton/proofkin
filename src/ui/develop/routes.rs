@@ -161,9 +161,17 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .ok_or_else(not_found)
 }
 
+/// Session `id` for a change to it, its waiting request checked however long GitHub takes.
 pub(super) async fn current(s: &AppState, id: &str) -> Result<Session, ApiError> {
     let mut session = find(s, id)?;
-    holds::refresh(s, &mut session).await;
+    holds::check_all(s, std::slice::from_mut(&mut session)).await;
+    Ok(session)
+}
+
+/// Session `id` to show, as saved when GitHub is slow (see [`holds::refresh`]).
+pub(super) async fn shown(s: &AppState, id: &str) -> Result<Session, ApiError> {
+    let mut session = find(s, id)?;
+    holds::refresh(s, std::slice::from_mut(&mut session)).await;
     Ok(session)
 }
 
@@ -409,7 +417,8 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let kept = store.kept(s.clock.millis()).map_err(internal)?;
-    let sessions = holds::sessions(&s).await.map_err(internal)?;
+    let mut sessions = store.list().map_err(internal)?;
+    holds::refresh(&s, &mut sessions).await;
     let running = running(&s);
     let listed: Vec<Value> = sessions
         .iter()
@@ -547,7 +556,7 @@ pub(in crate::ui) async fn get(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = current(&s, &id).await?;
+    let session = shown(&s, &id).await?;
     Ok(Json(view(&s, &session)))
 }
 

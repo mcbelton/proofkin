@@ -55,7 +55,7 @@ pub(in crate::ui) async fn message(
     Path((id, at)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let at: usize = at.parse().map_err(|_| not_found())?;
-    let session = routes::current(&s, &id).await?;
+    let session = routes::shown(&s, &id).await?;
     if at >= session.messages.len() {
         return Err(not_found());
     }

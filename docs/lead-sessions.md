@@ -670,7 +670,9 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
 
 While an approval waits, the agent checks its pull request on session reads, on the
 two-minute waiting-plan check and again when you approve
-([#4177](https://github.com/mcbelton/proofkin/issues/4177)).
+([#4177](https://github.com/mcbelton/proofkin/issues/4177)). A read waits at most a second
+for GitHub: past that it shows the sessions as saved, the check goes on in the background,
+and the page updates if a request ends. Approving always waits for the check.
 If it merged or closed, the `hold_merge`, `review_pull_request`, `rerun_check` or
 `run_plan_after` (with `pull_request`) request becomes `ended`. Its `outcome` tells the
 card and the lead's next turn why. A late approval shows that reason without making

@@ -15,6 +15,14 @@
         "lib::ui::develop::upkeep::a_check_rerun_waiting_for_approval_ends_when_its_pull_closes",
         "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
       ]
+    },
+    {
+      "id": "LEAD-PR-APPROVAL-READS-4177",
+      "area": "lead sessions",
+      "claim": "Listing, opening and searching lead sessions don't wait for slow GitHub checks of the requests that await approval: they show the sessions as saved, and the checks finish in the background and end the requests whose pull request merged or closed.",
+      "tests": [
+        "lib::ui::develop::holds::slow_github_checks_dont_hold_up_session_reads_and_finish_in_the_background"
+      ]
     }
   ]
 }

@@ -31,7 +31,8 @@ const INTERVAL: Duration = Duration::from_secs(2 * 60);
 pub(in crate::ui) struct After {
     /// How often, instead of [`INTERVAL`] (tests set a long one, and check by hand).
     pub(super) interval: OnceLock<Duration>,
-    /// Told when issues close or peers connect, to check sooner.
+    /// Told when issues close, peers connect or a read of sessions stops waiting for GitHub,
+    /// to check sooner.
     soon: Arc<Notify>,
     /// Held by the check running.
     checking: tokio::sync::Mutex<()>,
@@ -453,8 +454,9 @@ pub(super) fn keep_live_checks(
 /// too, so an open page gets the change even when nobody reads the session again.
 pub(super) async fn check(s: &AppState) {
     let _one = s.develop.after.checking.lock().await;
-    if let Err(e) = super::holds::sessions(s).await {
-        s.system("warn", format!("{LEAD}: couldn't read the sessions: {e:#}"));
+    match develop::Sessions::of(&s.info.profile).list() {
+        Ok(mut sessions) => super::holds::check_all(s, &mut sessions).await,
+        Err(e) => s.system("warn", format!("{LEAD}: couldn't read the sessions: {e:#}")),
     }
     let plans = match load(s) {
         Ok(plans) => plans,
@@ -694,7 +696,7 @@ fn tell(s: &AppState, plan: &WaitingPlan, kind: EventKind, text: &str) {
     follow::tell_event(s, session, &event, Some(&key));
 }
 
-/// Checks the waiting plans sooner: issues closed.
+/// Checks the waiting plans and requests sooner (see [`After::soon`]).
 pub(in crate::ui) fn soon(s: &Shared) {
     s.develop.after.soon.notify_one();
 }

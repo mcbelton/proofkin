@@ -37,6 +37,8 @@ pub(super) const TOOL: &str = "hold_merge";
 const MAX_PULL_TITLE: usize = 200;
 /// The most characters of an issue a review's findings are filed as.
 const MAX_ISSUE_CHARS: usize = 60_000;
+/// The longest a read of sessions waits for GitHub (see [`refresh`]).
+const READ_WAIT: Duration = Duration::from_secs(1);
 
 /// `hold_merge`'s change: the merge of pull request `number` of `repo` (none: the session's
 /// folder's) held for the lead's review.
@@ -125,7 +127,7 @@ pub(super) fn end_request(
 }
 
 /// Never claim an approval across the GitHub read: the owner can still answer it.
-pub(super) async fn refresh(s: &AppState, session: &mut Session) {
+async fn check(s: &AppState, session: &mut Session) {
     let Some(approval) = session.waiting() else {
         return;
     };
@@ -155,13 +157,23 @@ pub(super) async fn refresh(s: &AppState, session: &mut Session) {
     }
 }
 
-/// Refresh the same waiting state for the list's badges and for sessions nobody has open.
-pub(super) async fn sessions(s: &AppState) -> Result<Vec<Session>> {
-    let mut sessions = Sessions::of(&s.info.profile).list()?;
+/// Checks the requests `sessions` wait on, however long GitHub takes.
+pub(super) async fn check_all(s: &AppState, sessions: &mut [Session]) {
     for batch in sessions.chunks_mut(4) {
-        futures_util::future::join_all(batch.iter_mut().map(|session| refresh(s, session))).await;
+        futures_util::future::join_all(batch.iter_mut().map(|session| check(s, session))).await;
     }
-    Ok(sessions)
+}
+
+/// [`check_all`] for a read of `sessions`, which waits [`READ_WAIT`] at most in all. Those not
+/// checked by then stay as saved, and [`after::check`] checks them in the background: the page
+/// is told of each request it ends.
+pub(super) async fn refresh(s: &AppState, sessions: &mut [Session]) {
+    if tokio::time::timeout(READ_WAIT, check_all(s, sessions))
+        .await
+        .is_err()
+    {
+        after::soon(s);
+    }
 }
 
 /// A merge a lead held for its review, as `develop/holds.json` keeps it.
@@ -1011,6 +1023,63 @@ mod tests {
         assert!(late["session"]["waiting"].is_null());
         assert!(pauses.merge_hold("ship").is_none());
         assert!(kept(&f).is_empty());
+        f.agent.shutdown().await;
+    }
+
+    /// While GitHub doesn't answer, the list, a session's page and a search show the sessions
+    /// as saved; once it does, the requests end without another read.
+    #[tokio::test]
+    async fn slow_github_checks_dont_hold_up_session_reads_and_finish_in_the_background() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let mut ids = Vec::new();
+        // More than one batch of checks.
+        for _ in 0..5 {
+            let id = f.session().await;
+            f.script(vec![vec![(
+                "review_pull_request",
+                json!({ "number": 12, "body": "Checked the change." }),
+            )]]);
+            let _ = f.ask(&id, "Review #12").await.unwrap();
+            request_of(&f.messages(&id, 2).await);
+            ids.push(id);
+        }
+        ended_pull(&f, 12, ItemState::Merged, 1);
+        f.github.pulls_held.send_replace(true);
+        let query = super::super::kept::SearchQuery {
+            q: "Review #12".to_owned(),
+        };
+        let (Json(listed), Json(page), Json(found)) =
+            tokio::time::timeout(Duration::from_secs(30), async {
+                (
+                    list(State(s.clone())).await.unwrap(),
+                    get(State(s.clone()), Path(ids[0].clone())).await.unwrap(),
+                    search(State(s.clone()), axum::extract::Query(query))
+                        .await
+                        .unwrap(),
+                )
+            })
+            .await
+            .expect("the reads don't wait for GitHub");
+        let listed = listed["sessions"].as_array().unwrap();
+        assert_eq!(listed.len(), 5);
+        assert!(listed.iter().all(|session| session["state"] == "waiting"));
+        assert!(page["waiting"].is_object());
+        let found = found["found"].as_array().unwrap();
+        assert_eq!(found.len(), 5);
+        assert!(found.iter().all(|hit| hit["session"]["state"] == "waiting"));
+
+        f.github.pulls_held.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while ids
+                .iter()
+                .any(|id| find(&s, id).unwrap().waiting().is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the requests end in the background");
         f.agent.shutdown().await;
     }
 
