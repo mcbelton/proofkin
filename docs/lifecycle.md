@@ -1095,7 +1095,10 @@ same (below).
 1. The tracker the plan names: `tracker:` (`owner/repo`, `host/owner/repo` or
    `ado:<organization>/<project>`), or `track: owner/repo#N` or
    `track: ado:<organization>/<project>#N`. `track: off` tracks nothing.
-2. Its project's tracker, for a plan with `project:`.
+2. Its project's tracker, for a plan with `project:`, on the host the project names for it
+   (`owner/repo` is on the profile's GitHub host). For a project with no tracker, the tracker
+   its first repository maps to, as in rule 3, else that repository's own issues or Azure
+   Boards.
 3. The tracker the repository the run works in maps to: its own issues, a shared tracker,
    Azure Boards, or nothing for `off`. The run works in a repository when all its work folders
    that report one report the same; a run whose folders report several works in no one

@@ -189,7 +189,8 @@ function developResumeWords(go) {
 /** The folders a lead may read: those this agent shares that are linked to a repository
  * (GitHub › linked repositories), the tracker's repository first choice, else the first. */
 function developFolders(repos, trackerRepo) {
-  const folders = (repos ?? []).filter((r) => r?.name && r.slug).map((r) => ({ name: r.name, slug: r.slug }));
+  const folders = (repos ?? []).filter((r) => r?.name && r.slug)
+    .map((r) => ({ name: r.name, slug: r.slug, ...(r.host ? { host: r.host } : {}) }));
   const wanted = trackerRepo?.toLowerCase();
   const preferred = folders.find((f) => wanted && f.slug.toLowerCase() === wanted) ?? folders[0];
   return { folders, preferred: preferred?.name ?? "" };
@@ -236,7 +237,7 @@ function developLead({ provider, where, here, local, peers, known, repos, tracke
   const ready = targets.filter((t) => !t.disabled);
   const target = ready.find((t) => t.value === where) ?? ready[0];
   const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
-  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.repo })) : repos;
+  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.slug ?? f.repo, host: f.host })) : repos;
   return {
     here: mine, providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
     ...developFolders(linked, trackerRepo),
@@ -1282,11 +1283,10 @@ function developPickProject() {
   const project = (state.projects ?? []).find((p) => p.name === $("#develop-project").value);
   const folders = developState.lead?.folders ?? [];
   if (!project || !folders.length) return;
-  const repos = project.repos.map((r) => r.repo.toLowerCase());
-  const linked = (f) => repos.includes(f.slug.toLowerCase());
+  const linked = (f) => project.repos.some((r) => projectRepoIs(r, f.slug, f.host));
   const folder = $("#develop-folder");
   if (folders.some((f) => f.name === folder.value && linked(f))) return;
-  const first = repos.map((repo) => folders.find((f) => f.slug.toLowerCase() === repo)).find(Boolean);
+  const first = project.repos.map((r) => folders.find((f) => projectRepoIs(r, f.slug, f.host))).find(Boolean);
   if (first) {
     folder.value = first.name;
     developUnwant("folder");

@@ -44,7 +44,7 @@
 use super::*;
 use crate::azure_repos::AzFiles;
 use crate::repo_account::{
-    AZURE_HOST, Cli, OsCredentialStore, RepoAccount, RepoAccounts, RepoHost, RepoRef,
+    AZURE_HOST, Cli, Connected, OsCredentialStore, RepoAccount, RepoAccounts, RepoHost, RepoRef,
     percent_encode,
 };
 
@@ -270,7 +270,7 @@ pub async fn prepare_boards_link(
     if let Some(kind) = &work_item_type {
         check_type(kind)?;
     }
-    let boards = Boards::connect(profile, &project).await?;
+    let boards = Boards::connect(profile, &project, None).await?;
     let kind = match &work_item_type {
         Some(kind) => kind.clone(),
         None => boards.backlog_type().await?,
@@ -336,7 +336,7 @@ pub async fn boards_status(
         return Ok(None);
     };
     let checked = async {
-        let boards = Boards::connect(profile, &link.project).await?;
+        let boards = Boards::connect(profile, &link.project, None).await?;
         let kind = match &link.work_item_type {
             Some(kind) => kind.clone(),
             None => boards.backlog_type().await?,
@@ -355,19 +355,20 @@ pub async fn boards_status(
 /// of a link to that project if the profile has one (else the main tracker's plan details), or
 /// else the link of the slot that would track it, as a GitHub tracker link would (see
 /// [`Slot::defaults`]). None for `track: off`, and for a run tracked on GitHub: one whose plan
-/// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`) or a project of
-/// several repositories (`project:`), or that a GitHub tracker link tracks.
+/// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`), or that a GitHub
+/// tracker link tracks.
 pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLink>> {
-    for_run(profile, plan, None)
+    for_run(profile, plan, &WorkRepos::default())
 }
 
-/// [`for_plan`] for a run that works in repository `work` (none: in no one repository): when the
-/// plan names no tracker, the Azure Boards `work` maps to (see [`super::mapping`]), else the
-/// linked slot's, for a run that works in no repository or in one on Azure Repos.
+/// [`for_plan`] for a run that works in `repos`: when the plan names no tracker, the Azure Boards
+/// its project (see [`super::mapping::of_project`]) or the one repository it works in (see
+/// [`super::mapping`]) is tracked in, else the linked slot's, for a run that works in no one
+/// repository or in one on Azure Repos.
 pub(super) fn for_run(
     profile: &Profile,
     plan: &Plan,
-    work: Option<&RepoRef>,
+    repos: &WorkRepos,
 ) -> Result<Option<BoardsLink>> {
     if plan.track == Some(Track::Off) {
         return Ok(None);
@@ -375,18 +376,21 @@ pub(super) fn for_run(
     if let Some(named) = plan.boards_tracker() {
         return named_link(profile, BoardsProject::parse(named)?, plan.kind).map(Some);
     }
-    if plan.tracking_repo().is_some() || plan.project.is_some() {
+    if plan.tracking_repo().is_some() {
         return Ok(None);
     }
-    if let Some(work) = work {
-        match super::mapping::of_repo(profile, work)? {
-            Some(super::mapping::Mapped::Boards(project)) => {
-                return named_link(profile, project, plan.kind).map(Some);
-            }
-            Some(_) => return Ok(None),
-            None if work.host_kind() != RepoHost::AzureRepos => return Ok(None),
-            None => {}
+    match super::mapping::of_run(profile, plan, repos)? {
+        Some(super::mapping::Mapped::Boards { project, .. }) => {
+            return named_link(profile, project, plan.kind).map(Some);
         }
+        Some(_) => return Ok(None),
+        None => {}
+    }
+    if repos
+        .one()
+        .is_some_and(|work| work.host_kind() != RepoHost::AzureRepos)
+    {
+        return Ok(None);
     }
     for slot in Slot::defaults(plan.kind) {
         if let Some(link) = boards_link(profile, *slot)? {
@@ -400,13 +404,14 @@ pub(super) fn for_run(
 }
 
 /// Who can read Azure DevOps project `project` (its visibility, as `az devops project show`
-/// says it), with the account of a repository connected in it: the privacy guard compares it
+/// says it), with the account [`connected_in`] picks for `repo`: the privacy guard compares it
 /// with the repositories a run works in (see [`super::guard`]).
 pub(super) async fn readers_of(
     profile: &Profile,
     project: &BoardsProject,
+    repo: Option<&RepoRef>,
 ) -> Result<super::guard::Readers> {
-    let boards = Boards::connect(profile, project).await?;
+    let boards = Boards::connect(profile, project, repo).await?;
     let name = format!("--project={}", project.project);
     let shown = boards
         .az(&[
@@ -457,7 +462,7 @@ fn named_link(profile: &Profile, project: BoardsProject, kind: Option<Kind>) -> 
 /// nothing.
 pub async fn work_item_for_draft(profile: &Profile, item: &NamedWorkItem) -> Result<IssueForDraft> {
     let project = BoardsProject::parse(&item.project)?;
-    Boards::connect(profile, &project)
+    Boards::connect(profile, &project, None)
         .await?
         .for_draft(item.id)
         .await
@@ -522,25 +527,43 @@ pub(super) struct Boards {
     who: String,
 }
 
+/// The repository in `project` that `owner` connected whose account reaches the project's Azure
+/// Boards: `repo` when it was connected, else the first.
+pub(super) fn connected_in(
+    owner: &Profile,
+    project: &BoardsProject,
+    repo: Option<&RepoRef>,
+) -> Result<Connected> {
+    let mut held = RepoAccounts::load(&owner.dir)?.accounts;
+    held.retain(|connected| project.holds(&connected.repo));
+    let own = repo.and_then(|repo| {
+        held.iter()
+            .position(|connected| super::mapping::same_repo(&connected.repo, repo))
+    });
+    held.into_iter()
+        .nth(own.unwrap_or_default())
+        .with_context(|| {
+            format!(
+                "no repository of Azure DevOps project {} is connected on profile '{}', so \
+                 no account can reach its Azure Boards: connect one of its repositories \
+                 (Connect a repository, or proofkin repo connect) with an account that has \
+                 Work Items (Read & write) in the project",
+                project.name(),
+                owner.name
+            )
+        })
+}
+
 impl Boards {
-    /// `project`'s Azure Boards, with the account of the first repository `profile`'s owner
-    /// connected in it (see [`crate::repo_account`]).
-    async fn connect(profile: &Profile, project: &BoardsProject) -> Result<Self> {
+    /// `project`'s Azure Boards, with the account [`connected_in`] picks for `repo` (see
+    /// [`crate::repo_account`]).
+    async fn connect(
+        profile: &Profile,
+        project: &BoardsProject,
+        repo: Option<&RepoRef>,
+    ) -> Result<Self> {
         let owner = profile.account_profile()?;
-        let connected = RepoAccounts::load(&owner.dir)?
-            .accounts
-            .into_iter()
-            .find(|connected| project.holds(&connected.repo))
-            .with_context(|| {
-                format!(
-                    "no repository of Azure DevOps project {} is connected on profile '{}', so \
-                     no account can reach its Azure Boards: connect one of its repositories \
-                     (Connect a repository, or proofkin repo connect) with an account that has \
-                     Work Items (Read & write) in the project",
-                    project.name(),
-                    owner.name
-                )
-            })?;
+        let connected = connected_in(&owner, project, repo)?;
         let cli = Cli::az();
         let store = OsCredentialStore::new(owner);
         let token =

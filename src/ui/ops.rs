@@ -328,7 +328,10 @@ pub(super) async fn apply_plan_conventions(
     let profile = s.profile_now();
     let peers = s.agent.peers();
     plan_clones(&s, &profile, &plan, &peers, &squads).await;
-    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    let repos = tracker::work_repositories(&profile, &plan, &peers, &squads);
+    let tracker_repo = tracker::plans_repository(&profile, &plan, &repos)
+        .ok()
+        .flatten();
     let conventions = crate::plan::conventions::Linked::of(&profile);
     let applied = conventions.apply_all(&text, "", &peers, &squads, tracker_repo.as_deref());
     let mut notes = applied.notes;
@@ -448,11 +451,13 @@ impl<'a> PlanCheck<'a> {
         problems.extend(tracker::work_repo_warning(profile, plan, peers, squads));
         // Where a project's plan works, and whether its pull requests merge in its order (#1158).
         if let Ok(Some(project)) = crate::project::of_plan(profile, plan) {
-            problems.extend(crate::project::warnings(&project, plan, peers, squads));
+            let warnings = crate::project::warnings(&project, plan, peers, squads);
+            crate::plan::Problem::add_new(&mut problems, warnings);
         }
         // Its waits, and the running plans and open pull requests that touch its files (#1094).
-        problems.extend(
-            wait_problems(*shared, profile, plan)
+        crate::plan::Problem::add_new(
+            &mut problems,
+            wait_problems(*shared, profile, plan, &repos)
                 .into_iter()
                 .map(|message| crate::plan::Problem {
                     step: None,
@@ -463,9 +468,12 @@ impl<'a> PlanCheck<'a> {
                     details: Vec::new(),
                     message,
                     fixes: Vec::new(),
-                }),
+                })
+                .collect(),
         );
-        let tracker_repo = tracker::plans_repository(profile, plan).ok().flatten();
+        let tracker_repo = tracker::plans_repository(profile, plan, &repos)
+            .ok()
+            .flatten();
         // Where it departs from its folders' plan conventions: warnings, each naming the
         // convention, with the fix that applies them all (#2890), and its overlaps say when the
         // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
@@ -778,7 +786,61 @@ pub(super) async fn improve_plan(
 mod tests {
     use serde_json::json;
 
-    use super::{replaces_as_sent, run_counts, warn_of_unknown_repos};
+    use super::{PlanCheck, replaces_as_sent, run_counts, warn_of_unknown_repos};
+
+    /// Issue #4183: folders report acme/api, which the project names without a host, on two
+    /// hosts. The plan check asks for its host, once: as an error where it decides the run's
+    /// tracker, else as a warning.
+    #[tokio::test]
+    async fn the_plan_check_asks_a_project_for_the_host_of_a_repository_its_folders_report_on_two()
+    {
+        use crate::project::tests::{peer, save_shop};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(dir.path(), "boss").unwrap();
+        let mut check = PlanCheck::offline(&profile).unwrap();
+        check.peers = vec![
+            peer("pub", &[("api", "acme/api"), ("web", "acme/web")]),
+            peer("ent", &[("api", "corp.ghe.com/acme/api")]),
+        ];
+        let work = "project: shop\napi @pub:api Add it\n";
+        let off = format!("track: off\n{work}");
+        // Its wait: #N is an issue of that tracker, so the start refuses it too.
+        let waits = format!("wait: #9\n{off}");
+        for (repos, text, error) in [
+            (&["acme/api", "acme/web"], work, true),
+            (&["acme/api", "acme/web"], off.as_str(), false),
+            (&["acme/api", "acme/web"], waits.as_str(), true),
+            (&["acme/web", "acme/api"], off.as_str(), false),
+        ] {
+            save_shop(&profile, repos, None);
+            let plan = crate::plan::Plan::parse(text).unwrap();
+            let problems = check.problems(text, &plan, false).await;
+            let asked: Vec<_> = problems
+                .iter()
+                .filter(|p| p.message.contains("without its host"))
+                .collect();
+            assert_eq!(asked.len(), 1, "{text}: {problems:?}");
+            assert_eq!(asked[0].error, error, "{text}");
+            assert!(
+                asked[0].message.starts_with(
+                    "project shop names acme/api without its host, and acme/api is on \
+                     corp.ghe.com and github.com: name the host in the project, as \
+                     corp.ghe.com/acme/api or github.com/acme/api"
+                ),
+                "{}",
+                asked[0].message
+            );
+        }
+        save_shop(&profile, &["corp.ghe.com/acme/api", "acme/web"], None);
+        let plan = crate::plan::Plan::parse(&off).unwrap();
+        let problems = check.problems(&off, &plan, false).await;
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.message.contains("without its host")),
+            "{problems:?}"
+        );
+    }
 
     /// Issue #4030: the check of an edited redraft warns of the parts it still lacks, whether or
     /// not the plan parses, and of none without the revision or once they are back.

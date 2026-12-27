@@ -101,12 +101,14 @@ pub struct ReadyRun {
 /// it; fails with every problem if it can't run now.
 pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Result<ReadyRun> {
     let plan = Plan::parse(text)?;
-    crate::tracker::check_plan(profile, &plan)?;
+    let peers = agent.peers();
+    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
+    crate::tracker::check_plan(profile, &plan, &repos)?;
     let kb = profile.knowledge();
     let skills = profile.skills();
-    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let recipients = Recipients::of(agent, profile);
-    let errors: Vec<String> = preflight(&plan, &agent.peers(), &squads, &kb, &skills, &recipients)
+    let errors: Vec<String> = preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
         .into_iter()
         .filter(|p| p.error)
         .map(|p| match p.step {
@@ -169,7 +171,6 @@ impl ReadyRun {
         let info = crate::tracker::PlanInfo {
             text: Some(self.text.clone()),
             started: Some(started),
-            work: repos.one(),
             repos,
             ..crate::tracker::PlanInfo::default()
         };
@@ -197,7 +198,7 @@ impl ReadyRun {
         }
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
-            work: info.work.clone(),
+            repos: info.repos.clone(),
             chain: Vec::new(),
             issues: tracking
                 .as_ref()

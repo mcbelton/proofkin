@@ -269,8 +269,8 @@ enum Command {
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
-    /// Projects of several repositories (an app and its services): their plans are tracked
-    /// in one repository, and their pull requests merge in the order their changes land.
+    /// Projects of one or more repositories (an app and its services): their plans are tracked
+    /// in one place, and their pull requests merge in the order their changes land.
     #[command(subcommand)]
     Project(ProjectCommand),
     /// Evidence runs: saved plan runs with a verdict per claim and signed evidence.

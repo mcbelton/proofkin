@@ -1,0 +1,59 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-HOSTS-4183",
+      "area": "plans",
+      "claim": "A project's repository may name its host, as proofkin tracker link --repo takes it: host/owner/repo matches only folders linked to it on that host, an Azure Repos URL matches folders by organization, project and repository, and owner/repo stays bare and matches on any host. The same owner/repo on two named hosts is two repositories; the same one twice, or with and without a host, is refused. Pull requests merge in the project's order by the same matching, and the bare repositories that connected folders are linked to on more than one host can be listed with those hosts. What isn't a repository is refused with the forms to write (issue #4183).",
+      "tests": [
+        "lib::project::an_azure_repos_repository_matches_its_folder_and_merges_in_the_projects_order",
+        "lib::project::a_named_host_matches_only_the_folders_of_its_own_host",
+        "lib::project::a_bare_name_matches_on_any_host_and_the_hosts_it_is_on_are_told",
+        "lib::project::a_projects_repositories_are_refused_with_the_forms_they_take"
+      ]
+    },
+    {
+      "id": "PROJECT-ONE-REPOSITORY-4183",
+      "area": "plans",
+      "claim": "A project may have one repository, and a plan in it checks out. Created without a tracker, it saves none. A projects.json saved before repositories could name a host loads with the same meaning and is not rewritten on load (issue #4183).",
+      "tests": [
+        "lib::project::a_project_of_one_repository_is_created_and_its_plan_checks_out",
+        "lib::project::a_saved_projects_file_loads_unchanged"
+      ]
+    },
+    {
+      "id": "PROJECT-TRACKER-FORMS-4183",
+      "area": "plans",
+      "claim": "A project's tracker takes the forms of a plan's tracker: line, owner/repo, host/owner/repo or ado:<organization>/<project>. An Azure Repos URL is refused with the ado: form of its project's Azure Boards, which is accepted (issue #4183).",
+      "tests": [
+        "lib::project::a_projects_tracker_takes_the_forms_of_a_plans_tracker_and_no_azure_repos_url"
+      ]
+    },
+    {
+      "id": "PROJECT-STATE-HOSTS-4183",
+      "area": "plans",
+      "claim": "GET /api/state gives each project repository's host: the one it names, an Azure Repos URL's own, or, for a bare owner/repo, the one its linked folders report, none while no folder reports it and all of them when they report several. POST /api/projects makes a project of one repository, and its refusal says whether it is about the name, the repositories or the tracker (issue #4183).",
+      "tests": [
+        "lib::ui::listed_projects_give_each_repositorys_host",
+        "ui::settings_makes_projects_with_hosts_and_says_which_field_is_refused"
+      ]
+    },
+    {
+      "id": "PROJECT-DOCUMENTS-HOST-4183",
+      "area": "plans",
+      "claim": "A project's Documents are read on the profile's GitHub host only: a repository named with that host, or with none, is read there by its owner/repo, and one on another host, or on Azure Repos, is said not to be read instead of being asked for there (issue #4183).",
+      "tests": [
+        "lib::project::a_projects_documents_are_read_only_from_the_host_asked_for"
+      ]
+    },
+    {
+      "id": "PROJECT-FORM-HOSTS-4183",
+      "area": "plans",
+      "claim": "The web UI's project form takes one or more repositories as host/owner/repo, owner/repo or an Azure Repos URL, and a tracker as host/owner/repo, owner/repo or ado:<organization>/<project>. Each error shows by its field, the agent's too, and an Azure Repos URL as the tracker is refused with the ado: form to write. The Projects card shows each repository's host in text, and works for a project of one repository, with Lead and Documents. A plan card groups the pull requests of a project whose repositories name hosts in its merge order (issue #4183).",
+      "tests": [
+        "ui::the_project_form_takes_hosts_and_shows_each_error_by_its_field",
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any",
+        "ui::a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order"
+      ]
+    }
+  ]
+}

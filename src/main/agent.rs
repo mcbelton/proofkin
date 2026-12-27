@@ -1129,8 +1129,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 };
                 let parsed = text.and_then(|text| {
                     let plan = Plan::parse(&text)?;
-                    proofkin::tracker::check_plan(&profile, &plan)?;
                     let peers = agent.peers();
+                    let repos =
+                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
+                    proofkin::tracker::check_plan(&profile, &plan, &repos)?;
                     let mut problems = proofkin::plan::preflight(
                         &plan,
                         &peers,
@@ -1139,11 +1141,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         &skills,
                         &recipients,
                     );
-                    let track_plan = plan.tracking_repo().is_some()
-                        || plan.boards_tracker().is_some()
-                        || plan.steps.iter().any(|step| {
-                            step.issue.as_ref().and_then(|issue| issue.repo()).is_some()
-                        });
+                    let track_plan = tracks_plan(&plan);
                     if track_plan {
                         problems.extend(guarded);
                         problems.extend(proofkin::tracker::work_repo_warning(
@@ -1191,8 +1189,6 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                     let ready = plan.prepare(&kb, &skills)?;
                     let work = proofkin::plan::work_context(&profile, &plan)?;
-                    let repos =
-                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
                     Ok((text, plan, ready, work, track_plan, repos))
                 });
                 match parsed {
@@ -1224,15 +1220,13 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 let _work = doing_work;
                                 let _awake = agent.plan_in_progress();
                                 let started = proofkin::runs::unix_now();
-                                let works_in = repos.one();
-                                // Terminal plans that don't use repository addressing keep
-                                // running untracked, as before.
+                                // Terminal plans that name no tracker, project or repository's
+                                // issue keep running untracked, as before.
                                 let tracking = if track_plan {
                                     let info = proofkin::tracker::PlanInfo {
                                         text: Some(text.clone()),
                                         started: Some(started),
-                                        work: works_in.clone(),
-                                        repos,
+                                        repos: repos.clone(),
                                         ..proofkin::tracker::PlanInfo::default()
                                     };
                                     match proofkin::tracker::start(
@@ -1261,7 +1255,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 };
                                 let ctx = proofkin::plan::RunContext {
                                     run_id: Some(run_id.clone()),
-                                    work: works_in,
+                                    repos,
                                     issues: tracking
                                         .as_ref()
                                         .map(|t| t.refs.clone())
@@ -2004,6 +1998,18 @@ fn print_evidence(evidence: Option<&proofkin::evidence::Evidence>, verified: boo
     }
 }
 
+/// Whether the run of a plan started at the terminal is tracked: the plan names a tracker, the
+/// project whose tracker it is in, or a repository's issue.
+fn tracks_plan(plan: &Plan) -> bool {
+    plan.tracking_repo().is_some()
+        || plan.boards_tracker().is_some()
+        || plan.project.is_some()
+        || plan
+            .steps
+            .iter()
+            .any(|step| step.issue.as_ref().and_then(|issue| issue.repo()).is_some())
+}
+
 fn print_result(label: &str, result: Result<proofkin::Ran>) {
     match result {
         Ok(ran) => println!(
@@ -2020,6 +2026,17 @@ fn print_result(label: &str, result: Result<proofkin::Ran>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_plan_in_a_project_is_tracked() {
+        let tracked = |header: &str| {
+            let text = format!("{header}work @worker:app Fix the build\n");
+            tracks_plan(&Plan::parse(&text).unwrap())
+        };
+        assert!(tracked("project: shop\n"));
+        assert!(tracked("tracker: acme/planning\n"));
+        assert!(!tracked(""));
+    }
 
     #[test]
     fn delegated_tasks_may_name_their_model_right_after_the_target() {

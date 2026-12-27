@@ -33,7 +33,7 @@ pub fn issue_number(text: &str) -> Option<u64> {
 
 /// A GitHub repository `tracker:` names, `owner/repo` or `host/owner/repo`, split into its host
 /// (if it names one) and `owner/repo`.
-fn split_tracker_host(tracker: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_tracker_host(tracker: &str) -> (Option<&str>, &str) {
     match tracker.split_once('/') {
         Some((host, rest)) if rest.contains('/') => (Some(host), rest),
         _ => (None, tracker),
@@ -52,6 +52,21 @@ fn valid_tracker_repo(tracker: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
     });
     host_ok && crate::github::valid_repo_slug(repo)
+}
+
+/// The tracker `text` names, as `tracker:` takes it: `owner/repo`, `host/owner/repo` or
+/// `ado:<organization>/<project>`. Its error follows the name of what `text` was given for.
+pub(crate) fn parse_tracker(text: &str) -> Result<String> {
+    if crate::tracker::names_boards(text) {
+        return Ok(crate::tracker::BoardsProject::parse(text)?.to_string());
+    }
+    if !valid_tracker_repo(text) {
+        bail!(
+            "needs owner/repo or host/owner/repo (or ado:<organization>/<project> for Azure \
+             Boards), got {text:?}"
+        );
+    }
+    Ok(text.to_owned())
 }
 
 fn parse_track(rest: &str) -> Result<Track> {
@@ -165,21 +180,12 @@ impl Plan {
             let parsed = if let Some(rest) = line.strip_prefix("claim:") {
                 parse_claim(rest).map(|c| claims.push(c))
             } else if let Some(rest) = line.strip_prefix("tracker:") {
-                let repo = rest.trim();
                 if tracker.is_some() {
                     Err(anyhow!("tracker: is given twice; a plan has one"))
-                } else if crate::tracker::names_boards(repo) {
-                    crate::tracker::BoardsProject::parse(repo)
-                        .map(|project| tracker = Some(project.to_string()))
-                        .map_err(|e| anyhow!("tracker: {e:#}"))
-                } else if !valid_tracker_repo(repo) {
-                    Err(anyhow!(
-                        "tracker: needs owner/repo or host/owner/repo (or \
-                         ado:<organization>/<project> for Azure Boards), got {repo:?}"
-                    ))
                 } else {
-                    tracker = Some(repo.to_owned());
-                    Ok(())
+                    parse_tracker(rest.trim())
+                        .map(|named| tracker = Some(named))
+                        .map_err(|e| anyhow!("tracker: {e:#}"))
                 }
             } else if let Some(rest) = line.strip_prefix("track:") {
                 if track.is_some() {

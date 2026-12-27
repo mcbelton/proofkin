@@ -603,10 +603,26 @@ pub(super) struct ProjectBody {
     order: Vec<String>,
     #[serde(default)]
     tracker: Option<String>,
+    /// The repository a project changed without a tracker stays tracked as, while it is among
+    /// `repos` in any form.
+    #[serde(default)]
+    first: Option<String>,
 }
 
-/// `POST /api/projects`: creates or replaces a project of several repositories (see
-/// [`crate::project`]).
+impl ProjectBody {
+    /// The field a refusal of [`crate::project::Project::new`] is about, which checks the name
+    /// first, then the repositories with their order, then the tracker.
+    fn refused_field(&self) -> &'static str {
+        if !crate::profile::name_ok(self.name.trim()) {
+            return "name";
+        }
+        let project = crate::project::Project::new(&self.name, &self.repos, &self.order, None);
+        if project.is_err() { "repos" } else { "tracker" }
+    }
+}
+
+/// `POST /api/projects`: creates or replaces a project (see [`crate::project`]). A refusal
+/// names the `field` it is about: `name`, `repos` (also for `order`) or `tracker`.
 pub(super) async fn save_project(
     State(s): State<AppState>,
     Json(body): Json<ProjectBody>,
@@ -617,7 +633,15 @@ pub(super) async fn save_project(
         &body.order,
         body.tracker.as_deref(),
     )
-    .map_err(|e| bad_request(format!("{e:#}")))?;
+    .map_err(|e| {
+        let (status, Json(mut refused)) = bad_request(format!("{e:#}"));
+        refused["field"] = body.refused_field().into();
+        (status, Json(refused))
+    })?;
+    let project = match &body.first {
+        Some(first) => project.still_first(first),
+        None => project,
+    };
     crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
         store.set(project.clone());
         Ok(())

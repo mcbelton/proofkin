@@ -84,18 +84,19 @@ impl Slot {
         profile: &Profile,
         plan: &Plan,
     ) -> Result<Option<(OpenRuns, TrackerConfig)>> {
-        Self::for_run(profile, plan, None)
+        Self::for_run(profile, plan, &WorkRepos::default())
     }
 
-    /// The GitHub tracker of `plan`'s run, which works in repository `work` (none: in no one
-    /// repository): the repository its `tracker:` or `track:` names (on the host `tracker:`
-    /// names, else the profile's), else its project's tracker, else the tracker `work` maps to
-    /// (see [`super::mapping`]), else the linked tracker, for a run that works in no repository
-    /// or in one on that tracker's host. None when Azure Boards track it, or nothing does.
+    /// The GitHub tracker of `plan`'s run, which works in `repos`: the repository its `tracker:`
+    /// or `track:` names (on the host `tracker:` names, else the profile's), else its project's
+    /// tracker (see [`super::mapping::of_project`]), else the tracker the one repository it works
+    /// in maps to (see [`super::mapping`]), else the linked tracker, for a run that works in no
+    /// one repository or in one on that tracker's host. None when Azure Boards track it, or
+    /// nothing does.
     pub(super) fn for_run(
         profile: &Profile,
         plan: &Plan,
-        work: Option<&crate::repo_account::RepoRef>,
+        repos: &WorkRepos,
     ) -> Result<Option<(OpenRuns, TrackerConfig)>> {
         if plan.track == Some(Track::Off) || plan.boards_tracker().is_some() {
             return Ok(None);
@@ -107,36 +108,27 @@ impl Slot {
             };
             return Self::for_repo(profile, repo, &host, Self::preferred(plan.kind)).map(Some);
         }
-        if let Some(project) = crate::project::of_plan(profile, plan)? {
-            return Self::for_repo(
-                profile,
-                &project.tracker,
-                &github_host(profile)?,
-                Self::preferred(plan.kind),
-            )
-            .map(Some);
-        }
-        if let Some(work) = work {
-            match super::mapping::of_repo(profile, work)? {
-                Some(super::mapping::Mapped::Github {
-                    host,
-                    repo,
-                    project,
-                }) => {
-                    let (store, mut config) =
-                        Self::for_repo(profile, &repo, &host, Self::preferred(plan.kind))?;
-                    if project.is_some() {
-                        config.project = project;
-                    }
-                    return Ok(Some((store, config)));
+        match super::mapping::of_run(profile, plan, repos)? {
+            Some(super::mapping::Mapped::Github {
+                host,
+                repo,
+                project,
+            }) => {
+                let (store, mut config) =
+                    Self::for_repo(profile, &repo, &host, Self::preferred(plan.kind))?;
+                if project.is_some() {
+                    config.project = project;
                 }
-                Some(_) => return Ok(None),
-                None => {}
+                return Ok(Some((store, config)));
             }
+            Some(_) => return Ok(None),
+            None => {}
         }
         Ok(Self::default_for_plan(profile, plan)?
             .filter(|(_, config)| {
-                work.is_none_or(|work| work.host.eq_ignore_ascii_case(&config.host))
+                repos
+                    .one()
+                    .is_none_or(|work| work.host.eq_ignore_ascii_case(&config.host))
             })
             .map(|(path, config)| (OpenRuns::Linked(path), config)))
     }

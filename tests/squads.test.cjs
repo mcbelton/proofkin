@@ -132,4 +132,46 @@ assert.deepStrictEqual(projectButtons.map((bs) => [text(bs[0]), bs[0].attrs["ari
   [["Lead", "Lead on project shop"], ["Lead", "Lead on project site"]]);
 for (const b of projectButtons.flat()) assert.doesNotMatch(`${text(b)} ${b.attrs["aria-label"]}`, /Develop/);
 
-console.log("ok: squads and the built-in #any, and the projects' Lead buttons");
+// #4183: a project of one repository has all its buttons, says no merge order, and lists the
+// repository with its host in text and its folders.
+const repoRows = (row) => find(row, (n) => n.tag === "li" && n !== row).map(text);
+const listOf = (row) => find(row, (n) => n.attrs.class === "project-repos")[0].tag;
+state.projects = [{
+  name: "solo", tracker: "acme/web", names_tracker: false,
+  repos: [{ repo: "acme/web", slug: "acme/web", host: "acme.ghe.com", folders: ["@dev:web"] }],
+}];
+page.renderProjects();
+const [solo] = projectList.rows;
+assert.strictEqual(sub(solo), "Tracked in acme/web");
+assert.strictEqual(listOf(solo), "ul");
+assert.deepStrictEqual(repoRows(solo), ["acme/web on acme.ghe.com · @dev:web"]);
+assert.deepStrictEqual(buttons(solo),
+  ["Lead on project solo", "Documents of project solo", "Change project solo", "Remove project solo"]);
+let asked = [];
+page.developOnProject = (name) => asked.push(["lead", name]);
+page.docsView = { open: ({ project }) => asked.push(["documents", project]) };
+for (const b of find(actions(solo), (n) => n.tag === "button").slice(0, 2)) b.attrs.onclick({ currentTarget: b });
+assert.deepStrictEqual(asked, [["lead", "solo"], ["documents", "solo"]]);
+
+// Several: a bare one no folder reports a host for says none; one on several hosts names them;
+// an Azure Repos one reads as organization/project/repository, not as its URL.
+const azure = "https://dev.azure.com/acme/Shop%20App/_git/api";
+state.projects = [{
+  name: "shop", tracker: "ado:acme/Shop App", names_tracker: false,
+  repos: [
+    { repo: azure, slug: "acme/Shop App/api", host: "dev.azure.com", folders: ["@dev:api"] },
+    { repo: "acme/infra", slug: "acme/infra", host: null, folders: [] },
+    { repo: "acme/web", slug: "acme/web", host: null, hosts: ["acme.ghe.com", "github.com"], folders: ["@dev:web", "@ops:web"] },
+  ],
+}];
+page.renderProjects();
+const [shop] = projectList.rows;
+assert.strictEqual(sub(shop), "Tracked in ado:acme/Shop App · its pull requests merge in this order:");
+assert.strictEqual(listOf(shop), "ol");
+assert.deepStrictEqual(repoRows(shop), [
+  "acme/Shop App/api on dev.azure.com · @dev:api",
+  "acme/infra · no folder linked to it: share one that is, so steps can work in it",
+  "acme/web · @dev:web, @ops:web · on several hosts, acme.ghe.com and github.com: name one in Change…, as host/acme/web",
+]);
+
+console.log("ok: squads and the built-in #any, and the projects' Lead buttons, repositories and hosts");

@@ -76,13 +76,19 @@ impl ReadyPlan {
         if plan.tracking_repo().is_some() || !bare(&plan).any(|n| n == number) {
             return None;
         }
-        let work =
-            crate::tracker::work_repositories(profile, &plan, &live.peers, &live.squads).one();
-        let repo = crate::tracker::run_repository(profile, &plan, work.as_ref()).ok()??;
-        (!repo.eq_ignore_ascii_case(&config.repo)).then(|| {
+        let repos = crate::tracker::work_repositories(profile, &plan, &live.peers, &live.squads);
+        let run = crate::tracker::run_tracker(profile, &plan, &repos).ok()??;
+        if !run.host.eq_ignore_ascii_case(&config.host) {
+            // `owner/repo#N` in a plan is on its run's host too, so only its tracker can say.
+            return Some(format!(
+                "#{number} in the plan means {run}#{number}; add tracker: {}/{}",
+                config.host, config.repo
+            ));
+        }
+        (!run.slug.eq_ignore_ascii_case(&config.repo)).then(|| {
             format!(
-                "#{number} in the plan means {repo}#{number}; write {}#{number}",
-                config.repo
+                "#{number} in the plan means {}#{number}; write {}#{number}",
+                run.slug, config.repo
             )
         })
     }

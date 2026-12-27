@@ -284,7 +284,8 @@ Escape clears) and a table of contents per document. The documents come from one
 - **A project's repositories** ([projects](plans.md#projects-an-app-of-several-repositories)): each
   repository's documents under its `owner/repo/`, read through GitHub at the branch its link
   tracks (else its default branch). Each project in Settings has a **Documents** button. A
-  repository it can't read is named in the view's source line; the others still show.
+  repository it can't read, such as one on another host than the profile's GitHub host, is
+  named in the view's source line; the others still show.
 
 The view lists documents regardless of their total size, up to limits that only generated
 documentation should reach. It lists the first **5,000 documents** in reading order, and

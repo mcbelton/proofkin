@@ -48,6 +48,23 @@ pub struct Problem {
     pub fixes: Vec<Fix>,
 }
 
+impl Problem {
+    /// Adds `more` to `problems`, but what one of them already says of the whole plan: a
+    /// project's repository on two hosts is an error of its run's tracker, and a warning of the
+    /// project's (#4183). Said as both, it is an error.
+    pub(crate) fn add_new(problems: &mut Vec<Problem>, more: Vec<Problem>) {
+        for problem in more {
+            let said = problems.iter_mut().find(|p| {
+                p.step.is_none() && problem.step.is_none() && p.message == problem.message
+            });
+            match said {
+                Some(said) => said.error |= problem.error,
+                None => problems.push(problem),
+            }
+        }
+    }
+}
+
 /// A change to the plan that resolves a problem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Fix {
