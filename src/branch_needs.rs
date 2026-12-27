@@ -46,14 +46,16 @@ pub struct BranchNeed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Need {
-    /// No longer: the run ended with every step done and each of its pull requests merged.
+    /// No longer: the run ended with every step done and each of its pull requests merged, and
+    /// one of them shipped the step's work, if it committed any.
     Merged { pulls: Vec<MergedPull> },
     /// No longer: later plans did all the run's work. `run` finished the last of it, and ended
     /// at `at`, in Unix seconds (0: not known).
     Superseded { run: String, at: u64 },
     /// Still: the run hasn't ended.
     Going,
-    /// Still: the run failed or stopped, and may be resumed.
+    /// Still: the run failed or stopped, and may be resumed. Said of a superseded run too, for a
+    /// step that is strict or whose patch it didn't keep.
     MayResume {
         /// It stopped, with no step failed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -66,7 +68,8 @@ pub enum Need {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict: bool,
     },
-    /// Still: the run ended without its pull requests all merged, or without one.
+    /// Still: the run ended without its pull requests all merged, or without one, or none of
+    /// them shipped the step's work.
     NotMerged,
     /// A reason only a newer release knows: still needed.
     #[serde(other)]
@@ -121,8 +124,12 @@ pub(crate) struct RunBranches {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ended {
-    /// Every step of it is done, and each of its pull requests merged.
-    Merged(Vec<MergedPull>),
+    /// Every step of it is done, and each of its pull requests merged; `shipped` are the steps
+    /// whose work those have.
+    Merged {
+        pulls: Vec<MergedPull>,
+        shipped: BTreeSet<String>,
+    },
     /// A step of it failed.
     Failed,
     /// A step of it isn't done, and none failed.
@@ -196,6 +203,8 @@ impl RunBranches {
         } else if !run.steps.iter().all(done) {
             Ended::Stopped
         } else if let Some(pulls) = crate::tracker::all_pulls_merged(run) {
+            let prs = pulls.iter().map(|(step, _)| step.as_str()).collect();
+            let shipped = crate::plan::shipped_by(run, &prs);
             let mut pulls: Vec<MergedPull> = pulls
                 .into_iter()
                 .map(|(step, number)| MergedPull {
@@ -208,7 +217,7 @@ impl RunBranches {
                 pulls.sort_by_key(|pull| pull.at);
                 pulls.drain(..pulls.len() - MAX_PULLS);
             }
-            Ended::Merged(pulls)
+            Ended::Merged { pulls, shipped }
         } else {
             Ended::Done
         };
@@ -222,8 +231,9 @@ pub(crate) type Words = BTreeMap<EndpointId, BTreeMap<u64, BranchNeed>>;
 /// What the runs of boss `boss` still need of the branch of each done step's task, by the
 /// worker that ran it: from its saved runs `saved`, each by its folder's name, and the runs
 /// `going` now. A run that others resumed, one after another, needs what the last of them does,
-/// and superseding counts only when that last one is superseded whole. `patch_kept` says whether
-/// a run kept a step's patch.
+/// and superseding counts only when that last one is superseded whole. A superseded run may still
+/// be resumed, so it needs the branches of its strict steps and of those whose patch wasn't kept.
+/// `patch_kept` says whether a run kept a step's patch.
 pub(crate) fn words(
     boss: &str,
     saved: &[(String, Arc<IndexedRun>)],
@@ -260,23 +270,31 @@ pub(crate) fn words(
         let Some(run) = by_id.get(last).filter(|_| !going_ids.contains(last)) else {
             return Need::Going;
         };
-        if let Ended::Merged(pulls) = &run.branches.ended {
+        let ended = &run.branches.ended;
+        if let Ended::Merged { pulls, shipped } = ended
+            && (!task.committed || shipped.contains(&task.step))
+        {
             return Need::Merged {
                 pulls: pulls.clone(),
             };
         }
-        if let Some(later) = superseded.get(last).filter(|s| s.left.is_empty()) {
+        let resumable = matches!(ended, Ended::Failed | Ended::Stopped);
+        let patch_not_kept = task.committed && !patch_kept(holder, &task.step);
+        let only_here = resumable && (task.strict || patch_not_kept);
+        if let Some(later) = superseded.get(last).filter(|s| s.left.is_empty())
+            && !only_here
+        {
             return Need::Superseded {
                 run: later.by.run.clone(),
                 at: later.by.finished.unwrap_or_default(),
             };
         }
-        if run.branches.ended == Ended::Done {
+        if !resumable {
             return Need::NotMerged;
         }
         Need::MayResume {
-            stopped: run.branches.ended == Ended::Stopped,
-            patch_not_kept: task.committed && !patch_kept(holder, &task.step),
+            stopped: *ended == Ended::Stopped,
+            patch_not_kept,
             strict: task.strict,
         }
     };
@@ -618,16 +636,62 @@ pub(crate) mod tests {
         assert_eq!(need(&states), Need::Merged { pulls });
     }
 
-    /// Issue #4182: a `pin=strict` step and one whose patch the run didn't keep are said
-    /// needed, and why, while the run failed; neither holds the branch once the run's pull
-    /// request merged or a later plan did all its work.
+    /// Issue #4182: once every step is done and each pull request merged, a run still needs the
+    /// branch of a step that committed work none of them shipped: one after the pull request
+    /// step, or in a folder without one. It needs neither that of a step whose work a shipped
+    /// one applies, from another peer too, nor that of one that committed nothing.
     #[test]
-    fn a_strict_step_and_an_unkept_patch_hold_a_branch_only_until_the_work_landed() {
+    fn a_merged_run_needs_the_branches_of_the_work_its_pull_requests_didnt_ship() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let text = "pin @other:app Pin it\nfix after pin @worker:app apply=pin Fix it\n\
+            ship after fix pr @worker:app\ndocs @worker:site Update the docs\n\
+            check after ship @worker:app Check it\nlook after ship @worker:app Look at it";
+        let committed = |task_id| done(worker, boss, task_id, Some("patch"));
+        let mut look = committed(6);
+        if let StepState::Done { evidence, .. } = &mut look {
+            evidence.as_mut().unwrap().git = None;
+        }
+        let states = [
+            ("pin", committed(1)),
+            ("fix", committed(2)),
+            ("ship", merged(worker, boss, 3, 9)),
+            ("docs", committed(4)),
+            ("check", committed(5)),
+            ("look", look),
+        ];
+        run("r1", text, &states, 10).save(runs).unwrap();
+        let landed = Need::Merged {
+            pulls: vec![MergedPull {
+                number: 9,
+                at: 1_003,
+            }],
+        };
+        for (task_id, need) in [
+            (1, &landed),
+            (2, &landed),
+            (3, &landed),
+            (4, &Need::NotMerged),
+            (5, &Need::NotMerged),
+            (6, &landed),
+        ] {
+            let word = word(runs, &[], boss, worker, task_id);
+            assert_eq!(&word.need, need, "{}", word.step);
+        }
+    }
+
+    /// Issue #4182: a `pin=strict` step and one whose patch the run didn't keep are said
+    /// needed, and why, while the run failed, even once a later plan did all its work, as it
+    /// may still be resumed; any other step's branch goes by the later plan. None holds the
+    /// branch once the run's pull request merged.
+    #[test]
+    fn a_strict_step_and_an_unkept_patch_hold_a_branch_while_their_run_may_be_resumed() {
         let (boss, worker) = ids();
         for (text, patch, why) in [
             (STRICT, Some("patch"), may_resume(false, true)),
             (FIX, None, may_resume(true, false)),
             (STRICT, None, may_resume(true, true)),
+            (FIX, Some("patch"), may_resume(false, false)),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let runs = dir.path();
@@ -647,9 +711,12 @@ pub(crate) mod tests {
             assert_eq!(landed.need, Need::Merged { pulls });
             let superseded = word(runs, &[], boss, worker, 1);
             assert_eq!(superseded.run, "r1");
-            let (run, at) = ("r2".to_owned(), 2_000);
-            assert_eq!(superseded.need, Need::Superseded { run, at });
-            assert!(!landed.needed() && !superseded.needed());
+            if why == may_resume(false, false) {
+                let (run, at) = ("r2".to_owned(), 2_000);
+                assert_eq!(superseded.need, Need::Superseded { run, at });
+            } else {
+                assert_eq!(superseded.need, why);
+            }
         }
     }
 

@@ -3,11 +3,11 @@
     {
       "id": "BRANCH-NEEDS-SAID",
       "area": "housekeeping",
-      "claim": "A boss works out from its saved runs, and those going on, what they still need of the branch each done step's task left at its worker (#4182). Needed: while the run goes on; while it failed or stopped and may be resumed, even in a step after its pull request merged, saying which, and when the run didn't keep the step's patch or the step is pin=strict; and when it ended without its pull requests all merged. No longer needed, for pin=strict steps and unkept patches too: once every step of the run is done and each of its pull requests merged, by number and when the step that merged it ended, or once later plans did all its work, by run and when. The run that resumed a run last speaks for its branches.",
+      "claim": "A boss works out from its saved runs, and those going on, what they still need of the branch each done step's task left at its worker (#4182). Needed: while the run goes on; while it failed or stopped and may be resumed, even in a step after its pull request merged, saying which, and when the run didn't keep the step's patch or the step is pin=strict, either of which holds the branch even once later plans did all the run's work; and when it ended without its pull requests all merged. No longer needed: once every step of the run is done and each of its pull requests merged, by number and when the step that merged it ended, or, for the other steps, once later plans did all its work, by run and when. The run that resumed a run last speaks for its branches.",
       "tests": [
         "lib::branch_needs::a_branch_is_said_needed_with_each_reason_a_run_may_have",
         "lib::branch_needs::a_run_whose_pull_request_merged_needs_its_branches_while_a_later_step_may_be_resumed",
-        "lib::branch_needs::a_strict_step_and_an_unkept_patch_hold_a_branch_only_until_the_work_landed",
+        "lib::branch_needs::a_strict_step_and_an_unkept_patch_hold_a_branch_while_their_run_may_be_resumed",
         "lib::branch_needs::a_run_with_several_pull_requests_needs_its_branches_until_each_merged",
         "lib::branch_needs::a_resumed_run_needs_its_branches_again_until_its_last_run_merged"
       ]

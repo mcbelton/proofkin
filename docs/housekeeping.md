@@ -100,11 +100,11 @@ decides:
 5. It is on the repository (the clone has `origin/p2p/…` for it): it stays, since an open pull
    request may use it.
 6. Its task's work is done, as the agent's audit log says, and no later task did the same plan
-   step again: it goes once the limit has passed since its plan's pull request merged, with
-   every step of the run done, or since later plans superseded the run
-   ([below](#a-done-plan-steps-branch)). That holds for a `pin=strict` step's branch, and for
-   one whose patch the run didn't keep (over 4 MB), too, since no resume needs them any more.
-   Until then, and in every other case, it stays.
+   step again: it goes once the limit has passed since its plan's pull request merged with its
+   work, with every step of the run done, or since later plans superseded the run
+   ([below](#a-done-plan-steps-branch)). A superseded run that failed or stopped can still be
+   resumed, so the branch of a `pin=strict` step, and of one whose patch the run didn't keep
+   (over 4 MB), stays. So does any branch until then, and in every other case.
 7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
    it goes once that was longer ago than the limit, and stays until then.
 8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
@@ -124,12 +124,15 @@ can. Rule 6 decides, by what the boss says about the run:
 
 - **It goes** `--keep-task-branches` days (14 by default) after the run's pull request merged
   (the last one, if it had several), with every step of the run done, or after later plans
-  superseded the run.
+  superseded the run. Work the step committed must be in one of those pull requests: the branch
+  of a step after the pull request step, or in a folder no pull request step ships, stays, as
+  **Open a pull request** on the run's card needs it.
 - **It stays** while the run hasn't ended, or failed or stopped and may be resumed, even in a
   step after its pull request merged. It stays too when the run ended without its work
   merged. A `pin=strict` step's branch (only that member may ship that step) and the branch
-  of a step whose patch the run didn't keep (over 4 MB) stay with it. A branch whose boss
-  hasn't said its run no longer needs it stays too.
+  of a step whose patch the run didn't keep (over 4 MB) stay with it, even once later plans
+  superseded a run that failed or stopped: resuming it needs them. A branch whose boss hasn't
+  said its run no longer needs it stays too.
 
 How the worker knows: the boss tells it. It says so also of runs that ended while the worker
 was offline, at the worker's next pass, and of earlier runs the boss still has. A resumed run
@@ -288,7 +291,8 @@ superseded its run, and how long ago. A kept one says what it waits for:
 - `run 3b8d failed and may be resumed` or `run 3b8d stopped and may be resumed`, followed where
   it is so by `, and it didn't keep this step's patch` and
   `, and only this worker may ship this step (pin=strict)`.
-- `run 3b8d ended without its work merged`.
+- `run 3b8d ended without its work merged`: also when its pull requests merged without this
+  step's work.
 - `its task's work is done and not merged, and its boss hasn't said its run no longer needs it`:
   such as when the boss is older, or hasn't connected since.
 - `its boss says run 3b8d needs it, for a reason only a newer release knows`: the boss is newer.

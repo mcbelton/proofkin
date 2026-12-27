@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-UNSHIPPED-WORK",
+      "area": "housekeeping",
+      "claim": "A run whose steps are all done and whose pull requests all merged still needs the branch of a step that committed work none of those pull requests shipped, such as one after the pull request step or in a folder without one, so its worker keeps it (#4182). It no longer needs the branch of a step whose work a shipped step applies, or of one that committed nothing.",
+      "tests": [
+        "lib::branch_needs::a_merged_run_needs_the_branches_of_the_work_its_pull_requests_didnt_ship"
+      ]
+    }
+  ]
+}
