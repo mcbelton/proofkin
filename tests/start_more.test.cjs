@@ -37,7 +37,7 @@ const sandbox = loadApp({
     setItem: (k, v) => stored.set(k, String(v)),
     removeItem: (k) => stored.delete(k),
   },
-}, statement("const state ="), statement("let workiq ="), statement("let workiqChecking"), statement("let peerReviews;"),
+}, statement("const state ="), statement("let workiq ="), statement("let workiqChecking"), statement("let peerReviews ="),
 statement("let savingPeerReviews"), statement("const PEER_REVIEW_HOW"), statement("const relative"),
 statement("const andList"), statement("const DAY_KEYS"), statement("const LAST_STATUS"));
 mount(index, "a", 'class="btn small" id="start-open"');

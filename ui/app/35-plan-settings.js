@@ -1951,7 +1951,7 @@ async function resetBossLimits() {
 // This agent › Pull request reviews (#1127): the repositories whose pull requests this agent
 // reviews for which peers, how, and the form that opts it in. It posts with its own GitHub
 // account, never approving.
-let peerReviews;
+let peerReviews = null;
 let savingPeerReviews = false;
 const PEER_REVIEW_HOW = {
   "code-review": { engine: () => "skill:code-review", name: null },
