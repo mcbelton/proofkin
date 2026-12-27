@@ -1570,7 +1570,7 @@ impl Fixture {
         bare_git(&self.reviewer.origin, &["rev-parse", BRANCH])
     }
 
-    fn merge_main_as_contributor(&self) -> String {
+    fn contributor(&self) -> PathBuf {
         let root = self.dir.path();
         let contributor = root.join("contributor");
         git(
@@ -1587,6 +1587,11 @@ impl Fixture {
             &contributor,
             &["config", "user.email", "contributor@example.test"],
         );
+        contributor
+    }
+
+    fn merge_main_as_contributor(&self) -> String {
+        let contributor = self.contributor();
         fs::write(contributor.join("from-main.txt"), "New work on main").unwrap();
         git(&contributor, &["add", "from-main.txt"]);
         git(&contributor, &["commit", "-qm", "Base advanced"]);
@@ -9743,6 +9748,119 @@ fn a_moved_head_that_stops_a_review_round_is_reported_though_no_thread_changed()
             f.update_review(2, |_| {}).await;
             wait_for("the thread answered", || f.summaries().len() == 2).await;
             assert_eq!(f.head(), moved);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Only clean merges of main carry a round's work onto a moved head. After a person's commit,
+/// or a merge commit with an edit of its own, the round pushes nothing, though its work would
+/// merge, and names who moved the head. The next round takes the thread on the new head.
+#[test]
+fn a_head_moved_by_more_than_a_clean_merge_of_main_stops_the_review_and_names_who_moved_it() {
+    with_fake_gh(
+        "a_head_moved_by_more_than_a_clean_merge_of_main_stops_the_review_and_names_who_moved_it",
+        async |gh| {
+            for merges_main in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, false).await;
+                wait_for("the first review", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == 1
+                })
+                .await;
+                let dir = f.contributor();
+                if merges_main {
+                    f.advance_main("from-main.txt", "New work on main");
+                    git(&dir, &["fetch", "-q", "origin"]);
+                }
+                git(
+                    &dir,
+                    &["switch", "-q", "--detach", &format!("origin/{BRANCH}")],
+                );
+                if merges_main {
+                    git(&dir, &["merge", "-q", "--no-commit", "origin/main"]);
+                }
+                fs::write(dir.join("person.txt"), "A person's work").unwrap();
+                git(&dir, &["add", "person.txt"]);
+                git(&dir, &["commit", "-qm", "A person's work"]);
+                let push = format!("HEAD:refs/heads/{BRANCH}");
+                git(&dir, &["push", "-q", "origin", &push]);
+                let moved = f.head();
+                f.reviewer.release_run.notify_one();
+                let expected = format!(
+                    "The pull request's head moved to `{}` by `Other Contributor`. The round \
+                     pushed nothing and answered no threads. It left all open threads for the \
+                     next round.",
+                    &moved[..7]
+                );
+                let (at, card) = f.says_after(0, &expected).await;
+                wait_for("the round's comment", || f.summaries().len() == 1).await;
+                let body = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                assert_review_update(&card, &body, &expected);
+                assert_eq!(review_marker(&body)["unanswered"], true);
+                assert_eq!(f.head(), moved);
+                assert!(f.calls("ReplyToReviewThread").is_empty());
+
+                f.says_after(at, "addressing 1 review comments").await;
+                wait_for("the second review", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == 2
+                })
+                .await;
+                f.reviewer.release_run.notify_one();
+                wait_for("the thread answered", || f.summaries().len() == 2).await;
+                assert_eq!(
+                    f.parent_and_readme(&f.head()),
+                    (moved, "valid reviewed work".to_owned())
+                );
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// The round drops its only fix, unpushed, as a person resolved that thread. GitHub then fails
+/// on its other reply, and the thread is open again before the later try: that try doesn't
+/// announce the dropped fix, and the next round takes the thread.
+#[test]
+fn a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try() {
+    with_fake_gh(
+        "a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("human", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            f.actions.retry_delay.set(Duration::from_secs(6)).unwrap();
+            let run = f.start();
+            f.state["githubFails"] = json!({ "ReplyToReviewThread:human": TLS_HANDSHAKE_TIMEOUT });
+            f.update_review(1, |threads| threads[0]["isResolved"] = json!(true))
+                .await;
+            f.says_after(0, "waiting for GitHub: trying again at ")
+                .await;
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            f.state["threads"][0]["isResolved"] = json!(false);
+            f.github_fails("ReplyToReviewThread:human", None);
+
+            wait_for("the round's comment", || f.summaries().len() == 1).await;
+            assert_eq!(
+                tried_in(f.summaries()[0]["body"].as_str().unwrap()),
+                ["human-initial"]
+            );
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["id"], "human");
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            assert_eq!(f.head(), f.signed);
+
+            f.update_review(2, |_| {}).await;
+            wait_for("the reopened thread answered", || f.summaries().len() == 2).await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies[1]["id"], "fix");
+            let fixed = format!("Fixed in `{}`", &f.head()[..7]);
+            let body = replies[1]["body"].as_str().unwrap();
+            assert!(body.starts_with(&fixed), "{body}");
             f.finish(run, true).await;
             f.shutdown().await;
         },

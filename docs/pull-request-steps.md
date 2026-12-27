@@ -656,14 +656,21 @@ ship after ok pr @alice:shop
     two-continuation limit, even if the last try timed out with only unchecked edits.
   - **When it can't continue.** After two continuations, or if a thread closed or became
     ineligible, the round pushes its checked work and replies only on unchanged threads.
-    If all its fixes were for threads that closed or became ineligible, it doesn't push.
+    If all its fixes were for threads that closed or became ineligible, it doesn't push, and
+    leaves those threads to the next round if they open again.
     A one-round file grant doesn't carry over to new comments.
-  - **If someone pushed meanwhile**, the round can keep work for unchanged threads by
-    merging it cleanly onto the new head and checking that merge. The new head must
-    descend from the old one and still be the branch tip at push time. A lessons repair
-    or a round with a file grant doesn't do this. Without a safe merge, the round pushes
-    nothing and replies to no threads. The card and the pull request comment say the head
-    moved, even if no thread changed.
+  - **If the head moved only by clean merges of the base**, the round keeps its work for
+    unchanged threads: it merges the work cleanly onto the new head, checks that merge once
+    and pushes it, without running the model again or using another round. Every new commit
+    must be a merge of a base commit that holds just what Git's merge gives. The new head
+    must still be the branch tip at push time. A lessons repair or a round with a file grant
+    doesn't do this. Without a safe merge, the round pushes nothing and replies to no
+    threads. The card and the pull request comment say the head moved, even if no thread
+    changed.
+  - **If anything else moved the head**, such as a person's commit or a merge with a conflict
+    resolution or other edit, the round pushes nothing and replies to no threads (#3959). The
+    card and the pull request comment name the new head and its author. The threads stay
+    untried for the next automatic round.
   - **What remains for the next round.** The card and the pull request comment say how
     many threads changed or appeared and whether the model continued or left them for
     another round. They don't ask for a person just because comments arrived. Skipped

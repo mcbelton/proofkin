@@ -462,6 +462,35 @@ pub(super) enum ReviewPoll {
     RefreshThreads,
 }
 
+/// Whether only clean merges of `base` moved the pull request's head from `from` to `head`.
+/// The worktree is at another commit after.
+pub(super) async fn only_base_merged(
+    wt: &mut Worktree,
+    (repo, creds): (&Repo, &GithubCredentials),
+    from: &str,
+    head: &PullHead,
+    base: &str,
+) -> Result<bool> {
+    if creds.fetch_pr_branch(repo, &head.branch).await? != head.commit {
+        return Ok(false);
+    }
+    let base = creds.fetch_pr_branch(repo, base).await?;
+    wt.is_plain_merge_on(&head.commit, from, &base).await
+}
+
+/// The head `commit` a pull request moved to, and its author when the clone has it.
+pub(super) async fn moved_to(wt: &Worktree, commit: &str) -> String {
+    let short: String = commit.chars().take(7).collect();
+    let args = ["show", "-s", "--format=%an", commit, "--"];
+    match crate::changed_tests::git(&wt.path, &args).await {
+        Ok(author) => {
+            let author = crate::redact::redact(&crate::runs::one_line(&author)).0;
+            format!("`{short}` by {}", crate::outbound::code_span(&author, 0))
+        }
+        Err(_) => format!("`{short}`"),
+    }
+}
+
 pub(super) fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
     Progress::new(
         Phase::PullRequest,
@@ -3552,8 +3581,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         })
     }
 
-    /// A concurrent push can't be overwritten. Only carry the checked work onto a
-    /// descendant by a clean merge, and verify that exact merge before leasing the new tip.
+    /// Carries the checked work onto `head`, which only clean merges of the base moved
+    /// ([`only_base_merged`]), by a clean merge, and verifies that exact merge before leasing
+    /// the new tip.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn review_on_new_head(
         &self,
@@ -3562,8 +3592,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         share: &Share,
         wt: &mut Worktree,
         signed: &Evidence,
-        (repo, creds): (&Repo, &GithubCredentials),
-        head: &PullHead,
+        head: &str,
         kept: &KeptRound,
         loaded: &mut Option<String>,
         timeout: Duration,
@@ -3571,13 +3600,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let Some(commit) = kept.tip() else {
             return Ok(None);
         };
-        if creds.fetch_pr_branch(repo, &head.branch).await? != head.commit
-            || wt.commit_on(&kept.head, &head.commit).await?.is_none()
-        {
-            return Ok(None);
-        }
         let BaseMerge::Merged(merged) = wt
-            .merge_base_into(&head.commit, commit, "Merge checked review changes")
+            .merge_base_into(head, commit, "Merge checked review changes")
             .await?
         else {
             return Ok(None);
@@ -3590,7 +3614,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             share,
             wt,
             signed,
-            &head.commit,
+            head,
             &mut scratch,
             timeout,
             MergeTimeout::LeaveToCi,

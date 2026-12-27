@@ -1,6 +1,23 @@
 {
   "claims": [
     {
+      "id": "PR-REVIEW-MOVED-HEAD-4181",
+      "area": "plans",
+      "claim": "When the head moves during a review round before it posted anything, the round carries its checked work only onto clean merges of the base. After a person's commit, or a merge that holds more than Git's merge, it pushes and answers nothing, names the new head and its author on the card and in the comment, and leaves its threads untried (#3959).",
+      "tests": [
+        "pull_reviews::a_moved_head_keeps_the_contributors_push_and_the_fix_for_the_unchanged_thread",
+        "pull_reviews::a_head_moved_by_more_than_a_clean_merge_of_main_stops_the_review_and_names_who_moved_it"
+      ]
+    },
+    {
+      "id": "PR-REVIEW-DROPPED-FIX-4181",
+      "area": "plans",
+      "claim": "A review round that dropped an unpushed fix, as its thread was resolved, never announces that fix or resolves the thread in a later try, even if the thread is open again. The next round takes the thread.",
+      "tests": [
+        "pull_reviews::a_dropped_fix_is_not_announced_when_its_thread_opens_again_before_a_later_try"
+      ]
+    },
+    {
       "id": "PR-REVIEW-FOLLOW-UPS-4181",
       "area": "plans",
       "claim": "A review round delayed or stopped while its threads or head change keeps its edits, its wait and its limit of two continuations, also when it timed out before its checks passed or a person retries it. It leaves threads it skipped untried, asks for no person while a follow-up waits for the next round, and says when a moved head stopped it. Three rounds in a row without a push or an answer wait for a person.",

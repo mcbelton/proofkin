@@ -188,6 +188,8 @@ pub(crate) struct ReviewChanges {
     pub(crate) continued: Vec<ThreadChanges>,
     pub(crate) left: ThreadChanges,
     pub(crate) head_moved: bool,
+    /// The new head and who wrote it, when more than clean merges of the base moved it.
+    pub(crate) moved_to: Option<String>,
     pub(crate) granted: bool,
     /// The head and threads behind the edits a stopped try handed on before its checks passed.
     pub(crate) edits: Option<(String, Vec<ReviewThread>)>,
@@ -340,6 +342,9 @@ pub(crate) struct KeptReply {
     pub(crate) answered: bool,
     /// Whether the thread, already replied to, has a newer comment for the next round.
     pub(crate) followed_up: bool,
+    /// Whether the thread's fix was dropped, unpushed, once the thread became unavailable: no
+    /// later try posts this reply, even if the thread is open again.
+    pub(crate) dropped: bool,
 }
 
 impl KeptReply {
@@ -437,6 +442,8 @@ impl KeptRound {
             if reply.replied {
                 changes.changed.retain(|t| t.id != reply.thread.id);
                 changes.unavailable.retain(|id| *id != reply.thread.id);
+            } else if reply.dropped && !changes.skips(&reply.thread.id) {
+                changes.unavailable.push(reply.thread.id.clone());
             }
         }
         if changes.is_empty() {

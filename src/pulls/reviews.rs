@@ -3327,6 +3327,7 @@ mod tests {
                     resolved: false,
                     answered: false,
                     followed_up: false,
+                    dropped: false,
                 })
                 .collect(),
             fact: None,
@@ -3503,6 +3504,7 @@ mod tests {
                         resolved: false,
                         answered: false,
                         followed_up: false,
+                        dropped: false,
                     })
                     .collect(),
                 fact: None,

@@ -12,8 +12,8 @@ use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewPoll, ReviewWatch,
-    VerifiedPullTask, ci_push_note, merge_wait_on, merged_base_note, on_heap,
-    pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
+    VerifiedPullTask, ci_push_note, merge_wait_on, merged_base_note, moved_to, on_heap,
+    only_base_merged, pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
@@ -298,6 +298,17 @@ struct ReviewTry {
     changes: ReviewChanges,
 }
 
+/// How a try of a review round ended. All but `Done` pushed and answered nothing.
+enum ReviewEnd {
+    Done(Box<ReviewTry>),
+    /// Only clean merges of the base moved the head, but the work couldn't go onto it.
+    BaseMerged,
+    /// Something else moved the head: the new one, and who wrote it.
+    HeadMoved(String),
+    /// The pull request closed or changed its base.
+    Unanswered,
+}
+
 fn thread_updates(changed: usize, new: usize) -> String {
     let mut updates = Vec::new();
     if changed > 0 {
@@ -331,7 +342,9 @@ fn review_change_note(changes: &ReviewChanges, pushed: bool, answered: bool) -> 
             "{updates} while the model worked. It went on{times} in the same round."
         ));
     }
-    if changes.head_moved {
+    if let Some(to) = &changes.moved_to {
+        notes.push(format!("The pull request's head moved to {to}."));
+    } else if changes.head_moved {
         notes.push("The pull request's head moved.".to_owned());
     }
     let left = &changes.left;
@@ -534,6 +547,7 @@ pub(super) async fn kept_review(
             resolved: false,
             answered: false,
             followed_up: false,
+            dropped: false,
         });
     }
     let mut report = result.details;
@@ -4144,9 +4158,15 @@ impl Inner {
         // The round's comment names the commit it pushed, also when it then ends needing a
         // person (#1588).
         let (based_on, pushed, head, summary, mark, needs_person, fact) = match result {
-            Ok(None) => {
-                let changes = std::mem::take(&mut retry.review);
+            Ok(
+                ended @ (ReviewEnd::BaseMerged | ReviewEnd::HeadMoved(_) | ReviewEnd::Unanswered),
+            ) => {
+                let mut changes = std::mem::take(&mut retry.review);
                 *retry = RetryRound::default();
+                changes.head_moved |= !matches!(ended, ReviewEnd::Unanswered);
+                if let ReviewEnd::HeadMoved(to) = ended {
+                    changes.moved_to = Some(to);
+                }
                 if changes.left.is_empty() && changes.continued.is_empty() && !changes.head_moved {
                     return Ok(ReviewPoll::RefreshHead);
                 }
@@ -4163,7 +4183,8 @@ impl Inner {
                     None,
                 )
             }
-            Ok(Some(done)) => {
+            Ok(ReviewEnd::Done(done)) => {
+                let done = *done;
                 *retry = RetryRound::default();
                 tried.retain(|thread| !done.changes.left.skips(&thread.id));
                 change_note =
@@ -4310,7 +4331,7 @@ impl Inner {
         handed.then(|| (tip.commit.clone(), threads.to_vec()))
     }
 
-    /// A try of a review round. `None` means the head moved and no work was posted.
+    /// A try of a review round.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -4327,7 +4348,7 @@ impl Inner {
         round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Result<Option<ReviewTry>> {
+    ) -> Result<ReviewEnd> {
         let pulls = watch.pulls;
         let tip = watch.tip;
         let plural = if reviewing.len() == 1 { "" } else { "s" };
@@ -4566,41 +4587,46 @@ impl Inner {
                 if kept.posted() {
                     bail!("the pull request closed or its head changed while addressing comments");
                 }
-                let moved = status
-                    .head
-                    .as_ref()
-                    .is_some_and(|head| head.commit != *expected);
-                let Some(head) = status.head.filter(|head| {
-                    !retry.review.head_moved
-                        && head.id == tip.id
-                        && head.branch == tip.branch
-                        && status.base.as_deref() == base
-                        && kept
-                            .replies
-                            .iter()
-                            .any(|reply| !retry.review.left.skips(&reply.thread.id))
-                        && !retry.review.granted
-                        && self.lessons_repair(id, task_id).is_none()
-                }) else {
-                    retry.review.head_moved |= moved;
-                    return Ok(None);
+                let Some(head) = status.head.filter(|head| head.commit != *expected) else {
+                    return Ok(ReviewEnd::Unanswered);
                 };
+                let base_merged = match base {
+                    Some(base)
+                        if head.id == tip.id
+                            && head.branch == tip.branch
+                            && status.base.as_deref() == Some(base) =>
+                    {
+                        only_base_merged(&mut wt, (&repo, &creds), expected, &head, base).await?
+                    }
+                    _ => false,
+                };
+                if !base_merged {
+                    return Ok(ReviewEnd::HeadMoved(moved_to(&wt, &head.commit).await));
+                }
+                let carries = !retry.review.head_moved
+                    && kept
+                        .replies
+                        .iter()
+                        .any(|reply| !retry.review.left.skips(&reply.thread.id))
+                    && !retry.review.granted
+                    && self.lessons_repair(id, task_id).is_none();
+                if !carries {
+                    return Ok(ReviewEnd::BaseMerged);
+                }
                 let Some((merged, timed_out)) = Box::pin(self.review_on_new_head(
                     id,
                     task_id,
                     &active,
                     &mut wt,
                     signed,
-                    (&repo, &creds),
-                    &head,
+                    &head.commit,
                     kept,
                     &mut retry.loaded,
                     pulls.maintenance_check_timeout(),
                 ))
                 .await?
                 else {
-                    retry.review.head_moved |= moved;
-                    return Ok(None);
+                    return Ok(ReviewEnd::BaseMerged);
                 };
                 let note = timed_out_note(&timed_out);
                 for reply in &mut kept.replies {
@@ -4650,6 +4676,9 @@ impl Inner {
             kept.commit = None;
             kept.late = None;
             kept.fact = None;
+            for reply in &mut kept.replies {
+                reply.dropped = reply.body.starts_with(FIXED_IN);
+            }
         }
         let mut problems = Vec::new();
         if let Some(commit) = kept.commit.clone() {
@@ -4760,14 +4789,14 @@ impl Inner {
         let kept = retry.kept.take().expect("the round's checked work is kept");
         let pushed = kept.tip().cloned();
         let KeptRound { head, fact, .. } = kept;
-        Ok(Some(ReviewTry {
+        Ok(ReviewEnd::Done(Box::new(ReviewTry {
             based_on: head,
             pushed,
             summary,
             needs_person: !problems.is_empty(),
             fact,
             changes: std::mem::take(&mut retry.review),
-        }))
+        })))
     }
 }
 
