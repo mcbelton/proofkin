@@ -60,7 +60,6 @@ function renderMe() {
 function renderMeSettings() {
   const me = state.me;
   renderPeerReviewModel();
-  if (typeof peerReviews !== "undefined" && peerReviews) renderPeerReviewFolders();
   $("#ticket").textContent = me.ticket;
   // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
   // Drawn again, a busy button keeps its focus (#2670): Pause, or a host's Remove.

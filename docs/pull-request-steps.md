@@ -358,8 +358,9 @@ ship after ok pr @alice:shop
   In the web UI, the form's fields work like this:
   - **Model** uses the task composer's picker for this agent's first provider.
     **Default (this agent's default: …)** comes first. **Edit** selects the saved model,
-    marked **not offered now** if it is no longer offered. Choose **Default** to clear
-    that choice. An agent role can supply its own model. GitHub's Copilot code review
+    marked **not offered now** if it is no longer offered. **Another model…** takes a
+    model by name, as Claude and Codex don't list theirs, unless the owner limits which
+    models this agent runs. Choose **Default** to clear that choice. An agent role can supply its own model. GitHub's Copilot code review
     doesn't need a model.
   - **Repository** is a picker of the folders linked to this agent. Each shows its name,
     its repository and its access. Use Tab to move and Space to select. Tick one or
@@ -367,6 +368,8 @@ ship after ok pr @alice:shop
     engine, model and approval, one offer per repository. Choosing a second folder for
     the same repository clears the first choice. If some saves fail, the form
     says which succeeded and why the others failed; save again to retry just those.
+    One marked **Not confirmed** got no answer and may be saved: check the existing
+    reviews before you try again.
     A repository this agent already reviews is marked **Already reviewing** and isn't
     offered again. Use **Edit** on an existing offer to change just that repository; it
     doesn't remove other peers. For a diff-only review, type `owner/repo` under

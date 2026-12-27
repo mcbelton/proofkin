@@ -2071,15 +2071,17 @@ function peerReviewRepositories() {
   };
   const offers = peerReviews?.offers ?? [];
   const reviewed = new Set(offers.map((o) => key(o.repo)));
-  const unresolved = offers.some((o) => o.folder && peerReviews.folders.includes(o.repo) && !links.get(o.repo)?.slug);
-  const access = new Map((state.me?.shares ?? []).map((s) => [s.name, s.max_access]));
+  // Until GitHub's data has the folder's link, what it reviews isn't known. One linked to
+  // another host (Azure DevOps) can't be the same repository as one on GitHub.
+  const loaded = new Set((github?.repos ?? []).map((r) => r.name));
+  const unresolved = offers.some((o) => o.folder && peerReviews.folders.includes(o.repo) && !loaded.has(o.repo));
   const folders = new Map();
   for (const name of peerReviews?.folders ?? []) {
     const link = links.get(name);
-    if (!link?.slug || !access.has(name)) continue;
+    if (!link?.slug) continue;
     const repo = link.host && link.host !== host ? `${link.host}/${link.slug}` : link.slug;
     const id = key(name);
-    folders.set(name, { name, repo, access: access.get(name), key: id, reviewed: reviewed.has(id) });
+    folders.set(name, { name, repo, access: peerReviews.folder_access?.[name], key: id, reviewed: reviewed.has(id) });
   }
   return { folders, key, reviewed, unresolved };
 }
@@ -2149,6 +2151,13 @@ function peerReviewTargets() {
   }
   if (!chosen.size) return { field: group, text: "Choose at least one repository." };
   return { targets: [...chosen.values()] };
+}
+
+function peerReviewModelProblem() {
+  const field = $("#peer-reviews-model-name");
+  const missing = $("#peer-reviews-engine").value !== "copilot-review"
+    && $("#peer-reviews-model").value === OTHER_MODEL && !field.value.trim();
+  return missing ? { field, text: "Name the model, or choose one from the list." } : {};
 }
 
 function editPeerReview(offer) {
@@ -2298,19 +2307,33 @@ async function requestPeerReviews(options) {
 async function loadPeerReviews() {
   const request = loadPeerReviews.request = (loadPeerReviews.request ?? 0) + 1;
   const before = peerReviews;
-  const stale = () => request !== loadPeerReviews.request || savingPeerReviews || before !== peerReviews;
+  loadPeerReviews.again = false;
+  let info, problem = "";
   try {
-    const info = await requestPeerReviews();
-    // Each POST publishes a tools event. A read between saves must not replace
-    // the last POST's complete list or clear the owner's partial-save message.
-    if (stale()) return;
-    peerReviews = info;
-    settingReadMessage("#peer-reviews-load-error", "");
+    info = await requestPeerReviews();
   } catch (err) {
-    if (stale()) return;
-    settingReadMessage("#peer-reviews-load-error", err.message);
+    problem = err.message;
   }
+  if (request !== loadPeerReviews.request) return;
+  // Each POST publishes a tools event. A read that overlaps a save must not replace the last
+  // POST's complete list, but it may hold another client's later change: read it again.
+  if (savingPeerReviews) {
+    loadPeerReviews.again = true;
+    return;
+  }
+  if (before !== peerReviews) {
+    await loadPeerReviews();
+    return;
+  }
+  if (info) peerReviews = info;
+  settingReadMessage("#peer-reviews-load-error", problem);
   renderPeerReviews();
+}
+
+function peerReviewsSaveEnded() {
+  savingPeerReviews = false;
+  renderPeerReviews();
+  if (loadPeerReviews.again) loadPeerReviews();
 }
 
 async function savePeerReviews(event) {
@@ -2320,11 +2343,7 @@ async function savePeerReviews(event) {
   error.textContent = "";
   const form = $("#peer-reviews-form");
   const { targets, editing } = peerReviewTargets();
-  if (!targets) {
-    formReady(form, () => [peerReviewTargets()]);
-    return;
-  }
-  drawFormProblems(form, []);
+  if (!formReady(form, () => [peerReviewTargets(), peerReviewModelProblem()])) return;
   const peers = $("#peer-reviews-peers");
   const requesters = [...peers.querySelectorAll("input:checked")].map((i) => i.value);
   const { body, problem } = peerReviewsBody({
@@ -2354,9 +2373,11 @@ async function savePeerReviews(event) {
     body.confirm_person = [...new Set(people.map((p) => p.login))];
   }
   savingPeerReviews = true;
+  // Enter in a field submits too: disabling that field would lose the focus.
+  if (form.contains(document.activeElement)) $("#peer-reviews-save").focus();
   renderPeerReviewsControls();
   try {
-    const saved = [], failed = [];
+    const saved = [], failed = [], unconfirmed = [];
     await busyButton($("#peer-reviews-save"), "Saving…", async () => {
       // A timed-out POST may already have saved its offer. Check before retrying.
       if (!editing && savePeerReviews.recheck) {
@@ -2384,8 +2405,10 @@ async function savePeerReviews(event) {
         try {
           peerReviews = await requestPeerReviews({ method: "POST", body: JSON.stringify({ ...body, repo }) });
         } catch (err) {
-          if (!editing && (!err.status || err.status >= 500)) savePeerReviews.recheck = true;
-          failed.push(targets.length === 1 ? err.message : `${label}: ${err.message}`);
+          // Without the agent's refusal, the offer may be saved though its reply was lost.
+          const unknown = !err.status || err.status >= 500;
+          if (!editing && unknown) savePeerReviews.recheck = true;
+          (unknown ? unconfirmed : failed).push(targets.length === 1 ? err.message : `${label}: ${err.message}`);
           continue;
         }
         saved.push(label);
@@ -2393,9 +2416,13 @@ async function savePeerReviews(event) {
         else if (input) input.checked = false;
       }
     });
-    if (failed.length) {
-      error.textContent = targets.length === 1 ? failed[0]
-        : `Saved: ${saved.join(", ") || "none"}. Not saved: ${failed.join("; ")}`;
+    if (failed.length || unconfirmed.length) {
+      const outcomes = [`Saved: ${saved.join(", ") || "none"}`];
+      if (failed.length) outcomes.push(`Not saved: ${failed.join("; ").replace(/\.$/, "")}`);
+      if (unconfirmed.length) {
+        outcomes.push(`Not confirmed, check the existing reviews before trying again: ${unconfirmed.join("; ").replace(/\.$/, "")}`);
+      }
+      error.textContent = targets.length === 1 ? failed[0] ?? unconfirmed[0] : `${outcomes.join(". ")}.`;
       return;
     }
     resetPeerReviews();
@@ -2404,8 +2431,7 @@ async function savePeerReviews(event) {
     const what = saved.length === 1 ? `${targets[0].repo}'s pull requests` : `pull requests in ${saved.join(", ")}`;
     toast(`Reviews ${what} for ${body.requesters.join(", ")}${approving}`);
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
   }
 }
 
@@ -2450,8 +2476,7 @@ async function stopPeerReviews(offer) {
   } catch (err) {
     $("#peer-reviews-error").textContent = err.message;
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
     // Its Stop button left with it: focus goes on to the form.
     if (focusLost()) $("#peer-reviews-repo").focus();
   }
@@ -2478,8 +2503,7 @@ async function stopPeerApproving(offer) {
   } catch (err) {
     $("#peer-reviews-error").textContent = err.message;
   } finally {
-    savingPeerReviews = false;
-    renderPeerReviews();
+    peerReviewsSaveEnded();
     if (focusLost()) $("#peer-reviews-repo").focus();
   }
 }

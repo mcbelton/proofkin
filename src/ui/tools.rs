@@ -1007,11 +1007,16 @@ fn reviews_json(s: &Shared) -> Value {
     let repos = crate::github::RepoStore::load(&profile.repos_path())
         .map(|store| store.repos)
         .unwrap_or_default();
-    let folders: Vec<&str> = shares
-        .shares
-        .iter()
-        .filter(|share| share.name != DATA_SHARE && repos.iter().any(|r| r.name == share.name))
-        .map(|share| share.name.as_str())
+    let linked = || {
+        shares
+            .shares
+            .iter()
+            .filter(|share| share.name != DATA_SHARE && repos.iter().any(|r| r.name == share.name))
+    };
+    let folders: Vec<&str> = linked().map(|share| share.name.as_str()).collect();
+    // The page's own shares are empty while this agent doesn't serve; the form still needs these.
+    let folder_access: BTreeMap<&str, Access> = linked()
+        .map(|share| (share.name.as_str(), share.max_access))
         .collect();
     let offers: Vec<Value> = shares
         .reviews
@@ -1068,6 +1073,7 @@ fn reviews_json(s: &Shared) -> Value {
     json!({
         "offers": offers,
         "folders": folders,
+        "folder_access": folder_access,
         "peers": peers,
         "login": login,
         "skills": skills.list().into_iter().map(|skill| skill.name).collect::<Vec<_>>(),

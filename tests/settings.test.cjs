@@ -374,7 +374,7 @@ answer("GET /api/plans/settings", () => {
 // The reviews this agent does for peers (#1127): one repository, for one peer.
 const reviewsInfo = {
   offers: [{ repo: "ada/site", folder: false, requesters: ["alice"], engine: "skill:code-review", engine_label: "code-review", model: null }],
-  folders: ["app"], peers: ["alice", "carol"], login: "ada-bot", skills: ["code-review", "security-review"],
+  folders: ["app"], folder_access: { app: "read-only" }, peers: ["alice", "carol"], login: "ada-bot", skills: ["code-review", "security-review"],
   agents: ["security"], serving: true,
   never_approve: [".github/**", "CODEOWNERS", "**/CODEOWNERS"], max_lines: 1000, per_hour: 10,
 };

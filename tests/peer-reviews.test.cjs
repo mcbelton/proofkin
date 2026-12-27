@@ -232,11 +232,8 @@ async function reviewForm() {
   const me = {
     providers: ["copilot", "claude"], models: { copilot: { default: "standard" } },
     offers: { copilot: [{ id: "standard" }, { id: "fast", multiplier: 2 }], claude: [{ id: "other-provider" }] },
-    shares: [
-      { name: "app", max_access: "workspace-write" }, { name: "copy", max_access: "read-only" },
-      { name: "lib", max_access: "full" }, { name: "site", max_access: "read-only" },
-      { name: "unlinked", max_access: "full" },
-    ],
+    // As without --serve: the folders come from the reviews' own data.
+    shares: [],
   };
   const github = { account: { host: "github.com" }, repos: [
     { name: "app", slug: "org/app" }, { name: "copy", slug: "Org/App" },
@@ -244,7 +241,9 @@ async function reviewForm() {
   ].map((r) => ({ ...r, host: "github.com" })) };
   const state = { me, trusted, peers: [trusted[2]], tasks: [] };
   const info = {
-    serving: true, login: "bot", peers: trusted.map((p) => p.name), folders: github.repos.map((r) => r.name),
+    serving: true, login: "bot", peers: trusted.map((p) => p.name),
+    folders: [...github.repos.map((r) => r.name), "unlinked"],
+    folder_access: { app: "workspace-write", copy: "read-only", lib: "full", site: "read-only", unlinked: "full" },
     offers: [{ repo: "org/site", folder: false, requesters: ["recent"], engine: "skill:code-review",
       engine_label: "code-review", model: "retired" }],
   };
@@ -263,7 +262,7 @@ async function reviewForm() {
       if (options?.method === "POST") {
         const body = JSON.parse(options.body);
         posts.push(body);
-        if (failures.has(body.repo)) throw new Error(failures.get(body.repo));
+        if (failures.has(body.repo)) throw Object.assign(new Error(failures.get(body.repo)), { status: 400 });
         const offer = info.offers.find((o) => o.repo === body.repo);
         if (!offer) info.offers.push({ ...body, folder: !body.repo.includes("/"), engine_label: body.engine });
         else if (body.model !== undefined) offer.model = body.model || null;
@@ -295,11 +294,11 @@ async function reviewForm() {
 }
 
 async function modelCases() {
-  const { page, state, document, field, box, folder, edit, fire, posts } = await reviewForm();
+  const { page, state, info, document, field, box, folder, edit, fire, posts } = await reviewForm();
   const model = field("model");
   assert.equal(model.localName, "select");
   assert.deepEqual(model.querySelectorAll("option").map((o) => [o.value, o.textContent]), [
-    ["", "Default (this agent's default: standard)"], ["fast", "fast · 2x"],
+    ["", "Default (this agent's default: standard)"],     ["fast", "fast · 2x"], ["*other*", "Another model…"],
   ]);
   folder("app").checked = box("online").checked = true;
   await fire(field("form"), "submit");
@@ -347,6 +346,40 @@ async function modelCases() {
   page.renderPeerReviews();
   assert.match(model.textContent, /<b>model<\/b>/);
   assert.equal(model.querySelector("b"), null);
+
+  // Claude doesn't list its models: any may be named, and a saved one isn't called unavailable.
+  await fire(field("cancel"), "click");
+  Object.assign(state.me, { providers: ["claude"], models: { claude: { default: "opus" } }, offers: {} });
+  info.offers.find((o) => o.repo === "org/site").model = "sonnet";
+  await page.loadPeerReviews();
+  const options = () => model.querySelectorAll("option").map((o) => o.textContent);
+  assert.deepEqual(options(), ["Default (this agent's default: opus)", "Another model…"]);
+  await edit("org/site");
+  assert.equal(model.value, "sonnet");
+  assert.deepEqual(options(), ["Default (this agent's default: opus)", "sonnet", "Another model…"]);
+  assert.ok(field("model-name-field").hidden);
+  box("online").checked = true;
+  model.value = "*other*";
+  await fire(model, "change");
+  assert.ok(!field("model-name-field").hidden);
+  assert.equal(document.activeElement, field("model-name"));
+  await fire(field("form"), "submit");
+  assert.equal(posts.length, 4, "a missing name must not clear the saved model");
+  assert.match(field("model-name-problem").textContent, /Name the model/);
+  field("model-name").value = " haiku ";
+  await page.loadPeerReviews();
+  assert.deepEqual([model.value, field("model-name").value], ["*other*", " haiku "], "a refresh keeps the name");
+  await fire(field("form"), "submit");
+  assert.equal(posts[4].model, "haiku");
+  assert.ok(field("model-name-field").hidden);
+  await edit("org/site");
+  assert.equal(model.value, "haiku");
+  model.value = "*other*";
+  field("model-name").value = "sonnet";
+  state.me.models.claude.allowed = ["opus"];
+  page.renderPeerReviews();
+  assert.deepEqual(options(), ["Default (this agent's default: opus)", "sonnet (not offered now)"]);
+  assert.equal(model.value, "sonnet", "a new limit doesn't turn a typed name into Default");
   console.log("ok: reviews save the chosen model, omit Default and keep unavailable choices");
 }
 
@@ -398,7 +431,7 @@ async function requesterCases() {
 }
 
 async function repositoryCases() {
-  const { page, state, info, document, field, box, folder, fire, posts } = await reviewForm();
+  const { page, info, document, field, box, folder, fire, posts } = await reviewForm();
   const group = field("repo");
   assert.equal(group.localName, "fieldset");
   assert.equal(group.querySelector("legend").textContent, "Repository");
@@ -456,24 +489,46 @@ async function repositoryCases() {
   assert.ok(folder("app").disabled && folder("copy").disabled && folder("lib").disabled);
   assert.equal(group.querySelectorAll("input:checked").length, 0);
   const name = "<b>folder</b>";
-  state.me.shares.push({ name, max_access: "full" });
+  info.folder_access[name] = "full";
   github.repos.push({ name, slug: "org/extra", host: "github.com" });
   info.folders.push(name);
   await page.loadPeerReviews();
   assert.ok(field("folders").textContent.includes(name));
   assert.equal(field("folders").querySelector("b"), null);
+
+  // A reviewed folder on Azure DevOps can't be one of GitHub's: it doesn't block a save.
+  github.repos.push({ name: "boards", slug: "acme/shop/_git/web", host: "dev.azure.com" },
+    { name: "web", slug: "org/web", host: "github.com" });
+  info.folders.push("boards", "web");
+  info.folder_access.web = info.folder_access.boards = "full";
+  info.offers.push({ repo: "boards", folder: true, requesters: ["recent"], engine: "skill:code-review",
+    engine_label: "code-review" });
+  await page.loadPeerReviews();
+  page.github = null;
+  field("other").value = "org/typed";
+  box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.match(field("other-problem").textContent, /until the linked repositories load/);
+  assert.equal(posts.length, 2);
+  page.github = github;
+  page.renderPeerReviewFolders();
+  folder("web").checked = true;
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts.slice(2).map((p) => p.repo), ["web", "org/typed"]);
   console.log("ok: Repository validates, supports Space and saves one offer per linked repository");
 }
 
 async function retryCases() {
-  const { page, field, folder, box, failures, fire, posts } = await reviewForm();
+  const { page, info, document, field, folder, box, failures, fire, posts } = await reviewForm();
   const other = field("other");
   assert.match(other.closest("label").textContent, /Another repository \(owner\/repo\), diff only/);
   folder("app").checked = box("online").checked = true;
   field("model").value = "fast";
   other.value = "  org/tools  ";
   failures.set("app", "folder is unavailable");
+  other.focus();
   await fire(field("form"), "submit");
+  assert.equal(document.activeElement, field("save"), "Enter in a field that saving disables keeps the focus");
   assert.deepEqual(posts.map((p) => p.repo), ["app", "org/tools"]);
   const api = page.api;
   page.api = async () => { throw new Error("Could not refresh"); };
@@ -515,6 +570,24 @@ async function retryCases() {
   await fire(field("form"), "submit");
   assert.match(field("error").textContent, /Already reviewing org\/extra/);
   assert.equal(posts.filter((p) => p.repo === "org/extra").length, 1);
+
+  // The first reply is lost, though its offer was saved; the second reply lists both.
+  await fire(field("cancel"), "click");
+  page.github.repos.push({ name: "web", slug: "org/web", host: "github.com" });
+  info.folders.push("web");
+  info.folder_access.web = "full";
+  await page.loadPeerReviews();
+  page.api = async (path, options) => {
+    const reply = await api(path, options);
+    if (options?.method === "POST" && JSON.parse(options.body).repo === "web") throw new Error("Reply lost.");
+    return reply;
+  };
+  folder("web").checked = box("online").checked = true;
+  other.value = "org/last";
+  await fire(field("form"), "submit");
+  assert.equal(field("error").textContent,
+    "Saved: org/last. Not confirmed, check the existing reviews before trying again: web (org/web): Reply lost.");
+  assert.ok(folder("web").disabled, "the later reply shows it as reviewed");
   console.log("ok: partial saves name each outcome and retry only the failed folder or typed repository");
 }
 
@@ -575,6 +648,42 @@ async function editCases() {
   pending[1](structuredClone(info));
   await newer;
   assert.ok(folder("lib").disabled, "the older reply must not prevent the newer offer from showing");
+
+  // Another client's change comes after the last POST's reply was made, and its read overlaps
+  // the save: it shows once the save ends, whether that read ends during the save or after it.
+  const elsewhere = (repo) => info.offers.push({ repo, folder: false, requesters: ["recent"],
+    engine: "skill:code-review", engine_label: "code-review" });
+  page.api = async (path, options) => {
+    const reply = await api(path, options);
+    if (options?.method === "POST") {
+      elsewhere("org/during");
+      await page.loadPeerReviews();
+    }
+    return reply;
+  };
+  box("online").checked = true;
+  field("other").value = "org/mine";
+  await fire(field("form"), "submit");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(field("list").textContent.includes("org/mine"));
+  assert.ok(field("list").textContent.includes("org/during"));
+
+  let release;
+  page.api = async (path, options) => {
+    const reply = await api(path, options);
+    if (!options && !release) await new Promise((resolve) => { release = resolve; });
+    return reply;
+  };
+  const slow = page.loadPeerReviews();
+  await new Promise((resolve) => setImmediate(resolve));
+  box("online").checked = true;
+  field("other").value = "org/second";
+  await fire(field("form"), "submit");
+  elsewhere("org/after");
+  release();
+  await slow;
+  assert.ok(field("list").textContent.includes("org/second"));
+  assert.ok(field("list").textContent.includes("org/after"));
   console.log("ok: a saved offer is edited alone, not duplicated via its slug or another folder");
 }
 

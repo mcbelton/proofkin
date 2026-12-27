@@ -144,7 +144,9 @@ function effortDefaultText(agents, provider, pick, local) {
 
 /** Choices and values for the Model and Reasoning lists, keeping a pick still offered. */
 function modelPickerOptions(agents, provider, previous, local = false, listing = false, modelOnly = false) {
-  const menu = modelOnly ? chatModelMenu(agents[0] ?? {}, provider) : modelMenu(agents, provider, local);
+  const menu = modelOnly ? chatModelMenu(agents[0] ?? {}, provider, local) : modelMenu(agents, provider, local);
+  // Reviews keep a typed name even once the owner's settings no longer let one be typed.
+  if (modelOnly && previous.model === OTHER_MODEL && !menu.other) previous = { ...previous, model: previous.name.trim() };
   const theirs = agents.length > 1 ? "Each peer's default" : "Its default";
   const rest = menu.models.filter((m) => !menu.defaultModel || !sameModel(m.id, menu.defaultModel)
     || (modelOnly && sameModel(m.id, previous.model)));
@@ -154,12 +156,17 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
     { value: "", text: first },
     ...(pending ? [{ value: "*listing*", text: "Listing the models your account offers…", disabled: true }] : []),
     ...modelOptionData(rest),
-    ...(menu.other && !modelOnly ? [{ value: OTHER_MODEL, text: "Another model…" }] : []),
+    ...(menu.other ? [{ value: OTHER_MODEL, text: "Another model…" }] : []),
   ];
   const listed = rest.find((m) => sameModel(m.id, previous.model));
   if (modelOnly) {
     models[0].text = menu.defaultModel ? `Default (this agent's default: ${menu.defaultModel})` : "Default (this agent's default)";
-    if (previous.model && !listed) models.push({ value: previous.model, text: `${previous.model} (not offered now)` });
+    if (previous.model && previous.model !== OTHER_MODEL && !listed) {
+      // Where nothing lists the models, any name may be offered.
+      const known = !menu.other || agents[0]?.offers?.[provider]?.length;
+      models.splice(models.length - (menu.other ? 1 : 0), 0,
+        { value: previous.model, text: known ? `${previous.model} (not offered now)` : previous.model });
+    }
     return { models, model: listed?.id ?? previous.model };
   }
   const model = menu.other && previous.model === OTHER_MODEL
@@ -173,8 +180,8 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
   return { models, model, efforts, effort, fixed: pick.fixed };
 }
 
-function chatModelMenu(responder, provider) {
-  const menu = modelMenu([responder], provider);
+function chatModelMenu(responder, provider, local = false) {
+  const menu = modelMenu([responder], provider, local);
   const offers = responder.offers?.[provider];
   if (offers?.length) menu.models = menu.models.filter((m) => offers.some((o) => sameModel(m.id, o.id)));
   return menu;
@@ -254,8 +261,8 @@ function planModelOptions(byProvider, current) {
   return { models, model, efforts, effort, fixed: pick.fixed && !effort };
 }
 
-/** The shared picker in Run task and Describe. Reviews need just the list, without a
- * free-text alternative or reasoning, and keep an explicit model even if it disappears. */
+/** The shared picker in Run task and Describe. Reviews need just the model, without
+ * reasoning, and keep an explicit one even if it disappears. */
 function modelPicker(prefix, { modelOnly = false } = {}) {
   const model = $(`#${prefix}model`);
   const name = $(`#${prefix}model-name`);
@@ -263,7 +270,7 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
   const effort = $(`#${prefix}effort`);
   let agents = [], provider = "", local = false, listing = false;
   let reviewOptions;
-  function draw(redrawModel, previous = { model: model.value, name: name?.value, effort: effort?.value }) {
+  function draw(redrawModel, previous = { model: model.value, name: name.value, effort: effort?.value }) {
     const pick = modelPickerOptions(agents, provider, previous, local, listing, modelOnly);
     if (redrawModel) {
       // A live settings refresh must not close a list the owner is navigating.
@@ -275,18 +282,18 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
       if (!modelOnly || model.value !== pick.model) model.value = pick.model;
       model.disabled = !provider && !modelOnly;
     }
-    if (modelOnly) return;
     if (pick.model === OTHER_MODEL && name.value !== previous.name) name.value = previous.name;
-    nameField.hidden = !provider || pick.model !== OTHER_MODEL;
+    nameField.hidden = (!provider && !modelOnly) || pick.model !== OTHER_MODEL;
+    if (modelOnly) return;
     effort.replaceChildren(...modelOptionNodes(pick.efforts));
     effort.value = pick.effort;
     effort.disabled = !provider || pick.fixed;
   }
-  if (!modelOnly) model.addEventListener("change", () => {
+  model.addEventListener("change", () => {
     draw(false);
     if (!nameField.hidden) name.focus();
   });
-  name?.addEventListener("input", () => draw(false));
+  name.addEventListener("input", () => draw(false));
   return {
     render(nextAgents, nextProvider, localAgent = false, listingModels = false) {
       agents = nextAgents;
@@ -305,7 +312,7 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
       }
       draw(true, previous);
     },
-    selected: () => modelOnly ? { model: model.value || null } : ({
+    selected: () => modelOnly ? { model: namedModel(model.value, name.value) || null } : ({
       model: provider ? namedModel(model.value, name.value) || null : null,
       effort: effort.disabled ? null : effort.value || null,
     }),

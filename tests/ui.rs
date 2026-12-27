@@ -3476,6 +3476,43 @@ async fn choosing_default_clears_the_saved_review_model_without_changing_other_p
     assert_eq!(profile.shares().unwrap().reviews[0].model, None);
 }
 
+/// Issue #4263: `me.shares` is empty while the agent doesn't serve, so the reviews name the
+/// linked folders and their access themselves.
+#[tokio::test]
+async fn the_reviews_list_linked_folders_with_their_access_without_serving() {
+    use proofkin::github::{Repo, RepoStore};
+    let home = tempfile::tempdir().unwrap();
+    let (linked, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let ((), shares) = profile
+        .update_shares(|shares| {
+            shares.add("app", linked.path(), Access::WorkspaceWrite)?;
+            shares.add("notes", other.path(), Access::Full)?;
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: linked.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let (page, _server) =
+        signoff_page_with_config(profile, None, None, |config| config.shares = shares).await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["me"]["serving"], false);
+    assert_eq!(state["me"]["shares"], json!([]));
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["folders"], json!(["app"]));
+    assert_eq!(info["folder_access"], json!({ "app": "workspace-write" }));
+}
+
 /// Issue #1209: while this profile forbids automatic approvals, `POST /api/reviews` refuses
 /// `auto`, saying by what, and `GET /api/reviews` says so (ask is still allowed); comment-only
 /// goes only with auto; turning auto on for another person's agent needs that person's GitHub

@@ -1235,10 +1235,16 @@
                 <input id="peer-reviews-name" type="text" list="peer-reviews-names" autocomplete="off" spellcheck="false">
                 <datalist id="peer-reviews-names"></datalist>
               </label>
-              <label class="field" id="peer-reviews-model-field">
-                <span>Model</span>
-                <select id="peer-reviews-model"></select>
-              </label>
+              <div id="peer-reviews-model-field">
+                <label class="field">
+                  <span>Model</span>
+                  <select id="peer-reviews-model"></select>
+                </label>
+                <label class="field" id="peer-reviews-model-name-field" hidden>
+                  <span>Model name</span>
+                  <input id="peer-reviews-model-name" type="text" class="mono" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off">
+                </label>
+              </div>
               <label class="field">
                 <span>Approve</span>
                 <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint peer-reviews-approve-forbidden">

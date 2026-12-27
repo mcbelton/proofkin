@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-FOLDERS-WITHOUT-SERVING-4263",
+      "area": "ui",
+      "claim": "The pull request reviews data lists each linked folder with its access even while the agent doesn't serve peers, so the owner can set up folder reviews before starting it with --serve.",
+      "tests": [
+        "ui::the_reviews_list_linked_folders_with_their_access_without_serving"
+      ]
+    }
+  ]
+}
