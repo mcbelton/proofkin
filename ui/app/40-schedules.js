@@ -97,7 +97,11 @@ function scheduleRefresh() {
   return scheduleRefresh.state ??= {
     pending: null, reads: null, deferred: null, changes: 0,
     again: false, skipped: false, reconcile: false,
-    // For each request in flight, what changed on screen since it started.
+    // The read left undrawn for its follow-up, { res, changed }, in case that fails.
+    fallback: null,
+    // For each request in flight and the fallback, oldest first: what changed on screen or an
+    // action set since it started, "row name" for each schedule in the reply to a request
+    // started after it, and "zone" once such a reply is drawn.
     waiting: new Set(),
   };
 }
@@ -155,24 +159,28 @@ function mergeSchedule(shown, reply, changed) {
 }
 
 /** An out-of-order reply can be older or newer than the list on screen. Take only what that
- * list left unchanged since the request started: the reply can't undo a change there. */
+ * list left unchanged since the request started: the reply can't undo a change there. Nor can it
+ * remove a row a newer reply has, even an identical one: the next read confirms a deletion. */
 function mergeSchedules(shown, reply, changed) {
   const row = (list, name) => list.find((s) => s.name === name);
   const touched = (name) => scheduleParts().some(([part]) => changed.has(`${part} ${name}`));
   return [
     ...shown.flatMap((s) => {
       const other = row(reply, s.name);
-      return other ? mergeSchedule(s, other, changed) : touched(s.name) ? s : [];
+      if (other) return mergeSchedule(s, other, changed);
+      return touched(s.name) || changed.has(`row ${s.name}`) ? s : [];
     }),
     ...reply.filter((s) => !row(shown, s.name) && !touched(s.name)),
   ];
 }
 
-/** The zone on screen, with the offsets of both lists' times. A time without its own entry is
- * at its list's current offset, which can differ between the two around a clock change. */
-function mergeScheduleZones(shown, reply) {
+/** The reply's zone, or the one on screen if that changed since the request started or a newer
+ * reply was drawn, with the offsets of both lists' times. A time without its own entry is at its
+ * list's current offset, which can differ between the two around a clock change. */
+function mergeScheduleZones(shown, reply, changed) {
   const zone = state.scheduleZone;
-  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return zone;
+  const current = changed.has("zone") ? zone : reply.time_zone ?? zone;
+  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return current;
   const offsets = {};
   for (const [from, list] of [[reply.time_zone, reply.schedules], [zone, shown]]) {
     for (const s of list) {
@@ -182,25 +190,64 @@ function mergeScheduleZones(shown, reply) {
       }
     }
   }
-  return { ...zone, offsets };
+  return { ...current, offsets };
 }
 
-/** Draws a reply whole if nothing changed on screen since its request started, else merged. */
+/** Draws a reply whole if nothing changed on screen since its request started, or no list has
+ * shown yet, else merged. */
 function drawSchedules(res, changed) {
   let { schedules, time_zone: zone = state.scheduleZone } = res;
-  if (changed.size) {
-    zone = mergeScheduleZones(state.schedules, res);
+  if (changed.size && state.schedules) {
+    zone = mergeScheduleZones(state.schedules, res, changed);
     schedules = mergeSchedules(state.schedules, schedules, changed);
   }
   const changes = scheduleChanges(schedules, zone);
-  for (const request of scheduleRefresh().waiting) for (const change of changes) request.add(change);
+  const { waiting } = scheduleRefresh();
+  for (const request of waiting) for (const change of changes) request.add(change);
+  // Even an unchanged zone is newer than the replies to requests that started before this one.
+  for (const request of waiting) {
+    if (request === changed) break;
+    request.add("zone");
+  }
   renderSchedules(schedules, zone);
+}
+
+/** Tells the requests that started before this one which schedules its reply has. */
+function noteScheduleRows(schedules, changed) {
+  for (const request of scheduleRefresh().waiting) {
+    if (request === changed) return;
+    for (const s of schedules) request.add(`row ${s.name}`);
+  }
+}
+
+/** Keeps the parts an action set from the other requests in flight and the fallback, even if its
+ * reply changes nothing on screen. Not a part that changed since it started: the screen keeps that. */
+function noteScheduleAction(path, init, changed) {
+  if (!init?.body) return;
+  const body = JSON.parse(init.body);
+  const name = body.name ?? decodeURIComponent(path.split("/").pop());
+  for (const [part] of scheduleParts()) {
+    const set = `${part} ${name}`;
+    if (!(part in body) || changed.has(set)) continue;
+    for (const request of scheduleRefresh().waiting) if (request !== changed) request.add(set);
+  }
+}
+
+/** Forgets the read left undrawn, and draws it first if its follow-up failed. */
+function dropScheduleFallback(draw = false) {
+  const refresh = scheduleRefresh();
+  const { fallback } = refresh;
+  if (!fallback) return;
+  refresh.fallback = null;
+  if (draw) drawSchedules(fallback.res, fallback.changed);
+  refresh.waiting.delete(fallback.changed);
 }
 
 /** Reads and changes both return the whole list. Overlapping requests need a final read:
  * the agent can apply changes in either order. */
 async function scheduleRequest(path, init) {
   const refresh = scheduleRefresh();
+  const { fallback } = refresh;
   const changed = new Set();
   refresh.waiting.add(changed);
   if (refresh.changes || refresh.pending) refresh.reconcile = true;
@@ -211,14 +258,27 @@ async function scheduleRequest(path, init) {
     // steady events would otherwise keep the list from ever changing.
     const skip = !init && refresh.again && !refresh.skipped;
     if (!init) refresh.skipped = skip;
-    if (!res.error && !skip) drawSchedules(res, changed);
+    if (!res.error) noteScheduleRows(res.schedules, changed);
+    if (res.error) {
+      if (!init) dropScheduleFallback(true);
+    } else if (skip) {
+      refresh.fallback = { res, changed };
+    } else {
+      noteScheduleAction(path, init, changed);
+      drawSchedules(res, changed);
+      // Only a request sent after the fallback arrived is sure to have newer data.
+      if (fallback && fallback === refresh.fallback) dropScheduleFallback();
+    }
     return res;
   } catch (err) {
     // loadRead also shares failures. Let the next refresh try this endpoint again.
-    if (!init) currentLoad()?.reads.delete(path);
+    if (!init) {
+      currentLoad()?.reads.delete(path);
+      dropScheduleFallback(true);
+    }
     throw err;
   } finally {
-    refresh.waiting.delete(changed);
+    if (refresh.fallback?.changed !== changed) refresh.waiting.delete(changed);
     if (init) refresh.changes--;
     else {
       refresh.pending = null;
