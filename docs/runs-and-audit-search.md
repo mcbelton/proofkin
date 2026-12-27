@@ -74,8 +74,10 @@ another agent's; otherwise it is null. Opening **Resume…** reads
 resumed this one, even if another process saved or removed it. When `placements_pending`
 is true, the dialog reads `GET /api/runs/{id}/resume-preview/placements` for other peers
 and folders, and again for one step (`?step=…&model=…&effort=…`) when you choose another
-model or effort for it. The report, both uncached preview reads and the actual resume each check
-the run's signatures afresh.
+model or effort for it. The report and the actual resume each check the run's signatures
+afresh. The two preview reads aren't cached either, but they reuse what an earlier check of
+the signatures proved while the run's files are unchanged by size, modified time and hash
+([more](troubleshooting.md#a-slow-resume-preview)).
 
 `proofkin runs show <id> --profile <name>` and the API's `report` list each wait released
 by hand, with the time in UTC, who released it and where from. `GET /api/runs/{id}` also

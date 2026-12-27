@@ -43,6 +43,7 @@ use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
 
 pub mod automatic;
+pub(crate) mod kept;
 pub mod queued;
 pub mod retries;
 
@@ -189,7 +190,7 @@ pub fn parse_on(text: &str) -> Result<(Target, Option<String>)> {
 /// (`progress_dir` keeps the runs going, see [`crate::profile::Profile::runs_in_progress_dir`]).
 pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
     for entry in std::fs::read_dir(progress_dir).ok()?.flatten() {
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Ok(bytes) = crate::read_counts::read(&entry.path()) else {
             continue;
         };
         let Ok(progress) = serde_json::from_slice::<Value>(&bytes) else {
@@ -460,7 +461,7 @@ pub fn reused_workiq(
         .iter()
         .filter_map(|s| {
             let mut record = earlier.workiq.get(s)?.clone();
-            if let Ok(text) = std::fs::read_to_string(context_path(&dir, s)) {
+            if let Ok(text) = crate::read_counts::read_to_string(&context_path(&dir, s)) {
                 record.text = text;
             }
             Some((s.clone(), record))
@@ -892,27 +893,32 @@ fn signed_work(
 /// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(runs_dir, id, boss_id, ask, None, None)
+    prepare_with(runs_dir, id, boss_id, ask, None, None, &|_| {})
 }
 
 /// As [`prepare`], with the profile's receipts for PRs that steps already opened.
 pub fn prepare_profile(profile: &Profile, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(&profile.runs_dir(), id, boss_id, ask, Some(profile), None)
+    let runs_dir = profile.runs_dir();
+    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), None, &|_| {})
 }
 
-/// A run and the checks just made by [`RunRecord::reverified`].
+/// A run and its checks, as [`RunRecord::reverified`] makes them.
 pub(crate) type Reverified = (RunRecord, Vec<(String, Result<String>)>);
 
-/// Only for a preview request. An actual resume always reads and checks the run anew.
+/// Only for a preview request, telling `lap` as each part of the work ends. It takes the checks
+/// `report` has, and finds the run's receipts as [`kept::Kept::receipts`] does. An actual resume
+/// always reads and checks the run anew.
 pub(crate) fn prepare_preview(
     profile: &Profile,
     id: &str,
     boss_id: &str,
     ask: &Ask,
     report: &Reverified,
+    lap: &dyn Fn(&str),
 ) -> Result<Resumed> {
     let runs_dir = profile.runs_dir();
-    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), Some(report))
+    let report = Some(report);
+    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), report, lap)
 }
 
 fn prepare_with(
@@ -922,6 +928,7 @@ fn prepare_with(
     ask: &Ask,
     profile: Option<&Profile>,
     report: Option<&Reverified>,
+    lap: &dyn Fn(&str),
 ) -> Result<Resumed> {
     let earlier = match report {
         Some((run, _)) => run.clone(),
@@ -946,7 +953,8 @@ fn prepare_with(
         }
     }
     let dir = runs_dir.join(&earlier.id);
-    let patch_of = |step: &str| std::fs::read_to_string(dir.join(format!("{step}.patch"))).ok();
+    let patch_of =
+        |step: &str| crate::read_counts::read_to_string(&dir.join(format!("{step}.patch"))).ok();
     let fresh;
     let (checked, checks) = match report {
         Some(report) => report,
@@ -975,15 +983,21 @@ fn prepare_with(
             .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
     };
 
+    lap("plan and patches");
     // Receipts are filed by task across the whole profile. Only an unfinished PR step
-    // can continue one, and an actual resume must read it anew.
-    let mut receipts = if let Some(profile) = profile
+    // can continue one, and an actual resume must read them all anew.
+    let receipts = if let Some(profile) = profile
         && plan.steps.iter().any(|step| step.pr && !done(&step.id))
     {
-        retry::for_run(profile, id)?
+        match report {
+            Some(_) => kept::Kept::of(profile).receipts(id),
+            None => retry::for_run(profile, id),
+        }
     } else {
-        BTreeMap::new()
+        Ok(BTreeMap::new())
     };
+    lap("receipts");
+    let mut receipts = receipts?;
     let mut pulls: BTreeMap<_, _> = plan
         .steps
         .iter()
@@ -1215,6 +1229,7 @@ fn prepare_with(
         .collect();
     // And another model or effort.
     let models = other_models(&plan, &written);
+    lap("what resumes");
     Ok(Resumed {
         earlier,
         plan,
@@ -2318,6 +2333,32 @@ pub(crate) fn ready_with(
         pauses: plan::RunPauses::new(carried.paused.clone()),
         carried,
     })
+}
+
+impl Resumed {
+    /// Verifies the run it resumes anew, as it is saved now, for the moment its resume starts:
+    /// it was prepared before that, and an automatic resume may have waited for its peers since.
+    /// Refused if a record it uses doesn't check out any more (see [`prepare`]).
+    pub(crate) fn recheck(&self, runs_dir: &Path) -> Result<()> {
+        let id = &self.earlier.id;
+        let (_, checks) = RunRecord::load(runs_dir, id)?.reverified(Some(&runs_dir.join(id)));
+        let uses = |step: &String| {
+            self.finished.contains_key(step)
+                || self.redo.contains_key(step)
+                || self
+                    .redo
+                    .values()
+                    .any(|rework| rework.found.iter().any(|found| &found.step == step))
+        };
+        for (step, check) in checks {
+            if let Err(e) = check
+                && uses(&step)
+            {
+                bail!("step {step} of run {id} doesn't check out: {e:#}");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReadyResume {

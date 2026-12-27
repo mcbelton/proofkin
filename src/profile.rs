@@ -1200,7 +1200,7 @@ impl Profile {
         let dir = root.join(name);
         let file = dir.join("profile.json");
         let config = if file.is_file() {
-            let text = std::fs::read_to_string(&file)
+            let text = crate::read_counts::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             serde_json::from_str(&text).with_context(|| format!("parsing {}", file.display()))?
         } else {

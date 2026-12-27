@@ -48,7 +48,7 @@ Read what the boss already knows before you change anything.
 | `GET /api/inbox`, `GET /api/standin/log`, `GET /api/standin/queue` and `GET /api/standin/digest` | Each collection with its version. `?since=<version>` answers only what was added, changed or removed since, and `304 Not Modified` (with `ETag` and `If-None-Match`) answers when nothing changed. `/api/events` says which collection changed, with its version and the changed items ([more](web-ui.md#changes-drive-the-updates-not-a-timer)). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, `can_resume` for the **Resume…** button, and `resume_refused`, why an unfinished run that is still going, being resumed or another agent's can't be. `GET /api/runs` searches and pages them, back to the first ([Searching evidence runs and the audit log](runs-and-audit-search.md)). |
 | `GET /api/runs/{id}/resume-preview` | What resuming it would reuse and run, whether to check other places (`placements_pending`), or why it can't be resumed (`refused`). |
-| `GET /api/runs/{id}/resume-preview/placements` | Other peers and folders the steps can use now; with `?step=`, and optionally `model=` and `effort=`, only that step's, on them. Set `PROOFKIN_DEBUG_RESUME=1` on the boss to log load and check times, the ledger read and each placement's plan check for the two requests. |
+| `GET /api/runs/{id}/resume-preview/placements` | Other peers and folders the steps can use now; with `?step=`, and optionally `model=` and `effort=`, only that step's, on them. Set `PROOFKIN_DEBUG_RESUME=1` on the boss to log where the two requests spend their time ([more](#a-slow-resume-preview)). |
 | `GET /api/audit` | The audit log, newest first, 50 entries at a time, searched by words, kind, who, where from and time, and paged back to its first entry ([Searching evidence runs and the audit log](runs-and-audit-search.md#get-apiaudit)). |
 | `proofkin runs stats`, `GET /api/runs/stats` and the web UI's **Performance** view (under **Evidence runs**) | Where each plan run's time went (the plan's waits, slot and hourly-limit waits, member waits, the model, each check, CI), largest first, its premium requests by step, where its models spent their time (tool calls by kind and shell class, model turns with provider retries and rate-limit waits, the members' load, checks' build apart from run; [more](run-ledger.md#time-inside-a-model-attempt)), its bottleneck flags with the plan change each suggests, and the tasks per day and per member, from the runs' ledgers ([Stats](run-ledger.md#stats), [Bottleneck flags](run-ledger.md#bottleneck-flags), [what each flag suggests](plan-conventions.md#what-a-runs-bottleneck-flags-suggest)). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
@@ -1744,6 +1744,39 @@ shows what it proposed and what you can do about it.
 | No proposal for a machine whose processors stay busy | Processor use over the ceiling alone proposes nothing: a build machine keeps its processors busy. It counts only with harm besides in the same hour: memory or disk ran short, a check ran past twice its usual time, or a task or check waited for the ceiling. |
 | A proposal you saw is gone | It leaves the card once it no longer applies: its change is in effect at the agent; for a lower budget, the machine stayed under its floors and ceiling for an hour since; or a day passed without the boss proposing it again. |
 | **Dismiss** on a proposal | It takes the proposal off every card it is on. The boss doesn't propose that change for that machine again for a day, even after a restart, unless new evidence comes: memory or disk ran short 3 times since, or a check went past twice its usual time since. If **Dismiss** fails, the reason shows under the button and the proposal stays. |
+
+### A slow resume preview
+
+With `PROOFKIN_DEBUG_RESUME=1` on the boss, it logs a line for each part of the two
+`resume-preview` requests: its time, and what it read and checked (`files`, `bytes`, `hashes`,
+`hashed_bytes`, `signatures`, `receipts` and `ledger_entries`). The counts leave out folder
+listings and files that aren't there. When a repeat read is faster with the same counts, the
+difference is in what the machine does to open and read the files, not in Proofkin's work.
+
+The boss prepares the previews of the 20 newest runs that can be resumed, in the background,
+when it starts and each time the runs are listed (`GET /api/runs`), as a page does when it opens
+and when a run is saved. It verifies each run, and finds which run each pull request receipt is
+of. A preview reuses that while no file in the run's folder changed, so its `signatures` count
+is 0. Another count means the preview verified the run itself: the run is an older one, it
+changed, it doesn't check out, or the boss just started and hadn't got to it. What is kept is in
+memory only, for the 64 runs used last. Starting a resume never uses it: it verifies the run in
+full, and again just before it starts, when no other resume can.
+
+| Part | What it does |
+| --- | --- |
+| `wait to start` | Waits for a thread to do the work. |
+| `load and checks` | The sum of the parts down to `runs index`. |
+| `run record` | Reads the run's `run.json`. |
+| `signatures and hashes` | Checks by their hashes that the run's record, its patches and the work context its steps got are the ones already verified. If they aren't, or none were, it verifies each step: its signature, and the hashes of its output, its patch and its work context. |
+| `runs in progress` | Reads whether the run is still going. |
+| `plan and patches` | Parses the plan, and reads the patches again. |
+| `receipts` | Finds the run's open pull requests, if it has an unfinished pull request step: lists the profile's `pull-requests` folder, and reads the run's own receipts and those saved since the last look, whichever run they are of. |
+| `what resumes` | Works out what is reused and what runs again. |
+| `runs index` | Looks for a run that resumed this one. |
+| `ledger` | The sum of `ledger file`, which reads the run's `metrics.json`, and `ledger entries`, which parses it. |
+| `profile and skills` | Reads the profile's settings and skills. |
+| `summary` | Builds the answer. |
+| `preflight …` | Only for `/placements`: checks the plan in one place a step could run. |
 
 ## Moving a step to another peer
 

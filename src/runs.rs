@@ -1161,7 +1161,7 @@ impl RunRecord {
             return Ok(());
         };
         let kept = if work.text.is_empty() {
-            dir.and_then(|d| std::fs::read(context_path(d, &s.step.id)).ok())
+            dir.and_then(|d| crate::read_counts::read(&context_path(d, &s.step.id)).ok())
         } else {
             Some(work.text.as_bytes().to_vec())
         };
@@ -1628,7 +1628,7 @@ impl RunRecord {
             loads.push((id.to_owned(), std::thread::current().id()));
         }
         let path = runs_dir.join(id).join("run.json");
-        let text = std::fs::read_to_string(&path)
+        let text = crate::read_counts::read_to_string(&path)
             .with_context(|| format!("there is no run {id} ({})", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
@@ -1799,7 +1799,7 @@ fn verify_step(
         evidence.git.as_ref().and_then(|g| g.patch_sha256.as_ref()),
     ) {
         let path = dir.join(format!("{step}.patch"));
-        if let Ok(patch) = std::fs::read(&path) {
+        if let Ok(patch) = crate::read_counts::read(&path) {
             if &sha256_hex(&patch) != hash {
                 bail!("{} doesn't match the signed patch hash", path.display());
             }

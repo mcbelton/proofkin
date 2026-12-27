@@ -13,13 +13,33 @@ use crate::ui::images::tests::Boss;
 
 const HISTORY: usize = 927;
 
-type PreviewTimes = BTreeMap<String, Duration>;
+/// Each part of a preview read, with its time and what it read and checked. Kept by the
+/// profile's runs folder, so tests running alongside don't add to each other's.
+type PreviewTimes = BTreeMap<String, (Duration, Counts)>;
 static PREVIEWS: Mutex<BTreeMap<PathBuf, PreviewTimes>> = Mutex::new(BTreeMap::new());
 
-pub(super) fn record(profile: &Profile, part: &str, elapsed: Duration) {
+/// The parts of a resume preview: "ledger" and "load and checks" are the sums of theirs.
+const PARTS: [&str; 14] = [
+    "ledger",
+    "ledger entries",
+    "ledger file",
+    "load and checks",
+    "plan and patches",
+    "profile and skills",
+    "receipts",
+    "run record",
+    "runs in progress",
+    "runs index",
+    "signatures and hashes",
+    "summary",
+    "wait to start",
+    "what resumes",
+];
+
+pub(super) fn record(profile: &Profile, part: &str, elapsed: Duration, counts: Counts) {
     if let Some(times) = PREVIEWS.lock().unwrap().get_mut(&profile.runs_dir()) {
         assert!(
-            times.insert(part.to_owned(), elapsed).is_none(),
+            times.insert(part.to_owned(), (elapsed, counts)).is_none(),
             "repeated {part}"
         );
     }
@@ -210,19 +230,28 @@ fn save_runs(s: &Shared, peers: &TestPeers) {
     }
 }
 
-fn save_receipts(profile: &Profile) {
+fn write_receipt(profile: &Profile, run: &str, n: usize) {
     let dir = profile.pull_retries_dir();
     fs::create_dir_all(&dir).unwrap();
+    let receipt = json!({
+        "run": run, "step": "ship", "task": n,
+        "pull": { "number": n, "url": format!("https://github.com/example/app/pull/{n}") },
+        "work": {
+            "peer": "worker1", "branch": "proofkin/boss/1", "commit": format!("{:040x}", 1),
+            "repo": { "host": "github.com", "slug": "example/app" }
+        }
+    });
+    let path = dir.join(format!("{n}.json"));
+    fs::write(&path, receipt.to_string()).unwrap();
+    // Long enough ago to tell its next change by its modified time.
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let saved = std::time::SystemTime::now() - 2 * crate::runs::index::COARSE;
+    file.set_modified(saved).unwrap();
+}
+
+fn save_receipts(profile: &Profile) {
     for n in 1..=HISTORY {
-        let receipt = json!({
-            "run": format!("older-{n}"), "step": "ship", "task": n,
-            "pull": { "number": n, "url": format!("https://github.com/example/app/pull/{n}") },
-            "work": {
-                "peer": "worker1", "branch": "proofkin/boss/1", "commit": format!("{:040x}", 1),
-                "repo": { "host": "github.com", "slug": "example/app" }
-            }
-        });
-        fs::write(dir.join(format!("{n}.json")), receipt.to_string()).unwrap();
+        write_receipt(profile, &format!("older-{n}"), n);
     }
     assert!(
         retry::for_run(profile, "older-1")
@@ -253,8 +282,57 @@ async fn measured(boss: &Boss, path: &str) -> (Value, Duration, PreviewTimes) {
         .insert(dir.clone(), PreviewTimes::new());
     let (body, elapsed) = timed_get(boss, path).await;
     let times = PREVIEWS.lock().unwrap().remove(&dir).unwrap();
-    eprintln!("GET {path} {elapsed:?}: {times:#?}");
+    eprintln!("GET {path} {elapsed:?}");
+    for (part, (time, counts)) in &times {
+        eprintln!("  {part}: {time:?} {counts}");
+    }
     (body, elapsed, times)
+}
+
+/// Run `live`, as the one of #4298: three of its four steps done and signed, each with its
+/// patch, the last one's pull request stopped while it was open, and its ledger. It needs a
+/// tokio runtime, as the ledger's ticker does.
+fn save_live_run(s: &Shared, peers: &TestPeers) {
+    let dir = s.info.profile.runs_dir();
+    let text = "claim: export The report includes the new export columns\n\
+                work1 #devs:app verify=fmt,clippy claims=export Add the first columns\n\
+                work2 #devs:app verify=fmt,clippy claims=export Add the next columns\n\
+                work3 #devs:app verify=fmt,clippy claims=export Add the last columns\n\
+                ship after work1 pr #devs:app";
+    let plan = Plan::parse(text).unwrap();
+    let mut states = BTreeMap::new();
+    for (n, peer) in (1..=3).zip(&peers.peers) {
+        states.insert(format!("work{n}"), signed_step(&s.agent, peer, n));
+    }
+    let stopped = StepState::Cancelled {
+        peer: Some("worker1".into()),
+        by: "boss".into(),
+        why: None,
+    };
+    states.insert("ship".into(), stopped);
+    let boss_id = s.agent.id().to_string();
+    let started = crate::runs::unix_now() - 600;
+    let mut run = RunRecord::new("boss", &boss_id, text, &plan, &states, started);
+    run.id = "live".into();
+    for peer in &peers.peers {
+        run.peer_ids
+            .insert(peer.name.clone(), peer.id().to_string());
+    }
+
+    let ledger = crate::run_ledger::Ledger::open(&dir, &run.id, None);
+    ledger.begin(&plan, &Default::default());
+    for (n, step) in plan.steps.iter().enumerate() {
+        let member = format!("worker{}", n % 3 + 1);
+        let running = StepState::Running {
+            peer: member.clone(),
+            progress: None,
+        };
+        ledger.state(&step.id, &running);
+        ledger.placed(&step.id, &member, Some(n as u64 + 1));
+        ledger.state(&step.id, &states[&step.id]);
+    }
+    run.save(&dir).unwrap();
+    ledger.finish(&run);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -268,10 +346,11 @@ async fn a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without
     let (preview, elapsed, times) = measured(&boss, path).await;
     assert_eq!(preview["reused"], json!([]));
     assert_eq!(preview["runs"], json!(["work1", "work2", "work3", "work4"]));
-    assert_eq!(
-        times.keys().collect::<Vec<_>>(),
-        ["ledger", "load and checks"]
-    );
+    // No ledger, so no entries of one.
+    let mut parts = PARTS.to_vec();
+    parts.retain(|part| *part != "ledger entries");
+    assert_eq!(times.keys().collect::<Vec<_>>(), parts);
+    assert_eq!(times["receipts"].1, Counts::default());
     assert!(
         elapsed < Duration::from_millis(300),
         "preview took {elapsed:?}"
@@ -301,6 +380,388 @@ async fn a_cancelled_four_step_preview_among_930_runs_takes_under_300_ms_without
             let label = format!("preflight work{} {place}", i + 1);
             assert!(times.contains_key(&label), "no timing for {label}");
         }
+    }
+    boss.agent.shutdown().await;
+}
+
+const TRACED: &str = "PROOFKIN_TEST_GIT_TRACE";
+
+/// Issue #4298: what a saved run's resume preview does once it is prepared, read twice with only
+/// its own pull request's receipt in the profile, then twice more with the receipts of 927 other
+/// runs. A repeat read does what the first did, and neither verifies the run: preparing did. Only
+/// what preparing reads grows with the profile. (Its name, which `evidence/claims/` cites, is
+/// from when each preview read every receipt.) It asserts what each read does, not how long it
+/// takes: the files were just written, so even their first read is faster than one of files the
+/// machine hasn't opened lately. It runs in a process of its own, in which every git process
+/// leaves a trace file, whatever code starts it.
+#[test]
+fn a_repeat_preview_does_all_the_firsts_work_and_only_the_receipts_grow_with_the_profile() {
+    let Some(traces) = std::env::var_os(TRACED) else {
+        let traces = tempfile::tempdir().unwrap();
+        let test = "ui::runs::timing::a_repeat_preview_does_all_the_firsts_work_and_only_the_receipts_grow_with_the_profile";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(TRACED, traces.path())
+            .env("GIT_TRACE2_EVENT", traces.path())
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].map(|out| String::from_utf8_lossy(&out).into_owned());
+        eprintln!("{}", text.concat());
+        assert!(out.status.success(), "{}", text.concat());
+        assert!(text[0].contains("1 passed"), "{}", text[0]);
+        return;
+    };
+    let traces = PathBuf::from(traces);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(count_repeated_previews(&traces));
+}
+
+async fn count_repeated_previews(traces: &std::path::Path) {
+    let gits = || fs::read_dir(traces).unwrap().count();
+    let before = gits();
+    let git = std::process::Command::new("git").arg("--version").output();
+    assert!(git.unwrap().status.success());
+    assert!(gits() > before, "a git process leaves a trace");
+
+    let boss = live_boss().await;
+    let s = &boss.server.shared;
+    let profile = &s.info.profile;
+    let mut prepared = Vec::new();
+    let mut reads = Vec::new();
+    let mut started = Vec::new();
+    for receipts in [1, HISTORY + 1] {
+        if receipts > 1 {
+            for n in 1..=HISTORY {
+                write_receipt(profile, &format!("older-{n}"), n);
+            }
+        }
+        prepared.push(counted(|| prepare_previews(s)).1);
+        for read in ["first", "repeat"] {
+            eprintln!("{read} read, {receipts} receipts in the profile:");
+            let before = gits();
+            let (preview, _, parts) = measured(&boss, LIVE).await;
+            started.push(gits() - before);
+            assert_eq!(preview["reused"], json!(["work1", "work2", "work3"]));
+            assert_eq!(preview["failed"][0]["pull_request"], HISTORY + 1);
+            assert_eq!(parts.keys().collect::<Vec<_>>(), PARTS);
+            let counts = parts.into_iter().map(|(part, (_, counts))| (part, counts));
+            reads.push(counts.collect::<BTreeMap<_, _>>());
+        }
+    }
+    eprintln!("git processes started during each read: {started:?}");
+    // The agent may start one of its own meanwhile; the preview would in every read.
+    assert_eq!(started.iter().min(), Some(&0));
+
+    for read in &reads[1..] {
+        assert_eq!(&reads[0], read, "no read does more than another");
+    }
+    let own = |part: &str| reads[0][part];
+    assert_eq!(own("run record").files, 1);
+    let checks = own("signatures and hashes");
+    // Whether the record and each step's patch are the ones verified.
+    assert_eq!((checks.signatures, checks.hashes, checks.files), (0, 4, 3));
+    assert_eq!(own("plan and patches").files, 3, "each patch again");
+    assert_eq!(own("ledger file").files, 1);
+    // Each step, and its one placement.
+    assert_eq!(own("ledger entries").ledger_entries, 8);
+    assert_eq!(own("runs index"), Counts::default());
+    assert_eq!((own("receipts").files, own("receipts").receipts), (1, 1));
+
+    let work = |counts: &Counts| (counts.signatures, counts.receipts);
+    let prepared: Vec<_> = prepared.iter().map(work).collect();
+    assert_eq!(prepared, [(3, 1), (0, HISTORY as u64)]);
+    boss.agent.shutdown().await;
+}
+
+const LIVE: &str = "/api/runs/live/resume-preview";
+
+/// A boss with run `live` (see [`save_live_run`]) and its pull request's receipt. Its members
+/// need only their keys: a preview asks no peer.
+async fn live_boss() -> Boss {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    // What the boss prepares as it starts is over, so it doesn't prepare the run saved here.
+    let kept = Kept::of(&s.info.profile);
+    wait_until("the boss prepared its previews", || kept.settled());
+    let members = [1, 2, 3].map(|n| json!({ "name": format!("worker{n}"), "hello": {} }));
+    let peers: TestPeers = serde_json::from_value(json!({ "peers": members })).unwrap();
+    save_live_run(s, &peers);
+    write_receipt(&s.info.profile, "live", HISTORY + 1);
+    boss
+}
+
+fn counted<T>(work: impl FnOnce() -> T) -> (T, Counts) {
+    let before = Counts::now();
+    let result = work();
+    (result, Counts::now().since(before))
+}
+
+/// The preview at `path`, and how many signatures were checked while it was waited for.
+async fn verifying(boss: &Boss, path: &str) -> (Value, u64) {
+    let (preview, _, parts) = measured(boss, path).await;
+    let all = parts["load and checks"].1;
+    assert_eq!(all.signatures, parts["signatures and hashes"].1.signatures);
+    (preview, all.signatures)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeat_preview_of_an_unchanged_run_doesnt_verify_it_again() {
+    let boss = live_boss().await;
+    let (first, checked) = verifying(&boss, LIVE).await;
+    assert_eq!(checked, 3, "one that wasn't prepared waits for it");
+    assert_eq!(first["reused"], json!(["work1", "work2", "work3"]));
+    assert_eq!(verifying(&boss, LIVE).await, (first, 0));
+    let (_, checked) = verifying(&boss, &format!("{LIVE}/placements")).await;
+    assert_eq!(checked, 0);
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_preview_waits_for_no_more_verification_than_a_repeat_one() {
+    let boss = live_boss().await;
+    let profile = &boss.server.shared.info.profile;
+    for n in 1..=5 {
+        write_receipt(profile, &format!("older-{n}"), n);
+    }
+    // As a page does when it opens. The run is verified after the receipts are looked up.
+    let (status, _) = boss.get("/api/runs?limit=20").await;
+    assert_eq!(status, 200);
+    let kept = Kept::of(profile);
+    wait_until("the preview is prepared", || kept.proofs() == 1);
+
+    let mut reads = Vec::new();
+    for _ in ["first", "repeat"] {
+        let (preview, _, parts) = measured(&boss, LIVE).await;
+        assert_eq!(preview["failed"][0]["pull_request"], HISTORY + 1);
+        let counts = parts.into_iter().map(|(part, (_, counts))| (part, counts));
+        reads.push(counts.collect::<BTreeMap<_, _>>());
+    }
+    assert_eq!(reads[0], reads[1]);
+    assert_eq!(reads[0]["load and checks"].signatures, 0);
+    assert_eq!(reads[0]["receipts"].receipts, 1, "only the run's own");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_preview_after_a_restart_waits_for_no_verification() {
+    let mut boss = live_boss().await;
+    let info = &boss.server.shared.info;
+    let profile = info.profile.clone();
+    for n in 1..=5 {
+        write_receipt(&profile, &format!("older-{n}"), n);
+    }
+    let info = crate::ui::UiInfo {
+        profile: profile.clone(),
+        network: info.network,
+        serving: info.serving,
+        access: info.access,
+        workspace: info.workspace.clone(),
+        providers: info.providers.clone(),
+        accounts: info.accounts.clone(),
+        workers: None,
+    };
+    Kept::forget(&profile);
+    let (_events, events) = tokio::sync::mpsc::unbounded_channel();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let again = crate::ui::start(boss.agent.clone(), events, info, None, bind);
+    boss.server = again.await.unwrap();
+    // Nobody listed the runs since.
+    let kept = Kept::of(&profile);
+    wait_until("the preview is prepared", || kept.proofs() == 1);
+    let (preview, _, parts) = measured(&boss, LIVE).await;
+    assert_eq!(preview["reused"], json!(["work1", "work2", "work3"]));
+    assert_eq!(parts["load and checks"].1.signatures, 0);
+    assert_eq!(parts["receipts"].1.receipts, 1, "only the run's own");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_added_or_removed_file_has_a_previewed_run_verified_again() {
+    let boss = live_boss().await;
+    let dir = boss.server.shared.info.profile.runs_dir().join("live");
+    verifying(&boss, LIVE).await;
+
+    let (record, extra) = (dir.join("run.json"), dir.join("extra.txt"));
+    let text = fs::read_to_string(&record).unwrap();
+    let ledger = dir.join(crate::run_ledger::FILE);
+    let metrics = fs::read_to_string(&ledger).unwrap();
+    let changes: [(&str, &dyn Fn() -> std::io::Result<()>); 5] = [
+        ("changed record", &|| fs::write(&record, format!("{text} "))),
+        ("changed ledger", &|| {
+            fs::write(&ledger, format!("{metrics} "))
+        }),
+        ("added file", &|| fs::write(&extra, "new")),
+        ("removed file", &|| fs::remove_file(&extra)),
+        ("removed patch", &|| {
+            fs::remove_file(dir.join("work3.patch"))
+        }),
+    ];
+    for (what, change) in changes {
+        change().unwrap();
+        assert_eq!(verifying(&boss, LIVE).await.1, 3, "{what}");
+        assert_eq!(verifying(&boss, LIVE).await.1, 0, "{what}, seen before");
+    }
+
+    // Another patch of the same size and modified time.
+    let patch = dir.join("work1.patch");
+    let signed = fs::read(&patch).unwrap();
+    let modified = fs::metadata(&patch).unwrap().modified().unwrap();
+    let write = |bytes: &[u8]| {
+        fs::write(&patch, bytes).unwrap();
+        let file = fs::File::options().write(true).open(&patch).unwrap();
+        file.set_modified(modified).unwrap();
+    };
+    let mut tampered = signed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    write(&tampered);
+    let why = "step work1 of run live doesn't check out";
+    // The start first, while the proof kept is of the patch as it was signed.
+    let (status, refused) = boss.post("/api/runs/live/resume", json!({})).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains(why));
+    for read in ["first", "repeat"] {
+        let (preview, checked) = verifying(&boss, LIVE).await;
+        assert!(preview["refused"].as_str().unwrap().contains(why));
+        assert_eq!(checked, 3, "a failed check isn't kept: {read} read");
+    }
+    write(&signed);
+    let (preview, checked) = verifying(&boss, LIVE).await;
+    assert_eq!(preview["reused"], json!(["work1", "work2", "work3"]));
+    assert_eq!(checked, 3);
+
+    // The key a step's peer is known by is in the record.
+    let mut other: Value = serde_json::from_str(&text).unwrap();
+    other["peer_ids"]["worker1"] = other["peer_ids"]["worker2"].clone();
+    fs::write(&record, other.to_string()).unwrap();
+    for read in ["first", "repeat"] {
+        let (preview, checked) = verifying(&boss, LIVE).await;
+        assert!(preview["refused"].as_str().unwrap().contains(why));
+        // Those of the other steps: the first one's signer isn't its peer.
+        assert_eq!(checked, 2, "another key: {read} read");
+    }
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_verifies_the_run_again_under_the_start_lock() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_live_run(s, &peers);
+    let profile = &s.info.profile;
+    let squads = s.squads.lock().unwrap().clone();
+    let ask = crate::resume::Ask::default();
+    let ready = crate::resume::start_with(&s.agent, profile, squads, "live", &ask).unwrap();
+    // Changed after the start prepared the run, before it took the lock.
+    fs::write(profile.runs_dir().join("live/work1.patch"), "tampered").unwrap();
+    let (started, work) = counted(|| crate::ui::plan_runs::start_resumed(s, ready, None));
+    let why = started.err().expect("the run isn't started");
+    assert!(
+        why.contains("step work1 of run live doesn't check out"),
+        "{why}"
+    );
+    assert_eq!(work.signatures, 3);
+    let going = fs::read_dir(profile.runs_in_progress_dir());
+    assert_eq!(going.map_or(0, Iterator::count), 0, "no run was kept");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_verifies_a_run_whose_preview_kept_its_proof() {
+    let boss = live_boss().await;
+    let profile = &boss.server.shared.info.profile;
+    write_receipt(profile, "older-1", 1);
+    verifying(&boss, LIVE).await;
+    assert_eq!(verifying(&boss, LIVE).await.1, 0);
+    let (id, ask) = (boss.agent.id().to_string(), crate::resume::Ask::default());
+    let (started, work) = counted(|| crate::resume::prepare_profile(profile, "live", &id, &ask));
+    started.unwrap();
+    assert_eq!((work.signatures, work.receipts), (3, 2));
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previews_of_a_run_at_the_same_time_share_one_verification() {
+    let boss = live_boss().await;
+    let kept = Kept::of(&boss.server.shared.info.profile);
+    let ready = std::sync::Barrier::new(4);
+    let checked: u64 = std::thread::scope(|scope| {
+        let read = || {
+            ready.wait();
+            let (report, work) = counted(|| kept.reverified("live", &|_| {}));
+            let (run, checks) = report.unwrap();
+            assert_eq!(checks.len(), 3);
+            let verified =
+                |state: &StepState| matches!(state, StepState::Done { verified, .. } if *verified);
+            assert_eq!(run.steps.iter().filter(|s| verified(&s.state)).count(), 3);
+            work.signatures
+        };
+        let reads = [(); 4].map(|()| scope.spawn(read));
+        reads.into_iter().map(|read| read.join().unwrap()).sum()
+    });
+    assert_eq!(checked, 3);
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proofs_are_kept_of_only_the_runs_previewed_last() {
+    use crate::resume::kept::MAX_PROOFS;
+
+    let boss = live_boss().await;
+    let profile = &boss.server.shared.info.profile;
+    let dir = profile.runs_dir();
+    let mut run = RunRecord::load(&dir, "live").unwrap();
+    let kept = Kept::of(profile);
+    let signatures = |id: &str| {
+        counted(|| kept.reverified(id, &|_| {}).unwrap())
+            .1
+            .signatures
+    };
+    for n in 0..=MAX_PROOFS {
+        run.id = format!("run-{n}");
+        run.save(&dir).unwrap();
+        assert_eq!(signatures(&run.id), 3);
+    }
+    assert_eq!(kept.proofs(), MAX_PROOFS);
+    assert_eq!(signatures("run-1"), 0);
+    assert_eq!(signatures("run-0"), 3, "asked for longest ago");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_follows_receipts_saved_changed_and_removed_since_it_was_prepared() {
+    let boss = live_boss().await;
+    let s = &boss.server.shared;
+    let profile = &s.info.profile;
+    for n in 1..=3 {
+        write_receipt(profile, &format!("older-{n}"), n);
+    }
+    prepare_previews(s);
+    let pull = async || {
+        let (preview, _, parts) = measured(&boss, LIVE).await;
+        let pull = preview["failed"][0]["pull_request"].clone();
+        (pull, parts["receipts"].1.receipts)
+    };
+    let own = HISTORY + 1;
+    assert_eq!(pull().await, (json!(own), 1));
+    write_receipt(profile, "live", own + 1);
+    assert_eq!(pull().await, (json!(own + 1), 2), "the later one");
+    let receipt = |n: usize| profile.pull_retries_dir().join(format!("{n}.json"));
+    fs::remove_file(receipt(own)).unwrap();
+    fs::remove_file(receipt(own + 1)).unwrap();
+    assert_eq!(pull().await, (Value::Null, 0));
+    write_receipt(profile, "live", 2);
+    assert_eq!(pull().await, (json!(2), 1), "it was another run's");
+
+    // One that can't be read may be this run's, each time.
+    fs::write(receipt(3), "{").unwrap();
+    for _ in 0..2 {
+        let (_, preview) = boss.get(LIVE).await;
+        assert!(preview["refused"].as_str().unwrap().contains("3.json"));
     }
     boss.agent.shutdown().await;
 }
@@ -434,7 +895,8 @@ async fn an_abandoned_placements_read_checks_no_more_places_and_lets_the_next_on
     // Its work keeps the permit until it ends.
     drop(PLACEMENTS.acquire().await.unwrap());
     let times = PREVIEWS.lock().unwrap().remove(&dir).unwrap();
-    assert_eq!(times.keys().collect::<Vec<_>>(), ["load and checks"]);
+    let preflights = times.keys().filter(|part| part.starts_with("preflight"));
+    assert_eq!(preflights.count(), 0, "{times:?}");
 
     let (_, _, times) = measured(&boss, path).await;
     assert!(times.contains_key("preflight work #devs"), "{times:?}");

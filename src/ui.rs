@@ -2439,6 +2439,9 @@ async fn start_inner(
     capacity::watch(&shared);
     keep_clones_current(&shared);
     releases::start(&shared);
+    // So the first resume preview after a restart doesn't wait for it (#4298).
+    let previews = shared.clone();
+    tokio::task::spawn_blocking(move || runs::prepare_previews(&previews));
 
     let pump = shared.clone();
     tokio::spawn(async move {

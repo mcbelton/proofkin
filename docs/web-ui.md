@@ -1082,7 +1082,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   resumed or if it is another agent's. Opening the evidence run doesn't wait for
   a resume preview. Each time you open **Resume…**, the dialog shows **Loading the resume
   preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work. It then lists
-  the steps it reuses and those that run, each with why. You can edit the choices or start
+  the steps it reuses and those that run, each with why. The boss checks the 20 newest runs
+  that can be resumed ahead of that, when it starts and as the runs are listed, so the first
+  preview of one of them shows about as fast as a repeat one, in about 2 seconds for a run of
+  a few steps. The first preview of an older run, or one opened before the boss has got to it,
+  can take longer. The agent checks the saved run again whenever one of its files has changed,
+  and **Resume run** always checks the run first, so a run that fails that check doesn't
+  start, whatever the preview showed. You can edit the choices or start
   the run while **Checking other peers and folders…** is shown. **Runs on** choices appear
   in place as `GET /api/runs/{id}/resume-preview/placements` answers, without disturbing
   your edits or focus, and the line then says **Finished checking other peers and

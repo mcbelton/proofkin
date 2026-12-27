@@ -52,6 +52,8 @@
 - [src/evidence.rs](../src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
 - [src/worktree.rs](../src/worktree.rs): per-task git worktrees and branches, commits and patches, the unfinished work a stopped task keeps, and the work a pull request round hands on when its step moves
 - [src/runs.rs](../src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
+- [src/read_counts.rs](../src/read_counts.rs): what a resume preview reads and checks, counted for its debug lines (see [A slow resume preview](troubleshooting.md#a-slow-resume-preview))
+- [src/resume/kept.rs](../src/resume/kept.rs): what verifying the saved runs proved and which run each pull request receipt is of, kept in memory and made ahead of the first resume preview
 - [src/run_ledger.rs](../src/run_ledger.rs): a plan run's performance ledger (`runs/<id>/metrics.json`): where each step's time, tokens, premium requests and retries go, kept as the run goes (see [docs/run-ledger.md](run-ledger.md))
 - [src/run_stats.rs](../src/run_stats.rs): where the plan runs' time and premium requests went, read from their ledgers, per run, per day and per member: `proofkin runs stats` and `GET /api/runs/stats` (see [docs/run-ledger.md](run-ledger.md#stats))
 - [src/run_bottlenecks.rs](../src/run_bottlenecks.rs): each run's bottleneck flags, read from its ledger (and, for check medians, earlier ledgers), with their evidence, thresholds and the plan change each suggests, for the run stats and the plan retrospective (see [docs/run-ledger.md](run-ledger.md#bottleneck-flags))

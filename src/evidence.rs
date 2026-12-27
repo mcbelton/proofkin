@@ -47,6 +47,10 @@ pub(crate) const DOCS_ONLY_GUIDANCE: &str = "Exception for plan steps and pull r
      The runtime's checks and CI cover the rest.";
 
 pub fn sha256_hex(data: &[u8]) -> String {
+    crate::read_counts::count(|c| {
+        c.hashes += 1;
+        c.hashed_bytes += data.len() as u64;
+    });
     data_encoding::HEXLOWER.encode(&Sha256::digest(data))
 }
 
@@ -697,6 +701,7 @@ impl Evidence {
     }
 
     fn verify_signature(&self, signer: &EndpointId) -> Result<()> {
+        crate::read_counts::count(|c| c.signatures += 1);
         let bytes: [u8; 64] = data_encoding::HEXLOWER
             .decode(self.signature.as_bytes())
             .ok()
