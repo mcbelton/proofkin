@@ -10,7 +10,10 @@
 //!
 //! - `POST /api/chat/conversations/{id}/actions/{action}` edits a draft: `subject`, `text`,
 //!   and the recipients `to`, `cc` and `bcc` (a mail's) or `attendees` (an event's), each
-//!   given replacing what the draft has. Its digest changes with it.
+//!   given replacing what the draft has. Its digest changes with it. `kind` makes a reminder
+//!   (`reminder_create`) a meeting (`event_create`), or a meeting a reminder, first (#4261):
+//!   the card's `switches_to` names the kind it can switch to, and its `needs_attendee` says
+//!   that the meeting waits for an attendee.
 //! - `POST /api/chat/conversations/{id}/actions/{action}/make` with `{"digest": ...}`: the
 //!   card's button. It signs off exactly the change whose digest the card showed, and makes
 //!   it once through Work IQ's change tools, only when it can be made; it answers how it
@@ -290,13 +293,15 @@ fn signed_off(
 }
 
 /// `action` of `conversation` as the page shows it: whether it can be made now (by
-/// `available`), else what it lacks.
+/// `available`, and by the draft itself: see [`Action::waits_for`]), else what it lacks.
 fn view(conversation: &Conversation, action: &Action, available: &Availability) -> Value {
     let grounds = conversation
         .turn(action.task)
         .map(|(question, answer)| Grounds::new(&question.text, &answer.text, &answer.sources));
     let missing = if conversation.still_offers(action) {
-        available.missing(&action.change.tool, action.tool_offered)
+        available
+            .missing(&action.change.tool, action.tool_offered)
+            .or_else(|| action.waits_for())
     } else {
         Some(Missing::Gone)
     };
@@ -536,6 +541,7 @@ async fn propose_turn(s: &AppState, id: &str, task: u64, turn: &Turn, others: bo
             &turn.sources,
             &tools,
             &toolbox,
+            &chat_actions::owner_zone(),
         );
         let mut ask = LlmTask::new(provider, prompt);
         ask.model = model.clone();
@@ -856,7 +862,7 @@ pub(super) async fn choose_context(
     Ok(Json(shown_one(&s, Some(&conversation), &changed)))
 }
 
-/// `POST /api/chat/conversations/{id}/actions/{action}`: edits a draft's words, subject or
+/// `POST /api/chat/conversations/{id}/actions/{action}`: edits a draft's kind, words, subject or
 /// recipients (see [`Action::edit`]), or a card's of the owner's other tools: its words, plan
 /// or arguments (see [`super::chat_tools::edit`]). Any earlier sign-off doesn't cover it any
 /// more.
@@ -866,7 +872,10 @@ pub(super) async fn edit(
     body: Result<Json<Edit>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(edit) = body.map_err(|_| {
-        bad_request("Give what to change: subject, text, to, cc, bcc, attendees or arguments.")
+        bad_request(
+            "Give what to change: kind (reminder_create or event_create), subject, text, to, cc, \
+             bcc, attendees or arguments.",
+        )
     })?;
     if super::chat_tools::holds(&s, &id, &action) {
         return super::chat_tools::edit(&s, &id, &action, &edit).await;
@@ -941,9 +950,9 @@ pub(super) async fn make(
 /// Makes action `action` of conversation `id`, signed off as `digest`, once, as an interactive
 /// task's change is made (docs/work-iq.md, section 7): only a draft whose change still has that
 /// digest, and only when it can be made (Work IQ signed in, Microsoft 365 changes on for the
-/// profile whose account it uses, the tool offered). It is kept as being made before it is
-/// sent, so that a second click, a reload or a restart can't send it again; then how it ended,
-/// with its audit line.
+/// profile whose account it uses, the tool offered, and a meeting with others naming at least
+/// one attendee). It is kept as being made before it is sent, so that a second click, a reload
+/// or a restart can't send it again; then how it ended, with its audit line.
 async fn make_once(
     s: AppState,
     id: String,
@@ -953,7 +962,10 @@ async fn make_once(
     let (_, shown) = signed_off(&s, &id, &action, &digest)?;
     let tool = shown.change.tool.clone();
     let profile = s.profile_now();
-    if let Some(missing) = Availability::of(&profile).missing(&tool, true) {
+    let missing = Availability::of(&profile)
+        .missing(&tool, true)
+        .or_else(|| shown.waits_for());
+    if let Some(missing) = missing {
         return Err(unavailable(&missing));
     }
     let (holder, _) = profile
@@ -1016,7 +1028,7 @@ async fn make_once(
     // Kept as being made before it is sent: it is sent once, as signed off, and never again.
     let (_, making) = change_action(&s, &id, &action, |found| {
         draft(found)?;
-        if found.sign_off_of(Some(&digest)).is_err() {
+        if found.sign_off_of(Some(&digest)).is_err() || found.kind != shown.kind {
             return Err(Refusal::Conflict(CHANGED.into()));
         }
         found.state = Status::Making;
