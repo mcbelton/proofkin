@@ -100,8 +100,8 @@ function scheduleRefresh() {
     // The read left undrawn for its follow-up, { res, changed }, in case that fails.
     fallback: null,
     // For each request in flight and the fallback, oldest first: what changed on screen or an
-    // action set since it started, and "row name" for each schedule in the reply to a request
-    // started after it.
+    // action set since it started, "row name" for each schedule in the reply to a request
+    // started after it, and "zone" once such a reply is drawn.
     waiting: new Set(),
   };
 }
@@ -174,11 +174,13 @@ function mergeSchedules(shown, reply, changed) {
   ];
 }
 
-/** The zone on screen, with the offsets of both lists' times. A time without its own entry is
- * at its list's current offset, which can differ between the two around a clock change. */
-function mergeScheduleZones(shown, reply) {
+/** The reply's zone, or the one on screen if that changed since the request started or a newer
+ * reply was drawn, with the offsets of both lists' times. A time without its own entry is at its
+ * list's current offset, which can differ between the two around a clock change. */
+function mergeScheduleZones(shown, reply, changed) {
   const zone = state.scheduleZone;
-  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return zone;
+  const current = changed.has("zone") ? zone : reply.time_zone ?? zone;
+  if (!zone || !reply.time_zone || zone.name !== reply.time_zone.name) return current;
   const offsets = {};
   for (const [from, list] of [[reply.time_zone, reply.schedules], [zone, shown]]) {
     for (const s of list) {
@@ -188,7 +190,7 @@ function mergeScheduleZones(shown, reply) {
       }
     }
   }
-  return { ...zone, offsets };
+  return { ...current, offsets };
 }
 
 /** Draws a reply whole if nothing changed on screen since its request started, or no list has
@@ -196,11 +198,17 @@ function mergeScheduleZones(shown, reply) {
 function drawSchedules(res, changed) {
   let { schedules, time_zone: zone = state.scheduleZone } = res;
   if (changed.size && state.schedules) {
-    zone = mergeScheduleZones(state.schedules, res);
+    zone = mergeScheduleZones(state.schedules, res, changed);
     schedules = mergeSchedules(state.schedules, schedules, changed);
   }
   const changes = scheduleChanges(schedules, zone);
-  for (const request of scheduleRefresh().waiting) for (const change of changes) request.add(change);
+  const { waiting } = scheduleRefresh();
+  for (const request of waiting) for (const change of changes) request.add(change);
+  // Even an unchanged zone is newer than the replies to requests that started before this one.
+  for (const request of waiting) {
+    if (request === changed) break;
+    request.add("zone");
+  }
   renderSchedules(schedules, zone);
 }
 
@@ -231,8 +239,8 @@ function dropScheduleFallback(draw = false) {
   const { fallback } = refresh;
   if (!fallback) return;
   refresh.fallback = null;
-  refresh.waiting.delete(fallback.changed);
   if (draw) drawSchedules(fallback.res, fallback.changed);
+  refresh.waiting.delete(fallback.changed);
 }
 
 /** Reads and changes both return the whole list. Overlapping requests need a final read:

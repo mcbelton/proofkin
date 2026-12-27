@@ -637,6 +637,31 @@ test("a merged next run keeps its offset across a clock change", async () => {
   }
 });
 
+test("an unchanged save overlapping a skipped read still shows the clock change both report", async () => {
+  const last = Date.parse("2024-12-31T08:00Z") / 1000;
+  const at = (offset_seconds, offsets) => ({ ...list({ last_status: "passed", last_run_id: "run-42",
+    last_run_unix: last }), time_zone: { name: "Europe/Paris", offset_seconds, offsets } });
+  answer(get, at(3600));
+  events();
+  await settle();
+  const save = hold(`PUT ${path}/daily`);
+  const reply = hold();
+  await startSave();
+  events();
+  await settle();
+  events();
+  await reply(at(7200, { [last]: 3600 }));
+  await save(at(7200, { [last]: 3600 }));
+  await reply({ status: 503, body: { error: "Follow-up failed" } });
+  assert.equal(state().scheduleZone.offset_seconds, 7200);
+  assert.match(card().querySelector("time").getAttribute("title"), /\b0?9:00\b/, "the earlier run keeps its own offset");
+  button("Edit").click();
+  await settle();
+  assert.match($("#when-zone").textContent, /UTC\+02:00/);
+  $("#schedule-cancel").click();
+  await reply(active);
+});
+
 test("a refused edit releases both buttons and still reconciles an earlier Pause", async () => {
   const pause = hold(`PATCH ${path}/daily`);
   const save = hold(`PUT ${path}/daily`);
