@@ -593,7 +593,8 @@ const planSuggest = (() => {
     // A search can outlive the last matching peer, even when there is no list yet.
     if (!opening || !directoryOn || !typing) return;
     const query = typing.what === "attendee" ? typing.typed : typing.typed.startsWith("@") ? typing.typed.slice(1) : "";
-    if (!query) return;
+    // Each search is a Work IQ call: none for a single letter (as in people.rs).
+    if ([...query.trim()].length < 2) return;
     const text = input.value;
     const directory = {
       current: () => c.directory === directory && document.activeElement === input && input.value === text

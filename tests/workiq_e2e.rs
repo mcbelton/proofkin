@@ -53,6 +53,8 @@ struct Fake {
     grants: Mutex<Vec<String>>,
     /// The name and arguments of each tool call.
     calls: Mutex<Vec<(String, Value)>>,
+    /// How many MCP sessions were opened.
+    sessions: Mutex<usize>,
     /// The MCP result for `discover`, set by the catalog test.
     discover_result: Mutex<Value>,
 }
@@ -325,11 +327,14 @@ async fn mcp(
     let message: Value = serde_json::from_str(&body).unwrap();
     let result = match message["method"].as_str().unwrap() {
         "notifications/initialized" => return (StatusCode::ACCEPTED, json, String::new()),
-        "initialize" => json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "fake-workiq", "version": "0" },
-        }),
+        "initialize" => {
+            *fake.sessions.lock().unwrap() += 1;
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fake-workiq", "version": "0" },
+            })
+        }
         "tools/list" => {
             let tools = [
                 "retrieve",
@@ -671,6 +676,8 @@ async fn only_the_local_owner_can_search_people_and_no_search_text_or_results_ar
     };
     let search = "Ana";
     let grants = fake.grants();
+    // Signing in opened one too.
+    let sessions = *fake.sessions.lock().unwrap();
     let topics = profile.knowledge().names();
     assert_eq!(get(request(""), 200, false).await["people_search"], true);
     let off = json!({ "available": false, "people": [] });
@@ -701,6 +708,8 @@ async fn only_the_local_owner_can_search_people_and_no_search_text_or_results_ar
         assert_eq!(get(request(search), 200, true).await, off, "{case}");
     }
     signed_in.save().unwrap();
+    let short = get(request("A"), 200, true).await;
+    assert_eq!(short, json!({ "available": true, "people": [] }));
     assert!(fake.calls().is_empty());
     assert_eq!(fake.grants(), grants, "no token requests either");
     for _ in 0..2 {
@@ -733,7 +742,28 @@ async fn only_the_local_owner_can_search_people_and_no_search_text_or_results_ar
     for entry in entries {
         assert_eq!(entry.query_chars, 0);
         assert_eq!(entry.query_sha256, proofkin::evidence::sha256_hex(b""));
+        assert_eq!(entry.purpose, "people-search");
     }
+    // The searches shared one token and one session, and left the profile's budget alone.
+    let opened = || {
+        let now = *fake.sessions.lock().unwrap();
+        (fake.grants().len() - grants.len(), now - sessions)
+    };
+    assert_eq!(opened(), (1, 1));
+    assert_eq!(get(request(""), 200, false).await["usage"]["today"], 0);
+    // Turning Microsoft 365 changes off drops the connection; another account gets its own.
+    let mut changed = signed_in.clone();
+    changed.config.workiq_changes = None;
+    changed.save().unwrap();
+    assert_eq!(get(request(""), 200, false).await["people_search"], false);
+    signed_in.save().unwrap();
+    get(request(search), 200, true).await;
+    assert_eq!(opened(), (2, 2));
+    changed = signed_in.clone();
+    changed.config.workiq.as_mut().unwrap().added += 1;
+    changed.save().unwrap();
+    get(request(search), 200, true).await;
+    assert_eq!(opened(), (3, 3));
     let feed = get(
         http.get(format!("{url}/api/feed")).bearer_auth(token),
         200,

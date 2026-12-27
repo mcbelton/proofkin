@@ -766,6 +766,8 @@ async function attendeeCases() {
  assert.match(button("b4", "attendees-hint").textContent, /Work IQ/);
  const first = input.value;
  await type(input, `${first}, R`);
+ await runTimers();
+ assert.equal(requests.length, before, "one letter is too short to search for");
  await type(input, `${first}, Raj`);
  assert.equal(requests.length, before, "typing waits for the debounce");
  await runTimers();
@@ -784,6 +786,13 @@ async function attendeeCases() {
  await type(input, `${first}, ${last}`);
  await runTimers();
  assert.equal(requests.length, before + 1, "no lookup for an address typed by hand");
+ for (const after of ["", `, ${last}`, ` ${last}`]) {
+   await type(input, `${first}, Raj Kumar Patel${after}`, `${first}, Ra`.length);
+   await runTimers();
+   await fire(input, "keydown", { key: "ArrowDown" });
+   await fire(input, "keydown", { key: "Enter" });
+   assert.equal(input.value, `${first}, raj@contoso.example${after}`, "a pick replaces the whole name, not the next address");
+ }
  const prefix = `${first}, Raj`;
  await type(input, `${prefix}, ${last}`, prefix.length);
  await runTimers();

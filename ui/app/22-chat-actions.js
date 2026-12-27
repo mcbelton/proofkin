@@ -645,12 +645,13 @@ function chatActionControl(kind, name, attrs) {
 }
 
 /** Only the name at the caret goes to Work IQ. As in chatActionChanges, even a space
- * can separate an address from the next attendee. Never replace a hand-typed address. */
+ * can separate an address from the next attendee. A pick replaces the whole name, also the
+ * words after the caret, but never a hand-typed address. */
 function chatActionAttendeeAt(text, pos) {
   const part = text.slice(0, pos).split(/[,;]/).pop().trimStart();
   const name = part.replace(/^(?:[^\s@]+@[^\s@]+\s+)+/, "");
   const typed = name.replace(/^@/, "").trim();
-  const rest = /^[^\s,;]*/.exec(text.slice(pos))[0];
+  const rest = /^[^\s,;]*(?:\s+[^\s,;@]+(?![^\s,;]))*/.exec(text.slice(pos))[0];
   if (!typed || typed.includes("@") || rest.includes("@")) return null;
   return { what: "attendee", typed, from: pos - name.length, to: pos + rest.length };
 }

@@ -938,7 +938,8 @@ struct Shared {
     /// Held by a running Microsoft 365 ask until it ends, so asks don't race a conversation.
     workiq_chat: Arc<tokio::sync::Mutex<()>>,
     /// At most one directory search across all of the owner's tabs. Never queue prefixes.
-    people_search: tokio::sync::Mutex<()>,
+    /// Keeps the searches' connection while the owner can search.
+    people_search: tokio::sync::Mutex<Option<crate::workiq::people::Directory>>,
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
     /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-PEOPLE-COST-4260",
+      "area": "chat conversations",
+      "claim": "Searches for people from Chat share one Work IQ connection (one token and one session) per account. It is dropped when the owner can no longer search or the account changes. They start from two characters and have their own budget of 100 calls a day: they never use up the profile's daily Work IQ calls, and still run once those are used up (#4260).",
+      "tests": [
+        "workiq_e2e::only_the_local_owner_can_search_people_and_no_search_text_or_results_are_kept",
+        "lib::workiq::audit::people_searches_have_their_own_daily_budget_apart_from_the_profiles"
+      ]
+    }
+  ]
+}

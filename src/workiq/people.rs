@@ -9,10 +9,13 @@ use serde_json::{Value, json};
 
 use super::account::encode;
 use super::audit::{Audit, CallContext, Purpose};
+use super::client::Client;
 use super::document::number;
-use crate::profile::Profile;
+use crate::profile::{Profile, WorkIqAccount};
 
 const LIMIT: usize = 8;
+/// The fewest characters searched for, as in the page (plan-suggest.js).
+const MIN_CHARS: usize = 2;
 const WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Serialize)]
@@ -20,6 +23,29 @@ pub(crate) struct Person {
     name: String,
     title: String,
     address: String,
+}
+
+/// The connection an account's searches share, so each doesn't get a new token, open a new
+/// session or start the Work IQ CLI again.
+pub(crate) struct Directory {
+    account: WorkIqAccount,
+    client: Client,
+}
+
+impl Directory {
+    /// The client kept for the account `profile` uses now; one of another account is dropped.
+    fn client<'a>(kept: &'a mut Option<Self>, profile: &Profile) -> Result<&'a Client> {
+        let (_, account) = profile.workiq_account()?;
+        kept.take_if(|directory| directory.account != account);
+        let directory = match kept {
+            Some(directory) => directory,
+            empty => empty.insert(Directory {
+                client: super::connect(profile)?,
+                account,
+            }),
+        };
+        Ok(&directory.client)
+    }
 }
 
 fn directory_path(query: &str) -> String {
@@ -56,20 +82,28 @@ fn person(row: &Value) -> Option<Person> {
     })
 }
 
-pub(crate) async fn search(profile: &Profile, query: &str) -> Result<Vec<Person>> {
+/// The people whose name or mail starts with `query`, through the connection in `kept`; `None`
+/// once the day's searches are used up.
+pub(crate) async fn search(
+    kept: &mut Option<Directory>,
+    profile: &Profile,
+    query: &str,
+) -> Result<Option<Vec<Person>>> {
     let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
+    if query.chars().count() < MIN_CHARS {
+        return Ok(Some(Vec::new()));
     }
     ensure!(query.chars().count() <= 128 && !query.chars().any(char::is_control));
 
-    // Hold the usual daily budget slot, but don't fingerprint a short, guessable prefix
-    // (or the Graph path containing it) in the audit.
+    // Hold a slot of the searches' daily budget, but don't fingerprint a short, guessable
+    // prefix (or the Graph path containing it) in the audit. Only a used-up budget refuses.
     let audit = Audit::for_profile(profile);
-    let call = CallContext::local(Purpose::ChatAction);
-    let pending = audit.begin(&call, "fetch", &json!({ "query": "" }))?;
+    let call = CallContext::local(Purpose::PeopleSearch);
+    let Ok(pending) = audit.begin(&call, "fetch", &json!({ "query": "" })) else {
+        return Ok(None);
+    };
     let result = tokio::time::timeout(WAIT, async {
-        let client = super::connect(profile)?;
+        let client = Directory::client(kept, profile)?;
         let result = client.fetch(&[&directory_path(query)]).await?;
         ensure!(!result.is_error && !super::gateway::withheld_anywhere(&result));
         let response = result
@@ -83,7 +117,7 @@ pub(crate) async fn search(profile: &Profile, query: &str) -> Result<Vec<Person>
             .unwrap_or(data)
             .as_array()
             .context("Missing directory entries")?;
-        Ok(rows.iter().filter_map(person).take(LIMIT).collect())
+        Ok(Some(rows.iter().filter_map(person).take(LIMIT).collect()))
     })
     .await?;
     pending.finish_private(result.is_ok());

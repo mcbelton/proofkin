@@ -186,9 +186,10 @@ function wireChatPeople() {
     pick({ label, address }) {
       // Keep only the pick for this draft (including undo), not the search or title.
       // Match the address even after edits to the name or brackets, never part of
-      // another address like joana@example.org for ana@example.org.
+      // another address like joana@example.org or o'ana@example.org for ana@example.org.
+      // An apostrophe that only quotes the address or follows it ('s) isn't part of it.
       const mail = address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const token = new RegExp(` ?<${mail}>|(?<![\\p{L}\\p{N}_.+%-])${mail}(?![\\p{L}\\p{N}_-]|\\.\\w)`, "giu");
+      const token = new RegExp(` ?<${mail}>|(?<![\\p{L}\\p{N}_.+%-]'?)${mail}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])`, "giu");
       picks.set(address.toLowerCase(), { name: label, address, token });
     },
   } });

@@ -48,10 +48,13 @@ fn given(text: Option<String>) -> Option<String> {
 /// today's calls against the budgets.
 pub(super) async fn state(State(s): State<AppState>, req: Request) -> Json<Value> {
     let current = s.info.profile.reload();
-    let people_search = is_local_request(&s, &req)
-        && current
-            .as_ref()
-            .is_ok_and(|profile| allows_people(&s, profile));
+    let allowed = current
+        .as_ref()
+        .is_ok_and(|profile| allows_people(&s, profile));
+    if !allowed {
+        forget_people(&s);
+    }
+    let people_search = allowed && is_local_request(&s, &req);
     let profile = current.unwrap_or_else(|_| s.info.profile.clone());
     let (holder, account, not_used) = match profile.workiq_profile() {
         Ok(holder) => {
@@ -125,6 +128,13 @@ fn allows_people(s: &Shared, profile: &Profile) -> bool {
         && matches!(management_of(profile), Ok(Management::Managed))
 }
 
+/// Drops the searches' connection. A search still running drops it itself when it ends.
+fn forget_people(s: &Shared) {
+    if let Ok(mut kept) = s.people_search.try_lock() {
+        *kept = None;
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PeopleQuery {
@@ -138,31 +148,35 @@ pub(super) async fn people(State(s): State<AppState>, req: Request) -> impl Into
 async fn find_people(s: &Shared, req: Request) -> Result<Json<Value>, ApiError> {
     let local = is_local_request(s, &req);
     let query = Json::<PeopleQuery>::from_request(req, &()).await;
-    let Some(profile) = s
-        .info
-        .profile
-        .reload()
-        .ok()
-        .filter(|profile| local && allows_people(s, profile))
-    else {
-        return Ok(Json(json!({ "available": false, "people": [] })));
+    let off = || Json(json!({ "available": false, "people": [] }));
+    let current = s.info.profile.reload().ok();
+    let allowed = current.filter(|profile| allows_people(s, profile));
+    if allowed.is_none() {
+        forget_people(s);
+    }
+    let Some(profile) = allowed.filter(|_| local) else {
+        return Ok(off());
     };
     let Json(query) = query.map_err(|_| bad_request("Enter a name to search for."))?;
-    let _guard = s
+    let mut kept = s
         .people_search
         .try_lock()
         .map_err(|_| bad_request("A directory search is already running."))?;
     // Work IQ errors can echo the search or its results.
-    let people = crate::workiq::people::search(&profile, &query.q)
+    let people = crate::workiq::people::search(&mut kept, &profile, &query.q)
         .await
-        .map_err(|_| bad_request("Work IQ couldn't search the directory."))?;
+        .map_err(|_| bad_request("Work IQ couldn't search the directory."));
     // A sign-out or account change can race a slow directory reply.
     if !profile.reload().is_ok_and(|current| {
         current.config.workiq == profile.config.workiq && allows_people(s, &current)
     }) {
-        return Ok(Json(json!({ "available": false, "people": [] })));
+        *kept = None;
+        return Ok(off());
     }
-    Ok(Json(json!({ "available": true, "people": people })))
+    // With the day's searches used up, the page stops asking until it loads Work IQ again.
+    Ok(people?.map_or_else(off, |people| {
+        Json(json!({ "available": true, "people": people }))
+    }))
 }
 
 /// Checks the Work IQ connection as `proofkin workiq doctor` does. A check that fails is part
@@ -215,6 +229,7 @@ pub(super) async fn sign_out(State(s): State<AppState>) -> Result<Json<Value>, A
         )));
     }
     logout(&mut profile).map_err(internal)?;
+    forget_people(&s);
     s.system("info", "Work IQ signed out");
     Ok(Json(json!({ "signed_in": false })))
 }

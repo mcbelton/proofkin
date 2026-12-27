@@ -53,7 +53,7 @@ function searchWorkiqPeople(query, current, show) {
   job.timer = setTimeout(() => {
     job.timer = null;
     return job.run();
-  }, 250);
+  }, 400);
   return job.cancel;
 }
 

@@ -459,6 +459,8 @@ async function peopleCases() {
   assert.equal(searches.length, 0);
 
   await type("@A");
+  await runTimers();
+  assert.equal(searches.length, 0, "one letter is too short to search for");
   await type("@An");
   await type("@Ana");
   assert.deepEqual(options(), peers);
@@ -588,6 +590,18 @@ async function peopleCases() {
   assert.ok($("#chat-address-hold").hidden);
   await submit();
   assert.equal(posts.pop()[1].target, ids.alice);
+
+  // A different address that contains the picked one is neither held nor cut; the picked
+  // one still is when quoted or possessive.
+  await pick();
+  await choose(peer);
+  const others = "Ask o'ana@contoso.com and ana@contoso.com.équipe";
+  await type(others);
+  assert.ok($("#chat-address-hold").hidden);
+  await type(`${others}, not 'ana@contoso.com' or ana@contoso.com's team`);
+  assert.equal($("#chat-address-hold").hidden, false);
+  await fire($("#chat-address-hold button"), "click");
+  assert.equal(posts.pop()[1].prompt, `${others}, not '' or 's team`);
 
   // The default shared-notes lookup must not pass the picks to peers either. Once
   // removed, only the remaining text goes through the lookup and send.

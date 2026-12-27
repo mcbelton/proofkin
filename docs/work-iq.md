@@ -168,12 +168,18 @@ suggests people in the owner's organization
   digital worker. Work IQ must be signed in, Microsoft 365 changes on for this profile and
   the machine [company-managed](work-repositories.md#microsoft-365-content).
   Otherwise `@` suggests peers and agents only.
-- **Only while typing.** After a short pause in a name after `@`, or in a meeting card's
-  **Attendees** field, Work IQ `fetch` looks up directory members by name or mail prefix.
-  There's at most one search at a time. The page shows each member's name, job title if
-  available and address. It doesn't cache searches or results. The call counts against the
-  daily budget, but the audit keeps neither the prefix nor its fingerprint or results.
+- **Only while typing.** After a short pause in a name of at least two characters after `@`,
+  or in a meeting card's **Attendees** field, Work IQ `fetch` looks up directory members by
+  name or mail prefix. There's at most one search at a time. The page shows each member's
+  name, job title if available and address. It doesn't cache searches or results. The audit
+  (purpose `people-search`) keeps neither the prefix nor its fingerprint or results.
   Only what you choose goes into your question or edited meeting draft.
+- **On a budget of its own.** Searches have 100 calls a day, apart from the profile's daily
+  budget, so suggestions never use up the calls that Next steps and plans need. Once they are
+  used up, `@` suggests peers and agents only; reload the page the next day to search again.
+- **One connection.** Searches share one Work IQ connection, with its access token in memory
+  or its Work IQ CLI process. The agent drops it once it sees that you signed out, switched
+  accounts or can't search any more.
 - **Not for a question to a peer.** Selecting or `@`-mentioning a peer stops suggestions
   from the directory and holds a question with picked addresses until you remove them or ask
   your own agent. A question with picked addresses skips shared-notes lookup too.
@@ -181,7 +187,8 @@ suggests people in the owner's organization
 `GET /api/workiq` reports `people_search`. The page sends `POST /api/workiq/people`
 with `{"q":"Ana"}` in the body, not the URL. The agent checks access again and returns
 `available` and `people` (up to eight `name`, `title`, `address` entries), or
-`{"available":false,"people":[]}` when disabled. Responses say `Cache-Control: no-store`.
+`{"available":false,"people":[]}` when disabled or the day's searches are used up. Responses
+say `Cache-Control: no-store`.
 
 [Actions from chat](#actions-from-chat) says how the steps are proposed and checked, what a
 card shows, how its button signs off exactly that change, how it ends, what is audited and
@@ -1039,8 +1046,9 @@ query's SHA-256 and length (not its text; for a change, its path's), outcome cla
 withheld counts, labels, request and correlation ids, and duration. The purposes are a run's
 step (`step`), `knowledge-import`, `spec-import`, `attachment`, a gateway task (`gateway`),
 `doctor`, a chat question (`chat-ask`), a chat answer's card, the read of its item or its change
-(`chat-action`, see [Actions from chat](#actions-from-chat)), a command (`command`), a
-sign-off's notice (`notice`), and the stand-in's (`stand-in`) and the inbox's (`inbox`) calls.
+(`chat-action`, see [Actions from chat](#actions-from-chat)), a search for people
+(`people-search`), a command (`command`), a sign-off's notice (`notice`), and the stand-in's
+(`stand-in`) and the inbox's (`inbox`) calls.
 The outcome is `ok`, a classified error, `refused` (over a budget), `cancelled`, `over-budget`
 or `uncertain-change`. If a tool's answer has a status
 of 400 or more, the audit records its error class (for example `denied-by-policy` for 403 or
@@ -1051,7 +1059,8 @@ Budgets in `profile.json` (`workiq_budget.calls_per_day`, default 200;
 sent, and the call is audited as refused. `proofkin workiq usage` and `proofkin workiq
 budget` show and change them. The web UI shows today's use. The stand-in's and the inbox's calls
 count on the stand-in's own daily budget (600 calls a day by default), not the profile's
-([Stand-in](stand-in.md)).
+([Stand-in](stand-in.md)). [Searches for people](#people-in-the-directory-from-chat) have their
+own too: 100 calls a day.
 
 ### 10. Diagnostics and the web UI
 
