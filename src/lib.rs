@@ -17,6 +17,7 @@ pub mod awake;
 pub mod azure_repos;
 pub mod backlog;
 pub mod boundary;
+pub mod branch_needs;
 pub mod capacity;
 mod cargo_deps;
 pub mod changed_tests;

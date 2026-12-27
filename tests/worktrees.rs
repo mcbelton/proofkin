@@ -228,8 +228,17 @@ fn proofkin_worktrees_shows_task_branches_and_session_logs_and_clean_runs_the_ho
     let listed = [
         format!("  app/boss/1  idle    {:>10}  used 3 days ago\n", "0.0 GiB"),
         "1 worktree, 0.0 GiB with their build caches\n".to_owned(),
-        branch(&worker.merged, ""),
-        branch(&worker.unfinished, ", holds unfinished work"),
+        branch(
+            &worker.merged,
+            &format!(
+                "; the next cleanup removes it: its commit is on {}",
+                worker.base
+            ),
+        ),
+        branch(
+            &worker.unfinished,
+            "; stays: it holds unfinished work from 3 hours ago, kept 14 days",
+        ),
         "2 task branches\n".to_owned(),
         session("old-session", "2 KiB", "last written 8 days ago"),
         session("new-session", "1 KiB", "last written just now"),

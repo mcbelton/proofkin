@@ -187,7 +187,7 @@ use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
-pub(crate) use run::pulls_merged_by;
+pub(crate) use run::{all_pulls_merged, pulls_merged_by};
 use settings::OpenRuns;
 pub(crate) use settings::github_host;
 pub use settings::{ProjectRef, Slot, TrackerConfig, closing_lines, parse_project, valid_ref};
@@ -807,6 +807,11 @@ pub struct TrackedRun {
     /// own step and run issues. None only for runs saved before #2975.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed: Option<Vec<IssueRef>>,
+    /// When each of `completed` that was confirmed only after the run ended was, by the issue's
+    /// URL, in seconds since the Unix epoch: a retried close, or an incident Fix main first
+    /// resolved. The others were as the run ended.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub completed_late: BTreeMap<String, u64>,
     /// Each close skipped or refused, naming the issue and why, even if a retry worked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_problems: Vec<String>,

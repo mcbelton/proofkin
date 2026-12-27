@@ -11,7 +11,8 @@ use iroh::EndpointId;
 use tokio::time::Instant;
 
 use super::{Agent, Event, Inner, Message};
-use crate::housekeeping::{Housekeeping, InUse, Report, SessionIds};
+use crate::branch_needs::BranchNeed;
+use crate::housekeeping::{Hearing, Housekeeping, InUse, Report, SessionIds};
 use crate::profile::Profile;
 
 /// How often the agent cleans up when none of its tasks ends meanwhile.
@@ -52,6 +53,25 @@ impl Agent {
     }
 }
 
+impl Hearing for Inner {
+    fn waiting(&self, boss: &str, task_id: u64) -> Option<BranchNeed> {
+        self.heard.word(boss, task_id)
+    }
+
+    fn superseded(&self, boss: &str, task_id: u64) -> bool {
+        let Ok(id) = boss.parse::<EndpointId>() else {
+            return false;
+        };
+        // Held while the boss's words are looked at, so its connection is the current one.
+        let peers = self.peers.lock().unwrap();
+        let connected = peers.get(&id).map(|peer| (id, peer.conn_id));
+        self.heard
+            .superseded(&connected.into_iter().collect())
+            .get(boss)
+            .is_some_and(|tasks| tasks.contains(&task_id))
+    }
+}
+
 impl Inner {
     /// Where the model sessions of served task `task_id` from `id` are told, so their logs stay
     /// while it runs and while its result waits for its requester.
@@ -66,11 +86,21 @@ impl Inner {
 
     /// What this agent's running and resumable work uses: the model sessions of its running
     /// tasks and of the plan steps and lessons repairs (#2848) whose results wait for their
-    /// requesters, the branches its pull request steps follow, and those its waiting results
-    /// name.
+    /// requesters, the branches its pull request steps follow, those its waiting results name,
+    /// what its bosses said of their tasks' branches that it hasn't kept yet, and which of their
+    /// tasks those connected now say later plans superseded the run of.
     pub(super) fn in_use(&self) -> InUse {
+        let connected = {
+            let peers = self.peers.lock().unwrap();
+            peers.iter().map(|(id, p)| (*id, p.conn_id)).collect()
+        };
+        let mut in_use = InUse {
+            // Before the words waiting: one that comes meanwhile and says otherwise is there.
+            superseded: self.heard.superseded(&connected),
+            said: self.heard.waiting(),
+            ..InUse::default()
+        };
         let served = self.served.lock().unwrap();
-        let mut in_use = InUse::default();
         for task in served.running.values() {
             in_use.sessions.extend(task.sessions.ids());
             if let Some(branch) = &task.branch {
@@ -147,13 +177,14 @@ impl Inner {
 
     /// One pass, keeping what this agent's running and resumable work uses now; what it
     /// removed goes to the agent's feed too, and what its work keeps on disk then to its peers.
-    async fn housekeep(&self, profile: &Profile) {
+    async fn housekeep(self: &Arc<Self>, profile: &Profile) {
         let in_use = self.in_use();
+        let inner = self.clone();
         let (profile, worktrees) = (profile.clone(), self.worktrees_dir.clone());
         let pass = tokio::task::spawn_blocking(move || {
             let profile = profile.reload()?;
             let keeper = Housekeeping::of(&profile, &worktrees)?;
-            let record = keeper.run(&in_use);
+            let record = keeper.run_hearing(&in_use, &*inner);
             anyhow::Ok((record, keeper.report()))
         })
         .await;

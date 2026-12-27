@@ -56,6 +56,7 @@ then removes it:
 
 - The agent's log has a line for each removal, with its size and why:
   `housekeeping: removed the model session log 4f2c1d9e-… (2.1 MiB): last written 8 days ago; session logs are kept 7 days`.
+- The audit log notes each task branch it removed, with why (kind `branch_removed`).
 - When the pass removed something, or left a build tree for its worktree's next task, the log
   and the web UI's feed say so in one line:
   `Housekeeping removed 2 model session logs and 1 task branch (1.4 GiB freed)`.
@@ -78,7 +79,7 @@ A pass removes four kinds of things, each by one of [the four limits](#the-four-
 | What | It goes when | Limit (default) |
 | --- | --- | --- |
 | A model session log | It was last written longer ago than the limit. | `--keep-session-logs` (7 days) |
-| A task branch | Its commit is on the folder's base branch; or its task failed or was stopped, or a later task did the same plan step again, longer ago than the limit ([the rules](#task-branches)). | `--keep-task-branches` (14 days) |
+| A task branch | Its commit is on the folder's base branch; or its task failed or was stopped, or a later task did the same plan step again, or its plan's run ended with its pull request merged or was superseded, longer ago than the limit ([the rules](#task-branches)). | `--keep-task-branches` (14 days) |
 | An idle worktree's build caches | No task took or left the worktree for the limit. They go whole. | `--keep-idle-caches` (48 hours) |
 | A worktree's largest build trees | Its build caches take more than the cap: the largest build tree goes first, then the next, until they take no more than the cap ([over its cap](#a-worktree-over-its-cap)). | `--cache-cap` (40 GiB) |
 
@@ -99,7 +100,12 @@ decides:
 5. It is on the repository (the clone has `origin/p2p/…` for it): it stays, since an open pull
    request may use it.
 6. Its task's work is done, as the agent's audit log says, and no later task did the same plan
-   step again: it stays.
+   step again: it goes once the limit has passed since its plan's pull request merged with its
+   work, with every step of the run done, or since later plans superseded the run
+   ([below](#a-done-plan-steps-branch)). A superseded run that failed or stopped can still be
+   resumed, so the branch of a `pin=strict` step, and of one whose patch the run didn't keep
+   (over 4 MB), stays; any other goes only while its boss is connected and has said again that
+   the run was superseded. Any branch stays until then, and in every other case.
 7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
    it goes once that was longer ago than the limit, and stays until then.
 8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
@@ -109,6 +115,40 @@ A pass deletes a branch only while it is still on the commit the pass saw, so a 
 meanwhile keeps it. It deletes the local branch only: it never deletes a branch on the
 repository, pushes nothing, and leaves branches outside `p2p/` alone.
 `proofkin worktrees --clean --dry-run` lists the branches a pass keeps, each with why.
+
+### A done plan step's branch
+
+A plan step's work is carried forward by a later step (`apply=`), and its pull request is the
+one that merges, so git can't see the done steps' work on the base branch. Their branches
+stay while a resume of their plan's run may still use them, and go after the limit once none
+can. Rule 6 decides, by what the boss says about the run:
+
+- **It goes** `--keep-task-branches` days (14 by default) after the run's pull request merged
+  (the last one, if it had several), with every step of the run done, or after later plans
+  superseded the run: once the last issue of its work was closed as completed, even if that was
+  after the later plan ended. A superseded run may be resumed while its boss is away, so its
+  branches go only while the boss is connected to the worker and has said so again since it
+  connected. Work the step committed must be in one of those pull requests: the branch
+  of a step after the pull request step, or in a folder no pull request step ships, stays, as
+  **Open a pull request** on the run's card needs it.
+- **It stays** while the run hasn't ended, or failed or stopped and may be resumed, even in a
+  step after its pull request merged. It stays too when the run ended without its work
+  merged. A `pin=strict` step's branch (only that member may ship that step) and the branch
+  of a step whose patch the run didn't keep (over 4 MB) stay with it, even once later plans
+  superseded a run that failed or stopped: resuming it needs them. A branch whose boss hasn't
+  said its run no longer needs it stays too.
+
+How the worker knows: the boss tells it. It says so also of runs that ended while the worker
+was offline, at the worker's next pass, and of earlier runs the boss still has. A resumed run
+counts as going on however it was resumed: in the web UI, with `proofkin runs resume`, or by
+the boss itself. The worker doesn't ask GitHub during a pass. A pass goes by the boss's last
+word, which it checks again right before it deletes the branch. For a superseded run, the
+agent's own pass also checks then that the boss is still connected and still says so;
+`proofkin worktrees --clean` goes by what the agent said as the command started. The boss tells
+a worker in standby too. With an older worker or an older boss, these branches stay as before.
+
+Housekeeping never deletes a branch on the repository, whatever the boss says (rule 5), and
+rules 1 to 5, 7 and 8 are as they were.
 
 ### A worktree over its cap
 
@@ -138,8 +178,10 @@ Whatever their age or size, a pass keeps:
   requester** to come back for it (an agent keeps a plan step's result for 24 hours).
 - **A task branch in use or still needed:** one a task works on, one a running pull request
   step follows or a waiting plan step's result names, one on the repository, one whose task's
-  work is done and not on the base branch, one holding unfinished work younger than the limit,
-  and one nothing says is no longer needed ([the rules](#task-branches)).
+  work is done and whose plan's run hasn't ended with its pull request merged or been
+  superseded, or may be resumed (`pin=strict` steps and steps whose patch the run didn't keep
+  included), one holding unfinished work younger than the limit, and one nothing says is no
+  longer needed, its boss included ([the rules](#task-branches)).
 - **Branches outside `p2p/`, and branches on the repository.** It deletes local task branches
   only, and pushes nothing.
 - **What a task works in.** A worktree in use keeps its checkout and its build trees while its
@@ -155,7 +197,7 @@ Whatever their age or size, a pass keeps:
 | What it limits | Option | Default | It may be |
 | --- | --- | --- | --- |
 | How long a model session log is kept after it was last written | `--keep-session-logs DAYS` | 7 days | 1 to 365 days |
-| How long a task branch whose work isn't needed is kept after its task ended, and unfinished work on its branch | `--keep-task-branches DAYS` | 14 days | 1 to 365 days |
+| How long a task branch whose work isn't needed is kept after its task ended (a done plan step's: after its plan's pull request merged or its run was superseded), and unfinished work on its branch | `--keep-task-branches DAYS` | 14 days | 1 to 365 days |
 | How long an idle worktree keeps its build caches after a task last used it | `--keep-idle-caches HOURS` | 48 hours | 1 to 8,760 hours (a year) |
 | How much a worktree's build caches may take before its largest build tree is cleared | `--cache-cap SIZE` | 40 GiB | 1 GiB or more |
 
@@ -187,9 +229,9 @@ proofkin agent limits --reset --profile worker   # back to the defaults, with it
 
 On the agent's machine, `proofkin worktrees --profile worker` lists what its work keeps on
 disk: each worktree (whether a task works in it, the space it and its build caches take, and
-when a task last used it), each task branch (when it was committed, and whether it holds
-unfinished work or a task works on it), each model session log, the least recently written
-first (its size, when it was last written, and whether its session runs now), and what it
+when a task last used it), each task branch (when it was committed, and whether it stays or the
+next cleanup removes it, with why), each model session log, the least recently written first
+(its size, when it was last written, and whether its session runs now), and what it
 couldn't look at, with why. Then the footprint, the last cleanup with what that couldn't
 remove or look at, each on a line of its own with why, and the limits:
 
@@ -198,9 +240,9 @@ $ proofkin worktrees --profile worker
   app/boss/1  in use    12.4 GiB  used 4 minutes ago
   app/boss/2  idle       9.8 GiB  used 2 days ago
 2 worktrees, 22.2 GiB with their build caches
-  app: p2p/boss/41-1796030000  committed 9 days ago
-  app: p2p/boss/57-1796790000  committed 5 hours ago, holds unfinished work
-  app: p2p/boss/60-1796808000  committed 2 days ago, a task works on it
+  app: p2p/boss/41-1796030000  committed 9 days ago; the next cleanup removes it: its commit is on main
+  app: p2p/boss/57-1796790000  committed 5 hours ago; stays: it holds unfinished work from 5 hours ago, kept 14 days
+  app: p2p/boss/60-1796808000  committed 2 days ago; stays: a running task works on it
 3 task branches
   4f2c1d9e-8a7b-4c3d-9e2f-1a2b3c4d5e6f     2.1 MiB  last written 2 days ago
   9b0e7a61-2c4d-4f8e-a1b3-5d6c7e8f9a0b     6.4 MiB  last written 4 minutes ago, running
@@ -224,8 +266,9 @@ It keeps what the running agent's work uses: before it removes anything, it asks
 profile's running agent what its running tasks, and its plan steps whose results wait for
 their requesters, use. If the agent runs but doesn't answer within 8 seconds, it removes
 nothing and says why. When the agent doesn't run, none of its tasks runs either, and the rules
-above decide alone. The pass is recorded as the agent's own are, so the running agent tells
-its peers about it within 10 minutes.
+above decide alone; as no boss is connected then, the branches of superseded runs stay. The
+pass is recorded as the agent's own are, so the running agent tells its peers about it within
+10 minutes.
 
 **`--clean --dry-run`** lists what a pass would remove now, each with its size and why, then
 the task branches it keeps, each with why. It removes nothing and records nothing:
@@ -234,11 +277,36 @@ the task branches it keeps, each with why. It removes nothing and records nothin
 $ proofkin worktrees --clean --dry-run --profile worker
 Housekeeping would remove these, 9.8 GiB in all (a dry run: nothing is removed):
   task branch app: p2p/boss/41-1796030000: its commit is on main
+  task branch app: p2p/boss/44-1795900000: its plan's pull request #3848 merged 15 days ago; such branches are kept 14 days
+  task branch app: p2p/boss/45-1795890000: its plan's run 7c1e was superseded by run 9a4f 15 days ago; such branches are kept 14 days
   the build caches of idle worktree app/boss/2 (9.8 GiB): no task used it for 2 days; idle worktrees keep their build caches 48 hours
 It keeps these task branches:
   app: p2p/boss/57-1796790000: it holds unfinished work from 5 hours ago, kept 14 days
   app: p2p/boss/60-1796808000: a running task works on it
+  app: p2p/boss/52-1796500000: run 3b8d failed and may be resumed
+  app: p2p/boss/53-1796500100: run 3b8d failed and may be resumed, and it didn't keep this step's patch
+  app: p2p/boss/54-1796500200: run 3b8d failed and may be resumed, and only this worker may ship this step (pin=strict)
 ```
+
+A removed branch of a done plan step names its plan's merged pull request, or the run that
+superseded its run, and how long ago. A kept one says what it waits for:
+
+- `its plan's pull request #3848 merged 3 days ago, kept 14 days`, or
+  `its plan's run 7c1e was superseded by run 9a4f 3 days ago, kept 14 days`: the limit. When
+  the boss doesn't know the time, it ends with `, and its boss doesn't know when` instead.
+- `its plan's run 7c1e was superseded by run 9a4f 20 days ago, and stays until its boss connects and says so again`:
+  the limit has passed, and the run might have been resumed since the boss was last connected.
+- `run 3b8d hasn't ended`.
+- `run 3b8d failed and may be resumed` or `run 3b8d stopped and may be resumed`, followed where
+  it is so by `, and it didn't keep this step's patch` and
+  `, and only this worker may ship this step (pin=strict)`.
+- `run 3b8d ended without its work merged`: also when its pull requests merged without this
+  step's work.
+- `its task's work is done and not merged, and its boss hasn't said its run no longer needs it`:
+  such as when the boss is older, or hasn't connected since.
+- `its boss says run 3b8d needs it, for a reason only a newer release knows`: the boss is newer.
+
+`proofkin worktrees` gives the same reasons.
 
 With nothing to remove, it says
 `Housekeeping would remove nothing now (a dry run: nothing is removed).` When the running

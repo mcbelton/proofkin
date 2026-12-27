@@ -2748,6 +2748,12 @@ impl Profile {
         self.dir.join("housekeeping.json")
     }
 
+    /// What this agent's bosses last said their runs still need of the branches their tasks
+    /// left here, kept across restarts (see [`crate::branch_needs::Kept`]).
+    pub fn branch_needs_path(&self) -> PathBuf {
+        self.dir.join("branch-needs.json")
+    }
+
     /// The web UI's latest tasks, kept across restarts.
     pub fn tasks_path(&self) -> PathBuf {
         self.dir.join("tasks.json")

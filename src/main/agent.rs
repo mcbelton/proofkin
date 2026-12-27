@@ -230,6 +230,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.worktrees_dir = profile.worktrees_dir();
         // It cleans what its tasks leave by itself, by its owner's limits (#1614).
         config.housekeeping = Some(profile.clone());
+        // It tells its workers what its runs still need of their steps' branches (#4182).
+        config.branch_needs = Some(profile.clone());
         // Task ids go on after a restart (a plan run resumed waits for its old ones).
         config.task_ids = Some(profile.task_ids_path());
         // The steps its kept plan runs wait for at peers, which the web UI's runs go on with:

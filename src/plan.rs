@@ -141,6 +141,7 @@ pub(crate) use escalation::Escalations;
 pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
+pub(crate) use finished_runs::shipped_by;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};

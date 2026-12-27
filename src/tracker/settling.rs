@@ -571,7 +571,12 @@ mod tests {
         );
         let first = pass(&profile, &fake, &feed).await;
         assert!(!fake.open(2) && fake.open(1));
-        assert!(first.completed.unwrap().contains(&tracked.steps["work"]));
+        let work = &tracked.steps["work"];
+        assert!(first.completed.unwrap().contains(work));
+        // Only what was completed after the run ended has a time of its own (#4182).
+        assert!(tracked.completed_late.is_empty());
+        let late: Vec<_> = first.completed_late.keys().collect();
+        assert_eq!(late, [&work.url]);
         assert_eq!(first.pending_closes.len(), 1);
         assert!(
             first
@@ -582,6 +587,7 @@ mod tests {
         let last = pass(&profile, &fake, &feed).await;
         assert!(!fake.open(1));
         assert_eq!(last.completed.unwrap().len(), 3);
+        assert_eq!(last.completed_late.len(), 2);
         assert!(last.pending_closes.is_empty());
         let report =
             std::fs::read_to_string(profile.runs_dir().join("r1").join("report.md")).unwrap();

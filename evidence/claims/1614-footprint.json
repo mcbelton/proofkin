@@ -11,7 +11,7 @@
     {
       "id": "WORKTREES-VIEW-2",
       "area": "agents",
-      "claim": "`proofkin worktrees` lists, beside the worktrees, the task branches of the folders shared with worktrees (when each was committed, and whether it holds unfinished work or a task works on it) and the model's session logs, the least recently written first (each with its size and when it was last written), then the footprint they make, the agent's last cleanup and its owner's housekeeping limits. `proofkin worktrees --clean` runs the housekeeping now: it removes what goes, keeps the rest and records the pass, which the listing then shows as the last cleanup (#1614).",
+      "claim": "`proofkin worktrees` lists, beside the worktrees, the task branches of the folders shared with worktrees (when each was committed, whether it holds unfinished work or a task works on it, and whether it stays or the next cleanup removes it, with why) and the model's session logs, the least recently written first (each with its size and when it was last written), then the footprint they make, the agent's last cleanup and its owner's housekeeping limits. `proofkin worktrees --clean` runs the housekeeping now: it removes what goes, keeps the rest and records the pass, which the listing then shows as the last cleanup (#1614).",
       "tests": [
         "worktrees::proofkin_worktrees_shows_task_branches_and_session_logs_and_clean_runs_the_housekeeping_now"
       ]

@@ -853,7 +853,13 @@ impl HousekeepingArgs {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
+    // Clap's code for the whole command tree and the frame that holds every command's future
+    // each take much of a debug build's stack on Windows: they don't run on top of each other.
     let cli = Cli::parse();
+    Box::pin(dispatch(cli)).await
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
     proofkin::resources::hold_work_for_resources();
     proofkin::work_folders::antivirus::watch_checks();
     if let Some(version) = cli.upgrade {

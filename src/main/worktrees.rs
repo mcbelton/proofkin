@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::time::SystemTime;
 
-use proofkin::housekeeping::{Housekeeping, InUse, Inventory, Record, SESSION_STATE, size_text};
+use proofkin::housekeeping::{
+    Housekeeping, InUse, Inventory, Plan, Record, SESSION_STATE, size_text,
+};
 
 use super::*;
 
@@ -19,7 +22,20 @@ pub(super) async fn run_worktrees(profile: &str, clean: bool, dry_run: bool) -> 
     }
     let inventory = keeper.inventory();
     list_worktrees(&profile, &inventory);
-    list_branches(&inventory);
+    let in_use = if inventory.branches.is_empty() {
+        InUse::default()
+    } else {
+        in_use(&profile).await.unwrap_or_else(|error| {
+            println!("{error:#}: a branch its resumable plan steps use may be said to go");
+            InUse::default()
+        })
+    };
+    let plan = keeper.plan_task_branches(&in_use, SystemTime::now());
+    list_branches(&inventory, &plan);
+    // The inventory has said which folders it couldn't look at.
+    for note in plan.notes.iter().filter(|n| !inventory.notes.contains(n)) {
+        println!("{note}");
+    }
     list_sessions(&keeper, &inventory);
     for note in &inventory.notes {
         println!("{note}");
@@ -77,9 +93,10 @@ fn list_worktrees(profile: &Profile, inventory: &Inventory) {
     );
 }
 
-/// The task branches of the folders shared with worktrees, each with when its commit was made
-/// and whether it holds unfinished work or a task works on it.
-fn list_branches(inventory: &Inventory) {
+/// The task branches of the folders shared with worktrees, each with when its commit was made,
+/// whether it holds unfinished work or a task works on it, and whether it stays or goes by
+/// `plan`, with why.
+fn list_branches(inventory: &Inventory, plan: &Plan) {
     let branches = &inventory.branches;
     if branches.is_empty() {
         println!("no task branches");
@@ -90,15 +107,27 @@ fn list_branches(inventory: &Inventory) {
         .map(|branch| format!("{}: {}", branch.folder, branch.name))
         .collect();
     let width = names.iter().map(String::len).max().unwrap_or(0);
+    let stays = plan.kept.iter().map(|item| (item, "stays"));
+    let goes = plan
+        .items()
+        .map(|item| (item, "the next cleanup removes it"));
+    let verdicts: HashMap<&str, (&str, &str)> = stays
+        .chain(goes)
+        .map(|(item, verdict)| (item.name.as_str(), (verdict, item.why.as_str())))
+        .collect();
     for (branch, name) in branches.iter().zip(&names) {
+        let verdict = verdicts.get(name.as_str());
+        // Not twice, where the reason says it.
+        let unsaid = |fact: &str| verdict.is_none_or(|(_, why)| !why.contains(fact));
         let mut said = vec![format!("committed {}", ago_at(branch.committed))];
-        if branch.unfinished {
+        if branch.unfinished && unsaid("holds unfinished work") {
             said.push("holds unfinished work".to_owned());
         }
-        if branch.checked_out {
+        if branch.checked_out && unsaid("task works on it") {
             said.push("a task works on it".to_owned());
         }
-        println!("  {name:<width$}  {}", said.join(", "));
+        let why = verdict.map_or_else(String::new, |(verdict, why)| format!("; {verdict}: {why}"));
+        println!("  {name:<width$}  {}{why}", said.join(", "));
     }
     println!("{}", plural(branches.len(), "task branch", "task branches"));
 }
