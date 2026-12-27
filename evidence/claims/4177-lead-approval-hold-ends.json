@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-PR-APPROVAL-4177",
+      "area": "lead sessions",
+      "claim": "An unanswered request to hold a merge, post a review, re-run a check or keep a plan for a pull request ends when the pull request merges or closes. Its card and the lead's next turn say why without attributing an answer to the owner. The session no longer needs approval. Approve checks again and returns the same reason instead of starting the change, even if the page just showed a waiting request.",
+      "tests": [
+        "lib::ui::develop::holds::a_merge_ends_the_waiting_hold_and_clears_the_session_list_badge",
+        "lib::ui::develop::holds::approving_a_hold_after_the_merge_ends_it_without_a_hold_or_retry",
+        "lib::ui::develop::holds::approve_returns_the_merge_reason_instead_of_starting_a_hold",
+        "lib::ui::develop::holds::approving_an_already_closed_review_ends_it_without_an_issue_offer",
+        "lib::ui::develop::holds::the_next_turn_hears_why_the_request_ended_without_an_owner_answer",
+        "lib::ui::develop::holds::a_closed_pull_ends_a_waiting_review_and_releases_its_hold_without_posting",
+        "lib::ui::develop::holds::a_merge_ends_an_unapproved_plan_for_that_pull_but_not_for_an_issue",
+        "lib::ui::develop::upkeep::a_check_rerun_waiting_for_approval_ends_when_its_pull_closes",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}
