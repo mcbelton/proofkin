@@ -3156,9 +3156,7 @@ proofkin project remove shop --profile boss
   plan check asks for its host. `create`, `list`, the card, the lead and the drafter name the
   tracker that repository maps to, or no tracker when it is mapped to `off`.
 - **Not followed yet:** the **Documents** view reads only repositories on the profile's GitHub
-  host, named with it or as `owner/repo`, and names the others as not read. A plan's
-  `wait: #N` lines are read on the profile's GitHub host, even when its project is tracked on
-  another.
+  host, named with it or as `owner/repo`, and names the others as not read.
 - `create` with a project's name again replaces it. A removed project's plans no longer
   check out.
 - **In the web UI:** Settings › GitHub and the tracker › **Projects** lists each project's
@@ -3200,7 +3198,8 @@ ship-web after web pr @bob:web
 - Its run is tracked in the project's tracker, unless `tracker:`, `track: owner/repo#N` or
   `track: ado:organization/project#N` names another. Without a project tracker, it is
   tracked where its first repository's runs are, on that repository's host and with its
-  account. Its `wait: #N` lines name issues there.
+  account. Its `wait: #N` lines name issues there, read on the tracker's host with its account.
+  Started at the terminal, it is tracked too.
 - With [automatic merges](#what-the-boss-does-by-itself) on, its pull requests merge in the
   project's order. A ready pull request in a repository that lands later waits, out of its
   [merge queue](#the-merge-queue), until the plan's pull requests in the repositories that
@@ -3208,6 +3207,8 @@ ship-web after web pr @bob:web
   of step ship-api in acme/api to merge first: acme/api lands before acme/web in project
   shop**. Then it joins its repository's queue, which keeps the order its pull requests
   became ready in. Above, ship-api merges after ship-infra, and ship-web after ship-api.
+  A pull request of a squad that shares repositories of the same name on several hosts counts
+  as in the one that lands first until a member takes it.
 - If a pull request it waits for ends without merging, the boss leaves its merge to you
   and says why. **Try the merge again** on its card lets the boss merge it anyway.
 - A step waits for a pull request in another repository (`after`) only when its work needs

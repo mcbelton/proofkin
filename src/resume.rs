@@ -2346,17 +2346,16 @@ impl ReadyResume {
             resume.escalated.clone_from(&automatic.escalated);
         }
         let run_id = crate::runs::new_run_id();
+        let repos = crate::tracker::work_repositories(
+            &self.profile,
+            &resumed.plan,
+            &agent.peers(),
+            &self.squads,
+        );
         let tracking = match resumed.tracked() {
             None => None,
             Some(tracked) => {
                 let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
-                let peers = agent.peers();
-                let repos = crate::tracker::work_repositories(
-                    &self.profile,
-                    &resumed.plan,
-                    &peers,
-                    &self.squads,
-                );
                 let info = crate::tracker::PlanInfo {
                     text: Some(resumed.earlier.plan_text.clone()),
                     started: Some(crate::runs::unix_now()),
@@ -2366,7 +2365,7 @@ impl ReadyResume {
                         reused: resumed.reused.clone(),
                     }),
                     ended: resumed.finished.clone(),
-                    repos,
+                    repos: repos.clone(),
                     ..crate::tracker::PlanInfo::default()
                 };
                 match crate::tracker::take_up(
@@ -2400,6 +2399,7 @@ impl ReadyResume {
         }
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
+            repos,
             issues: tracking
                 .as_ref()
                 .map(|t| t.refs.clone())

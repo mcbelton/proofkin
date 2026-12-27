@@ -44,7 +44,7 @@
 use super::*;
 use crate::azure_repos::AzFiles;
 use crate::repo_account::{
-    AZURE_HOST, Cli, OsCredentialStore, RepoAccount, RepoAccounts, RepoHost, RepoRef,
+    AZURE_HOST, Cli, Connected, OsCredentialStore, RepoAccount, RepoAccounts, RepoHost, RepoRef,
     percent_encode,
 };
 
@@ -270,7 +270,7 @@ pub async fn prepare_boards_link(
     if let Some(kind) = &work_item_type {
         check_type(kind)?;
     }
-    let boards = Boards::connect(profile, &project).await?;
+    let boards = Boards::connect(profile, &project, None).await?;
     let kind = match &work_item_type {
         Some(kind) => kind.clone(),
         None => boards.backlog_type().await?,
@@ -336,7 +336,7 @@ pub async fn boards_status(
         return Ok(None);
     };
     let checked = async {
-        let boards = Boards::connect(profile, &link.project).await?;
+        let boards = Boards::connect(profile, &link.project, None).await?;
         let kind = match &link.work_item_type {
             Some(kind) => kind.clone(),
             None => boards.backlog_type().await?,
@@ -380,7 +380,7 @@ pub(super) fn for_run(
         return Ok(None);
     }
     match super::mapping::of_run(profile, plan, repos)? {
-        Some(super::mapping::Mapped::Boards(project)) => {
+        Some(super::mapping::Mapped::Boards { project, .. }) => {
             return named_link(profile, project, plan.kind).map(Some);
         }
         Some(_) => return Ok(None),
@@ -404,13 +404,14 @@ pub(super) fn for_run(
 }
 
 /// Who can read Azure DevOps project `project` (its visibility, as `az devops project show`
-/// says it), with the account of a repository connected in it: the privacy guard compares it
+/// says it), with the account [`connected_in`] picks for `repo`: the privacy guard compares it
 /// with the repositories a run works in (see [`super::guard`]).
 pub(super) async fn readers_of(
     profile: &Profile,
     project: &BoardsProject,
+    repo: Option<&RepoRef>,
 ) -> Result<super::guard::Readers> {
-    let boards = Boards::connect(profile, project).await?;
+    let boards = Boards::connect(profile, project, repo).await?;
     let name = format!("--project={}", project.project);
     let shown = boards
         .az(&[
@@ -461,7 +462,7 @@ fn named_link(profile: &Profile, project: BoardsProject, kind: Option<Kind>) -> 
 /// nothing.
 pub async fn work_item_for_draft(profile: &Profile, item: &NamedWorkItem) -> Result<IssueForDraft> {
     let project = BoardsProject::parse(&item.project)?;
-    Boards::connect(profile, &project)
+    Boards::connect(profile, &project, None)
         .await?
         .for_draft(item.id)
         .await
@@ -526,25 +527,43 @@ pub(super) struct Boards {
     who: String,
 }
 
+/// The repository in `project` that `owner` connected whose account reaches the project's Azure
+/// Boards: `repo` when it was connected, else the first.
+pub(super) fn connected_in(
+    owner: &Profile,
+    project: &BoardsProject,
+    repo: Option<&RepoRef>,
+) -> Result<Connected> {
+    let mut held = RepoAccounts::load(&owner.dir)?.accounts;
+    held.retain(|connected| project.holds(&connected.repo));
+    let own = repo.and_then(|repo| {
+        held.iter()
+            .position(|connected| super::mapping::same_repo(&connected.repo, repo))
+    });
+    held.into_iter()
+        .nth(own.unwrap_or_default())
+        .with_context(|| {
+            format!(
+                "no repository of Azure DevOps project {} is connected on profile '{}', so \
+                 no account can reach its Azure Boards: connect one of its repositories \
+                 (Connect a repository, or proofkin repo connect) with an account that has \
+                 Work Items (Read & write) in the project",
+                project.name(),
+                owner.name
+            )
+        })
+}
+
 impl Boards {
-    /// `project`'s Azure Boards, with the account of the first repository `profile`'s owner
-    /// connected in it (see [`crate::repo_account`]).
-    async fn connect(profile: &Profile, project: &BoardsProject) -> Result<Self> {
+    /// `project`'s Azure Boards, with the account [`connected_in`] picks for `repo` (see
+    /// [`crate::repo_account`]).
+    async fn connect(
+        profile: &Profile,
+        project: &BoardsProject,
+        repo: Option<&RepoRef>,
+    ) -> Result<Self> {
         let owner = profile.account_profile()?;
-        let connected = RepoAccounts::load(&owner.dir)?
-            .accounts
-            .into_iter()
-            .find(|connected| project.holds(&connected.repo))
-            .with_context(|| {
-                format!(
-                    "no repository of Azure DevOps project {} is connected on profile '{}', so \
-                     no account can reach its Azure Boards: connect one of its repositories \
-                     (Connect a repository, or proofkin repo connect) with an account that has \
-                     Work Items (Read & write) in the project",
-                    project.name(),
-                    owner.name
-                )
-            })?;
+        let connected = connected_in(&owner, project, repo)?;
         let cli = Cli::az();
         let store = OsCredentialStore::new(owner);
         let token =

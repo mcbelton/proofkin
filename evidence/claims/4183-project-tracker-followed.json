@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-BACKLOG-HOST-4183",
+      "area": "plans",
+      "claim": "A backlog item's plan whose run is tracked in a repository of the same name on another host isn't started for the item when it names it by number alone: the item says which issue the number means and the tracker: line to add, with which it starts (issue #4183).",
+      "tests": [
+        "lib::backlog::scheduler::a_bare_number_of_a_same_named_tracker_on_another_host_isnt_the_backlog_item"
+      ]
+    },
+    {
+      "id": "PROJECT-TERMINAL-TRACKED-4183",
+      "area": "plans",
+      "claim": "A plan started at the terminal that names only its project is tracked, in the project's tracker; one that names no tracker, project or repository's issue still isn't (issue #4183).",
+      "tests": [
+        "bin::agent::a_terminal_plan_in_a_project_is_tracked"
+      ]
+    },
+    {
+      "id": "PROJECT-RESUMED-FIX-4183",
+      "area": "plans",
+      "claim": "A resumed plan knows the repositories it works in, as a new one does: one tracked on the failing-main issue of the repository its work maps to, not of the profile's tracker, still merges its fix while main fails (issue #4183).",
+      "tests": [
+        "pull_updates::a_resumed_plan_tracked_on_the_failing_main_issue_of_its_mapped_repository_merges"
+      ]
+    },
+    {
+      "id": "PROJECT-UNKNOWN-HOST-ORDER-4183",
+      "area": "plans",
+      "claim": "A pull request whose squad shares a repository of the same name on several hosts counts at the earliest place it may have in its project's order until a member takes it, so a later one doesn't merge first; it never holds one it waits for itself. Once its step ended, it stays where its member had it (issue #4183).",
+      "tests": [
+        "lib::project::a_pull_request_waits_for_one_whose_host_isnt_known_yet_at_its_earliest_place",
+        "lib::plan::merges::an_ended_steps_known_host_outlasts_its_squads_unknown_one"
+      ]
+    },
+    {
+      "id": "PROJECT-BOARDS-ACCOUNT-4183",
+      "area": "plans",
+      "claim": "The runs of a project with no tracker whose first repository is on Azure Repos reach its Azure Boards, and the privacy guard reads who can read them, with the account that repository was connected to, though another repository of the Azure DevOps project was connected first, also as a run goes on. Azure Boards the project names keep the first connected account (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::a_projects_implicit_azure_boards_are_reached_with_its_first_repositorys_account"
+      ]
+    },
+    {
+      "id": "PROJECT-WAIT-HOST-4183",
+      "area": "plans",
+      "claim": "A plan's wait: #N is read in its project's tracker on the host that tracker is on, with the account mapped to it there, not in the repository of the same name on the profile's host (issue #4183).",
+      "tests": [
+        "lib::tracker::mapping::a_projects_waits_are_read_on_its_trackers_host_with_the_account_there"
+      ]
+    }
+  ]
+}

@@ -312,6 +312,21 @@ impl Project {
             .position(|r| Named::saved(r).is(repo.host.as_deref(), &repo.slug))
     }
 
+    /// Each place `repo` may come in that order, earliest first: its [`Self::rank`], or, while
+    /// its host isn't known, that of each of the project's repositories of its name.
+    fn possible_ranks(&self, repo: &StepRepo) -> Vec<usize> {
+        if let Some(rank) = self.rank(repo) {
+            return vec![rank];
+        }
+        if repo.host.is_some() {
+            return Vec::new();
+        }
+        let named = |text: &str| Named::saved(text).slug.eq_ignore_ascii_case(&repo.slug);
+        (0..self.repos.len())
+            .filter(|n| named(&self.repos[*n]))
+            .collect()
+    }
+
     /// `repo`, which isn't one of the project's, as a message names it: with its host when
     /// only that tells it from one of the project's.
     fn outside_name(&self, repo: &StepRepo) -> String {
@@ -632,8 +647,10 @@ impl Hold {
 /// Why pull request step `step` of `plan` doesn't merge yet in `project`'s order: the
 /// plan's pull requests in repositories that land before its own merge first, the one that
 /// ended without merging first of all, then the earliest. None when they have merged, or
-/// when the plan orders them itself (`after`, or an [`inversion`]). `repos` are the steps'
-/// repositories ([`plan_repos`]) and `states` their states.
+/// when the plan orders them itself (`after`, or an [`inversion`]). One whose repository's host
+/// isn't known yet counts as in the earliest it may be in, though never before one it waits
+/// for itself, so that no two wait for each other. `repos` are the steps' repositories
+/// ([`plan_repos`]) and `states` their states.
 pub fn hold(
     project: &Project,
     plan: &Plan,
@@ -651,9 +668,26 @@ pub fn hold(
         .enumerate()
         .filter(|(_, other)| other.pr && other.id != step && !before.contains(&other.id))
         .filter_map(|(index, other)| {
-            let rank = project
-                .rank(repos.get(&other.id)?)
-                .filter(|rank| *rank < own)?;
+            let repo = repos.get(&other.id)?;
+            let rank = match project.rank(repo) {
+                Some(rank) => rank,
+                None => {
+                    let waits_for = crate::plan::ancestors(plan, &other.id);
+                    let after = plan
+                        .steps
+                        .iter()
+                        .filter(|s| s.pr && waits_for.contains(&s.id))
+                        .filter_map(|s| project.rank(repos.get(&s.id)?))
+                        .max();
+                    project
+                        .possible_ranks(repo)
+                        .into_iter()
+                        .find(|rank| after.is_none_or(|after| *rank >= after))?
+                }
+            };
+            if rank >= own {
+                return None;
+            }
             let stopped = match states.get(&other.id) {
                 Some(StepState::Done { .. }) => return None,
                 Some(
@@ -1246,6 +1280,53 @@ b-pr after b pr @ent:web
                 ("c", "its folder is linked to other.ghe.com/acme/web"),
                 ("d", "its folder is linked to acme/web on several hosts"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_waits_for_one_whose_host_isnt_known_yet_at_its_earliest_place() {
+        let shop = project(
+            &["corp.ghe.com/acme/web", "acme/api", "github.com/acme/web"],
+            None,
+        )
+        .unwrap();
+        let peers = [
+            peer("ent", &[("web", "corp.ghe.com/acme/web")]),
+            peer("pub", &[("web", "acme/web"), ("api", "acme/api")]),
+        ];
+        let mut squads = SquadStore::default();
+        squads.set("both", strings(&["ent", "pub"])).unwrap();
+        let plan = |after: &str| {
+            let text = format!(
+                "project: shop\na @pub:api Change the API\nb #both:web Change either\n\
+                 api-pr after a pr @pub:api\neither-pr after {after} pr #both:web\n"
+            );
+            Plan::parse(&text).unwrap()
+        };
+        let free = plan("b");
+        let mut repos = plan_repos(&free, &peers, &squads);
+        assert_eq!(repos["either-pr"].host, None);
+        let states = BTreeMap::from([("either-pr".to_owned(), running())]);
+        assert_eq!(
+            hold(&shop, &free, "api-pr", &repos, &states)
+                .unwrap()
+                .words(),
+            "waits for the pull request of step either-pr in corp.ghe.com/acme/web to merge \
+             first: corp.ghe.com/acme/web lands before acme/api in project shop"
+        );
+        // Once a member takes it, its host is that member's.
+        for (host, held) in [("github.com", false), ("corp.ghe.com", true)] {
+            repos.get_mut("either-pr").unwrap().host = Some(host.into());
+            let hold = hold(&shop, &free, "api-pr", &repos, &states);
+            assert_eq!(hold.is_some(), held, "{host}");
+        }
+
+        // One that waits for the pull request itself doesn't hold it: neither would merge.
+        let waits = plan("b,api-pr");
+        let repos = plan_repos(&waits, &peers, &squads);
+        assert_eq!(
+            hold(&shop, &waits, "api-pr", &repos, &BTreeMap::new()),
+            None
         );
     }
 

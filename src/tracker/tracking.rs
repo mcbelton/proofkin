@@ -441,7 +441,7 @@ pub(super) async fn resume_seen(
     seen: &dyn guard::Visibility,
 ) -> Result<Option<Tracking>> {
     if tracked.in_boards() {
-        let place = guard::boards_place(tracked)?;
+        let place = guard::boards_place(profile, plan, tracked, &info.repos)?;
         guard::at_start(profile, plan, &place, &info.repos, seen).await?;
         return boards::resume(profile, plan, run_id, agent, tracked, info, false)
             .await
@@ -546,7 +546,7 @@ pub(super) async fn take_up_seen(
     seen: &dyn guard::Visibility,
 ) -> Result<Option<Tracking>> {
     if tracked.in_boards() {
-        let place = guard::boards_place(tracked)?;
+        let place = guard::boards_place(profile, plan, tracked, &info.repos)?;
         guard::at_start(profile, plan, &place, &info.repos, seen).await?;
         return boards::resume(profile, plan, run_id, agent, tracked, info, true)
             .await

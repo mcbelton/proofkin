@@ -192,7 +192,7 @@ impl RepoTrackers {
     }
 }
 
-fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+pub(super) fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
     a.host.eq_ignore_ascii_case(&b.host) && a.slug.eq_ignore_ascii_case(&b.slug)
 }
 
@@ -207,8 +207,12 @@ pub(super) enum Mapped {
         repo: String,
         project: Option<ProjectRef>,
     },
-    /// In an Azure DevOps project's Azure Boards.
-    Boards(BoardsProject),
+    /// In an Azure DevOps project's Azure Boards: as `repo`'s own tracker, reached with its
+    /// account, or (none) as a tracker named by itself.
+    Boards {
+        project: BoardsProject,
+        repo: Option<RepoRef>,
+    },
 }
 
 /// How `profile` maps `work`, the repository a run works in: none when it has no mapping of its
@@ -228,8 +232,17 @@ pub(super) fn of_repo(profile: &Profile, work: &RepoRef) -> Result<Option<Mapped
                 .defined(tracker)
                 .and_then(|defined| defined.project.clone()),
         },
-        TrackerRef::Boards { project } => Mapped::Boards(BoardsProject::parse(project)?),
+        TrackerRef::Boards { project } => Mapped::Boards {
+            project: BoardsProject::parse(project)?,
+            repo: None,
+        },
     }))
+}
+
+/// The host of a tracker named without one: the profile's GitHub host, else github.com. Without
+/// a sign-in, a tracker there has no account to act with: its credentials say so.
+pub(super) fn own_host(profile: &Profile) -> String {
+    github_host(profile).unwrap_or_else(|_| DEFAULT_HOST.to_owned())
 }
 
 /// The tracker of `repo` itself (see [`TrackerRef::Own`]).
@@ -242,10 +255,13 @@ fn own(repo: &RepoRef) -> Result<Mapped> {
         },
         RepoHost::AzureRepos => {
             let azure = crate::repo_account::AzureRepo::of_linked(&repo.host, &repo.slug)?;
-            Mapped::Boards(BoardsProject {
-                organization: azure.organization,
-                project: azure.project,
-            })
+            Mapped::Boards {
+                project: BoardsProject {
+                    organization: azure.organization,
+                    project: azure.project,
+                },
+                repo: Some(repo.clone()),
+            }
         }
     })
 }
@@ -267,12 +283,14 @@ pub(super) fn of_project(
     let Some(project) = crate::project::of_plan(profile, plan)? else {
         return Ok(None);
     };
-    // Without a sign-in, a tracker there has no account to act with: its credentials say so.
-    let own_host = || github_host(profile).unwrap_or_else(|_| DEFAULT_HOST.to_owned());
+    let own_host = || own_host(profile);
     let Some(first) = project.tracked_as() else {
         let named = project.tracker_or_first();
         if names_boards(named) {
-            return Ok(Some(Mapped::Boards(BoardsProject::parse(named)?)));
+            return Ok(Some(Mapped::Boards {
+                project: BoardsProject::parse(named)?,
+                repo: None,
+            }));
         }
         let (host, repo) = crate::plan::split_tracker_host(named);
         return Ok(Some(Mapped::Github {
@@ -354,6 +372,24 @@ pub(super) fn of_run(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Resul
     }
 }
 
+/// The repository whose own tracker `boards` is for `plan`'s run, which works in `repos`: the
+/// run reaches it with that repository's account. None when the plan, its project or a mapping
+/// names `boards` itself.
+pub(super) fn boards_repo(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+    boards: &BoardsProject,
+) -> Option<RepoRef> {
+    if names_tracker(plan) {
+        return None;
+    }
+    match of_run(profile, plan, repos) {
+        Ok(Some(Mapped::Boards { project, repo })) if project.same(boards) => repo,
+        _ => None,
+    }
+}
+
 /// Whether `plan` names its run's tracker itself, in `tracker:` or `track:`.
 fn names_tracker(plan: &Plan) -> bool {
     plan.tracking_repo().is_some() || plan.boards_tracker().is_some()
@@ -393,20 +429,45 @@ impl TrackerConfig {
         profile: &Profile,
         cli: &Cli,
     ) -> Result<GithubCredentials> {
-        match tracker_account(profile, &self.host, &self.repo)? {
-            TrackerAccount::Kept(kept) => {
-                let owner = profile.account_profile()?;
-                let store = crate::repo_account::OsCredentialStore::new(owner);
-                let token =
-                    crate::repo_account::token(&kept.repo, &kept.account, &store, cli).await?;
-                Ok(GithubCredentials {
-                    user: kept.account.login(),
-                    host: kept.repo.host,
-                    token,
-                })
-            }
-            TrackerAccount::Profile => profile.github(),
+        issues_credentials(profile, &self.host, &self.repo, cli).await
+    }
+}
+
+/// The credentials an issue in `repo` that a plan waits for is read with: on the host of the
+/// plans' `tracker` (see [`super::plans_tracker`]), with the account its issues are reached with
+/// there, else the profile's.
+pub(crate) async fn wait_credentials(
+    profile: &Profile,
+    tracker: Option<&RepoRef>,
+    repo: &str,
+    cli: &Cli,
+) -> Result<GithubCredentials> {
+    match tracker {
+        Some(tracker) => issues_credentials(profile, &tracker.host, repo, cli).await,
+        None => profile.github(),
+    }
+}
+
+/// The credentials the issues of `repo` on `host` are reached with (see [`tracker_account`]),
+/// their token from gh (`cli`) or the OS credential store.
+async fn issues_credentials(
+    profile: &Profile,
+    host: &str,
+    repo: &str,
+    cli: &Cli,
+) -> Result<GithubCredentials> {
+    match tracker_account(profile, host, repo)? {
+        TrackerAccount::Kept(kept) => {
+            let owner = profile.account_profile()?;
+            let store = crate::repo_account::OsCredentialStore::new(owner);
+            let token = crate::repo_account::token(&kept.repo, &kept.account, &store, cli).await?;
+            Ok(GithubCredentials {
+                user: kept.account.login(),
+                host: kept.repo.host,
+                token,
+            })
         }
+        TrackerAccount::Profile => profile.github(),
     }
 }
 
@@ -938,7 +999,7 @@ fn board_name(project: &ProjectRef) -> String {
 mod tests {
     use super::*;
     use crate::repo_account::{Connected, RepoAccount};
-    use crate::tracker::guard::{at_start, problems_seen, run_place};
+    use crate::tracker::guard::{Place, at_start, boards_place, problems_seen, run_place};
     use crate::tracker::testing::{Fake, Seen, config, known};
     use crate::tracker::tracking::{start_seen, start_with};
 
@@ -1596,6 +1657,83 @@ api @dev:api Add the orders endpoint
                     .starts_with("the run is tracked in Azure Boards (ado:acme/shop)"),
                 "{err:#}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_projects_waits_are_read_on_its_trackers_host_with_the_account_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        connect(&profile, repo(GHE, "acme/web"), "bob");
+        crate::project::tests::save_shop(&profile, &["corp.ghe.com/acme/web"], None);
+        let plan = Plan::parse(&format!("wait: #7\n{SHOP}")).unwrap();
+        let works = work_repositories(&profile, &plan, &[dev()], &SquadStore::default());
+        let tracker = super::super::plans_tracker(&profile, &plan, &works)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracker, repo(GHE, "acme/web"));
+        let gh = fake_gh(dir.path(), json!({ GHE: { "bob": "gh-bob-token" } }));
+        let creds = wait_credentials(&profile, Some(&tracker), &tracker.slug, &gh)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                creds.host.as_str(),
+                creds.user.as_str(),
+                creds.token.as_str()
+            ),
+            (GHE, "bob", "gh-bob-token"),
+            "not github.com/acme/web's issue 7, with the profile's account"
+        );
+    }
+
+    /// The first repository of a project with no tracker was connected after another of its Azure
+    /// DevOps project: its own account reaches the Azure Boards, also as the run goes on.
+    #[test]
+    fn a_projects_implicit_azure_boards_are_reached_with_its_first_repositorys_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        for (name, user) in [("api", "alice@example.com"), ("web", "bob@example.com")] {
+            let mut accounts = RepoAccounts::load(&profile.dir).unwrap();
+            accounts.accounts.push(Connected {
+                repo: repo(
+                    crate::repo_account::AZURE_HOST,
+                    &format!("acme/shop/{name}"),
+                ),
+                account: RepoAccount::AzLogin { user: user.into() },
+            });
+            write_atomic(
+                &RepoAccounts::path(&profile.dir),
+                &serde_json::to_vec_pretty(&accounts).unwrap(),
+            )
+            .unwrap();
+        }
+        let text = SHOP.replace(" issue=#7", "");
+        let tracked = TrackedRun {
+            repo: Some("ado:acme/shop".into()),
+            ..TrackedRun::default()
+        };
+        let urls =
+            ["web", "api"].map(|name| format!("https://dev.azure.com/acme/shop/_git/{name}"));
+        let urls = [urls[0].as_str(), urls[1].as_str()];
+        for (tracker, user) in [
+            (None, "bob@example.com"),
+            (Some("ado:acme/shop"), "alice@example.com"),
+        ] {
+            crate::project::tests::save_shop(&profile, &urls, tracker);
+            let plan = Plan::parse(&text).unwrap();
+            let works = work_repositories(&profile, &plan, &[], &SquadStore::default());
+            let starts = run_place(&profile, &plan, &works).unwrap().unwrap();
+            let goes_on = boards_place(&profile, &plan, &tracked, &works).unwrap();
+            for place in [starts, goes_on] {
+                let Place::Boards { project, repo } = place else {
+                    panic!("{place}")
+                };
+                assert_eq!(repo, boards_repo(&profile, &plan, &works, &project));
+                let used =
+                    super::super::boards::connected_in(&profile, &project, repo.as_ref()).unwrap();
+                assert_eq!(used.account.login(), user, "{tracker:?}");
+            }
         }
     }
 

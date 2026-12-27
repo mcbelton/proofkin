@@ -21,7 +21,7 @@
 //! whose folders are in repositories still unknown is tracked only in a private tracker: anywhere
 //! else it goes on untracked, and the plan check says so as an error, with `track: off`.
 
-use super::mapping::Mapped;
+use super::mapping::{Mapped, boards_repo};
 use super::*;
 use crate::repo_account::{AzureRepo, RepoHost, RepoRef};
 
@@ -68,8 +68,16 @@ impl Readers {
 /// DevOps project's Azure Boards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Place {
-    Github { host: String, repo: String },
-    Boards(BoardsProject),
+    Github {
+        host: String,
+        repo: String,
+    },
+    Boards {
+        project: BoardsProject,
+        /// The repository whose own tracker it is, if it is one's: its account reads who can
+        /// read it.
+        repo: Option<RepoRef>,
+    },
 }
 
 impl Place {
@@ -90,10 +98,13 @@ impl Place {
             },
             RepoHost::AzureRepos => {
                 let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
-                Self::Boards(BoardsProject {
-                    organization: azure.organization,
-                    project: azure.project,
-                })
+                Self::Boards {
+                    project: BoardsProject {
+                        organization: azure.organization,
+                        project: azure.project,
+                    },
+                    repo: Some(repo.clone()),
+                }
             }
         })
     }
@@ -104,7 +115,7 @@ impl Place {
             (Self::Github { host, repo }, Self::Github { host: h, repo: r }) => {
                 host.eq_ignore_ascii_case(h) && repo.eq_ignore_ascii_case(r)
             }
-            (Self::Boards(project), Self::Boards(p)) => project.same(p),
+            (Self::Boards { project, .. }, Self::Boards { project: p, .. }) => project.same(p),
             _ => false,
         }
     }
@@ -120,7 +131,7 @@ impl Place {
             Self::Github { host, .. } => {
                 repo.host_kind() == RepoHost::Github && host.eq_ignore_ascii_case(&repo.host)
             }
-            Self::Boards(_) => repo.host_kind() == RepoHost::AzureRepos,
+            Self::Boards { .. } => repo.host_kind() == RepoHost::AzureRepos,
         }
     }
 
@@ -133,7 +144,7 @@ impl Place {
                     host: h, repo: r, ..
                 },
             ) => host.eq_ignore_ascii_case(h) && repo.eq_ignore_ascii_case(r),
-            (Self::Boards(project), Mapped::Boards(p)) => project.same(p),
+            (Self::Boards { project, .. }, Mapped::Boards { project: p, .. }) => project.same(p),
             _ => false,
         }
     }
@@ -141,7 +152,7 @@ impl Place {
     fn host(&self) -> &str {
         match self {
             Self::Github { host, .. } => host,
-            Self::Boards(_) => crate::repo_account::AZURE_HOST,
+            Self::Boards { .. } => crate::repo_account::AZURE_HOST,
         }
     }
 }
@@ -150,7 +161,7 @@ impl std::fmt::Display for Place {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Github { host, repo } => write!(f, "{host}/{repo}"),
-            Self::Boards(project) => write!(f, "{project}"),
+            Self::Boards { project, .. } => write!(f, "{project}"),
         }
     }
 }
@@ -181,7 +192,9 @@ impl Visibility for Live<'_> {
                     .and_then(Readers::of_github)
                     .with_context(|| format!("GitHub didn't say who can read {place}"))
             }
-            Place::Boards(project) => boards::readers_of(self.0, project).await,
+            Place::Boards { project, repo } => {
+                boards::readers_of(self.0, project, repo.as_ref()).await
+            }
         }
     }
 }
@@ -407,7 +420,10 @@ pub(super) async fn at_link(
             host: host.to_ascii_lowercase(),
             repo: repo.clone(),
         },
-        TrackerRef::Boards { project } => Place::Boards(BoardsProject::parse(project)?),
+        TrackerRef::Boards { project } => Place::Boards {
+            project: BoardsProject::parse(project)?,
+            repo: None,
+        },
     };
     let exposed = exposed(&place, std::slice::from_ref(repo), seen)
         .await
@@ -458,7 +474,10 @@ pub(super) fn run_place(
     repos: &WorkRepos,
 ) -> Result<Option<Place>> {
     if let Some(link) = boards::for_run(profile, plan, repos)? {
-        return Ok(Some(Place::Boards(link.project)));
+        return Ok(Some(Place::Boards {
+            repo: boards_repo(profile, plan, repos, &link.project),
+            project: link.project,
+        }));
     }
     Ok(Slot::for_run(profile, plan, repos)?.map(|(_, config)| Place::of_config(&config)))
 }
@@ -490,7 +509,10 @@ fn checked_place(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<Op
     }
     for slot in Slot::defaults(plan.kind) {
         if let Some(link) = boards_link(profile, *slot)? {
-            return Ok(Some(Checked::Untracked(Place::Boards(link.project))));
+            return Ok(Some(Checked::Untracked(Place::Boards {
+                project: link.project,
+                repo: None,
+            })));
         }
         if let Some(config) = TrackerConfig::load(&slot.path(profile))? {
             return Ok(Some(Checked::Untracked(Place::of_config(&config))));
@@ -638,13 +660,23 @@ pub(super) async fn at_filing(
     Ok(Some(config))
 }
 
-/// Where the stopped or restarted run `tracked` was tracked in Azure Boards.
-pub(super) fn boards_place(tracked: &TrackedRun) -> Result<Place> {
+/// Where `plan`'s stopped or restarted run `tracked`, which works in `repos`, was tracked in
+/// Azure Boards.
+pub(super) fn boards_place(
+    profile: &Profile,
+    plan: &Plan,
+    tracked: &TrackedRun,
+    repos: &WorkRepos,
+) -> Result<Place> {
     let project = tracked
         .repo
         .as_deref()
         .context("the run's Azure DevOps project is unknown")?;
-    Ok(Place::Boards(BoardsProject::parse(project)?))
+    let project = BoardsProject::parse(project)?;
+    Ok(Place::Boards {
+        repo: boards_repo(profile, plan, repos, &project),
+        project,
+    })
 }
 
 #[cfg(test)]
