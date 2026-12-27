@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-WAIT-SETTLES-4172",
+      "area": "plans",
+      "claim": "An overlap wait ends and its plan starts in one change, checked again as it is made: a step of the other plan that runs again after the watch looked keeps the wait, a Run after it put in its place still waits for the whole plan, and in both cases the plan counts as not started, so it holds no other plan. While a sign-off that can send a step back is still to be answered, a plan that starts and changes a file that step's text names waits for it, also if the step's commit didn't change that file. The feed says why each overlap wait ended, also while another still holds the plan. The waiting plan's cards say why its last wait ended even if the plan ends at once, and the Plans view still says that wait is over once the plan has ended.",
+      "tests": [
+        "lib::ui::plan_runs::a_change_after_the_watch_looked_keeps_the_plan_waiting_and_unstarted",
+        "lib::ui::plan_runs::a_sign_off_still_to_be_answered_holds_the_files_a_step_it_can_send_back_names",
+        "lib::ui::plan_runs::each_overlap_wait_says_in_the_feed_why_it_ended",
+        "lib::ui::plan_runs::a_plan_that_ends_at_once_still_shows_why_its_wait_ended",
+        "ui::the_plans_view_draws_an_arrow_per_wait_in_wait_order_ending_at_its_label"
+      ]
+    }
+  ]
+}

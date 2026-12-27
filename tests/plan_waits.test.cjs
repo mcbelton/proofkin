@@ -141,6 +141,20 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   context.renderTasks();
   assert.equal(drawn.length, 0);
 
+  // #4172: a wait for an overlap that ended before the plan it was for did says why, with no
+  // button; a wait whose plan is done says nothing here.
+  const over = "No longer waits for plan 7: plan 7's pull request #5 merged; its remaining step `live` changes no files";
+  steps = [{ ...step(undefined), plan_run: { waits: [
+    { wait: "plan 3", state: "met", text: "plan 3 is done" },
+    { wait: "plan 7", state: "met", text: over, why: over.slice("No longer waits for plan 7: ".length) },
+  ] } }];
+  context.renderTasks();
+  assert.equal(drawn.length, 1);
+  assert.equal(drawn[0].className, "task-meta plan-waits");
+  assert.equal(byClass(drawn[0], "badge").textContent, "Wait over");
+  assert.ok(drawn[0].textContent.includes(`${over}.`), drawn[0].textContent);
+  assert.equal(find(drawn[0], (n) => n.tag === "button"), undefined);
+
   // #2577: an urgent plan that waits for overlapping work says so in its first line, that the
   // plan conventions add the wait when a plan starts, with Start without waiting, which its
   // wait lines then leave out. Without priority urgent, or a wait for an overlap, it has none.
