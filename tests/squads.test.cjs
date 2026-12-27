@@ -79,6 +79,16 @@ renderSquads();
 assert.match(text(list.rows[0]), /w1 · waiting on GitHub · copilot/);
 const [status] = find(list.rows[0], (n) => n.attrs.text === " · waiting on GitHub · copilot");
 assert(status.attrs.title.includes("step ship: waiting for checks"));
+// With free slots and a queue its machine holds, it says what holds it, as the peer's badge does
+// (#4247).
+state.tasks = [{ step: "ship", target: "w1:app", status: "running", progress: {
+  phase: "queued", text: "waiting for memory: 4.7 GiB available, the floor is 6.4 GiB (next in line)" } }];
+w1.load = { running: 1, queued: 1, slots: 4 };
+renderSquads();
+assert.match(text(list.rows[0]), /w1 · 1 running · 1 queued: waiting for memory · copilot/);
+w1.load = { ...w1.load, running: 4 };
+renderSquads();
+assert.match(text(list.rows[0]), /w1 · 4 running · 1 queued · copilot/);
 delete w1.load;
 state.tasks = [];
 

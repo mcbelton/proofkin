@@ -104,9 +104,12 @@ pub(super) struct Slots {
     /// How many tasks joined the queue so far.
     arrivals: u64,
     pub(super) machine: Option<MachineInfo>,
+    /// What holds the checks waiting on the machine, as of `machine` ([`Machine::check_holds`]).
+    check_holds: Vec<String>,
     machine_load_failed: bool,
-    /// Why the next task waits with a slot free: the machine is short of resources.
-    held: Option<String>,
+    /// Why the next task waits with a slot free, what it waits for first: the machine is short
+    /// of resources, or runs as many tasks as its budget allows. Empty when neither holds it.
+    held: Vec<String>,
     /// The tasks it runs at once and that may wait for a slot, as its limits set them
     /// (`proofkin agent limits --tasks --queue`); none: the defaults.
     tasks: Option<u32>,
@@ -294,7 +297,7 @@ impl Slots {
     }
 
     fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
-        self.held = None;
+        self.held.clear();
         while self.holding.len() < self.task_slots() {
             // Take the first runnable task in the queue's order without reserving a slot for a
             // blocked folder.
@@ -305,8 +308,8 @@ impl Slots {
             else {
                 break;
             };
-            if let Some(why) = machine.and_then(Machine::hold_task) {
-                self.held = Some(why);
+            self.held = machine.map(Machine::task_holds).unwrap_or_default();
+            if !self.held.is_empty() {
                 break;
             }
             let running = match machine.map(Machine::start_task) {
@@ -314,8 +317,10 @@ impl Slots {
                 Some(Ok(Some(running))) => Some(running),
                 Some(Ok(None)) => {
                     // Another agent on this machine took the last task of its budget.
-                    let why = machine.and_then(Machine::hold_task);
-                    self.held = why.or_else(|| Some(MACHINE_FULL.to_owned()));
+                    self.held = machine.map(Machine::task_holds).unwrap_or_default();
+                    if self.held.is_empty() {
+                        self.held.push(MACHINE_FULL.to_owned());
+                    }
                     break;
                 }
                 Some(Err(error)) => {
@@ -352,16 +357,21 @@ impl Slots {
                 None
             }
         };
-        let changed = self.machine != next;
+        let check_holds = next
+            .as_ref()
+            .map(|load| machine.check_holds(load))
+            .unwrap_or_default();
+        let changed = self.machine != next || self.check_holds != check_holds;
         self.machine = next;
+        self.check_holds = check_holds;
         changed
     }
 
     /// Whether a task held back for resources can start now, or waits for another reason.
     fn hold_changed(&self, machine: Option<&Machine>) -> bool {
         !self.queue.is_empty()
-            && self.held.is_some()
-            && machine.and_then(Machine::hold_task) != self.held
+            && !self.held.is_empty()
+            && machine.map(Machine::task_holds).unwrap_or_default() != self.held
     }
 
     fn queue_reports(&self, shares: &ShareStore, agent: &str) -> Vec<(TaskId, String)> {
@@ -377,7 +387,8 @@ impl Slots {
                     ),
                     None => (
                         self.held
-                            .clone()
+                            .first()
+                            .cloned()
                             .unwrap_or_else(|| format!("waiting for a free slot on {agent}")),
                         &mut agent_ahead,
                     ),
@@ -430,6 +441,13 @@ impl Slots {
             folders: None,
             housekeeping: self.housekeeping,
             queue: self.queue_of(peer),
+            // The last fill's holds stay after the queue empties.
+            queue_holds: if self.queue.is_empty() {
+                Vec::new()
+            } else {
+                self.held.clone()
+            },
+            check_holds: self.check_holds.clone(),
             quota: None,
         }
     }
@@ -473,14 +491,14 @@ impl Slots {
                 .is_some_and(|budget| machine.tasks_running >= budget)
                 || machine.under_floor().is_some()
         });
-        let held = self.held.is_some() && !self.queue.is_empty();
+        let held = !self.held.is_empty() && !self.queue.is_empty();
         let free = self.task_slots().saturating_sub(self.holding.len());
         serves && !paused && !machine_full && !held && free > self.queue.len()
     }
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
-    /// withheld from it (#1214): its slots and whether there's room, without the machine or
-    /// what the agent's work keeps on it.
+    /// withheld from it (#1214): its slots and whether there's room, without the machine, what
+    /// it holds the queue or its checks for, or what the agent's work keeps on it.
     fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
         let mut load = self.load_for(peer, serves, paused);
         if let Message::Load {
@@ -488,6 +506,8 @@ impl Slots {
             room,
             machine_withheld,
             housekeeping,
+            queue_holds,
+            check_holds,
             ..
         } = &mut load
         {
@@ -495,6 +515,8 @@ impl Slots {
             *room = Some(self.has_room(serves, paused));
             *machine_withheld = true;
             *housekeeping = None;
+            queue_holds.clear();
+            check_holds.clear();
         }
         load
     }
@@ -1085,7 +1107,7 @@ mod tests {
         slots.fill(&shares, Some(&machine));
         assert!(slots.holding.contains_key(&id));
         assert!(started.try_recv().is_ok());
-        assert_eq!(slots.held, None);
+        assert!(slots.held.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1100,8 +1122,8 @@ mod tests {
         slots.waiting.insert((peer, 2), WaitKind::Owner);
         slots.waiting.insert((peer, 3), WaitKind::Team);
         slots.fill(&shares, Some(&machine));
-        assert_eq!(
-            slots.held, None,
+        assert!(
+            slots.held.is_empty(),
             "they hold no slot, so nothing holds them back"
         );
         assert!(!slots.hold_changed(Some(&machine)));
@@ -1110,7 +1132,7 @@ mod tests {
         let mut started = queued(&mut slots, (peer, 4));
         slots.fill(&shares, Some(&machine));
         assert!(started.try_recv().is_err());
-        assert!(slots.held.is_some());
+        assert!(!slots.held.is_empty());
         let Message::Load { waiting, .. } = slots.load_for(&peer, true, false) else {
             panic!("a load report");
         };
@@ -1267,7 +1289,174 @@ mod tests {
         assert!(b.hold_changed(Some(&other)), "the agent looks again");
         b.fill(&shares, Some(&other));
         assert!(fourth.try_recv().is_ok());
-        assert_eq!(b.held, None);
+        assert!(b.held.is_empty());
+    }
+
+    /// Issue #4247: an agent's load tells what its machine holds its queue for, whoever's tasks
+    /// wait: every reason, what its next task waits for first. It tells none with only tasks that
+    /// wait for a folder, with nothing queued, or to a peer its machine's readings are withheld
+    /// from (#1214), and none for memory an agent doesn't look at
+    /// (`PROOFKIN_RESOURCE_FLOORS=off`).
+    #[test]
+    fn a_load_tells_what_the_machine_holds_the_queue_for() {
+        let home = tempfile::tempdir().unwrap();
+        let (_fake, machine) = short_of_memory(home.path());
+        let budget = ResourceLimits {
+            machine_tasks: Some(1),
+            ..ResourceLimits::default()
+        };
+        machine.set_limits(budget);
+        let _running = machine.start_task().unwrap().expect("the budget has room");
+        let mut shares = ShareStore::default();
+        shares.add("app", home.path(), crate::Access::Full).unwrap();
+        shares
+            .set_task_limit("app", std::num::NonZeroU32::new(1))
+            .unwrap();
+        let boss = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let told = |load: Message| match load {
+            Message::Load { queue_holds, .. } => queue_holds,
+            other => panic!("a load report: {other:?}"),
+        };
+        let none = Vec::<String>::new();
+
+        // Another boss's task waits only for its folder.
+        let mut slots = Slots::default();
+        let in_app = HeldTask {
+            folder: Some("app".into()),
+            _machine: None,
+        };
+        slots.holding.insert((other, 1), in_app);
+        let (ready, _started) = oneshot::channel();
+        slots.enqueue((other, 2), Some("app".into()), None, ready);
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(told(slots.load_for(&boss, true, false)), none);
+
+        // Its next one waits for the machine.
+        let _third = queued(&mut slots, (other, 3));
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(
+            told(slots.load_for(&boss, true, false)),
+            [
+                "waiting for memory: 1.4 GiB available, the floor is 2 GiB",
+                "waiting for a free slot on this machine: 1 of 1 in use",
+            ]
+        );
+        assert_eq!(told(slots.load_without_machine(&boss, true, false)), none);
+        slots.queue.clear();
+        assert_eq!(told(slots.load_for(&boss, true, false)), none);
+
+        // An agent there that doesn't look at the memory.
+        let unlooking = Machine::open(home.path()).unwrap();
+        unlooking.set_limits(budget);
+        let _fourth = queued(&mut slots, (other, 4));
+        slots.fill(&shares, Some(&unlooking));
+        assert_eq!(
+            told(slots.load_for(&boss, true, false)),
+            ["waiting for a free slot on this machine: 1 of 1 in use"]
+        );
+    }
+
+    /// Issue #4247: a boss knows what holds a peer's queue when only another boss's task waits
+    /// there, and that nothing does once that clears.
+    #[tokio::test]
+    async fn a_boss_hears_what_holds_another_bosss_queued_task() {
+        let home = tempfile::tempdir().unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        worker.machine_home = Some(home.path().to_path_buf());
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        let elsewhere = Machine::open(home.path()).unwrap();
+        let running = elsewhere.start_task().unwrap().expect("no budget yet");
+        worker.inner.apply_limits(ResourceLimits {
+            machine_tasks: Some(1),
+            ..ResourceLimits::default()
+        });
+        boss.connect(worker.addr()).await.unwrap();
+
+        let (view, id) = (&boss, worker.id());
+        let wait_for = |holds: &'static [&'static str]| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while view.queue_at(&id).is_none_or(|queue| queue.holds != holds) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the boss knows what holds the peer's queue");
+        };
+        let other = SecretKey::generate().public();
+        let (_place, started) = worker
+            .inner
+            .queue_task(&other, 1, None, None, false)
+            .unwrap();
+        wait_for(&["waiting for a free slot on this machine: 1 of 1 in use"]).await;
+        drop(running);
+        wait_for(&[]).await;
+        started.await.expect("the task starts");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4247: a boss knows what holds the checks waiting on a peer's machine, and that
+    /// nothing does once they run; a peer its readings are withheld from (#1214) isn't told.
+    #[tokio::test]
+    async fn a_boss_hears_what_holds_a_peers_waiting_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let report = Machine::open(home.path()).unwrap().load().unwrap().unwrap();
+        let limit = std::num::NonZeroUsize::new(report.check_slots.unwrap() as usize).unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        worker.machine_home = Some(home.path().to_path_buf());
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_path_buf(),
+            limit,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let every_slot = slots.acquire_with(None, true, |_| {}).await.unwrap();
+        let waiter = tokio::spawn(async move { slots.acquire(|_| {}).await });
+        let (view, id) = (&boss, worker.id());
+        let wait_for = |holds: Vec<String>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while view
+                    .queue_at(&id)
+                    .is_none_or(|queue| queue.check_holds != holds)
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the boss knows what holds the peer's checks");
+        };
+        wait_for(vec![crate::check_slots::waiting_text(limit.get())]).await;
+        let withheld = {
+            let slots = worker.inner.slots.lock().unwrap();
+            slots.load_without_machine(&boss.id(), true, false)
+        };
+        let Message::Load { check_holds, .. } = withheld else {
+            panic!("a load report");
+        };
+        assert!(check_holds.is_empty());
+        drop(every_slot);
+        waiter.await.unwrap().unwrap();
+        wait_for(Vec::new()).await;
+        boss.shutdown().await;
+        worker.shutdown().await;
     }
 
     /// Issue #1670: while a pull request step's round waits for a slot, its reports name the
