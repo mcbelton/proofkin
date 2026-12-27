@@ -520,6 +520,37 @@ async function repositoryCases() {
   folder("web").checked = true;
   await fire(field("form"), "submit");
   assert.deepEqual(posts.slice(2).map((p) => p.repo), ["web", "org/typed"]);
+
+  // The agent ignores case in an offer's name: a second folder would change the first's offer.
+  github.repos.push({ name: "zed", slug: "org/zed", host: "github.com" },
+    { name: "Tool", slug: "org/tool-one", host: "github.com" }, { name: "tool", slug: "org/tool-two", host: "github.com" });
+  info.folders.push("zed", "Tool", "tool");
+  await page.loadPeerReviews();
+  folder("Tool").checked = folder("tool").checked = box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.equal(posts.length, 4, "neither of two chosen folders that clash is saved");
+  assert.match(field("repo-problem").textContent, /both Tool and tool: .*only in capitals/);
+  folder("tool").checked = false;
+  await fire(field("form"), "submit");
+  assert.equal(posts[4].repo, "Tool");
+  folder("tool").checked = box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.equal(posts.length, 5, "a folder that clashes with a saved offer isn't saved");
+  assert.match(field("repo-problem").textContent, /both Tool and tool/);
+
+  // Another client adds the clashing offer while this save runs.
+  const saved = info.offers.find((o) => o.repo === "Tool");
+  info.offers = info.offers.filter((o) => o !== saved);
+  await page.loadPeerReviews();
+  const { api } = page;
+  page.api = (path, options) => {
+    if (options?.method === "POST") info.offers.push(saved);
+    return api(path, options);
+  };
+  folder("zed").checked = true;
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts.slice(5).map((p) => p.repo), ["zed"]);
+  assert.match(field("error").textContent, /Saved: zed .*Not saved: Can't review both Tool and tool/);
   console.log("ok: Repository validates, supports Space and saves one offer per linked repository");
 }
 

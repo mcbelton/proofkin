@@ -2117,6 +2117,13 @@ function renderPeerReviewFolders() {
     : peerReviews.folders?.length ? "Linked folder details are unavailable." : "No shared folders linked to GitHub yet." }));
 }
 
+/** Why `repo` can't be reviewed besides `others`, or "": the agent ignores case in an offer's
+ * name, so saving folder "app" would change the offer for folder "App" instead of adding one. */
+function peerReviewNameClash(repo, others) {
+  const other = others.find((o) => o.repo.toLowerCase() === repo.toLowerCase());
+  return other ? `Can't review both ${other.repo} and ${repo}: their names differ only in capitals. Share one of the folders under another name.` : "";
+}
+
 function peerReviewTargets() {
   const group = $("#peer-reviews-repo");
   const editing = $("#peer-reviews-editing").dataset.repo;
@@ -2138,6 +2145,8 @@ function peerReviewTargets() {
     if (!folder || folder.reviewed || folder.key !== input.dataset.repo) {
       return { field: group, text: "The linked repositories changed. Choose the folders again." };
     }
+    const clash = peerReviewNameClash(folder.name, [...peerReviews.offers, ...chosen.values()]);
+    if (clash) return { field: group, text: clash };
     chosen.set(folder.key, { repo: folder.name, label: `${folder.name} (${folder.repo})`, input, id: folder.key });
   }
   if (repo) {
@@ -2400,6 +2409,11 @@ async function savePeerReviews(event) {
           }
           if (reviewed.has(id)) {
             failed.push(`Already reviewing ${label}. Use Edit to check the settings.`);
+            continue;
+          }
+          const clash = peerReviewNameClash(repo, peerReviews.offers);
+          if (clash) {
+            failed.push(clash);
             continue;
           }
         }
