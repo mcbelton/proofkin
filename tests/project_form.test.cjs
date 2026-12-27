@@ -163,8 +163,8 @@ async function errors() {
 }
 
 /** Change… shows each repository as the project names it, and its tracker only if it has one: the
- * first repository given, used for want of one, stays unnamed and first when another lands
- * before it, so that a save without edits changes nothing. */
+ * first repository given, used for want of one, stays unnamed and is sent as `first`, so that the
+ * project stays tracked as it whatever lands before it. */
 async function changes() {
   const listed = (repo) => ({ repo, slug: repo === AZURE ? "acme/Shop App/api" : repo, host: null, folders: [] });
   const project = (list, more) => ({ name: "shop", repos: list.map(listed), first: null, ...more });
@@ -181,32 +181,31 @@ async function changes() {
     assert.equal(tracker.value, shown);
     const names = changed.repos.map((r) => r.repo);
     assert.equal(repos.value, names.join("\n"));
-    assert.ok(hint.textContent.includes("Empty: the first repository, or"), hint.textContent);
-    assert.deepEqual(await save(), [{ name: "shop", repos: names, ...(shown ? { tracker: shown } : {}) }]);
+    const empty = shown ? "the first repository, or" : `${names[0]}, the first this project was given`;
+    assert.ok(hint.textContent.includes(`Empty: ${empty}`), hint.textContent);
+    assert.deepEqual(await save(), [{ name: "shop", repos: names, ...(shown ? { tracker: shown } : { first: names[0] }) }]);
   }
 
   const [infra, api, web] = ["acme/infra", "acme/api", "acme/web"];
-  const HOSTED = "acme.ghe.com/acme/web";
-  // Each: the project, what is typed over its repositories (null: nothing), and what is sent.
-  for (const [changed, typed, wanted] of [
-    [later([infra, api, web], web), null, { repos: [web, infra, api], order: [infra, api, web] }],
-    [later([web, AZURE], AZURE), null, { repos: [AZURE, web], order: [web, AZURE] }],
-    // Another order, and its host named or left out, keep it.
-    [later([infra, api, web], web), [api, web, infra], { repos: [web, api, infra], order: [api, web, infra] }],
-    [later([api, web], web), [api, HOSTED], { repos: [HOSTED, api], order: [api, HOSTED] }],
-    [later([api, HOSTED], HOSTED), [api, web], { repos: [web, api], order: [api, web] }],
-    // Named twice, it is sent twice, for the agent to refuse.
-    [later([api, web], web), [api, web, web], { repos: [web, api, web], order: [api, web, web] }],
-    // Landing first, or gone, the first is the first.
-    [later([api, web], web), [web, api], { repos: [web, api] }],
-    [later([api, web], web), [api, infra], { repos: [api, infra] }],
+  // Each: the project, what is typed over its repositories (null: nothing), and the first sent,
+  // which the agent finds among them in any form.
+  for (const [changed, typed, first] of [
+    [later([infra, api, web], web), null, web],
+    [later([web, AZURE], AZURE), [web, "git@ssh.dev.azure.com:v3/acme/Shop%20App/api"], AZURE],
+    // The first landed first too: another order keeps it.
+    [project([api, web], { tracker: api, names_tracker: false }), [web, api], api],
   ]) {
     sandbox.openProjectDialog(changed, opener);
     assert.equal(tracker.value, "");
-    assert.ok(hint.textContent.includes(`Empty: ${changed.first}, the first this project was given`), hint.textContent);
+    assert.ok(hint.textContent.includes(`Empty: ${first}, the first this project was given`), hint.textContent);
     if (typed) repos.value = typed.join("\n");
-    assert.deepEqual(await save(), [{ name: "shop", ...wanted }]);
+    assert.deepEqual(await save(), [{ name: "shop", repos: typed ?? changed.repos.map((r) => r.repo), first }]);
   }
+  // A tracker taken out: the first repository listed is the first.
+  sandbox.openProjectDialog(project([api, web], { tracker: "acme/tasks", names_tracker: true }), opener);
+  tracker.value = "";
+  repos.value = `${web}\n${api}`;
+  assert.deepEqual(await save(), [{ name: "shop", repos: [web, api] }]);
   sandbox.openProjectDialog(later([api, web], web), opener);
   tracker.value = "acme/tasks";
   assert.deepEqual(await save(), [{ name: "shop", repos: [api, web], tracker: "acme/tasks" }]);

@@ -575,16 +575,11 @@ function projectRepoRow(r) {
       : null);
 }
 
-/** What to send to save `names`, the repositories in the order they land, without a tracker: the
- * project is then tracked as the one given first, so `first`, the one it is tracked as now though
- * another lands before it, stays given first while it is among them, with or without its host. */
-function projectReposTracked(names, first) {
-  if (!first) return { repos: names };
-  const [was, now] = [first.toLowerCase(), names.map((n) => n.toLowerCase())];
-  let i = now.indexOf(was);
-  if (i < 0) i = now.findIndex((n) => n.endsWith(`/${was}`) || was.endsWith(`/${n}`));
-  if (i <= 0) return { repos: names };
-  return { repos: [names[i], ...names.filter((_, at) => at !== i)], order: names };
+/** The repository project `p` is tracked as when it names no tracker: the one it was given first,
+ * which `first` says only when another lands before it. Null for a new project, or one that names
+ * a tracker. */
+function projectFirst(p) {
+  return p && !p.names_tracker ? p.first ?? p.repos[0]?.repo ?? null : null;
 }
 
 /** The Projects card: each project's repositories in the order their changes land, with their
@@ -640,8 +635,9 @@ function openProjectDialog(project = null, opener = $("#add-project-btn")) {
   name.readOnly = !!project;
   $("#project-repos").value = (project?.repos ?? []).map((r) => r.repo).join("\n");
   $("#project-tracker").value = project?.names_tracker ? project.tracker : "";
-  $("#project-tracker-first").textContent = project?.first
-    ? `${project.first}, the first this project was given, while it is listed above, else the first repository`
+  const first = projectFirst(project);
+  $("#project-tracker-first").textContent = first
+    ? `${first}, the first this project was given, while it is listed above, else the first repository`
     : "the first repository";
   $("#project-dialog").showModal();
   (project ? $("#project-repos") : name).focus();
@@ -681,12 +677,13 @@ async function submitProject(e) {
   const name = $("#project-name").value.trim();
   const repos = projectFormRepos();
   const tracker = $("#project-tracker").value.trim();
+  const first = projectFirst(projectEditing);
   // The fields can change while it saves: a refusal is of what they said now.
   const typed = Object.fromEntries(["project-name", "project-repos", "project-tracker"].map((id) => [id, $(`#${id}`).value]));
   try {
     await busyButton(submit, "Saving…", () => api("/api/projects", {
       method: "POST",
-      body: JSON.stringify({ name, ...(tracker ? { repos, tracker } : projectReposTracked(repos, projectEditing?.first)) }),
+      body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : first ? { first } : {}) }),
     }));
     $("#project-dialog").close();
     toast(`Project ${name} saved`);

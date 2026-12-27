@@ -109,7 +109,7 @@ impl Named {
 }
 
 /// Whether `a` and `b` are the same host: Azure Repos has several.
-fn same_host(a: &str, b: &str) -> bool {
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
     let azure = |host| RepoHost::of_host(host) == RepoHost::AzureRepos;
     a.eq_ignore_ascii_case(b) || (azure(a) && azure(b))
 }
@@ -237,6 +237,23 @@ impl Project {
             tracker,
             first,
         })
+    }
+
+    /// It, still tracked as `first`, the repository it was given first before a change, while
+    /// that is one of its repositories in any form, with or without its host, and it names no
+    /// tracker.
+    pub(crate) fn still_first(mut self, first: &str) -> Self {
+        let was = Named::saved(first);
+        let at = self.repos.iter().position(|repo| {
+            let now = Named::saved(repo);
+            now.is(was.host.as_deref(), &was.slug) || was.is(now.host.as_deref(), &now.slug)
+        });
+        if self.tracker.is_none()
+            && let Some(at) = at
+        {
+            self.first = (at > 0).then(|| self.repos[at].clone());
+        }
+        self
     }
 
     /// The tracker it names, else the first repository it was given.
@@ -1087,6 +1104,39 @@ web-pr after web pr @dev:web
     /// Why a project of `repos` tracked in `tracker` is refused.
     fn refusal(repos: &[&str], tracker: Option<&str>) -> String {
         format!("{:#}", project(repos, tracker).unwrap_err())
+    }
+
+    #[test]
+    fn a_changed_project_stays_tracked_as_its_first_repository_in_any_form() {
+        let first = |repos: &[&str], tracker: Option<&str>, was: &str| {
+            project(repos, tracker).unwrap().still_first(was).first
+        };
+        let hosted = "acme.ghe.com/acme/web";
+        for (now, was, kept) in [
+            (
+                "git@ssh.dev.azure.com:v3/acme/Shop%20App/api",
+                AZURE_API,
+                AZURE_API,
+            ),
+            (
+                "https://acme.visualstudio.com/Shop%20App/_git/api",
+                AZURE_API,
+                AZURE_API,
+            ),
+            ("https://acme.ghe.com/acme/web.git", hosted, hosted),
+            (hosted, "acme/web", hosted),
+            ("Acme/Web", hosted, "Acme/Web"),
+        ] {
+            let first = first(&["acme/infra", now], None, was);
+            assert_eq!(first.as_deref(), Some(kept), "{now}");
+        }
+        // Landing first, gone or on another host, or with a tracker named, none is kept.
+        assert_eq!(first(&["acme/web", "acme/api"], None, "acme/web"), None);
+        assert_eq!(first(&["acme/infra", "acme/api"], None, "acme/web"), None);
+        let other = "github.com/acme/web";
+        assert_eq!(first(&["acme/infra", other], None, hosted), None);
+        let tracked = first(&["acme/infra", "acme/web"], Some("acme/tasks"), "acme/web");
+        assert_eq!(tracked, None);
     }
 
     #[test]

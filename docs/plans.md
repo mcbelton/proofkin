@@ -3172,8 +3172,10 @@ proofkin project remove shop --profile boss
   also when another lands before it, while the form lists that one. Each project also has **Lead**,
   which opens a new [lead session](lead-sessions.md#the-lead-tab) on it, and **Documents**, which shows
   [its repositories' documents](specs-and-design.md#the-documents-view).
-- **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
-  or replaces one, and `DELETE /api/projects/{name}` removes it. A `400` answer's `field` says
+- **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?, "first"?}`
+  creates or replaces one, and `DELETE /api/projects/{name}` removes it. Without a tracker, the
+  project is tracked as `first` while that is one of `repos`, in any form, with or without its
+  host, else as the first of `repos`. A `400` answer's `field` says
   which of `name`, `repos` and `tracker` its `error` is about. `GET /api/state` lists them as
   `projects`, each with its `name`, its `tracker` (when it names none, the tracker its first
   repository maps to, `no tracker (…)` for `off`, else that repository, or its project's `ado:`

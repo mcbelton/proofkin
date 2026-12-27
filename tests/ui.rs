@@ -16170,6 +16170,21 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     );
     assert!(home.path().join("boss/projects.json").is_file());
 
+    // Changed without a tracker, it stays tracked as its first repository, though its URL is
+    // written in another form and another repository lands before it.
+    let azure = "https://dev.azure.com/acme/shop/_git/api";
+    let changed = json!({
+        "name": "shop",
+        "repos": ["acme/web", "git@ssh.dev.azure.com:v3/acme/shop/api"],
+        "first": azure,
+    });
+    let changed = boss.call("POST", "/api/projects", Some(changed)).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(repos(&state), ["acme/web", azure]);
+    assert_eq!(state["projects"][0]["first"], azure);
+    assert_eq!(state["projects"][0]["tracker"], "ado:acme/shop");
+
     let changed = json!({
         "name": "shop",
         "repos": ["acme/api", "acme/web"],

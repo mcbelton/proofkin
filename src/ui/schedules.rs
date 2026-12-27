@@ -603,6 +603,10 @@ pub(super) struct ProjectBody {
     order: Vec<String>,
     #[serde(default)]
     tracker: Option<String>,
+    /// The repository a project changed without a tracker stays tracked as, while it is among
+    /// `repos` in any form.
+    #[serde(default)]
+    first: Option<String>,
 }
 
 impl ProjectBody {
@@ -634,6 +638,10 @@ pub(super) async fn save_project(
         refused["field"] = body.refused_field().into();
         (status, Json(refused))
     })?;
+    let project = match &body.first {
+        Some(first) => project.still_first(first),
+        None => project,
+    };
     crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
         store.set(project.clone());
         Ok(())
