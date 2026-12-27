@@ -4,16 +4,18 @@
 //! A fact counts only if every check it names passed in its first run on the fix's commit, or on
 //! a merge commit CI ran for that commit: the merge of the pull request's base that the round's
 //! push put on the fix (#2804), as the fact names it, or the commit the pull request merged as
-//! when that merges the fix. A check that failed first and passed when it ran again on the same
-//! commit is flaky, and one that passed only on a later commit, such as another merge into the
-//! fix, was fixed by that commit. A check whose first run can't be told doesn't count.
+//! when that merges the fix, or that published merge of it. A check that failed first and passed
+//! when it ran again on the same commit is flaky, and one that passed only on a later commit,
+//! such as another merge into the fix, was fixed by that commit. A check whose first run can't
+//! be told doesn't count.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::{Github, Kind, MAX_NAME, MergedPull, Observed, full_commit, git, line, name};
+use super::{Github, Kind, MAX_NAME, MergedPull, Observed, full_commit, git, line};
+use crate::evidence::sha256_hex;
 use crate::github::Repo;
 
 const PER_PAGE: usize = 100;
@@ -40,7 +42,7 @@ enum Verdict {
     Refused,
 }
 
-/// Each check's verdict, by its name as a fact keeps it.
+/// Each check's verdict, by the digest of its exact name, as a fact keeps it.
 type Verdicts = BTreeMap<String, Verdict>;
 
 /// A merge commit, and the commit it merged that CI ran it for.
@@ -136,7 +138,8 @@ async fn merge_commits(
 
 /// Whether every check `fact` names passed in its first run on `commit` or on one of the
 /// `merges` of it, and was refused on none of them. Of those on the branch, only the one the
-/// fact says its round published counts.
+/// fact says its round published counts, and the pull request's own merge commit counts too when
+/// it merges that one, not later work on it.
 async fn fixed(
     github: &dyn Github,
     repo: &Repo,
@@ -145,9 +148,18 @@ async fn fixed(
     merges: &[Merge],
 ) -> Result<bool> {
     let mut all = verdicts(github, repo, commit).await?;
+    let of_fix = |merge: &Merge| merge.of.eq_ignore_ascii_case(commit);
+    let is_published = |merge: &Merge| {
+        merge.on_branch && of_fix(merge) && merge.commit.eq_ignore_ascii_case(&fact.merge)
+    };
+    let published = merges.iter().any(is_published);
     for merge in merges {
-        let counts = !merge.on_branch || merge.commit.eq_ignore_ascii_case(&fact.merge);
-        if !counts || !merge.of.eq_ignore_ascii_case(commit) {
+        let counts = if merge.on_branch {
+            is_published(merge)
+        } else {
+            of_fix(merge) || (published && merge.of.eq_ignore_ascii_case(&fact.merge))
+        };
+        if !counts {
             continue;
         }
         for (check, there) in verdicts(github, repo, &merge.commit).await? {
@@ -164,17 +176,21 @@ async fn fixed(
     Ok(!named.is_empty() && named.iter().all(passed))
 }
 
-/// The checks `fact` names. None when they can't be told: a name was cut, or an older worker
-/// only joined them with ", ", which a name can hold too (as a matrix job's).
-fn named(fact: &Observed) -> &[String] {
-    let names: &[String] = match fact.checks.as_slice() {
-        [] if fact.check.contains(", ") => &[],
-        [] => std::slice::from_ref(&fact.check),
-        names => names,
-    };
+/// The digests of the exact names of the checks `fact` names. An older worker's fact only shows
+/// the names, so it has none when what it shows can stand for another name: a cut one, several
+/// joined with ", ", which a name can hold too (as a matrix job's), or one with a "'" that was a
+/// backtick, or a "[" or "@" that starts what stands for redacted text or a login.
+fn named(fact: &Observed) -> Vec<String> {
+    if !fact.checks.is_empty() {
+        return fact.checks.clone();
+    }
+    let shown = &fact.check;
     // A cut that left a space last lost it when the fact was cleaned again.
-    let cut = |name: &String| name.chars().count() + 1 >= MAX_NAME;
-    if names.iter().any(cut) { &[] } else { names }
+    let cut = shown.chars().count() + 1 >= MAX_NAME;
+    if cut || shown.contains(", ") || shown.contains(['\'', '[', '@']) {
+        return Vec::new();
+    }
+    vec![sha256_hex(shown.as_bytes())]
 }
 
 /// How each check run and commit status went on `commit`. Checks of one name in several check
@@ -225,8 +241,7 @@ async fn verdicts(github: &dyn Github, repo: &Repo, commit: &str) -> Result<Verd
     }
     let mut all = Verdicts::new();
     for (check, here) in found {
-        let shown = name(&crate::pulls::ci::shown_name(&check));
-        let verdict = all.entry(shown).or_insert(here);
+        let verdict = all.entry(sha256_hex(check.as_bytes())).or_insert(here);
         *verdict = match (*verdict, here) {
             (Verdict::Refused, _) | (_, Verdict::Refused) => Verdict::Refused,
             (Verdict::NoResult, _) | (_, Verdict::NoResult) => Verdict::NoResult,
@@ -319,6 +334,7 @@ mod tests {
     use super::super::{Thread, gather_each, lessons, merged_pulls};
     use super::*;
     use crate::factory::draft::tests::Scripted;
+    use crate::pulls::ci::shown_name;
 
     const BOTH: [&str; 2] = ["ci-1", "review-1"];
     const REVIEW: [&str; 1] = ["review-1"];
@@ -330,8 +346,12 @@ mod tests {
 
     /// The fact of a CI fix of `checks` whose push published `merge` on it, if one.
     fn fact(g: &Gathering, checks: &[&str], merge: Option<&str>) -> Observed {
-        let names: Vec<String> = checks.iter().map(|&check| check.to_owned()).collect();
-        Observed::ci_fix(&names.join(", "), LOG, &g.fix, &[]).published(&names, merge)
+        let shown: Vec<String> = checks.iter().map(|check| shown_name(check)).collect();
+        let digest = |check: &&str| sha256_hex(check.as_bytes());
+        let digests: Vec<String> = checks.iter().map(digest).collect();
+        Observed::ci_fix(&shown.join(", "), LOG, &g.fix, &[])
+            .of_checks(&digests)
+            .published(merge)
     }
 
     fn ci_fix(g: &Gathering, check: &str) {
@@ -564,12 +584,88 @@ mod tests {
             github.ran(fix, "test", 2, "failure");
         });
         assert_eq!(twice.await, REVIEW);
-        // A fact that cut a check's name may name another check.
+        // An older worker's fact that cut a check's name may name another check.
         let long = "x".repeat(MAX_NAME);
-        let cut = offered(&long, |github, fix| {
-            github.ran(fix, &long, 1, "success");
+        let cut = offered_for(
+            |g| Observed::ci_fix(&long, LOG, &g.fix, &[]),
+            |github, fix| github.ran(fix, &long, 1, "success"),
+        );
+        assert_eq!(cut.await, REVIEW);
+    }
+
+    #[tokio::test]
+    async fn a_check_shown_as_a_ci_fixs_check_doesnt_stand_in_for_it() {
+        let (failed, other) = ("test `linux`", "test 'linux'");
+        assert_eq!(shown_name(failed), shown_name(other));
+        let own = offered(failed, |github, fix| {
+            github.ran(fix, failed, 1, "success");
+            github.ran(fix, other, 2, "failure");
+        });
+        assert_eq!(own.await, BOTH);
+        let missing = offered(failed, |github, fix| {
+            github.ran(fix, other, 1, "success");
+        });
+        assert_eq!(missing.await, REVIEW);
+        let status = offered(failed, |github, fix| github.status(fix, other, "success"));
+        assert_eq!(status.await, REVIEW);
+        // Nor do names that differ only past where a fact cuts them.
+        let long = ["a", "b"].map(|end| format!("{} {end}", "x".repeat(MAX_NAME)));
+        let cut = offered(&long[0], |github, fix| {
+            github.ran(fix, &long[1], 1, "success");
         });
         assert_eq!(cut.await, REVIEW);
+        // An older worker's fact only shows the name, which can be either's.
+        let old = offered_for(
+            |g| Observed::ci_fix(&shown_name(failed), LOG, &g.fix, &[]),
+            |github, fix| github.ran(fix, other, 1, "success"),
+        );
+        assert_eq!(old.await, REVIEW);
+    }
+
+    #[tokio::test]
+    async fn the_merge_of_a_ci_fixs_published_merge_counts_but_not_one_of_later_work_on_it() {
+        let (ci, none): (&[&str], &[&str]) = (&["ci-1"], &[]);
+        for (later, on_published, on_merged, expected) in [
+            (false, None, "success", ci),
+            (false, Some("success"), "success", ci),
+            (false, Some("success"), "failure", none),
+            (false, Some("failure"), "success", none),
+            (true, None, "success", none),
+            (true, Some("success"), "failure", ci),
+        ] {
+            let mut g = gathering().await;
+            let (dir, base) = (g.repo.path.clone(), g.merged.clone());
+            let tree = run_git(&dir, &["rev-parse", "HEAD^{tree}"]).await;
+            let commit = async |parents: &[&str], message: &str| {
+                let mut args = vec!["commit-tree", &tree, "-m", message];
+                for parent in parents {
+                    args.extend(["-p", parent]);
+                }
+                run_git(&dir, &args).await
+            };
+            let fix = commit(&[&base], "Fix").await;
+            let published = commit(&[&fix, &base], "Merge the base").await;
+            let work = commit(&[&published], "Later work").await;
+            let head = if later { &work } else { &published };
+            g.merged = commit(&[&base, head], "Merge the pull request").await;
+            g.fix = fix.clone();
+            let fact = fact(&g, &["test"], Some(&published));
+            told(&g.trace, "ship", Some(12), fact);
+            let github = github("MERGED", &g.merged);
+            let (of_base, of_fix, of_published) = ([&*base], [&*fix, &*base], [&*published]);
+            let mut commits: Vec<(&str, &[&str])> = vec![(&fix, &of_base), (&published, &of_fix)];
+            if later {
+                commits.push((&work, &of_published));
+            }
+            github.commits(12, &commits);
+            if let Some(conclusion) = on_published {
+                github.ran(&published, "test", 1, conclusion);
+            }
+            github.ran(&g.merged, "test", 2, on_merged);
+            let (offered, notices) = gathered(&g, &github).await;
+            assert_eq!(offered, expected, "{later} {on_published:?} {on_merged}");
+            assert!(notices.is_empty(), "{notices:?}");
+        }
     }
 
     #[tokio::test]

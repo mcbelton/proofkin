@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4149-3",
+      "area": "pull-requests",
+      "claim": "A CI-fix round's fact keeps a digest of each fixed check's exact name, so another check whose name only looks the same once redacted, cleaned or cut doesn't prove the fix; an older worker's fact whose shown name can be another check's doesn't count. The pull request's merge commit counts for the fix also when it merges the merge of the base that the round published on it: its first run can prove the fix, and its failed first run drops it. A merge commit of later work on that published merge doesn't count (issue #4149).",
+      "tests": [
+        "lib::repo_lessons::proven::a_check_shown_as_a_ci_fixs_check_doesnt_stand_in_for_it",
+        "lib::repo_lessons::proven::the_merge_of_a_ci_fixs_published_merge_counts_but_not_one_of_later_work_on_it"
+      ]
+    }
+  ]
+}

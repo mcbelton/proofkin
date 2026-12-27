@@ -119,7 +119,7 @@ const MAX_COMMENTS: usize = 3;
 const MAX_COMMENT: usize = 600;
 /// The longest check, test, file or step name a fact keeps.
 const MAX_NAME: usize = 200;
-/// The most checks a CI-fix round's fact names each by its own name.
+/// The most checks a CI-fix round's fact tells apart, each by its exact name's digest.
 const MAX_CHECKS: usize = 50;
 /// The most facts the boss keeps of one step during a run.
 const MAX_STEP_FACTS: usize = 20;
@@ -174,8 +174,9 @@ pub struct Observed {
     /// The check that failed: CI's job, or the step's check.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
-    /// For a CI-fix round: each check it fixed by its own name, which `check` joins with ", "
-    /// though a name can hold that too. Empty from an older worker, or past [`MAX_CHECKS`].
+    /// For a CI-fix round: the SHA-256 digest of each fixed check's exact name, as GitHub gives
+    /// it. `check` only shows the names: redacted, cut and joined with ", ", they can be another
+    /// check's too. Empty from an older worker, or past [`MAX_CHECKS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
     /// The test that failed, when its output names one.
@@ -272,11 +273,18 @@ impl Observed {
         }
     }
 
-    /// A CI-fix round's fact once it pushed: the names of the `checks` it fixed, and the `merge`
-    /// of the base its push published on its commit, if it merged one.
-    pub(crate) fn published(self, checks: &[String], merge: Option<&str>) -> Self {
+    /// A CI-fix round's fact, with the digests of the exact names of the `checks` it fixed.
+    pub(crate) fn of_checks(self, checks: &[String]) -> Self {
         Self {
-            checks: check_names(checks),
+            checks: check_digests(checks),
+            ..self
+        }
+    }
+
+    /// A CI-fix round's fact once it pushed: the `merge` of the base its push published on its
+    /// commit, if it merged one.
+    pub(crate) fn published(self, merge: Option<&str>) -> Self {
+        Self {
             merge: merge.unwrap_or_default().to_owned(),
             ..self
         }
@@ -308,7 +316,7 @@ impl Observed {
         Self {
             kind: self.kind,
             check: name(&self.check),
-            checks: check_names(&self.checks),
+            checks: check_digests(&self.checks),
             test: self
                 .test
                 .as_deref()
@@ -349,13 +357,14 @@ fn name(text: &str) -> String {
     clean(text, MAX_NAME)
 }
 
-/// Each of a CI-fix round's `checks` as its fact names it. None past [`MAX_CHECKS`], never only
-/// some: every one of them has to have passed.
-fn check_names(checks: &[String]) -> Vec<String> {
-    if checks.len() > MAX_CHECKS {
+/// The digests of a CI-fix round's `checks` as its fact keeps them. None past [`MAX_CHECKS`] or
+/// when one isn't a digest, never only some: every one of them has to have passed.
+fn check_digests(checks: &[String]) -> Vec<String> {
+    let digest = |id: &String| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if checks.len() > MAX_CHECKS || !checks.iter().all(digest) {
         return Vec::new();
     }
-    checks.iter().map(|check| name(check)).collect()
+    checks.to_vec()
 }
 
 /// A review comment as a fact keeps it: redacted first, as [`clean`] does, then cut to

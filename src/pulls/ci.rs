@@ -127,6 +127,8 @@ pub(crate) fn shown_name(name: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct FailedCheck {
     pub(crate) name: String,
+    /// The digest of its exact name: another check's `name` can look the same once shown.
+    pub(crate) name_hash: String,
     /// The failed job's run and job IDs.
     job: Option<(NonZeroU64, NonZeroU64)>,
     /// The failed Azure Pipelines build of a build validation on Azure Repos.
@@ -140,8 +142,9 @@ pub struct FailedCheck {
 /// What GitHub keeps of a failed check, including annotations even without a job log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeptCheck {
-    /// Compare attempts by the exact name, not the redacted name shown on the card.
-    CheckRun { id: NonZeroU64, name_hash: String },
+    CheckRun {
+        id: NonZeroU64,
+    },
     /// A commit status, as the rollup gave it.
     Status {
         state: String,
@@ -165,10 +168,7 @@ impl KeptCheck {
             .as_u64()
             .and_then(NonZeroU64::new)
             .or(job)?;
-        Some(Self::CheckRun {
-            id,
-            name_hash: crate::evidence::sha256_hex(check["name"].as_str()?.as_bytes()),
-        })
+        Some(Self::CheckRun { id })
     }
 }
 
@@ -267,6 +267,7 @@ pub(super) async fn failed_checks(
         let name = name.context("GitHub didn't name a failed check")?;
         let failed = FailedCheck {
             name: shown_name(name),
+            name_hash: crate::evidence::sha256_hex(name.as_bytes()),
             job,
             build: None,
             millis: run_millis(&check),
@@ -1552,6 +1553,7 @@ impl FailedCheck {
     /// [`crate::azure_repos::AzureRepos::build_log`]).
     pub(crate) fn azure_build(name: String, build: Option<NonZeroU64>) -> Self {
         Self {
+            name_hash: crate::evidence::sha256_hex(name.as_bytes()),
             name,
             job: None,
             build,
@@ -1568,7 +1570,7 @@ impl FailedCheck {
     /// Whether `other` is this failed check as the same attempt of it failed (#2086): the same
     /// check, with the same job, build, check run or status. Run again, it is another attempt.
     pub(crate) fn same_attempt(&self, other: &Self) -> bool {
-        self.name == other.name
+        self.name_hash == other.name_hash
             && self.job == other.job
             && self.build == other.build
             && self.kept == other.kept
@@ -1605,15 +1607,13 @@ impl FailedCheck {
         let wait = log_retry_wait();
         let api = GhApi::new(creds.clone());
         let passed = async || {
-            let Some(KeptCheck::CheckRun { name_hash, .. }) = &self.kept else {
-                return false;
-            };
             report.is_some()
+                && matches!(self.kept, Some(KeptCheck::CheckRun { .. }))
                 && run_status(creds, &target, &run, true)
                     .await
                     .is_some_and(|view| {
                         view.attempt > 1
-                            && waiting::passed_since(&view.jobs, name_hash, job_id.get())
+                            && waiting::passed_since(&view.jobs, &self.name_hash, job_id.get())
                     })
         };
         // The job's own log, read while its run went on, and when the round stops waiting for
@@ -2135,6 +2135,7 @@ impl FailedCheck {
     pub(crate) fn named(name: &str) -> Self {
         Self {
             name: name.to_owned(),
+            name_hash: crate::evidence::sha256_hex(name.as_bytes()),
             job: None,
             build: None,
             millis: None,

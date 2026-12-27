@@ -873,11 +873,8 @@ mod tests {
 
         let run = NonZeroU64::new(42).unwrap();
         let job = FailedCheck {
-            name: "test".to_owned(),
             job: Some((run, NonZeroU64::new(713).unwrap())),
-            build: None,
-            millis: None,
-            kept: None,
+            ..FailedCheck::named("test")
         };
         let mut report = CiLog::from_report("  TEST FAILED            agents::streams\n");
         report.read_artifacts(&job, &repo, &creds).await;

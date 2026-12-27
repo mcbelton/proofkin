@@ -2177,6 +2177,10 @@ impl Inner {
                 }
             };
             let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
+            let name_hashes: Vec<String> = failing
+                .iter()
+                .map(|failed| failed.name_hash.clone())
+                .collect();
             // The round's work, kept for its next try and handed on when its step moves, is
             // that of these checks.
             let checks = names.join(", ");
@@ -2479,7 +2483,8 @@ impl Inner {
                         let logs = retry.main.for_fix(&logs);
                         let logs = retry.flakes.for_fix(&logs);
                         let fact =
-                            crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths);
+                            crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths)
+                                .of_checks(&name_hashes);
                         if !changed {
                             retry.ci_instructions = CiInstructions::Checked { failures, caused };
                         }
@@ -2656,7 +2661,7 @@ impl Inner {
                 summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
             }
             let merge = kept.late.as_ref().and_then(|late| late.commit.as_deref());
-            let fact = kept.fact.clone().map(|fact| fact.published(&names, merge));
+            let fact = kept.fact.clone().map(|fact| fact.published(merge));
             Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, fact.map(Box::new)))
         }
         .await;
