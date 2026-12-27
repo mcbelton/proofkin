@@ -600,6 +600,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
         .into_iter()
         .map(|(plan, control)| {
             let mut changed = control.changed.lock().unwrap().clone();
+            let left = plan_left(&control, &tasks, &changed);
             let mut pulls: Vec<u64> = Vec::new();
             let mut tracked: Vec<&crate::tracker::IssueRef> = Vec::new();
             for (step, id) in &control.steps {
@@ -630,11 +631,47 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                 pulls,
                 waits_for: control.waits_for,
                 issues,
+                left,
             }
         })
         .collect();
     running.sort_by_key(|r| r.plan);
     running
+}
+
+/// What is left of the running plan of `control`, whose steps' cards are in `tasks` and whose
+/// steps' commits changed `changed`, once each pull request it opened has merged (#4172): none
+/// while one hasn't, or once a step ended without being done.
+fn plan_left(
+    control: &PlanControl,
+    tasks: &[TaskView],
+    changed: &crate::plan::waits::ChangedFiles,
+) -> Option<crate::plan::waits::Left> {
+    use crate::plan::waits::{Changes, Left};
+    let mut left = Left::default();
+    for step in &control.written.steps {
+        let id = *control.steps.get(&step.id)?;
+        let task = tasks.iter().find(|t| t.id == id)?;
+        match task.status {
+            "waiting" | "running" => {
+                let may = Changes::of(step, changed.get(&step.id));
+                left.steps.push((step.id.clone(), may));
+            }
+            "done" if step.pr || task.pull.is_some() => {
+                let seen = task.card.pull.as_ref();
+                if seen.is_none_or(|pull| pull.state != plan_view::PullState::Merged) {
+                    return None;
+                }
+                left.merged
+                    .extend(task.pull.as_ref().map(|pull| pull.number));
+            }
+            "done" => {}
+            _ => return None,
+        }
+    }
+    left.merged.sort_unstable();
+    left.merged.dedup();
+    Some(left)
 }
 
 /// Takes plan `plan_id`, whose run has ended, out of the running plans, marked as ending
@@ -665,7 +702,8 @@ const WAIT_POLL: Duration = Duration::from_secs(60);
 /// [`check_start`]) makes it wait for more first. `repo` is the plans' tracker repository. The
 /// plan view shows what it was started waiting for (`asked`, none for a run that resumes
 /// another) and the waits added since, each with whether GitHub said its issue is open and
-/// the plan here working on what it waits for (#1399).
+/// the plan here working on what it waits for (#1399). A wait the plan conventions added for an
+/// overlap with a plan ends once nothing left of that plan may change the files (#4172).
 async fn watch_waits(
     shared: AppState,
     plan_id: u64,
@@ -739,13 +777,27 @@ async fn watch_waits(
         let mut seen = Vec::new();
         for on in &waiting {
             let status = match &on.wait {
-                crate::plan::Wait::Plan(n) => waits::plan_status(
-                    &runs_dir,
-                    &running,
-                    &shared.ending,
-                    *n,
-                    seen_running.get(n).map(String::as_str),
-                ),
+                crate::plan::Wait::Plan(n) => {
+                    let status = waits::plan_status(
+                        &runs_dir,
+                        &running,
+                        &shared.ending,
+                        *n,
+                        seen_running.get(n).map(String::as_str),
+                    );
+                    let settled = (on.overlap && matches!(status, Status::Waiting(_)))
+                        .then(|| {
+                            waits::working_plan(&runs_dir, &running, &on.wait, repo.as_deref())
+                        })
+                        .flatten()
+                        .and_then(|r| {
+                            // Those it was added for, and those both plans change since.
+                            let mut files = files_of(on);
+                            files.extend(waits::both_change(&mine, r));
+                            r.settled(*n, &files)
+                        });
+                    settled.map_or(status, Status::Settled)
+                }
                 crate::plan::Wait::Issue(issue) => match issues.get(&on.wait.to_string()) {
                     Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
                     _ => {
@@ -764,8 +816,8 @@ async fn watch_waits(
         }
         // All it waits for is done, or cleared, so it reaches its start: the waits the check
         // there gives it hold it before these let it go (#1593).
-        if seen.iter().all(|(_, status)| matches!(status, Status::Met)) {
-            Box::pin(check_start(
+        if seen.iter().all(|(_, status)| status.over()) {
+            let found = Box::pin(check_start(
                 &shared,
                 plan_id,
                 &plan,
@@ -773,6 +825,11 @@ async fn watch_waits(
                 repo.as_deref(),
             ))
             .await;
+            // A plan with a step to do again meanwhile may change the files after all: the wait
+            // for it goes on.
+            seen.retain(|(wait, status)| {
+                !(matches!(status, Status::Settled(_)) && found.contains(wait))
+            });
         }
         // What it saw met, or blocked, and the waits it dropped are kept with the run before a
         // restart (#1800).
@@ -781,14 +838,41 @@ async fn watch_waits(
         // Not a real overlap already announced the release with its actor and source.
         pauses.drop_cleared();
         drop(section);
+        // A plan whose overlap no longer holds this one still runs, and may wait for this one
+        // now (#4172). Its owner may have had this one run after it again meanwhile.
+        {
+            let _starting = shared.starting.lock().unwrap();
+            let still = pauses.waits();
+            let over = plan_waits_for(
+                met.iter()
+                    .filter(|wait| !still.iter().any(|on| on.wait == **wait)),
+            );
+            if let Some(control) = shared.plans.lock().unwrap().get_mut(&plan_id) {
+                control.waits_for.retain(|n| !over.contains(n));
+            }
+        }
         for text in blocked {
             shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
         }
         if !met.is_empty() && pauses.waits().is_empty() {
-            let met: Vec<String> = met.iter().map(ToString::to_string).collect();
+            let paused = pauses.now();
+            let (settled, done): (Vec<_>, Vec<_>) = met
+                .iter()
+                .partition(|wait| paused.settled_by(wait).is_some());
+            let mut why: Vec<String> = Vec::new();
+            if !done.is_empty() {
+                let done: Vec<String> = done.iter().map(ToString::to_string).collect();
+                why.push(format!("{} is done", done.join(" and ")));
+            }
+            why.extend(
+                settled
+                    .iter()
+                    .filter_map(|wait| paused.settled_by(wait))
+                    .map(str::to_owned),
+            );
             shared.system(
                 "info",
-                format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
+                format!("Plan {plan_id} starts: {}", why.join(". Also, ")),
             );
         }
         let going = pauses.waits();
@@ -933,16 +1017,17 @@ pub(super) async fn plan_overlaps(
 /// they share another file now (#2346). With nothing to wait for, it has started, and holds the
 /// plans that reach their start after it. The checks run one at a time, holding
 /// [`Shared::starting`]: two checked at once would each see the other as not started, and both
-/// would start. `repo` is the plans' tracker repository.
+/// would start. `repo` is the plans' tracker repository. Gives what it found the plan must wait
+/// for, those it waited for already too.
 pub(super) async fn check_start(
     shared: &Shared,
     plan_id: u64,
     plan: &Plan,
     pauses: &crate::plan::RunPauses,
     repo: Option<&str>,
-) {
+) -> Vec<crate::plan::Wait> {
     if !shared.starting.lock().unwrap().contains(&plan_id) {
-        return;
+        return Vec::new();
     }
     let profile = shared.profile_now();
     let peers = shared.agent.peers();
@@ -957,7 +1042,7 @@ pub(super) async fn check_start(
     let mut starting = shared.starting.lock().unwrap();
     // Its owner may have started it without waiting meanwhile.
     if !starting.contains(&plan_id) {
-        return;
+        return Vec::new();
     }
     // What it must wait for, and of that what it didn't wait for yet: another check of it may
     // have added some already.
@@ -1000,10 +1085,10 @@ pub(super) async fn check_start(
     }
     if found.is_empty() {
         starting.remove(&plan_id);
-        return;
+        return found;
     }
     if added.is_empty() {
-        return;
+        return found;
     }
     if let Some(control) = shared.plans.lock().unwrap().get_mut(&plan_id) {
         control.waits_for.extend(plan_waits_for(&added));
@@ -1018,12 +1103,14 @@ pub(super) async fn check_start(
             names.join(" and ")
         ),
     );
+    found
 }
 
 /// The plans of `starting`, those that haven't started, that start before plan `plan_id` and
 /// reach their start now too (#1839): ahead of it by priority, then the order their owner set by
 /// hand, then the one started first; not paused, and waiting for nothing but plans that are
-/// done, as `running` (the plans running here) and the saved runs say.
+/// done, or that hold an overlap no more (#4172), as `running` (the plans running here) and the
+/// saved runs say.
 fn plans_ahead(
     shared: &Shared,
     plan_id: u64,
@@ -1045,6 +1132,11 @@ fn plans_ahead(
         let status = crate::plan::waits::plan_status(&runs_dir, running, &shared.ending, n, None);
         matches!(status, crate::plan::waits::Status::Met)
     };
+    let settled = |on: &crate::plan::WaitOn, waited: u64| {
+        on.overlap
+            && crate::plan::waits::working_plan(&runs_dir, running, &on.wait, None)
+                .is_some_and(|r| r.settled(waited, &on.files).is_some())
+    };
     waiting
         .iter()
         .filter(|(n, control)| {
@@ -1052,7 +1144,7 @@ fn plans_ahead(
                 && control.order.starts_before(&me.order)
                 && !control.pauses.plan_paused()
                 && control.pauses.waits().iter().all(|on| match on.wait {
-                    crate::plan::Wait::Plan(waited) => done(waited),
+                    crate::plan::Wait::Plan(waited) => done(waited) || settled(on, waited),
                     crate::plan::Wait::Issue(_) => false,
                 })
         })
@@ -1403,7 +1495,7 @@ async fn run_plan_here(
             wait_repo.as_deref(),
         ));
         tokio::select! {
-            () = check => {},
+            _ = check => {},
             () = cancellation.cancelled() => {},
         }
     }
@@ -2300,6 +2392,282 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("never: {what}");
+    }
+
+    /// The boss whose folder data's plan conventions say `wait: overlapping`, with plan 1 (a code
+    /// step that changed src/x.rs, its pull request, then a sign-off) running and plan 2, which
+    /// changes src/x.rs too, about to start.
+    struct Overlapping {
+        _root: tempfile::TempDir,
+        agent: Agent,
+        server: UiServer,
+        shared: AppState,
+        plan: Plan,
+        pauses: crate::plan::RunPauses,
+        watch: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Overlapping {
+        const FIRST: &str = "fix @worker:data Change src/x.rs\nship after fix pr @worker:data\n\
+                             live after ship approve @me Is it live?";
+
+        /// Plan 2's text starts with `header`: its `wait:` lines.
+        async fn new(header: &str) -> Self {
+            use crate::github::{Repo, RepoStore};
+
+            let root = tempfile::tempdir().unwrap();
+            let clone = root.path().join("clone");
+            std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+            std::fs::write(
+                clone.join(".proofkin").join("plan-conventions.md"),
+                "---\nwait: overlapping\n---\n",
+            )
+            .unwrap();
+            let profile = Profile::open_in(root.path(), "boss").unwrap();
+            RepoStore {
+                repos: vec![Repo {
+                    name: "data".into(),
+                    slug: "acme/data".into(),
+                    host: "github.com".into(),
+                    path: clone,
+                    branch: "main".into(),
+                }],
+            }
+            .save(&profile.repos_path())
+            .unwrap();
+            let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            let (agent, events) = Agent::bind(config).await.unwrap();
+            let info = UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            };
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let server = start(agent.clone(), events, info, None, bind)
+                .await
+                .unwrap();
+            let shared = server.shared.clone();
+            Self::run(&shared, 1, Self::FIRST);
+            let first = shared.plans.lock().unwrap()[&1].clone();
+            first
+                .changed
+                .lock()
+                .unwrap()
+                .insert("fix".to_owned(), BTreeSet::from(["src/x.rs".to_owned()]));
+            shared.update_task(10, |t| t.status = "done");
+            shared.update_task(11, |t| {
+                t.status = "running";
+                t.pull = Some(crate::pulls::retry::PullRef {
+                    number: 5,
+                    url: "https://github.com/acme/data/pull/5".into(),
+                });
+                t.card.pull = Some(plan_view::PullSeen {
+                    state: plan_view::PullState::Open,
+                    ci: None,
+                });
+            });
+            let text = format!("{header}edit @worker:data Change src/x.rs");
+            let (plan, pauses) = Self::run(&shared, 2, &text);
+            shared.starting.lock().unwrap().insert(2);
+            Self {
+                _root: root,
+                agent,
+                server,
+                shared,
+                plan,
+                pauses,
+                watch: None,
+            }
+        }
+
+        /// Plan `id` runs here, its steps' tasks numbered from `id * 10`.
+        fn run(s: &Shared, id: u64, text: &str) -> (Plan, crate::plan::RunPauses) {
+            let plan = Plan::parse(text).unwrap();
+            let pauses = crate::plan::RunPauses::new(Default::default());
+            for wait in &plan.waits {
+                pauses.wait_for(crate::plan::WaitOn::new(wait.clone()));
+            }
+            let mut steps = HashMap::new();
+            for (task_id, step) in (id * 10..).zip(&plan.steps) {
+                steps.insert(step.id.clone(), task_id);
+                let mut task = super::super::tests::task(task_id, "waiting", Some(id));
+                task.step = Some(step.id.clone());
+                s.tasks.lock().unwrap().push(task);
+            }
+            s.plans.lock().unwrap().insert(
+                id,
+                PlanControl {
+                    pauses: pauses.clone(),
+                    moves: crate::plan::RunMoves::new(Default::default()),
+                    plan: Arc::new(plan.clone()),
+                    steps,
+                    run: format!("run-{id}"),
+                    resumes: None,
+                    title: crate::plan::waits::plan_title(&plan),
+                    repo: None,
+                    changed: Default::default(),
+                    written: Arc::new(plan.clone()),
+                    waits_for: plan_waits_for(&plan.waits),
+                    wait_repo: None,
+                    order: Default::default(),
+                },
+            );
+            (plan, pauses)
+        }
+
+        /// Has plan 2 reach its start and watch over its waits, as its run does.
+        async fn reach_start(&mut self) {
+            if self.pauses.waits().is_empty() {
+                check_start(&self.shared, 2, &self.plan, &self.pauses, None).await;
+            }
+            self.watch = Some(tokio::spawn(watch_waits(
+                self.shared.clone(),
+                2,
+                self.plan.clone(),
+                None,
+                self.pauses.clone(),
+                self.plan.waits.clone(),
+            )));
+        }
+
+        /// Plan 1's pull request merges, which leaves its sign-off alone.
+        fn merge(&self) {
+            self.shared.update_task(11, |t| {
+                t.status = "done";
+                t.card.pull.as_mut().unwrap().state = plan_view::PullState::Merged;
+            });
+            self.shared.changed.notify_waiters();
+        }
+
+        /// What plan 2's card says of its wait.
+        fn line(&self) -> Option<plan_view::WaitLine> {
+            let tasks = self.shared.tasks.lock().unwrap();
+            let task = tasks.iter().find(|t| t.id == 20).unwrap();
+            task.plan_run.waits.first().cloned()
+        }
+
+        /// Waits until plan 2, still waiting, has seen `done` steps of plan 1 done.
+        async fn still_waits(&self, done: usize) {
+            until("plan 2 looked at plan 1's steps", || {
+                let by = self.line().and_then(|line| line.by);
+                by.is_some_and(|by| by.done == done)
+            })
+            .await;
+            assert_eq!(self.line().unwrap().state, plan_view::WaitState::Waiting);
+            assert_eq!(self.pauses.waits().len(), 1);
+            assert!(!self.started());
+        }
+
+        fn started(&self) -> bool {
+            self.pauses.waits().is_empty() && !self.shared.starting.lock().unwrap().contains(&2)
+        }
+
+        async fn stop(self) {
+            self.watch.unwrap().abort();
+            self.agent.shutdown().await;
+            self.server.stopped().await.unwrap();
+        }
+    }
+
+    /// Issue #4172: plan 2 waits for plan 1, which changes the same file. Once plan 1's pull
+    /// request has merged and only its sign-off is left, plan 2 starts without anyone clearing
+    /// the wait, and its card and the feed say why.
+    #[tokio::test]
+    async fn an_overlap_wait_ends_once_the_other_plan_has_only_its_sign_off_left() {
+        let mut plans = Overlapping::new("").await;
+        plans.reach_start().await;
+        plans.still_waits(1).await;
+
+        plans.merge();
+        until("plan 2 starts", || plans.started()).await;
+        let why = "plan 1's pull request #5 merged; its remaining step `live` changes no files";
+        until("its card says why", || {
+            plans.line().is_some_and(|line| line.why.is_some())
+        })
+        .await;
+        let line = plans.line().unwrap();
+        assert_eq!(line.why.as_deref(), Some(why));
+        assert_eq!(line.text, format!("No longer waits for plan 1: {why}"));
+        assert_eq!(line.state, plan_view::WaitState::Met);
+        let paused = plans.pauses.now();
+        assert!(paused.not_overlaps.is_empty() && paused.released_waits.is_empty());
+        // Kept with the run, so its card says so after a restart too.
+        let kept: crate::plan::Paused =
+            serde_json::from_value(serde_json::to_value(&paused).unwrap()).unwrap();
+        assert_eq!(kept.settled_by(&crate::plan::Wait::Plan(1)), Some(why));
+        let said = format!("Plan 2 starts: {why}");
+        let feed = plans.shared.feed.lock().unwrap().clone();
+        assert!(feed.iter().any(|item| item["text"] == said), "{feed:#?}");
+        let sign_off = |t: &TaskView| t.id == 12 && t.status == "waiting";
+        assert!(plans.shared.tasks.lock().unwrap().iter().any(sign_off));
+        // Plan 1 still runs, and may be told to run after plan 2 now.
+        assert!(plans.shared.plans.lock().unwrap()[&2].waits_for.is_empty());
+        plans.stop().await;
+    }
+
+    /// Issue #4172: a `wait: plan 1` line, on a plan that changes the same file, still waits for
+    /// all of plan 1: also once its pull request has merged, until its sign-off is answered and
+    /// it has ended.
+    #[tokio::test]
+    async fn an_explicit_wait_for_a_plan_waits_for_its_sign_off_too() {
+        let mut plans = Overlapping::new("wait: plan 1\n").await;
+        plans.reach_start().await;
+        plans.still_waits(1).await;
+        plans.merge();
+        plans.still_waits(2).await;
+
+        // The sign-off is answered: plan 1 ends, its record saved.
+        let written = Plan::parse(Overlapping::FIRST).unwrap();
+        let done = StepState::Done {
+            peer: "worker".into(),
+            output: "done".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let states = ["fix", "ship", "live"].map(|step| (step.to_owned(), done.clone()));
+        let states = BTreeMap::from(states);
+        let mut run = RunRecord::new("boss", "id", Overlapping::FIRST, &written, &states, 1);
+        run.id = "run-1".to_owned();
+        run.plan = Some(1);
+        run.save(&plans.shared.info.profile.runs_dir()).unwrap();
+        plans.shared.plans.lock().unwrap().remove(&1);
+        plans.shared.update_task(12, |t| t.status = "done");
+        plans.shared.changed.notify_waiters();
+        until("plan 2 starts", || plans.started()).await;
+        until("its card says plan 1 is done", || {
+            plans
+                .line()
+                .is_some_and(|line| line.text == "plan 1 is done")
+        })
+        .await;
+        assert_eq!(plans.line().unwrap().why, None);
+        plans.stop().await;
+    }
+
+    /// Issue #4172: while plan 1's pull request is open, plan 2 waits for it, also once the step
+    /// that made the change and the one that opened the pull request are done.
+    #[tokio::test]
+    async fn an_overlap_wait_holds_while_the_other_plans_pull_request_is_open() {
+        let mut plans = Overlapping::new("").await;
+        plans.reach_start().await;
+        plans.still_waits(1).await;
+        plans.shared.update_task(11, |t| t.status = "done");
+        plans.shared.changed.notify_waiters();
+        plans.still_waits(2).await;
+        assert!(plans.pauses.now().settled.is_empty());
+        plans.stop().await;
     }
 
     /// Issue #1763: a plan whose run has ended leaves the running plans marked as ending, until

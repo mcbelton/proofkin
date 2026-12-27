@@ -91,6 +91,8 @@ const plansGraph = (() => {
       text: String(w.text ?? ""),
       open: typeof w.open === "boolean" ? w.open : null,
       by: Number.isFinite(w.by?.plan) ? w.by.plan : null,
+      // Why it ended before the plan it was for did (#4172).
+      ...(w.why ? { why: String(w.why) } : {}),
     }));
     for (const w of steps.find((t) => t.paused?.waits?.length)?.paused.waits ?? []) {
       if (lines.some((l) => l.wait === String(w.wait))) continue;

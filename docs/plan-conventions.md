@@ -382,8 +382,8 @@ So a convention that runs steps on a squad spreads them over its members' limits
 
 ## Overlaps that make no plan wait
 
-With `wait: overlapping`, two kinds of overlap add no `wait:` line. The plan check still
-lists them, as notes that say why, with no fix to wait for them.
+With `wait: overlapping`, three kinds of overlap add no `wait:` line. The plan check still
+lists the first two, as notes that say why, with no fix to wait for them.
 
 **Only in the shared docs.** Most plans change README.md with their docs, so waiting for
 every overlap there would run a repository's plans one at a time. When the only files a plan
@@ -456,6 +456,14 @@ never run at once. The plan check's note says so, for example: *Shares 1 file wi
 (Attach images): plan 668 hasn't started, so it makes no plan wait: whichever of the two
 starts first goes first, and the other waits for it when it starts, as the plan conventions of
 proofkin (mcbelton/proofkin) say (wait: overlapping)*, with the file it shares under it.
+
+**With a plan that can't change the files any more.** Once every pull request a running plan
+opened has merged, and none of its remaining steps can change the shared files, it makes no
+plan wait: a plan that only waits for its owner's sign-off holds nobody. A wait the check at a
+plan's start added for it ends then too, and the waiting plan's card says why
+([when it ends](plans.md#plans-that-wait-and-plans-that-touch-the-same-files),
+[#4172](https://github.com/mcbelton/proofkin/issues/4172)). A `wait: plan N` line, also one a
+draft got for an overlap, still waits for the whole plan.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
 

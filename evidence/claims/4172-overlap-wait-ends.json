@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-WAIT-ENDS-4172",
+      "area": "plans",
+      "claim": "A wait for a running plan that wait: overlapping added ends once each pull request that plan opened has merged and none of its remaining steps may change the overlapping files: a sign-off, a question to @workiq, an access=read step and an online, pause or offline step change none, and a pull request step, a team step, a step with apply= or base= and a step whose text names no file may change any. The waiting plan then starts without anyone clearing the wait, and its card and the feed say why, naming the other plan, its merged pull requests and its remaining steps; the plan summary strip and the Plans view say the wait is over, not that the other plan is done. The wait holds while a pull request of that plan is open, and a wait: plan N line still waits for all of plan N, its sign-offs included.",
+      "tests": [
+        "lib::plan::waits::a_wait_for_an_overlap_ends_once_no_step_left_may_change_its_files",
+        "lib::ui::plan_runs::an_overlap_wait_ends_once_the_other_plan_has_only_its_sign_off_left",
+        "lib::ui::plan_runs::an_explicit_wait_for_a_plan_waits_for_its_sign_off_too",
+        "lib::ui::plan_runs::an_overlap_wait_holds_while_the_other_plans_pull_request_is_open",
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it",
+        "ui::the_plan_summary_strip_shows_the_plans_wait_lines_as_chips",
+        "ui::the_plans_view_draws_an_arrow_per_wait_in_wait_order_ending_at_its_label"
+      ]
+    }
+  ]
+}

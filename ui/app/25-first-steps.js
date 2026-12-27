@@ -2348,7 +2348,8 @@ const openOverlaps = new Set();
 
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
- * sentences that made it (#2346); and one short line counting the running plans and open pull
+ * sentences that made it (#2346); why a wait for an overlap ended before the plan it was for did
+ * (#4172); and one short line counting the running plans and open pull
  * requests that change the same files (#1171, #2739), whose View shared files lists each with its
  * files and Run after it when the plan can wait for it. */
 function planWaitParts(planId, steps) {
@@ -2368,6 +2369,9 @@ function planWaitParts(planId, steps) {
     }) : null,
     i === waits.length - 1 && !offered ? startWithoutWaitingButton(planId) : null),
   waitGuesses(planId, w)].filter(Boolean));
+  const ended = (steps.find((s) => s.plan_run?.waits)?.plan_run.waits ?? []).filter((w) => w.why);
+  parts.push(...ended.map((w) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: "badge neutral", text: "Wait over" }), `${w.text}.`)));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
   return parts;
 }

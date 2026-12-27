@@ -247,6 +247,10 @@ pub struct Paused {
     /// says so (#1399).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub met: Vec<Wait>,
+    /// Of those met, the waits for an overlap that ended before the plan waited for did, and why
+    /// (#4172).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<SettledWait>,
     /// The waits its owner cleared as not a real overlap (#2346), as they were: the plan's
     /// watch over its waits drops them (see [`RunPauses::drop_cleared`]), the check at its start
     /// doesn't make it wait for the same again for those files (see [`Self::clears`]), and the
@@ -285,6 +289,14 @@ pub struct Paused {
     pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marked_handled: Vec<HandledReviews>,
+}
+
+/// A wait for an overlap that ended before the plan it was for did (see [`Paused::settled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledWait {
+    pub wait: Wait,
+    /// As [`waits::Running::settled`] says it.
+    pub why: String,
 }
 
 /// The owner's decision to mark these review threads handled (#3976).
@@ -353,6 +365,7 @@ impl Paused {
             && self.owner_merges.is_empty()
             && self.marked_handled.is_empty()
             && self.met.is_empty()
+            && self.settled.is_empty()
             && self.not_overlaps.is_empty()
             && self.released_waits.is_empty()
             && self.unaudited_waits.is_empty()
@@ -381,6 +394,14 @@ impl Paused {
         self.not_overlaps
             .iter()
             .any(|cleared| cleared.wait == *wait)
+    }
+
+    /// Why its wait for `wait` ended before the plan it was for did, if it did (#4172).
+    pub fn settled_by(&self, wait: &Wait) -> Option<&str> {
+        self.settled
+            .iter()
+            .find(|settled| settled.wait == *wait)
+            .map(|settled| settled.why.as_str())
     }
 
     /// Only the pauses, without merge holds.
@@ -690,6 +711,7 @@ impl RunPauses {
             }
             p.overlaps.retain(|o| !o.waited_by(&on.wait));
             p.met.retain(|met| *met != on.wait);
+            p.settled.retain(|settled| settled.wait != on.wait);
             p.not_overlaps.retain(|cleared| cleared.wait != on.wait);
             match at {
                 Some(at) => p.waits[at] = on,
@@ -808,8 +830,14 @@ impl RunPauses {
                 let Some(at) = p.waits.iter().position(|w| w.wait == wait) else {
                     continue;
                 };
+                if let waits::Status::Settled(why) = &status {
+                    p.settled.push(SettledWait {
+                        wait: wait.clone(),
+                        why: why.clone(),
+                    });
+                }
                 let (text, is_blocked) = match status {
-                    waits::Status::Met => {
+                    waits::Status::Met | waits::Status::Settled(_) => {
                         p.waits.remove(at);
                         if !p.met.contains(&wait) {
                             p.met.push(wait.clone());
