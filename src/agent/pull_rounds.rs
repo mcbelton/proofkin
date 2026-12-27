@@ -177,7 +177,7 @@ pub(super) enum CiRound {
 /// What a CI-fix round's work ended with, before its report.
 enum CiWork {
     /// The pushed fix, the round's summary and its development fact for the boss (#1550).
-    Fixed(String, String, Option<crate::repo_lessons::Observed>),
+    Fixed(String, String, Option<Box<crate::repo_lessons::Observed>>),
     Reran(Vec<(String, CiRerun)>),
     Waiting(String),
     Person(String),
@@ -2655,7 +2655,9 @@ impl Inner {
             {
                 summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
             }
-            Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, kept.fact.clone()))
+            let merge = kept.late.as_ref().and_then(|late| late.commit.as_deref());
+            let fact = kept.fact.clone().map(|fact| fact.published(&names, merge));
+            Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, fact.map(Box::new)))
         }
         .await;
         let result = match result {
@@ -2691,7 +2693,9 @@ impl Inner {
                 self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
                 return CiRound::Dropped;
             }
-            Ok(CiWork::Fixed(commit, summary, fact)) => Ok((commit, summary, fact)),
+            Ok(CiWork::Fixed(commit, summary, fact)) => {
+                Ok((commit, summary, fact.map(|fact| *fact)))
+            }
             Err(error) => Err(error),
         };
         // A try the machine or GitHub's connection stopped waits for a later one, which goes on

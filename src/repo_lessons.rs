@@ -119,6 +119,8 @@ const MAX_COMMENTS: usize = 3;
 const MAX_COMMENT: usize = 600;
 /// The longest check, test, file or step name a fact keeps.
 const MAX_NAME: usize = 200;
+/// The most checks a CI-fix round's fact names each by its own name.
+const MAX_CHECKS: usize = 50;
 /// The most facts the boss keeps of one step during a run.
 const MAX_STEP_FACTS: usize = 20;
 /// The most lessons kept for a repository, and the pull requests remembered as gathered.
@@ -172,6 +174,10 @@ pub struct Observed {
     /// The check that failed: CI's job, or the step's check.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
+    /// For a CI-fix round: each check it fixed by its own name, which `check` joins with ", "
+    /// though a name can hold that too. Empty from an older worker, or past [`MAX_CHECKS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
     /// The test that failed, when its output names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
@@ -181,6 +187,10 @@ pub struct Observed {
     /// A round's fix commit (a step's own commit is in its signed record).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+    /// For a CI-fix round: the merge of the pull request's base its push published on `commit`,
+    /// if it merged one (#2804). Empty from an older worker too.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge: String,
     /// The files the fix changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -233,9 +243,11 @@ impl Observed {
         Self {
             kind: Kind::CiFix,
             check: name(check),
+            checks: Vec::new(),
             test: failing_test(log),
             error: error_line(log),
             commit: commit.to_owned(),
+            merge: String::new(),
             files: listed(files),
             threads: Vec::new(),
             attempts: None,
@@ -248,13 +260,25 @@ impl Observed {
         Self {
             kind: Kind::Review,
             check: String::new(),
+            checks: Vec::new(),
             test: None,
             error: String::new(),
             commit: commit.to_owned(),
+            merge: String::new(),
             files: listed(files),
             threads: threads.into_iter().take(MAX_THREADS).collect(),
             attempts: None,
             trusted: false,
+        }
+    }
+
+    /// A CI-fix round's fact once it pushed: the names of the `checks` it fixed, and the `merge`
+    /// of the base its push published on its commit, if it merged one.
+    pub(crate) fn published(self, checks: &[String], merge: Option<&str>) -> Self {
+        Self {
+            checks: check_names(checks),
+            merge: merge.unwrap_or_default().to_owned(),
+            ..self
         }
     }
 
@@ -278,20 +302,21 @@ impl Observed {
     }
 
     /// The fact as the boss keeps it, whoever sent it: its text redacted and cut again, and
-    /// its commit only if it is a commit's full id.
+    /// its commits only if they are commits' full ids.
     fn cleaned(self) -> Self {
+        let commit = |id: String| Some(id).filter(|id| full_commit(id)).unwrap_or_default();
         Self {
             kind: self.kind,
             check: name(&self.check),
+            checks: check_names(&self.checks),
             test: self
                 .test
                 .as_deref()
                 .map(name)
                 .filter(|test| !test.is_empty()),
             error: line(&self.error),
-            commit: Some(self.commit)
-                .filter(|commit| full_commit(commit))
-                .unwrap_or_default(),
+            commit: commit(self.commit),
+            merge: commit(self.merge),
             files: listed(&self.files),
             threads: self
                 .threads
@@ -322,6 +347,15 @@ fn line(text: &str) -> String {
 
 fn name(text: &str) -> String {
     clean(text, MAX_NAME)
+}
+
+/// Each of a CI-fix round's `checks` as its fact names it. None past [`MAX_CHECKS`], never only
+/// some: every one of them has to have passed.
+fn check_names(checks: &[String]) -> Vec<String> {
+    if checks.len() > MAX_CHECKS {
+        return Vec::new();
+    }
+    checks.iter().map(|check| name(check)).collect()
 }
 
 /// A review comment as a fact keeps it: redacted first, as [`clean`] does, then cut to
@@ -538,9 +572,11 @@ impl FixedChecks {
             facts.push(Observed {
                 kind: Kind::CheckFixed,
                 check: name(&result.name),
+                checks: Vec::new(),
                 test: before.test,
                 error: before.error,
                 commit: String::new(),
+                merge: String::new(),
                 files: listed(&files),
                 threads: Vec::new(),
                 attempts: Some((before.attempt, attempt)),
@@ -2395,8 +2431,8 @@ mod tests {
             *self.refuses_updates.lock().unwrap() = true;
         }
 
-        /// Check `name` ran on `commit` in check suite `suite`, after the commit's other runs,
-        /// and ended as `conclusion`: empty while it is queued.
+        /// GitHub Actions job `name` ran on `commit` in check suite `suite`, after the commit's
+        /// other runs, and ended as `conclusion`: empty while it is queued.
         pub(super) fn ran(&self, commit: &str, name: &str, suite: u64, conclusion: &str) {
             let mut runs = self.check_runs.lock().unwrap();
             let runs = runs.entry(commit.to_owned()).or_default();
@@ -2404,10 +2440,26 @@ mod tests {
                 "" => ("queued", Value::Null),
                 conclusion => ("completed", json!(conclusion)),
             };
+            let id = 100 + runs.len();
+            let job = format!("https://github.com/acme/app/actions/runs/{suite}/job/{id}");
             runs.push(json!({
-                "id": 100 + runs.len(), "name": name, "status": status,
-                "conclusion": conclusion, "check_suite": { "id": suite }
+                "id": id, "name": name, "status": status, "conclusion": conclusion,
+                "check_suite": { "id": suite }, "app": { "slug": "github-actions" },
+                "details_url": job
             }));
+        }
+
+        /// App `app` ran check `name` on `commit` in one check run, which it updated in place to
+        /// each of `conclusions` in turn: GitHub keeps only the last.
+        pub(super) fn updated(&self, commit: &str, app: &str, name: &str, conclusions: &[&str]) {
+            self.ran(commit, name, 1, conclusions[0]);
+            let mut runs = self.check_runs.lock().unwrap();
+            let run = runs.get_mut(commit).unwrap().last_mut().unwrap();
+            run["app"]["slug"] = json!(app);
+            run["details_url"] = json!("https://ci.example.com/builds/7");
+            for conclusion in conclusions {
+                run["conclusion"] = json!(conclusion);
+            }
         }
 
         /// Commit status `context` of `commit` became `state`.
@@ -3136,9 +3188,11 @@ mod tests {
         let raw = Observed {
             kind: Kind::CheckFixed,
             check: "test".into(),
+            checks: Vec::new(),
             test: None,
             error: long.clone(),
             commit: String::new(),
+            merge: String::new(),
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),
@@ -3452,9 +3506,11 @@ mod tests {
         let fixed = Observed {
             kind: Kind::CheckFixed,
             check: "test".into(),
+            checks: Vec::new(),
             test: None,
             error: "error: totals differ".into(),
             commit: String::new(),
+            merge: String::new(),
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),

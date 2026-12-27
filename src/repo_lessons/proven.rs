@@ -3,9 +3,10 @@
 //!
 //! A fact counts only if every check it names passed in its first run on the fix's commit, or on
 //! a merge commit CI ran for that commit: the merge of the pull request's base that the round's
-//! push put on the fix (#2804), or the commit the pull request merged as when that merges the
-//! fix. A check that failed first and passed when it ran again on the same commit is flaky, and
-//! one that passed only on a later commit was fixed by that commit.
+//! push put on the fix (#2804), as the fact names it, or the commit the pull request merged as
+//! when that merges the fix. A check that failed first and passed when it ran again on the same
+//! commit is flaky, and one that passed only on a later commit, such as another merge into the
+//! fix, was fixed by that commit. A check whose first run can't be told doesn't count.
 
 use std::collections::BTreeMap;
 
@@ -46,6 +47,9 @@ type Verdicts = BTreeMap<String, Verdict>;
 struct Merge {
     commit: String,
     of: String,
+    /// It is on the pull request's branch, where it can merge later work too: it counts only
+    /// for the round that published it.
+    on_branch: bool,
 }
 
 /// `pull`, which merged as `merged`, with only the CI-fix rounds whose checks GitHub says passed
@@ -114,6 +118,7 @@ async fn merge_commits(
             merges.push(Merge {
                 commit: sha(&commit)?,
                 of: sha(&parents[0])?,
+                on_branch: true,
             });
         }
     }
@@ -123,13 +128,15 @@ async fn merge_commits(
         merges.push(Merge {
             commit: merged.to_owned(),
             of: of.to_owned(),
+            on_branch: false,
         });
     }
     Ok(merges)
 }
 
 /// Whether every check `fact` names passed in its first run on `commit` or on one of the
-/// `merges` of it, and was refused on none of them.
+/// `merges` of it, and was refused on none of them. Of those on the branch, only the one the
+/// fact says its round published counts.
 async fn fixed(
     github: &dyn Github,
     repo: &Repo,
@@ -139,7 +146,8 @@ async fn fixed(
 ) -> Result<bool> {
     let mut all = verdicts(github, repo, commit).await?;
     for merge in merges {
-        if !merge.of.eq_ignore_ascii_case(commit) {
+        let counts = !merge.on_branch || merge.commit.eq_ignore_ascii_case(&fact.merge);
+        if !counts || !merge.of.eq_ignore_ascii_case(commit) {
             continue;
         }
         for (check, there) in verdicts(github, repo, &merge.commit).await? {
@@ -151,56 +159,33 @@ async fn fixed(
             };
         }
     }
-    let named = named(&fact.check, &all);
-    Ok(!named.is_empty() && named.iter().all(|verdict| *verdict == Verdict::Passed))
+    let named = named(fact);
+    let passed = |check: &String| all.get(check) == Some(&Verdict::Passed);
+    Ok(!named.is_empty() && named.iter().all(passed))
 }
 
-/// The verdicts of the checks `check` names: a fact joins its checks' names with ", ", which a
-/// name can hold too (as a matrix job's), so every way to read it whole as names in `verdicts`
-/// counts. None when it can't be read so: a check is missing there, or the fact cut its names.
-fn named(check: &str, verdicts: &Verdicts) -> Vec<Verdict> {
+/// The checks `fact` names. None when they can't be told: a name was cut, or an older worker
+/// only joined them with ", ", which a name can hold too (as a matrix job's).
+fn named(fact: &Observed) -> &[String] {
+    let names: &[String] = match fact.checks.as_slice() {
+        [] if fact.check.contains(", ") => &[],
+        [] => std::slice::from_ref(&fact.check),
+        names => names,
+    };
     // A cut that left a space last lost it when the fact was cleaned again.
-    if check.chars().count() + 1 >= MAX_NAME {
-        return Vec::new();
-    }
-    let parts: Vec<&str> = check.split(", ").collect();
-    let names: Vec<(Vec<&str>, Verdict)> = verdicts
-        .iter()
-        .map(|(name, verdict)| (name.split(", ").collect(), *verdict))
-        .collect();
-    let fits = |at: usize, name: &[&str]| parts[at..].starts_with(name);
-    // Where a name can start after whole names, and where whole names lead to the end.
-    let mut starts = vec![false; parts.len() + 1];
-    let mut ends = starts.clone();
-    starts[0] = true;
-    ends[parts.len()] = true;
-    for at in 0..parts.len() {
-        for (name, _) in names.iter().filter(|(name, _)| fits(at, name)) {
-            starts[at + name.len()] |= starts[at];
-        }
-    }
-    for at in (0..parts.len()).rev() {
-        ends[at] = names
-            .iter()
-            .any(|(name, _)| fits(at, name) && ends[at + name.len()]);
-    }
-    let mut found = Vec::new();
-    for at in (0..parts.len()).filter(|at| starts[*at]) {
-        for (name, verdict) in &names {
-            if fits(at, name) && ends[at + name.len()] {
-                found.push(*verdict);
-            }
-        }
-    }
-    found
+    let cut = |name: &String| name.chars().count() + 1 >= MAX_NAME;
+    if names.iter().any(cut) { &[] } else { names }
 }
 
 /// How each check run and commit status went on `commit`. Checks of one name in several check
 /// suites (two workflows, or one started twice) can't be told apart, so each has to have passed.
 async fn verdicts(github: &dyn Github, repo: &Repo, commit: &str) -> Result<Verdicts> {
     let at = format!("repos/{}/commits/{commit}", repo.slug);
-    // The attempts of each check, by its name and suite (none for a status), each with its ID.
+    // The attempts of each check run, by its name and suite, and the states of each status, by
+    // its context, each with its ID.
     let mut checks: BTreeMap<_, Vec<(Option<u64>, Attempt)>> = BTreeMap::new();
+    let mut statuses: BTreeMap<_, Vec<(Option<u64>, Attempt)>> = BTreeMap::new();
+    let mut found = Vec::new();
     // By default GitHub lists only the latest attempt of each check.
     let path = format!("{at}/check-runs?filter=all&");
     for run in rows(github, &path, Some("check_runs")).await? {
@@ -210,7 +195,13 @@ async fn verdicts(github: &dyn Github, repo: &Repo, commit: &str) -> Result<Verd
             Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE") => Attempt::Failed,
             _ => Attempt::NoResult,
         };
-        let key = (check.to_owned(), Some(run["check_suite"]["id"].as_u64()));
+        // Only a GitHub Actions job is sure to run again as a new check run: another app may
+        // update the one it has, whose pass then hides the failure before it.
+        if attempt == Attempt::Passed && !is_actions_job(repo, &run) {
+            found.push((check.to_owned(), Verdict::Refused));
+            continue;
+        }
+        let key = (check.to_owned(), run["check_suite"]["id"].as_u64());
         let attempts = checks.entry(key).or_default();
         attempts.push((run["id"].as_u64(), attempt));
     }
@@ -218,18 +209,22 @@ async fn verdicts(github: &dyn Github, repo: &Repo, commit: &str) -> Result<Verd
         let check = status["context"]
             .as_str()
             .context("GitHub didn't name a commit status")?;
-        let attempts = checks.entry((check.to_owned(), None)).or_default();
-        // A status is pending while its run goes on: its first result is its first run's.
-        let attempt = match status["state"].as_str() {
+        let state = match status["state"].as_str() {
             Some("success") => Attempt::Passed,
             Some("failure" | "error") => Attempt::Failed,
-            _ => continue,
+            _ => Attempt::NoResult,
         };
-        attempts.push((status["id"].as_u64(), attempt));
+        let states = statuses.entry(check.to_owned()).or_default();
+        states.push((status["id"].as_u64(), state));
+    }
+    for ((check, _), attempts) in checks {
+        found.push((check, first_run(attempts)));
+    }
+    for (check, states) in statuses {
+        found.push((check, first_status(states)));
     }
     let mut all = Verdicts::new();
-    for ((check, _), attempts) in checks {
-        let here = first_run(attempts);
+    for (check, here) in found {
         let shown = name(&crate::pulls::ci::shown_name(&check));
         let verdict = all.entry(shown).or_insert(here);
         *verdict = match (*verdict, here) {
@@ -241,16 +236,47 @@ async fn verdicts(github: &dyn Github, repo: &Repo, commit: &str) -> Result<Verd
     Ok(all)
 }
 
-/// The verdict of one check's `attempts` on a commit, each with its ID: a later one's is greater.
-fn first_run(mut attempts: Vec<(Option<u64>, Attempt)>) -> Verdict {
-    if attempts.len() > 1 && attempts.iter().any(|(id, _)| id.is_none()) {
-        return Verdict::Refused;
+/// Whether check run `run` is a GitHub Actions job's: its ID is the job's. A workflow can also
+/// make check runs of its own as the same app, and update them.
+fn is_actions_job(repo: &Repo, run: &Value) -> bool {
+    let job = run["details_url"]
+        .as_str()
+        .filter(|_| run["app"]["slug"] == "github-actions")
+        .and_then(|url| crate::pulls::ci::actions_job(&repo.host, &repo.slug, url));
+    job.is_some_and(|(_, job)| run["id"].as_u64() == Some(job.get()))
+}
+
+/// `found` in the order it was made, each with its ID: a later one's is greater. None when the
+/// order can't be told.
+fn in_order(mut found: Vec<(Option<u64>, Attempt)>) -> Option<Vec<Attempt>> {
+    if found.len() > 1 && found.iter().any(|(id, _)| id.is_none()) {
+        return None;
     }
-    attempts.sort_by_key(|(id, _)| *id);
+    found.sort_by_key(|(id, _)| *id);
+    Some(found.into_iter().map(|(_, attempt)| attempt).collect())
+}
+
+/// The verdict of one check's `attempts` on a commit, each with its ID.
+fn first_run(attempts: Vec<(Option<u64>, Attempt)>) -> Verdict {
+    let Some(attempts) = in_order(attempts) else {
+        return Verdict::Refused;
+    };
     match attempts.first() {
-        Some((_, Attempt::Passed)) => Verdict::Passed,
-        _ if attempts.iter().any(|(_, a)| *a == Attempt::Failed) => Verdict::Refused,
+        Some(Attempt::Passed) => Verdict::Passed,
+        _ if attempts.contains(&Attempt::Failed) => Verdict::Refused,
         _ => Verdict::NoResult,
+    }
+}
+
+/// The verdict of one commit status's `states`, each with its ID. They don't say which run set
+/// each, so a pass is the first run's only when no other run can have started before it: it
+/// follows at most one pending state, and another result only follows a later pending one.
+fn first_status(states: Vec<(Option<u64>, Attempt)>) -> Verdict {
+    use Attempt::{NoResult, Passed};
+    match in_order(states).as_deref() {
+        Some([Passed] | [NoResult, Passed] | [NoResult, Passed, NoResult, ..]) => Verdict::Passed,
+        Some(states) if states.iter().all(|state| *state == NoResult) => Verdict::NoResult,
+        _ => Verdict::Refused,
     }
 }
 
@@ -302,9 +328,19 @@ mod tests {
         "d4".repeat(20)
     }
 
+    /// The fact of a CI fix of `checks` whose push published `merge` on it, if one.
+    fn fact(g: &Gathering, checks: &[&str], merge: Option<&str>) -> Observed {
+        let names: Vec<String> = checks.iter().map(|&check| check.to_owned()).collect();
+        Observed::ci_fix(&names.join(", "), LOG, &g.fix, &[]).published(&names, merge)
+    }
+
     fn ci_fix(g: &Gathering, check: &str) {
-        let fact = Observed::ci_fix(check, LOG, &g.fix, &[]);
-        told(&g.trace, "ship", Some(12), fact);
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            fact(g, &[check], Some(&merge())),
+        );
     }
 
     fn review(g: &Gathering) {
@@ -336,8 +372,16 @@ mod tests {
     /// The rounds offered of a CI fix of `check` and a review round, which GitHub's checks don't
     /// change, once `ran` says how they went for the fix commit it gets.
     async fn offered(check: &str, ran: impl FnOnce(&FakeGithub, &str)) -> Vec<String> {
+        offered_for(|g| fact(g, &[check], Some(&merge())), ran).await
+    }
+
+    /// [`offered`], of the CI fix with the fact `told_of` gives.
+    async fn offered_for(
+        told_of: impl FnOnce(&Gathering) -> Observed,
+        ran: impl FnOnce(&FakeGithub, &str),
+    ) -> Vec<String> {
         let g = gathering().await;
-        ci_fix(&g, check);
+        told(&g.trace, "ship", Some(12), told_of(&g));
         review(&g);
         let github = github("MERGED", &g.merged);
         ran(&github, &g.fix);
@@ -496,19 +540,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_ci_fix_naming_several_checks_is_offered_only_when_each_first_passed() {
-        let named = "test (linux, stable), lint";
+        let named = ["test (linux, stable)", "lint"];
         for (lint, expected) in [
             (Some("success"), BOTH.as_slice()),
             (Some("failure"), REVIEW.as_slice()),
             (Some("skipped"), REVIEW.as_slice()),
             (None, REVIEW.as_slice()),
         ] {
-            let offered = offered(named, |github, fix| {
-                github.ran(fix, "test (linux, stable)", 1, "success");
-                if let Some(lint) = lint {
-                    github.ran(fix, "lint", 1, lint);
-                }
-            });
+            let offered = offered_for(
+                |g| fact(g, &named, None),
+                |github, fix| {
+                    github.ran(fix, "test (linux, stable)", 1, "success");
+                    if let Some(lint) = lint {
+                        github.ran(fix, "lint", 1, lint);
+                    }
+                },
+            );
             assert_eq!(offered.await, expected, "{lint:?}");
         }
         // Two workflows have a job of that name: which one the fact names can't be told.
@@ -517,13 +564,106 @@ mod tests {
             github.ran(fix, "test", 2, "failure");
         });
         assert_eq!(twice.await, REVIEW);
-        // A fact that cut its checks' names may name one that isn't shown.
+        // A fact that cut a check's name may name another check.
         let long = "x".repeat(MAX_NAME);
-        let both = format!("{long}, lint");
-        let cut = offered(&both, |github, fix| {
+        let cut = offered(&long, |github, fix| {
             github.ran(fix, &long, 1, "success");
         });
         assert_eq!(cut.await, REVIEW);
+    }
+
+    #[tokio::test]
+    async fn a_check_named_as_a_ci_fixs_checks_joined_doesnt_stand_in_for_them() {
+        let named = ["test (linux, stable)", "lint"];
+        let joined = named.join(", ");
+        let collides = offered_for(
+            |g| fact(g, &named, None),
+            |github, fix| {
+                github.ran(fix, named[0], 1, "failure");
+                github.ran(fix, &joined, 1, "success");
+            },
+        );
+        assert_eq!(collides.await, REVIEW);
+        // An older worker's fact only joins the names: it counts if it can name only one check.
+        for (check, expected) in [
+            ("test", BOTH.as_slice()),
+            (joined.as_str(), REVIEW.as_slice()),
+        ] {
+            let old = offered_for(
+                |g| Observed::ci_fix(check, LOG, &g.fix, &[]),
+                |github, fix| {
+                    for name in ["test", named[0], named[1], &joined] {
+                        github.ran(fix, name, 1, "success");
+                    }
+                },
+            );
+            assert_eq!(old.await, expected, "{check}");
+        }
+        // Nor do the checks a fact could keep stand in for too many.
+        let many = vec!["test"; super::super::MAX_CHECKS + 1];
+        let many = offered_for(
+            |g| fact(g, &many, None),
+            |github, fix| github.ran(fix, "test", 1, "success"),
+        );
+        assert_eq!(many.await, REVIEW);
+    }
+
+    #[tokio::test]
+    async fn a_later_merge_into_the_fix_doesnt_prove_a_ci_fix_that_published_another_or_none() {
+        let later = "e5".repeat(20);
+        for published in [Some(merge()), None] {
+            let offered = offered_for(
+                |g| fact(g, &["test"], published.as_deref()),
+                |github, fix| {
+                    // It merges review work, which repairs the check, into the fix.
+                    let mut commits: Vec<(&str, &[&str])> = Vec::new();
+                    let (base, review) = ([fix, "a1"], [fix, "a2"]);
+                    if let Some(published) = &published {
+                        commits.push((published, &base));
+                    }
+                    commits.push((&later, &review));
+                    github.commits(12, &commits);
+                    github.ran(&later, "test", 1, "success");
+                },
+            );
+            assert_eq!(offered.await, REVIEW, "{published:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ci_fix_whose_check_run_can_have_been_updated_in_place_is_not_offered() {
+        // GitHub keeps only that it passed, whether it failed first or not. A workflow's own
+        // check run, which isn't a job's, can be updated too.
+        for app in ["acme-ci", "github-actions"] {
+            for conclusions in [["failure", "success"].as_slice(), ["success"].as_slice()] {
+                let offered = offered("test", |github, fix| {
+                    github.updated(fix, app, "test", conclusions);
+                });
+                assert_eq!(offered.await, REVIEW, "{app} {conclusions:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ci_fix_is_offered_only_when_its_commit_status_shows_the_first_run_passed() {
+        for (states, expected) in [
+            ("success", BOTH.as_slice()),
+            // The run that failed started only after the first one passed.
+            ("pending success pending failure", BOTH.as_slice()),
+            // Run A starts, run B starts and passes, then A fails, or never ends.
+            ("pending pending success failure", REVIEW.as_slice()),
+            ("pending pending success", REVIEW.as_slice()),
+            // Nothing says when the run that failed started.
+            ("pending success failure", REVIEW.as_slice()),
+            ("success failure", REVIEW.as_slice()),
+        ] {
+            let offered = offered("ci/build", |github, fix| {
+                for state in states.split(' ') {
+                    github.status(fix, "ci/build", state);
+                }
+            });
+            assert_eq!(offered.await, expected, "{states}");
+        }
     }
 
     #[tokio::test]

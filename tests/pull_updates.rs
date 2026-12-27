@@ -4577,6 +4577,15 @@ async fn run_case(gh: &Path, case: Case) {
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
         let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
         assert!(done.ok, "{}", done.output);
+        if case == Case::CiMainMoves {
+            // The round's fact names the merge its push published, and its check by its name.
+            let fact = progress.iter().find_map(|p| p.lesson_fact.as_deref());
+            let fact = fact.expect("the pushed fix's fact");
+            assert_eq!(fact.merge, head);
+            let fix = bare_git(&origin, &["rev-parse", &format!("{head}^1")]);
+            assert_eq!(fact.commit, fix);
+            assert_eq!(fact.checks, [CHECK]);
+        }
         assert!(
             progress
                 .iter()
