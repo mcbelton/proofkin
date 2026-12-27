@@ -428,6 +428,7 @@ mod tests {
             outcome: None,
             decided_ms: Some(10),
             error: None,
+            problem: None,
         };
         Message::asking(approval, vec![], 1)
     }
