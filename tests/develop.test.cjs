@@ -933,7 +933,7 @@ async function newToolCases() {
 
   // A lead holds a pull request's merge while it reviews it, and offers to file the findings of
   // a review whose pull request merged or closed meanwhile as an issue instead (#2339).
-  const hold = ask("a7", "hold_merge", { number: 12, repo: "acme/api" });
+  const hold = { ...ask("a7", "hold_merge", { number: 12, repo: "acme/api" }), problem: "the token expired" };
   D.developShow(view({ mode: "ask_first", limit: 20, total: 1, waiting: hold,
     messages: [lead("Asking.", 700, { at: 0, approval: hold })] }));
   assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Hold a pull request's merge");
@@ -943,6 +943,7 @@ async function newToolCases() {
   assert.match(card().textContent, /Rejecting the review, or deleting this session, releases it too\./);
   assert.match(card().textContent, /So does the lead's turn ending with the review neither posted nor asked for, or archiving this session before it: the hold never outlasts its review\./);
   assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
+  assert.match(card().textContent, /Couldn't check its pull request: the token expired\. This agent checks again later\./);
   assert.equal($("#develop-waiting").hidden, false);
   const outcome = "acme/api#12 merged at 2026-12-25 19:37:00 UTC before you answered: nothing to hold.";
   const ended = { id: "a7", tool: "hold_merge", state: "ended", arguments_left_out: true, outcome };

@@ -31,8 +31,7 @@ const INTERVAL: Duration = Duration::from_secs(2 * 60);
 pub(in crate::ui) struct After {
     /// How often, instead of [`INTERVAL`] (tests set a long one, and check by hand).
     pub(super) interval: OnceLock<Duration>,
-    /// Told when issues close, peers connect or a read of sessions stops waiting for GitHub,
-    /// to check sooner.
+    /// Told when issues close or peers connect, to check sooner.
     soon: Arc<Notify>,
     /// Held by the check running.
     checking: tokio::sync::Mutex<()>,

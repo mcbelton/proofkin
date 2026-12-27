@@ -230,17 +230,6 @@ pub(in crate::ui) async fn search(
     let mut found = Sessions::of(&s.info.profile).search(&q).map_err(internal)?;
     let more = found.len() > develop::MAX_FOUND;
     found.truncate(develop::MAX_FOUND);
-    let mut waiting = found
-        .iter()
-        .filter(|hit| hit.session.waiting)
-        .map(|hit| find(&s, &hit.session.id))
-        .collect::<Result<Vec<_>, _>>()?;
-    holds::refresh(&s, &mut waiting).await;
-    for session in &waiting {
-        if let Some(hit) = found.iter_mut().find(|hit| hit.session.id == session.id) {
-            hit.session = session.summary();
-        }
-    }
     let running = running(&s);
     let found: Vec<Value> = found
         .into_iter()
@@ -382,6 +371,7 @@ mod tests {
             outcome: None,
             decided_ms: None,
             error: None,
+            problem: None,
         };
         Sessions::of(&f.server.shared.info.profile)
             .update(&waiting, |s| {

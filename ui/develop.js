@@ -2208,6 +2208,9 @@ function developApprovalNode(approval, session) {
     const decision = text === words.trim() ? null : reword.input.value;
     await developDecide(approval, { approve: true, decision }, { error, pressed: reword.send, buttons });
   });
+  if (approval.problem) {
+    card.append(el("p", { class: "warn-text small", text: `Couldn't check its pull request: ${approval.problem}. This agent checks again later.` }));
+  }
   card.append(rejectForm, ...(reword ? [reword.form] : []), error, ...(edited ? [edited] : []),
     ...(approval.approving ? [el("p", { class: "muted small", role: "status", text: "Approving: this agent is making the change. The lead is told what came of it." })] : []),
     el("div", { class: "develop-actions" }, reject, edit, reword?.open, approve));

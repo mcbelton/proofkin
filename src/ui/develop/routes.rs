@@ -161,17 +161,11 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .ok_or_else(not_found)
 }
 
-/// Session `id` for a change to it, its waiting request checked however long GitHub takes.
+/// Session `id` for a change of the owner's to it, once its waiting request is checked. Reads
+/// serve the session as saved (see [`find`]): pages repeat them on every event.
 pub(super) async fn current(s: &AppState, id: &str) -> Result<Session, ApiError> {
     let mut session = find(s, id)?;
     holds::check_all(s, std::slice::from_mut(&mut session)).await;
-    Ok(session)
-}
-
-/// Session `id` to show, as saved when GitHub is slow (see [`holds::refresh`]).
-pub(super) async fn shown(s: &AppState, id: &str) -> Result<Session, ApiError> {
-    let mut session = find(s, id)?;
-    holds::refresh(s, std::slice::from_mut(&mut session)).await;
     Ok(session)
 }
 
@@ -417,8 +411,7 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let kept = store.kept(s.clock.millis()).map_err(internal)?;
-    let mut sessions = store.list().map_err(internal)?;
-    holds::refresh(&s, &mut sessions).await;
+    let sessions = store.list().map_err(internal)?;
     let running = running(&s);
     let listed: Vec<Value> = sessions
         .iter()
@@ -556,7 +549,7 @@ pub(in crate::ui) async fn get(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = shown(&s, &id).await?;
+    let session = find(&s, &id)?;
     Ok(Json(view(&s, &session)))
 }
 
@@ -772,7 +765,7 @@ pub(in crate::ui) async fn approve_in_background(
     answer: Answer,
 ) -> Result<(Value, Option<Approving>), ApiError> {
     let claimed = claim(s, id)?;
-    // A read or the periodic check may have ended the request before the click arrived.
+    // The periodic check may have ended the request before the click arrived.
     // Return the settled card too, so a page that missed the event can stop asking.
     if matches!(answer, Answer::Approve(_)) && claimed.approval.state == Decision::Ended {
         let reply = json!({
@@ -861,10 +854,11 @@ fn approval_work(s: &Shared) -> Result<crate::agent::Work, ApiError> {
 /// answer in its session and starts the lead's next turn with it. Returns the session,
 /// what came of it (`outcome`, and `result` for a change made) and, if the next turn
 /// couldn't start, why (`next_turn`). An approval for a pull request already merged or
-/// closed ends with its reason instead (`ended`). If it closes after approval but before
-/// posting a review, the session asks the owner to file its findings as an issue (see
-/// [`holds::offer`]), and the lead's next turn waits for that answer (`offered`). A change
-/// that failed leaves the request waiting, with its error (`failed`, see [`kept_open`]).
+/// closed ends with its reason instead (`ended`, see [`holds::end_request`]). If it closes
+/// after approval but before posting a review, the session asks the owner to file its findings
+/// as an issue (see [`holds::offer`]), and the lead's next turn waits for that answer
+/// (`offered`). A change that failed leaves the request waiting, with its error (`failed`, see
+/// [`kept_open`]).
 pub(in crate::ui) async fn decide(
     s: &AppState,
     id: &str,

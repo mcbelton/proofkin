@@ -160,13 +160,17 @@ stops waiting for one.
 ## Approving a request
 
 If a pull request merges or closes before you answer, a request to hold its merge, post a
-review, re-run a check or keep a plan for its merge ends automatically
+review or re-run a check ends automatically
 ([#4177](https://github.com/mcbelton/proofkin/issues/4177)). Its card says **Ended** and
 why, the session no longer needs your approval, and the lead sees the reason on its next
 turn. **Approve** checks again, even if the card still says it's waiting. If the pull
 request has ended, you see the same reason and the change isn't made.
 This doesn't start a turn or count as your rejection. You can still reject a waiting
-request with a note. Plans you already approved still start on merge.
+request with a note. After a review ends so, the session asks whether to
+[file its findings as an issue](#pull-requests-a-lead-reviews) instead.
+
+A request to keep a plan until a pull request merges ends only if it closes without
+merging. After a merge the request still waits, and approving it starts the plan at once.
 
 When the lead asks for your approval (a decision to remember, a review to post, an issue to
 close, a plan to run after one), the request is a card in the conversation, and **Approve**
@@ -416,9 +420,9 @@ it reviews, and a review that comes too late isn't posted:
   posted stays for what the review left to address, as above.
 - **The review reads the pull request's state when it runs.** `review_pull_request` asks
   GitHub how the pull request is when the lead calls it, even in a session that acts on its
-  own, and just before posting an approved review. If it has already ended when you press
-  **Approve**, the [request ends](#approving-a-request) without a follow-up. If the lead
-  finds it closed on its initial call or it closes between approval and posting:
+  own, and just before posting an approved review. While the review waits for your
+  approval, the agent checks it too, and a pull request that ended
+  [ends the request](#approving-a-request). Whenever it ends before the review is posted:
   - nothing is posted, and the merge hold taken for the review is released;
   - the lead is told when it ended ("pull request acme/app#12 merged at 2026-12-12 19:09:31
     UTC (6 minutes ago), before the review was posted"), and its turn ends with an offer to
@@ -433,8 +437,8 @@ it reviews, and a review that comes too late isn't posted:
     lines it is about, and ends with a Done when: each finding is fixed, or answered with
     why it stands. Approve it and the issue is filed, as any issue the lead files is; reject
     it, with a note, and the lead is told;
-  - when the pull request ends between approval and posting, the offer follows at once as
-    the next request: the lead's next turn waits for your answer to it.
+  - when the pull request ends after the lead asked you to approve the review, the offer
+    follows at once as the next request: the lead's next turn waits for your answer to it.
 
 ## Reading a large pull request
 

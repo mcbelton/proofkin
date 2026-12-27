@@ -801,6 +801,9 @@ pub struct Approval {
     /// approved again or rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why GitHub couldn't be asked about its pull request the last time, if it couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl Approval {
@@ -1219,9 +1222,21 @@ impl Session {
         approval.outcome = Some(reason.to_owned());
         approval.decided_ms = Some(at_ms);
         approval.error = None;
+        approval.problem = None;
         *text = format!("I asked to {}.", approval.summary);
         self.updated_ms = at_ms;
         true
+    }
+
+    /// Records why request `id`'s pull request couldn't be checked (none: it was), if the
+    /// request still waits. Whether the check started failing now.
+    pub(crate) fn check_problem(&mut self, id: &str, problem: Option<String>) -> bool {
+        let Ok(approval) = self.waiting_approval_mut(id) else {
+            return false;
+        };
+        let started = approval.problem.is_none() && problem.is_some();
+        approval.problem = problem;
+        started
     }
 
     /// Recheck the request under the session lock before saving an answer or a failed attempt.
@@ -1253,6 +1268,7 @@ impl Session {
         approval.outcome = Some(message.text.clone());
         approval.decided_ms = Some(at_ms);
         approval.error = None;
+        approval.problem = None;
         self.updated_ms = at_ms;
         if self.messages.len() + 2 > MAX_MESSAGES {
             return Ok(false);
@@ -2989,6 +3005,7 @@ mod tests {
             outcome: None,
             decided_ms: None,
             error: None,
+            problem: None,
         }
     }
 

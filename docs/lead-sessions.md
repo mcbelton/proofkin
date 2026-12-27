@@ -390,8 +390,8 @@ kept plans change.
     review is dealt with (see
     [Pull requests a lead reviews](develop-sessions.md#pull-requests-a-lead-reviews)).
   - `review_pull_request`: posts a review through the profile's GitHub account. If the
-    pull request has ended when the lead calls the tool, or ends between approval and
-    posting, the lead offers to file its findings as an issue instead.
+    pull request has ended when the lead calls the tool, or ends before the review is
+    posted, the lead offers to file its findings as an issue instead.
   - `move_step`, `pause_step`, `resume_step`, `rerun_check` and `close_issue`: move a step
     that hasn't started, pause or resume a step, re-run a failed or cancelled check, and
     close an issue whose work merged (see [Keeping watch](#keeping-watch)).
@@ -425,12 +425,16 @@ kept plans change.
   too.
 - **When a pull request merges or closes** (issue
   [#4177](https://github.com/mcbelton/proofkin/issues/4177)), an unanswered request to
-  hold its merge, post a review, re-run a check or keep a plan for its merge ends by
-  itself. The card says **Ended** and why, for example "acme/app#4045 merged at
-  2026-12-25 19:37:00 UTC before you answered: nothing to hold." The session loses
-  **Needs your approval**. The **Lead (needs you)** tab goes back to **Lead** if no
-  other session needs you. This doesn't count as your answer or start a turn. The lead
-  sees the reason on its next turn, even if you clicked **Approve** on a stale card.
+  hold its merge, post a review or re-run a check ends by itself. The card says **Ended**
+  and why, for example "acme/app#4045 merged at 2026-12-25 19:37:00 UTC before you
+  answered: nothing to hold." The session loses **Needs your approval**. The
+  **Lead (needs you)** tab goes back to **Lead** if no other session needs you. This
+  doesn't count as your answer or start a turn. The lead sees the reason on its next turn,
+  even if you clicked **Approve** on a stale card.
+  A review's findings aren't lost: the session asks next whether to file them as an issue,
+  so it still needs you.
+  A request to keep a plan until the pull request merges ends only if it closes without
+  merging. After a merge it still waits, and approving it starts the plan at once.
   A request to file findings as an issue or close an issue still waits for you: it
   concerns the issue, not the pull request.
 - **Budgets**, per profile, in `/api/develop/settings`:
@@ -668,15 +672,18 @@ any other ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by
 
 ## Reviews, recovery and plans that wait
 
-While an approval waits, the agent checks its pull request on session reads, on the
-two-minute waiting-plan check and again when you approve
-([#4177](https://github.com/mcbelton/proofkin/issues/4177)). A read waits at most a second
-for GitHub: past that it shows the sessions as saved, the check goes on in the background,
-and the page updates if a request ends. Approving always waits for the check.
-If it merged or closed, the `hold_merge`, `review_pull_request`, `rerun_check` or
-`run_plan_after` (with `pull_request`) request becomes `ended`. Its `outcome` tells the
-card and the lead's next turn why. A late approval shows that reason without making
-the change. Rejecting a waiting request doesn't depend on GitHub.
+While an approval waits, the agent checks its pull request on the two-minute waiting-plan
+check, and again when you approve, send a message or archive the session
+([#4177](https://github.com/mcbelton/proofkin/issues/4177)). Showing, listing and searching
+sessions never asks GitHub: they show what the last check saved, and the page updates when
+a request ends.
+If it merged or closed, the `hold_merge`, `review_pull_request` or `rerun_check` request
+becomes `ended`; a `run_plan_after` (with `pull_request`) request does only if it closed
+without merging. Its `outcome` tells the card and the lead's next turn why. A late approval
+shows that reason without making the change. An ended review is followed by the offer to
+file its findings as an issue. Rejecting a waiting request doesn't depend on GitHub.
+When GitHub can't be asked, the request keeps waiting, with the error on its card
+(`problem`) until a check works, and the feed says so once, when the checks start failing.
 
 - **`hold_merge`** holds the merge of an open pull request that a step of a plan running
   here will merge, as **Hold merge** on its step's card does: the step keeps the pull
@@ -715,13 +722,13 @@ the change. Rejecting a waiting request doesn't depend on GitHub.
   [outbound filter](security-model.md#outbound-markdown) when the lead calls the tool, as an issue's body,
   a closed issue's note and a release's notes do: what you approve is what is posted. It
   reads the pull request's state when the lead calls it and just before posting. If the
-  pull request has ended on the initial call or ends after approval but before posting,
+  pull request has ended on the initial call or ends before the review is posted,
   it posts nothing and
   tells the lead when ("merged at 2026-12-12 19:09:31 UTC (6 minutes ago)"), and offers to
   file the review's findings as an issue instead (a bug when the review asked for changes,
-  else a task): the lead's turn ends with the offer, or, when you approve the review, the
-  offer follows your answer. Its card waits for your approval, even in a session that acts
-  on its own.
+  else a task): the lead's turn ends with the offer, or, once you were asked to approve the
+  review, the offer follows as the next request. Its card waits for your approval, even in
+  a session that acts on its own.
 - **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
   a new run of its plan that keeps the steps that finished. Each failed step runs again
   where the plan put it, unless the lead says otherwise. It can run `again` on another
@@ -735,11 +742,9 @@ the change. Rejecting a waiting request doesn't depend on GitHub.
 - **`run_plan_after`** keeps a plan, checked as `run_plan` checks it, until issue #N
   closes as completed (`issue`) or pull request #M merges (`pull_request`), in the
   tracker's repository or the session's folder's (or `repo`). This replaces scripts that
-  start one plan after another's work lands. A completed issue starts the plan at once.
-  So does a merged pull request when the lead acts on its own or the merge follows
-  approval. A merge **before** approval ends the request without starting the plan.
-  If the issue or pull request closed any other way, the plan won't run. Plans are kept
-  in the profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
+  start one plan after another's work lands. One already closed as completed or merged
+  starts the plan at once; one closed otherwise refuses it. The plans are kept in the
+  profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
   **Waiting to start**, with **Cancel**, and the lead's `state` among the plans waiting.
   Every 2 minutes, and sooner when the tracker sees issues close, the agent asks GitHub
   how each one's issue or pull request is. When the issue closes as completed or the pull
