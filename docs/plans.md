@@ -623,12 +623,17 @@ fix @alice:app verify=test Build the settings form on the new page
   conventions) ends before that plan does, once all its pull requests have merged and none of
   its remaining steps can change the shared files, so a plan waiting for its owner to try a
   release doesn't hold the plans that overlap it
-  ([#4172](https://github.com/mcbelton/proofkin/issues/4172)). Sign-offs, `@workiq` questions,
-  `access=read` steps and online, pause and offline steps change no files. Any other step
-  changes those its text names, and those its commit changed if it runs again, and holds the
-  wait if they can't be known: a pull request or team step, one with `apply=` or `base=`, or one
-  whose text names no file or may mean others than it names (*Change docs/x.md and update every
-  file under src/*). The waiting plan's card, also once it has ended, and the feed say why, for
+  ([#4172](https://github.com/mcbelton/proofkin/issues/4172)). `@workiq` questions,
+  `access=read` steps and online, pause and offline steps change no files. A sign-off can change
+  what asking for changes at it would run again: the model steps it directly follows, those whose
+  work they apply, and the steps between them and it. So `live after ship approve @me`, after the
+  pull request step alone, changes no files, nor does a sign-off with `changes=0`; but
+  `ok after fix approve @me` holds the files `fix` changes until it is answered, and
+  `live after fix,ship approve @me` holds the wait, as it could open another pull request. Any
+  other step changes those its text names, and those its commit changed if it runs again, and
+  holds the wait if they can't be known: a pull request or team step, one with `apply=` or
+  `base=`, or one whose text names no file or may mean others than it names (*Change docs/x.md
+  and update every file under src/*). The waiting plan's card, also once it has ended, and the feed say why, for
   example *No longer waits for plan 175: plan 175's pull request #4166 merged; its remaining
   step `live` changes no files*. If that plan fails or is stopped, the wait goes on as above. A
   `wait: plan N` line and **Run after it** wait for the whole plan, sign-offs included. A wait

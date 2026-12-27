@@ -22,8 +22,8 @@
 //! Plan conventions with `wait: overlapping` add those `wait:` lines themselves, but for an
 //! overlap only in their shared docs, or with a plan that hasn't started (#1593: see
 //! [`super::conventions::Linked::overlap_waits`]). Such a wait for a plan ends before that plan
-//! does once its pull requests have merged and none of its steps left, such as a sign-off, may
-//! change the files (#4172: see [`Running::settled`]).
+//! does once its pull requests have merged and none of its steps left may change the files, such
+//! as a sign-off that can't send back a step that does (#4172: see [`Running::settled`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -33,6 +33,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::rework::may_rework;
 use super::{Edit, Fix, NamedIssue, Plan, Problem, Step, StepState};
 use crate::runs::RunRecord;
 use crate::tracker::Api;
@@ -496,14 +497,26 @@ pub enum Changes {
 }
 
 impl Changes {
-    /// What `step`, which hasn't ended, may still change, `changed` being what a commit of it
-    /// changed already. A sign-off, an availability step, a `@workiq` step and one that only
-    /// reads change nothing; a model step changes the files its text says it does (see
-    /// [`changes_named`]), where that text is about nothing else (see [`names_its_files`]). A
-    /// pull request step, whose work isn't merged yet, a team step, a step that starts from
-    /// other work (`apply=`, `base=`) and one whose text names no file, or may mean files it
-    /// doesn't name, may change any.
-    pub fn of(step: &Step, changed: Option<&BTreeSet<String>>) -> Self {
+    /// What `step` of `plan`, which hasn't ended, may still change, `changed` being what the
+    /// plan's commits changed already. A sign-off may change what the steps that asking for
+    /// changes at it runs again may (see [`may_rework`]): nothing where there are none. An
+    /// availability step, a `@workiq` step and one that only reads change nothing; a model step
+    /// changes the files its text says it does (see [`changes_named`]), where that text is about
+    /// nothing else (see [`names_its_files`]). A pull request step, whose work isn't merged yet,
+    /// a team step, a step that starts from other work (`apply=`, `base=`) and one whose text
+    /// names no file, or may mean files it doesn't name, may change any.
+    pub fn of(plan: &Plan, step: &Step, changed: &ChangedFiles) -> Self {
+        if !step.approve {
+            return Self::of_run(step, changed.get(&step.id));
+        }
+        may_rework(plan, step)
+            .into_iter()
+            .map(|step| Self::of_run(step, changed.get(&step.id)))
+            .fold(Self::Nothing, Self::and)
+    }
+
+    /// What `step` may change as it runs, or runs again: a sign-off itself changes nothing.
+    fn of_run(step: &Step, changed: Option<&BTreeSet<String>>) -> Self {
         if step.approve || step.availability.is_some() || step.is_workiq() || step.read_only {
             return Self::Nothing;
         }
@@ -519,6 +532,17 @@ impl Changes {
         let mut files: BTreeSet<String> = named.into_keys().collect();
         files.extend(changed.into_iter().flatten().cloned());
         Self::Files(files)
+    }
+
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, may) | (may, Self::Nothing) => may,
+            (Self::Files(mut files), Self::Files(more)) => {
+                files.extend(more);
+                Self::Files(files)
+            }
+            _ => Self::Unknown,
+        }
     }
 
     fn may_change(&self, file: &str) -> bool {
@@ -3155,7 +3179,10 @@ mod tests {
                 left: Some(Left {
                     steps: plan.steps[1..]
                         .iter()
-                        .map(|step| (step.id.clone(), Changes::of(step, None)))
+                        .map(|step| {
+                            let may = Changes::of(&plan, step, &ChangedFiles::new());
+                            (step.id.clone(), may)
+                        })
                         .collect(),
                     merged: merged.to_vec(),
                 }),
@@ -3231,6 +3258,65 @@ mod tests {
         for running in held {
             assert_eq!(running.settled(7, &files), None, "{:?}", running.left);
             assert!(overlapping(&running), "{:?}", running.left);
+        }
+    }
+
+    /// Issue #4172: asking for changes at a sign-off runs the steps it follows again, so until it
+    /// is answered it may change what they may: those it can send back, those between them and
+    /// it, and those an earlier sign-off asked again can send back. With `changes=0`, or after a
+    /// pull request step alone, it changes nothing.
+    #[test]
+    fn a_sign_off_may_change_what_asking_for_changes_at_it_runs_again() {
+        let files = |files: &[&str]| Changes::Files(files.iter().map(|&f| f.into()).collect());
+        let fix = "fix @w:f Change src/x.rs";
+        let commit = BTreeSet::from(["src/z.rs".to_owned()]);
+        for (steps, commits, may) in [
+            ("ok after fix approve @me Ok?", false, files(&["src/x.rs"])),
+            (
+                "ok after fix approve @me Ok?",
+                true,
+                files(&["src/x.rs", "src/z.rs"]),
+            ),
+            (
+                "ok after fix approve @me changes=0 Ok?",
+                true,
+                Changes::Nothing,
+            ),
+            (
+                "ship after fix pr @w:f\nlive after ship approve @me Live?",
+                true,
+                Changes::Nothing,
+            ),
+            (
+                "ship after fix pr @w:f\nlive after fix,ship approve @me Live?",
+                true,
+                Changes::Unknown,
+            ),
+            (
+                "look after fix @w:f access=read Read src/x.rs\nok after look approve @me Ok?",
+                true,
+                Changes::Nothing,
+            ),
+            (
+                "review after fix @w:f apply=fix Change docs/x.md\n\
+                 ok after review approve @me Ok?",
+                false,
+                Changes::Unknown,
+            ),
+            (
+                "docs @w:f Change docs/x.md\nfirst after fix,docs approve @me Ok?\n\
+                 last after docs,first approve @me Ok?",
+                false,
+                files(&["docs/x.md", "src/x.rs"]),
+            ),
+        ] {
+            let plan = Plan::parse(&format!("{fix}\n{steps}")).unwrap();
+            let mut changed = ChangedFiles::new();
+            if commits {
+                changed.insert("fix".to_owned(), commit.clone());
+            }
+            let sign_off = plan.steps.last().unwrap();
+            assert_eq!(Changes::of(&plan, sign_off, &changed), may, "{steps}");
         }
     }
 

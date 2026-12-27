@@ -667,7 +667,7 @@ fn plan_left(
         let task = tasks.iter().find(|t| t.id == id)?;
         match task.status {
             "waiting" | "running" => {
-                let may = Changes::of(step, changed.get(&step.id));
+                let may = Changes::of(&control.written, step, changed);
                 left.steps.push((step.id.clone(), may));
             }
             "done" if step.pr || task.pull.is_some() => {
@@ -2784,7 +2784,7 @@ mod tests {
         let s = plans.shared.clone();
         let four = "fix @worker:data Change src/x.rs\n\
                     more after fix @worker:data Change src/y.rs\n\
-                    live after more approve @me Is it live?";
+                    live after more approve @me changes=0 Is it live?";
         Overlapping::run(&s, 4, four);
         s.update_task(40, |t| t.status = "done");
         let five = "edit @worker:data Change src/x.rs, src/y.rs and src/w.rs";
@@ -2802,6 +2802,64 @@ mod tests {
         s.update_task(41, |t| t.status = "done");
         let found = check_start(&s, 6, &six, &pauses, None).await;
         assert_eq!(found, [crate::plan::Wait::Plan(5)]);
+        plans.agent.shutdown().await;
+        plans.server.stopped().await.unwrap();
+    }
+
+    /// Issue #4172: a plan with only a sign-off left still holds the files of the steps its
+    /// approver can send back, with or without a merged pull request: a plan that changes one of
+    /// them waits for it. With `changes=0` nothing can run again, so it holds nobody.
+    #[tokio::test]
+    async fn a_sign_off_that_can_send_the_work_back_holds_an_overlapping_plan() {
+        let plans = Overlapping::new("").await;
+        let s = plans.shared.clone();
+        for (id, file, rest, holds) in [
+            (4, "src/a.rs", "ok after fix approve @me Go on?", true),
+            (
+                6,
+                "src/b.rs",
+                "ship after fix pr @worker:data\nlive after fix,ship approve @me Is it live?",
+                true,
+            ),
+            (
+                8,
+                "src/c.rs",
+                "ok after fix approve @me changes=0 Go on?",
+                false,
+            ),
+        ] {
+            let text = format!("fix @worker:data Change {file}\n{rest}");
+            let (plan, _) = Overlapping::run(&s, id, &text);
+            for (task, step) in (id * 10..).zip(&plan.steps) {
+                if step.approve {
+                    continue;
+                }
+                s.update_task(task, |t| {
+                    t.status = "done";
+                    if step.pr {
+                        t.pull = Some(crate::pulls::retry::PullRef {
+                            number: 7,
+                            url: "https://github.com/acme/data/pull/7".into(),
+                        });
+                        t.card.pull = Some(plan_view::PullSeen {
+                            state: plan_view::PullState::Merged,
+                            ci: None,
+                        });
+                    }
+                });
+            }
+            let running = running_plans(&s);
+            let first = running.iter().find(|r| r.plan == id).unwrap();
+            let settled = first.settled(id, &[file.to_owned()]);
+            assert_eq!(settled.is_none(), holds, "{rest}: {settled:?}");
+
+            let edit = format!("edit @worker:data Change {file}");
+            let (next, pauses) = Overlapping::run(&s, id + 1, &edit);
+            s.starting.lock().unwrap().insert(id + 1);
+            let found = check_start(&s, id + 1, &next, &pauses, None).await;
+            let waits = found.contains(&crate::plan::Wait::Plan(id));
+            assert_eq!(waits, holds, "{rest}");
+        }
         plans.agent.shutdown().await;
         plans.server.stopped().await.unwrap();
     }
