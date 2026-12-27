@@ -179,9 +179,14 @@ pub(super) fn rework_targets<'a>(
             fixers.push(step);
         }
     }
+    let again = with_between(plan, signoff, &fixers);
+    (fixers, again)
+}
+
+/// `fixers` and the steps between them and `signoff`, in plan order.
+fn with_between<'a>(plan: &'a Plan, signoff: &Step, fixers: &[&Step]) -> Vec<&'a Step> {
     let before = ancestors(plan, &signoff.id);
-    let again = plan
-        .steps
+    plan.steps
         .iter()
         .filter(|s| {
             fixers.iter().any(|f| f.id == s.id)
@@ -190,8 +195,34 @@ pub(super) fn rework_targets<'a>(
                         .iter()
                         .any(|a| fixers.iter().any(|f| &f.id == a)))
         })
-        .collect();
-    (fixers, again)
+        .collect()
+}
+
+/// The steps that may run again if `signoff`'s approver asks for changes, in plan order, once
+/// the steps before it are done: those it sends back and those between them and it, and those
+/// an earlier sign-off among them, asked again, may send back in turn. None with `changes=0`.
+/// Rounds already used aren't counted. A step that applies another's work (`apply=`) stands for
+/// that step too, which [`rework_targets`] may send back in its place.
+pub(super) fn may_rework<'a>(plan: &'a Plan, signoff: &'a Step) -> Vec<&'a Step> {
+    let mut again: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut signoffs = vec![signoff];
+    while let Some(signoff) = signoffs.pop() {
+        if !seen.insert(&signoff.id) || signoff.changes == Some(0) {
+            continue;
+        }
+        let redo: Vec<&Step> = plan.steps.iter().filter(|s| can_redo(signoff, s)).collect();
+        for step in with_between(plan, signoff, &redo) {
+            again.insert(&step.id);
+            if step.approve {
+                signoffs.push(step);
+            }
+        }
+    }
+    plan.steps
+        .iter()
+        .filter(|s| again.contains(s.id.as_str()))
+        .collect()
 }
 
 /// Finished steps the sign-off waits for directly can be done again if a model ran them.
@@ -201,19 +232,23 @@ pub(super) fn redoable<'a>(
     signoff: &Step,
     states: &BTreeMap<String, StepState>,
 ) -> Vec<&'a Step> {
-    let owner_can_redo_workiq =
-        signoff.changes.is_some() && matches!(&signoff.target, Target::Peer(name) if name == "me");
     plan.steps
         .iter()
-        .filter(|s| signoff.after.contains(&s.id))
-        .filter(|step| {
-            !step.approve && !step.pr && step.team.is_none() && step.availability.is_none()
-        })
-        .filter(|step| {
-            !step.is_workiq() || (owner_can_redo_workiq && step.applies_changes().is_none())
-        })
+        .filter(|s| can_redo(signoff, s))
         .filter(|s| matches!(states.get(&s.id), Some(StepState::Done { .. })))
         .collect()
+}
+
+/// Whether `step`, once finished, is one [`redoable`] gives for `signoff`.
+fn can_redo(signoff: &Step, step: &Step) -> bool {
+    let owner_can_redo_workiq =
+        signoff.changes.is_some() && matches!(&signoff.target, Target::Peer(name) if name == "me");
+    signoff.after.contains(&step.id)
+        && !step.approve
+        && !step.pr
+        && step.team.is_none()
+        && step.availability.is_none()
+        && (!step.is_workiq() || (owner_can_redo_workiq && step.applies_changes().is_none()))
 }
 
 /// The approver and note of an answer that asks for changes, if it is one: a validly

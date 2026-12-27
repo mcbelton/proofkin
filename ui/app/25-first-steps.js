@@ -2279,7 +2279,7 @@ function planNode(planId, steps, plans = null) {
     resumeParts.basis ?? null,
     stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.reason ?? stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
-    ...(active && !lead ? planWaitParts(planId, steps) : []),
+    ...(lead ? [] : active ? planWaitParts(planId, steps) : planWaitsOver(steps)),
     // What its owner can do while a step waits for the peer holding its branch (#4013), its
     // steps closed too: on a family's outer card, of its newest run.
     ...(child ? [] : barSteps.filter((s) => s.status === "waiting" && s.progress?.waiting === "holder" && s.progress.hint)
@@ -2404,7 +2404,8 @@ function planWaitLine(w) {
 
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
- * sentences that made it (#2346); and one short line counting the running plans and open pull
+ * sentences that made it (#2346); why a wait for an overlap ended before the plan it was for did
+ * (#4172); and one short line counting the running plans and open pull
  * requests that change the same files (#1171, #2739), whose View shared files lists each with its
  * files and Run after it when the plan can wait for it. */
 function planWaitParts(planId, steps) {
@@ -2423,8 +2424,17 @@ function planWaitParts(planId, steps) {
     }) : null,
     i === waits.length - 1 && !offered ? startWithoutWaitingButton(planId) : null),
   waitGuesses(planId, w)].filter(Boolean));
+  parts.push(...planWaitsOver(steps));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
   return parts;
+}
+
+/** Why a plan's waits for overlaps ended before the plans they were for did (#4172), a line each:
+ * its card keeps them once the plan has ended. */
+function planWaitsOver(steps) {
+  const over = (steps.find((s) => s.plan_run?.waits)?.plan_run.waits ?? []).filter((w) => w.why);
+  return over.map((w) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: "badge neutral", text: "Wait over" }), `${w.text}.`));
 }
 
 /** The button that has plan `planId` stop every wait and start its steps now. */

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-APPROVED-HEAD-FAILED-LOOK-3995",
+      "area": "repo-lessons",
+      "claim": "When the head of an approved lessons pull request moves and the boss's look at the new head fails, as after a force-push to unrelated history, the lessons data no longer gives the old head in approved or asks about it, says the boss checks GitHub again, and an approval of the old head is refused.",
+      "tests": [
+        "lib::repo_lessons::merge::an_approval_shows_no_more_when_the_look_at_a_new_head_fails"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-CHOICE-SETTING-3995",
+      "area": "repo-lessons",
+      "claim": "As soon as a repository's repairs are set to ask or off, waits_for_worker is false for its lessons pull request, before the boss looks at it again; set back to automatic, it is true again while the repair still waits for its owner to choose a worker.",
+      "tests": [
+        "lib::repo_lessons::repair::the_row_waits_for_no_choice_of_worker_as_soon_as_repairs_arent_automatic"
+      ]
+    }
+  ]
+}

@@ -22548,6 +22548,16 @@ fn the_tasks_pane_shows_one_line_for_the_inbox_and_reads_no_inbox_list() {
     needs_you_cases("line");
 }
 
+/// Issue #3995: Needs you lists a lessons pull request whose repair waits for its owner to pick
+/// a worker, as the state and its event bring it: unsaid when it waited as the page loaded, and
+/// a repair round's progress reads nothing while Settings is closed. Its button goes to the pull
+/// request's row on Settings, focused once Settings read it. It goes once the wait ends
+/// (tests/needs_you.test.cjs lessons).
+#[test]
+fn needs_you_lists_a_lessons_pull_request_that_waits_for_a_worker_and_goes_to_its_row() {
+    needs_you_cases("lessons");
+}
+
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
 /// #1399) in node, which loads ui/plan-text.js, ui/plan-layout.js, ui/plan-summary.js and
 /// ui/plan-graph.js after app.js's functions (tests/app-loader.cjs), as the page does, on the
@@ -45152,8 +45162,11 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
 /// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
 /// refusal inline going back to what is saved; the open pull request says why its merge waits.
-/// Issue #2889: its repair setting (Automatic, Ask me or Off) does the same with PUT repairs
-/// (tests/repo_lessons.test.cjs, run in node).
+/// Issue #2889: its repair setting (Automatic, Ask me or Off) does the same with PUT repairs.
+/// Issue #3995: while its repair waits for its owner, the pull request's row and worker picker
+/// name Address now… first and marking a peer yours second, and say no worker can repair it only
+/// when none can run even a confirmed round; right after Approve merge…, the row says only that
+/// it is approved, at that commit (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
     let cases =
