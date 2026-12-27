@@ -458,6 +458,13 @@ async fn resume_run(
         }
     };
     answering.abort();
+    let run = match run {
+        Ok(run) => run,
+        Err(e) => {
+            agent.shutdown().await;
+            bail!("run {id} was not resumed: {e:#}");
+        }
+    };
     println!(
         "=== run {} (resumes run {id}) finished: {} ===",
         run.id,

@@ -3037,7 +3037,7 @@ async fn run_ready(
     let (run, ()) = tokio::time::timeout(PEER_WAIT, async { tokio::join!(resumed, peers) })
         .await
         .expect("the resumed run ended");
-    (run, cards)
+    (run.expect("its saved work checks out"), cards)
 }
 
 /// Other's (`key`) signed record of step review for `boss` in its task `task_id`, made again
@@ -3639,6 +3639,7 @@ async fn an_automatic_resume_waits_for_the_offline_member_holding_a_pull_request
     let (second, _worker) = tokio::time::timeout(PEER_WAIT, async { tokio::join!(resumed, peers) })
         .await
         .expect("the resumed run ended");
+    let second = second.expect("its saved work checks out");
     let state = |id: &str| &second.steps.iter().find(|s| s.step.id == id).unwrap().state;
     assert_eq!(second.resumes.as_deref(), Some(first.id.as_str()));
     assert_eq!(state("review"), &states["review"]);
@@ -3899,7 +3900,8 @@ impl AwayRun {
                         let _ = seen.send(progress.clone());
                     }
                 };
-                ready.run(&boss, on_update).await
+                let run = ready.run(&boss, on_update).await;
+                run.expect("its saved work checks out")
             }
         });
         Self {

@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-RESUME-START-RECHECK",
+      "area": "runs",
+      "claim": "Every resume verifies the saved run again as it starts, from the web UI, with proofkin runs resume, or automatically with or without the web UI. It is refused, naming the step, and no run is started or saved, if a step whose work it uses no longer checks out, is gone from the run's record or lost its evidence since the resume was prepared, or if the patch read for the resume isn't the signed one.",
+      "tests": [
+        "lib::ui::runs::timing::a_start_is_refused_once_a_reused_step_lost_its_record_its_evidence_or_its_patch",
+        "lib::ui::runs::timing::a_resume_without_the_web_ui_verifies_the_run_again_as_it_starts"
+      ]
+    },
+    {
+      "id": "RUNS-RESUME-PREVIEW-RECEIPTS-KEPT",
+      "area": "web ui",
+      "claim": "Which run each pull request receipt is of is kept across restarts, so a resume preview asked for before the restarted boss has prepared any reads only its own run's receipts and those saved since the last ones were looked up. Without that file, or with one that can't be read, it reads them all once and answers the same.",
+      "tests": [
+        "lib::ui::runs::timing::a_preview_before_a_restarted_boss_prepared_any_reads_no_other_runs_saved_receipts"
+      ]
+    },
+    {
+      "id": "RUNS-RESUME-PREVIEW-PROOF-HASHES",
+      "area": "web ui",
+      "claim": "The verification kept for a run's resume previews checks the very hashes it is kept with, so a patch or Work IQ context swapped in and back while the run was verified is never kept as verified.",
+      "tests": [
+        "lib::ui::runs::timing::a_proof_is_of_the_files_hashed_for_it_not_of_ones_swapped_in_while_it_was_made"
+      ]
+    }
+  ]
+}

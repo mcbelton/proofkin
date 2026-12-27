@@ -1,12 +1,13 @@
-//! What a boss keeps in memory to answer the resume previews of its saved runs (#4298), made
-//! ahead of them by [`Kept::prepare`]:
+//! What a boss keeps to answer the resume previews of its saved runs (#4298), made ahead of
+//! them by [`Kept::prepare`]:
 //!
-//! - what verifying a run proved ([`Kept::reverified`]), reused while the files it read are the
-//!   same by size, modified time and hash, and no other file of the run's folder came, left or
-//!   changed its size or modified time. The keys and the trust it is checked against are in its
-//!   `run.json`, which is one of those it read;
+//! - in memory, what verifying a run proved ([`Kept::reverified`]), reused while the files it
+//!   read and the run's ledger are the same by size, modified time and hash, and no other file
+//!   of the run's folder came, left or changed its size or modified time. The keys and the trust
+//!   it is checked against are in its `run.json`, which is one of those it read;
 //! - which run each pull request receipt of the profile is of ([`Kept::receipts`]), so a preview
-//!   reads its own run's receipts, not every run's.
+//!   reads its own run's receipts, not every run's. It is saved in the profile, so a preview
+//!   asked for before a restarted boss has prepared anything needn't read them all either.
 //!
 //! Only previews use it. Starting a resume reads and verifies everything anew (see
 //! [`super::prepare_profile`]).
@@ -18,10 +19,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::Reverified;
 use crate::evidence::sha256_hex;
@@ -29,6 +30,7 @@ use crate::plan::StepState;
 use crate::profile::Profile;
 use crate::pulls::retry::Receipt;
 use crate::read_counts;
+use crate::run_ledger;
 use crate::runs::RunRecord;
 use crate::runs::index::COARSE;
 
@@ -47,10 +49,10 @@ type Slot = Arc<Mutex<Option<Proof>>>;
 pub(crate) struct Kept {
     runs_dir: PathBuf,
     receipts_dir: PathBuf,
+    routes_path: PathBuf,
     /// By run, the one asked for last first.
     proofs: Mutex<Vec<(String, Slot)>>,
-    /// The run each receipt is of, by the receipt's file name.
-    receipts: Mutex<BTreeMap<OsString, (Stamp, String)>>,
+    receipts: Mutex<Routes>,
     /// Whether [`Self::prepare`] was asked for since it last began.
     wanted: AtomicBool,
     preparing: Mutex<()>,
@@ -60,7 +62,7 @@ pub(crate) struct Kept {
 }
 
 /// That every check of a run passed. One that failed is never kept.
-struct Proof {
+pub(crate) struct Proof {
     files: Files,
     /// What each check said, by step.
     checks: Vec<(String, String)>,
@@ -68,14 +70,33 @@ struct Proof {
 
 /// A run's folder as its verification found it.
 #[derive(PartialEq, Eq)]
-struct Files {
+pub(crate) struct Files {
     listed: Listed,
-    /// Of those verifying it reads.
+    /// Of those verifying it reads, and of its ledger.
     hashes: BTreeMap<OsString, String>,
 }
 
 /// Every file of a run's folder.
 type Listed = BTreeMap<OsString, Stamp>;
+
+/// The run each receipt is of.
+#[derive(Default)]
+struct Routes {
+    /// By the receipt's file name.
+    known: BTreeMap<OsString, (Stamp, String)>,
+    loaded: bool,
+    /// Whether they changed since they were last saved.
+    unsaved: bool,
+}
+
+/// One of the [`Routes`], as it is saved.
+#[derive(Serialize, Deserialize)]
+struct Route {
+    file: String,
+    modified: SystemTime,
+    size: u64,
+    run: String,
+}
 
 /// What says which run and step a receipt is of (see [`Receipt`]).
 #[derive(Deserialize)]
@@ -111,18 +132,57 @@ fn listed(dir: &Path) -> std::io::Result<Listed> {
 }
 
 impl Files {
-    /// The files in `dir` now, whose `run.json` was just read as `record`, if it was.
-    fn of(dir: &Path, record: Option<&str>) -> std::io::Result<Self> {
+    /// The files in `dir` now, whose `run.json` was just read as `record`.
+    pub fn of(dir: &Path, record: &str) -> std::io::Result<Self> {
         let listed = listed(dir)?;
         let mut hashes = BTreeMap::new();
-        for name in listed.keys().filter(|name| verified(name)) {
-            let hash = match record {
-                Some(record) if name == "run.json" => sha256_hex(record.as_bytes()),
-                _ => sha256_hex(&read_counts::read(&dir.join(name))?),
+        for name in listed.keys() {
+            let path = dir.join(name);
+            let hash = if name.eq_ignore_ascii_case("run.json") {
+                sha256_hex(record.as_bytes())
+            } else if verified(name) {
+                sha256_hex(&read_counts::read(&path)?)
+            } else if name.eq_ignore_ascii_case(run_ledger::FILE) {
+                // One no reader takes, such as a huge one, goes by its size and time only.
+                let Ok(Some(ledger)) = run_ledger::read_at_most(&path) else {
+                    continue;
+                };
+                sha256_hex(&ledger)
+            } else {
+                continue;
             };
             hashes.insert(name.clone(), hash);
         }
         Ok(Self { listed, hashes })
+    }
+
+    /// The hash the file at `path`, in this folder, had. It may be listed in another case where
+    /// the file system ignores it.
+    fn hash_of(&self, path: &Path) -> Option<String> {
+        let name = path.file_name()?;
+        let hash = self.hashes.get(name).or_else(|| {
+            let mut hashes = self.hashes.iter();
+            let (_, hash) = hashes.find(|(listed, _)| listed.eq_ignore_ascii_case(name))?;
+            path.exists().then_some(hash)
+        });
+        hash.cloned()
+    }
+
+    /// Verifies `run`, saved in `dir`, by the hashes these files had, not by reading them again:
+    /// one swapped in meanwhile, even for a moment, can't pass for the one hashed. The proof is
+    /// there if every check passed.
+    pub fn prove(self, run: &RunRecord, dir: &Path) -> (Reverified, Option<Proof>) {
+        let report = run.reverified_hashed(Some(dir), &|path| self.hash_of(path));
+        let checks: Option<Vec<_>> = report
+            .1
+            .iter()
+            .map(|(step, check)| Some((step.clone(), check.as_ref().ok()?.clone())))
+            .collect();
+        let proof = checks.map(|checks| Proof {
+            files: self,
+            checks,
+        });
+        (report, proof)
     }
 }
 
@@ -142,6 +202,53 @@ impl Proof {
     }
 }
 
+impl Routes {
+    /// Those saved at `path`, unless they were loaded. Without them each receipt is read once.
+    fn load(&mut self, path: &Path) {
+        if std::mem::replace(&mut self.loaded, true) {
+            return;
+        }
+        let saved: Vec<Route> = read_counts::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        self.known = saved
+            .into_iter()
+            .map(|route| (route.file.into(), ((route.modified, route.size), route.run)))
+            .collect();
+    }
+
+    fn insert(&mut self, name: OsString, stamp: Stamp, run: String) {
+        let route = (stamp, run);
+        if self.known.get(&name) != Some(&route) {
+            self.known.insert(name, route);
+            self.unsaved = true;
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&OsString, &Stamp) -> bool) {
+        let before = self.known.len();
+        self.known.retain(|name, (stamp, _)| keep(name, stamp));
+        self.unsaved |= self.known.len() != before;
+    }
+
+    fn to_save(&self) -> Vec<Route> {
+        self.known
+            .iter()
+            // JSON takes neither another name nor an earlier time.
+            .filter(|(_, ((modified, _), _))| *modified >= UNIX_EPOCH)
+            .filter_map(|(name, ((modified, size), run))| {
+                Some(Route {
+                    file: name.to_str()?.to_owned(),
+                    modified: *modified,
+                    size: *size,
+                    run: run.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
 impl Kept {
     /// What is kept of `profile`'s runs.
     pub fn of(profile: &Profile) -> Arc<Self> {
@@ -152,6 +259,7 @@ impl Kept {
                 Arc::new(Self {
                     runs_dir,
                     receipts_dir: profile.pull_retries_dir(),
+                    routes_path: profile.pull_routes_path(),
                     proofs: Mutex::default(),
                     receipts: Mutex::default(),
                     wanted: AtomicBool::new(false),
@@ -197,25 +305,17 @@ impl Kept {
         }
         let slot = self.slot(id);
         let mut kept = lock(&slot);
-        let before = Files::of(dir, Some(text)).ok();
-        if let (Some(proof), Some(files)) = (&*kept, &before)
-            && proof.files == *files
+        let Ok(files) = Files::of(dir, text) else {
+            *kept = None;
+            return run.reverified(Some(dir));
+        };
+        if let Some(proof) = &*kept
+            && proof.files == files
         {
             return proof.report(run);
         }
-        *kept = None;
-        let report = run.reverified(Some(dir));
-        let checks: Option<Vec<_>> = report
-            .1
-            .iter()
-            .map(|(step, check)| Some((step.clone(), check.as_ref().ok()?.clone())))
-            .collect();
-        // Read again: a file that changed meanwhile may not be the one that was verified.
-        if let (Some(files), Some(checks)) = (before, checks)
-            && Files::of(dir, None).is_ok_and(|after| after == files)
-        {
-            *kept = Some(Proof { files, checks });
-        }
+        let (report, proof) = files.prove(&run, dir);
+        *kept = proof;
         report
     }
 
@@ -237,7 +337,8 @@ impl Kept {
     }
 
     fn look_up(&self, run: Option<&str>) -> Result<BTreeMap<String, Receipt>> {
-        let mut known = lock(&self.receipts);
+        let mut routes = lock(&self.receipts);
+        routes.load(&self.routes_path);
         let now = SystemTime::now();
         let mut listed = BTreeMap::new();
         match std::fs::read_dir(&self.receipts_dir) {
@@ -254,11 +355,12 @@ impl Kept {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("reading the profile's pull request steps"),
         }
-        known.retain(|name, (stamp, _)| listed.get(name) == Some(&Some(*stamp)));
+        routes.retain(|name, stamp| listed.get(name) == Some(&Some(*stamp)));
         let mut latest: BTreeMap<String, (u64, Receipt)> = BTreeMap::new();
         let mut failed = None;
         for (name, stamp) in listed {
-            if known
+            if routes
+                .known
                 .get(&name)
                 .is_some_and(|(_, of)| Some(of.as_str()) != run)
             {
@@ -267,7 +369,7 @@ impl Kept {
             let (filed, receipt) = match read_receipt(&self.receipts_dir.join(&name)) {
                 Ok(read) => read,
                 Err(error) => {
-                    known.remove(&name);
+                    routes.retain(|known, _| known != &name);
                     failed.get_or_insert(error);
                     continue;
                 }
@@ -276,7 +378,7 @@ impl Kept {
             if let Some(stamp) = stamp
                 && now.duration_since(stamp.0).is_ok_and(|age| age >= COARSE)
             {
-                known.insert(name, (stamp, filed.run.clone()));
+                routes.insert(name, stamp, filed.run.clone());
             }
             if Some(filed.run.as_str()) == run
                 && latest
@@ -295,10 +397,28 @@ impl Kept {
         }
     }
 
+    /// Saves which run each receipt is of, if that changed since it was last saved. One that
+    /// fails is tried again as the next previews are prepared.
+    fn save_routes(&self) {
+        let mut routes = lock(&self.receipts);
+        if !std::mem::take(&mut routes.unsaved) {
+            return;
+        }
+        let saved = serde_json::to_vec(&routes.to_save());
+        drop(routes);
+        let saved = saved
+            .map_err(anyhow::Error::from)
+            .and_then(|json| crate::store::write_atomic(&self.routes_path, &json));
+        if saved.is_err() {
+            lock(&self.receipts).unsaved = true;
+        }
+    }
+
     /// Does the work the first preview of each of `runs` would wait for, but for what is kept.
     /// What fails is left to the preview, which says why. It blocks.
     pub fn prepare(&self, runs: &[String]) {
         let _ = self.look_up(None);
+        self.save_routes();
         for id in runs {
             if !self.has_proof(id) {
                 let _ = self.reverified(id, &|_| {});

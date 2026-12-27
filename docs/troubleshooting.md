@@ -1758,16 +1758,20 @@ when it starts and each time the runs are listed (`GET /api/runs`), as a page do
 and when a run is saved. It verifies each run, and finds which run each pull request receipt is
 of. A preview reuses that while no file in the run's folder changed, so its `signatures` count
 is 0. Another count means the preview verified the run itself: the run is an older one, it
-changed, it doesn't check out, or the boss just started and hadn't got to it. What is kept is in
-memory only, for the 64 runs used last. Starting a resume never uses it: it verifies the run in
-full, and again just before it starts, when no other resume can.
+changed, it doesn't check out, or the boss just started and hadn't got to it. What verifying a
+run proved is kept in memory only, for the 64 runs used last. Which run each receipt is of is
+also saved, in the profile's `pull-request-runs.json`, so a preview right after a restart reads
+no other run's receipts but those saved since; without that file, as on the first start after an
+upgrade from a version that didn't keep it, the receipts are all read once. Starting a resume
+never uses any of it: it verifies the run in full, and again just before it starts, whether from
+the web UI, with `proofkin runs resume` or automatically.
 
 | Part | What it does |
 | --- | --- |
 | `wait to start` | Waits for a thread to do the work. |
 | `load and checks` | The sum of the parts down to `runs index`. |
 | `run record` | Reads the run's `run.json`. |
-| `signatures and hashes` | Checks by their hashes that the run's record, its patches and the work context its steps got are the ones already verified. If they aren't, or none were, it verifies each step: its signature, and the hashes of its output, its patch and its work context. |
+| `signatures and hashes` | Checks by their hashes that the run's record, its patches, the work context its steps got and its `metrics.json` are the ones it had when it was verified. If they aren't, or none were, it verifies each step: its signature, and the hashes of its output, its patch and its work context. |
 | `runs in progress` | Reads whether the run is still going. |
 | `plan and patches` | Parses the plan, and reads the patches again. |
 | `receipts` | Finds the run's open pull requests, if it has an unfinished pull request step: lists the profile's `pull-requests` folder, and reads the run's own receipts and those saved since the last look, whichever run they are of. |

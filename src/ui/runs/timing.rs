@@ -462,8 +462,8 @@ async fn count_repeated_previews(traces: &std::path::Path) {
     let own = |part: &str| reads[0][part];
     assert_eq!(own("run record").files, 1);
     let checks = own("signatures and hashes");
-    // Whether the record and each step's patch are the ones verified.
-    assert_eq!((checks.signatures, checks.hashes, checks.files), (0, 4, 3));
+    // Whether the record, each step's patch and the ledger are those of the proof kept.
+    assert_eq!((checks.signatures, checks.hashes, checks.files), (0, 5, 4));
     assert_eq!(own("plan and patches").files, 3, "each patch again");
     assert_eq!(own("ledger file").files, 1);
     // Each step, and its one placement.
@@ -579,6 +579,15 @@ async fn the_first_preview_after_a_restart_waits_for_no_verification() {
     boss.agent.shutdown().await;
 }
 
+/// Writes `bytes` to the file at `path`, which keeps its size and modified time.
+fn write_unnoticed(path: &std::path::Path, bytes: &[u8]) {
+    let was = fs::metadata(path).unwrap();
+    assert_eq!(was.len(), bytes.len() as u64);
+    fs::write(path, bytes).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(was.modified().unwrap()).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_changed_added_or_removed_file_has_a_previewed_run_verified_again() {
     let boss = live_boss().await;
@@ -606,15 +615,15 @@ async fn a_changed_added_or_removed_file_has_a_previewed_run_verified_again() {
         assert_eq!(verifying(&boss, LIVE).await.1, 0, "{what}, seen before");
     }
 
+    // Another ledger of the same size and modified time.
+    write_unnoticed(&ledger, format!("{metrics}\n").as_bytes());
+    assert_eq!(verifying(&boss, LIVE).await.1, 3, "rewritten ledger");
+    assert_eq!(verifying(&boss, LIVE).await.1, 0);
+
     // Another patch of the same size and modified time.
     let patch = dir.join("work1.patch");
     let signed = fs::read(&patch).unwrap();
-    let modified = fs::metadata(&patch).unwrap().modified().unwrap();
-    let write = |bytes: &[u8]| {
-        fs::write(&patch, bytes).unwrap();
-        let file = fs::File::options().write(true).open(&patch).unwrap();
-        file.set_modified(modified).unwrap();
-    };
+    let write = |bytes: &[u8]| write_unnoticed(&patch, bytes);
     let mut tampered = signed.clone();
     *tampered.last_mut().unwrap() ^= 1;
     write(&tampered);
@@ -647,6 +656,45 @@ async fn a_changed_added_or_removed_file_has_a_previewed_run_verified_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proof_is_of_the_files_hashed_for_it_not_of_ones_swapped_in_while_it_was_made() {
+    use crate::resume::kept::Files;
+
+    let boss = live_boss().await;
+    let dir = boss.server.shared.info.profile.runs_dir().join("live");
+    let text = fs::read_to_string(dir.join("run.json")).unwrap();
+    let mut run: RunRecord = serde_json::from_str(&text).unwrap();
+    let patch = dir.join("work1.patch");
+    let signed = fs::read(&patch).unwrap();
+    let mut tampered = signed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+
+    write_unnoticed(&patch, &tampered);
+    let files = Files::of(&dir, &text).unwrap();
+    write_unnoticed(&patch, &signed);
+    let ((_, checks), proof) = files.prove(&run, &dir);
+    let why = checks[0].1.as_ref().unwrap_err().to_string();
+    assert!(why.contains("doesn't match the signed patch hash"), "{why}");
+    assert!(checks[1..].iter().all(|(_, check)| check.is_ok()));
+    assert!(proof.is_none());
+
+    // The Work IQ context a step was sent, too.
+    let context = crate::runs::context_path(&dir, "work2");
+    let work = crate::plan::WorkRecord {
+        sha256: sha256_hex(b"genuine"),
+        ..Default::default()
+    };
+    run.workiq.insert("work2".into(), work);
+    fs::write(&context, "another").unwrap();
+    let files = Files::of(&dir, &text).unwrap();
+    write_unnoticed(&context, b"genuine");
+    let ((_, checks), proof) = files.prove(&run, &dir);
+    let why = checks[1].1.as_ref().unwrap_err().to_string();
+    assert!(why.contains("doesn't have the hash it records"), "{why}");
+    assert!(proof.is_none());
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_verifies_the_run_again_under_the_start_lock() {
     let boss = crate::ui::images::tests::boss().await;
     let s = &boss.server.shared;
@@ -667,6 +715,85 @@ async fn a_start_verifies_the_run_again_under_the_start_lock() {
     assert_eq!(work.signatures, 3);
     let going = fs::read_dir(profile.runs_in_progress_dir());
     assert_eq!(going.map_or(0, Iterator::count), 0, "no run was kept");
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_is_refused_once_a_reused_step_lost_its_record_its_evidence_or_its_patch() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_live_run(s, &peers);
+    let profile = &s.info.profile;
+    let dir = profile.runs_dir().join("live");
+    let (record, patch) = (dir.join("run.json"), dir.join("work1.patch"));
+    let (text, signed) = (fs::read(&record).unwrap(), fs::read(&patch).unwrap());
+    let ready = || {
+        let squads = s.squads.lock().unwrap().clone();
+        let ask = crate::resume::Ask::default();
+        crate::resume::start_with(&s.agent, profile, squads, "live", &ask).unwrap()
+    };
+    let refused = |ready, what: &str| {
+        let started = crate::ui::plan_runs::start_resumed(s, ready, None);
+        let why = started.err().expect(what);
+        assert!(
+            why.contains("step work1 of run live doesn't check out"),
+            "{what}: {why}"
+        );
+    };
+
+    let removed = |run: &mut RunRecord| run.steps.retain(|record| record.step.id != "work1");
+    let cleared = |run: &mut RunRecord| {
+        let StepState::Done { evidence, .. } = &mut run.steps[0].state else {
+            panic!("{:?}", run.steps[0].state);
+        };
+        assert!(evidence.take().is_some());
+    };
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut RunRecord));
+    let changes: [Change; 2] = [("removed step", &removed), ("cleared evidence", &cleared)];
+    for (what, change) in changes {
+        let ready = ready();
+        let mut run = RunRecord::load(&profile.runs_dir(), "live").unwrap();
+        change(&mut run);
+        fs::write(&record, serde_json::to_string(&run).unwrap()).unwrap();
+        fs::write(&patch, "tampered").unwrap();
+        refused(ready, what);
+        fs::write(&record, &text).unwrap();
+        fs::write(&patch, &signed).unwrap();
+    }
+
+    // What is saved checks out, but the patch read for the resume was another one.
+    let mut ready = ready();
+    let Some(StepState::Done { patch, .. }) = ready.resumed.finished.get_mut("work1") else {
+        panic!("work1 is reused");
+    };
+    *patch = Some("tampered".into());
+    refused(ready, "another patch read");
+    let going = fs::read_dir(profile.runs_in_progress_dir());
+    assert_eq!(going.map_or(0, Iterator::count), 0, "no run was kept");
+    boss.agent.shutdown().await;
+}
+
+/// What `proofkin runs resume` and an automatic resume without the web UI start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_without_the_web_ui_verifies_the_run_again_as_it_starts() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_live_run(s, &peers);
+    let profile = &s.info.profile;
+    let squads = s.squads.lock().unwrap().clone();
+    let ask = crate::resume::Ask::default();
+    let ready = crate::resume::start_with(&s.agent, profile, squads, "live", &ask).unwrap();
+    fs::write(profile.runs_dir().join("live/work1.patch"), "tampered").unwrap();
+    let run = ready.run(&s.agent, |step, state| panic!("{step} is {state:?}"));
+    let why = run.await.expect_err("the run isn't started").to_string();
+    assert!(
+        why.contains("step work1 of run live doesn't check out"),
+        "{why}"
+    );
+    let saved = RunRecord::list(&profile.runs_dir()).unwrap();
+    assert_eq!(saved.len(), 1, "no run that resumes it was saved");
     boss.agent.shutdown().await;
 }
 
@@ -763,6 +890,38 @@ async fn a_preview_follows_receipts_saved_changed_and_removed_since_it_was_prepa
         let (_, preview) = boss.get(LIVE).await;
         assert!(preview["refused"].as_str().unwrap().contains("3.json"));
     }
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_before_a_restarted_boss_prepared_any_reads_no_other_runs_saved_receipts() {
+    let boss = live_boss().await;
+    let s = &boss.server.shared;
+    let profile = &s.info.profile;
+    for n in 1..=5 {
+        write_receipt(profile, &format!("older-{n}"), n);
+    }
+    prepare_previews(s);
+    // A boss that just restarted, before it has prepared anything.
+    let restarted = async || {
+        Kept::forget(profile);
+        let (preview, _, parts) = measured(&boss, LIVE).await;
+        assert!(!Kept::of(profile).settled(), "nothing was prepared");
+        let pull = preview["failed"][0]["pull_request"].clone();
+        (pull, parts["receipts"].1.receipts)
+    };
+    let own = HISTORY + 1;
+    assert_eq!(restarted().await, (json!(own), 1), "only the run's own");
+    write_receipt(profile, "older-6", 6);
+    write_receipt(profile, "live", own + 1);
+    let newest = json!(own + 1);
+    assert_eq!(restarted().await, (newest.clone(), 3), "and those since");
+    // One that can't be read costs the time to read the receipts again, nothing else.
+    fs::write(profile.pull_routes_path(), "[{").unwrap();
+    assert_eq!(restarted().await, (newest.clone(), 8));
+    write_receipt(profile, "older-7", 7);
+    prepare_previews(s);
+    assert_eq!(restarted().await, (newest, 2), "saved again");
     boss.agent.shutdown().await;
 }
 

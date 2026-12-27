@@ -1112,7 +1112,8 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 
 - **What is reused**: the steps that finished keep their signed results and their work (their
   patches), as after a restart, and get no task. Their records must check out (signatures
-  and patch hashes); if one doesn't, resuming is refused, naming the step and why.
+  and patch hashes); if one doesn't, resuming is refused, naming the step and why. They are
+  checked again just before the run starts, which is refused too if they changed meanwhile.
 - **What runs**: the failed, cancelled and skipped steps, in plan order, and the steps after
   any step done again, sign-offs included, since their results were about the old work.
 - **Run it again** (the default): a failed step runs again where the plan put it, or on

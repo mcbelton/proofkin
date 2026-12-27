@@ -936,7 +936,7 @@ fn end_open(step: &mut StepLedger, at: u64) {
 
 /// The bytes of the file at `path`, read only when it is a file of its own (not a link, a
 /// folder or a pipe) of at most [`MAX_BYTES`]: none otherwise.
-fn read_at_most(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_at_most(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Ok(None);

@@ -2747,6 +2747,12 @@ impl Profile {
         self.dir.join("pull-requests")
     }
 
+    /// Which run each receipt in [`Self::pull_retries_dir`] is of, kept across restarts (see
+    /// [`crate::resume`]'s `kept`).
+    pub fn pull_routes_path(&self) -> PathBuf {
+        self.dir.join("pull-request-runs.json")
+    }
+
     /// The record of this agent's last housekeeping pass: when it ran and what it removed (see
     /// [`crate::housekeeping::Record`]).
     pub fn housekeeping_path(&self) -> PathBuf {
