@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-HEAD-MOVED-LATE-3959",
+      "area": "pull-requests",
+      "claim": "A round that already replied goes on with its work after a clean merge of the base, without a second reply or model run. A try whose model failed starts again on such a merge, or says the pull request closed. If GitHub can't confirm a moved head, the round stops and names it (#3959).",
+      "tests": [
+        "pull_reviews::a_round_that_already_replied_keeps_its_work_when_main_is_merged_in",
+        "pull_reviews::a_failed_try_restarts_the_review_if_main_was_merged_in_meanwhile",
+        "pull_reviews::a_failed_try_reports_that_the_pull_request_closed_meanwhile",
+        "pull_reviews::a_moved_head_github_cannot_confirm_stops_the_round_and_is_named"
+      ]
+    },
+    {
+      "id": "REQUESTED-ROUND-UNCONFIRMED-3962",
+      "area": "pull-requests",
+      "claim": "When the owner moves a step off a worker that dropped while a review they asked for waited for a slot, the new peer's card names the request that couldn't be carried over (#3962).",
+      "tests": [
+        "pull_reviews::an_owners_move_off_a_dropped_worker_names_the_request_it_could_not_confirm"
+      ]
+    }
+  ]
+}

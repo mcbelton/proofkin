@@ -4098,7 +4098,12 @@ impl Inner {
             Ok(None) => {
                 // Re-read the head and the threads through the usual adoption checks. Keep
                 // a manual ask past the round limit, but never its old head's file grants.
-                *retry = RetryRound::default();
+                // GitHub has a posted round's work: the next try goes on with it, so no
+                // thread gets a second reply.
+                retry.restart();
+                if !retry.kept.as_ref().is_some_and(KeptRound::posted) {
+                    retry.kept = None;
+                }
                 if let Some(request) = retrying {
                     request.started = false;
                     request.allow.clear();
@@ -4199,8 +4204,8 @@ impl Inner {
         })
     }
 
-    /// A try of a review round on `threads` ([`ReviewTry`]), or None to start it over
-    /// on a merge of the base before it pushed or replied.
+    /// A try of a review round on `threads` ([`ReviewTry`]), or None to try again on a merge
+    /// of the base: from the start, or with its kept work if it already pushed or replied.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -4259,7 +4264,18 @@ impl Inner {
             .await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
         if remote != tip.commit {
-            let current = pulls.status(&share.name, opened.number).await?;
+            // The head moved: a deferred try could start on one we couldn't verify.
+            let short: String = remote.chars().take(7).collect();
+            let current =
+                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "head moved to `{short}` while addressing comments; couldn't read \
+                             the pull request"
+                        )
+                    })
+                    .map_err(WorkFailed::hold)?;
             if let Some(note) = review_head(&mut wt, &repo, &creds, tip, base, &current)
                 .await
                 .map_err(WorkFailed::hold)?
@@ -4285,6 +4301,20 @@ impl Inner {
                 }
             }
         }
+        let restart = async |wt: &mut Worktree| -> Result<bool> {
+            let current =
+                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
+            // Once a move is known, even a failed fetch must not let a deferred try
+            // discard the old head and start on one we couldn't verify.
+            let Some(note) = review_head(wt, &repo, &creds, tip, base, &current)
+                .await
+                .map_err(WorkFailed::hold)?
+            else {
+                return Ok(false);
+            };
+            self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
+            Ok(true)
+        };
         if retry.kept.is_some() {
             let note = format!(
                 "{round}: going on with its last try's checked work, without running the model \
@@ -4315,55 +4345,68 @@ impl Inner {
             // A lessons repair pushes only what its rules allow, and replies to nothing when
             // it doesn't (#2816): its model runs again, told why, when its change breaks a
             // lesson line rule (#3032), as often in all of the round's tries.
-            let kept = loop {
-                let result = self
-                    .run_pull_task(
-                        id,
-                        task_id,
-                        access,
-                        &active,
-                        &wt,
-                        PullTask::Reviews(threads, allow),
-                        round,
-                        signed,
-                        retry,
-                        pulls.maintenance_check_timeout(),
-                        handed.take(),
-                    )
-                    .await
-                    .map_err(WorkFailed::hold)?;
-                let trusted = self.trusted_review_logins(&creds.user);
-                let kept = kept_review(
-                    &wt,
-                    tip,
-                    &opened.url,
-                    self.endpoint.secret_key(),
-                    base,
-                    threads,
-                    merged.clone(),
-                    result,
-                    access,
-                    &trusted,
-                )
-                .await?;
-                let from = merged.as_deref().unwrap_or(&tip.commit);
-                if let Some(commit) = &kept.commit
-                    && self
-                        .check_lessons_round(
+            let worked: Result<KeptRound> = Box::pin(async {
+                loop {
+                    let result = self
+                        .run_pull_task(
                             id,
                             task_id,
-                            opened,
+                            access,
+                            &active,
                             &wt,
-                            from,
-                            commit,
-                            &mut retry.lessons_retried,
+                            PullTask::Reviews(threads, allow),
+                            round,
+                            signed,
+                            retry,
+                            pulls.maintenance_check_timeout(),
+                            handed.take(),
                         )
-                        .await?
-                {
-                    retry.failures.clear();
-                    continue;
+                        .await
+                        .map_err(WorkFailed::hold)?;
+                    let trusted = self.trusted_review_logins(&creds.user);
+                    let kept = kept_review(
+                        &wt,
+                        tip,
+                        &opened.url,
+                        self.endpoint.secret_key(),
+                        base,
+                        threads,
+                        merged.clone(),
+                        result,
+                        access,
+                        &trusted,
+                    )
+                    .await?;
+                    let from = merged.as_deref().unwrap_or(&tip.commit);
+                    if let Some(commit) = &kept.commit
+                        && self
+                            .check_lessons_round(
+                                id,
+                                task_id,
+                                opened,
+                                &wt,
+                                from,
+                                commit,
+                                &mut retry.lessons_retried,
+                            )
+                            .await?
+                    {
+                        retry.failures.clear();
+                        continue;
+                    }
+                    return Ok(kept);
                 }
-                break kept;
+            })
+            .await;
+            let kept = match worked {
+                Ok(kept) => kept,
+                Err(error) if Stop::of(&error).is_some() => return Err(error),
+                // A move or closure meanwhile matters more than why the work failed.
+                Err(error) => match restart(&mut wt).await {
+                    Ok(true) => return Ok(None),
+                    Err(moved) if moved.is::<WorkFailed>() => return Err(moved),
+                    Ok(false) | Err(_) => return Err(error),
+                },
             };
             retry.kept = Some(kept);
         }
@@ -4372,20 +4415,6 @@ impl Inner {
             .as_mut()
             .expect("the round's checked work is kept");
 
-        let restart = async |wt: &mut Worktree| -> Result<bool> {
-            let current =
-                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
-            // Once a move is known, even a failed fetch must not let a deferred try
-            // discard the old head and start on one we couldn't verify.
-            let Some(note) = review_head(wt, &repo, &creds, tip, base, &current)
-                .await
-                .map_err(WorkFailed::hold)?
-            else {
-                return Ok(false);
-            };
-            self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
-            Ok(true)
-        };
         if let Some(commit) = kept.commit.clone()
             && !kept.pushed
         {

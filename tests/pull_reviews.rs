@@ -19,8 +19,8 @@ use proofkin::fix_main;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
-    Journal, OwnerMergeApproval, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState,
-    merge_queue, run_plan_with,
+    Journal, MoveAsk, OwnerMergeApproval, Plan, RunContext, RunPauses, SentStep, SquadStore,
+    StepState, Target, merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
@@ -104,6 +104,8 @@ enum Mode {
     RoundChecks,
     /// The model does its work, then its provider fails the run ([`MODEL_CONNECTION_RESET`]).
     ModelConnectionReset,
+    /// Both attempts of the round's first try fail, the first once the test lets it go.
+    FirstTryFails,
 }
 
 struct Reviewer {
@@ -478,7 +480,8 @@ impl Executor for Reviewer {
                 | Mode::CheckTimeout
                 | Mode::ModelTimeout
                 | Mode::RoundChecks
-                | Mode::ModelConnectionReset => "valid reviewed work",
+                | Mode::ModelConnectionReset
+                | Mode::FirstTryFails => "valid reviewed work",
                 Mode::NoModel
                 | Mode::Off
                 | Mode::StopOnce
@@ -533,6 +536,15 @@ impl Executor for Reviewer {
                 bail!(STOP_REASON);
             }
             Mode::ModelConnectionReset => bail!(MODEL_CONNECTION_RESET),
+            Mode::FirstTryFails => {
+                let attempt = self.calls.load(Ordering::SeqCst);
+                if attempt == 1 {
+                    self.release_run.notified().await;
+                }
+                if attempt <= 2 {
+                    bail!(STOP_REASON);
+                }
+            }
             _ => {}
         }
         Ok(ran)
@@ -8828,6 +8840,190 @@ fn a_pull_request_closed_during_review_reports_closure_even_if_main_was_merged_i
             assert_eq!(f.head(), merged);
             assert!(f.calls("ReplyToReviewThread").is_empty());
             assert!(f.calls("ResolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The model fails both attempts of a round's try after a clean merge of main moved the head:
+/// the round starts again on the new head, without a person or another round.
+#[test]
+fn a_failed_try_restarts_the_review_if_main_was_merged_in_meanwhile() {
+    with_fake_gh(
+        "a_failed_try_restarts_the_review_if_main_was_merged_in_meanwhile",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::FirstTryFails, threads).await;
+            let run = f.start();
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let merged = f.merge_main_as_contributor();
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            let note = format!(
+                "head moved (main merged in): addressing the comments again on `{}`",
+                &merged[..7]
+            );
+            assert!(progress.iter().any(|p| p.text.contains(&note)));
+            assert!(progress.iter().all(|p| !says_needs_person(&p.text)));
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("review rounds 2 of 3"))
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                f.parent_and_readme(&f.head()),
+                (merged, "valid reviewed work".into())
+            );
+            assert_eq!(f.summaries().len(), 1);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_failed_try_reports_that_the_pull_request_closed_meanwhile() {
+    with_fake_gh(
+        "a_failed_try_reports_that_the_pull_request_closed_meanwhile",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::FirstTryFails, threads).await;
+            let run = f.start();
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            f.reviewer.release_run.notify_one();
+            let (done, _) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            assert!(!done.ok);
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert!(
+                body.contains("the pull request closed while addressing comments")
+                    && !body.contains(STOP_REASON),
+                "{body}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// GitHub fails on the second of a round's two replies, and main is merged into the branch
+/// while the next try waits for a slot: that try goes on with the kept replies on the new head.
+#[test]
+fn a_round_that_already_replied_keeps_its_work_when_main_is_merged_in() {
+    with_fake_gh(
+        "a_round_that_already_replied_keeps_its_work_when_main_is_merged_in",
+        async |gh| {
+            let threads = vec![
+                thread("human", "writer", "User"),
+                thread("uphold", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            let run = f.start();
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let held = f.hold_slots().await;
+            let before = f.updates();
+            f.github_fails("ReplyToReviewThread:uphold", Some(TLS_HANDSHAKE_TIMEOUT));
+            f.reviewer.release_run.notify_one();
+            let (deferred, _) = f
+                .says_after(before, "waiting for GitHub: trying again at ")
+                .await;
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            wait_for("the next try to wait for a slot", || {
+                f.seen.lock().unwrap()[deferred..]
+                    .iter()
+                    .any(|p| p.phase == Phase::Queued)
+            })
+            .await;
+            let merged = f.merge_main_as_contributor();
+            f.github_fails("ReplyToReviewThread:uphold", None);
+            drop(held);
+            let note = format!(
+                "head moved (main merged in): addressing the comments again on `{}`",
+                &merged[..7]
+            );
+            f.says_after(deferred, &note).await;
+            wait_for("the second reply or model run", || {
+                !f.summaries().is_empty() || f.reviewer.calls.load(Ordering::SeqCst) > 1
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            let replies = f.calls("ReplyToReviewThread");
+            let replied: Vec<_> = replies.iter().map(|reply| &reply["id"]).collect();
+            assert_eq!(replied, ["human", "uphold"]);
+            assert_eq!(f.summaries().len(), 1);
+            assert_eq!(f.head(), merged);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Someone pushes while a round waits for a slot, and GitHub doesn't answer when the round
+/// then looks at the pull request: it needs a person, rather than running on that head later.
+#[test]
+fn a_moved_head_github_cannot_confirm_stops_the_round_and_is_named() {
+    with_fake_gh(
+        "a_moved_head_github_cannot_confirm_stops_the_round_and_is_named",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let held = f.hold_slots().await;
+            f.state["threads"] = json!([thread("fix", "writer", "User")]);
+            f.save();
+            wait_for("the round to wait for a slot", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.phase == Phase::Queued && p.text.contains("review"))
+            })
+            .await;
+            let dir = f.contributor();
+            git(
+                &dir,
+                &["switch", "-q", "--detach", &format!("origin/{BRANCH}")],
+            );
+            fs::write(dir.join("other.txt"), "unrelated work\n").unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", "Contributor update"]);
+            git(
+                &dir,
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
+            );
+            let moved = f.head();
+            f.github_fails("PullRequestState", Some(TLS_HANDSHAKE_TIMEOUT));
+            drop(held);
+            wait_for("the stopped round's summary", || !f.summaries().is_empty()).await;
+            f.github_fails("PullRequestState", None);
+            f.wait_polls(3).await;
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            let body = summaries[0]["body"].as_str().unwrap();
+            let said = format!(
+                "review comments need a person: head moved to `{}` while addressing comments; \
+                 couldn't read the pull request",
+                &moved[..7]
+            );
+            assert!(body.starts_with(&said), "{body}");
+            assert_eq!(tried_in(body), ["fix-initial"]);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0, "no model ran");
+            assert_eq!(f.head(), moved);
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );
@@ -21381,13 +21577,24 @@ fn a_peer_too_old_to_take_the_requested_review_leaves_a_warning_on_the_card() {
     );
 }
 
+#[test]
+fn an_owners_move_off_a_dropped_worker_names_the_request_it_could_not_confirm() {
+    with_fake_gh(
+        "an_owners_move_off_a_dropped_worker_names_the_request_it_could_not_confirm",
+        async |gh| queued_review_move(gh, ReviewMove::Dropped).await,
+    );
+}
+
 enum ReviewMove {
     Address,
     Retry,
     Older,
+    /// The owner moves the pinned step once its worker dropped.
+    Dropped,
 }
 
 async fn queued_review_move(gh: &Path, case: ReviewMove) {
+    let dropped = matches!(case, ReviewMove::Dropped);
     let older = matches!(case, ReviewMove::Older);
     let retry = matches!(case, ReviewMove::Retry);
     let machine = gh.join("worker-machine");
@@ -21402,9 +21609,15 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
             false,
         )
         .unwrap();
+    // A dropped worker's round may still get its slot: its model then only waits.
+    let mode = if dropped {
+        Mode::HoldForStatus
+    } else {
+        Mode::Replies
+    };
     let mut f = Fixture::build(
         gh,
-        Mode::Replies,
+        mode,
         vec![thread("fix", "writer", "User")],
         None,
         None,
@@ -21450,10 +21663,12 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
         ..RunContext::default()
     };
     ctx.resume.finished.insert("impl".into(), f.signed_impl());
-    let plan = Plan::parse(
+    let moves = ctx.moves.clone();
+    let target = if dropped { "@worker" } else { "#devboxes" };
+    let plan = Plan::parse(&format!(
         "track: off\nimpl @worker:app Signed work\n\
-         ship after impl pr #devboxes:app update=off ci=off",
-    )
+         ship after impl pr {target}:app update=off ci=off",
+    ))
     .unwrap();
     let cards = Arc::new(Mutex::new(Vec::new()));
     let (seen, boss) = (cards.clone(), f.boss.clone());
@@ -21512,6 +21727,35 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
     .await;
     let version = if older { "0.56.40" } else { "0.56.41" };
     let (member, model) = review_member(&f, member_key, version).await;
+    if dropped {
+        assert!(f.boss.disconnect(f.worker.id()));
+        wait_for("the card to say the worker dropped", || {
+            said("worker", "lost the connection to worker")
+        })
+        .await;
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: None,
+        };
+        assert!(moves.move_step_for("ship", Target::Peer("member".into()), ask));
+        wait_for("the member's card to name the request", || {
+            said(
+                "member",
+                "Address review comments couldn't be carried over: worker didn't confirm it \
+                 was still waiting for a slot",
+            )
+        })
+        .await;
+        f.state["state"] = json!("MERGED");
+        f.save();
+        let states = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+        assert!(matches!(&states["ship"], StepState::Done { peer, .. } if peer == "member"));
+        assert!(model.readmes.lock().unwrap().is_empty());
+        assert!(f.calls("ReplyToReviewThread").is_empty());
+        member.shutdown().await;
+        f.shutdown().await;
+        return;
+    }
     wait_for("the new member to take over", || {
         said(
             "member",

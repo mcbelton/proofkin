@@ -841,6 +841,18 @@ fn show_wait(
     }
 }
 
+/// The owner's request a running step last waited for a slot with, for a move whose peer may
+/// not confirm it (#3962).
+fn queued_request(state: &StepState) -> Option<crate::pulls::RoundRequest> {
+    match state {
+        StepState::Running {
+            progress: Some(progress),
+            ..
+        } => progress.queued_request,
+        _ => None,
+    }
+}
+
 /// What a step's card says once it is sent to `peer`: `text` (why it went there), and for a
 /// squad step whose model hasn't started there (`unstarted`, #1286), that it waits for it,
 /// not that it runs.
@@ -1548,6 +1560,8 @@ pub(crate) async fn run_plan_reporting(
                     if taken || stopped {
                         if let Some(Ok(takeover)) = handover {
                             handing.insert(id.clone(), takeover);
+                            routes.entry(id.clone()).or_default().queued_request =
+                                queued_request(&states[&id]);
                         }
                         moving.insert(id, (to, why, true));
                     } else {
@@ -3761,14 +3775,8 @@ pub(crate) async fn run_plan_reporting(
                                     peer: member,
                                     drained_from: None,
                                 });
-                                if let StepState::Running {
-                                    progress: Some(progress),
-                                    ..
-                                } = &states[&id]
-                                {
-                                    routes.entry(id.clone()).or_default().queued_request =
-                                        progress.queued_request;
-                                }
+                                routes.entry(id.clone()).or_default().queued_request =
+                                    queued_request(&states[&id]);
                                 moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                 round_waits.moved_off(&id, &peer, now);
                             }
@@ -3880,6 +3888,8 @@ pub(crate) async fn run_plan_reporting(
                                             peer: member,
                                             drained_from: Some(peer.clone()),
                                         });
+                                    routes.entry(id.clone()).or_default().queued_request =
+                                        queued_request(&states[&id]);
                                     moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                     round_drains.moved(&id);
                                 }

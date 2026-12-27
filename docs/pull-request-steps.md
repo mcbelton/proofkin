@@ -634,7 +634,9 @@ ship after ok pr @alice:shop
     successive merges. The step checks up to 20 merges between reads. Each must have the
     previous head as its first parent and a commit from the base as its second. Git must
     merge them without conflicts and reproduce the whole tree exactly. The card says why:
-    ``head moved (main merged in): addressing the comments again on `1e4b681` ``.
+    ``head moved (main merged in): addressing the comments again on `1e4b681` ``. A round
+    that already pushed or replied goes on with that work instead of running its model again.
+    A round whose model or checks failed looks for such a merge too, before it asks a person.
   - **Any other change stops the round.** That includes a separate commit or a conflict
     resolved by keeping one parent's file. The card and pull request comment name the new
     commit and its author (the GitHub login when available). For threads still open, the card
@@ -758,8 +760,8 @@ ship after ok pr @alice:shop
   reasons and stays open for a person or the boss. Threads with comments from collaborators
   its rounds don't act on stay for a person. Unlike **Try another round**, it starts no
   conflict or CI round. A step with `comments=off` says it did nothing.
-  - <a id="address-reviews-moves"></a>**The request goes with the step** (#3962). If the
-    boss moves a step waiting for a slot for **Address review comments** or **Try another
+  - <a id="address-reviews-moves"></a>**The request goes with the step** (#3962). If you or
+    the boss move a step waiting for a slot for **Address review comments** or **Try another
     round**, the first worker confirms the request is still queued and stops it. The new peer
     starts the round once it has a slot, without a second request. For a review the card says
     "review round asked for: waiting for a slot on `<peer>`". Reconnecting to the first worker

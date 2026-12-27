@@ -514,6 +514,7 @@ impl Delegation {
         let mut relay: Option<EventRelay> = None;
         let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
         let mut received = false;
+        let mut queued = None;
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => {
@@ -527,7 +528,10 @@ impl Delegation {
                         // Older workers don't return a request on cancellation. Still tell
                         // the owner which request we couldn't confirm.
                         progress.queued_request = sent;
+                    } else if progress.phase == Phase::Reconnecting {
+                        progress.queued_request = queued;
                     }
+                    queued = progress.queued_request;
                     observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
                     if let Some(watch) = &mut watch
