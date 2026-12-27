@@ -132,6 +132,9 @@ pub(in crate::ui) async fn set_archived(
     if !develop::is_id(&id) {
         return Err(not_found());
     }
+    if body.archived {
+        routes::current(&s, &id).await?;
+    }
     let running = running(&s);
     let (session, other) = Sessions::of(&s.info.profile)
         .set_archived(&id, body.archived, now(), |id| running.contains(id))
@@ -368,6 +371,7 @@ mod tests {
             outcome: None,
             decided_ms: None,
             error: None,
+            problem: None,
         };
         Sessions::of(&f.server.shared.info.profile)
             .update(&waiting, |s| {
