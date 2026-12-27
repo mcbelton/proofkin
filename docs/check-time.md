@@ -134,6 +134,36 @@ and the run's timings read, and the check's time is their sum.
 A claims check is never [reused](#a-check-the-model-already-ran) from the tool's earlier run:
 it runs again after the model, on the final tree.
 
+## CI's strict latency gates
+
+Issue [#4185](https://github.com/mcbelton/proofkin/issues/4185). The `ci` workflow's `latency`
+job holds three times to strict limits on every pull request and push to `main`, each in a
+step of its own:
+
+| Gate | Fails at | Tests |
+| --- | --- | --- |
+| The chat memory's context build ([#2324](https://github.com/mcbelton/proofkin/issues/2324)) | a p95 of 150 ms or more | one, in `tests/chat_memory_latency.rs` |
+| The first view's load budget ([#3182](https://github.com/mcbelton/proofkin/issues/3182)) | more than 1.5 s for its GETs in all, or over its request, byte or Settings limits | two, in `tests/ui.rs` |
+| A Tasks progress event's draw ([#3184](https://github.com/mcbelton/proofkin/issues/3184)) | a median above 5 ms, or over 5,000 elements on the page | one, in `tests/ui.rs` |
+
+**One release build.** Before, the first gate was a unit test and the others integration
+tests. Cargo builds the library in one way for its unit tests and in another for the tests
+under `tests/`, so the job built it in release twice, one after the other. In the 30 runs of
+2026-12-26, those builds took 12.2 to 20.0 and 12.4 to 20.4 minutes, and the job 25.5 to 39.8,
+about 32 as a rule. Now all three are integration tests: one step builds both test targets with
+one `cargo test --release --no-run`, and the gates run from that build. A gate for which Cargo
+compiles anything again fails, so a second build can't come back unnoticed.
+
+**Each gate alone.** The gates measure time, so nothing else runs beside one: not the build,
+another gate or the rest of the suite, and a gate's own tests run one at a time. In the `test`
+job's run of the suite the same tests hold only to loose ceilings, or measure nothing.
+
+**The times.** The job's summary, on the run's page on GitHub, has a line for the build and for
+each gate with how long it took and whether it passed, also when it failed. A gate that fails
+fails the job, and those after it still run. A gate names its tests exactly and fails unless
+every one of them ran and passed, so a renamed test can't leave a gate that checks nothing.
+`scripts/ci_timed.py` does this; what a gate measured is in its step's log.
+
 ## A timeout while its checks run
 
 A member that doesn't say it runs a step's checks, only its words show it (*running check

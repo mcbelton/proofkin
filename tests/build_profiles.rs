@@ -2650,17 +2650,225 @@ fn the_troubleshooting_guide_gives_cis_times_before_and_after_and_what_made_them
     );
 }
 
+/// The step `name` of a job, up to its next step.
+fn step<'a>(job: &'a str, name: &str) -> &'a str {
+    job.split("\n      - ")
+        .find(|step| step.starts_with(&format!("name: {name}\n")))
+        .unwrap_or_else(|| panic!("a step {name}: {job}"))
+}
+
+/// The command of a step's folded `run: >-`, on one line.
+fn folded_run(step: &str) -> String {
+    let (_, run) = step
+        .split_once("\n        run: >-\n")
+        .unwrap_or_else(|| panic!("a folded run: {step}"));
+    let lines: Vec<&str> = run
+        .lines()
+        .take_while(|line| line.starts_with("          "))
+        .map(str::trim)
+        .collect();
+    lines.join(" ")
+}
+
+/// The latency job's strict gates: each one's step, test target, flag and tests.
+const STRICT_GATES: [(&str, &str, &str, &[&str]); 3] = [
+    (
+        "Strict latency gate (release build)",
+        "chat_memory_latency",
+        "PROOFKIN_STRICT_LATENCY",
+        &["a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings"],
+    ),
+    (
+        "Strict first-view load budget (release build)",
+        "ui",
+        "PROOFKIN_STRICT_LOAD_BUDGET",
+        &[
+            "the_first_view_keeps_its_load_budget_at_todays_volume",
+            "the_first_view_keeps_its_load_budget_at_ten_times_todays_volume",
+        ],
+    ),
+    (
+        "Strict Tasks progress draw (release build)",
+        "ui",
+        "PROOFKIN_STRICT_LOAD_BUDGET",
+        &["a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume"],
+    ),
+];
+
+/// Issue #4185: ci's latency job builds in release once, its three strict gates' test targets in
+/// one Cargo command, with node already set up so that the gates have the build's environment.
+/// None is a unit test, which would build the library a second time. Each gate then runs alone
+/// from that build, in a step of its own with its own flag, its tests by their exact names, one
+/// at a time. scripts/ci_timed.py runs all four, and a gate that fails doesn't stop those after
+/// it.
+#[test]
+fn the_latency_job_builds_once_and_runs_each_strict_gate_alone_from_that_build() {
+    let ci = workflow("ci.yml");
+    let latency = job(&ci, "latency");
+    let build_name = "Build the strict gates (release build)";
+    let build = step(latency, build_name);
+    let command = folded_run(build);
+    assert!(
+        command.starts_with("python3 scripts/ci_timed.py \"")
+            && command.ends_with(
+                "\" -- cargo test --release --locked --no-run --test chat_memory_latency --test ui"
+            ),
+        "{command}"
+    );
+    assert!(build.contains("\n        id: build\n"), "{build}");
+    assert!(!build.contains("\n        env:"), "{build}");
+    let at = |text: &str| {
+        latency
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {latency}"))
+    };
+    assert!(at("uses: actions/setup-node@") < at(build_name));
+    assert_eq!(latency.matches("cargo ").count(), 4, "{latency}");
+    assert_eq!(latency.matches("--no-run").count(), 1, "{latency}");
+    assert!(!latency.contains("--lib"), "{latency}");
+
+    let mut after = at(build_name);
+    for (index, (name, target, flag, tests)) in STRICT_GATES.into_iter().enumerate() {
+        let gate = step(latency, name);
+        let command = folded_run(gate);
+        let run = format!(
+            "\" -- cargo test --release --locked --test {target} -- --exact {} --nocapture \
+             --test-threads=1",
+            tests.join(" ")
+        );
+        assert!(
+            command.starts_with("python3 scripts/ci_timed.py \"") && command.ends_with(&run),
+            "{command}"
+        );
+        assert!(
+            gate.contains(&format!(
+                "\n        env:\n          {flag}: \"1\"\n        shell:"
+            )),
+            "{gate}"
+        );
+        assert_eq!(
+            gate.contains(
+                "\n        if: ${{ !cancelled() && steps.build.outcome == 'success' }}\n"
+            ),
+            index > 0,
+            "{gate}"
+        );
+        assert!(after < at(name), "{name} is out of order");
+        after = at(name);
+        let source = repo_file(&format!("tests/{target}.rs")).replace("\r\n", "\n");
+        for test in tests {
+            assert!(
+                source.contains(&format!("\nfn {test}() {{\n"))
+                    || source.contains(&format!("\nasync fn {test}() {{\n")),
+                "tests/{target}.rs has no test {test}"
+            );
+        }
+    }
+
+    // The gates name their tests exactly, so a new test of a strict budget must be added here.
+    let ui = repo_file("tests/ui.rs");
+    let named: Vec<&str> = STRICT_GATES
+        .iter()
+        .flat_map(|gate| gate.3)
+        .copied()
+        .collect();
+    for line in ui.lines() {
+        let Some(test) = line
+            .strip_prefix("async fn ")
+            .and_then(|rest| rest.split('(').next())
+        else {
+            continue;
+        };
+        if test.starts_with("the_first_view_keeps_its_load_budget")
+            || test.starts_with("a_tasks_progress_event_redraws_only_its_card")
+        {
+            assert!(named.contains(&test), "the latency job doesn't run {test}");
+        }
+    }
+}
+
+/// Issue #4185: scripts/ci_timed.py, which runs the latency job's build and gates, writes each
+/// one's time and result to the job's summary, also when it fails, and exits as its command
+/// does. A gate also fails when not all the tests it names passed (Cargo passes a filter that
+/// matches none), when Cargo compiled anything again, and when it doesn't name its tests in full.
+#[test]
+fn a_latency_gate_fails_unless_its_named_tests_ran_from_the_jobs_one_build() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no python3 or python on PATH to run scripts/ci_timed.py");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo.py");
+    std::fs::write(
+        &cargo,
+        "import os, sys\nprint(os.environ[\"SAYS\"])\nsys.exit(int(os.environ[\"CODE\"]))\n",
+    )
+    .unwrap();
+    let summary = dir.path().join("summary.md");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci_timed.py");
+    // The exit code, and what it added to the summary.
+    let timed = |args: &[&str], says: &str, code: i32| {
+        let _ = std::fs::remove_file(&summary);
+        let out = std::process::Command::new(python)
+            .arg(&script)
+            .args(["Load budget", "--", python])
+            .arg(&cargo)
+            .args(args)
+            .env("SAYS", says)
+            .env("CODE", code.to_string())
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .output()
+            .unwrap();
+        let said = std::fs::read_to_string(&summary).unwrap_or_default();
+        (out.status.code(), said.replace("\r\n", "\n"))
+    };
+    let passed = |count: usize| format!("test result: ok. {count} passed; 0 failed; 0 ignored");
+    let compiled = "\u{1b}[1m\u{1b}[92m   Compiling\u{1b}[0m proofkin v1.0.0 (/w)";
+    let gate = ["test", "--", "--exact", "one", "two", "--nocapture"];
+
+    let (code, said) = timed(&gate, &passed(2), 0);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.starts_with("- **Load budget**: "), "{said}");
+    assert!(said.ends_with(" s, passed\n"), "{said}");
+
+    let (code, said) = timed(&gate, &passed(0), 0);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.ends_with(" s, failed: 0 of the 2 tests it names passed\n"),
+        "{said}"
+    );
+
+    let failed = "test result: FAILED. 1 passed; 1 failed; 0 ignored";
+    let (code, said) = timed(&gate, failed, 101);
+    assert_eq!(code, Some(101), "{said}");
+    assert!(
+        said.ends_with(" s, failed: exit code 101; 1 of the 2 tests it names passed\n"),
+        "{said}"
+    );
+
+    let (code, said) = timed(&gate, &format!("{compiled}\n{}", passed(2)), 0);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.ends_with(" s, failed: Cargo compiled proofkin again\n"),
+        "{said}"
+    );
+    let (code, said) = timed(&["test", "--no-run"], compiled, 0);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.ends_with(" s, passed\n"), "{said}");
+
+    let (code, said) = timed(&["test", "--", "one", "two"], &passed(2), 0);
+    assert_eq!((code, said.as_str()), (Some(1), ""));
+}
+
 /// Issue #2324: the chat memory's strict latency gate (a probe's context built in under 150 ms
 /// at p95) runs in a job of its own, ci's `latency`, for every pull request and push to main:
-/// the gate alone, by the exact name of the eval module's test, in a release build, with
+/// the gate alone, by the exact name of its test, in a release build, with
 /// PROOFKIN_STRICT_LATENCY set, the flag without which that test measures nothing. The job reads
 /// the repository only. Nothing else sets the flag, neither another job of any workflow nor the
 /// claims gate, its nextest profile or cargo's config, so the test job's run of the whole suite
 /// never checks the strict gate: there the context build's p95 is report-only.
 #[test]
 fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
-    const GATE: &str =
-        "chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings";
     let ci = workflow("ci.yml");
     let latency = job(&ci, "latency");
     assert!(!latency.contains("\n    if:"), "{latency}");
@@ -2669,24 +2877,20 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
         ["contents: read"],
         "{latency}"
     );
-    let (_, step) = latency
-        .split_once("      - name: Strict latency gate (release build)\n")
-        .unwrap_or_else(|| panic!("the gate's step: {latency}"));
-    assert!(
-        step.starts_with("        env:\n          PROOFKIN_STRICT_LATENCY: \"1\"\n"),
-        "{step}"
-    );
-    let run = format!("\n        run: cargo test --release --locked --lib {GATE} -- --exact");
-    assert!(step.contains(&run), "{run:?} in {step}");
+    let (name, target, flag, _) = STRICT_GATES[0];
+    let gate = step(latency, name);
+    assert!(gate.contains(&format!("{flag}: \"1\"\n")), "{gate}");
+    let run = format!("cargo test --release --locked --test {target} -- --exact ");
+    assert!(folded_run(gate).contains(&run), "{run:?} in {gate}");
 
-    // The test it names is the strict gate, which measures only with the flag.
-    let evals = repo_file("src/chats/evals.rs").replace("\r\n", "\n");
-    let (_, name) = GATE.rsplit_once("::").unwrap();
-    assert!(
-        evals.contains(&format!("\n#[test]\nfn {name}() {{\n")),
-        "src/chats/evals.rs has no test {name}"
-    );
-    assert!(evals.contains("\nconst STRICT_LATENCY: &str = \"PROOFKIN_STRICT_LATENCY\";\n"));
+    // Its test measures only with the flag, which the report names too.
+    for file in ["tests/chat_memory_latency.rs", "src/chats/evals.rs"] {
+        let source = repo_file(file).replace("\r\n", "\n");
+        assert!(
+            source.contains(&format!("\nconst STRICT_LATENCY: &str = \"{flag}\";\n")),
+            "{file}"
+        );
+    }
 
     let sets = |text: &str| {
         text.matches("PROOFKIN_STRICT_LATENCY:").count()
@@ -2719,8 +2923,8 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
 
 /// Issue #3182: the web UI's strict first-view load budget (a boss just started answers the
 /// first view's GETs within 1.5 s in all) runs in ci's `latency` job, after the chat memory's
-/// gate, with node set up: the ui target's two load budget tests, by their shared name, and a
-/// Tasks progress event's draw (#3184), one at a time, in a release build, with
+/// gate, with node set up: the ui target's two load budget tests and, in a step of its own, a
+/// Tasks progress event's draw (#3184), one at a time, in a release build, each step with
 /// PROOFKIN_STRICT_LOAD_BUDGET set, the flag without which they hold the time only to a
 /// ceiling. Nothing else sets the flag, neither another job of any workflow nor the claims
 /// gate, its nextest profile or cargo's config, so the test
@@ -2731,7 +2935,7 @@ fn the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job() {
     const FLAG: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
     let ci = workflow("ci.yml");
     let latency = job(&ci, "latency");
-    let (before, step) = latency
+    let (before, _) = latency
         .split_once("      - name: Strict first-view load budget (release build)\n")
         .unwrap_or_else(|| panic!("the load budget's step: {latency}"));
     assert!(
@@ -2742,38 +2946,29 @@ fn the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job() {
         before.contains("      - uses: actions/setup-node@"),
         "{latency}"
     );
-    assert!(
-        step.starts_with(&format!("        env:\n          {FLAG}: \"1\"\n")),
-        "{step}"
-    );
-    let run = "\n        run: cargo test --release --locked --test ui -- \
-               the_first_view_keeps_its_load_budget a_tasks_progress_event_redraws_only_its_card \
-               --nocapture --test-threads=1\n";
-    assert!(step.contains(run), "{run:?} in {step}");
-
-    // The tests it names are the load budget's and a Tasks progress event's draw (#3184), which
-    // hold the strict budget only with the flag.
-    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
-    let names = ["todays_volume", "ten_times_todays_volume"]
-        .map(|scale| format!("the_first_view_keeps_its_load_budget_at_{scale}"));
-    let draw =
-        "a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume".to_string();
-    for name in names.iter().chain([&draw]) {
+    // The load budget's step and the draw's, which hold the strict budget only with the flag.
+    for (name, target, flag, _) in &STRICT_GATES[1..] {
+        let gate = step(latency, name);
+        assert_eq!((*target, *flag), ("ui", FLAG));
+        assert!(gate.contains(&format!("{FLAG}: \"1\"\n")), "{gate}");
+        let run = folded_run(gate);
         assert!(
-            ui.contains(&format!("\nasync fn {name}() {{\n")),
-            "tests/ui.rs has no test {name}"
+            run.contains("cargo test --release --locked --test ui -- --exact ")
+                && run.ends_with(" --nocapture --test-threads=1"),
+            "{run}"
         );
     }
+    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
     assert!(ui.contains(&format!("\nconst STRICT_LOAD_BUDGET: &str = \"{FLAG}\";\n")));
 
     let sets = |text: &str| {
         text.matches(&format!("{FLAG}:")).count() + text.matches(&format!("{FLAG}=")).count()
     };
-    assert_eq!(sets(latency), 1, "{latency}");
+    assert_eq!(sets(latency), 2, "{latency}");
     let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
     for entry in std::fs::read_dir(workflows).unwrap() {
         let file = entry.unwrap().file_name().into_string().unwrap();
-        let expected = usize::from(file == "ci.yml");
+        let expected = if file == "ci.yml" { 2 } else { 0 };
         assert_eq!(sets(&workflow(&file)), expected, "{file} sets the flag");
     }
     for file in [
