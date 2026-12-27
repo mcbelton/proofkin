@@ -72,7 +72,7 @@ impl Default for Plans {
             drafts: Mutex::default(),
             works_in: Mutex::new(WorkRepos {
                 known: vec![repo_ref(WIDGETS)],
-                unknown: Vec::new(),
+                ..WorkRepos::default()
             }),
             started: Mutex::default(),
             next: Mutex::default(),
@@ -211,7 +211,7 @@ impl Acts {
     pub(super) fn plans_work_in(&self, repos: &[&str]) {
         *self.plans.works_in.lock().unwrap() = WorkRepos {
             known: repos.iter().map(|repo| repo_ref(repo)).collect(),
-            unknown: Vec::new(),
+            ..WorkRepos::default()
         };
     }
 
@@ -1472,6 +1472,7 @@ async fn a_plan_starts_only_where_it_works_in_its_private_repository_alone() {
         *acts.plans.works_in.lock().unwrap() = WorkRepos {
             known: known.iter().map(|repo| repo_ref(repo)).collect(),
             unknown: unknown.iter().map(|folder| (*folder).to_owned()).collect(),
+            ..WorkRepos::default()
         };
     };
     let not_drafted = |run: &Run| {

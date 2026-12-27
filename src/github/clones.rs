@@ -358,8 +358,8 @@ fn of_plan<'a>(
         for repo in repos {
             let reads = repo.name == folder
                 || shared
-                    .as_deref()
-                    .is_some_and(|slug| slug.eq_ignore_ascii_case(&repo.slug));
+                    .as_ref()
+                    .is_some_and(|shared| shared.slug.eq_ignore_ascii_case(&repo.slug));
             if reads && !used.iter().any(|u| u.path == repo.path) {
                 used.push(repo);
             }

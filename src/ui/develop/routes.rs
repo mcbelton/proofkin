@@ -85,7 +85,8 @@ pub(super) fn lead_peer(
 /// agent's owner or its own: it takes no new work) or `offline` (on standby, or not
 /// connected). The connected peers that run lead turns with a provider that takes the lead
 /// tools, in a folder they share with this agent that is linked to a repository: their name,
-/// those providers and those folders (each with its repository). Then the trusted peers that
+/// those providers and those folders (each with its repository, and that one's `slug` and `host`
+/// apart, as this agent's own linked repositories have them). Then the trusted peers that
 /// `sessions` ran on that aren't connected now: offline, with the providers those sessions
 /// used, and no folders (what they share is known once they connect).
 fn lead_peers(s: &Shared, sessions: &[Session]) -> Vec<Value> {
@@ -106,7 +107,12 @@ fn lead_peers(s: &Shared, sessions: &[Session]) -> Vec<Value> {
                 .iter()
                 .filter_map(|share| {
                     let repo = share.repo.as_deref()?;
-                    Some(json!({ "name": share.name, "repo": repo }))
+                    let mut folder = json!({ "name": share.name, "repo": repo });
+                    if let Some((host, slug)) = share.repo_parts() {
+                        folder["slug"] = json!(slug);
+                        folder["host"] = json!(host.to_ascii_lowercase());
+                    }
+                    Some(folder)
                 })
                 .collect();
             if providers.is_empty() || folders.is_empty() {
@@ -1759,7 +1765,9 @@ mod tests {
         let Json(listed) = list(State(f.shared())).await.unwrap();
         assert_eq!(
             listed["peers"][0]["folders"],
-            json!([{ "name": "app", "repo": "acme/app" }])
+            json!([{
+                "name": "app", "repo": "acme/app", "slug": "acme/app", "host": "github.com",
+            }])
         );
         let (_, Json(error)) = create(
             State(f.shared()),
@@ -1878,7 +1886,9 @@ mod tests {
             json!([{
                 "name": "worker",
                 "providers": ["copilot"],
-                "folders": [{ "name": "app", "repo": "acme/app" }],
+                "folders": [{
+                    "name": "app", "repo": "acme/app", "slug": "acme/app", "host": "github.com",
+                }],
                 "state": "ready",
             }]),
             "the peers are listed as before"

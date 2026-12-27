@@ -3,6 +3,7 @@
 
 use super::text::{Done, Ending, Failed};
 use super::*;
+use crate::tracker::mapping::boards_repo;
 use crate::tracker::run::{Merged, merged_pulls, pulls_with};
 
 /// A work item the run made, its web page, and its state as the run last set or read it.
@@ -477,7 +478,8 @@ impl BoardsRun {
 }
 
 /// Starts tracking `plan`'s run `run_id` (by agent `agent`) in the Azure Boards `link` names,
-/// with `profile`'s account for its project (see the module docs of [`super`]).
+/// with `profile`'s account for its project (see the module docs of [`super`]): that of the
+/// repository whose own tracker it is, if it is one's (see [`boards_repo`]).
 pub(in crate::tracker) async fn start(
     profile: &Profile,
     link: &BoardsLink,
@@ -486,7 +488,8 @@ pub(in crate::tracker) async fn start(
     agent: &str,
     info: &PlanInfo,
 ) -> Result<Tracking> {
-    let boards = Boards::connect(profile, &link.project).await?;
+    let repo = boards_repo(profile, plan, &info.repos, &link.project);
+    let boards = Boards::connect(profile, &link.project, repo.as_ref()).await?;
     start_with(boards, link, plan, run_id, agent, info).await
 }
 
@@ -519,7 +522,8 @@ pub(in crate::tracker) async fn resume(
     let project = BoardsProject::parse(tracked.repo.as_deref().unwrap_or_default())?;
     // With the settings of the profile's link to the project, as when the run started.
     let link = named_link(profile, project, plan.kind)?;
-    let boards = Boards::connect(profile, &link.project).await?;
+    let repo = boards_repo(profile, plan, &info.repos, &link.project);
+    let boards = Boards::connect(profile, &link.project, repo.as_ref()).await?;
     resume_with(boards, &link, plan, run_id, agent, tracked, info, resumes).await
 }
 

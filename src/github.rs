@@ -152,9 +152,10 @@ pub fn parse_repo(input: &str, default_host: &str) -> Result<(String, String)> {
         !s.is_empty()
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            && !s.starts_with('.')
     };
-    if !ok(owner) || !ok(repo) || !ok(host) {
+    // Only a repository's name may start with a dot, such as acme/.github.
+    let dotted = owner.starts_with('.') || host.starts_with('.') || matches!(repo, "." | "..");
+    if dotted || !ok(owner) || !ok(repo) || !ok(host) {
         bail!("{input:?} is not a valid repository");
     }
     Ok((host.to_owned(), format!("{owner}/{repo}")))
@@ -259,9 +260,10 @@ impl GithubCredentials {
     }
 }
 
-/// A folder name for `slug` (`owner/web-app` -> `web-app`).
+/// A folder name for `slug` (`owner/web-app` -> `web-app`, `owner/.github` -> `github`).
 pub fn default_name(slug: &str) -> Result<String> {
-    let name = slug.rsplit('/').next().unwrap_or(slug).replace('.', "-");
+    let name = slug.rsplit('/').next().unwrap_or(slug);
+    let name = name.trim_start_matches('.').replace('.', "-");
     validate_name(&name).with_context(|| format!("pick a name with --as for {slug}"))?;
     Ok(name)
 }
@@ -425,10 +427,25 @@ mod tests {
             parse_repo("corp.ghe.com/team/app", gh).unwrap(),
             ("corp.ghe.com".into(), "team/app".into())
         );
+        for (dotted, host) in [
+            ("acme/.github", gh),
+            ("corp.ghe.com/acme/.github", "corp.ghe.com"),
+            ("https://corp.ghe.com/acme/.github.git", "corp.ghe.com"),
+        ] {
+            assert_eq!(
+                parse_repo(dotted, gh).unwrap(),
+                (host.into(), "acme/.github".into())
+            );
+        }
         for bad in [
             "proofkin",
             "a/b/c/d",
             "owner/../x",
+            "owner/..",
+            "corp.ghe.com/owner/.",
+            "corp.ghe.com/.owner/x",
+            ".ghe.com/owner/x",
+            "owner/.git",
             "owner/re po",
             "https://github.com/o/r?x=1",
             "-x/../y",
@@ -436,6 +453,7 @@ mod tests {
             assert!(parse_repo(bad, gh).is_err(), "{bad}");
         }
         assert_eq!(default_name("owner/web.app").unwrap(), "web-app");
+        assert_eq!(default_name("owner/.github").unwrap(), "github");
         let creds = GithubCredentials {
             user: "u".into(),
             host: "github.com".into(),

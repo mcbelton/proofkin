@@ -549,11 +549,12 @@ pub(super) fn wait_problems(
     s: Option<&Shared>,
     profile: &crate::profile::Profile,
     plan: &Plan,
+    repos: &tracker::WorkRepos,
 ) -> Vec<String> {
     if plan.waits.is_empty() {
         return Vec::new();
     }
-    let repo = match tracker::plans_repository(profile, plan) {
+    let repo = match tracker::plans_repository(profile, plan, repos) {
         Ok(repo) => repo,
         Err(e) => return vec![format!("{e:#}")],
     };
@@ -713,8 +714,10 @@ fn start_plan_now_with(
     };
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
-    tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
-    let wait_errors = wait_problems(Some(s), &profile, &plan);
+    let squads_now = s.squads.lock().unwrap().clone();
+    let works = tracker::work_repositories(&profile, &plan, &s.agent.peers(), &squads_now);
+    tracker::check_plan(&profile, &plan, &works).map_err(|err| format!("{err:#}"))?;
+    let wait_errors = wait_problems(Some(s), &profile, &plan, &works);
     if !wait_errors.is_empty() {
         return Err(format!(
             "the plan was not started:\n{}",
@@ -723,7 +726,6 @@ fn start_plan_now_with(
     }
     let kb = profile.knowledge();
     let skills = profile.skills();
-    let squads_now = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
     let errors: Vec<String> = crate::plan::preflight(
         &plan,
@@ -813,7 +815,7 @@ fn start_plan_now_with(
             .map_err(|e| format!("Could not checkpoint the {source} plan: {e:#}"))?;
     }
     let plan_run = PlanRunView {
-        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),
+        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan, &works),
         ..PlanRunView::of(&plan, s.clock.ms())
     };
     for step in &plan.steps {

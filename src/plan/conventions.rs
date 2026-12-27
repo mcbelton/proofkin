@@ -654,6 +654,19 @@ pub struct RepoConventions {
     pub missing_docs: Vec<String>,
 }
 
+impl RepoConventions {
+    /// Whether it is repository `slug` on `host` (none: not known, so on any).
+    fn is(&self, host: Option<&str>, slug: &str) -> bool {
+        self.repo.eq_ignore_ascii_case(slug)
+            && host.is_none_or(|host| crate::project::same_host(&self.host, host))
+    }
+
+    /// Whether `other` is of the same repository, as another folder can be.
+    fn same_repo(&self, other: &Self) -> bool {
+        self.is(Some(&other.host), &other.repo)
+    }
+}
+
 /// The shared docs of `conventions` that name a file or folder (no wildcard) and that none of
 /// `files`, those on the repository's branch, matches.
 fn missing_docs(conventions: &Conventions, files: &[&str]) -> Vec<String> {
@@ -956,7 +969,7 @@ impl Linked {
             Some(repo) => self
                 .repos
                 .iter()
-                .find(|r| r.repo.eq_ignore_ascii_case(&repo)),
+                .find(|r| r.is(repo.host.as_deref(), &repo.slug)),
             None => self.repos.iter().find(|r| r.folder == folder),
         }
     }
@@ -1089,17 +1102,17 @@ impl Linked {
                 }
             }
         }
-        let created = |id: &str, repo: &str, doc: &str| {
+        let created = |id: &str, repo: &RepoConventions, doc: &str| {
             changes
                 .iter()
-                .any(|(s, r, _, d, told)| *told && s.id == id && r.repo == repo && *d == doc)
+                .any(|(s, r, _, d, told)| *told && s.id == id && r.same_repo(repo) && *d == doc)
         };
         let mut notes = Vec::new();
         for (step, repo, file, doc, told) in &changes {
             if *told
                 || ancestors(plan, &step.id)
                     .iter()
-                    .any(|before| created(before, &repo.repo, doc))
+                    .any(|before| created(before, repo, doc))
             {
                 continue;
             }
@@ -1295,7 +1308,7 @@ impl Linked {
             let Some(repo) = self.of_step(step, peers, squads) else {
                 continue;
             };
-            if !used.iter().any(|r| r.repo == repo.repo) {
+            if !used.iter().any(|r| r.same_repo(repo)) {
                 used.push(repo);
             }
             let c = &repo.conventions;
@@ -1464,7 +1477,7 @@ impl Linked {
             };
             let in_repo = |s: &&Step| {
                 self.of_step(s, peers, squads)
-                    .is_some_and(|r| r.repo == repo.repo)
+                    .is_some_and(|r| r.same_repo(repo))
             };
             if plan.steps.iter().filter(in_repo).any(|s| s.pr) {
                 continue;
@@ -1853,7 +1866,7 @@ impl Linked {
         let mut used: Vec<&RepoConventions> = Vec::new();
         for step in &plan.steps {
             if let Some(repo) = self.of_step(step, peers, squads)
-                && !used.iter().any(|r| r.repo == repo.repo)
+                && !used.iter().any(|r| r.same_repo(repo))
             {
                 used.push(repo);
             }
@@ -3219,6 +3232,54 @@ mod tests {
         assert_eq!(labels("own"), ["ci", "Windows"]);
         assert_eq!(labels("web"), ["ci"]);
         assert!(labels("a").is_empty());
+    }
+
+    /// Issue #4183: acme/web on github.com and on corp.ghe.com are two repositories, so a step in
+    /// each follows its own plan conventions, and a plan in both uses both. A repository linked
+    /// on neither host has none, and Azure Repos' several hosts are one.
+    #[test]
+    fn a_step_follows_the_conventions_of_its_repository_on_its_own_host() {
+        let on = |host: &str, repo: &str, label: &str| RepoConventions {
+            folder: label.into(),
+            repo: repo.into(),
+            host: host.into(),
+            conventions: Conventions::parse(&format!("---\npr_labels: {label}\n---\n")).unwrap(),
+            missing_docs: Vec::new(),
+        };
+        let linked = Linked {
+            repos: vec![
+                on("github.com", "acme/web", "public"),
+                on("corp.ghe.com", "acme/web", "corp"),
+                on("dev.azure.com", "acme/shop/api", "azure"),
+            ],
+            ..Linked::default()
+        };
+        let peers = [crate::project::tests::peer(
+            "w1",
+            &[
+                ("web", "acme/web"),
+                ("work", "Corp.ghe.com/acme/web"),
+                ("other", "other.ghe.com/acme/web"),
+                ("api", "acme.visualstudio.com/acme/shop/api"),
+            ],
+        )];
+        let plan = Plan::parse(
+            "a @w1:web do\nweb after a pr @w1:web\nb @w1:work do\nwork after b pr @w1:work\n\
+             c @w1:other do\nother after c pr @w1:other\nd @w1:api do\napi after d pr @w1:api",
+        )
+        .unwrap();
+        let squads = SquadStore::default();
+        let labels = |id: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            linked.pr_labels(step, &peers, &squads)
+        };
+        assert_eq!(labels("web"), ["public"]);
+        assert_eq!(labels("work"), ["corp"]);
+        assert!(labels("other").is_empty());
+        assert_eq!(labels("api"), ["azure"]);
+        let used = linked.used(&plan, &peers, &squads);
+        let used: Vec<&str> = used.iter().map(|r| r.folder.as_str()).collect();
+        assert_eq!(used, ["public", "corp", "azure"]);
     }
 
     /// Issue #2884: acme/app's plan conventions force `clippy` (`force:`). A step in app that

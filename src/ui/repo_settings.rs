@@ -181,6 +181,8 @@ pub(super) async fn change_tracker(
     };
     s.system("info", said);
     s.repo_accounts.changed();
+    // A project may be tracked as this repository is.
+    s.broadcast_peers();
     Ok(Json(json!({
         "repo": linked.repo,
         "tracker": linked.tracker.to_string(),

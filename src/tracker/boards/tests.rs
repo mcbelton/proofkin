@@ -643,7 +643,10 @@ fn a_plans_tracker_or_the_tracker_link_names_the_azure_boards_project() {
     assert_eq!(from_plan.work_item_type, None);
     assert!(from_plan.hide_plan_details, "the main tracker's setting");
     assert!(Slot::for_plan(&profile, &named).unwrap().is_none());
-    assert_eq!(plans_repository(&profile, &named).unwrap(), None);
+    assert_eq!(
+        plans_repository(&profile, &named, &WorkRepos::default()).unwrap(),
+        None
+    );
 
     // Linked: the project takes the GitHub repository's place.
     let link = BoardsLink {
@@ -683,7 +686,12 @@ fn a_plans_tracker_or_the_tracker_link_names_the_azure_boards_project() {
     ] {
         assert_eq!(for_plan(&profile, &plan(text)).unwrap(), None, "{text}");
     }
-    let refused = check_plan(&profile, &plan("do @worker issue=#3 Do it")).unwrap_err();
+    let refused = check_plan(
+        &profile,
+        &plan("do @worker issue=#3 Do it"),
+        &WorkRepos::default(),
+    )
+    .unwrap_err();
     assert!(
         format!("{refused:#}").contains(
             "the run is tracked in Azure Boards (ado:acme/app), where track: #N and issue= \
@@ -785,8 +793,11 @@ fn track_names_an_existing_work_item_which_tracks_the_run_in_its_project() {
         BoardsProject::parse("ado:acme/app").unwrap()
     );
     assert!(Slot::for_plan(&profile, &plan).unwrap().is_none());
-    assert_eq!(plans_repository(&profile, &plan).unwrap(), None);
-    check_plan(&profile, &plan).unwrap();
+    assert_eq!(
+        plans_repository(&profile, &plan, &WorkRepos::default()).unwrap(),
+        None
+    );
+    check_plan(&profile, &plan, &WorkRepos::default()).unwrap();
 
     for same in ["tracker: ado:ACME/App", "tracker: ado:acme/app"] {
         Plan::parse(&format!("{same}\ntrack: ado:acme/app#7\ndo @worker Do it")).unwrap();

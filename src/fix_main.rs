@@ -564,8 +564,8 @@ pub fn live_issues(
     peers: &[crate::agent::PeerInfo],
     squads: &crate::plan::SquadStore,
 ) -> Vec<(String, u64)> {
-    let work = |plan: &Plan| crate::tracker::work_repositories(profile, plan, peers, squads).one();
-    let tracker = crate::tracker::run_repository(profile, plan, work(plan).as_ref());
+    let works_in = |plan: &Plan| crate::tracker::work_repositories(profile, plan, peers, squads);
+    let tracker = crate::tracker::run_repository(profile, plan, &works_in(plan));
     match tracker.ok().flatten() {
         Some(repo) => plan_issues(plan, Some(&repo)),
         None => issues_in(plan, None, |step| {
@@ -573,7 +573,7 @@ pub fn live_issues(
                 steps: vec![step.clone()],
                 ..plan.clone()
             };
-            work(&alone).map(|repo| repo.slug)
+            works_in(&alone).one().map(|repo| repo.slug)
         }),
     }
 }
