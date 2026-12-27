@@ -495,8 +495,6 @@ async function loadLessonsPulls() {
     lessonsPullsError = err.message;
   }
   renderLessonsPulls();
-  // The Needs you strip lists those that wait for their owner to pick a worker (#3995).
-  requestRedraw("needs-you");
 }
 
 /** Whether lessons pull request `p` only waits for the boss to merge it at the commit its owner
@@ -664,8 +662,6 @@ function lessonsPullRow(p) {
 }
 
 function renderLessonsPulls() {
-  // Needs you reads them on the first view, before Settings is built (#3995).
-  if (deferUntilSettings(renderLessonsPulls)) return;
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button, or the row, that has focus keeps it when the list is drawn again.
@@ -681,13 +677,20 @@ function renderLessonsPulls() {
 }
 
 /** Goes to the row of repository folder `name`'s lessons pull request on Settings › GitHub and
- * the tracker, in view and focused, or to its list's heading once it has none. */
+ * the tracker, in view and focused, or to its list's heading once it has none. Settings reads
+ * the list as its section shows (#3182): the heading has the focus until the row is there. */
 function showLessonsPull(name) {
-  const show = () => {
-    const row = $("#lessons-pulls")?.querySelector(`[data-lessons-row="${CSS.escape(name)}"]`);
-    const target = row ?? $("#lessons-pulls-h");
-    target?.scrollIntoView?.({ block: "nearest" });
-    target?.focus();
+  const go = (node) => {
+    node?.scrollIntoView?.({ block: "nearest" });
+    node?.focus();
+  };
+  const show = async () => {
+    const row = () => $("#lessons-pulls")?.querySelector(`[data-lessons-row="${CSS.escape(name)}"]`);
+    const heading = $("#lessons-pulls-h");
+    go(row() ?? heading);
+    if (row()) return;
+    await settingsRead("lessons");
+    if (document.activeElement === heading && row()) go(row());
   };
   if (location.hash === "#settings/github") {
     show();

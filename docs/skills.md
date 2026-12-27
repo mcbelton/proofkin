@@ -503,7 +503,9 @@ As soon as you approve its merge, `asking` is false and `approved` gives the com
 (#3995), while the boss knows the branch is still at it. The row then says only *Approved at
 commit 1a2b3c4d5e6f: the boss checks it again before merging*, with nothing of an earlier repair.
 Once its head moves, `approved` is left out, the approval no longer counts, and the boss asks
-again once the new head is ready, with that commit in `asked`.
+again once the new head is ready, with that commit in `asked`. While the boss leaves the pull
+request to you, `approved` is left out too, as the boss merges nothing then: the row says only
+why it is left to you.
 The row shows how many review threads are open and whether a repair round takes them or
 they wait for you. After a repair, the boss checks the new head before asking for approval.
 
@@ -657,7 +659,8 @@ they offer that first instead, and name only what your own peers miss (#3995). W
 peer shares a linked folder, the message says so and how to share one, as before.
 
 For a peer that misses only being yours, the **Lessons** dialog names the light choice first and
-the heavier one second:
+the heavier one second. While **Address now…** can't run a round (one runs already, the boss
+stopped after its 5 rounds, or the pull request is held), it names only the second:
 
 - **Address now…** runs one round on a worker you pick, after you confirm, and grants nothing
   lasting;

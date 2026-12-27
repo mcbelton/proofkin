@@ -387,7 +387,8 @@ impl Candidate {
     }
 
     /// What it misses, in words after its name: "may repair it" when it misses nothing. One
-    /// that its owner may confirm says so first, then how to make it theirs (#3995).
+    /// that misses only being its owner's says how to make it theirs. Whether a round can run
+    /// on it now depends on its pull request, so the page says that (#3995).
     pub fn said(&self) -> String {
         let folder = self.folder.as_deref().unwrap_or("a folder linked to it");
         match self.misses {
@@ -396,10 +397,7 @@ impl Candidate {
                 let what = said(misses, false, folder);
                 match self.otherwise {
                     Some(otherwise) => format!("{what}, and {}", said(otherwise, false, folder)),
-                    None if self.confirmable() => format!(
-                        "{what}: Address now… runs one round on it, after you confirm; or \
-                         {MAKE_YOURS}"
-                    ),
+                    None if self.confirmable() => format!("{what}: {MAKE_YOURS}"),
                     None => what,
                 }
             }

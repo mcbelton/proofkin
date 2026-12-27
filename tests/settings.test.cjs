@@ -2214,7 +2214,7 @@ async function lessonsCases() {
   // The page loads them with the card's settings, once a page of them shows (#3182), and again
   // when the agent says they changed.
   assert.ok(app.includes('"merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,'), "app.js loads them");
-  assert.ok(app.includes('msg.type === "lessons") settingRead("lessons", loadLessonsPulls) ?? loadLessonsPulls();'), "and again when they change");
+  assert.ok(app.includes('msg.type === "lessons") settingRead("lessons", loadLessonsPulls);'), "and again when they change");
 
   // None open.
   answer("GET /api/lessons/pulls", { pulls: [] });

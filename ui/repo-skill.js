@@ -703,10 +703,14 @@ function repoLessonsGroup(id, title, note, items, extra = null) {
 
 /** Who could repair the dialog's repository's open lessons pull request (`shown`), while it
  * needs a repair (#2854): each connected peer that shares a folder linked to the repository,
- * named with whether it may or the first condition it misses, in the agent's words. Null
- * while it needs none. */
+ * named with whether it may or the first condition it misses, in the agent's words. One that
+ * its owner may confirm says so first, but only while Address now… can run a round (#3995).
+ * Null while it needs none. */
 function repoLessonsWorkers(shown) {
   if (!shown.pull_request?.repair_needed) return null;
+  const said = (w) => (w.confirm && lessonsRepairWanted(shown)
+    ? w.said.replace("isn't yours: ", "isn't yours: Address now… runs one round on it, after you confirm; or ")
+    : w.said);
   const workers = (shown.workers ?? []).filter((w) => w.misses !== "no_folder");
   if (!workers.length) {
     return el("p", { class: "muted small", "data-repo-lessons-workers": "" },
@@ -715,7 +719,7 @@ function repoLessonsWorkers(shown) {
   return el("div", { "data-repo-lessons-workers": "" },
     el("p", { class: "small", id: "repo-lessons-workers-h", text: "Who could repair it:" }),
     el("ul", { class: "repo-lessons-workers", "aria-labelledby": "repo-lessons-workers-h" },
-      ...workers.map((w) => el("li", { class: "small" }, el("strong", { text: peerShown(w.name) }), ` ${w.said}`))));
+      ...workers.map((w) => el("li", { class: "small" }, el("strong", { text: peerShown(w.name) }), ` ${said(w)}`))));
 }
 
 /** What the lessons waiting for the dialog's repository (`shown`, its `lessons`) wait for. */

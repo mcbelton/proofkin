@@ -2434,6 +2434,61 @@ mod tests {
         assert!(next.contains(FIXTURES) && !next.contains("old.c"));
     }
 
+    /// Issue #3995: an approved compaction the boss then leaves to its owner, at the same head,
+    /// doesn't say it is approved while it is left: when it needs changes, only until it is
+    /// ready again, and when the skill changed on its base.
+    #[tokio::test]
+    async fn an_approved_compaction_left_to_its_owner_at_the_same_head_shows_no_approval() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+        let now = 1_700_000_000;
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let model = Scripted::new(&[rewrite]);
+        after_run(Some(&model), &github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        let head = github.opened()[0].commit.clone();
+        let look = async |state: &'static str, at: u64| {
+            github.ready(31, state);
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+            listing(&g.profile, &g.repo).unwrap().pull_request.unwrap()
+        };
+        assert_eq!(look("ready", now + 1).await.asked.as_ref(), Some(&head));
+        merge::approve(&g.profile, &g.repo, &head, &owner(), "web UI").unwrap();
+        let mut frozen = g.profile.reload().unwrap();
+        frozen.config.plan_merge_freeze = Some(crate::plan::Pause {
+            by: "alice".into(),
+            at: 1,
+            from: None,
+        });
+        frozen.save().unwrap();
+        assert_eq!(look("ready", now + 2).await.approved.as_ref(), Some(&head));
+
+        let left = look("threads", now + 3).await;
+        assert_eq!(left.approved, None);
+        let why = left.waiting.unwrap();
+        assert!(
+            why.starts_with("Compaction: left to you: the compaction needs changes"),
+            "{why}"
+        );
+        assert_eq!(look("ready", now + 4).await.approved.as_ref(), Some(&head));
+
+        let skill = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+        let edited = skill.replacen("Use cents", "Always use cents", 1);
+        github.moved(&merge_skill(&g, edited.trim_end()).await);
+        let left = look("ready", now + 5).await;
+        assert_eq!(left.approved, None);
+        let why = left.waiting.unwrap();
+        assert!(
+            why.starts_with("Compaction: left to you: the development skill changed on the base"),
+            "{why}"
+        );
+        assert_eq!(github.branch(&github.opened()[0].branch), Some(head));
+        assert!(!github.calls().contains(&"merged #31".into()));
+    }
+
     #[tokio::test]
     async fn a_smaller_compaction_above_target_explains_the_shortfall_and_can_be_declined() {
         let mut g = gathering().await;

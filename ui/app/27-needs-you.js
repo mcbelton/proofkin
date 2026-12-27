@@ -122,13 +122,12 @@ function needsYouInbox(inbox, counts = null) {
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
  * ({ kind: "task" | "plan" | "approval" | "inbox" | "release" | "backlog" | "lessons", id }). From `tasks` (state.tasks), `approvals`
  * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null), `counts` (the agent's
- * count of the Inbox's, state.inboxCounts) and `lessons` (needsYouLessons). */
+ * count of the Inbox's, state.inboxCounts) and `lessons` (state.lessonsNeedYou). */
 function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], backlog = [], lessons = []) {
   const items = [];
-  for (const { name, repository, pull_request: pull } of lessons) {
-    if (!pull.waits_for_worker) continue;
+  for (const { name, repository, number } of lessons) {
     items.push({
-      key: `lessons:${name}#${pull.number}`, rank: 1, what: `Lessons pull request #${pull.number}`, where: repository,
+      key: `lessons:${name}#${number}`, rank: 1, what: `Lessons pull request #${number}`, where: repository,
       why: "Its repair waits for you: Address now… runs one round on a worker you pick", since_ms: null,
       go: { kind: "lessons", id: name },
     });
@@ -191,12 +190,6 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
   }
   const at = (item) => (Number.isFinite(item.since_ms) ? item.since_ms : Infinity);
   return items.sort((a, b) => a.rank - b.rank || at(a) - at(b));
-}
-
-/** The linked repositories' open lessons pull requests as last read (lessonsPulls in
- * ui/app/35-plan-settings.js), or undefined until they are. */
-function needsYouLessons() {
-  return typeof lessonsPulls === "undefined" ? undefined : lessonsPulls;
 }
 
 /** Opens card `card` of the tasks pane (its heading's id less "-h") if it is collapsed. */
@@ -349,15 +342,14 @@ function needsYouInboxLine(inbox) {
  * is collapsed). Its status line, outside the panes, says what entered or left it once the first
  * draw with tasks, approvals and the Inbox read has set what it had (#3142): that draw says
  * nothing, and waits for Resume while live updates' pause holds the tasks. An Inbox, or its
- * handlers' runs, that couldn't be read then join it unsaid once they are, as do the lessons
- * pull requests. A button that had focus keeps it when the strip is drawn again. */
+ * handlers' runs, that couldn't be read then join it unsaid once they are. A button that had
+ * focus keeps it when the strip is drawn again. */
 function renderNeedsYou() {
   const strip = $("#needs-you");
   if (!strip || typeof state === "undefined") return;
   renderReleaseFlows(state.releases);
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
-  const lessons = needsYouLessons();
-  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases, state.backlogNeedsYou, lessons);
+  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases, state.backlogNeedsYou, state.lessonsNeedYou);
   needsYouInboxLine(inbox);
   const now = new Map(items.map((i) => [i.key, { what: i.what, count: i.count ?? 1 }]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
@@ -367,10 +359,6 @@ function renderNeedsYou() {
   if (seen && read.inbox && !renderNeedsYou.inboxRead) {
     seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("inbox:"))]);
   }
-  if (seen && lessons && !renderNeedsYou.lessonsRead) {
-    seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("lessons:"))]);
-  }
-  renderNeedsYou.lessonsRead = Boolean(lessons);
   if (seen) {
     if (changed) $("#needs-you-status").textContent = needsYouChanges(seen, now);
     renderNeedsYou.seen = now;

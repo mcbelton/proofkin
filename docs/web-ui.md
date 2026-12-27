@@ -3113,7 +3113,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 - **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
   head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
   so the page doesn't have to read the list. A request waiting for both an answer and an
-  action's sign-off counts once.
+  action's sign-off counts once. The lessons pull requests that wait for you to pick a worker
+  come in the state too, as `lessons_need_you`, and in an event when they change, so the page
+  reads `/api/lessons/pulls` only while Settings shows it (#3995).
 - **The stand-in's digest comes as a summary.** `GET /api/standin/digest?summary=1` answers
   the digest's summary, and `GET /api/standin/digest` without it answers its details as
   before. The two have their own `ETag`s, and both keep the digest's versions and deltas.
@@ -3273,7 +3275,7 @@ loopback. The page advances its own timers explicitly. The load budgets still me
 elapsed time. `tests/load-budget.test.cjs` loads the whole page against the test agent
 with the stream opened as the agent opens it. It counts uncompressed response bodies and
 checks for duplicate GETs by path, even with different queries. The whole-page tests also
-check the exact 12 first reads, task groups and cards, and document element count at each
+check the exact 11 first reads, task groups and cards, and document element count at each
 volume, so crossing midnight on the test machine can't silently change what they measure
 ([#3612](https://github.com/mcbelton/proofkin/issues/3612)).
 
@@ -3290,8 +3292,7 @@ separate from the report's peak across screens.
 After measuring the first view, `tests/load-budget.test.cjs` opens the relevant tabs and simulates scrolling
 each card into view by notifying the page's observers. The first reads of Tasks, Needs you
 and the Lead session list already counted in the first view count toward their own limits
-too. Opening Lead reuses that list. Needs you also reads `/api/lessons/pulls` (#3995), which
-counts in the first view's budget only. The Inbox's page reads nothing until it opens: the test
+too. Opening Lead reuses that list. The Inbox's page reads nothing until it opens: the test
 opens `#inbox` and counts what it reads then
 ([#3523](https://github.com/mcbelton/proofkin/issues/3523)).
 

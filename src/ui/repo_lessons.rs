@@ -13,7 +13,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -74,6 +74,61 @@ fn workers_shown(
         .collect()
 }
 
+/// A linked repository's open lessons pull request whose repair waits for its owner to pick a
+/// worker, as Needs you lists it (#3995).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(super) struct Attention {
+    name: String,
+    repository: String,
+    number: u64,
+}
+
+/// Works out which lessons pull requests wait for their owner to pick a worker, for the page's
+/// state, and tells the pages when that changed, so they read no lessons list for it (#3995).
+/// One whose repository can't be read stays as it was.
+fn needs_you(s: &Shared) {
+    let profile = s.profile_now();
+    // Held while they are read, so an older answer never replaces a newer one.
+    let mut shown = s.lessons_need_you.lock().unwrap();
+    let repos = match RepoStore::load(&profile.repos_path()) {
+        Ok(repos) => repos,
+        Err(error) => {
+            eprintln!("Couldn't tell which lessons pull requests need you: {error:#}");
+            return;
+        }
+    };
+    let mut items = Vec::new();
+    for repo in &repos.repos {
+        match repo_lessons::listing(&profile, repo) {
+            Ok(listing) => {
+                let waits = listing
+                    .pull_request
+                    .filter(|pull| listing.on && pull.waits_for_worker);
+                items.extend(waits.map(|pull| Attention {
+                    name: repo.name.clone(),
+                    repository: listing.repository,
+                    number: pull.number,
+                }));
+            }
+            Err(error) => {
+                eprintln!("{}: couldn't read its lessons: {error:#}", repo.slug);
+                items.extend(shown.iter().filter(|kept| kept.name == repo.name).cloned());
+            }
+        }
+    }
+    if *shown != items {
+        *shown = items;
+        s.send(json!({ "type": "lessons-need-you", "lessons_need_you": *shown }));
+    }
+}
+
+/// Tells the pages that the lessons pull requests changed, and which now need their owner. A
+/// repair round's progress can't change those, so it sends only `lessons`.
+fn lessons_changed(s: &Shared) {
+    s.send(json!({ "type": "lessons" }));
+    needs_you(s);
+}
+
 pub(super) async fn get_lessons(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -131,7 +186,7 @@ pub(super) async fn set_lessons(
                     )
                 },
             );
-            s.send(json!({ "type": "lessons" }));
+            lessons_changed(&s);
         }
     }
     if let Some(mode) = body.merge {
@@ -139,7 +194,7 @@ pub(super) async fn set_lessons(
             .map_err(|e| internal(format!("{e:#}")))?;
         if changed {
             s.system("info", format!("{}: {}", repo.slug, merge_said(mode)));
-            s.send(json!({ "type": "lessons" }));
+            lessons_changed(&s);
         }
     }
     if let Some(mode) = body.repairs {
@@ -147,7 +202,7 @@ pub(super) async fn set_lessons(
             .map_err(|e| internal(format!("{e:#}")))?;
         if changed {
             s.system("info", format!("{}: {}", repo.slug, repairs_said(mode)));
-            s.send(json!({ "type": "lessons" }));
+            lessons_changed(&s);
         }
     }
     shown(&s, &profile, &repo)
@@ -219,7 +274,7 @@ pub(super) async fn approve_lessons(
             repo.slug
         ),
     );
-    s.send(json!({ "type": "lessons" }));
+    lessons_changed(&s);
     if let Some(pull) = repo_lessons::open_pull(&profile, &repo).map_err(internal)? {
         s.lessons.soon(&repo, &pull);
     }
@@ -247,7 +302,7 @@ pub(super) async fn decline_lessons(
             )
         })?;
     s.system("info", notice.clone());
-    s.send(json!({ "type": "lessons" }));
+    lessons_changed(&s);
     let Json(mut answer) = shown(&s, &profile, &repo)?;
     // One retargeted meanwhile is left open: the page says what happened.
     answer["notice"] = json!(notice);
@@ -288,7 +343,7 @@ pub(super) async fn hold_lessons(
                 format!("Released {}'s lessons pull request", repo.slug)
             },
         );
-        s.send(json!({ "type": "lessons" }));
+        lessons_changed(&s);
     }
     shown(&s, &profile, &repo)
 }
@@ -383,7 +438,7 @@ pub(super) async fn repair_lessons_pull(
     for line in said {
         s.system("info", line);
     }
-    s.send(json!({ "type": "lessons" }));
+    lessons_changed(&s);
     match answer {
         Answer::Refused { why, confirm } => Err((
             StatusCode::CONFLICT,
@@ -688,10 +743,13 @@ fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
         .lock()
         .unwrap()
         .retain(|name, _| open.contains(name));
+    needs_you(s);
     Ok(())
 }
 
 pub(super) fn watch(shared: &AppState) {
+    // The first state a page reads has them already.
+    needs_you(shared);
     let mut changed = repo_lessons::pull_changes(&shared.info.profile.dir);
     let weak = Arc::downgrade(shared);
     let wake = shared.lessons.wake.clone();
@@ -759,7 +817,7 @@ async fn tend(s: &AppState, repo: &Repo, number: Option<u64>) {
     }
     // The Merging card's lessons pull requests change, their repairs too, even when the boss
     // says nothing of them (a repair's round ended and its next waits).
-    s.send(json!({ "type": "lessons" }));
+    lessons_changed(s);
 }
 
 /// The repair tasks of lessons pull requests this process sent or rejoined, while they run
@@ -1051,7 +1109,7 @@ impl repo_lessons::Workers for AgentWorkers {
                 eprintln!("{}: couldn't save its lessons repair: {error:#}", repo.slug);
             } else if let Some(s) = ui.upgrade() {
                 s.lessons.repair_finished(&repo, number);
-                s.send(json!({ "type": "lessons" }));
+                lessons_changed(&s);
             }
         });
         Ok(())
@@ -1308,6 +1366,56 @@ mod tests {
         .expect("the boss should stop tracking its disabled pull");
     }
 
+    /// Issue #3995: the page's state lists and counts the lessons pull request whose repair
+    /// waits for its owner to pick a worker, and an event brings each change once, so no page
+    /// reads the lessons list for it.
+    #[tokio::test]
+    async fn the_state_brings_the_lessons_pulls_that_wait_for_a_worker_as_they_change() {
+        let boss = super::super::images::tests::boss().await;
+        let s = &boss.server.shared;
+        let profile = s.profile_now();
+        save_open(&profile);
+        let fields = || super::super::live::snapshot(s).unwrap().fields;
+        let count = |state: &Value| state["counts"]["needs_you"].as_u64().unwrap();
+        needs_you(s);
+        let before = fields();
+        assert!(before.get("lessons_need_you").is_none());
+
+        let mut events = s.tx.subscribe();
+        let mut news = || {
+            let mut news = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let event: Value = serde_json::from_str(&event).unwrap();
+                if event["type"] == "lessons-need-you" {
+                    news.push(event["lessons_need_you"].clone());
+                }
+            }
+            news
+        };
+        let path = profile.dir.join("repo-lessons").join("app.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["pull"]["following"] = json!({
+            "waiting": "1 review thread open", "repairing": "1 review thread open",
+            "choose_worker": true
+        });
+        crate::store::write_atomic(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        lessons_changed(s);
+        lessons_changed(s);
+        let waits = json!([{ "name": "app", "repository": "acme/app", "number": 31 }]);
+        assert_eq!(news(), std::slice::from_ref(&waits));
+        let waiting = fields();
+        assert_eq!(waiting["lessons_need_you"], waits);
+        assert_eq!(count(&waiting), count(&before) + 1);
+
+        // Held, it waits for its release instead.
+        assert!(repo_lessons::hold(&profile, &app(), true, &owner(s), "test").unwrap());
+        lessons_changed(s);
+        assert_eq!(news(), [json!([])]);
+        let held = fields();
+        assert!(held.get("lessons_need_you").is_none());
+        assert_eq!(count(&held), count(&before));
+    }
+
     #[tokio::test]
     async fn check_now_requires_the_owner_and_joins_an_in_flight_pull_look() {
         let boss = super::super::images::tests::boss().await;
@@ -1362,8 +1470,8 @@ mod tests {
     }
 
     /// A connected peer that meets every condition of the repair but isn't its owner's own
-    /// (#2854) misses only that: it is named as not yours, with the round its owner may confirm
-    /// first and how to make it theirs second (#3995), and gets no repair.
+    /// (#2854) misses only that: it is named as not yours, with how to make it yours, and
+    /// gets no repair. It promises no round on it (#3995): that depends on its pull request.
     #[test]
     fn a_peer_that_meets_everything_but_isnt_yours_misses_only_that() {
         let repo = app();
@@ -1372,10 +1480,9 @@ mod tests {
         assert_eq!(other.misses, Some(Misses::NotYours));
         assert_eq!(other.folder.as_deref(), Some("app"));
         assert!(
-            other.said().starts_with(
-                "shares app but isn't yours: Address now… runs one round on it, after you \
-                 confirm; or mark it yours in Settings › Peers"
-            ),
+            other
+                .said()
+                .starts_with("shares app but isn't yours: mark it yours in Settings › Peers"),
             "{}",
             other.said()
         );

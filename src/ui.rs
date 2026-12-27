@@ -975,6 +975,7 @@ struct Shared {
     runs_index: Arc<crate::runs::index::RunIndex>,
     release_cards: Mutex<Vec<Value>>,
     backlog_needs_you: Mutex<Vec<backlog::Attention>>,
+    lessons_need_you: Mutex<Vec<repo_lessons::Attention>>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -2320,6 +2321,7 @@ async fn start_inner(
         repo_accounts,
         release_cards: Mutex::default(),
         backlog_needs_you: Mutex::default(),
+        lessons_need_you: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
     });
     let history = shared.agent.upgrade_activity();

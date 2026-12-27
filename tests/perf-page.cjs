@@ -29,8 +29,7 @@ function expectReads(sent, paths) {
 function checkFirstView(scale, { live = false } = {}) {
   expectReads(requests, [
     "/api/start", "/api/state", "/api/github", "/api/workiq", "/api/tracker", "/api/inbox/runs",
-    "/api/lessons/pulls", "/api/workers", "/api/chat/conversations", "/api/develop/sessions", "/api/develop/waiting",
-    "/api/private-chat",
+    "/api/workers", "/api/chat/conversations", "/api/develop/sessions", "/api/develop/waiting", "/api/private-chat",
   ]);
   const small = scale === "1";
   const list = $("#task-list");

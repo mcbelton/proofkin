@@ -296,10 +296,11 @@ async function loadState() {
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
       releases: s.releases ?? [],
       backlogNeedsYou: s.backlog_needs_you ?? [],
+      lessonsNeedYou: s.lessons_need_you ?? [],
       inboxCounts: s.seq < inboxCountsShown().seq ? state.inboxCounts : {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
-          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you).length
+          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you, s.lessons_need_you).length
           : s.counts?.needs_you,
         inbox_error: s.counts?.inbox_error,
       },
@@ -333,9 +334,8 @@ async function loadState() {
     const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
     // The first view reads only what it shows (#3182): the Tasks pane's cards as they come into
     // view, the Inbox once its page shows (#3523), with only what Needs you lists of it before,
-    // the lessons pull requests, which Needs you lists too (#3995), and the agent's settings
-    // once a page of them shows (settingRead).
-    await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadLessonsPulls(), loadWorkers(),
+    // and the agent's settings once a page of them shows (settingRead).
+    await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadWorkers(),
       loadChats(), loadChatMemory(),
       typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
       typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
@@ -489,7 +489,7 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
+const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you", "lessons-need-you"]);
 let heldEvents = [];
 let snapshotSeq;
 /** The `seq` of the Inbox event whose counts show: an older snapshot doesn't replace them. A
@@ -499,7 +499,7 @@ function inboxCountsShown() {
 }
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
-const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you"]);
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you", "lessons-need-you"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   const inboxCounts = msg.collection === "inbox" && msg.inbox_counts;
@@ -786,8 +786,7 @@ function applyEvent(msg) {
     Promise.resolve(skills).then((read) => read !== null && schedulePlanCheck()).catch(() => {});
   }
   else if (msg.type === "ops") Promise.resolve(liveOps()).catch((err) => toast(err.message, "error"));
-  // Needs you lists those that wait for their owner (#3995), whether Settings shows them or not.
-  else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls) ?? loadLessonsPulls();
+  else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls);
   else if (msg.type === "deps") settingRead("deps", loadDepsPulls);
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
   else if (msg.type === "invites") settingRead("invites", loadInvites);
@@ -821,6 +820,10 @@ function applyEvent(msg) {
   }
   else if (msg.type === "backlog-needs-you") {
     state.backlogNeedsYou = msg.backlog_needs_you;
+    requestRedraw("needs-you");
+  }
+  else if (msg.type === "lessons-need-you") {
+    state.lessonsNeedYou = msg.lessons_need_you;
     requestRedraw("needs-you");
   }
   else if (msg.type === "approvals") {

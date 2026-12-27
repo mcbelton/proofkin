@@ -22437,10 +22437,10 @@ fn the_tasks_pane_shows_one_line_for_the_inbox_and_reads_no_inbox_list() {
 }
 
 /// Issue #3995: Needs you lists a lessons pull request whose repair waits for its owner to pick
-/// a worker, though no page of Settings shows it, and unsaid when it waited as the page loaded.
-/// Its button goes to the pull request's row on Settings, focused, also on Settings' first visit.
-/// It goes once a round starts or the wait ends, and one that no worker can repair, even in a
-/// round its owner confirms, isn't listed (tests/needs_you.test.cjs lessons).
+/// a worker, as the state and its event bring it: unsaid when it waited as the page loaded, and
+/// a repair round's progress reads nothing while Settings is closed. Its button goes to the pull
+/// request's row on Settings, focused once Settings read it. It goes once the wait ends
+/// (tests/needs_you.test.cjs lessons).
 #[test]
 fn needs_you_lists_a_lessons_pull_request_that_waits_for_a_worker_and_goes_to_its_row() {
     needs_you_cases("lessons");
@@ -45911,7 +45911,7 @@ async fn first_view_and_settings_keep_their_budgets(scale: u32) {
         .collect();
     assert_eq!(
         gets.len(),
-        12,
+        11,
         "the first view reads what it shows: {gets:?}"
     );
 

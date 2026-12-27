@@ -62,6 +62,8 @@ const MAX_FAILING: usize = 5;
 const UNCITED: &str = "it doesn't cite its evidence";
 /// Why a line fails the lesson checks when its evidence says more than its lesson's evidence.
 const OTHER_EVIDENCE: &str = "its evidence names more than its lesson's evidence";
+/// How why a lessons pull request waits starts while the boss leaves it to its owner.
+const LEFT: &str = "left to you: ";
 /// Why the boss doesn't merge a lessons pull request of a repository whose merge is off.
 const OFF: &str = "left to you: the boss doesn't merge this repository's lessons pull requests \
                    (merge off)";
@@ -344,12 +346,14 @@ impl Following {
     }
 
     /// The head whose merge its owner approved, while the boss knows its branch is still there
-    /// (#3995): the head it asks about now, else the one it last saw.
+    /// (#3995): the head it asks about now, else the one it last saw. None while the boss leaves
+    /// it to its owner, as it merges nothing then.
     pub fn approved_head(&self) -> Option<&str> {
         let known = self.asking.as_ref().or(self.head.as_ref());
-        self.approved
-            .as_deref()
-            .filter(|approved| known.is_some_and(|head| head == approved))
+        let waiting = self.waiting.as_deref().unwrap_or_default();
+        self.approved.as_deref().filter(|approved| {
+            known.is_some_and(|head| head == approved) && !waiting.starts_with(LEFT)
+        })
     }
 }
 
@@ -966,7 +970,7 @@ impl Follow<'_> {
     async fn leave(&self, head: &str, reason: &str) -> Result<Followed> {
         let (repo, pull) = (self.repo, self.pull);
         let told = self.following(|following| {
-            following.waiting = Some(format!("left to you: {reason}"));
+            following.waiting = Some(format!("{LEFT}{reason}"));
             following.ready = None;
             following.asking = None;
             following.tell(format!("left {head}: {reason}"))

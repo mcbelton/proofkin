@@ -503,7 +503,7 @@ async function repairChoiceCases() {
   const needing = { ...pull, repair_needed: true, waiting: "1 review thread open; no worker can repair it: old runs a release older than 0.56.22" };
   const workers = [
     { name: "laptop", eligible: true, misses: null, said: "may repair it, sharing app" },
-    { name: "belton-devbox", misses: "not_yours", said: "shares app but isn't yours: Address now… runs one round on it, after you confirm; or mark it yours in Settings › Peers and allowlist" },
+    { name: "belton-devbox", confirm: true, misses: "not_yours", said: "shares app but isn't yours: mark it yours in Settings › Peers and allowlist" },
     { name: "old", misses: "older", said: "runs a release older than 0.56.22" },
     { name: "desktop", misses: "no_folder", said: "shares no folder linked to it" },
   ];
@@ -522,6 +522,16 @@ async function repairChoiceCases() {
   assert.match(said, /Its merge: 1 review thread open\. Address now… runs one round on a worker you pick, such as laptop\./);
   assert.doesNotMatch(said, /no worker can repair it/);
   dialog.close();
+  // While a round runs, and after the boss's last one, Address now… can't run: the list says
+  // only how to make that peer its owner's (#3995).
+  vm.runInContext("lessonsRepairLimits = { rounds: 5, tries: 3 }", sandbox);
+  for (const repair of [{ state: "running", round: 1 }, { state: "waiting", round: 5 }]) {
+    answer = () => ({ body: listing({ pull_request: { ...needing, repair }, lessons: proposed, workers }) });
+    await fire(button(), "click");
+    assert.equal(words(peersOf().querySelectorAll("li")[1]),
+      "belton-devbox shares app but isn't yours: mark it yours in Settings › Peers and allowlist");
+    dialog.close();
+  }
   answer = () => ({ body: listing({ pull_request: needing, lessons: proposed, workers: [workers[3]] }) });
   await fire(button(), "click");
   requests.length = 0;

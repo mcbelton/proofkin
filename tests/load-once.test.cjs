@@ -43,7 +43,6 @@ let needsYou = 0;
 answer("GET /api/workers", { workers: [], folders: [], profile: "boss" });
 answer("GET /api/github", { account: { user: "ada", host: "github.com" }, serving: true, accounts: [], repos: [] });
 answer("GET /api/inbox/repos", { repos: [] });
-answer("GET /api/lessons/pulls", { pulls: [] });
 const snapshot = () => ({
   me, peers: [], trusted: [], squads: [], tasks: [task], ignored: [], projects: [], peer_names: {}, approvals: [],
   counts: { tasks: 1, approvals: 0, needs_you: needsYou, inbox: { on: false } },
@@ -95,6 +94,7 @@ async function settingsReads() {
   answer("GET /api/reviews", { serving: true, offers: [], skills: [], agents: [], peers: [], folders: [] });
   answer("GET /api/profile/name", { name: "Ada", default: "Ada", max_chars: 100 });
   answer("GET /api/plans/merge-freeze", { freeze: null });
+  answer("GET /api/lessons/pulls", { pulls: [] });
   answer("GET /api/deps/pulls", { repos: [] });
   const accounts = { hosts: [], repos: [], trackers: [], events: [], state_at_ms: null };
   answer("GET /api/repo-accounts", accounts);
@@ -275,11 +275,10 @@ async function settingsReads() {
   const start = gets();
   // The first view reads only what it draws (#3182): the settings, the cards below the Inbox
   // and the Lead tab's session wait until they show, and the Inbox, on its own page (#3523),
-  // reads only what its handlers did, for what waits on you in Needs you, as the lessons pull
-  // requests are (#3995).
+  // reads only what its handlers did, for what waits on you in Needs you.
   assert.deepEqual([...start].sort(), [
     "/api/chat/conversations", "/api/develop/sessions", "/api/develop/waiting", "/api/github",
-    "/api/inbox/runs", "/api/lessons/pulls", "/api/private-chat", "/api/start", "/api/state",
+    "/api/inbox/runs", "/api/private-chat", "/api/start", "/api/state",
     "/api/tracker", "/api/workers", "/api/workiq",
   ], `the page reads what its first view shows: ${start.join(", ")}`);
   assert.deepEqual(readTwice(start), [], "each endpoint is read once at start");

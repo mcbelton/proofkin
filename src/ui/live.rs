@@ -424,6 +424,12 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
         v["backlog_needs_you"] = json!(*backlog);
     }
     drop(backlog);
+    let lessons = s.lessons_need_you.lock().unwrap();
+    let waiting = waiting + lessons.len();
+    if !lessons.is_empty() {
+        v["lessons_need_you"] = json!(*lessons);
+    }
+    drop(lessons);
     v["releases"] = json!(releases);
     let now = s.clock.secs();
     v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
