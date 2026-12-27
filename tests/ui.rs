@@ -16162,12 +16162,28 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     assert_eq!(state["projects"][0]["name"], "shop");
     assert_eq!(repos(&state), ["acme/infra", "acme/api", "acme/web"]);
     assert_eq!(state["projects"][0]["tracker"], "acme/web");
+    assert_eq!(state["projects"][0]["first"], "acme/web");
     assert_eq!(
         state["projects"][0]["repos"][0]["folders"],
         json!([]),
         "no connected peer's folder is linked to it yet"
     );
     assert!(home.path().join("boss/projects.json").is_file());
+
+    // Changed without a tracker, it stays tracked as its first repository, though its URL is
+    // written in another form and another repository lands before it.
+    let azure = "https://dev.azure.com/acme/shop/_git/api";
+    let changed = json!({
+        "name": "shop",
+        "repos": ["acme/web", "git@ssh.dev.azure.com:v3/acme/shop/api"],
+        "first": azure,
+    });
+    let changed = boss.call("POST", "/api/projects", Some(changed)).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(repos(&state), ["acme/web", azure]);
+    assert_eq!(state["projects"][0]["first"], azure);
+    assert_eq!(state["projects"][0]["tracker"], "ado:acme/shop");
 
     let changed = json!({
         "name": "shop",
@@ -16180,15 +16196,17 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     assert_eq!(state["projects"].as_array().unwrap().len(), 1, "replaced");
     assert_eq!(repos(&state), ["acme/api", "acme/web"]);
     assert_eq!(state["projects"][0]["tracker"], "acme/tasks");
+    assert_eq!(state["projects"][0]["first"], Value::Null);
 
     for (body, error) in [
         (
-            json!({ "name": "solo", "repos": ["acme/web"] }),
-            "a project links several repositories: give at least two",
+            json!({ "name": "none", "repos": [] }),
+            "a project links repositories: give at least one",
         ),
         (
             json!({ "name": "shop", "repos": ["acme/web", "web"] }),
-            "\"web\" isn't a repository: write owner/repo",
+            "\"web\" isn't a repository: write owner/repo, host/owner/repo or an Azure Repos \
+             URL (https://dev.azure.com/<organization>/<project>/_git/<repository>)",
         ),
         (
             json!({ "name": "shop", "repos": ["acme/web", "acme/api"], "order": ["acme/db"] }),
@@ -16206,6 +16224,100 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     let again = boss.call("DELETE", "/api/projects/shop", None).await;
     assert_eq!(again.status, 400);
     assert_eq!(again.json()["error"], "there is no project shop");
+}
+
+/// Issue #4183: Settings makes a project of one repository, and the page's state gives the host
+/// of each repository that names one, Azure Repos too, and none for a bare one no folder is
+/// linked to. A refusal says which field it is about: an Azure Repos URL as the tracker is
+/// refused with the `ado:` form to write, which is taken.
+#[tokio::test]
+async fn settings_makes_projects_with_hosts_and_says_which_field_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let azure = "https://dev.azure.com/acme/shop/_git/api";
+    let solo = json!({ "name": "solo", "repos": ["acme/web"] });
+    let hosted = json!({
+        "name": "hosted",
+        "repos": ["acme.ghe.com/acme/web", azure, "acme/infra"],
+        "tracker": "ado:acme/shop",
+    });
+    for body in [solo, hosted] {
+        let made = boss.call("POST", "/api/projects", Some(body)).await;
+        assert_eq!(made.status, 200, "{}", made.body);
+    }
+    let state = boss.call("GET", "/api/state", None).await.json();
+    let project = |name: &str| -> Value {
+        let projects = state["projects"].as_array().unwrap();
+        projects.iter().find(|p| p["name"] == name).unwrap().clone()
+    };
+    let bare = |slug: &str| json!({ "repo": slug, "slug": slug, "host": null, "folders": [] });
+    assert_eq!(project("solo")["repos"], json!([bare("acme/web")]));
+    assert_eq!(project("solo")["names_tracker"], false);
+    assert_eq!(project("hosted")["tracker"], "ado:acme/shop");
+    assert_eq!(project("hosted")["names_tracker"], true);
+    let web = json!({
+        "repo": "acme.ghe.com/acme/web", "slug": "acme/web", "host": "acme.ghe.com", "folders": [],
+    });
+    let api = json!({
+        "repo": azure, "slug": "acme/shop/api", "host": "dev.azure.com", "folders": [],
+    });
+    assert_eq!(
+        project("hosted")["repos"],
+        json!([web, api, bare("acme/infra")])
+    );
+
+    for (body, field, says) in [
+        (
+            json!({ "name": "my shop", "repos": [], "tracker": azure }),
+            "name",
+            "project names use letters",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web", "web"], "tracker": azure }),
+            "repos",
+            "\"web\" isn't a repository",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web"], "order": ["acme/db"] }),
+            "repos",
+            "the order names acme/db",
+        ),
+        (
+            json!({ "name": "shop", "repos": [azure], "tracker": azure }),
+            "tracker",
+            "write ado:<organization>/<project> for its project's Azure Boards: ado:acme/shop",
+        ),
+    ] {
+        let refused = boss.call("POST", "/api/projects", Some(body.clone())).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        let refused = refused.json();
+        assert_eq!(refused["field"], field, "{body}: {refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(says),
+            "{refused}"
+        );
+    }
+}
+
+/// Issue #4183: the project form in Settings takes one repository or more, in each form a
+/// repository and a tracker have, and sends them as typed; what is missing, or refused by the
+/// agent, such as an Azure Repos URL as the tracker, shows by its field and goes as the field
+/// changes. Lead on a project picks the folder linked to its repository on the host it names.
+/// The cases (tests/project_form.test.cjs) run in node on ui/index.html's own dialog.
+#[test]
+fn the_project_form_takes_hosts_and_shows_each_error_by_its_field() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/project_form.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the project form tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 #[tokio::test]

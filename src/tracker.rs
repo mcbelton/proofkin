@@ -172,15 +172,17 @@ pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
 pub use items::{
     IssueDetail, Item, ItemState, Items, ItemsRead, Need, SubIssue, SubIssueTree, TREE_DEPTH,
 };
-pub(crate) use linking::check_issue_destination;
 pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_for_run, open_repo,
     plans_repository, prepare_link, run_repository, unlink, work_repo_warning,
 };
+pub(crate) use linking::{check_issue_destination, plans_tracker, run_tracker};
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
-    TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, work_repositories,
+    TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, project_tracked_in,
+    work_repositories,
 };
+pub(crate) use mapping::{parse_named_repository, wait_credentials};
 use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
@@ -868,10 +870,9 @@ pub struct PlanInfo {
     pub ended: BTreeMap<String, StepState>,
     /// What its owner paused of it (#1035): the record says so while it runs.
     pub paused: crate::plan::Paused,
-    /// The repository the run works in, if it works in one (see [`WorkRepos::one`]): when its
-    /// plan names no tracker, the tracker that repository maps to tracks it.
-    pub work: Option<crate::repo_account::RepoRef>,
-    /// The repositories the run works in (see [`work_repositories`]): the privacy guard refuses
+    /// The repositories the run works in (see [`work_repositories`]): when its plan names no
+    /// tracker, its project's or the one its one repository maps to tracks it (see
+    /// [`Slot::for_run`]). The privacy guard refuses
     /// a tracker more people can read than one of them, or on another host than one's that the
     /// owner didn't map it to, and tracks it only in a private one when some of its folders'
     /// repositories are unknown (see [`guard`]).

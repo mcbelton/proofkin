@@ -149,7 +149,10 @@ pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
-pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at, with_agent};
+pub(crate) use parsing::{
+    continuation_after, is_option, parse_timeout, parse_tracker, split_tracker_host, step_text_at,
+    with_agent,
+};
 pub use placement::{Choice, choose_peer, model_wait};
 pub(crate) use placement::{off_machine, pause_wait};
 pub use priority::{
@@ -1867,9 +1870,9 @@ pub struct RunContext {
     /// The plan's ID (see [`crate::runs::RunRecord::plan`]), sent with each step as well:
     /// a pull request step's description names it.
     pub plan: Option<u64>,
-    /// The repository its steps work in, when it is one: its tracker may be the one that
-    /// repository maps to (see [`crate::tracker::run_repository`]).
-    pub work: Option<crate::repo_account::RepoRef>,
+    /// The repositories its steps work in: its tracker may be the one they or its project map to
+    /// (see [`crate::tracker::run_repository`]).
+    pub repos: crate::tracker::WorkRepos,
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,

@@ -349,10 +349,13 @@ pub(super) fn start_resumed(
     let mut images = plan_images::carry(s, earlier_plan, plan_id, &ids, |step| {
         !resumed.finished.contains_key(step)
     });
+    let profile = s.profile_now();
+    let squads = s.squads.lock().unwrap().clone();
+    let works = crate::tracker::work_repositories(&profile, &resumed.plan, &peers, &squads);
     // It waits for nothing: the run it resumes did.
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
-        p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
+        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &resumed.plan, &works),
         ..PlanRunView::starting(s.clock.ms(), &[])
     };
     let mut views = Vec::with_capacity(resumed.plan.steps.len());
@@ -476,12 +479,16 @@ pub(super) fn spawn_plan(
         progress.started.saturating_mul(1000),
         progress.order.clone(),
     );
-    let repo = {
+    let (repo, repos) = {
         let squads = shared.squads.lock().unwrap().clone();
-        crate::plan::work_repo(&plan, &shared.agent.peers(), &squads)
-            .map(|(_, slug)| slug.to_ascii_lowercase())
+        let peers = shared.agent.peers();
+        let repo = crate::plan::work_repo(&plan, &peers, &squads)
+            .map(|(_, slug)| slug.to_ascii_lowercase());
+        let profile = shared.profile_now();
+        let repos = crate::tracker::work_repositories(&profile, &plan, &peers, &squads);
+        (repo, repos)
     };
-    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
+    let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan, &repos)
         .ok()
         .flatten();
     // Start now and Start without waiting pass the start check even if another pause keeps
@@ -724,7 +731,7 @@ const WAIT_POLL: Duration = Duration::from_secs(60);
 /// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
 /// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
 /// and lets the plan start once all are met, unless the check at its start (see
-/// [`settle_waits`]) makes it wait for more first. `repo` is the plans' tracker repository. The
+/// [`settle_waits`]) makes it wait for more first. `tracker` is the plans' tracker repository. The
 /// plan view shows what it was started waiting for (`asked`, none for a run that resumes
 /// another) and the waits added since, each with whether GitHub said its issue is open and
 /// the plan here working on what it waits for (#1399). A wait the plan conventions added for an
@@ -733,11 +740,12 @@ async fn watch_waits(
     shared: AppState,
     plan_id: u64,
     plan: Plan,
-    repo: Option<String>,
+    tracker: Option<crate::repo_account::RepoRef>,
     pauses: crate::plan::RunPauses,
     asked: Vec<crate::plan::Wait>,
 ) {
     use crate::plan::waits::{self, Status};
+    let repo = tracker.as_ref().map(|tracker| tracker.slug.clone());
     let runs_dir = shared.info.profile.runs_dir();
     let mut changes = pauses.subscribe();
     // The titles of the plans waited for that were seen running: one that just ended is
@@ -811,7 +819,7 @@ async fn watch_waits(
                     Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
                     _ => {
                         let (status, is_open) =
-                            issue_wait_status(&shared, issue, repo.as_deref()).await;
+                            issue_wait_status(&shared, issue, tracker.as_ref()).await;
                         if let Some(is_open) = is_open {
                             open.insert(on.wait.to_string(), is_open);
                         }
@@ -879,9 +887,13 @@ async fn watch_waits(
         let following = |on: &crate::plan::WaitOn| {
             !on.blocked && (!on.files.is_empty() || matches!(on.wait, crate::plan::Wait::Issue(_)))
         };
-        let tracker = going.iter().any(following).then(|| {
+        let followed = going.iter().any(following).then(|| {
             let profile = shared.profile_now();
-            let host = profile.github_host().unwrap_or_else(|| "github.com".into());
+            let host = tracker
+                .as_ref()
+                .map(|tracker| tracker.host.clone())
+                .or_else(|| profile.github_host())
+                .unwrap_or_else(|| "github.com".into());
             // Before the lists: a run that settles in between has its resume in them.
             let settling = shared.settling.now();
             let lists = shared.run_lists.now(&profile);
@@ -895,7 +907,7 @@ async fn watch_waits(
                 Some(plan_view::plan_seen(r, &tasks))
             };
             let mut lines = plan_view::wait_lines(&asked, &paused, is_open, by);
-            if let Some((profile, host, settling, lists)) = tracker {
+            if let Some((profile, host, settling, lists)) = followed {
                 let frozen = profile.config.plan_merge_freeze.is_some();
                 let ended: Vec<u64> = settling.iter().map(|r| r.plan).collect();
                 let coming = |id: &str| {
@@ -969,19 +981,24 @@ async fn end_watch(
     plan_view::show_last_waits(shared, plan_id, asked, &pauses.now());
 }
 
-/// Where a wait for `issue` (in the plans' tracker repository `repo`) is, as GitHub says, and
-/// whether GitHub said it's open.
+/// Where a wait for `issue` (in the plans' tracker repository `tracker`) is, as GitHub says on
+/// its host, and whether GitHub said it's open.
 async fn issue_wait_status(
     shared: &Shared,
     issue: &crate::plan::NamedIssue,
-    repo: Option<&str>,
+    tracker: Option<&crate::repo_account::RepoRef>,
 ) -> (crate::plan::waits::Status, Option<bool>) {
     use crate::plan::waits::{self, Status};
-    let Some(repo) = issue.repo().or(repo) else {
+    let Some(repo) = issue
+        .repo()
+        .or(tracker.map(|tracker| tracker.slug.as_str()))
+    else {
         let why = format!("Waiting for you: {issue} needs the plans' tracker repository");
         return (Status::Blocked(why), None);
     };
-    let seen = match shared.profile_now().github() {
+    let profile = shared.profile_now();
+    let cli = crate::repo_account::Cli::gh();
+    let seen = match crate::tracker::wait_credentials(&profile, tracker, repo, &cli).await {
         Ok(creds) => {
             let api = crate::tracker::GhApi::new(creds);
             waits::read_issue(&api, repo, issue.number()).await
@@ -1376,7 +1393,6 @@ async fn run_plan_here(
         }),
         ended: progress.finished.clone(),
         paused: pauses.now().pauses_only(),
-        work: repos.one(),
         repos,
         runs: Some(runs_dir.clone()),
     };
@@ -1589,9 +1605,10 @@ async fn run_plan_here(
     }
     // What it waits for holds it until met (#1094); the plans and open pull requests that
     // touch its files show on its card as it starts.
-    let wait_repo = crate::tracker::plans_repository(&profile, &plan)
+    let tracker = crate::tracker::plans_tracker(&profile, &plan, &info.repos)
         .ok()
         .flatten();
+    let wait_repo = tracker.as_ref().map(|tracker| tracker.slug.clone());
     // A run that resumes another waits for nothing: that run did.
     let asked = match &resuming {
         Some(_) => Vec::new(),
@@ -1601,7 +1618,7 @@ async fn run_plan_here(
         shared.clone(),
         plan_id,
         plan.clone(),
-        wait_repo.clone(),
+        tracker,
         pauses.clone(),
         asked.clone(),
     ));
@@ -1668,7 +1685,7 @@ async fn run_plan_here(
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
         plan: Some(plan_id),
-        work: info.work.clone(),
+        repos: info.repos.clone(),
         chain: Vec::new(),
         record_pull_request_checks: true,
         issues: tracking

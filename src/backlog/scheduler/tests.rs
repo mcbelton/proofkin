@@ -941,6 +941,27 @@ async fn bare_numbers_are_of_the_tracker_the_plans_run_uses() {
 }
 
 #[tokio::test]
+async fn a_bare_number_of_a_same_named_tracker_on_another_host_isnt_the_backlog_item() {
+    let (_dir, profile) = fixture();
+    crate::project::tests::save_shop(&profile, &["corp.ghe.com/example/app"], None);
+    let mut fake = Fake::new(&profile, quick(1));
+    fake.approve(1, "project: shop\ntrack: #1\nwork @worker Do it");
+    let refused = fake.at(10).await;
+    assert_eq!(refused.run_id(1), None);
+    assert_eq!(
+        refused.needs_you()[&1],
+        "#1 in the plan means corp.ghe.com/example/app#1; add tracker: github.com/example/app"
+    );
+    assert!(fake.starts.lock().unwrap().is_empty());
+
+    fake.approve(
+        1,
+        "project: shop\ntracker: github.com/example/app\ntrack: #1\nwork @worker Do it",
+    );
+    assert_eq!(fake.at(11).await.current, [1]);
+}
+
+#[tokio::test]
 async fn issues_filed_to_track_a_run_are_not_the_backlog_items_it_works_on() {
     let (_dir, profile) = fixture();
     let mut fake = Fake::new(&profile, quick(1));
