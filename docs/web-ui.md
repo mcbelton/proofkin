@@ -409,7 +409,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   links as the feed will.
 
   As you type, **@** suggests the peers (online first, digital workers marked) and your
-  agent, and **#** suggests the squads and the issues of the plans in Tasks, from the same
+  agent. In a question to your own agent it can also find
+  [people in your organization](work-iq.md#people-in-the-directory-from-chat).
+  **#** suggests the squads and the issues of the plans in Tasks, from the same
   list as the plan editor's: Up and Down choose, Enter, Tab or a click types the choice in
   (Enter doesn't send while the list is open), Esc closes it.
 
@@ -533,6 +535,22 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   choice and a line saying what it used. See
   [Next steps from an answer](work-iq.md#next-steps-from-an-answer).
 
+  **@ finds people in your organization.** On a managed machine, with Work IQ signed in
+  and Microsoft 365 changes on, type a name after `@` in a question to your own agent (this
+  agent's model, Microsoft 365 Copilot or a Work IQ agent). The local page lists matches
+  apart from peers and agents, each with name, job title and address. Picking one inserts a
+  chip that keeps the address in the question, as `Ana Ruiz <ana@contoso.com>`, so Next steps
+  may invite that person to a meeting. A person never routes the question: `@` for peers and
+  agents works as before, and when the question goes to a peer, `@` suggests peers and agents
+  only. A meeting card's attendee field suggests people the same way as you edit it.
+
+  Choosing a peer as responder or mentioning one with `@` stops directory suggestions.
+  If your question still contains a picked address, the composer holds the send and names the
+  peer. You can remove the picked addresses (keeping the names) and ask that peer, or ask
+  your own agent with the addresses. The composer never changes your text by itself.
+  Proofkin doesn't save the [directory search](work-iq.md#people-in-the-directory-from-chat)
+  or its results. The question you send and a meeting draft you save keep the text you chose.
+
   The answer can also propose steps through your other tools
   ([#1746](https://github.com/mcbelton/proofkin/issues/1746)), and the heading then says
   **Next steps**. Each is a card of its own, within the same 6, and, as those in Microsoft
@@ -594,7 +612,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   For model responders, **Look up context** (the toggle chip in the card's footer; its
   tooltip and accessible name say **Look up context in peers' shared notes**) is on by default.
-  A question quoting Microsoft 365 content skips the preview and lookup, even when on.
+  A question quoting Microsoft 365 content or containing picked addresses skips the preview
+  and lookup, even when on.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
   peers it would ask, in the muted line under the card. Your words come first, then quoted
   lines if there's room. Link text counts, but URLs don't. The responder, model and reasoning
@@ -1213,7 +1232,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   where the box was scrolled. The preview is in the tab order, so it can be scrolled and
   read by keyboard and screen reader. A short hint (under **?** in the composer) says what it
   takes: Markdown (`**bold**`, `*italic*`, `[link](https://…)`, `` `code` ``) and
-  **Ctrl+Shift+P** to preview, and in the chat composer that `@` mentions a peer and `#`
+  **Ctrl+Shift+P** to preview, and in the chat composer that `@` mentions a peer (or, in a
+  question to your own agent, a person in your organization) and `#`
   links an issue. The chat composer's hint is in its **?** popover, not under the box, and
   so is Plan mode's. In the plan editor's **Text** view (under the plan), the hint says
   that it is colored as you type, that **Ctrl+Space** suggests what goes where

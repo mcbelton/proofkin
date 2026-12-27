@@ -1411,20 +1411,22 @@ const planText = (() => {
   // e-mail address, owner/repo#N, an HTML entity or after another @ or #, as markdown.js
   // reads them), then what a name, a squad, an issue's number or a word of its title takes.
   const MENTION_TYPED = /(?<![\w@.#&/`-])[@#][\w.:-]*$/;
+  const PEOPLE_MENTION_TYPED = /(?<![\p{L}\p{M}\p{N}_@.#&/`-])(?:@[\p{L}\p{M}\p{N}_.'’:-]*|#[\w.:-]*)$/u;
 
   /// typingAt for free text (a chat message): what is typed at the caret `pos` of `text`,
   /// null or {what: "mention", from, to, typed, next}: the @name or #reference at the caret
   /// (what it is so far, `typed`, up to the caret; [from, to) the part a suggestion replaces,
   /// without the punctuation that may end a sentence) and the character after it, `next`.
   /// Nothing in code: inline (`…`) or in a fenced block.
-  function mentionAt(text, pos) {
+  function mentionAt(text, pos, people = false) {
     const start = text.lastIndexOf("\n", pos - 1) + 1;
-    const m = MENTION_TYPED.exec(text.slice(start, pos));
+    const m = (people ? PEOPLE_MENTION_TYPED : MENTION_TYPED).exec(text.slice(start, pos));
     if (!m) return null;
     const fences = text.slice(0, start).split("\n").filter((l) => /^\s*```/.test(l)).length;
     const ticks = text.slice(start, start + m.index).split("`").length - 1;
     if (fences % 2 || ticks % 2) return null;
-    const rest = /^[\w.:-]*/.exec(text.slice(pos))[0].replace(/[.:-]+$/, "");
+    const word = people && m[0].startsWith("@") ? /^[\p{L}\p{M}\p{N}_.'’:-]*/u : /^[\w.:-]*/;
+    const rest = word.exec(text.slice(pos))[0].replace(/[.:'’-]+$/, "");
     const to = pos + rest.length;
     return { what: "mention", from: start + m.index, to, typed: m[0], next: text.charAt(to) };
   }

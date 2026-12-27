@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-4260-MEETING-ATTENDEES",
+      "area": "chat",
+      "claim": "Editing a meeting draft's attendees suggests people by name through the shared Work IQ search, with job titles and addresses. Picking by keyboard inserts only the address and keeps the other attendees, including hand-typed addresses. When people search is off, the field makes no request and shows no suggestions.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    }
+  ]
+}

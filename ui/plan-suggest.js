@@ -231,7 +231,7 @@ const planSuggest = (() => {
   /// is online and whether it is a digital worker (`worker`, by name); after # the squads,
   /// then the issues. Not folders, @workiq or @me: a message mentions agents, not where or
   /// how a step runs.
-  function messageChoices(targets = [], issues = [], { me = null, worker = () => false } = {}) {
+  function messageChoices(targets = [], issues = [], { me = null, worker = () => false, people = [] } = {}) {
     const peers = (targets ?? []).filter((c) => c.type === "peer").map((c) => ({
       value: c.value, type: "peer", online: c.online,
       detail: [c.status ?? c.detail, worker(c.value.slice(1)) ? "digital worker" : null].filter(Boolean).join(" · "),
@@ -239,7 +239,19 @@ const planSuggest = (() => {
     const self = me && !peers.some((c) => c.value === `@${me}`)
       ? [{ value: `@${me}`, type: "me", online: true, detail: "this agent" }] : [];
     const squads = (targets ?? []).filter((c) => c.type === "squad");
-    return [...peers, ...self, ...squads, ...(issues ?? [])];
+    const directory = [];
+    for (const { name, title, address } of people) {
+      if (typeof name !== "string" || typeof address !== "string" || (title != null && typeof title !== "string")) continue;
+      const label = name.replace(/[@#<>]/g, "").replace(/\s+/g, " ").trim();
+      if (!label || /[\[\]`\\:*_]/.test(label) || /\p{Cf}/u.test(name + (title ?? ""))) continue;
+      if (!/^[\p{L}\p{N}._%+'-]+@[\p{L}\p{N}._%+'-]+\.[\p{L}\p{N}-]+$/u.test(address)) continue;
+      directory.push({
+        type: "person", label, address, value: `${label} <${address}>`,
+        keys: [`@${label}`, `@${address}`], search: label,
+        detail: [title, address].filter(Boolean).join(" · "),
+      });
+    }
+    return [...peers, ...self, ...directory, ...squads, ...(issues ?? [])];
   }
 
   /// The step on the line of plan `text` at `pos`, as planText.parseStep reads it.
@@ -404,15 +416,18 @@ const planSuggest = (() => {
   };
 
   function close(c) {
+    c.directory?.cancel?.();
+    c.directory = null;
     c.asked = false;
+    if (c.status.textContent) c.status.textContent = "";
     if (!c.open && c.list.hidden) return;
     c.open = false;
     c.items = [];
+    c.options = [];
     c.active = -1;
     c.typing = null;
     c.list.hidden = true;
     c.list.replaceChildren();
-    c.status.textContent = "";
     c.input.setAttribute("aria-expanded", "false");
     c.input.removeAttribute("aria-activedescendant");
   }
@@ -446,11 +461,11 @@ const planSuggest = (() => {
 
   function setActive(c, i, scroll = true) {
     c.active = i;
-    c.list.childNodes.forEach((option, k) => {
+    c.options.forEach((option, k) => {
       option.setAttribute("aria-selected", k === i ? "true" : "false");
       option.classList.toggle("active", k === i);
     });
-    const option = c.list.childNodes[i];
+    const option = c.options[i];
     if (!option) return;
     c.input.setAttribute("aria-activedescendant", option.id);
     if (scroll) option.scrollIntoView?.({ block: "nearest" });
@@ -511,8 +526,9 @@ const planSuggest = (() => {
     c.items = items;
     c.open = true;
     const { list } = c;
-    list.replaceChildren(...items.map((item, i) => {
-      const option = make("li", "ps-option", { role: "option", "aria-selected": "false" });
+    const people = items.findIndex((item) => item.type === "person");
+    c.options = items.map((item, i) => {
+      const option = make(people < 0 ? "li" : "div", "ps-option", { role: "option", "aria-selected": "false" });
       option.id = `${list.id}-${i}`;
       const value = make("span", "ps-value");
       value.textContent = item.label ?? item.value;
@@ -527,14 +543,27 @@ const planSuggest = (() => {
       option.addEventListener("click", () => guard(c, () => insert(c, i)));
       option.addEventListener("mousemove", () => guard(c, () => c.active !== i && setActive(c, i, false)));
       return option;
-    }));
+    });
+    if (people < 0) list.replaceChildren(...c.options);
+    else {
+      const group = (label, options) => {
+        const node = make("li", "ps-group", { role: "group", "aria-label": label });
+        const heading = make("div", "ps-heading", { "aria-hidden": "true" });
+        heading.textContent = label;
+        node.append(heading, ...options);
+        return node;
+      };
+      list.replaceChildren(...(people ? [group("Peers and agents", c.options.slice(0, people))] : []),
+        group("People", c.options.slice(people)));
+    }
     list.hidden = false;
     c.input.setAttribute("aria-expanded", "true");
     const again = items.findIndex((item) => item.value === keep);
     setActive(c, again >= 0 ? again : 0);
     if (items.length !== was) {
       const n = items.length;
-      c.status.textContent = `${n} suggestion${n === 1 ? "" : "s"} for ${ABOUT[typing.what]?.(typing) ?? "what you type"}: Up and Down to choose, Enter or Tab to insert, Esc to close.`;
+      const about = people === 0 ? "people" : people > 0 ? "peers, agents and people" : ABOUT[typing.what]?.(typing) ?? "what you type";
+      c.status.textContent = `${n} suggestion${n === 1 ? "" : "s"} for ${about}: Up and Down to choose, Enter or Tab to insert, Esc to close.`;
     }
     place(c);
   }
@@ -544,10 +573,15 @@ const planSuggest = (() => {
   /// only once some of it is typed, or when it was `asked` for (Ctrl+Space) and until the
   /// list closes.
   function update(c, opening, asked = false) {
-    if (!c.on || (!opening && !c.open)) return;
+    if (!c.on || (!opening && !c.open && !c.directory)) return;
     const { input } = c;
+    if (c.directory && !opening && c.directory.current()) return;
+    c.directory?.cancel?.();
+    c.directory = null;
     const pos = input.selectionStart;
-    const typing = pos === input.selectionEnd ? planText[c.prose ? "mentionAt" : "typingAt"](input.value, pos) : null;
+    const read = c.people?.attendeeAt ?? (c.prose ? planText.mentionAt : planText.typingAt);
+    const directoryOn = Boolean(c.prose && c.people?.allowed());
+    const typing = pos === input.selectionEnd ? read(input.value, pos, directoryOn) : null;
     const quiet = typing && QUIET.has(typing.what) && !typing.typed && !asked && !c.asked;
     const items = typing && !quiet ? choices(typing, c.sources, input.value.slice(typing.from, typing.to), input.value) : [];
     if (items.length) {
@@ -556,6 +590,24 @@ const planSuggest = (() => {
     } else {
       close(c);
     }
+    // A search can outlive the last matching peer, even when there is no list yet.
+    if (!opening || !directoryOn || !typing) return;
+    const query = typing.what === "attendee" ? typing.typed : typing.typed.startsWith("@") ? typing.typed.slice(1) : "";
+    if (!query) return;
+    const text = input.value;
+    const directory = {
+      current: () => c.directory === directory && document.activeElement === input && input.value === text
+        && input.selectionStart === pos && input.selectionEnd === pos && c.people.allowed(),
+    };
+    c.directory = directory;
+    directory.cancel = c.people.search(query, directory.current, (people, failed) => guard(c, () => {
+      if (!directory.current()) return;
+      if (typing.what === "attendee") people = people.filter(({ address }) => !/[,;]/.test(address));
+      const found = messageChoices([], [], { people }).slice(0, MAX);
+      if (found.length) show(c, typing, [...items, ...found]);
+      else c.directory = null;
+      if (failed) c.status.textContent = "People search is unavailable. Try typing again.";
+    }));
   }
 
   /// Types choice `i` in place of the part being typed, with the browser's own editing
@@ -566,7 +618,11 @@ const planSuggest = (() => {
     const choice = c.items[i];
     const { typing, input } = c;
     if (!choice || !typing) return;
-    const text = choice.insert ?? choice.value;
+    if (choice.type === "person") {
+      if (!c.directory?.current()) return close(c);
+      c.people.pick?.(choice);
+    }
+    const text = typing.what === "attendee" ? choice.address : choice.insert ?? choice.value;
     const then = choice.then ?? AFTER[typing.what]?.(typing) ?? "";
     const tail = typing.tail ?? "";
     const next = input.value.slice(typing.to, typing.to + then.length);
@@ -605,7 +661,13 @@ const planSuggest = (() => {
       if (!c.open) c.status.textContent = "No suggestions here.";
       return true;
     }
-    if (!c.open) return false;
+    if (!c.open) {
+      if (c.directory && e.key === "Escape") {
+        close(c);
+        return true;
+      }
+      return false;
+    }
     const n = c.items.length;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (e.altKey) return false;
@@ -664,9 +726,10 @@ const planSuggest = (() => {
   /// (keyChoices, lineChoices, kindChoices, unless `sources` gives its own), and Ctrl+Space
   /// opens the list at the caret. With `prose`, the box holds free text (a
   /// chat message): what is typed is read by mentionAt, so @ and # suggest wherever a word
-  /// starts, from sources.mention. Never throws: a box whose suggestions fail stays a plain
+  /// starts, from sources.mention. With people.attendeeAt, suggest only people for the
+  /// current name and insert only the address. Never throws: a box whose suggestions fail stays a plain
   /// text box.
-  function on(input, yes, sources, { prose } = {}) {
+  function on(input, yes, sources, { prose, people } = {}) {
     if (!input || typeof planText === "undefined") return;
     let c = boxes.get(input);
     if (!c && yes) {
@@ -680,6 +743,7 @@ const planSuggest = (() => {
     if (!c || c.failed) return;
     if (sources) c.sources = { ...BUILT_IN, ...sources };
     if (prose !== undefined) c.prose = Boolean(prose);
+    if (people) c.people = people;
     if (!yes) {
       if (c.on) guard(c, () => off(c));
       return;
@@ -696,6 +760,11 @@ const planSuggest = (() => {
     });
   }
 
+  function refreshPeople(input) {
+    const c = boxes.get(input);
+    if (c?.directory) guard(c, () => update(c, false));
+  }
+
   /// Lists Ctrl+Space in the box's aria-keyshortcuts (`yes`) or takes it out, keeping the
   /// box's other shortcuts (its Markdown ones).
   function shortcut(input, yes) {
@@ -706,7 +775,7 @@ const planSuggest = (() => {
   }
 
   return {
-    on, choices, targetChoices, issueChoices, messageChoices, valueChoices, stepChoices,
+    on, refreshPeople, choices, targetChoices, issueChoices, messageChoices, valueChoices, stepChoices,
     keyChoices, lineChoices, kindChoices, TARGETS, MAX,
   };
 })();

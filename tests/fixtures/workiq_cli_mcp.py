@@ -292,6 +292,12 @@ def chat_actions_result(name, arguments):
     if name == "fetch":
         results = []
         for path in arguments.get("entityUrls", []):
+            if path.startswith("/users?") and "startswith(displayName,'Ana')" in path:
+                results.append(entity(200, {"value": [
+                    {"displayName": "Ana Ruiz", "jobTitle": "Design lead",
+                     "mail": "ana@contoso.com", "userType": "Member"}
+                ]}))
+                continue
             with open(os.path.join(STATE_DIR, "reads.jsonl"), "a", encoding="utf-8") as out:
                 out.write(json.dumps(path) + "\n")
             if path.split("?")[0] == "/me/messages/AAMkAnaMail":

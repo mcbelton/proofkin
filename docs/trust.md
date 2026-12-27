@@ -620,6 +620,14 @@ owner turns the flow on for that repository
   the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
   Label grants apply on top of knowledge sharing scopes
   ([the scopes](knowledge-sharing.md#1-the-scopes)).
+- **People suggested in chat and meeting drafts.** Only a direct local tab on the owner's
+  managed machine can search, with Work IQ signed in and Microsoft 365 changes enabled.
+  Proofkin keeps no directory searches or results outside the text you choose for a question
+  or meeting draft. Choosing or mentioning a peer stops directory suggestions in the question.
+  Picked addresses block sending to peers and disable shared-notes lookup. You can remove
+  the addresses and keep the names, or ask your own agent instead
+  ([people in the directory](work-iq.md#people-in-the-directory-from-chat),
+  [Chat](web-ui.md)).
 - **[Quoting a chat answer](#a-quote-in-a-question)** keeps its Microsoft 365 labels.
   Confirmation doesn't override the label policy ([#3684](https://github.com/mcbelton/proofkin/issues/3684)).
 - **Work repositories and company-managed machines.** Work repositories and Microsoft 365

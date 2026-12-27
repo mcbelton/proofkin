@@ -613,6 +613,12 @@ pub struct Pending<'a> {
 }
 
 impl Pending<'_> {
+    /// Count a private directory read without recording any part of the service reply,
+    /// including its request IDs or error details.
+    pub(super) fn finish_private(mut self, ok: bool) {
+        self.entry.outcome = if ok { "ok" } else { "error" }.to_owned();
+    }
+
     /// Records how the call ended.
     pub fn finish(mut self, result: &Result<ToolResult>) {
         match result {

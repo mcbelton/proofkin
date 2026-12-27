@@ -326,6 +326,9 @@ pub(super) struct AskBody {
     target: String,
     provider: Option<Provider>,
     prompt: String,
+    /// A draft-only restriction, not a second copy of the directory entries.
+    #[serde(default)]
+    picked_people: bool,
     /// The kept conversation it goes on in (see [`super::chats`]), by its id; or, for a
     /// Microsoft 365 responder, by the task of an answer in it, as the page named it before
     /// conversations were kept. Leave out to start a new conversation.
@@ -598,6 +601,11 @@ pub(super) async fn ask(
         }
         return ask_workiq(&app, body, asked).await.map(no_store);
     }
+    if body.picked_people && body.target != "local" {
+        return Err(bad_request(
+            "Remove the picked addresses or ask this agent instead.",
+        ));
+    }
     let going_on = match &body.conversation {
         None => None,
         Some(Going::Turn(_)) => {
@@ -629,7 +637,8 @@ pub(super) async fn ask(
         &settings,
     )?;
     // Shared-notes queries send words from the prompt to peers other than the responder.
-    let lookup = body.lookup_context.unwrap_or(true) && asked.quote_labels.is_empty();
+    let lookup =
+        !body.picked_people && body.lookup_context.unwrap_or(true) && asked.quote_labels.is_empty();
     // Keep the grant check on dispatch, reconnect and recall, even for a plain follow-up.
     if let Some(conversation) = going_on.as_ref().filter(|_| carries) {
         let labels = conversation.context_quote_labels(&asker.responder());

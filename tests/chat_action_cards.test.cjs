@@ -20,7 +20,7 @@ const busyHeld = (b) => Boolean(b) && b.getAttribute("aria-disabled") === "true"
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
 const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -193,7 +193,7 @@ const served = (request) => ({
 const toasts = [];
 const copied = [];
 const sandbox = {
-  document, Node, HTMLElement: Element, console,
+  document, Node, HTMLElement: Element, Event: newEvent, console,
   signIn: Promise.resolve(), authLost: false, token: "token", composerBusy: false, tracker: null,
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
@@ -215,7 +215,7 @@ loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), s
   statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
   statement("const chatActions ="), statement("const CHAT_ACTIONS_MOST ="), statement("const CHAT_ACTION_VERBS ="),
   statement("const CHAT_ACTION_FIXER ="), statement("const CHAT_ACTION_SHOW_AS ="), statement("const CHAT_ACTION_PEOPLE ="));
-for (const file of ["chat-audience.js", "m365.js", "models.js"]) vm.runInContext(read(file), sandbox, { filename: file });
+for (const file of ["chat-audience.js", "m365.js", "models.js", "plan-text.js", "plan-suggest.js"]) vm.runInContext(read(file), sandbox, { filename: file });
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
@@ -724,6 +724,94 @@ async function contextCases() {
   assert.equal(requests.length, before);
 }
 
+async function attendeeCases() {
+ server.put("b4", { state: "draft", ended: undefined, available: true, editable: ["subject", "text", "attendees"] });
+ await sandbox.chatReloadThread();
+ sandbox.renderAskConversation();
+ const timers = new Set();
+ sandbox.setTimeout = (fn) => { timers.add(fn); return fn; };
+ sandbox.clearTimeout = (fn) => timers.delete(fn);
+ const runTimers = () => Promise.all([...timers].map((fn) => { timers.delete(fn); return fn(); }));
+ const search = "/api/workiq/people";
+ routes[`POST ${search}`] = () => ({ body: { available: true, people: [
+   { name: "Raj Patel", title: "Designer", address: "rajp@contoso.example" },
+   { name: "Raj Roy", title: "Engineer", address: "raj@contoso.example" },
+ ] } });
+ const attendees = () => {
+   const input = button("b4", "attendees");
+   input.setSelectionRange = (a, b) => { input.selectionStart = a; input.selectionEnd = b; };
+   input.setRangeText = (text, a, b) => { input.value = input.value.slice(0, a) + text + input.value.slice(b); };
+   return input;
+ };
+ const type = async (input, value, pos = value.length) => {
+   input.value = value;
+   input.setSelectionRange(pos, pos);
+   await fire(input, "input");
+ };
+ const options = () => card("b4").querySelectorAll('[role="option"]');
+ const before = requests.length;
+ Object.assign(sandbox.workiq, { signed_in: true, own: true, changes: true, people_search: false });
+ await fire(button("b4", "edit"), "click");
+ const off = attendees();
+ await type(off, `${off.value}, Raj`);
+ await runTimers();
+ assert.equal(options().length, 0);
+ assert.equal(requests.length, before, "no directory request when people search is off");
+ await fire(off, "keydown", { key: "Escape" });
+
+ sandbox.workiq.people_search = true;
+ await fire(button("b4", "edit"), "click");
+ const input = attendees();
+ assert.equal(input.getAttribute("role"), "combobox");
+ assert.match(button("b4", "attendees-hint").textContent, /Work IQ/);
+ const first = input.value;
+ await type(input, `${first}, R`);
+ await type(input, `${first}, Raj`);
+ assert.equal(requests.length, before, "typing waits for the debounce");
+ await runTimers();
+ assert.deepEqual(requests.slice(before), [{ method: "POST", path: search, body: { q: "Raj" } }],
+   "only the current name, not other attendees");
+ assert.deepEqual(options().map((o) => o.textContent), [
+   "Raj Patel Designer · rajp@contoso.example", "Raj Roy Engineer · raj@contoso.example",
+ ]);
+ assert.equal(document.getElementById(input.getAttribute("aria-controls")).getAttribute("role"), "listbox");
+ assert.match(button("b4", "attendees-suggestions-status").textContent, /2 suggestions for people: Up and Down/);
+ await fire(input, "keydown", { key: "Escape" });
+ assert.equal(options().length, 0);
+ assert.ok(input.isConnected, "Escape closes the list, not the form");
+
+ const last = "lee@contoso.example";
+ await type(input, `${first}, ${last}`);
+ await runTimers();
+ assert.equal(requests.length, before + 1, "no lookup for an address typed by hand");
+ const prefix = `${first}, Raj`;
+ await type(input, `${prefix}, ${last}`, prefix.length);
+ await runTimers();
+ await fire(input, "keydown", { key: "ArrowDown" });
+ assert.equal(input.getAttribute("aria-activedescendant"), options()[1].id);
+ assert.ok((await fire(input, "keydown", { key: "Enter" })).defaultPrevented);
+ assert.equal(input.value, `${first}, raj@contoso.example, ${last}`);
+ assert.equal(input.getAttribute("aria-expanded"), "false");
+ assert.equal(document.activeElement, input);
+ assert.deepEqual(posted(route("b4")), [], "picking an address doesn't submit the form");
+ routes[`POST ${route("b4")}`] = () => ({ status: 400, body: { error: "Check the attendees" } });
+ await fire(button("b4", "form"), "submit");
+ assert.deepEqual(posted(route("b4")), [{ attendees: [first, "raj@contoso.example", last] }]);
+ assert.equal(button("b4", "form-error").textContent, "Check the attendees");
+ const again = attendees();
+ assert.equal(again.value, input.value);
+
+ await type(again, `${again.value} Raj`);
+ await runTimers();
+ assert.equal(options().length, 2);
+ sandbox.workiq.people_search = false;
+ routes["GET /api/workiq/agents"] = () => ({ body: { agents: [] } });
+ sandbox.syncChatWorkiq();
+ assert.equal(options().length, 0, "switching search off clears an open list");
+ assert.equal(again.getAttribute("role"), null);
+ assert.equal(button("b4", "attendees-hint").textContent, "Email addresses, separated by commas.");
+}
+
 (async () => {
   layoutCases();
   await openCases();
@@ -737,6 +825,7 @@ async function contextCases() {
   await dismissCases();
   await reloadCases();
   await contextCases();
+  await attendeeCases();
   console.log("ok: an answer's next steps in Microsoft 365 show as cards, at most 6, none when there is none: each with its kind, target, summary and exactly its change, a flagged recipient to remove, a draft to edit; its button signs off exactly the change shown, once, an edited draft needs a new sign-off, and the card says how it ended or what is missing, with its draft to copy and its item to open; a reply's card says what its draft used, and Context… redrafts it with what the owner ticks");
 })().catch((err) => {
   console.error(err);

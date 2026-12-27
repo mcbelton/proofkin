@@ -644,6 +644,29 @@ function chatActionControl(kind, name, attrs) {
   return el("input", { ...attrs, type: "text", maxlength: name === "subject" ? "255" : null, spellcheck: name === "subject" ? null : "false" });
 }
 
+/** Only the name at the caret goes to Work IQ. As in chatActionChanges, even a space
+ * can separate an address from the next attendee. Never replace a hand-typed address. */
+function chatActionAttendeeAt(text, pos) {
+  const part = text.slice(0, pos).split(/[,;]/).pop().trimStart();
+  const name = part.replace(/^(?:[^\s@]+@[^\s@]+\s+)+/, "");
+  const typed = name.replace(/^@/, "").trim();
+  const rest = /^[^\s,;]*/.exec(text.slice(pos))[0];
+  if (!typed || typed.includes("@") || rest.includes("@")) return null;
+  return { what: "attendee", typed, from: pos - name.length, to: pos + rest.length };
+}
+
+/** Work IQ may finish loading or turn off while the draft is open. */
+function chatActionSuggestAttendees(input) {
+  if (typeof planSuggest === "undefined" || typeof planText === "undefined") return;
+  const on = workiqPeopleAvailable();
+  const hint = chatActionHint("event_create", "attendees");
+  input.parentElement.querySelector("p").textContent = on ? `${hint} Type a name for suggestions from Work IQ.` : hint;
+  planSuggestions()?.on(input, on, null, { prose: true, people: {
+    allowed: () => input.isConnected && workiqPeopleAvailable(),
+    search: searchWorkiqPeople, attendeeAt: chatActionAttendeeAt,
+  } });
+}
+
 /** A draft as it is edited in its card: its recipients, subject and words (a step through the
  * owner's other tools: its words, plan or arguments), as the owner types them, then Cancel and
  * Save draft. Escape cancels; a refusal shows under the fields in the agent's words, keeping what
@@ -663,10 +686,15 @@ function chatActionForm(action, editing) {
     control.addEventListener("input", () => {
       editing.values[name] = control.value;
     });
-    return el("div", { class: "chat-action-field" },
+    const box = el("div", { class: "chat-action-field" },
       el("label", { for: fieldId }, chatActionLabel(action.kind, name)),
       control,
       hint ? el("p", { class: "muted small", id: `${fieldId}-hint`, text: hint }) : null);
+    if (name === "attendees" && !editing.saving) {
+      control.classList.add("chat-action-attendees");
+      chatActionSuggestAttendees(control);
+    }
+    return box;
   };
   const form = el("form", { class: "chat-action-form", id: chatActionId(id, "form"), "aria-labelledby": chatActionId(id, "h"), novalidate: true },
     names.map(field),

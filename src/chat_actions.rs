@@ -695,7 +695,7 @@ fn event_parts(body: &Map<String, Value>) -> Result<(), String> {
 }
 
 /// Whether `text` is an email address.
-fn is_address(text: &str) -> bool {
+pub(crate) fn is_address(text: &str) -> bool {
     let Some((local, domain)) = text.split_once('@') else {
         return false;
     };
