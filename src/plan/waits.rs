@@ -77,6 +77,17 @@ impl Wait {
     fn is_issue(&self, number: u64) -> bool {
         matches!(self, Self::Issue(issue) if issue.number() == number)
     }
+
+    /// A pull request number identifies work only in the wait's tracker repository.
+    pub(crate) fn matches_pull(
+        &self,
+        host: &str,
+        tracker: Option<&str>,
+        pull: &crate::pulls::retry::PullRef,
+    ) -> bool {
+        matches!(self, Self::Issue(issue) if issue.number() == pull.number
+            && issue.repo().or(tracker).is_some_and(|repo| pull.in_repo(host, repo)))
+    }
 }
 
 impl std::fmt::Display for Wait {
@@ -242,6 +253,9 @@ pub struct WaitOn {
     /// None: a run kept by a release before #4172 doesn't say (see [`WaitOn::is_overlap`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlap: Option<bool>,
+    /// Only on the task card, never a condition for releasing the wait.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Box<WaitWork>>,
 }
 
 impl WaitOn {
@@ -255,12 +269,64 @@ impl WaitOn {
             files: Vec::new(),
             guesses: Vec::new(),
             overlap: Some(false),
+            work: None,
         }
     }
 
     /// Whether the plan conventions added it (see [`Self::overlap`]), as far as known.
     pub fn is_overlap(&self) -> bool {
         self.overlap == Some(true)
+    }
+}
+
+/// The step doing the work a plan waits for (#4176). `stuck` is about
+/// the step, not the wait: even a failed step's pull request can still be merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitWork {
+    pub plan: u64,
+    pub task: u64,
+    pub step: String,
+    /// A wait for a whole plan doesn't already name its step's pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumes_plan: Option<u64>,
+    pub peer: String,
+    pub status: String,
+    pub stuck: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<&'static str>,
+}
+
+/// What stops a pull request going on by itself. A normal wait for the boss to
+/// merge, GitHub checks or a later automatic try doesn't need the owner, nor does a
+/// plan sign-off that holds the merge until it is their turn (`signoff_due`). `no_resume`
+/// says how the step ended when nothing resumes it.
+pub(crate) fn pull_stuck(
+    progress: Option<&crate::protocol::Progress>,
+    held: bool,
+    signoff_due: bool,
+    no_resume: Option<&'static str>,
+) -> Option<&'static str> {
+    use crate::protocol::Waiting;
+
+    if no_resume.is_some() {
+        return no_resume;
+    }
+    let p = progress?;
+    if p.merge_left || p.merge_owner || p.owner_merge.as_ref().is_some_and(|m| !m.approved) {
+        Some("The owner needs to merge it")
+    } else if held && p.waiting == Some(Waiting::Merge) {
+        Some("The merge is held")
+    } else if p.merge_signoff {
+        signoff_due.then_some("Waiting for a sign-off")
+    } else if p.waiting == Some(Waiting::Signoff) {
+        Some("Waiting for a sign-off")
+    } else if p.needs.is_some() || p.retry || p.waiting == Some(Waiting::Person) {
+        Some("The step needs a person")
+    } else {
+        None
     }
 }
 

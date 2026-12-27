@@ -35,7 +35,7 @@ const sandbox = Object.assign(loadApp({}, statement("const relative")), {
     return { ok: status < 400, status, statusText: "", json: async () => answered };
   },
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
-  state: { tasks: [], runs: [], peers: [] },
+  state: { tasks: [], runs: [], peers: [], mergeFreeze: null },
   openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(), waitRequests: new Map(),
   stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
@@ -144,7 +144,7 @@ function helperCases() {
     [[s("waiting", { progress: { phase: "peer_paused", waiting: "holder" } })], "waiting"],
     [[s("waiting", { approval_wait: { kind: "answer", owner: true } })], "needs"],
     [[s("waiting", { paused: { waits: [{ blocked: true }] } })], "needs"],
-    [[s("waiting", { paused: { waits: [{ files: ["src/a.rs"] }] } })], "needs"],
+    [[s("waiting", { paused: { waits: [{ files: ["src/a.rs"] }] } })], "waiting"],
     [[s("running")], "running"],
     [[s("done"), s("running"), s("waiting")], "running"],
     [[s("running", { progress: { phase: "queued" } })], "waiting"],
@@ -312,6 +312,61 @@ async function groupCases() {
   sandbox.renderTasks();
   assert.ok($("#task-filter-host").hidden);
   assert.deepEqual(list().children.map((c) => classes(c)[0]), ["empty"]);
+}
+
+async function overlapCases() {
+  open();
+  const work = { plan: 4269, task: 4271, step: "ship", resumes_plan: 4102, peer: "belton-devbox2",
+    status: "running check clippy (2 of 3)", running: true, stuck: false };
+  const wait = { wait: "#4170", text: "Waiting for #4170 to merge: both change app.rs", files: ["app.rs"] };
+  const draw = (work) => {
+    sandbox.state.tasks = [
+      step(4104, 4102, "ship", "failed", { run: "original" }),
+      step(4118, 4117, "edit", "waiting", { paused: { waits: [{ ...wait, work }] } }),
+      step(4271, 4269, "ship", "running", {
+        resumes: "original", target: work.peer, pull_request: true,
+        card: { continuing_pull: { number: 4170, url: "https://github.com/acme/app/pull/4170" } },
+        progress: { text: work.status, ...(work.stuck ? { waiting: "person" } : {}) },
+      }),
+    ];
+    sandbox.renderTasks();
+  };
+  const line = (group) => {
+    const p = $(`#task-group-${group} #plan-4117 .plan-waits`);
+    assert.ok(p, `the plan is in ${group}`);
+    assert.deepEqual(p.querySelectorAll("button").map((b) => b.textContent), ["Not a real overlap", "Start without waiting"]);
+    return p;
+  };
+  draw(work);
+  const family = G.taskGroupItems(sandbox.state.tasks).find((item) => item.id === 4102);
+  assert.ok(family.has.includes("pull"));
+  assert.ok(family.repos.includes("acme/app"));
+  assert.ok(sandbox.paneFindTaskRecord(family.newest[0]).pr.includes(4170));
+  await fire(toggle("running"), "click");
+  const moving = line("waiting");
+  assert.ok(moving.textContent.includes(wait.text));
+  assert.ok(moving.textContent.includes(`Plan 4269's ship step (it resumed plan 4102) runs on belton-devbox2: ${work.status}`));
+  const link = moving.querySelector("a");
+  assert.equal(link.getAttribute("href"), "#task-4271");
+  assert.equal(link.textContent, "Plan 4269's ship step");
+  await fire(link, "click");
+  assert.ok(!$("#task-group-running").hidden);
+  assert.equal(document.activeElement, $("#task-4271"));
+
+  for (const [why, status] of [
+    ["The step needs a person", "2 unresolved conversations"],
+    ["The step failed with no resume", "check failed"],
+    ["The owner needs to merge it", "ready"],
+    ["Waiting for a sign-off", "ready"],
+  ]) {
+    draw({ ...work, running: false, stuck: true, why, status });
+    const stuck = line("needs");
+    assert.ok(stuck.textContent.includes(`on belton-devbox2: ${status} · ${why}`));
+    assert.equal(stuck.querySelector("a").getAttribute("href"), "#task-4271");
+    assert.equal($("#task-group-waiting #plan-4117"), null);
+  }
+  draw(work);
+  assert.ok(line("waiting").textContent.includes(work.status));
 }
 
 async function filterCases() {
@@ -578,6 +633,7 @@ async function revealCases() {
 (async () => {
   helperCases();
   await groupCases();
+  await overlapCases();
   await filterCases();
   await findCases();
   await revealCases();
