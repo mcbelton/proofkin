@@ -227,8 +227,21 @@ const sections = {
     ];
     assert.deepEqual(JSON.parse(run("JSON.stringify(needsYouItems(planWaits, [], null))")).map((i) => [i.key, i.where, i.why, i.go.kind, i.go.id]), [
       ["plan:12", "Waiting to start", "Its start waits for you: Waiting for plan 3", "plan", 12],
-      ["plan:13", "Waiting to start", "Its start waits on an overlap with other work: Waiting for plan 4, which changes app.rs", "plan", 13],
     ]);
+    const work = { plan: 4269, task: 4271, step: "ship", resumes_plan: 4102, peer: "belton-devbox2",
+      status: "running check clippy (2 of 3)", stuck: false };
+    const overlap = { wait: "#4170", text: "Waiting for #4170 to merge: both change app.rs", files: ["app.rs"] };
+    const waiting = (work) => ["a", "b"].map((step, i) => ({
+      id: 4118 + i, plan: 4117, step, status: "waiting", ...waits({ ...overlap, work }),
+    }));
+    assert.equal(sandbox.needsYouItems(waiting(work), [], null).length, 0);
+    for (const why of ["The step needs a person", "The step failed with no resume", "The owner needs to merge it", "Waiting for a sign-off"]) {
+      const stuck = waiting({ ...work, stuck: true, why, status: why });
+      const items = sandbox.needsYouItems(stuck, [], null);
+      assert.equal(items.length, 1, "one entry for the waiting plan, not one per step");
+      assert.equal(items[0].why, `${overlap.text}. ${why}`);
+      assert.deepEqual({ ...items[0].go }, { kind: "plan", id: 4117 });
+    }
   },
 
   // The Rust flow test passes its actual persisted cards after restarting at a failed check.

@@ -45,16 +45,15 @@ function needsYouTaskWhy(t) {
   return null;
 }
 
-/** Why the plan of step `t` waits on the owner to start, if its `wait:` lines hold it for them
- * (#1094): one they must decide, or an overlap with other work they may say isn't real (as
- * Tasks puts it in Needs you, ui/task-groups.js). Else null. */
+/** A blocked wait needs a decision (#1094). An overlap alone doesn't: the work it
+ * follows must be stuck (#4176), as in ui/task-groups.js. */
 function needsYouPlanWhy(t) {
   if (t.plan == null || (t.status !== "running" && t.status !== "waiting")) return null;
   const waits = t.paused?.waits ?? [];
   const blocked = waits.find((w) => w.blocked);
   if (blocked) return `Its start waits for you: ${blocked.text}`;
-  const overlap = waits.find((w) => w.files?.length);
-  return overlap ? `Its start waits on an overlap with other work: ${overlap.text}` : null;
+  const stuck = waits.find((w) => w.work?.stuck);
+  return stuck ? `${stuck.text}. ${stuck.work.why}` : null;
 }
 
 /** Approval request `a` (state.approvals) as the strip says why it waits on the owner. */

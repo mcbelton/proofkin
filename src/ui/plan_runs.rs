@@ -362,7 +362,7 @@ pub(super) fn start_resumed(
         let peer = plan_view::named_peer(step, &peers);
         view.card.choose(step, &resumed.plan, prepared, peer);
         view.plan_run = plan_run.clone();
-        view.resumes = Some(earlier.clone());
+        progress.show_continuation(&mut view, earlier_plan);
         view.images = images.remove(&step.id).unwrap_or_default();
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -801,6 +801,17 @@ async fn watch_waits(
             })
             .collect();
         let paused = pauses.now();
+        let following = |on: &crate::plan::WaitOn| {
+            !on.blocked && (!on.files.is_empty() || matches!(on.wait, crate::plan::Wait::Issue(_)))
+        };
+        let tracker = going.iter().any(following).then(|| {
+            let profile = shared.profile_now();
+            let host = profile.github_host().unwrap_or_else(|| "github.com".into());
+            // Before the lists: a run that settles in between has its resume in them.
+            let settling = shared.settling.now();
+            let lists = shared.run_lists.now(&profile);
+            (profile, host, settling, lists)
+        });
         let lines = {
             let tasks = shared.tasks.lock().unwrap();
             let is_open = |wait: &crate::plan::Wait| open.get(&wait.to_string()).copied();
@@ -808,15 +819,43 @@ async fn watch_waits(
                 let (_, r) = working.iter().find(|(on, _)| on == wait)?;
                 Some(plan_view::plan_seen(r, &tasks))
             };
-            plan_view::wait_lines(&asked, &paused, is_open, by)
+            let mut lines = plan_view::wait_lines(&asked, &paused, is_open, by);
+            if let Some((profile, host, settling, lists)) = tracker {
+                let frozen = profile.config.plan_merge_freeze.is_some();
+                let ended: Vec<u64> = settling.iter().map(|r| r.plan).collect();
+                let coming = |id: &str| {
+                    settling.iter().any(|r| r.run == id)
+                        || (!profile.config.auto_resume_off
+                            && lists.auto_resumes.iter().any(|a| a.run == id))
+                        || matches!(crate::resume::queued::queued(&profile, id), Ok(Some(_)))
+                };
+                let resumes = |id: &str| lists.goes_on(id, coming);
+                for line in &mut lines {
+                    if !going.iter().any(|on| on.wait == line.wait && following(on)) {
+                        continue;
+                    }
+                    plan_view::follow_work(
+                        line,
+                        plan_id,
+                        &host,
+                        repo.as_deref(),
+                        &tasks,
+                        &running,
+                        frozen,
+                        &ended,
+                        resumes,
+                    );
+                }
+            }
+            lines
         };
         plan_view::show_waits(&shared, plan_id, &lines);
         // A plan waited for, or one working on what it waits for, shows its progress as it
         // goes.
-        let follows_plans = going
-            .iter()
-            .any(|w| !w.blocked && matches!(w.wait, crate::plan::Wait::Plan(_)))
-            || !working.is_empty();
+        let follows_plans = going.iter().any(|w| {
+            !w.blocked && (!w.files.is_empty() || matches!(w.wait, crate::plan::Wait::Plan(_)))
+        }) || !working.is_empty()
+            || lines.iter().any(|line| line.work.is_some());
         // Its own change above wakes it once more; that look changes nothing.
         let tasks_changed = async {
             if follows_plans {
@@ -1683,6 +1722,12 @@ async fn run_plan_here(
     if let Some(t) = &tracking {
         t.set_keep(|_| {});
     }
+    // Settling until its resume, if one follows, is known: its steps don't say so meanwhile.
+    let settling = shared.settling.mark(crate::plan::waits::Running {
+        plan: plan_id,
+        run: run_id.clone(),
+        ..Default::default()
+    });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
     // Only once it isn't running: no check at another plan's start sees it as started then.
@@ -1824,6 +1869,8 @@ async fn run_plan_here(
         retries.saved(&run);
         develop::follow::resume_coming(&shared, &run.id, plan_id);
     }
+    // Before the change below, which wakes the plans that wait for its work.
+    drop(settling);
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
     let end = if run.cancelled() {
@@ -2009,6 +2056,29 @@ fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan,
     }
 }
 
+impl PlanProgress {
+    /// A takeover can run checks before its peer first reports the pull. Restore
+    /// the same link after a restart, preferring a newer pull the step reported.
+    pub(super) fn show_continuation(&self, task: &mut TaskView, earlier_plan: Option<u64>) {
+        if let Some(r) = &self.resumes {
+            task.resumes = Some(r.run.clone());
+            if r.automatic.is_some() {
+                task.plan_run.resumes_plan = earlier_plan.or(task.plan_run.resumes_plan);
+            }
+        }
+        if task.pull_request
+            && task.pull.is_none()
+            && let Some(step) = &task.step
+        {
+            task.card.continuing_pull = self
+                .running
+                .get(step)
+                .and_then(|(_, p)| p.pull.clone())
+                .or_else(|| Some(self.resumes.as_ref()?.pulls.get(step)?.request.pull.clone()));
+        }
+    }
+}
+
 /// Goes on with one plan run (see [`resume_plans`]); the tasks it took up, and the run if a
 /// schedule started it.
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, String> {
@@ -2037,11 +2107,21 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, Str
     // what it is about, which an older one didn't keep (#1499).
     let started = u128::from(progress.started) * 1000;
     let title = crate::plan::waits::plan_title(&plan);
+    let earlier = progress.resumes.as_ref();
+    let resumes_plan = earlier.filter(|r| r.automatic.is_some()).and_then(|r| {
+        shared
+            .runs_index
+            .snapshot()
+            .iter()
+            .find(|run| run.id == r.run)?
+            .plan
+    });
     let kept = |t: &mut TaskView| {
         t.plan_run.started_ms.get_or_insert(started);
         if t.plan_run.title.is_empty() {
             t.plan_run.title.clone_from(&title);
         }
+        progress.show_continuation(t, resumes_plan);
     };
     let mut open = 0;
     for (step, id) in &progress.steps {

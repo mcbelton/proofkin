@@ -3,8 +3,7 @@ use axum::http::HeaderMap;
 use versioned::{Change, Collection, Since};
 
 impl TaskView {
-    fn summary(&self) -> Value {
-        let mut row = json!(self.fields());
+    pub(super) fn peer_and_folder(&self) -> (&str, Option<&str>) {
         let (target, folder) = if self.workiq {
             (self.target.as_str(), None)
         } else {
@@ -13,7 +12,13 @@ impl TaskView {
                 |(peer, folder)| (peer, Some(folder)),
             )
         };
-        row["peer"] = json!(self.card.peer.as_deref().unwrap_or(target));
+        (self.card.peer.as_deref().unwrap_or(target), folder)
+    }
+
+    fn summary(&self) -> Value {
+        let mut row = json!(self.fields());
+        let (peer, folder) = self.peer_and_folder();
+        row["peer"] = json!(peer);
         row["folder"] = json!(folder);
         row["title"] = json!(crate::llm::title_of(&self.prompt));
         row["has_output"] = json!(self.output.is_some());
@@ -82,7 +87,7 @@ fn needs_you(tasks: &[TaskView]) -> usize {
                 .paused
                 .waits
                 .iter()
-                .any(|w| w.blocked || !w.files.is_empty())
+                .any(|w| w.blocked || task.wait_work(&w.wait).is_some_and(|work| work.stuck))
         {
             plans.insert(plan);
         }
@@ -878,6 +883,481 @@ mod tests {
         }
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    fn waiting_for_ship(tasks: &[TaskView], pending: bool, frozen: bool) -> TaskView {
+        use crate::plan::{Paused, Wait, WaitOn, waits::Running};
+
+        let wait = Wait::parse("#4170").unwrap();
+        let paused = Paused {
+            waits: vec![WaitOn {
+                files: vec!["src/x.rs".into()],
+                ..WaitOn::new(wait)
+            }],
+            ..Paused::default()
+        };
+        let mut t = super::super::tests::task(4118, "waiting", Some(4117));
+        t.paused = StepPauses::of(&paused, "edit");
+        t.plan_run.waits = plan_view::wait_lines(&[], &paused, |_| Some(true), |_| None);
+        let running = Running {
+            plan: 4269,
+            run: "again".into(),
+            resumes: Some("original".into()),
+            pulls: vec![4170],
+            ..Running::default()
+        };
+        plan_view::follow_work(
+            &mut t.plan_run.waits[0],
+            4117,
+            "github.com",
+            Some("acme/app"),
+            tasks,
+            &[running],
+            frozen,
+            &[],
+            |id| pending && id == "original",
+        );
+        t
+    }
+
+    #[tokio::test]
+    async fn an_overlap_wait_follows_the_automatic_resume_while_its_ship_step_runs_checks() {
+        use crate::evidence::{Evidence, EvidenceKind};
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _) = serve(root.path()).await;
+        let text = "make @w:app Change src/x.rs\nship after make pr @w:app Ship it";
+        let plan = Plan::parse(text).unwrap();
+        let stopped = StepState::failed(Some("w".into()), "machine stopped".into());
+        let run = super::super::tests::record(
+            "original",
+            text,
+            vec![("make", StepState::Waiting), ("ship", stopped.clone())],
+            4102,
+        );
+        let pull = crate::pulls::retry::PullRef {
+            number: 4170,
+            url: "https://github.com/Acme/App/pull/4170".into(),
+        };
+        let mut first = step_view(4104, 4102, &plan.steps[1], None);
+        first.pull = Some(pull.clone());
+        first.run = Some(run.id.clone());
+        apply_state(&server.shared, &mut first, &stopped);
+        let pending = waiting_for_ship(std::slice::from_ref(&first), true, false);
+        assert_eq!(needs_you(&[pending]), 0, "a resume is coming");
+
+        let checkpoint = PlanProgress {
+            resumes: Some(
+                serde_json::from_value(json!({
+                    "run": run.id,
+                    "automatic": { "try_number": 1, "message": "resuming" },
+                    "pulls": { "ship": { "request": {
+                        "pull": pull, "from": "w", "why": "machine stopped",
+                        "signed": Evidence::new(EvidenceKind::Task, "w", agent.id(), agent.id(), 1),
+                    } } },
+                }))
+                .unwrap(),
+            ),
+            ..PlanProgress::default()
+        };
+        let mut ship = step_view(4271, 4269, &plan.steps[1], None);
+        checkpoint.show_continuation(&mut ship, run.plan);
+        let status = "running check clippy (2 of 3)";
+        apply_state(
+            &server.shared,
+            &mut ship,
+            &StepState::Running {
+                peer: "belton-devbox2".into(),
+                progress: Some(Progress::new(Phase::Checking, status)),
+            },
+        );
+        assert_eq!(ship.summary()["card"]["continuing_pull"]["number"], 4170);
+        assert!(ship.pull.is_none(), "display only, not a reported pull");
+        let mut other = ship.clone();
+        other.plan = Some(5000);
+        other.pull = Some(crate::pulls::retry::PullRef {
+            number: 4170,
+            url: "https://github.com/other/app/pull/4170".into(),
+        });
+        let waiting = waiting_for_ship(&[ship, first, other], false, false);
+        let work = json!({
+            "plan": 4269, "task": 4271, "step": "ship", "resumes_plan": 4102,
+            "peer": "belton-devbox2", "status": status, "running": true, "stuck": false,
+        });
+        for row in [waiting.summary(), json!(waiting)] {
+            assert_eq!(row["paused"]["waits"][0]["work"], work);
+            assert_eq!(row["paused"]["waits"][0]["files"], json!(["src/x.rs"]));
+            assert_eq!(row["plan_run"]["waits"][0]["by"]["plan"], 4269);
+            assert_eq!(row["plan_run"]["waits"][0]["work"], work);
+        }
+        assert_eq!(needs_you(&[waiting]), 0);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    #[test]
+    fn an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume() {
+        use crate::protocol::{Phase, Progress, PullNeeds, Waiting};
+        use crate::resume::retries::{Retry, RetryKind, RetryMode};
+
+        let mut ship = super::super::tests::task(4271, "running", Some(4269));
+        ship.step = Some("ship".into());
+        ship.pull_request = true;
+        ship.pull = Some(crate::pulls::retry::PullRef {
+            number: 4170,
+            url: "https://github.com/acme/app/pull/4170".into(),
+        });
+        let check_with = |tasks: &[TaskView], frozen: bool, why: Option<&str>| {
+            let t = waiting_for_ship(tasks, false, frozen);
+            let row = t.summary();
+            let work = &row["paused"]["waits"][0]["work"];
+            assert_eq!(work["stuck"], why.is_some());
+            assert_eq!(work["why"].as_str(), why);
+            assert_eq!(row["plan_run"]["waits"][0]["state"], "waiting");
+            assert_eq!(needs_you(&[t.clone(), t]), usize::from(why.is_some()));
+        };
+        let check = |ship: &TaskView, why| check_with(std::slice::from_ref(ship), false, why);
+        let mut p = Progress::new(Phase::PullRequest, "waiting");
+        p.waiting = Some(Waiting::Person);
+        p.needs = Some(PullNeeds::person("resolve the review"));
+        ship.progress = Some(p.clone());
+        check(&ship, Some("The step needs a person"));
+        p.needs = None;
+        p.merge_left = true;
+        ship.progress = Some(p.clone());
+        check(&ship, Some("The owner needs to merge it"));
+        p.merge_left = false;
+        p.merge_owner = true;
+        p.waiting = Some(Waiting::Merge);
+        ship.progress = Some(p.clone());
+        check(&ship, Some("The owner needs to merge it"));
+        p.merge_owner = false;
+        p.waiting = Some(Waiting::Signoff);
+        ship.progress = Some(p.clone());
+        check(&ship, Some("Waiting for a sign-off"));
+        // A sign-off holds the merge, but needs its owner only once it is their turn, whether
+        // a peer (Merge) or the boss alone (Signoff) follows the pull request.
+        let mut sign = super::super::tests::task(4272, "waiting", Some(4269));
+        sign.step = Some("ok".into());
+        sign.approval = true;
+        p.merge_signoff = true;
+        for waiting in [Waiting::Merge, Waiting::Signoff] {
+            p.waiting = Some(waiting);
+            ship.progress = Some(p.clone());
+            for (status, asked, why) in [
+                ("waiting", None, None),
+                ("waiting", Some(false), None),
+                ("waiting", Some(true), Some("Waiting for a sign-off")),
+                ("failed", None, Some("Waiting for a sign-off")),
+                ("done", None, None),
+            ] {
+                sign.status = status;
+                sign.approval_wait = asked.map(|owner| ApprovalWait::Answer { owner });
+                check_with(&[ship.clone(), sign.clone()], false, why);
+            }
+        }
+        p.merge_signoff = false;
+        p.waiting = Some(Waiting::Merge);
+        ship.progress = Some(p.clone());
+        check(&ship, None);
+        // Hold all merges stops it only once it is ready.
+        check_with(std::slice::from_ref(&ship), true, Some("The merge is held"));
+        p.waiting = Some(Waiting::Github);
+        ship.progress = Some(p);
+        check_with(std::slice::from_ref(&ship), true, None);
+        let pause = PauseView {
+            by: "you".into(),
+            at_ms: 1,
+        };
+        ship.paused.step = Some(pause.clone());
+        check(&ship, Some("The step is paused"));
+        ship.paused.step = None;
+        ship.paused.plan = Some(pause);
+        check(&ship, Some("The plan is paused"));
+        ship.paused.plan = None;
+        // A resumed step its paused peer didn't take, unlike one whose branch's peer is away.
+        ship.status = "waiting";
+        let mut p = Progress::new(Phase::PeerPaused, "waiting for w to resume");
+        ship.progress = Some(p.clone());
+        check(&ship, Some("The step is waiting for its peer"));
+        p.waiting = Some(Waiting::Holder);
+        ship.progress = Some(p);
+        check(&ship, None);
+        ship.status = "failed";
+        ship.progress = None;
+        ship.run = Some("again".into());
+        check(&ship, Some("The step failed with no resume"));
+        // Skipped as `make` failed: while the run goes on, `make` says whether a resume follows.
+        ship.status = "skipped";
+        ship.run = None;
+        let mut make = super::super::tests::task(4270, "failed", Some(4269));
+        make.step = Some("make".into());
+        for (kind, why) in [
+            (None, None),
+            (Some(RetryKind::Automatic), None),
+            (Some(RetryKind::Queued), None),
+            (
+                Some(RetryKind::Offer),
+                Some("The step was skipped with no resume"),
+            ),
+        ] {
+            make.retry = kind.map(|kind| Retry {
+                kind,
+                run: "again".into(),
+                waits_for: Vec::new(),
+                mode: RetryMode::Again,
+                send_back: Vec::new(),
+                time_factor: 1,
+                timeout_secs: None,
+                next_timeout_secs: None,
+                automatic_n: None,
+                automatic_of: None,
+                now: false,
+            });
+            check_with(&[make.clone(), ship.clone()], false, why);
+        }
+    }
+
+    /// A waiting plan's `paused.waits[0].work` in `GET /api/state` as the pull request's step,
+    /// its run and that run's resumes change. It needs its owner once nothing follows the pull
+    /// request any more, never while a run that ended is saved or a resume is coming or going.
+    #[tokio::test]
+    async fn the_state_follows_a_pull_wait_until_nothing_resumes_its_step() {
+        use crate::plan::{Wait, WaitOn, waits::Running};
+        use crate::protocol::{Phase, Progress, PullNeeds, Waiting};
+
+        const FIRST: (u64, u64) = (90_002, 90_004);
+        const AGAIN: (u64, u64) = (90_012, 90_014);
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let body = PlanBody {
+            text: "retro: off\nok approve @me Go on?".to_owned(),
+            images: Default::default(),
+        };
+        let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the plan started");
+        let pauses = s.plans.lock().unwrap()[&plan["plan"].as_u64().unwrap()]
+            .pauses
+            .clone();
+        assert!(pauses.wait_for(WaitOn {
+            files: vec!["src/x.rs".into()],
+            ..WaitOn::new(Wait::parse("acme/app#4170").unwrap())
+        }));
+        let ok = plan["steps"]["ok"].to_string();
+        // Each stage has a status of its own, so one that must not need its owner fails if it
+        // says so even for a moment.
+        let shows = async |task: u64, status: &str, why: Option<&str>| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let now = snapshot(&s).unwrap();
+                    let row = &now.tasks.iter().find(|(id, _)| *id == ok).unwrap().1;
+                    let work = &row["paused"]["waits"][0]["work"];
+                    if work["task"] == task && work["status"] == status {
+                        if work["why"] == json!(why) {
+                            assert_eq!(work["stuck"], why.is_some(), "{status}: {work}");
+                            return;
+                        }
+                        assert!(why.is_some(), "{status}: {work}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never showed: {status}, {why:?}"));
+        };
+
+        let text = "make @w:app Change src/x.rs\nship after make pr @w:app Ship it";
+        let parsed = Plan::parse(text).unwrap();
+        let add = |(plan, task): (u64, u64)| {
+            let mut ship = step_view(task, plan, &parsed.steps[1], None);
+            ship.pull = Some(crate::pulls::retry::PullRef {
+                number: 4170,
+                url: "https://github.com/acme/app/pull/4170".into(),
+            });
+            s.add_task(&ship);
+        };
+        let ends = |task: u64, status: &'static str, run: Option<&str>, says: &str| {
+            s.update_task(task, |t| {
+                t.status = status;
+                t.progress = None;
+                t.run = run.map(str::to_owned);
+                t.card.failure = Some(says.to_owned());
+            });
+        };
+        let done: StepState = serde_json::from_value(json!({
+            "status": "done", "peer": "w", "output": "made"
+        }))
+        .unwrap();
+
+        add(FIRST);
+        s.update_task(FIRST.1, |t| {
+            t.status = "running";
+            t.progress = Some(Progress::new(Phase::Checking, "running checks"));
+        });
+        shows(FIRST.1, "running checks", None).await;
+        // As its run ends: its record isn't saved yet.
+        let settling = s.settling.mark(Running {
+            plan: FIRST.0,
+            run: "original".into(),
+            ..Running::default()
+        });
+        s.update_task(FIRST.1, |t| {
+            let mut p = Progress::new(Phase::PullRequest, "waiting");
+            p.waiting = Some(Waiting::Person);
+            p.needs = Some(PullNeeds::person("resolve the review"));
+            t.progress = Some(p);
+        });
+        let why = "The step needs a person";
+        shows(FIRST.1, "resolve the review", Some(why)).await;
+        ends(FIRST.1, "failed", None, "the run is ending");
+        shows(FIRST.1, "the run is ending", None).await;
+        let stopped = StepState::Failed {
+            peer: Some("w".into()),
+            error: "machine stopped".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some("machine stopped".into()),
+        };
+        let states = vec![("make", done.clone()), ("ship", stopped)];
+        let run = super::super::tests::record("original", text, states, FIRST.0);
+        run.save(&profile.runs_dir()).unwrap();
+        ends(FIRST.1, "failed", Some("original"), "saved, no ticket yet");
+        shows(FIRST.1, "saved, no ticket yet", None).await;
+        let ticket = profile
+            .runs_dir()
+            .join("original")
+            .join("auto-resume.pending");
+        std::fs::write(&ticket, "").unwrap();
+        s.runs_changed();
+        drop(settling);
+        ends(FIRST.1, "failed", Some("original"), "a resume is coming");
+        shows(FIRST.1, "a resume is coming", None).await;
+
+        // The resume goes on, then ends without merging the pull request.
+        let going = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "again".into(),
+            text: text.into(),
+            plan: AGAIN.0,
+            resumes: Some(
+                serde_json::from_value(json!({
+                    "run": "original",
+                    "automatic": { "try_number": 1, "message": "resuming" },
+                }))
+                .unwrap(),
+            ),
+            ..PlanProgress::default()
+        }
+        .keep(&going)
+        .unwrap();
+        s.runs_changed();
+        std::fs::remove_file(&ticket).unwrap();
+        s.runs_changed();
+        ends(FIRST.1, "failed", Some("original"), "its resume goes on");
+        shows(FIRST.1, "its resume goes on", None).await;
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "boss".into(),
+            why: None,
+        };
+        let states = vec![("make", done), ("ship", cancelled)];
+        let mut run = super::super::tests::record("again", text, states, AGAIN.0);
+        run.resumes = Some("original".into());
+        run.save(&profile.runs_dir()).unwrap();
+        std::fs::remove_file(PlanProgress::path(&going, AGAIN.0)).unwrap();
+        // No task changes: the saved run alone has the plan look again.
+        s.runs_changed();
+        let why = "The step failed with no resume";
+        shows(FIRST.1, "its resume goes on", Some(why)).await;
+
+        add(AGAIN);
+        ends(AGAIN.1, "cancelled", Some("again"), "cancelled by you");
+        let why = "The step was cancelled with no resume";
+        shows(AGAIN.1, "cancelled by you", Some(why)).await;
+        ends(AGAIN.1, "skipped", Some("again"), "make did not succeed");
+        let why = "The step was skipped with no resume";
+        shows(AGAIN.1, "make did not succeed", Some(why)).await;
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    #[test]
+    fn a_whole_plan_overlap_follows_its_resumed_ship_or_an_owner_signoff() {
+        use crate::plan::{Paused, Wait, WaitOn, waits::Running};
+        use crate::protocol::{Phase, Progress};
+
+        let mut ship = super::super::tests::task(4271, "running", Some(4269));
+        ship.step = Some("ship".into());
+        ship.pull_request = true;
+        ship.pull = Some(crate::pulls::retry::PullRef {
+            number: 4170,
+            url: "https://github.com/acme/app/pull/4170".into(),
+        });
+        ship.progress = Some(Progress::new(Phase::Checking, "running checks"));
+        let mut sign = super::super::tests::task(4272, "waiting", Some(4269));
+        sign.step = Some("sign".into());
+        let paused = Paused {
+            waits: vec![WaitOn {
+                files: vec!["src/x.rs".into()],
+                ..WaitOn::new(Wait::Plan(4102))
+            }],
+            ..Paused::default()
+        };
+        let running = Running {
+            plan: 4269,
+            resumes: Some("original".into()),
+            ..Running::default()
+        };
+        let follow = |sign: &TaskView| {
+            let tasks = [ship.clone(), sign.clone()];
+            let mut lines = plan_view::wait_lines(
+                &[],
+                &paused,
+                |_| None,
+                |_| Some(plan_view::plan_seen(&running, &tasks)),
+            );
+            plan_view::follow_work(
+                &mut lines[0],
+                4117,
+                "github.com",
+                None,
+                &tasks,
+                std::slice::from_ref(&running),
+                false,
+                &[],
+                |_| false,
+            );
+            lines.remove(0).work.unwrap()
+        };
+        let work = follow(&sign);
+        assert_eq!(work.pull, Some(4170));
+        assert!(!work.stuck);
+        sign.approval_wait = Some(ApprovalWait::Answer { owner: true });
+        let work = follow(&sign);
+        assert_eq!(work.task, 4272);
+        assert_eq!(work.why, Some("Waiting for a sign-off"));
+        sign.approval_wait = None;
+        assert_eq!(follow(&sign).task, 4271);
+        // A paused step that can't start holds the plan up; once it ended, it doesn't.
+        sign.paused.step = Some(PauseView {
+            by: "you".into(),
+            at_ms: 1,
+        });
+        let work = follow(&sign);
+        assert_eq!((work.task, work.why), (4272, Some("The step is paused")));
+        sign.status = "done";
+        assert_eq!(follow(&sign).task, 4271);
     }
 
     /// A failed or cancelled step's summary in `GET /api/state` says why it stopped (`reason`):
