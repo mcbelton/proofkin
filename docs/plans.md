@@ -3163,15 +3163,17 @@ proofkin project remove shop --profile boss
   folder reports it. **New project** (also a step of **Get started**) and **Change…** open a
   form: its name, its repositories one per line in the order they land (one is enough), and
   its tracker, each in the forms above. What the form or the agent refuses shows by its
-  field. Each project also has **Lead**,
+  field. A project that names no tracker stays tracked as the repository it was given first,
+  also when another lands before it, while the form lists that one. Each project also has **Lead**,
   which opens a new [lead session](lead-sessions.md#the-lead-tab) on it, and **Documents**, which shows
   [its repositories' documents](specs-and-design.md#the-documents-view).
 - **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
   or replaces one, and `DELETE /api/projects/{name}` removes it. A `400` answer's `field` says
   which of `name`, `repos` and `tracker` its `error` is about. `GET /api/state` lists them as
   `projects`, each with its `name`, its `tracker` (when it names none, the first repository, or
-  its project's `ado:` Azure Boards on Azure Repos, and `names_tracker` is false) and its
-  `repos` in the order they land:
+  its project's `ado:` Azure Boards on Azure Repos, and `names_tracker` is false), the `first`
+  repository it was given when it names no tracker and another lands before it (else null) and
+  its `repos` in the order they land:
   `{repo, slug, host, folders}`, where `slug` is `repo` without its host. `host` is null while
   it isn't known; when the linked folders report several, `hosts` lists them.
 

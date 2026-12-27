@@ -642,6 +642,10 @@ struct StepShape {
     project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+    /// The host `repo` is on (#4183): none when it isn't known, as when a squad's members share
+    /// it from several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_host: Option<String>,
     /// The earlier run's work the step starts from (`base=RUN:STEP`, as Build on it… writes
     /// it), by which Tasks links the run's card and this plan's (#2534).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,6 +670,7 @@ impl StepShape {
             named_issue: step.issue.is_some(),
             project: None,
             repo: None,
+            repo_host: None,
             base: step.base.clone(),
             changes_nothing: !step.apply.is_empty() && crate::plan::changes_nothing(step),
         }
@@ -673,10 +678,16 @@ impl StepShape {
 
     /// Step `step` of `plan`'s, with the project the plan is in and the repository `repos`
     /// says the step works in (see [`project_repos`]).
-    fn in_plan(step: &crate::plan::Step, plan: &Plan, repos: &BTreeMap<String, String>) -> Self {
+    fn in_plan(
+        step: &crate::plan::Step,
+        plan: &Plan,
+        repos: &BTreeMap<String, crate::project::StepRepo>,
+    ) -> Self {
+        let repo = repos.get(&step.id);
         Self {
             project: plan.project.clone(),
-            repo: repos.get(&step.id).cloned(),
+            repo: repo.map(|repo| repo.slug.clone()),
+            repo_host: repo.and_then(|repo| repo.host.clone()),
             ..Self::of(step, plan.model.as_deref())
         }
     }
@@ -688,15 +699,12 @@ impl StepShape {
 
 /// The repository each step of `plan` works in, when the plan is in a project of several
 /// repositories (see [`crate::project::plan_repos`]); empty otherwise.
-fn project_repos(s: &Shared, plan: &Plan) -> BTreeMap<String, String> {
+fn project_repos(s: &Shared, plan: &Plan) -> BTreeMap<String, crate::project::StepRepo> {
     if plan.project.is_none() {
         return BTreeMap::new();
     }
     let squads = s.squads.lock().unwrap().clone();
     crate::project::plan_repos(plan, &s.agent.peers(), &squads)
-        .into_iter()
-        .map(|(step, repo)| (step, repo.slug))
-        .collect()
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -4450,8 +4458,9 @@ impl PlanProgress {
 /// `projects` as the page lists them: each one's repositories in the order their changes land,
 /// with the folders of connected `peers` linked to each, and its tracker (`names_tracker`:
 /// whether it names one, else it is the first repository, or its project's Azure Boards on Azure
-/// Repos). A repository has its `slug` and its `host`: the one it names, else the one its folders
-/// report. That is null while none reports one, and when they report several, which `hosts` lists.
+/// Repos; `first`: that repository, when another lands before it). A repository has its `slug`
+/// and its `host`: the one it names, else the one its folders report. That is null while none
+/// reports one, and when they report several, which `hosts` lists.
 fn listed_projects(projects: &[crate::project::Project], peers: &[PeerInfo]) -> Value {
     projects
         .iter()
@@ -4476,6 +4485,7 @@ fn listed_projects(projects: &[crate::project::Project], peers: &[PeerInfo]) -> 
                 "name": project.name,
                 "tracker": project.tracked_in(),
                 "names_tracker": project.tracker.is_some(),
+                "first": project.first,
                 "repos": repos,
             })
         })
@@ -4598,6 +4608,14 @@ mod tests {
         let books = &listed_projects(&[books], &[])[0];
         assert_eq!(books["tracker"], "ado:acme/Shop App");
         assert_eq!(books["names_tracker"], false);
+        assert_eq!(books["first"], Value::Null);
+        // Both are tracked in one project's Azure Boards: `first` says as which.
+        let web = "https://dev.azure.com/acme/Shop%20App/_git/web";
+        let given = [azure.to_owned(), web.to_owned()];
+        let later = Project::new("later", &given, &given[1..], None).unwrap();
+        let later = &listed_projects(&[later], &[])[0];
+        assert_eq!(later["repos"][0]["repo"], web);
+        assert_eq!(later["first"], azure);
 
         let infra = "Other.ghe.com/acme/infra";
         let peers = [
@@ -4624,6 +4642,38 @@ mod tests {
         assert_eq!(
             listed[0]["repos"][2]["hosts"],
             json!(["github.com", "other.ghe.com"])
+        );
+    }
+
+    #[test]
+    fn a_project_plans_step_shape_keeps_the_host_of_its_repository() {
+        use crate::project::StepRepo;
+
+        let plan =
+            "project: shop\na @pub:web Do A\nb @ent:web Do B\nc @team:web Do C\nd @new:x Do D\n";
+        let plan = Plan::parse(plan).unwrap();
+        let repo = |host: Option<&str>| StepRepo {
+            host: host.map(str::to_owned),
+            slug: "acme/web".to_owned(),
+        };
+        let repos = BTreeMap::from([
+            ("a".to_owned(), repo(Some("github.com"))),
+            ("b".to_owned(), repo(Some("corp.ghe.com"))),
+            ("c".to_owned(), repo(None)),
+        ]);
+        let shapes: Vec<Value> = plan
+            .steps
+            .iter()
+            .map(|step| json!(StepShape::in_plan(step, &plan, &repos)))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                json!({ "project": "shop", "repo": "acme/web", "repo_host": "github.com" }),
+                json!({ "project": "shop", "repo": "acme/web", "repo_host": "corp.ghe.com" }),
+                json!({ "project": "shop", "repo": "acme/web" }),
+                json!({ "project": "shop" }),
+            ]
         );
     }
 

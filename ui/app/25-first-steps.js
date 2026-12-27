@@ -2318,24 +2318,43 @@ function planOwnIssueLinks(steps, skip) {
   ];
 }
 
+/** Whether `r`, one of a project's repositories, is the repository `slug` on `host`: one that
+ * names no host is that of its slug on any (#4183). Azure Repos has several hosts, and only its
+ * slugs have three parts, so there the slug says it all. */
+function projectRepoIs(r, slug, host) {
+  const own = (r.slug ?? r.repo).toLowerCase();
+  if (own !== slug.toLowerCase()) return false;
+  if (r.repo.toLowerCase() === own || own.split("/").length > 2) return true;
+  return !!host && host.toLowerCase() === r.host?.toLowerCase();
+}
+
 /** A project plan's pull requests (#1158), grouped by repository in the order the project's
  * changes land (repositories it doesn't list last): each one's step, how it stands, its pull
- * request and, while it waits, its turn. Null for a plan outside a project. */
+ * request and, while it waits, its turn. The same owner/repo on two hosts is two repositories,
+ * each shown with its host (#4183). Null for a plan outside a project. */
 function planPullGroups(steps) {
   const pulls = steps.filter((s) => s.pull_request && s.shape?.project && s.shape?.repo);
   if (!pulls.length) return null;
   const name = pulls[0].shape.project;
-  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => (r.slug ?? r.repo).toLowerCase()) ?? [];
-  const rank = (repo) => {
-    const i = order.indexOf(repo.toLowerCase());
+  const order = (state.projects ?? []).find((p) => p.name === name)?.repos ?? [];
+  const groups = new Map();
+  for (const s of pulls) {
+    const { repo: slug, repo_host: host } = s.shape;
+    const key = `${slug.split("/").length > 2 ? "" : host ?? ""}/${slug}`.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { slug, host, steps: [] });
+    groups.get(key).steps.push(s);
+  }
+  const rank = ({ slug, host }) => {
+    const i = order.findIndex((r) => projectRepoIs(r, slug, host));
     return i < 0 ? order.length : i;
   };
-  const repos = [...new Set(pulls.map((s) => s.shape.repo))].sort((a, b) => rank(a) - rank(b));
+  const repos = [...groups.values()].sort((a, b) => rank(a) - rank(b));
+  const alike = ({ slug }) => repos.filter((g) => g.slug.toLowerCase() === slug.toLowerCase()).length > 1;
   return el("div", { class: "plan-pulls" },
     el("p", { class: "task-meta", text: `Project ${name}: its pull requests by repository, in the order they merge` }),
     el("ol", { class: "plan-pull-repos" }, ...repos.map((repo) => el("li", {},
-      el("span", { class: "mono", text: repo }),
-      el("ul", { class: "plan-pull-steps" }, ...pulls.filter((s) => s.shape.repo === repo).map((s) => el("li", {},
+      el("span", { class: "mono", text: repo.host && alike(repo) ? `${repo.host}/${repo.slug}` : repo.slug }),
+      el("ul", { class: "plan-pull-steps" }, ...repo.steps.map((s) => el("li", {},
         el("a", { href: `#task-${s.id}`, onclick: (e) => { e.preventDefault(); showStep(s.id); } }, `Step ${s.step}`),
         ` · ${taskStatusText(s)}`,
         s.pull ? " · " : null,

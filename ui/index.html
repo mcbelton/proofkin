@@ -3165,7 +3165,7 @@
         <span>Tracker <span class="muted">(optional)</span></span>
         <input id="project-tracker" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="acme/tasks" aria-describedby="project-tracker-hint">
       </label>
-      <p class="muted small" id="project-tracker-hint">Where the project's plans are tracked: a repository's issues, as <span class="mono">owner/repo</span> or <span class="mono">host/owner/repo</span>, or Azure Boards, as <span class="mono">ado:organization/project</span>. Empty: the first repository, or its project's Azure Boards if it is on Azure Repos.</p>
+      <p class="muted small" id="project-tracker-hint">Where the project's plans are tracked: a repository's issues, as <span class="mono">owner/repo</span> or <span class="mono">host/owner/repo</span>, or Azure Boards, as <span class="mono">ado:organization/project</span>. Empty: <span id="project-tracker-first">the first repository</span>, or its project's Azure Boards if it is on Azure Repos.</p>
       <p class="form-error" id="project-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="project-cancel">Cancel</button>

@@ -61,8 +61,6 @@ impl Named {
         let repo = match crate::tracker::parse_named_repository(text, ANY_HOST) {
             Ok(repo) => repo,
             Err(e) if RepoHost::of_remote(text) == RepoHost::AzureRepos => return Err(e),
-            // Such as acme/.github, which the parser doesn't take.
-            Err(_) if crate::github::valid_repo_slug(text) => return Ok(Self::bare(text)),
             Err(_) => return Err(unknown()),
         };
         if repo.host == ANY_HOST {
@@ -158,7 +156,7 @@ pub struct Project {
     pub tracker: Option<String>,
     /// The repository given first, when the project has no tracker and another lands first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    first: Option<String>,
+    pub(crate) first: Option<String>,
 }
 
 /// The repository a step works in.
@@ -1215,6 +1213,21 @@ b-pr after b pr @ent:web
             )]
         );
         assert_eq!(on_several_hosts(&shop, &peers[..1]), []);
+        // Each form the owner is told to write is taken, and tells the two apart.
+        let peers = [
+            peer("pub", &[("meta", "acme/.github")]),
+            peer("ent", &[("meta", "corp.ghe.com/acme/.github")]),
+        ];
+        let several = on_several_hosts(&shop, &peers);
+        let [(slug, hosts)] = &several[..] else {
+            panic!("{several:?}");
+        };
+        let forms = ["corp.ghe.com/acme/.github", "github.com/acme/.github"];
+        let asked = shop.asks_host(slug, hosts);
+        assert!(asked.contains(&forms.join(" or ")), "{asked}");
+        assert_eq!(project(&forms, None).unwrap().repos, forms);
+        assert_eq!(folders_of(forms[0], &peers), ["@ent:meta"]);
+        assert_eq!(folders_of(forms[1], &peers), ["@pub:meta"]);
         // Both would be the one on acme.ghe.com.
         let both = refusal(&["acme/web", "acme.ghe.com/acme/web"], None);
         assert!(both.contains("name the host of each"), "{both}");

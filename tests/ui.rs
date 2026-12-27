@@ -16162,6 +16162,7 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     assert_eq!(state["projects"][0]["name"], "shop");
     assert_eq!(repos(&state), ["acme/infra", "acme/api", "acme/web"]);
     assert_eq!(state["projects"][0]["tracker"], "acme/web");
+    assert_eq!(state["projects"][0]["first"], "acme/web");
     assert_eq!(
         state["projects"][0]["repos"][0]["folders"],
         json!([]),
@@ -16180,6 +16181,7 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     assert_eq!(state["projects"].as_array().unwrap().len(), 1, "replaced");
     assert_eq!(repos(&state), ["acme/api", "acme/web"]);
     assert_eq!(state["projects"][0]["tracker"], "acme/tasks");
+    assert_eq!(state["projects"][0]["first"], Value::Null);
 
     for (body, error) in [
         (

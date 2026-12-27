@@ -185,12 +185,32 @@ const cases = {
     assert.equal(card.pulls(steps.map(({ shape: _, ...s }) => s)), null);
     assert.equal(card.pulls([steps[0], steps[2]]), null);
 
-    // The project's repositories may name their hosts (#4183); a step's is its owner/repo.
-    context.state.projects[0].repos = ["infra", "api", "web"].map((name) => ({
-      repo: `acme.ghe.com/acme/${name}`, slug: `acme/${name}`, host: "acme.ghe.com", folders: [],
-    }));
-    assert.deepEqual(card.pulls(steps).children[1].children.map((li) => li.children[0].textContent),
-      ["acme/infra", "acme/api", "acme/web"]);
+    // The project's repositories may name their hosts (#4183), as each step's says its own.
+    const named = (host, slug) => ({ repo: `${host}/${slug}`, slug, host, folders: [] });
+    const on = (host, step) => ({ ...step, shape: { ...step.shape, repo_host: host } });
+    const groups = (list) => card.pulls(list).children[1].children.map((li) =>
+      [li.children[0].textContent, li.children[1].children.map((row) => find(row, (n) => n.tag === "a").textContent)]);
+    context.state.projects[0].repos = ["infra", "api", "web"].map((name) => named("acme.ghe.com", `acme/${name}`));
+    assert.deepEqual(groups(steps.map((s) => on("acme.ghe.com", s))),
+      [["acme/infra", ["Step infra-pr"]], ["acme/api", ["Step api-pr"]], ["acme/web", ["Step web-pr"]]]);
+
+    // One owner/repo on two hosts is two repositories, each in its own place, its host shown.
+    const [web, api] = [steps[1], steps[3]];
+    const twice = [on("github.com", { ...web, step: "public-pr" }), on("github.com", api),
+      on("Acme.ghe.com", { ...web, step: "work-pr" })];
+    context.state.projects[0].repos = [named("acme.ghe.com", "acme/web"), named("github.com", "acme/api"), named("github.com", "acme/web")];
+    assert.deepEqual(groups(twice), [
+      ["Acme.ghe.com/acme/web", ["Step work-pr"]], ["acme/api", ["Step api-pr"]], ["github.com/acme/web", ["Step public-pr"]],
+    ]);
+    // Named without a host, it is both, in one place; one on a host the project doesn't name is last.
+    context.state.projects[0].repos = [{ repo: "acme/web", slug: "acme/web", host: null, folders: [] }, named("github.com", "acme/api")];
+    assert.deepEqual(groups(twice).map(([repo]) => repo), ["github.com/acme/web", "Acme.ghe.com/acme/web", "acme/api"]);
+    context.state.projects[0].repos = [named("other.ghe.com", "acme/web"), named("github.com", "acme/api")];
+    assert.deepEqual(groups(twice.slice(0, 2)).map(([repo]) => repo), ["acme/api", "acme/web"]);
+    // Azure Repos has several hosts for one repository.
+    const boards = (host, step) => on(host, { ...web, step, shape: shape("acme/shop/web") });
+    assert.deepEqual(groups([boards("dev.azure.com", "a"), boards("acme.visualstudio.com", "b")]),
+      [["acme/shop/web", ["Step a", "Step b"]]]);
     return "a project plan's card groups its pull requests by repository in the order they merge";
   },
 };

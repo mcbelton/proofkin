@@ -911,7 +911,9 @@ mod tests {
             json!([{
                 "name": "worker",
                 "providers": ["copilot"],
-                "folders": [{ "name": "app", "repo": "acme/app" }],
+                "folders": [{
+                    "name": "app", "repo": "acme/app", "slug": "acme/app", "host": "github.com",
+                }],
                 "state": "ready",
             }])
         );

@@ -110,6 +110,25 @@ async function errors() {
   assert.equal((await save())[0].tracker, "ado:acme/Shop App");
   assert.equal(open(), false);
 
+  // Corrected while the wrong one is being refused: the correction isn't marked as refused.
+  sandbox.openProjectDialog(null, opener);
+  name.value = "shop";
+  repos.value = AZURE;
+  tracker.value = AZURE;
+  answer = async () => {
+    tracker.value = "ado:acme/Shop App";
+    return refuse("tracker", words)();
+  };
+  assert.equal((await save())[0].tracker, AZURE);
+  assert.equal(problem("tracker"), null);
+  assert.equal(tracker.hasAttribute("aria-invalid"), false);
+  assert.match($("#project-error").textContent, /^Not saved: /);
+  assert.ok(open(), "it stays open to save the correction");
+  answer = async () => ({});
+  assert.equal((await save())[0].tracker, "ado:acme/Shop App");
+  assert.equal($("#project-error").textContent, "");
+  assert.equal(open(), false);
+
   // A refused repository or name shows by its own field, and is sent again when asked again.
   sandbox.openProjectDialog(null, opener);
   name.value = "my shop";
@@ -143,31 +162,54 @@ async function errors() {
   answer = async () => ({});
 }
 
-/** Change… shows each repository as the project names it, and its tracker only if it has one:
- * the first repository used for want of one stays unnamed. */
+/** Change… shows each repository as the project names it, and its tracker only if it has one: the
+ * first repository given, used for want of one, stays unnamed and first when another lands
+ * before it, so that a save without edits changes nothing. */
 async function changes() {
   const listed = (repo) => ({ repo, slug: repo === AZURE ? "acme/Shop App/api" : repo, host: null, folders: [] });
-  const project = (list, more) => ({ name: "shop", repos: list.map(listed), ...more });
-  const hosted = project(["acme/api", "acme/web"], { tracker: "acme/web", names_tracker: false });
-  hosted.repos[1].host = "acme.ghe.com";
+  const project = (list, more) => ({ name: "shop", repos: list.map(listed), first: null, ...more });
+  const later = (list, first) => project(list, { tracker: first, names_tracker: false, first });
   const cases = [
     [project([AZURE, "acme/web"], { tracker: "ado:acme/Shop App", names_tracker: false }), ""],
-    [project(["acme/web", AZURE], { tracker: "ado:acme/Shop App", names_tracker: false }), "ado:acme/Shop App"],
-    // On the host its folders report: a tracker without one is on the profile's.
-    [hosted, "acme.ghe.com/acme/web"],
     [project(["acme/web"], { tracker: "acme/web", names_tracker: false }), ""],
     [project(["acme/web"], { tracker: "acme/web", names_tracker: true }), "acme/web"],
-    // Named by none, but the first repository given isn't the first that lands.
-    [project(["acme/api", "acme/web"], { tracker: "acme/web", names_tracker: false }), "acme/web"],
     [project(["acme/web"], { tracker: "ado:acme/Shop App", names_tracker: true }), "ado:acme/Shop App"],
   ];
+  const hint = $("#project-tracker-hint");
   for (const [changed, shown] of cases) {
     sandbox.openProjectDialog(changed, opener);
     assert.equal(tracker.value, shown);
     const names = changed.repos.map((r) => r.repo);
     assert.equal(repos.value, names.join("\n"));
+    assert.ok(hint.textContent.includes("Empty: the first repository, or"), hint.textContent);
     assert.deepEqual(await save(), [{ name: "shop", repos: names, ...(shown ? { tracker: shown } : {}) }]);
   }
+
+  const [infra, api, web] = ["acme/infra", "acme/api", "acme/web"];
+  const HOSTED = "acme.ghe.com/acme/web";
+  // Each: the project, what is typed over its repositories (null: nothing), and what is sent.
+  for (const [changed, typed, wanted] of [
+    [later([infra, api, web], web), null, { repos: [web, infra, api], order: [infra, api, web] }],
+    [later([web, AZURE], AZURE), null, { repos: [AZURE, web], order: [web, AZURE] }],
+    // Another order, and its host named or left out, keep it.
+    [later([infra, api, web], web), [api, web, infra], { repos: [web, api, infra], order: [api, web, infra] }],
+    [later([api, web], web), [api, HOSTED], { repos: [HOSTED, api], order: [api, HOSTED] }],
+    [later([api, HOSTED], HOSTED), [api, web], { repos: [web, api], order: [api, web] }],
+    // Named twice, it is sent twice, for the agent to refuse.
+    [later([api, web], web), [api, web, web], { repos: [web, api, web], order: [api, web, web] }],
+    // Landing first, or gone, the first is the first.
+    [later([api, web], web), [web, api], { repos: [web, api] }],
+    [later([api, web], web), [api, infra], { repos: [api, infra] }],
+  ]) {
+    sandbox.openProjectDialog(changed, opener);
+    assert.equal(tracker.value, "");
+    assert.ok(hint.textContent.includes(`Empty: ${changed.first}, the first this project was given`), hint.textContent);
+    if (typed) repos.value = typed.join("\n");
+    assert.deepEqual(await save(), [{ name: "shop", ...wanted }]);
+  }
+  sandbox.openProjectDialog(later([api, web], web), opener);
+  tracker.value = "acme/tasks";
+  assert.deepEqual(await save(), [{ name: "shop", repos: [api, web], tracker: "acme/tasks" }]);
 }
 
 /** Lead on a project: the folder linked to its repository, on the host it names. */
@@ -180,7 +222,7 @@ function lead() {
     return node;
   };
   vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
-  const D = vm.runInContext("({ developState, developFolders, developPickProject, developUnwant })", sandbox);
+  const D = vm.runInContext("({ developState, developFolders, developLead, developPickProject, developUnwant })", sandbox);
   D.developState.lead = D.developFolders([
     { name: "notes", slug: "acme/notes", host: "github.com" },
     { name: "public", slug: "acme/web", host: "github.com" },
@@ -200,6 +242,26 @@ function lead() {
   assert.equal(picked({ repo: "acme/web", slug: "acme/web", host: null }), "public");
   assert.equal(picked({ repo: AZURE, slug: "acme/Shop App/api", host: "dev.azure.com" }), "boards");
   assert.equal(picked({ repo: "other.ghe.com/acme/web", slug: "acme/web", host: "other.ghe.com" }), "notes");
+
+  // On a peer, whose folders the agent lists with their repository's slug and host.
+  const onPeer = (folders) => {
+    const peers = [{ name: "worker", providers: ["copilot"], folders, state: "ready" }];
+    D.developState.lead = D.developLead({ provider: "copilot", where: "worker", local: [], peers, known: [], repos: [] });
+    assert.equal(D.developState.lead.peer, "worker");
+  };
+  const [notes, open, work] = [
+    { name: "notes", repo: "acme/notes", slug: "acme/notes", host: "github.com" },
+    { name: "public", repo: "acme/web", slug: "acme/web", host: "github.com" },
+    { name: "work", repo: "acme.ghe.com/acme/web", slug: "acme/web", host: "acme.ghe.com" },
+  ];
+  const enterprise = { repo: "acme.ghe.com/acme/web", slug: "acme/web", host: "acme.ghe.com" };
+  onPeer([notes, open, work]);
+  assert.equal(picked(enterprise), "work");
+  assert.equal(picked({ repo: "acme/web", slug: "acme/web", host: null }), "public");
+  onPeer([notes, open]);
+  assert.equal(picked(enterprise), "notes", "the one on github.com is another repository");
+  onPeer([notes, { name: "public", repo: "acme/web" }]);
+  assert.equal(picked(enterprise), "notes", "nor is one whose host isn't known");
 }
 
 (async () => {

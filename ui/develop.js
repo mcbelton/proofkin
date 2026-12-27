@@ -237,7 +237,7 @@ function developLead({ provider, where, here, local, peers, known, repos, tracke
   const ready = targets.filter((t) => !t.disabled);
   const target = ready.find((t) => t.value === where) ?? ready[0];
   const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
-  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.repo })) : repos;
+  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.slug ?? f.repo, host: f.host })) : repos;
   return {
     here: mine, providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
     ...developFolders(linked, trackerRepo),
@@ -1277,26 +1277,16 @@ function developRenderProjects() {
   $("#develop-project-hint").hidden = !projects.length;
 }
 
-/** Whether folder `f` ({ slug, host }) is linked to `r`, one of a project's repositories: by its
- * slug, on the host it names, if it names one. Azure Repos has several hosts, and only its slugs
- * have three parts, so there the slug says it all. */
-function developLinkedTo(r, f) {
-  const slug = (r.slug ?? r.repo).toLowerCase();
-  if (f.slug.toLowerCase() !== slug) return false;
-  const anyHost = r.repo.toLowerCase() === slug || slug.split("/").length > 2;
-  return anyHost || !f.host || f.host.toLowerCase() === r.host?.toLowerCase();
-}
-
 /** A project chosen for the new session: the lead reads a folder linked to one of its
  * repositories, the first in the order their changes land, unless it reads one already. */
 function developPickProject() {
   const project = (state.projects ?? []).find((p) => p.name === $("#develop-project").value);
   const folders = developState.lead?.folders ?? [];
   if (!project || !folders.length) return;
-  const linked = (f) => project.repos.some((r) => developLinkedTo(r, f));
+  const linked = (f) => project.repos.some((r) => projectRepoIs(r, f.slug, f.host));
   const folder = $("#develop-folder");
   if (folders.some((f) => f.name === folder.value && linked(f))) return;
-  const first = project.repos.map((r) => folders.find((f) => developLinkedTo(r, f))).find(Boolean);
+  const first = project.repos.map((r) => folders.find((f) => projectRepoIs(r, f.slug, f.host))).find(Boolean);
   if (first) {
     folder.value = first.name;
     developUnwant("folder");
