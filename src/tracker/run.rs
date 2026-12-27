@@ -100,6 +100,7 @@ impl Run {
             late: self.late.kept(),
             status_before: Some(self.previous.clone().unwrap_or_default()),
             completed: Some(self.completed.clone()),
+            completed_late: BTreeMap::new(),
             close_problems: self.close_problems.clone(),
             pending_closes: self.pending_closes.clone().unwrap_or_default(),
             // Dated once the run ends (see [`Tracking::finish`]).

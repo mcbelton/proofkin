@@ -304,6 +304,11 @@ pub struct InUse {
     /// its profile yet: newer than what it kept.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<(String, BranchNeed)>,
+    /// The tasks of each connected boss (by endpoint id) whose run it said, on its connection
+    /// now, later plans superseded. A superseded run may be resumed while its boss is away, so
+    /// such a word it gave before frees no branch.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub superseded: BTreeMap<String, BTreeSet<u64>>,
 }
 
 /// A folder shared with worktrees, whose task branches a pass cleans.
@@ -851,7 +856,11 @@ impl Housekeeping {
         for (boss, word) in &in_use.said {
             said.hear(boss, word.clone());
         }
-        let tasks = Tasks { entries, said };
+        let tasks = Tasks {
+            entries,
+            said,
+            superseded: &in_use.superseded,
+        };
         let mut repos = HashSet::new();
         for folder in &self.folders {
             if let Err(error) = self.plan_branches(folder, in_use, &tasks, now, &mut repos, plan) {
@@ -1439,7 +1448,7 @@ impl Facts<'_> {
             );
         }
         match self.ending {
-            Some(ending) if ending.left_work() => done_verdict(ending.said, keep, now),
+            Some(ending) if ending.left_work() => done_verdict(&ending, keep, now),
             Some(ending) if age(ending.at) >= keep => Verdict::Delete(format!(
                 "its task {} {} ago; such branches are kept {}",
                 ending.words(),
@@ -1462,10 +1471,12 @@ impl Facts<'_> {
     }
 }
 
-/// Whether the branch of a done task goes at `now`, by what the task's boss `said` of it: once
-/// its run no longer needs it, `keep` after the merge or the supersession that says so.
-fn done_verdict(said: Option<&BranchNeed>, keep: Duration, now: SystemTime) -> Verdict {
-    let Some(BranchNeed { run, need, .. }) = said else {
+/// Whether the branch of a done task that ended as `ending` goes at `now`, by what its boss said
+/// of it: once its run no longer needs it, `keep` after the merge or the supersession that says
+/// so. A superseded run may be resumed, so that word counts only while its boss is connected and
+/// has said it again since it connected.
+fn done_verdict(ending: &Ending<'_>, keep: Duration, now: SystemTime) -> Verdict {
+    let Some(BranchNeed { run, need, .. }) = ending.said else {
         return Verdict::Keep(
             "its task's work is done and not merged, and its boss hasn't said its run no longer \
              needs it"
@@ -1518,12 +1529,16 @@ fn done_verdict(said: Option<&BranchNeed>, keep: Duration, now: SystemTime) -> V
         .and_then(|at| now.duration_since(at).ok())
         .unwrap_or_default();
     let (since, limit) = (ago(age), in_days(keep));
-    if age >= keep {
+    if age < keep {
+        Verdict::Keep(format!("{landed} {since} ago, kept {limit}"))
+    } else if matches!(need, Need::Superseded { .. }) && !ending.said_again {
+        Verdict::Keep(format!(
+            "{landed} {since} ago, and stays until its boss connects and says so again"
+        ))
+    } else {
         Verdict::Delete(format!(
             "{landed} {since} ago; such branches are kept {limit}"
         ))
-    } else {
-        Verdict::Keep(format!("{landed} {since} ago, kept {limit}"))
     }
 }
 
@@ -1538,6 +1553,8 @@ struct Ending<'a> {
     boss: &'a str,
     /// What its boss last said its runs need of the branch.
     said: Option<&'a BranchNeed>,
+    /// Its boss, connected now, said on this connection that its run was superseded.
+    said_again: bool,
 }
 
 impl Ending<'_> {
@@ -1562,12 +1579,14 @@ impl Ending<'_> {
 
 /// The tasks of the agent's audit log, to tell how the task that made a branch ended, and what
 /// their bosses said of their branches.
-struct Tasks {
+struct Tasks<'a> {
     entries: Vec<AuditEntry>,
     said: Kept,
+    /// See [`InUse::superseded`].
+    superseded: &'a BTreeMap<String, BTreeSet<u64>>,
 }
 
-impl Tasks {
+impl Tasks<'_> {
     /// How the task that made branch `branch` in folder `folder` ended, if the log says: the
     /// task its name gives (`p2p/<requester>/<task>-<time>`), from that requester, in that
     /// folder, that ran when the branch was made. It was superseded when the same requester
@@ -1611,6 +1630,10 @@ impl Tasks {
             superseded,
             boss: &entry.peer_id,
             said,
+            said_again: self
+                .superseded
+                .get(&entry.peer_id)
+                .is_some_and(|tasks| tasks.contains(&entry.task_id)),
         })
     }
 }
@@ -2193,11 +2216,20 @@ pub(crate) mod tests {
             }
         }
 
-        /// What the agent uses while boss's word `need` on its task `task` waits to be kept.
+        /// What the agent uses while boss is connected and said again of each of its tasks here
+        /// that its run was superseded.
+        fn in_use(&self) -> InUse {
+            InUse {
+                superseded: BTreeMap::from([(self.boss.to_string(), (1..=30).collect())]),
+                ..InUse::default()
+            }
+        }
+
+        /// As [`DoneSteps::in_use`], while boss's word `need` on its task `task` waits to be kept.
         fn waiting(&self, task: u64, need: Need) -> InUse {
             InUse {
                 said: vec![(self.boss.to_string(), self.word(task, need))],
-                ..InUse::default()
+                ..self.in_use()
             }
         }
 
@@ -2242,12 +2274,12 @@ pub(crate) mod tests {
         }
 
         fn stays(&self, branch: &str, why: &str) {
-            let verdict = self.verdict(&InUse::default(), branch);
+            let verdict = self.verdict(&self.in_use(), branch);
             assert_eq!(verdict, (false, why.to_owned()));
         }
 
         fn goes(&self, branch: &str, why: &str) {
-            let verdict = self.verdict(&InUse::default(), branch);
+            let verdict = self.verdict(&self.in_use(), branch);
             assert_eq!(verdict, (true, why.to_owned()));
         }
 
@@ -2289,7 +2321,7 @@ pub(crate) mod tests {
             let branch = steps.branch(1, "Fix the form");
             steps.say(1, said(steps.days_ago(14) + HOUR));
             steps.stays(&branch, &format!("{landed} 13 days ago, kept 14 days"));
-            assert!(steps.keeper.run(&InUse::default()).removed.is_empty());
+            assert!(steps.keeper.run(&steps.in_use()).removed.is_empty());
             assert!(steps.has(&branch));
 
             steps.say(1, said(steps.days_ago(14)));
@@ -2301,7 +2333,7 @@ pub(crate) mod tests {
             assert!(steps.has(&branch), "a dry run removes nothing");
             assert_eq!(steps.removals(), Vec::<String>::new());
 
-            let record = steps.keeper.run(&InUse::default());
+            let record = steps.keeper.run(&steps.in_use());
             assert_eq!(record.removed.len(), 1, "{record:?}");
             assert_eq!(record.removed[0].why, why);
             assert!(!steps.has(&branch));
@@ -2356,15 +2388,15 @@ pub(crate) mod tests {
                 &unkept,
                 &format!("{run}, and it didn't keep this step's patch"),
             );
-            assert!(steps.keeper.run(&InUse::default()).removed.is_empty());
+            assert!(steps.keeper.run(&steps.in_use()).removed.is_empty());
         }
 
         steps.say(1, landed(9, steps.days_ago(13)));
         steps.say(2, superseded(steps.days_ago(13)));
-        assert!(steps.keeper.run(&InUse::default()).removed.is_empty());
+        assert!(steps.keeper.run(&steps.in_use()).removed.is_empty());
         steps.say(1, landed(9, steps.days_ago(15)));
         steps.say(2, superseded(steps.days_ago(15)));
-        let record = steps.keeper.run(&InUse::default());
+        let record = steps.keeper.run(&steps.in_use());
         assert_eq!(record.removed.len(), 2, "{record:?}");
         assert!(!steps.has(&strict) && !steps.has(&unkept));
     }
@@ -2409,14 +2441,14 @@ pub(crate) mod tests {
         steps.say_of(21, steps.days_ago(25), merged);
         steps.stays(&reused, NO_WORD);
         branches.extend([unsaid, reused]);
-        assert!(steps.keeper.run(&InUse::default()).removed.is_empty());
+        assert!(steps.keeper.run(&steps.in_use()).removed.is_empty());
         assert!(branches.iter().all(|branch| steps.has(branch)));
 
         let last = steps.branch(22, "Fix the form");
         steps.say(22, landed(9, steps.days_ago(20)));
-        assert!(steps.verdict(&InUse::default(), &last).0);
+        assert!(steps.verdict(&steps.in_use(), &last).0);
         fs::write(steps.profile.branch_needs_path(), "{").unwrap();
-        let record = steps.keeper.run(&InUse::default());
+        let record = steps.keeper.run(&steps.in_use());
         assert!(record.removed.is_empty(), "{record:?}");
         assert!(steps.has(&last));
         assert!(
@@ -2432,7 +2464,7 @@ pub(crate) mod tests {
         let steps = DoneSteps::new().await;
         let branch = steps.branch(1, "Fix the form");
         steps.say(1, superseded(steps.days_ago(20)));
-        assert!(steps.verdict(&InUse::default(), &branch).0);
+        assert!(steps.verdict(&steps.in_use(), &branch).0);
         let lately = superseded(steps.days_ago(3));
         for (need, why) in [
             (Need::Going, "run r1 hasn't ended"),
@@ -2459,7 +2491,7 @@ pub(crate) mod tests {
         let boss = steps.boss.to_string();
         let going =
             |of: &str, task: u64| (of == boss && task == 1).then(|| steps.word(1, Need::Going));
-        let record = steps.keeper.run_hearing(&InUse::default(), &going);
+        let record = steps.keeper.run_hearing(&steps.in_use(), &going);
         assert!(record.removed.is_empty(), "{record:?}");
         assert!(steps.has(&branch));
 
@@ -2472,7 +2504,36 @@ pub(crate) mod tests {
         assert!(steps.has(&branch));
 
         steps.say(1, expired);
+        let record = steps.keeper.run(&steps.in_use());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(!steps.has(&branch));
+    }
+
+    /// Issue #4182: a superseded run may be resumed while its boss is away from the worker, so
+    /// that word frees a branch only once that boss, connected, has said it again of that very
+    /// task. A merged run's branch needs no such word.
+    #[tokio::test]
+    async fn a_superseded_runs_branch_goes_only_once_its_connected_boss_said_so_again() {
+        let steps = DoneSteps::new().await;
+        let branch = steps.branch(1, "Fix the form");
+        let shipped = steps.branch(2, "Add the page");
+        steps.say(1, superseded(steps.days_ago(20)));
+        steps.say(2, landed(9, steps.days_ago(20)));
+        let said = |boss: iroh::EndpointId, task| InUse {
+            superseded: BTreeMap::from([(boss.to_string(), BTreeSet::from([task]))]),
+            ..InUse::default()
+        };
+        let other = iroh::SecretKey::generate().public();
+        let why = "its plan's run r1 was superseded by run r2 20 days ago, and stays until its \
+                   boss connects and says so again";
+        for in_use in [InUse::default(), said(steps.boss, 2), said(other, 1)] {
+            assert_eq!(steps.verdict(&in_use, &branch), (false, why.to_owned()));
+        }
         let record = steps.keeper.run(&InUse::default());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(steps.has(&branch) && !steps.has(&shipped));
+
+        let record = steps.keeper.run(&said(steps.boss, 1));
         assert_eq!(record.removed.len(), 1, "{record:?}");
         assert!(!steps.has(&branch));
     }

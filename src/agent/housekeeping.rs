@@ -67,9 +67,16 @@ impl Inner {
     /// What this agent's running and resumable work uses: the model sessions of its running
     /// tasks and of the plan steps and lessons repairs (#2848) whose results wait for their
     /// requesters, the branches its pull request steps follow, those its waiting results name,
-    /// and what its bosses said of their tasks' branches that it hasn't kept yet.
+    /// what its bosses said of their tasks' branches that it hasn't kept yet, and which of their
+    /// tasks those connected now say later plans superseded the run of.
     pub(super) fn in_use(&self) -> InUse {
+        let connected = {
+            let peers = self.peers.lock().unwrap();
+            peers.iter().map(|(id, p)| (*id, p.conn_id)).collect()
+        };
         let mut in_use = InUse {
+            // Before the words waiting: one that comes meanwhile and says otherwise is there.
+            superseded: self.heard.superseded(&connected),
             said: self.heard.waiting(),
             ..InUse::default()
         };

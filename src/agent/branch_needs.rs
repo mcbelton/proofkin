@@ -3,7 +3,7 @@
 //! of it as the worker connects, and what changed since while it stays connected. As a worker,
 //! it keeps what its bosses say.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -12,7 +12,7 @@ use iroh::EndpointId;
 use tokio::sync::Notify;
 
 use super::{Agent, Inner, Message};
-use crate::branch_needs::{self, BranchNeed, PER_MESSAGE, Words};
+use crate::branch_needs::{self, BranchNeed, Need, PER_MESSAGE, Words};
 use crate::profile::Profile;
 use crate::runs::index::RunIndex;
 use crate::ui::GoingPlan;
@@ -54,6 +54,12 @@ impl Agent {
         }
     }
 
+    /// Has the workers told at once what changed as a run whose journal was just kept started,
+    /// rather than at the next look.
+    pub(crate) fn run_kept(&self) {
+        self.inner.resuming.send_modify(|_| {});
+    }
+
     /// Tells workers what `profile`'s runs need of their branches from now on, for an agent
     /// started without [`AgentConfig::branch_needs`](super::AgentConfig::branch_needs).
     pub(crate) fn say_branch_needs(&self, profile: &Profile) {
@@ -68,6 +74,10 @@ pub(super) struct Heard {
     /// The last word on each task: a newer one replaces it. A word waits until it is kept, so
     /// who looks here, then in the profile, misses none.
     waiting: Mutex<BTreeMap<(EndpointId, u64), BranchNeed>>,
+    /// The connection each boss last spoke on, and its tasks whose last word there says later
+    /// plans superseded their run. Such a run may be resumed while its boss is away, so the word
+    /// frees no branch until the boss says it again.
+    superseded: Mutex<HashMap<EndpointId, (u64, BTreeSet<u64>)>>,
     /// Wakes [`Inner::keep_branch_needs`] when a word came.
     came: Notify,
 }
@@ -77,8 +87,48 @@ impl Heard {
         Self {
             profile,
             waiting: Mutex::default(),
+            superseded: Mutex::default(),
             came: Notify::new(),
         }
+    }
+
+    /// Hears `words` from `boss` on its current connection, `conn_id`. One there is no room for
+    /// is dropped, and frees no branch: neither does what the boss said before of its task being
+    /// superseded.
+    fn hear(&self, boss: EndpointId, conn_id: u64, words: Vec<BranchNeed>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let mut superseded = self.superseded.lock().unwrap();
+        let (on, tasks) = superseded.entry(boss).or_default();
+        if *on != conn_id {
+            (*on, *tasks) = (conn_id, BTreeSet::new());
+        }
+        for word in words {
+            let (task_id, key) = (word.task_id, (boss, word.task_id));
+            let fits = waiting.len() < MAX_HEARD || waiting.contains_key(&key);
+            let heard = word.is_sound() && fits;
+            if heard && matches!(word.need, Need::Superseded { .. }) && tasks.len() < MAX_HEARD {
+                tasks.insert(task_id);
+            } else {
+                tasks.remove(&task_id);
+            }
+            if heard {
+                waiting.insert(key, word);
+            }
+        }
+    }
+
+    /// The tasks of each boss connected now, by `connected`'s connection ids, whose last word on
+    /// that connection says later plans superseded their run.
+    pub(super) fn superseded(
+        &self,
+        connected: &HashMap<EndpointId, u64>,
+    ) -> BTreeMap<String, BTreeSet<u64>> {
+        let superseded = self.superseded.lock().unwrap();
+        superseded
+            .iter()
+            .filter(|(boss, (on, tasks))| connected.get(*boss) == Some(on) && !tasks.is_empty())
+            .map(|(boss, (_, tasks))| (boss.to_string(), tasks.clone()))
+            .collect()
     }
 
     /// The words waiting to be kept, each with its boss's endpoint id.
@@ -299,13 +349,7 @@ impl Inner {
             if peers.get(&peer).map(|handle| handle.conn_id) != Some(conn_id) {
                 return;
             }
-            let mut waiting = self.heard.waiting.lock().unwrap();
-            for word in words.into_iter().filter(BranchNeed::is_sound) {
-                let key = (peer, word.task_id);
-                if waiting.len() < MAX_HEARD || waiting.contains_key(&key) {
-                    waiting.insert(key, word);
-                }
-            }
+            self.heard.hear(peer, conn_id, words);
         }
         self.heard.came.notify_one();
     }
@@ -319,8 +363,8 @@ mod tests {
     use crate::agent::tests::{grant, local_peer};
     use crate::agent::{Agent, AgentConfig};
     use crate::audit::AuditLog;
-    use crate::branch_needs::tests::{done, failed, merged, ran, run};
-    use crate::branch_needs::{Kept, MergedPull, Need};
+    use crate::branch_needs::tests::{done, failed, merged, on_issue_10, ran, run};
+    use crate::branch_needs::{Kept, MergedPull};
     use crate::housekeeping::tests::{keeper, task_branch};
     use crate::housekeeping::{Folder, Housekeeping, InUse};
     use crate::plan::StepState;
@@ -481,6 +525,107 @@ mod tests {
         let kept = kept_once(&at_worker, boss_id, 1..=1, may_resume).await;
         assert_eq!(kept.of(&boss_id.to_string(), 1), Some(&said[0].1));
         boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4182: once as many words wait as the worker holds, one more is dropped, and what
+    /// the boss said before of that task being superseded frees its branch no longer. What it
+    /// said on an earlier connection doesn't either.
+    #[test]
+    fn a_word_there_is_no_room_for_leaves_its_branch_kept() {
+        let heard = Heard::new(None);
+        let boss = SecretKey::generate().public();
+        let word = |task_id, need| BranchNeed {
+            task_id,
+            run: "r1".into(),
+            step: "fix".into(),
+            ended: 1_000,
+            need,
+        };
+        let superseded = |task_id| {
+            let run = "r2".to_owned();
+            word(task_id, Need::Superseded { run, at: 2_000 })
+        };
+        let freed = |conn_id| heard.superseded(&HashMap::from([(boss, conn_id)]));
+        let tasks = |ids: &[u64]| {
+            BTreeMap::from([(
+                boss.to_string(),
+                ids.iter().copied().collect::<BTreeSet<_>>(),
+            )])
+        };
+        heard.hear(boss, 1, vec![superseded(1), superseded(2)]);
+        assert_eq!(freed(1), tasks(&[1, 2]));
+        // Those are kept in the profile, and others wait.
+        heard.waiting.lock().unwrap().clear();
+        let others = (10..).take(MAX_HEARD);
+        heard.hear(boss, 1, others.map(|id| word(id, Need::Going)).collect());
+        heard.hear(boss, 1, vec![word(1, Need::Going)]);
+        assert_eq!(heard.word(&boss.to_string(), 1), None, "it is dropped");
+        assert_eq!(freed(1), tasks(&[2]));
+
+        assert_eq!(freed(2), BTreeMap::new());
+        assert_eq!(heard.superseded(&HashMap::new()), BTreeMap::new());
+        heard.hear(boss, 2, vec![word(10, Need::Going)]);
+        assert_eq!(freed(2), BTreeMap::new());
+    }
+
+    /// Issue #4182: a worker's kept word that a run was superseded frees no branch until its
+    /// boss, connected, says it again. As a resume of that run starts it no longer does, and
+    /// does again once that resume ended; once the boss is gone it doesn't.
+    #[tokio::test]
+    async fn a_superseded_run_frees_its_branches_only_while_its_boss_is_connected_and_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        ran(&at_worker, boss_id, &[1, 2, 3]);
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let fix = |task_id| ("fix", done(worker_id, boss_id, task_id, Some("patch")));
+        let broke = run("r1", text, &[fix(1), ("ship", failed())], 10);
+        let ship = ("ship", merged(worker_id, boss_id, 3, 9));
+        let landed = run("r2", text, &[fix(2), ship], 2_000);
+        for record in [on_issue_10(broke, 11, false), on_issue_10(landed, 12, true)] {
+            record.save(&at_boss.runs_dir()).unwrap();
+        }
+        let known = BranchNeed {
+            task_id: 1,
+            run: "r1".into(),
+            step: "fix".into(),
+            ended: 1_001,
+            need: Need::Superseded {
+                run: "r2".into(),
+                at: 2_000,
+            },
+        };
+        let boss_name = boss_id.to_string();
+        branch_needs::keep(&at_worker, &boss_name, vec![known]).unwrap();
+
+        let config = agent("worker", &worker_key, ("boss", boss_id), &at_worker);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(worker.housekeeping_in_use().superseded, none);
+        let once = async |wanted: &BTreeMap<String, BTreeSet<u64>>| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while worker.housekeeping_in_use().superseded != *wanted {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the worker hears what its boss says")
+        };
+        let config = agent("boss", &boss_key, ("worker", worker_id), &at_boss);
+        let (boss, _be) = Agent::bind(config).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        let freed = BTreeMap::from([(boss_name, BTreeSet::from([1]))]);
+        once(&freed).await;
+        let resumed = boss.resume_in_progress("r3", "r1");
+        once(&none).await;
+        kept_once(&at_worker, boss_id, 1..=1, |need| *need == Need::Going).await;
+        drop(resumed);
+        once(&freed).await;
+        boss.shutdown().await;
+        once(&none).await;
         worker.shutdown().await;
     }
 

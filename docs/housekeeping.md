@@ -104,7 +104,8 @@ decides:
    work, with every step of the run done, or since later plans superseded the run
    ([below](#a-done-plan-steps-branch)). A superseded run that failed or stopped can still be
    resumed, so the branch of a `pin=strict` step, and of one whose patch the run didn't keep
-   (over 4 MB), stays. So does any branch until then, and in every other case.
+   (over 4 MB), stays; any other goes only while its boss is connected and has said again that
+   the run was superseded. Any branch stays until then, and in every other case.
 7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
    it goes once that was longer ago than the limit, and stays until then.
 8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
@@ -124,7 +125,10 @@ can. Rule 6 decides, by what the boss says about the run:
 
 - **It goes** `--keep-task-branches` days (14 by default) after the run's pull request merged
   (the last one, if it had several), with every step of the run done, or after later plans
-  superseded the run. Work the step committed must be in one of those pull requests: the branch
+  superseded the run: once the last issue of its work was closed as completed, even if that was
+  after the later plan ended. A superseded run may be resumed while its boss is away, so its
+  branches go only while the boss is connected to the worker and has said so again since it
+  connected. Work the step committed must be in one of those pull requests: the branch
   of a step after the pull request step, or in a folder no pull request step ships, stays, as
   **Open a pull request** on the run's card needs it.
 - **It stays** while the run hasn't ended, or failed or stopped and may be resumed, even in a
@@ -138,8 +142,8 @@ How the worker knows: the boss tells it. It says so also of runs that ended whil
 was offline, at the worker's next pass, and of earlier runs the boss still has. A resumed run
 counts as going on however it was resumed: in the web UI, with `proofkin runs resume`, or by
 the boss itself. The worker doesn't ask GitHub during a pass. A pass goes by the boss's last
-word, which it checks again right before it deletes the branch. With an older worker or an
-older boss, these branches stay as before.
+word, which it checks again right before it deletes the branch. The boss tells a worker in
+standby too. With an older worker or an older boss, these branches stay as before.
 
 Housekeeping never deletes a branch on the repository, whatever the boss says (rule 5), and
 rules 1 to 5, 7 and 8 are as they were.
@@ -260,8 +264,9 @@ It keeps what the running agent's work uses: before it removes anything, it asks
 profile's running agent what its running tasks, and its plan steps whose results wait for
 their requesters, use. If the agent runs but doesn't answer within 8 seconds, it removes
 nothing and says why. When the agent doesn't run, none of its tasks runs either, and the rules
-above decide alone. The pass is recorded as the agent's own are, so the running agent tells
-its peers about it within 10 minutes.
+above decide alone; as no boss is connected then, the branches of superseded runs stay. The
+pass is recorded as the agent's own are, so the running agent tells its peers about it within
+10 minutes.
 
 **`--clean --dry-run`** lists what a pass would remove now, each with its size and why, then
 the task branches it keeps, each with why. It removes nothing and records nothing:
@@ -287,6 +292,8 @@ superseded its run, and how long ago. A kept one says what it waits for:
 - `its plan's pull request #3848 merged 3 days ago, kept 14 days`, or
   `its plan's run 7c1e was superseded by run 9a4f 3 days ago, kept 14 days`: the limit. When
   the boss doesn't know the time, it ends with `, and its boss doesn't know when` instead.
+- `its plan's run 7c1e was superseded by run 9a4f 20 days ago, and stays until its boss connects and says so again`:
+  the limit has passed, and the run might have been resumed since the boss was last connected.
 - `run 3b8d hasn't ended`.
 - `run 3b8d failed and may be resumed` or `run 3b8d stopped and may be resumed`, followed where
   it is so by `, and it didn't keep this step's patch` and

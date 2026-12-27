@@ -318,6 +318,7 @@ pub(super) fn start_resumed(
         progress
             .keep(&dir)
             .map_err(|e| format!("Could not save the resumed run's checkpoint: {e}"))?;
+        s.agent.run_kept();
         if let Err(e) = crate::resume::automatic::clear(profile, &earlier) {
             s.system(
                 "warn",

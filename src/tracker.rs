@@ -805,6 +805,11 @@ pub struct TrackedRun {
     /// own step and run issues. None only for runs saved before #2975.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed: Option<Vec<IssueRef>>,
+    /// When each of `completed` that was confirmed only after the run ended was, by the issue's
+    /// URL, in seconds since the Unix epoch: a retried close, or an incident Fix main first
+    /// resolved. The others were as the run ended.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub completed_late: BTreeMap<String, u64>,
     /// Each close skipped or refused, naming the issue and why, even if a retry worked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_problems: Vec<String>,

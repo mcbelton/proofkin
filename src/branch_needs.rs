@@ -49,8 +49,10 @@ pub enum Need {
     /// No longer: the run ended with every step done and each of its pull requests merged, and
     /// one of them shipped the step's work, if it committed any.
     Merged { pulls: Vec<MergedPull> },
-    /// No longer: later plans did all the run's work. `run` finished the last of it, and ended
-    /// at `at`, in Unix seconds (0: not known).
+    /// No longer: later plans did all the run's work. `run` finished the last of it, at `at`, in
+    /// Unix seconds (0: not known): when the last of its issues was closed as completed, if that
+    /// was after `run` ended. The run may still be resumed, so the word counts only once the boss
+    /// has said it on its current connection (see [`crate::housekeeping::InUse::superseded`]).
     Superseded { run: String, at: u64 },
     /// Still: the run hasn't ended.
     Going,
@@ -286,7 +288,7 @@ pub(crate) fn words(
         {
             return Need::Superseded {
                 run: later.by.run.clone(),
-                at: later.by.finished.unwrap_or_default(),
+                at: later.at.unwrap_or_default(),
             };
         }
         if !resumable {
@@ -508,7 +510,7 @@ pub(crate) mod tests {
     }
 
     /// `run` tracked on issue `own`, its `fix` step on issue #10, which it finished if `did`.
-    fn on_issue_10(mut run: RunRecord, own: u64, did: bool) -> RunRecord {
+    pub(crate) fn on_issue_10(mut run: RunRecord, own: u64, did: bool) -> RunRecord {
         let issue = |number: u64| IssueRef {
             number,
             url: format!("https://github.com/acme/app/issues/{number}"),
@@ -717,6 +719,28 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(superseded.need, why);
             }
+        }
+    }
+
+    /// Issue #4182: a run is superseded from when the last issue of its work was completed, not
+    /// from when the later run ended: that close may have been retried for days.
+    #[test]
+    fn a_run_is_superseded_from_when_its_last_issue_was_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let fix = |task_id| ("fix", done(worker, boss, task_id, Some("patch")));
+        let broke = run("r1", FIX, &[fix(1), ("ship", failed())], 10);
+        on_issue_10(broke, 11, false).save(runs).unwrap();
+        for (late, at) in [(None, 2_000), (Some(900_000), 900_000)] {
+            let ship = ("ship", merged(worker, boss, 3, 9));
+            let mut landed = on_issue_10(run("r2", FIX, &[fix(2), ship], 2_000), 12, true);
+            let tracked = landed.tracked.as_mut().unwrap();
+            let url = tracked.steps["fix"].url.clone();
+            tracked.completed_late = late.map(|at| (url, at)).into_iter().collect();
+            landed.save(runs).unwrap();
+            let run = "r2".to_owned();
+            let word = word(runs, &[], boss, worker, 1);
+            assert_eq!(word.need, Need::Superseded { run, at });
         }
     }
 
