@@ -423,6 +423,11 @@ impl UpgradeAways {
         let wait = self.0.remove(id)?;
         Some(wait.stopped("went away while this step waited for its upgrade"))
     }
+
+    /// When the peer that step `id` waited for went away, once it no longer waits for it here.
+    fn left(&mut self, id: &str) -> Option<std::time::Instant> {
+        self.0.remove(id).map(|wait| wait.refused)
+    }
 }
 
 /// The first member's part of a handed-on step, kept even if the boss restarts.
@@ -698,6 +703,14 @@ impl PinWaits {
             }
         }
         due
+    }
+
+    /// Step `id` waited through its grace for its peer to come back upgraded (#4163), and now
+    /// counts as one whose peer is away: since the peer went away, not since the grace ended.
+    fn count_grace(&mut self, id: &str, aways: &mut UpgradeAways) {
+        if let Some(left) = aways.left(id) {
+            self.0.insert(id.to_owned(), left);
+        }
     }
 
     fn any(&self) -> bool {
@@ -2731,6 +2744,7 @@ pub(crate) async fn run_plan_reporting(
                             // goes (#886).
                             let error = super::devbox_waits::pinned_wait(agent, peer, error);
                             let text = super::away::waiting_text(&error, peer, &away[&step.id]);
+                            pin_waits.count_grace(&step.id, &mut upgrade_aways);
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
@@ -5281,6 +5295,57 @@ mod tests {
                 "w1 stayed away for 10 minutes, so it moved to #devs: w1 dropped".to_owned(),
             )]
         );
+    }
+
+    /// Issue #4163: a step pinned to a peer with no fallback of its own, whose peer went away to
+    /// restart onto its upgrade and didn't come back within the grace, moves to its folder's
+    /// squad `move-after=` minutes after the peer went away: at once when they are over by
+    /// then, else once they are. While it waits for the upgrade, it never moves.
+    #[tokio::test]
+    async fn a_pinned_steps_move_after_counts_from_when_its_upgrading_peer_went_away() {
+        let minute = Duration::from_secs(60);
+        for (move_after, moves_at) in [("", 15), (" move-after=20", 20)] {
+            let plan = Plan::parse(&format!(
+                "build @w1:app{move_after} Build it\ntest #devs:app Test it"
+            ))
+            .unwrap();
+            let away = super::super::away::fallbacks(&plan, |_| None);
+            let mut states = BTreeMap::from([
+                ("build".to_owned(), StepState::Waiting),
+                ("test".to_owned(), StepState::Waiting),
+            ]);
+            let mut aways = UpgradeAways::default();
+            let mut waits = PinWaits::default();
+            let due = |waits: &mut PinWaits, states: &BTreeMap<String, StepState>, at| {
+                let moved = waits.due(&plan, &away, states, &Moves::new(), at, minute);
+                moved
+                    .into_iter()
+                    .map(|(id, to, _)| (id, to))
+                    .collect::<Vec<_>>()
+            };
+            let none: Vec<(String, Target)> = Vec::new();
+            let text = "waits for w1 to upgrade".into();
+            wait_for_upgrade("build", &mut states, text, &mut |_, _, _| {});
+            assert!(aways.waits("build", "w1", 15 * minute));
+            let left = aways.0["build"].refused;
+            let grace = left + 15 * minute;
+            let almost = grace - Duration::from_secs(1);
+            assert_eq!(due(&mut waits, &states, almost), none);
+
+            waits.count_grace("build", &mut aways);
+            let text = "w1 is not connected".into();
+            wait_for_peer("build", &mut states, text, &mut |_, _, _| {});
+            let moves = left + moves_at * minute;
+            if moves > grace {
+                let almost = moves - Duration::from_secs(1);
+                assert_eq!(due(&mut waits, &states, almost), none);
+            }
+            let squad = Target::Squad("devs".into());
+            assert_eq!(
+                due(&mut waits, &states, moves),
+                [("build".to_owned(), squad)]
+            );
+        }
     }
 
     /// A squad step waiting on its member's machine (memory, disk, processors or the task

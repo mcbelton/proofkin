@@ -3440,10 +3440,12 @@ async fn a_worker_stuck_installing_gives_up_and_runs_the_step_that_waited_for_it
         }
 
         fn install_limit(&self) -> Duration {
-            Duration::from_secs(3)
+            LIMIT
         }
     }
 
+    // Only the fake clock below gets there.
+    const LIMIT: Duration = Duration::from_secs(60);
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
     let mut boss = Node::new("boss");
     boss.trusts(&worker, None);
@@ -3471,24 +3473,36 @@ async fn a_worker_stuck_installing_gives_up_and_runs_the_step_that_waited_for_it
     })
     .await
     .expect("it drains");
-    let plan = Plan::parse("build @worker pin=strict Build it").unwrap();
-    let mut cards = Vec::new();
-    let states = timeout(
-        wait(),
-        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
-            if let StepState::WaitingForPeer { progress } = state {
-                cards.push(progress.text.clone());
-            }
-        }),
-    )
-    .await
-    .expect("the plan finished");
+    let (cards, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("build @worker pin=strict Build it").unwrap();
+            run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+                if let StepState::WaitingForPeer { progress } = state {
+                    let _ = cards.send(progress.text.clone());
+                }
+            })
+            .await
+        }
+    });
+    let card = timeout(wait(), waiting.recv()).await.unwrap().unwrap();
     assert!(
-        cards
-            .first()
-            .is_some_and(|card| card.starts_with("waits for worker to upgrade to v0.40.0")),
-        "{cards:?} {states:?}"
+        card.starts_with("waits for worker to upgrade to v0.40.0"),
+        "{card}"
     );
+    // The clock jumps to the limit, no further at a time than the connection stays up for, and is
+    // real for its messages in between.
+    for _ in 0..12 {
+        tokio::time::pause();
+        tokio::time::advance(LIMIT / 12).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let states = timeout(wait(), run)
+        .await
+        .expect("the plan finished")
+        .unwrap();
     assert!(
         matches!(&states["build"], StepState::Done { peer, .. } if peer == "worker"),
         "{states:?}"

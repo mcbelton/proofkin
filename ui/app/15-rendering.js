@@ -498,7 +498,8 @@ function peerUpgradeWaitText(p, nowMs = Date.now()) {
 
 function peerUpgradeRequestText(p, nowMs) {
   const wait = p.upgrade_wait;
-  if (p.upgrade_status === "restarting" && p.waiting_for_upgrade?.length) return `restarting on v${p.upgrade_to}`;
+  // Its request is over, and `upgrade_to` is this agent's release now, maybe a newer one.
+  if (p.upgrade_status === "restarting" && p.waiting_for_upgrade?.length) return "restarting onto its upgrade";
   if (!wait) return null;
   if (wait.installing) return `installing v${wait.version}`;
   const waited = upgradeWaited(wait.since_ms, nowMs);

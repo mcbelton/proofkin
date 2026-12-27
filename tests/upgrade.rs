@@ -2271,6 +2271,19 @@ fn run_pinned_step(
     (run, waiting)
 }
 
+/// Lets `time` pass on tokio's clock in jumps, short enough to count as awake time. Between them
+/// the clock is real for a moment: paused, it would go on only while the connections are quiet.
+async fn time_passes(time: Duration) {
+    const JUMP: Duration = Duration::from_secs(5);
+    let end = tokio::time::Instant::now() + time;
+    while tokio::time::Instant::now() < end {
+        tokio::time::pause();
+        tokio::time::advance(JUMP).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The peer that did step `step` of `run`, once it ends.
 async fn done_on(
     run: tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
@@ -2397,8 +2410,9 @@ async fn a_pinned_step_waits_through_its_peers_restart_rather_than_follow_its_sq
     }
     peer_report(&boss, "worker is restarting on v0.40.0").await;
     worker.leave(&boss).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    time_passes(Duration::from_secs(30)).await;
     assert_eq!(boss.pending_steps_to(other_key.public()), 0);
+    assert!(!run.is_finished());
     let mut worker = StepPeer::connect(&boss, &key, PEER_UPGRADE).await;
     let task = worker.task().await;
     worker.answer(task, true, "built", None).await;
@@ -2412,7 +2426,7 @@ async fn a_pinned_step_waits_through_its_peers_restart_rather_than_follow_its_sq
 #[tokio::test]
 async fn a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_after_the_grace() {
     let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
-    let grace = Duration::from_secs(2);
+    let (grace, margin) = (Duration::from_secs(60), Duration::from_secs(20));
     let (boss, _events) = holder_boss(&key, &other_key, Some(grace)).await;
     let shares = json!([{"name": "data", "access": "read-only"}]);
     let mut other =
@@ -2423,7 +2437,7 @@ async fn a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_af
     assert_eq!(next_card(&mut strict_waits).await, ONE_STEP_LEFT);
     assert_eq!(next_card(&mut plain_waits).await, ONE_STEP_LEFT);
     // While it is connected, waiting longer than the grace ends nothing.
-    tokio::time::sleep(grace + Duration::from_secs(1)).await;
+    time_passes(grace + margin).await;
     assert!(!strict.is_finished() && !plain.is_finished());
     worker.answer(first_task, true, "read", None).await;
     assert_eq!(done_on(first, "first").await, "worker");
@@ -2432,6 +2446,10 @@ async fn a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_af
     }
     peer_report(&boss, "worker is restarting on v0.40.0").await;
     worker.leave(&boss).await;
+    time_passes(grace - margin).await;
+    assert!(!strict.is_finished(), "it had its grace to come back");
+    assert_eq!(boss.pending_steps_to(other_key.public()), 0);
+    time_passes(margin * 2).await;
 
     let states = tokio::time::timeout(PEER_WAIT, strict)
         .await
@@ -2444,7 +2462,7 @@ async fn a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_af
         machine_stop.as_deref(),
         Some(
             "worker went away while this step waited for its upgrade and didn't come back \
-             within 2 s"
+             within 60 s"
         )
     );
     let task = other.task().await;

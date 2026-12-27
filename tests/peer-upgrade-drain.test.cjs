@@ -99,14 +99,16 @@ assert(shown.includes("step docs of plan 4 and step build wait for the upgrade")
 shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, draining: true }, waiting_for_upgrade: [] }));
 assert(!shown.includes("for the upgrade"), shown);
 
-// Installing and restarting still leave the pinned steps waiting, even once the request ends.
+// Installing and restarting still leave the pinned steps waiting, even once the request ends. The
+// boss may run a newer release by then than the one it asked for.
 const pinned = [{ kind: "step", plan: 4, step: "docs" }, { kind: "step", plan: 5, step: "docs" }];
 for (const [status, wait, words] of [
   ["installing", { ...waiting, draining: true, installing: true }, "installing v0.53.0"],
-  ["restarting", null, "restarting on v0.53.0"],
+  ["restarting", null, "restarting onto its upgrade"],
 ]) {
-  shown = text(card({ upgrade_status: status, upgrade_wait: wait, waiting_for_upgrade: pinned }));
+  shown = text(card({ upgrade_status: status, upgrade_to: "0.54.0", upgrade_wait: wait, waiting_for_upgrade: pinned }));
   assert(shown.includes(`${words} · step docs of plan 4 and step docs of plan 5 wait for the upgrade`), shown);
+  assert(!shown.includes("restarting on v"), shown);
 }
 
 // Upgrade now only with control permission, and not while it is offline or already installing.

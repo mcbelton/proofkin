@@ -909,13 +909,14 @@ pub(super) fn follow_work(
             || t.run.as_deref().map_or(unknown, &resumes);
         (!coming).then_some(why)
     };
-    // As in ui/task-groups.js: a step waiting for the peer that holds its branch goes on by
-    // itself (#4013).
+    // As in ui/task-groups.js: a step waiting for the peer that holds its branch (#4013), or for
+    // its peer's upgrade (#4163), goes on by itself.
     let peer_away = |t: &TaskView| {
         t.status == "waiting"
-            && t.progress
-                .as_ref()
-                .is_some_and(|p| p.phase == Phase::PeerPaused && p.waiting != Some(Waiting::Holder))
+            && t.progress.as_ref().is_some_and(|p| {
+                p.phase == Phase::PeerPaused
+                    && !matches!(p.waiting, Some(Waiting::Holder | Waiting::Upgrade))
+            })
     };
     let Some((plan, step, task, pull, why)) = tasks
         .iter()

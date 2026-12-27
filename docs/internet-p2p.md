@@ -230,7 +230,8 @@ The step starts on the old version anyway:
 
 While the peer is away to restart onto the upgrade, a step with no fallback of its own waits
 on, for as long as a running step waits for a lost connection (900 s). If the peer isn't back
-by then, the step [follows its squad](plans.md#plan-move), as when its peer stays away. A
+by then, the step [follows its squad](plans.md#plan-move), as when its peer stays away, once
+its `move-after=` minutes are over too. Both count from when the peer went away. A
 `pin=strict` or team step, which follows none, stops, also when the peer went away before it
 said it restarts, and the boss resumes it by itself.
 
@@ -240,7 +241,8 @@ Before the drain, steps start there as usual. Pull request steps don't wait for 
 this way.
 
 The boss keeps each wait in `peer-upgrades.json` in its profile, so a restart of the boss
-neither resets how long the peer has waited nor starts its drain hour again. It also keeps
+neither resets how long the peer has waited nor starts its drain hour again. A retry it was
+about to make goes on too, 30 seconds after the peer is connected again. It also keeps
 what holds the upgrade off (#2898): each of its plan steps the peer runs (plan and step),
 and each of its pull request steps' rounds in progress there (the pull request and the
 round, such as "review round 1 of 3"); a pull request step between its looks holds nothing.
