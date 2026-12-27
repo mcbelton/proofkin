@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PULL-WAIT-ENDED-4176",
+      "area": "plans",
+      "claim": "A plan waiting for a pull request because of an overlap goes to Needs you, naming the step, once the newest step following that pull request failed, was cancelled or was skipped and no resume of its run is pending or still going; a resume that itself ended doesn't count. While the step's run goes on, its record is being saved, or a resume is queued, pending or going, the plan stays in Waiting.",
+      "tests": [
+        "lib::ui::live::the_state_follows_a_pull_wait_until_nothing_resumes_its_step",
+        "lib::ui::live::an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume"
+      ]
+    }
+  ]
+}

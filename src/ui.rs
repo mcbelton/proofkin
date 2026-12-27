@@ -3,6 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -460,7 +461,7 @@ struct TaskView {
     #[serde(skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
     /// For a step of a running plan: whether its owner paused the plan or the step (#1035).
-    #[serde(skip_serializing_if = "StepPauses::is_empty")]
+    #[serde(skip)]
     paused: StepPauses,
     /// For a plan step: what the plan view's step card, Timeline and table show of it beyond
     /// the fields above (#1399, see [`plan_view`]).
@@ -507,16 +508,36 @@ struct TaskView {
 struct TaskFields<'a> {
     #[serde(flatten, with = "TaskView")]
     task: &'a TaskView,
+    #[serde(skip_serializing_if = "StepPauses::is_empty")]
+    paused: Cow<'a, StepPauses>,
     state: Status,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     clear_keeps: bool,
 }
 
 impl TaskView {
+    fn wait_work(&self, wait: &crate::plan::Wait) -> Option<&crate::plan::waits::WaitWork> {
+        self.plan_run
+            .waits
+            .iter()
+            .find(|line| &line.wait == wait)?
+            .work
+            .as_deref()
+    }
+
     fn fields(&self) -> TaskFields<'_> {
         let state = self.state();
+        // Show the same live work on the card's active waits without writing
+        // another plan's progress into its pause controls or checkpoint.
+        let mut paused = Cow::Borrowed(&self.paused);
+        for (i, on) in self.paused.waits.iter().enumerate() {
+            if let Some(work) = self.wait_work(&on.wait) {
+                paused.to_mut().waits[i].work = Some(Box::new(work.clone()));
+            }
+        }
         TaskFields {
             task: self,
+            paused,
             state,
             clear_keeps: Self::keeps(self.finished(), state),
         }
@@ -925,6 +946,9 @@ struct Shared {
     /// The plans whose run has ended, from before they leave `plans` until their record is
     /// saved (#1763): only `wait: plan N` checks see them (see [`plan_runs::leave_running`]).
     ending: crate::plan::waits::Ending,
+    /// The plans whose run has ended, from before they leave `plans` until the resume that
+    /// follows, if one does, is known: later than `ending`, as it is made from the saved record.
+    settling: crate::plan::waits::Ending,
     /// The plans of `plans` that haven't started (#1593): until they pass the check at their
     /// start (see [`plan_runs::check_start`]), they hold no other plan. Held while that check
     /// runs, so that the checks run one at a time.
@@ -1126,6 +1150,35 @@ struct ReadRunLists {
     /// Every saved run's ID, so a task card can tell its run is saved without the page reading
     /// every run (see [`Shared::saved_runs`]).
     saved: HashSet<String>,
+}
+
+impl ReadRunLists {
+    /// Whether the work of run `id` still goes on in a resume: one is `coming` for it, a run
+    /// that resumes it hasn't ended, or that run's own work goes on so.
+    fn goes_on(&self, id: &str, coming: impl Fn(&str) -> bool) -> bool {
+        let mut seen = HashSet::new();
+        let mut next = vec![id];
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if coming(id) {
+                return true;
+            }
+            for by in self
+                .links
+                .iter()
+                .filter(|l| l.id == id)
+                .flat_map(|l| &l.resumed_by)
+            {
+                if !self.saved.contains(by) {
+                    return true;
+                }
+                next.push(by);
+            }
+        }
+        false
+    }
 }
 
 /// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
@@ -1778,6 +1831,8 @@ impl Shared {
     /// the members' checks take.
     fn runs_changed(&self) {
         self.run_lists.changed();
+        // A plan that waits for a run's work looks at it again.
+        self.changed.notify_waiters();
         self.check_times.lock().unwrap().read = None;
         self.send(json!({ "type": "runs" }));
         self.broadcast_peers();
@@ -2278,6 +2333,7 @@ async fn start_inner(
         plans: Mutex::default(),
         run_retries: Mutex::default(),
         ending: crate::plan::waits::Ending::default(),
+        settling: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
         line: crate::plan::Line::default(),
         next_task_id: AtomicU64::new(next_task_id),
