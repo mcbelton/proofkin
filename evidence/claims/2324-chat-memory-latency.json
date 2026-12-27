@@ -23,7 +23,7 @@
       "claim": "The chat memory's strict latency gate, a probe's context built in under 150 ms at p95 (#2324), measures only when PROOFKIN_STRICT_LATENCY is set, an env flag rather than #[ignore], which the claims gate counts as unproven. CI's latency job in ci.yml, for every pull request and push to main, sets it and runs that test alone, by its exact name, in a release build, reading the repository only. Nothing else sets the flag: no other job of any workflow, nor scripts/evidence.py, its nextest profile or cargo's config, so the test job's run of the whole suite never checks the strict gate.",
       "tests": [
         "build_profiles::the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own",
-        "lib::chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings"
+        "chat_memory_latency::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings"
       ]
     }
   ]

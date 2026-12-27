@@ -31,7 +31,7 @@
       "area": "chat conversations",
       "claim": "The latency gate of the chat memory's evals (#2067): building a probe's context, reading its working memory as last saved and packing it with recall's excerpts over the chats' search index without embeddings, takes under 150 ms at the 95th percentile, each probe's timed five times after a warm-up. Since #2324 it is a strict gate that measures only when asked, with PROOFKIN_STRICT_LATENCY set, as CI's latency job runs it, alone and in a release build; without the flag it measures nothing, and the normal test run's p95 is report-only.",
       "tests": [
-        "lib::chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings",
+        "chat_memory_latency::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings",
         "build_profiles::the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own"
       ]
     },

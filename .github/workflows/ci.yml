@@ -517,10 +517,12 @@ jobs:
   # (#3182): its GETs answered within 1.5 s in all, in a release build of those tests alone
   # (PROOFKIN_STRICT_LOAD_BUDGET); in the suite they fail only above 10 s. So does a Tasks
   # progress event's draw (#3184): at most 5 ms here, 50 ms in the suite.
+  # One release build serves the three gates (#4185): all are integration tests, so they use
+  # the same build of the library. Each gate then runs in a step of its own, with nothing else
+  # running, and the job's summary says how long the build and each gate took.
   latency:
     runs-on: ubuntu-latest
-    # A release build from scratch, until main saves its cache, takes longer than the test job's,
-    # and the load budget's tests build the ui test target in release too.
+    # A release build from scratch, until main saves its cache, takes longer than the test job's.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -573,23 +575,53 @@ jobs:
           done
           show_sources
           exit 1
-      # The gate alone, by its exact name; it prints the p95 it measured.
+      # The web UI's tests write their fixture and load the page in node. Set up before the
+      # build, so that the build and the gates have the same environment.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Everything the three gates need, built once (#4185). scripts/ci_timed.py writes each
+      # step's time to the job's summary, also when it fails, and fails a gate whose named
+      # tests didn't all run or for which Cargo compiled anything again: keep the gates' flags
+      # and environment as the build's.
+      - name: Build the strict gates (release build)
+        id: build
+        shell: bash scripts/ci_capped.sh {0}
+        run: >-
+          python3 scripts/ci_timed.py "Release build of the three gates" --
+          cargo test --release --locked --no-run --test chat_memory_latency --test ui
+      # Each gate runs alone, its tests one at a time, and prints what it measured. One that
+      # fails fails the job, and the gates after it still run, so the summary has all the times.
       - name: Strict latency gate (release build)
         env:
           PROOFKIN_STRICT_LATENCY: "1"
         shell: bash scripts/ci_capped.sh {0}
-        run: cargo test --release --locked --lib chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings -- --exact --nocapture
-      # The load budget's tests write their fixture and load the page in node.
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      # The first view's strict load budget (#3182), its two tests, and a Tasks progress event's
-      # draw (#3184), one at a time, alone; each prints what it measured.
+        run: >-
+          python3 scripts/ci_timed.py "Chat memory's context build (#2324)" --
+          cargo test --release --locked --test chat_memory_latency --
+          --exact a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings
+          --nocapture --test-threads=1
       - name: Strict first-view load budget (release build)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           PROOFKIN_STRICT_LOAD_BUDGET: "1"
         shell: bash scripts/ci_capped.sh {0}
-        run: cargo test --release --locked --test ui -- the_first_view_keeps_its_load_budget a_tasks_progress_event_redraws_only_its_card --nocapture --test-threads=1
+        run: >-
+          python3 scripts/ci_timed.py "First view's load budget (#3182)" --
+          cargo test --release --locked --test ui --
+          --exact the_first_view_keeps_its_load_budget_at_todays_volume
+          the_first_view_keeps_its_load_budget_at_ten_times_todays_volume
+          --nocapture --test-threads=1
+      - name: Strict Tasks progress draw (release build)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PROOFKIN_STRICT_LOAD_BUDGET: "1"
+        shell: bash scripts/ci_capped.sh {0}
+        run: >-
+          python3 scripts/ci_timed.py "Tasks progress event's draw (#3184)" --
+          cargo test --release --locked --test ui --
+          --exact a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume
+          --nocapture --test-threads=1
 
   # Whether the pull request changes what the image is built from.
   changes:

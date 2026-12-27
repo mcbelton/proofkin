@@ -401,8 +401,9 @@ due for a rebuild; one that can't be read can't be changed until the next update
 ## The eval set
 
 The eval set holds what a question's context carries (the working memory, recall's excerpts,
-the audiences) to gates that run as ordinary tests. It is `src/chats/evals.rs`, a test module
-of the library, with its data in `tests/fixtures/chat_memory_evals/`.
+the audiences) to gates that run as ordinary tests. It is `src/chats/evals.rs`, a private
+module of the library that only tests use, with its data in
+`tests/fixtures/chat_memory_evals/`.
 
 - **Four synthetic conversations**, committed as data, a JSON file each: `migration` (50
   turns), `hiring` (100), `audit` (150) and `launch` (200), 500 turns in all, answered by this
@@ -452,20 +453,24 @@ traps and the set as they must be:
 | Test | Fails when |
 | --- | --- |
 | `chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report` | The leak gate: a probe's context or `recall(turn)` tool leaks, the privacy traps don't ask each kind of responder, or an item you forgot wasn't proposed again by the rebuild after you forgot it and dropped. The recall gate: recall@3 is under 0.9, or fewer than 20 probes need a turn. The quoted follow-up must also find the rollback answer at 3. The latency ceiling: the context build's p95 is above 2 s. Or the report isn't written under `target/`, or doesn't hold what was measured. |
-| `chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings` | The strict latency gate, asked for with `PROOFKIN_STRICT_LATENCY` set: the context build's p95 is 150 ms or more. Without the flag it measures nothing. |
+| `a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings`, in `tests/chat_memory_latency.rs` | The strict latency gate, asked for with `PROOFKIN_STRICT_LATENCY` set: the context build's p95 is 150 ms or more. Without the flag it measures nothing. |
+| `chats::evals::the_strict_latency_gate_passes_under_150_ms_and_fails_from_150_ms` | The strict latency gate fails a p95 of 149.9 ms, or passes one of 150 ms. |
 | `chats::evals::the_normal_runs_latency_is_report_only_and_fails_only_above_2_s` | The latency ceiling fails a p95 of 400 ms or 2 s, or passes one above 2 s, or the report doesn't mark the p95 report-only. |
 | `chats::evals::a_leak_planted_in_each_privacy_trap_fails_the_leak_gate` | A privacy trap can't catch its leak. With your deletes and forgets left out, and each trap asked of this agent's model with no label policy, which may see every message, the measure the leak gate holds to none must name everything each trap must never hold, and some trap of each kind of responder must get it in its context, not only through `recall(turn)`. |
 | `chats::evals::generate::the_committed_eval_set_is_what_its_seeded_generator_makes` | The committed files aren't what the generator makes, or the set lacks what it must have. |
 
-They are unit tests of the library, so CI's existing test jobs run them with every other test,
-in the normal (debug) test build: the `ci` workflow's on every pull request and on main, and
-the `windows` workflow's on main and on a pull request labeled `windows`. There a debug build
+All but the strict gate are unit tests of the library, and CI's existing test jobs run them
+with every other test, in the normal (debug) test build: the `ci` workflow's on every pull
+request and on main, and the `windows` workflow's on main and on a pull request labeled
+`windows`. There a debug build
 timed among the whole suite's tests is as slow as the machine is busy, so the context build's
 p95 is report-only: the run fails only above 2 s, a regression whatever the load. The strict
 gate runs in the `ci` workflow's `latency` job, on every pull request and on main: alone, in a
-release build, with `PROOFKIN_STRICT_LATENCY=1`, which no other job sets. Their claims are in
-`evidence/claims/2067-chat-memory-evals.json` and
-`evidence/claims/2324-chat-memory-latency.json`, and a gate that fails fails CI as any test
+release build it shares with the web UI's strict gates
+([CI's strict latency gates](check-time.md#cis-strict-latency-gates)), with
+`PROOFKIN_STRICT_LATENCY=1`, which no other job sets. Their claims are in
+`evidence/claims/2067-chat-memory-evals.json`, `evidence/claims/2324-chat-memory-latency.json`
+and `evidence/claims/4185-latency-one-build.json`, and a gate that fails fails CI as any test
 does.
 
 ### The report
@@ -498,14 +503,14 @@ strict 150 ms gate is [run locally](#running-it-locally) as below.
 cargo test --locked --lib chats::evals
 ```
 
-runs the tests above, which take seconds once the library's tests are built, and writes the
-report: open `target/evidence/chat-memory-evals.md`. A gate that fails says what it found:
-each leak by its probe, the probes recall missed and where their turn was, or the p95 above
-the ceiling. The strict latency gate measures nothing there; to run it as CI's `latency` job
+runs the tests above but the strict latency gate. They take seconds once the library's tests
+are built, and write the report: open `target/evidence/chat-memory-evals.md`. A gate that
+fails says what it found: each leak by its probe, the probes recall missed and where their
+turn was, or the p95 above the ceiling. To run the strict latency gate as CI's `latency` job
 does, alone in a release build:
 
 ```sh
-PROOFKIN_STRICT_LATENCY=1 cargo test --release --locked --lib chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings -- --exact --nocapture
+PROOFKIN_STRICT_LATENCY=1 cargo test --release --locked --test chat_memory_latency -- --exact a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings --nocapture
 ```
 
 It prints the p95 it measured. In PowerShell, set the variable first:
@@ -546,8 +551,10 @@ Where the build departs from the design, or settles what it left open:
 - **The gates are unit tests of the library**, in `src/chats/evals.rs`, not a test target
   under `tests/`: they drive the faithfulness check, the save within the size limit and the
   pack, which an integration test can't reach. Their data is under `tests/fixtures/`, and CI's
-  test jobs run them as they run every test, but for the strict latency gate, which the `ci`
-  workflow's `latency` job runs alone, in a release build.
+  test jobs run them as they run every test. Only the strict latency gate is a test target,
+  `tests/chat_memory_latency.rs`: it measures through one function that `src/chats/evals.rs`
+  gives it, hidden from the crate's docs and used by nothing else, so the `ci` workflow's
+  `latency` job runs it, alone, from the one release build of its gates (#4185).
 - **An edited item's words stay yours.** Updates may still resolve it or cite more messages for
   it, but never change its kind, text or confidence, and the size limit never merges or drops
   it.
