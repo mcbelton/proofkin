@@ -629,6 +629,76 @@ mod tests {
         worker.shutdown().await;
     }
 
+    /// Issue #4182: a boss that disconnects after a pass planned to delete a superseded run's
+    /// branch may resume that run unheard, so the pass keeps the branch. One that runs once the
+    /// boss is back and said again that the run was superseded deletes it.
+    #[tokio::test]
+    async fn a_boss_gone_since_a_pass_planned_a_superseded_runs_removal_keeps_the_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        ran(&at_worker, boss_id, &[1, 2, 3]);
+        let log = AuditLog::read(&at_worker.audit_path(), usize::MAX).unwrap();
+        let ran_at = log.iter().find(|e| e.task_id == 1).unwrap().ts_ms / 1000;
+        let repo = crate::worktree::tests::repo().await;
+        task_branch(repo.path(), &format!("p2p/boss/1-{ran_at}"), "Fix it");
+        let keeper = Housekeeping {
+            folders: vec![Folder {
+                name: DATA_SHARE.into(),
+                repo: repo.path().to_owned(),
+                base: None,
+            }],
+            audit: Some(at_worker.audit_path()),
+            branch_needs: Some(at_worker.branch_needs_path()),
+            ..keeper(root.path())
+        };
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let mut did = done(worker_id, boss_id, 1, Some("patch"));
+        if let StepState::Done { evidence, .. } = &mut did {
+            evidence.as_mut().unwrap().finished_unix = ran_at;
+        }
+        let broke = run("r1", text, &[("fix", did), ("ship", failed())], 10);
+        let redone = ("fix", done(worker_id, boss_id, 2, Some("patch")));
+        let ship = ("ship", merged(worker_id, boss_id, 3, 9));
+        let landed = run("r2", text, &[redone, ship], 2_000);
+        for record in [on_issue_10(broke, 11, false), on_issue_10(landed, 12, true)] {
+            record.save(&at_boss.runs_dir()).unwrap();
+        }
+
+        let config = agent("worker", &worker_key, ("boss", boss_id), &at_worker);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let says_so = async |wanted: bool| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while worker.housekeeping_in_use().superseded.is_empty() == wanted {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the worker hears its boss, or that it is gone")
+        };
+        let serve = || agent("boss", &boss_key, ("worker", worker_id), &at_boss);
+        let (boss, _be) = Agent::bind(serve()).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        says_so(true).await;
+        let planned = worker.housekeeping_in_use();
+        let plan = keeper.plan(&planned, SystemTime::now());
+        assert_eq!(plan.items().count(), 1, "{:?}", plan.kept);
+        boss.shutdown().await;
+        says_so(false).await;
+        let record = keeper.run_hearing(&planned, &*worker.inner);
+        assert!(record.removed.is_empty(), "{record:?}");
+
+        let (boss, _be) = Agent::bind(serve()).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        says_so(true).await;
+        let record = keeper.run_hearing(&worker.housekeeping_in_use(), &*worker.inner);
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
     /// Issue #4182: runs that ended before their boss's agent started, as those before this
     /// release did, are told from their saved records, for more tasks than one message takes.
     #[tokio::test]

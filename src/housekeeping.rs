@@ -421,20 +421,41 @@ struct Said {
     word: BranchNeed,
 }
 
-/// The word a boss (by endpoint id) gave on its task that the agent hasn't kept yet.
-type Waiting<'a> = &'a dyn Fn(&str, u64) -> Option<BranchNeed>;
+/// What bosses, by endpoint id, say of their tasks' branches as a pass deletes them.
+pub(crate) trait Hearing {
+    /// The word boss `boss` gave on its task `task_id` that the agent hasn't kept yet.
+    fn waiting(&self, boss: &str, task_id: u64) -> Option<BranchNeed>;
+    /// Whether boss `boss` is connected and said, on that connection, that later plans
+    /// superseded the run of its task `task_id`.
+    fn superseded(&self, boss: &str, task_id: u64) -> bool;
+}
+
+/// Hears nothing after the pass started.
+impl Hearing for InUse {
+    fn waiting(&self, _boss: &str, _task_id: u64) -> Option<BranchNeed> {
+        None
+    }
+
+    fn superseded(&self, boss: &str, task_id: u64) -> bool {
+        self.superseded
+            .get(boss)
+            .is_some_and(|tasks| tasks.contains(&task_id))
+    }
+}
 
 impl Said {
     /// Whether it is still the boss's last word: none waiting to be kept, nor the one kept, says
-    /// otherwise.
-    fn stands(&self, waiting: Waiting<'_>) -> Result<bool> {
+    /// otherwise. That a run was superseded must also be what its boss, connected, says now.
+    fn stands(&self, hearing: &dyn Hearing) -> Result<bool> {
         let task_id = self.word.task_id;
         // The waiting ones first: a word is kept before it stops waiting.
-        if let Some(word) = waiting(&self.boss, task_id) {
-            return Ok(word == self.word);
-        }
-        let kept = Kept::load(&self.kept_at)?;
-        Ok(kept.of(&self.boss, task_id) == Some(&self.word))
+        let last = match hearing.waiting(&self.boss, task_id) {
+            Some(word) => word == self.word,
+            None => Kept::load(&self.kept_at)?.of(&self.boss, task_id) == Some(&self.word),
+        };
+        // The connection last, so that one lost meanwhile counts.
+        let superseded = matches!(self.word.need, Need::Superseded { .. });
+        Ok(last && (!superseded || hearing.superseded(&self.boss, task_id)))
     }
 }
 
@@ -878,12 +899,13 @@ impl Housekeeping {
     /// run at once: one waits for the other, in this process or another
     /// (`proofkin worktrees --clean` beside the agent's own).
     pub fn run(&self, in_use: &InUse) -> Record {
-        self.run_hearing(in_use, &|_, _| None)
+        self.run_hearing(in_use, in_use)
     }
 
     /// [`Housekeeping::run`] in the agent that hears the bosses: a branch that goes by its
-    /// boss's word stays when `waiting` has a newer one by the time it would be deleted.
-    pub(crate) fn run_hearing(&self, in_use: &InUse, waiting: Waiting<'_>) -> Record {
+    /// boss's word stays when `hearing` has a newer one by the time it would be deleted, or, for
+    /// a superseded run, no longer has that boss connected and saying so.
+    pub(crate) fn run_hearing(&self, in_use: &InUse, hearing: &dyn Hearing) -> Record {
         let _pass = PassLock::take(&self.record)
             .inspect_err(|error| eprintln!("housekeeping: {error:#}"))
             .ok();
@@ -895,7 +917,7 @@ impl Housekeeping {
         };
         for planned in plan.items {
             let item = planned.item.clone();
-            match remove(&planned.target, waiting) {
+            match remove(&planned.target, hearing) {
                 Ok(Done::Removed) => {
                     eprintln!(
                         "housekeeping: removed {} ({}): {}",
@@ -1328,7 +1350,7 @@ enum Done {
     Kept,
 }
 
-fn remove(target: &Target, waiting: Waiting<'_>) -> Result<Done> {
+fn remove(target: &Target, hearing: &dyn Hearing) -> Result<Done> {
     match target {
         Target::Session { home, id, path } => {
             if is_live(home, id) {
@@ -1349,7 +1371,7 @@ fn remove(target: &Target, waiting: Waiting<'_>) -> Result<Done> {
             let mut _keeping = None;
             if let Some(said) = said {
                 _keeping = Some(crate::store::FileLock::acquire(&said.kept_at)?);
-                if !said.stands(waiting)? {
+                if !said.stands(hearing)? {
                     return Ok(Done::Kept);
                 }
             }
@@ -2488,9 +2510,17 @@ pub(crate) mod tests {
         let branch = steps.branch(1, "Fix the form");
         let expired = superseded(steps.days_ago(20));
         steps.say(1, expired.clone());
-        let boss = steps.boss.to_string();
-        let going =
-            |of: &str, task: u64| (of == boss && task == 1).then(|| steps.word(1, Need::Going));
+        struct Newer(String, BranchNeed);
+        impl Hearing for Newer {
+            fn waiting(&self, boss: &str, task_id: u64) -> Option<BranchNeed> {
+                (boss == self.0 && task_id == self.1.task_id).then(|| self.1.clone())
+            }
+
+            fn superseded(&self, _boss: &str, _task_id: u64) -> bool {
+                true
+            }
+        }
+        let going = Newer(steps.boss.to_string(), steps.word(1, Need::Going));
         let record = steps.keeper.run_hearing(&steps.in_use(), &going);
         assert!(record.removed.is_empty(), "{record:?}");
         assert!(steps.has(&branch));

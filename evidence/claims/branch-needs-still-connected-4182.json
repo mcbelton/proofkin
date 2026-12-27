@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-STILL-CONNECTED",
+      "area": "housekeeping",
+      "claim": "Right before the agent's own housekeeping pass deletes a superseded run's branch, it checks that the boss is still connected and still says on that connection that the run was superseded (#4182). A boss gone since the pass planned the removal may resume the run unheard, so the branch stays; once that boss is back and has said it again, a later pass deletes it.",
+      "tests": [
+        "lib::agent::branch_needs::a_boss_gone_since_a_pass_planned_a_superseded_runs_removal_keeps_the_branch"
+      ]
+    }
+  ]
+}
