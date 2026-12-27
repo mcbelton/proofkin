@@ -183,12 +183,23 @@ impl Machine {
         }
     }
 
-    /// Why a task can't start now, if the machine is short of memory or disk space, or its
-    /// agents already run as many tasks as its budget allows.
+    /// The first of [`Machine::task_holds`].
+    #[cfg(test)]
     pub fn hold_task(&self) -> Option<String> {
-        if let Some(why) = self.short_of_resources() {
-            return Some(why);
-        }
+        self.task_holds().into_iter().next()
+    }
+
+    /// Every reason a task can't start now, the one it waits for first: the machine is short of
+    /// memory, then of disk space, then its agents already run as many tasks as its budget
+    /// allows. Empty when one can start.
+    pub fn task_holds(&self) -> Vec<String> {
+        let mut holds = self.resource_holds();
+        holds.extend(self.budget_hold());
+        holds
+    }
+
+    /// Why a task can't start now for the machine's task budget, if it can't.
+    fn budget_hold(&self) -> Option<String> {
         let budget = self.budget()?;
         let running = match self.running_tasks() {
             Ok(running) => running,
@@ -203,12 +214,20 @@ impl Machine {
     /// Why a task can't start now for the machine's memory or disk space, if it can't: either
     /// is under its floor.
     fn short_of_resources(&self) -> Option<String> {
-        let gauge = self.admission.as_ref()?;
+        self.resource_holds().into_iter().next()
+    }
+
+    /// Why a task can't start now for the machine's memory and for its disk space: nothing
+    /// while this agent starts work without looking at them (`PROOFKIN_RESOURCE_FLOORS=off`).
+    fn resource_holds(&self) -> Vec<String> {
+        let Some(gauge) = &self.admission else {
+            return Vec::new();
+        };
         let mut volumes = vec![self.home.clone()];
         if let Some(dir) = &self.worktrees {
             volumes.extend(crate::resources::worktree_roots(dir));
         }
-        gauge.hold_with(Work::Task, &volumes, &self.limits())
+        gauge.holds_with(Work::Task, &volumes, &self.limits())
     }
 
     /// Why a task running here may be slowed by the machine's load (#3365): its memory or disk

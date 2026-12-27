@@ -102,16 +102,25 @@ assert.equal(peerState({ ...peer, load: load4, machine: machineWith({}, lowMemor
 assert(held(machineWith({}, lowMemory), [queuedStep(forMemory)], "waiting for memory").includes(`step build: ${forMemory}`),
   "the measured detail stays in the tooltip");
 
-// Another boss's task is queued: its machine's readings say what holds it.
+// Another boss's task is queued: the peer says what its machine holds its queue for.
+const says = (...holds) => ({ queue: { ranked: true, tasks: [], holds } });
+const memoryHold = "waiting for memory: 4.7 GiB available, the floor is 6.4 GiB";
+const diskHold = "waiting for disk space: 8.2 GiB free, the floor is 10 GiB";
+const budgetHold = "waiting for a free slot on this machine: 5 of 5 in use";
 held(machineWith(), [], null);
-held(machineWith({}, lowMemory), [], "waiting for memory", { load: { ...load4, queue_limit: 10 } });
-held(machineWith({ limits: { memory_floor: 40 * GIB } }), [], "waiting for memory");
-held(machineWith({}, { worktree_disks: [{ total: 100 * GIB, free: 8 * GIB }] }), [], "waiting for disk");
-held(machineWith({ tasks_running: 5 }), [], "machine at 5 of 5");
-held(machineWith({ tasks_running: 5, budgets: { enforced: { worker: 6 }, without: [] } }), [], null);
-const unbudgeted = { tasks_running: 5, budgets: { without: ["worker"] } };
-held(machineWith(unbudgeted), [], null);
-held(machineWith(unbudgeted, lowMemory), [], "waiting for memory");
+held(machineWith({}, lowMemory), [], "waiting for memory", { load: { ...load4, queue_limit: 10 }, ...says(memoryHold) });
+held(machineWith(), [], "waiting for disk", says(diskHold));
+held(machineWith({ tasks_running: 5 }), [], "machine at 5 of 5", says(budgetHold));
+assert(held(machineWith(), [], "waiting for memory", says(memoryHold, diskHold, budgetHold))
+  .includes("Also holding its queue: waiting for disk; machine at 5 of 5"));
+// Its machine's readings alone don't say its queue is held: that task may wait only for a folder,
+// the peer may start tasks whatever its floors (PROOFKIN_RESOURCE_FLOORS=off), or the count of a
+// Windows host's tasks has its WSL guests' too, one of its own and four of theirs.
+for (const machine of [
+  machineWith({}, lowMemory),
+  machineWith({}, { worktree_disks: [{ total: 100 * GIB, free: 8 * GIB }] }),
+  machineWith({ tasks_running: 5 }),
+]) assert(!held(machine, [], null).includes("olding its"));
 // An agent in WSL counted with its Windows host: the host's memory and budget don't hold its
 // queue, so only its own task's report says what does.
 const hosts = machineWith({ tasks_running: 5, budgets: { enforced: { win: 5 } } }, lowMemory);
@@ -133,7 +142,7 @@ for (const [text, hold] of [
 
 // Several: the next task's in the badge, the rest in the tooltip. Its place in the peer's queue
 // says which task is next.
-const both = held(machineWith({ tasks_running: 5 }, lowMemory), [queuedStep(forMemory)], "waiting for memory");
+const both = held(machineWith(), [queuedStep(forMemory)], "waiting for memory", says(memoryHold, budgetHold));
 assert(both.includes("Also holding its queue: machine at 5 of 5"));
 const later = queuedStep("waiting for disk space: 8.2 GiB free, the floor is 10 GiB (1 task ahead)", { id: 8, step: "docs" });
 const places = [{ place: 2, origin: { plan: 3, step: "docs" } }, { place: 1, origin: { plan: 3, step: "build" } }];
@@ -145,11 +154,15 @@ assert(two.includes("Also holding its queue: waiting for disk"));
 // the badge as it was, and the tooltip says them.
 const checks = held(machineWith({ checks_running: 2, checks_waiting: 1 }, { cpu_percent: 95 }), [], null);
 assert(checks.includes("Holding its machine's checks: waiting for CPU; waiting for a check slot"));
+assert(!held(machineWith({}, { cpu_percent: 95 }), [], null).includes("Holding its machine's checks"),
+  "busy processors hold nothing with no check waiting");
 
-// As before: every slot busy, nothing queued, only folder waits, or no readings (an older peer).
+// As before: every slot busy, nothing queued, only folder waits, or no hold reported (an older
+// peer).
 const crowded = machineWith({ tasks_running: 5 }, lowMemory);
-const allBusy = held(crowded, [queuedStep("waiting for a free slot on worker (next in line)")], null, { load: { ...load4, running: 4 } });
-assert(!allBusy.includes("holding its queue"));
+const allBusy = held(crowded, [queuedStep("waiting for a free slot on worker (next in line)")], null,
+  { load: { ...load4, running: 4 }, ...says(memoryHold) });
+assert(!allBusy.includes("olding its queue"));
 assert.equal(peerState({ ...peer, load: { ...load4, queued: 0 }, machine: crowded }, []).text, "1/4 busy");
 held(crowded, [queuedStep("waiting for folder proofkin: another task works there (next in line)")], null);
 held(undefined, [], null);

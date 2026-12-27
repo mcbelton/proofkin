@@ -935,6 +935,9 @@ struct PeerHandle {
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
+    /// What its machine holds its queue for, as its load last said (#4247); none from older
+    /// peers, or while it withholds its machine's readings.
+    queue_holds: Vec<String>,
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,

@@ -299,41 +299,33 @@ function reportedHold(progress) {
 }
 
 /** What holds the queue of `peer`, which has free slots of its own: `queue`, the words for the
- * next queued task first, and `checks`, those for what holds only its machine's checks. The next
- * of this agent's tasks there (`own`) says it best: a peer reports one hold for its whole queue,
- * apart from tasks waiting for a folder. Then its machine's own readings, in the order the peer
- * looks at them; not for an agent in WSL counted with its Windows host (#2268), which `budgets`
- * leaves out: those are the host's readings and budget, and hold none of its tasks. Both are
- * empty for a peer that reports none (an older release). */
+ * next queued task first, and `checks`, those for what holds only its machine's checks. Only the
+ * peer knows what holds its queue: this agent's tasks there (`own`) report it, and its load says
+ * it whoever's tasks wait (`queue.holds`; not from an older release). Its machine's readings
+ * can't tell: its tasks may wait only for a folder, it may start them whatever its floors, and
+ * its budget counts its own Proofkin home's tasks, not its WSL guests'. They tell what holds the
+ * checks waiting there, except for an agent in WSL counted with its Windows host (#2268), which
+ * `budgets` leaves out: those are the host's. */
 function peerQueueHolds(peer, own) {
   const places = peer.queue?.tasks ?? [];
   const place = (t) => places.find(({ origin }) => origin && (t.step
     ? origin.plan === t.plan && origin.step === t.step : origin.task === t.id))?.place ?? Number.MAX_SAFE_INTEGER;
   const waiting = own.filter((t) => t.progress?.phase === "queued").sort((a, b) => place(a) - place(b));
+  const reports = [...waiting.map((t) => t.progress),
+    ...(peer.queue?.holds ?? []).map((text) => ({ phase: "queued", text }))];
   const queue = new Map();
-  const checks = new Map();
-  for (const hold of waiting.map((t) => reportedHold(t.progress)).filter(Boolean)) {
+  for (const hold of reports.map(reportedHold).filter(Boolean)) {
     if (!queue.has(hold.kind)) queue.set(hold.kind, hold.words);
   }
+  const checks = [];
   const m = peer.machine;
-  const budget = m?.budgets?.enforced?.[peer.name];
-  if (budget != null || m?.budgets?.without?.includes(peer.name)) {
-    const add = (to, kind, used) => {
-      if (!queue.has(kind)) to.set(kind, holdWords(kind, used));
-    };
-    const crossed = machineCrossings(m).map(({ kind }) => kind);
-    // With every queued task waiting for a folder, its machine holds none of them.
-    const folders = waiting.filter(({ progress }) => progress.waiting === "folder"
-      || /(?:^|: )waiting for folder /.test(progress.text ?? "")).length;
-    if (folders < (peer.load?.queued ?? 0)) {
-      for (const kind of ["memory", "disk"]) if (crossed.includes(kind)) add(queue, kind);
-      if (budget != null && m.tasks_running >= budget) add(queue, "budget", `${m.tasks_running} of ${budget}`);
-    }
-    // The processors and check slots never keep a task from starting, only a check.
-    if (crossed.includes("cpu")) add(checks, "cpu");
-    if (m.checks_waiting > 0 && (m.check_slots == null || m.checks_running >= m.check_slots)) add(checks, "check");
+  const itsOwn = m?.budgets?.enforced?.[peer.name] != null || m?.budgets?.without?.includes(peer.name);
+  // The processors and check slots never keep a task from starting, only a check that waits.
+  if (itsOwn && m.checks_waiting > 0) {
+    if (machineCrossings(m).some(({ kind }) => kind === "cpu")) checks.push("cpu");
+    if (m.check_slots == null || m.checks_running >= m.check_slots) checks.push("check");
   }
-  return { queue: [...queue.values()], checks: [...checks.values()] };
+  return { queue: [...queue.values()], checks: checks.filter((kind) => !queue.has(kind)).map((kind) => holdWords(kind)) };
 }
 
 /** How busy the peer says it is, with the latest progress of our own tasks there, and what

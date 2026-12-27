@@ -284,6 +284,12 @@ pub enum Message {
         /// with its place in its whole queue (#1839). Older agents omit it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queue: Vec<QueuedTask>,
+        /// What the sender's machine holds its queue for while it has free slots, whoever's
+        /// tasks wait, in the words of a queued task's progress (#4247): what its next task
+        /// waits for first, then the rest. Empty when nothing does, as with only tasks that wait
+        /// for a folder, and when its machine's readings are withheld. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queue_holds: Vec<String>,
         /// The receiver's hourly task quota on the sender (#2205): none when the receiver may
         /// not delegate to it. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3216,6 +3222,7 @@ mod tests {
                 folders: None,
                 housekeeping: None,
                 queue: Vec::new(),
+                queue_holds: Vec::new(),
                 quota: None,
             }
         );
@@ -3240,6 +3247,7 @@ mod tests {
             folders: None,
             housekeeping: None,
             queue: Vec::new(),
+            queue_holds: Vec::new(),
             quota: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();

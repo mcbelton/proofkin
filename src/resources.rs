@@ -201,13 +201,25 @@ impl Gauge {
         volumes: &[PathBuf],
         limits: &ResourceLimits,
     ) -> Option<String> {
+        self.holds_with(work, volumes, limits).into_iter().next()
+    }
+
+    /// Every reason `work` can't start now, in the order [`Gauge::hold_with`] looks at them:
+    /// one for the memory, one for the disks and one for the processors.
+    pub(crate) fn holds_with(
+        &self,
+        work: Work,
+        volumes: &[PathBuf],
+        limits: &ResourceLimits,
+    ) -> Vec<String> {
+        let mut holds = Vec::new();
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         self.sample(&mut state, now);
         if let Some((total, available)) = state.memory {
             let floor = memory_floor(total, limits);
             if total > 0 && available < floor {
-                return Some(format!(
+                holds.push(format!(
                     "waiting for memory: {} available, the floor is {}",
                     gib(available),
                     gib_up(floor)
@@ -218,11 +230,12 @@ impl Gauge {
             if let Some(volume) = self.volume(&mut state, path, now) {
                 let floor = disk_floor(volume.total, limits);
                 if volume.total > 0 && volume.free < floor {
-                    return Some(format!(
+                    holds.push(format!(
                         "waiting for disk space: {} free, the floor is {}",
                         gib(volume.free),
                         gib_up(floor)
                     ));
+                    break;
                 }
             }
         }
@@ -231,11 +244,11 @@ impl Gauge {
             && let Some(cpu) = cpu_average(&state.cpu)
             && cpu > ceiling
         {
-            return Some(format!(
+            holds.push(format!(
                 "waiting for the processors: {cpu}% busy over the last minute, the ceiling is {ceiling}%"
             ));
         }
-        None
+        holds
     }
 
     /// The volume holding `path` as it is now, read again even if it was read recently.

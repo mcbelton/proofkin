@@ -25,6 +25,11 @@ pub struct PeerQueue {
     pub queued: u32,
     /// This agent's tasks there, the next to start first.
     pub tasks: Vec<QueuePlace>,
+    /// What its machine holds the queue for while it has free slots, whoever's tasks wait there,
+    /// as its load last said (#4247): what its next task waits for first, then the rest. Empty
+    /// for nothing, for an older peer and for one that withholds its machine's readings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<String>,
 }
 
 /// One of this agent's tasks in a peer's queue, and its place there.
@@ -80,7 +85,7 @@ impl Agent {
     /// they start there (#1839): as the peer says, or, for an older peer, the tasks it said it
     /// queued, in the order this agent sent them. None while it isn't connected.
     pub fn queue_at(&self, peer: &EndpointId) -> Option<PeerQueue> {
-        let (name, ranked, queued, reported) = {
+        let (name, ranked, queued, reported, holds) = {
             let peers = self.inner.peers.lock().unwrap();
             let handle = peers.get(peer)?;
             let queued = handle.load.map_or(0, |load| load.queued);
@@ -89,6 +94,7 @@ impl Agent {
                 handle.ranks,
                 queued,
                 handle.queue.clone(),
+                handle.queue_holds.clone(),
             )
         };
         let pending = self.inner.pending.lock().unwrap();
@@ -131,6 +137,7 @@ impl Agent {
             ranked,
             queued,
             tasks,
+            holds,
         })
     }
 }
