@@ -176,7 +176,8 @@ pub struct Observed {
     pub check: String,
     /// For a CI-fix round: the SHA-256 digest of each fixed check's exact name, as GitHub gives
     /// it. `check` only shows the names: redacted, cut and joined with ", ", they can be another
-    /// check's too. Empty from an older worker, or past [`MAX_CHECKS`].
+    /// check's too. Empty from an older worker, or past [`MAX_CHECKS`]: the round then never
+    /// counts as a fix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
     /// The test that failed, when its output names one.
@@ -2905,6 +2906,12 @@ mod tests {
         );
     }
 
+    /// [`Observed::ci_fix`] of the one check `check`, with its exact name's digest, as a round
+    /// records it.
+    pub(super) fn ci_fixed(check: &str, log: &str, commit: &str, files: &[String]) -> Observed {
+        Observed::ci_fix(check, log, commit, files).of_checks(&[sha256_hex(check.as_bytes())])
+    }
+
     pub(super) fn answer(lessons: Value) -> String {
         format!("```json\n{}\n```", json!({ "lessons": lessons }))
     }
@@ -2995,7 +3002,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let run = merged_run(&g.plan, &"b".repeat(40));
         let text = "Sum totals in integer cents: floats round, and tests::totals_add_up compares \
@@ -3051,7 +3058,7 @@ mod tests {
                 &g.trace,
                 "ship",
                 Some(12),
-                Observed::ci_fix("test", LOG, &g.fix, &fixed),
+                ci_fixed("test", LOG, &g.fix, &fixed),
             );
             let run = merged_run(&g.plan, &"b".repeat(40));
             assert!(g.gather(&Scripted::new(&[]), state, &run).await.is_empty());
@@ -3157,7 +3164,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let thread = Thread::new("src/report.rs:40", ["The fixture is stale."]);
         let review = Observed::review(vec![thread], &g.fix, &fixed).trusted(false);
@@ -3189,7 +3196,7 @@ mod tests {
         );
         // As a CI-fix round records its job's log...
         let log = format!("deploy\tRun deploy\t2026-12-06T22:49:12.1Z {long}");
-        let recorded = Observed::ci_fix("deploy", &log, &g.fix, &[]);
+        let recorded = ci_fixed("deploy", &log, &g.fix, &[]);
         assert!(!recorded.error.contains(&token));
         assert_eq!(recorded.error.chars().count(), MAX_LINE);
         told(&g.trace, "ship", Some(12), recorded);
@@ -3271,7 +3278,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("build", &log, &g.fix, &[]),
+            ci_fixed("build", &log, &g.fix, &[]),
         );
         let review = "c2".repeat(20);
         let said = "THREAD-TEXT: name the totals helper after what it sums";
@@ -3334,7 +3341,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let run = merged_run(&g.plan, &"b".repeat(40));
         let cites = json!([{ "pull_request": 12, "round": "ci-1", "commit": &g.fix[..7] }]);

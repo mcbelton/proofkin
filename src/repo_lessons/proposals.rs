@@ -2046,7 +2046,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::tests::{
-        FakeGithub, Gathering, LOG, answer, gathering, github, merged_run, run_git, told,
+        FakeGithub, Gathering, LOG, answer, ci_fixed, gathering, github, merged_run, run_git, told,
     };
     use super::super::{Observed, Thread, Trace, after_run, finish, lessons, merged_pulls};
     use super::*;
@@ -2105,7 +2105,7 @@ mod tests {
     ) -> Vec<String> {
         let trace = Trace::default();
         let fixed = ["src/lib.rs".to_owned()];
-        let fact = Observed::ci_fix("test", LOG, &g.fix, &fixed);
+        let fact = ci_fixed("test", LOG, &g.fix, &fixed);
         told(&trace, "ship", Some(number), fact);
         github.set(number, "MERGED", &g.merged);
         github.ran(&g.fix, "test", 1, "success");
@@ -3867,7 +3867,7 @@ mod tests {
         assert!(set_on(&g.profile, &g.repo, false, &owner(), "the command line").unwrap());
         assert!(!set_on(&g.profile, &g.repo, false, &owner(), "the command line").unwrap());
         assert!(!is_on(&g.profile, &g.repo).unwrap());
-        let fact = Observed::ci_fix("test", LOG, &g.fix, &[]);
+        let fact = ci_fixed("test", LOG, &g.fix, &[]);
         told(&g.trace, "ship", Some(12), fact);
         let run = merged_run(&g.plan, &"b".repeat(40));
         let model = Scripted::new(&[]);
@@ -3948,7 +3948,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("build", &log, &g.fix, &[]),
+            ci_fixed("build", &log, &g.fix, &[]),
         );
         let review = "c2".repeat(20);
         let said = format!("THREAD-TEXT: keep the deploy key {token} out of the code");

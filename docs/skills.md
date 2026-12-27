@@ -260,7 +260,8 @@ once, after GitHub confirms the merge and the commit it merged as. Its facts:
   merge commit CI ran for it ([#4149](https://github.com/mcbelton/proofkin/issues/4149)): the
   merge of the base that the round's own push published, or the pull request's merge commit
   when it merges the fix or that published merge. Checks are matched by a digest of their exact
-  names, since two names can look the same once redacted or cut.
+  names, since two names can look the same once redacted, cut or put on one line. A round
+  without those digests, as from an older worker, never counts.
   One whose check failed again on either is dropped, as is one whose check is missing,
   unfinished, skipped or cancelled there. A pass only in a re-run on that same commit doesn't
   count, since the check is flaky there, and a pass on a later commit, such as a later merge

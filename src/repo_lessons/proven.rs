@@ -7,14 +7,15 @@
 //! when that merges the fix, or that published merge of it. A check that failed first and passed
 //! when it ran again on the same commit is flaky, and one that passed only on a later commit,
 //! such as another merge into the fix, was fixed by that commit. A check whose first run can't
-//! be told doesn't count.
+//! be told doesn't count, nor does a fact without the digests of its checks' exact names, as an
+//! older worker's: the names it shows are cleaned, so each can be another check's too.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::{Github, Kind, MAX_NAME, MergedPull, Observed, full_commit, git, line};
+use super::{Github, Kind, MergedPull, Observed, full_commit, git, line};
 use crate::evidence::sha256_hex;
 use crate::github::Repo;
 
@@ -69,7 +70,8 @@ pub(super) async fn proven(
     let mut rounds = Vec::new();
     for round in &pull.rounds {
         if round.fact.kind == Kind::CiFix {
-            if unread.is_some() || !full_commit(&round.commit) {
+            let named = !round.fact.checks.is_empty() && full_commit(&round.commit);
+            if unread.is_some() || !named {
                 continue;
             }
             let passed = async {
@@ -171,26 +173,8 @@ async fn fixed(
             };
         }
     }
-    let named = named(fact);
     let passed = |check: &String| all.get(check) == Some(&Verdict::Passed);
-    Ok(!named.is_empty() && named.iter().all(passed))
-}
-
-/// The digests of the exact names of the checks `fact` names. An older worker's fact only shows
-/// the names, so it has none when what it shows can stand for another name: a cut one, several
-/// joined with ", ", which a name can hold too (as a matrix job's), or one with a "'" that was a
-/// backtick, or a "[" or "@" that starts what stands for redacted text or a login.
-fn named(fact: &Observed) -> Vec<String> {
-    if !fact.checks.is_empty() {
-        return fact.checks.clone();
-    }
-    let shown = &fact.check;
-    // A cut that left a space last lost it when the fact was cleaned again.
-    let cut = shown.chars().count() + 1 >= MAX_NAME;
-    if cut || shown.contains(", ") || shown.contains(['\'', '[', '@']) {
-        return Vec::new();
-    }
-    vec![sha256_hex(shown.as_bytes())]
+    Ok(!fact.checks.is_empty() && fact.checks.iter().all(passed))
 }
 
 /// How each check run and commit status went on `commit`. Checks of one name in several check
@@ -331,7 +315,7 @@ mod tests {
     use super::super::tests::{
         FakeGithub, Gathering, LOG, answer, facts_in, gathering, github, merged_run, run_git, told,
     };
-    use super::super::{Thread, gather_each, lessons, merged_pulls};
+    use super::super::{MAX_NAME, Thread, gather_each, lessons, merged_pulls};
     use super::*;
     use crate::factory::draft::tests::Scripted;
     use crate::pulls::ci::shown_name;
@@ -680,21 +664,16 @@ mod tests {
             },
         );
         assert_eq!(collides.await, REVIEW);
-        // An older worker's fact only joins the names: it counts if it can name only one check.
-        for (check, expected) in [
-            ("test", BOTH.as_slice()),
-            (joined.as_str(), REVIEW.as_slice()),
-        ] {
-            let old = offered_for(
-                |g| Observed::ci_fix(check, LOG, &g.fix, &[]),
-                |github, fix| {
-                    for name in ["test", named[0], named[1], &joined] {
-                        github.ran(fix, name, 1, "success");
-                    }
-                },
-            );
-            assert_eq!(old.await, expected, "{check}");
-        }
+        // An older worker's fact only joins the names.
+        let old = offered_for(
+            |g| Observed::ci_fix(&joined, LOG, &g.fix, &[]),
+            |github, fix| {
+                for name in [named[0], named[1], &joined] {
+                    github.ran(fix, name, 1, "success");
+                }
+            },
+        );
+        assert_eq!(old.await, REVIEW);
         // Nor do the checks a fact could keep stand in for too many.
         let many = vec!["test"; super::super::MAX_CHECKS + 1];
         let many = offered_for(
@@ -804,10 +783,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_workers_ci_fix_fact_without_check_digests_loads_and_is_not_offered() {
+        let other = "unit tests";
+        // Each is shown as `other` once cleaned, and so is `other` itself.
+        for failed in ["unit  tests", " unit tests", "unit tests ", other] {
+            let g = gathering().await;
+            let old = json!({ "kind": "ci_fix", "check": failed, "commit": g.fix });
+            let old: Observed = serde_json::from_value(old).unwrap();
+            told(&g.trace, "ship", Some(12), old);
+            review(&g);
+            let run = merged_run(&g.plan, &"b".repeat(40));
+            let kept = merged_pulls(&g.plan, &run, &g.trace);
+            assert_eq!(kept[0].rounds[0].fact.check, other, "{failed:?}");
+            let github = github("MERGED", &g.merged);
+            github.ran(&g.fix, other, 1, "success");
+            let (offered, notices) = gathered(&g, &github).await;
+            assert_eq!(offered, REVIEW, "{failed:?}");
+            assert!(notices.is_empty(), "{notices:?}");
+        }
+        // The digests tell such names apart.
+        let failed = "unit  tests";
+        for (ran, expected) in [(failed, BOTH.as_slice()), (other, REVIEW.as_slice())] {
+            let offered = offered(failed, |github, fix| github.ran(fix, ran, 1, "success"));
+            assert_eq!(offered.await, expected, "{ran:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_old_ci_fix_fact_without_its_commit_loads_and_is_not_offered() {
         let g = gathering().await;
         let old = json!({ "kind": "ci_fix", "check": "test", "error": "it failed" });
         let old: Observed = serde_json::from_value(old).unwrap();
+        let old = old.of_checks(&[sha256_hex(b"test")]);
         told(&g.trace, "ship", Some(12), old);
         review(&g);
         let github = github("MERGED", &g.merged);
