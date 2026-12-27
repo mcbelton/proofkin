@@ -1,7 +1,8 @@
 //! The chat memory's eval set (#2067; sections 10 and 11 of #2062): long synthetic
 //! conversations with probes, a harness that builds each probe's context as a question's
 //! context is built, and the gates CI holds it to, as unit tests of the crate's library, which
-//! every test job runs, but for the strict latency gate, which CI's `latency` job runs (#2324).
+//! every test job runs, but for the strict latency gate, an integration test
+//! (`tests/chat_memory_latency.rs`), which CI's `latency` job runs (#2324, #4185).
 //!
 //! - **The eval set** is data, committed in [`SET`], one file per conversation ([`Talk`]), made
 //!   by a seeded generator ([`generate`]): conversations of 50 to 200 turns ([`Said`]) answered
@@ -36,7 +37,10 @@
 //!   the normal test run, a debug build timed among the whole suite's tests, the p95 is
 //!   report-only. **The strict latency gate**, a p95 under [`BUILD_P95`], is a test of its own
 //!   that measures only when asked, with [`STRICT_LATENCY`] set: CI's `latency` job runs it
-//!   alone, in a release build. **The report** goes to [`REPORT`] (`.md` and `.json`), under
+//!   alone, in a release build. It is in `tests/chat_memory_latency.rs` and measures through
+//!   [`strict_latency_gate`], so that it uses the build of the library that the job's other
+//!   gates use (#4185). That function is all this module gives outside the crate, and nothing
+//!   in Proofkin calls it. **The report** goes to [`REPORT`] (`.md` and `.json`), under
 //!   `target/`, not committed: tokens per ask, summary faithfulness and the values the gates
 //!   measured.
 //!
@@ -45,7 +49,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +63,7 @@ use super::recall::{Asker, Recall};
 use super::{Conversation, Conversations, Message, With, turn_log};
 use crate::workiq::content::{Audience, Source};
 
+#[cfg(test)]
 mod generate;
 
 /// Where the eval set's files are, in the crate.
@@ -84,7 +88,8 @@ const BUILD_P95: Duration = Duration::from_millis(150);
 /// Under it the p95 is report-only, as a debug build timed among the whole suite's tests is as
 /// slow as the machine is busy.
 const BUILD_P95_CEILING: Duration = Duration::from_secs(2);
-/// The env flag that asks for the strict latency gate, as CI's `latency` job sets it.
+/// The env flag that asks for the strict latency gate, as CI's `latency` job sets it and
+/// `tests/chat_memory_latency.rs` reads it.
 const STRICT_LATENCY: &str = "PROOFKIN_STRICT_LATENCY";
 
 /// Whether recall@3 passes its gate: `held` of `of` is at least 0.9.
@@ -944,12 +949,11 @@ struct Measured {
     builds: Vec<Duration>,
 }
 
-/// Keeps the eval set's conversations in a new chats folder, makes their working memories, and
-/// builds and examines each probe's context.
-fn measure() -> Measured {
+/// Keeps the eval set's conversations in a new chats folder in `dir`, an empty folder, makes
+/// their working memories, and builds and examines each probe's context.
+fn measure(dir: &Path) -> Measured {
     let talks = load();
-    let dir = tempfile::tempdir().unwrap();
-    let store = Conversations::in_dir(dir.path().join("chats"), dir.path().join("audit.jsonl"));
+    let store = Conversations::in_dir(dir.join("chats"), dir.join("audit.jsonl"));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -1025,12 +1029,36 @@ fn measure() -> Measured {
     }
 }
 
-/// What the harness measured, once a process: the gates' test and, when asked, the strict
-/// latency gate read it. nextest runs each test in a process of its own, so a normal run
-/// measures it once only because one test checks every gate.
-fn measured() -> &'static Measured {
-    static MEASURED: OnceLock<Measured> = OnceLock::new();
-    MEASURED.get_or_init(measure)
+/// #2067, #2062 sections 10 and 11, the strict latency gate, on a run of the harness in `dir`,
+/// an empty folder: a probe's context (the working memory read, the pack with recall's excerpts
+/// over the chats' search index, without embeddings) is built in under 150 ms at the 95th
+/// percentile, each probe's timed five times after a warm-up. Says what it measured, as an
+/// error when that fails the gate.
+///
+/// For `tests/chat_memory_latency.rs` alone (#4185): it isn't part of Proofkin's API.
+pub fn strict_latency_gate(dir: &Path) -> Result<String, String> {
+    strict_gate(&measure(dir))
+}
+
+/// Whether the p95 of `measured` is under [`BUILD_P95`], in words.
+fn strict_gate(measured: &Measured) -> Result<String, String> {
+    let p95 = measured.p95();
+    let slowest = measured.builds.iter().max().copied().unwrap_or_default();
+    let said = format!(
+        "The context build's p95: {:.1} ms of {} builds, the slowest {:.1} ms, in a {} build.",
+        millis(p95),
+        measured.builds.len(),
+        millis(slowest),
+        build_kind()
+    );
+    if p95 < BUILD_P95 {
+        Ok(said)
+    } else {
+        Err(format!(
+            "{said} The strict latency gate needs it under {} ms.",
+            BUILD_P95.as_millis()
+        ))
+    }
 }
 
 /// The mean of `values`; 0 without one.
@@ -1617,12 +1645,13 @@ fn latency_ceiling(measured: &Measured) -> Vec<String> {
 /// latency gate's ceiling of 2 s.
 #[test]
 fn the_eval_set_measured_once_passes_every_gate_and_writes_its_report() {
-    let measured = measured();
-    let (markdown, json) = write_report(measured);
+    let dir = tempfile::tempdir().unwrap();
+    let measured = measure(dir.path());
+    let (markdown, json) = write_report(&measured);
     let failed = [
-        leak_gate(measured),
-        recall_gate(measured),
-        latency_ceiling(measured),
+        leak_gate(&measured),
+        recall_gate(&measured),
+        latency_ceiling(&measured),
     ]
     .concat();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
@@ -1726,31 +1755,29 @@ fn the_normal_runs_latency_is_report_only_and_fails_only_above_2_s() {
     );
 }
 
-/// #2067, #2062 sections 10 and 11, the strict latency gate: a probe's context (the working
-/// memory read, the pack with recall's excerpts over the chats' search index, without
-/// embeddings) is built in under 150 ms at the 95th percentile, each probe's timed five times
-/// after a warm-up. #2324: it measures only when asked, as CI's `latency` job asks, running it
-/// alone in a release build; the normal test run's p95 is report-only.
+/// #4185: the strict latency gate's verdict, which `tests/chat_memory_latency.rs` fails on: a
+/// p95 just under 150 ms passes and one of 150 ms fails, each saying the p95, the number of
+/// builds and the slowest.
 #[test]
-fn a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings() {
-    // Asked through an env flag, not #[ignore]: scripts/evidence.py counts an ignored test as
-    // unproven. Without the flag it measures nothing.
-    if std::env::var_os(STRICT_LATENCY).is_none() {
-        return;
-    }
-    let measured = measured();
-    let p95 = measured.p95();
-    let slowest = measured.builds.iter().max().copied().unwrap_or_default();
-    println!(
-        "The context build's p95: {:.1} ms of {} builds, the slowest {:.1} ms, in a {} build.",
-        millis(p95),
-        measured.builds.len(),
-        millis(slowest),
-        build_kind()
-    );
+fn the_strict_latency_gate_passes_under_150_ms_and_fails_from_150_ms() {
+    let timed = |p95: Duration| {
+        let mut builds = vec![p95; 19];
+        builds.push(Duration::from_millis(900));
+        strict_gate(&Measured {
+            talks: Vec::new(),
+            probes: Vec::new(),
+            builds,
+        })
+    };
+    let passed = timed(Duration::from_micros(149_900)).unwrap();
     assert!(
-        p95 < BUILD_P95,
-        "p95 {p95:?} of {} builds; the slowest took {slowest:?}",
-        measured.builds.len()
+        passed.starts_with("The context build's p95: 149.9 ms of 20 builds, the slowest 900.0 ms"),
+        "{passed}"
+    );
+    let failed = timed(BUILD_P95).unwrap_err();
+    assert!(
+        failed.starts_with("The context build's p95: 150.0 ms of 20 builds, the slowest 900.0 ms")
+            && failed.ends_with("The strict latency gate needs it under 150 ms."),
+        "{failed}"
     );
 }

@@ -13,7 +13,7 @@
     {
       "id": "CI-STRICT-LOAD-BUDGET",
       "area": "ci",
-      "claim": "The web UI's strict first-view load budget, its GETs answered within 1.5 s in all, runs in CI's latency job, after the chat memory's latency gate, in a release build of the load budget's two tests alone, one at a time, with PROOFKIN_STRICT_LOAD_BUDGET set; nothing else sets that flag, so the suite's run holds them only to a 10 s ceiling, while their request and byte budgets hold everywhere (issue #3182).",
+      "claim": "The web UI's strict first-view load budget, its GETs answered within 1.5 s in all, runs in CI's latency job, after the chat memory's latency gate, in a release build, the load budget's two tests alone in a step of their own, one at a time, with PROOFKIN_STRICT_LOAD_BUDGET set; nothing else sets that flag, so the suite's run holds them only to a 10 s ceiling, while their request and byte budgets hold everywhere (issue #3182).",
       "tests": [
         "build_profiles::the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job"
       ]

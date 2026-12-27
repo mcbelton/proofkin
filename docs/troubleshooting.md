@@ -967,6 +967,8 @@ each job does to stay short (issue #1120):
   memory's strict latency gate (a context built in under 150 ms at p95) and the web UI's
   strict load budget in a release build, alongside `test`, so the suite never slows them.
   Its build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
+  It builds once for all its gates, and its summary has each one's time
+  ([CI's strict latency gates](check-time.md#cis-strict-latency-gates), #4185).
 - **The whole-page tests at two times of day, off pull requests** (#3612). `whole-page.yml`
   runs the web UI's whole-page tests at both 00:30 and 12:00 UTC, on pushes to `main`,
   nightly at 05:00 UTC and by hand, never on a pull request or a batch branch, so their CI

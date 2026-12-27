@@ -59,7 +59,9 @@ pub use crate::shelves::is_id;
 
 pub mod context;
 pub mod embed;
-#[cfg(test)]
+// Built outside tests too, for the strict latency gate alone: what only the unit tests read of
+// the harness is unused there.
+#[cfg_attr(not(test), allow(dead_code))]
 mod evals;
 mod folder;
 pub mod index;
@@ -67,6 +69,9 @@ pub mod memory;
 pub mod recall;
 pub mod receipts;
 mod turn_log;
+
+#[doc(hidden)]
+pub use evals::strict_latency_gate;
 
 /// The most conversations kept at hand; starting one past it archives the one least recently
 /// active that isn't pinned or answering.

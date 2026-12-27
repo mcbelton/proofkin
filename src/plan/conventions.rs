@@ -3289,6 +3289,7 @@ mod tests {
         assert_eq!(read.checks, Some(PlanChecks::Ci));
         assert_eq!(read.verify, ["fmt", "clippy"]);
         assert!(read.wait_on_overlap);
+        assert_eq!(read.fan_in_timeout, Some(45 * 60));
         assert!(
             read.text.contains(
                 "Implementation steps run only the tests they add or change, by name, never the \
