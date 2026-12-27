@@ -499,6 +499,13 @@ In **Settings › GitHub and the tracker › Lessons pull requests**, each row s
 waits from the moment it opens, starting with *waiting for GitHub checks to finish*
 (#3448). `GET /api/lessons/pulls` gives each `pull_request`'s `waiting` reason and
 `next_look`, the next scheduled check in RFC 3339 format. A GitHub event can bring it forward.
+As soon as you approve its merge, `asking` is false and `approved` gives the commit you approved
+(#3995), while the boss knows the branch is still at it. The row then says only *Approved at
+commit 1a2b3c4d5e6f: the boss checks it again before merging*, with nothing of an earlier repair.
+Once its head moves, `approved` is left out, the approval no longer counts, and the boss asks
+again once the new head is ready, with that commit in `asked`. While the boss leaves the pull
+request to you, `approved` is left out too, as the boss merges nothing then: the row says only
+why it is left to you.
 The row shows how many review threads are open and whether a repair round takes them or
 they wait for you. After a repair, the boss checks the new head before asking for approval.
 
@@ -540,7 +547,8 @@ updated as the worker reports:
 - Once the boss stops: *Warning: left to you after repair round 5 of 5 by bob: …*, with why
   and what to do.
 - Under `ask`, that its merge still needs your approval; once the repaired head is ready, the
-  commit to approve, with **Approve merge…**.
+  commit to approve, with **Approve merge…**. Once you approve, the row drops that line and
+  says only that it is approved, at the head you approved, while the branch stays there (#3995).
 
 - **One worker at a time.** The assignment is saved before its task is sent. After the boss
   restarts, it waits for the same task on the same worker again rather than sending another:
@@ -562,16 +570,27 @@ updated as the worker reports:
 - **A round that acts on nothing isn't counted** (#3188). A round with no open review thread
   it acts on, CI green and no conflict ends without a commit or a reply, and doesn't use up
   one of the 5 rounds.
-- **No worker?** The pull request waits, and the feed says why (#2854), once until that changes. It names each
-  connected peer that shares a folder linked to the repository with the first condition it
-  misses: it isn't yours, runs a release older than v0.56.22, is paused, doesn't serve Copilot,
+- **No worker of your own?** The pull request waits, and the feed says why (#2854, #3995), once
+  until that changes. While a connected peer can run a round you confirm, it doesn't say that no
+  worker can repair it. It says what is true and what you can do, lightest first: none of your
+  own workers can repair it by itself; **Address now…** runs one round on
+  a worker you pick, such as `bob`, after you confirm, and grants it nothing lasting; or mark
+  a peer yours so repairs start by themselves, which also grants it Microsoft 365 as you,
+  knowledge topics and MCP servers. For example: *3 review threads open: none of your own
+  workers can repair it by itself. Address now… runs one round on a worker you pick, such as
+  bob, after you confirm; or mark a peer yours so repairs start by themselves (that also
+  grants it Microsoft 365 as you, knowledge topics and MCP servers)*. What your own peers miss
+  follows *by itself*, in parentheses. No next round starts by itself then, so it doesn't wait
+  30 minutes to say so. `waits_for_worker` in `/api/lessons/pulls` is true while it waits for
+  that choice. The web UI's **Needs you** strip lists it meanwhile, with a button that goes to
+  its row, until a round starts or the wait ends. Only when no connected peer can run even a
+  round you confirm do the row and the feed say that no worker can repair it. They then name
+  each connected peer that shares a folder linked to the repository with the first
+  condition it misses: it runs a release older than v0.56.22, is paused, doesn't serve Copilot,
   shares the folder with pull request steps off, without worktrees or read-only, or its queue is
-  full; and the repair's worker, while it isn't connected. For example: *belton-devbox,
-  belton-devbox2 and 6 others share proofkin but aren't yours*. For a peer that isn't yours, it
-  says how to make it yours: mark it yours in Settings › Peers and allowlist
-  (`proofkin peers allow <peer> --own`), or have it prove one of your GitHub accounts
-  (`proofkin peers mine`). That grants it what your own peers get, such as Microsoft 365 as you,
-  knowledge topics and MCP servers, so the boss never does it by itself. With no peer sharing a
+  full; and the repair's worker, while it isn't connected. For a peer that isn't yours, they also
+  say so: *tablet shares proofkin but isn't yours, and is paused*. The **Lessons** dialog and the
+  worker picker list each peer this way whenever a repair is needed. With no peer sharing a
   linked folder, it says how to add one: share a folder linked to the repository with
   `proofkin share pull-requests <folder>` from your own peer. `/api/lessons/pulls` lists each
   pull request's peers the same way, those that may repair it first, in `workers`.
@@ -579,10 +598,15 @@ updated as the worker reports:
   starts its lessons pull requests' repairs by itself: `automatic`, the default, as above;
   `ask`, where no round starts by itself and the row says what needs a repair and that
   **Address now** runs a round; or `off`, where no round starts by itself and the row says
-  only why it waits, as before repairs existed. A round already running ends as it would. The
-  repository's **Lessons** button sets it, under **Repairs of its lessons pull requests**.
+  only why it waits, as before repairs existed. Once you switch from `automatic`, the web UI no
+  longer says that marking a peer yours starts repairs by themselves, only that **Address now…**
+  then needs no confirmation,   even before the boss looks again. A round already running
+    ends as it would. The repository's **Lessons** button sets it, under **Repairs of its lessons
+    pull requests**.
 - **Address now** (#2889) runs one repair round now, in every mode, and counts it toward the 5:
-  on the worker you pick, or the first that may repair it. It skips the 30-minute wait after a
+  on the worker you pick, or the first that may repair it. When none of your own workers can
+  repair it, it is the light choice: one round on a worker you pick, after you confirm, that
+  grants nothing lasting (#3995). It skips the 30-minute wait after a
   round that left the head as it was, and starts again a repair the boss stopped and left to
   you, but not one that used all its rounds, and nothing while a round runs, the pull request is
   held, its merge setting is `off`, or it doesn't need a repair: it says why instead. An ask
@@ -598,8 +622,10 @@ updated as the worker reports:
   **Address now…** while it needs a repair (`repair_needed` in `/api/lessons/pulls`), isn't
   held, has no round sent or running, and the boss hasn't stopped after its 5 rounds. It says
   why the pull request waits and lists the workers that may repair it first, the first picked,
-  then each other peer with what it misses; only a peer that isn't yours but misses nothing
-  else can be picked among those. Picking one of those, or a pick the agent answers needs
+  then each other peer with what it misses; its first line says why the pull request waits in
+  the row's words, so it says that no worker can repair it only when none it lists can be
+  picked; only a peer that isn't yours but misses nothing else can be picked among those.
+  Picking one of those, or a pick the agent answers needs
   confirming, asks first: for this round only, that peer pushes to the pull request's branch
   with its own GitHub account, under the lessons-only scope checks and the merge gate.
   **Run this round on** it starts the round; **Mark yours…** opens its allowlist entry instead,
@@ -614,9 +640,9 @@ updated as the worker reports:
 
 #### What each peer misses
 
-When no worker can repair the pull request (#2854), the feed, the row and the **Lessons**
-dialog say why for each connected peer that shares a folder linked to the repository, naming
-the first of these conditions the peer doesn't meet, in this order:
+Each connected peer that shares a folder linked to the repository is listed, in the **Lessons**
+dialog and where you pick a worker, with the first of these conditions it doesn't meet (#2854),
+in this order:
 
 1. **Not yours**: the peer isn't [one of your own](internet-p2p.md#your-own-peers).
 2. **Older than v0.56.22**.
@@ -629,19 +655,36 @@ the first of these conditions the peer doesn't meet, in this order:
 
 The repair's own worker, while it isn't connected, is named as not connected.
 
-Peers with the same reason are grouped, for example: *no worker can repair it: bob, desk and 6
-others share shop but aren't yours*. A peer that is yours is named with its own reason. When
-no connected peer shares a linked folder, the message says so and how to share one, as before.
+When no worker can repair it, the feed and the row group peers with the same reason, for example:
+*bob, desk and 6 others share shop but aren't yours, and are paused*. A peer that is yours is
+named with its own reason. A peer that misses only being yours can run a round you confirm, so
+they offer that first instead, and name only what your own peers miss (#3995). When no connected
+peer shares a linked folder, the message says so and how to share one, as before.
 
-For *not yours*, it says how to make the peer yours and what that grants:
+For a peer that misses only being yours, the **Lessons** dialog names the light choice first and
+the heavier one second. While **Address now…** can't run a round (one runs already, the boss
+stopped after its 5 rounds, or the pull request is held), it names only the second:
 
-- mark it yours in **Settings › Peers and allowlist** (**This is one of my own machines or
-  agents** in its **Change…**), or have it
-  [prove one of your GitHub accounts](internet-p2p.md#proven-github-accounts);
-- that grants it what your own peers get: Microsoft 365 as you, knowledge topics, MCP servers
-  and the linked repositories' folders without a GitHub check.
+- **Address now…** runs one round on a worker you pick, after you confirm, and grants nothing
+  lasting;
+- or mark the peer yours in **Settings › Peers and allowlist** (**This is one of my own
+  machines or agents** in its **Change…**), or have it
+  [prove one of your GitHub accounts](internet-p2p.md#proven-github-accounts), so that repairs
+  start by themselves. That grants it what your own peers get: Microsoft 365 as you,
+  knowledge topics, MCP servers and the linked repositories' folders without a GitHub check.
 
 Proofkin never marks a peer yours by itself.
+
+#### Needs you
+
+With repairs set to **Automatic**, while a lessons pull request needs a repair, no round runs,
+none of your own workers can take it and another peer can once you confirm, it waits for this
+choice. The **Needs you** strip in the Tasks pane then lists it, with a button to its row in
+**Settings › GitHub and the tracker › Merging**. It leaves the strip once a round starts, or the
+pull request is held, merged or closed. When a peer connects, goes away or is marked yours, the
+strip follows at the boss's next look at the pull request, within 5 minutes; **Check now** on the
+row looks at once. With **Ask me** or **Off** nothing starts by itself, so the strip doesn't list
+it: the row offers **Address now…**.
 
 #### The repair mode and Address now
 
@@ -665,8 +708,9 @@ worker:
   only after you confirm. The confirmation says what that peer then does: it pushes to the
   pull request's branch with its own GitHub account, under the same lessons-only scope checks
   and the merge gate. It offers **Mark yours…**, which opens that peer's entry in **Settings ›
-  Peers and allowlist**, and says what marking grants: account-backed MCP offers, and linked
-  repositories' folders without a GitHub check. Confirming for this round marks nothing.
+  Peers and allowlist**, and says what marking grants: Microsoft 365 as you, knowledge
+  topics, MCP servers, and linked repositories' folders without a GitHub check. Confirming for
+  this round marks nothing.
 
 **Address now…** is you asking for a round now, so the round addresses every open review
 thread, those an earlier round tried included (#3188). When a refusal of an earlier round is
@@ -874,9 +918,12 @@ For a compaction the boss can't verify as its own, the row offers **Decline…**
 **Hold**, and says whether new lessons wait for it or, 24 hours after its creation, are fitted.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
-approval is for that commit, and is refused once the boss asks about another. **Hold** stops
+approval is for that commit, and is refused once the boss asks about another. Right after you
+approve, the row says only that it is approved, and names the head you approved; it no longer
+says that its merge still needs your approval. **Hold** stops
 the boss merging one until you **Release…** it, even while it is following it. While a repair
-is needed and none runs, the row says what needs it and why no worker takes it, and offers
+is needed and none runs, the row says what needs it and what you can do, **Address now…**
+first, or why no worker can take it, and offers
 **Address now** ([the repair mode and Address now](#the-repair-mode-and-address-now)).
 
 It says so when the repository keeps no skills yet. Lessons and their evidence show as plain

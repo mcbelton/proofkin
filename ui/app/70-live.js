@@ -296,10 +296,11 @@ async function loadState() {
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
       releases: s.releases ?? [],
       backlogNeedsYou: s.backlog_needs_you ?? [],
+      lessonsNeedYou: s.lessons_need_you ?? [],
       inboxCounts: s.seq < inboxCountsShown().seq ? state.inboxCounts : {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
-          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you).length
+          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases, s.backlog_needs_you, s.lessons_need_you).length
           : s.counts?.needs_you,
         inbox_error: s.counts?.inbox_error,
       },
@@ -488,7 +489,7 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you"]);
+const STATE_EVENTS = new Set(["me", "peers", "feed", "task", "tasks", "approvals", "approval-review-changed", "release-flows", "backlog-needs-you", "lessons-need-you"]);
 let heldEvents = [];
 let snapshotSeq;
 /** The `seq` of the Inbox event whose counts show: an older snapshot doesn't replace them. A
@@ -498,7 +499,7 @@ function inboxCountsShown() {
 }
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
-const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you"]);
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows", "backlog-needs-you", "lessons-need-you"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   const inboxCounts = msg.collection === "inbox" && msg.inbox_counts;
@@ -819,6 +820,10 @@ function applyEvent(msg) {
   }
   else if (msg.type === "backlog-needs-you") {
     state.backlogNeedsYou = msg.backlog_needs_you;
+    requestRedraw("needs-you");
+  }
+  else if (msg.type === "lessons-need-you") {
+    state.lessonsNeedYou = msg.lessons_need_you;
     requestRedraw("needs-you");
   }
   else if (msg.type === "approvals") {
