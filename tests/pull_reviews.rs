@@ -1548,7 +1548,7 @@ impl Fixture {
         bare_git(&self.reviewer.origin, &["rev-parse", BRANCH])
     }
 
-    fn merge_main_as_contributor(&self) -> String {
+    fn contributor(&self) -> PathBuf {
         let root = self.dir.path();
         let contributor = root.join("contributor");
         git(
@@ -1565,20 +1565,29 @@ impl Fixture {
             &contributor,
             &["config", "user.email", "contributor@example.test"],
         );
-        fs::write(contributor.join("from-main.txt"), "New work on main").unwrap();
-        git(&contributor, &["add", "from-main.txt"]);
-        git(&contributor, &["commit", "-qm", "Base advanced"]);
-        git(&contributor, &["push", "-q", "origin", "main"]);
+        contributor
+    }
+
+    fn merge_main_as_contributor(&self) -> String {
+        self.merge_main_file(&self.contributor(), "from-main.txt")
+    }
+
+    fn merge_main_file(&self, contributor: &Path, file: &str) -> String {
+        git(contributor, &["switch", "-q", "main"]);
+        fs::write(contributor.join(file), "New work on main").unwrap();
+        git(contributor, &["add", file]);
+        git(contributor, &["commit", "-qm", "Base advanced"]);
+        git(contributor, &["push", "-q", "origin", "main"]);
         git(
-            &contributor,
-            &["switch", "-q", "-c", "updated", &format!("origin/{BRANCH}")],
+            contributor,
+            &["switch", "-q", "-C", "updated", &format!("origin/{BRANCH}")],
         );
-        git(&contributor, &["merge", "-q", "--no-edit", "main"]);
+        git(contributor, &["merge", "-q", "--no-edit", "main"]);
         git(
-            &contributor,
+            contributor,
             &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
         );
-        git(&contributor, &["rev-parse", "HEAD"])
+        git(contributor, &["rev-parse", "HEAD"])
     }
 
     /// The [`round_check`] runs on a README with `readme`: each check's name and whether
@@ -4758,6 +4767,40 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 Some(&json!({"head": head, "behind": 0}))
             );
             assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_update_rejected_as_non_fast_forward_merges_again_on_the_remote_head_once() {
+    with_fake_github(
+        "an_update_rejected_as_non_fast_forward_merges_again_on_the_remote_head_once",
+        true,
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let main = f.advance_main("from-main.txt", "New work on main");
+            let other = f.contributor();
+            git(
+                &other,
+                &["switch", "-qc", "other", &format!("origin/{BRANCH}")],
+            );
+            fs::write(other.join("review.txt"), "Another peer's fix").unwrap();
+            git(&other, &["add", "review.txt"]);
+            git(&other, &["commit", "-qm", "Address review comments"]);
+            git(&other, &["push", "-q", "origin", "other"]);
+            let reviewed = git(&other, &["rev-parse", "HEAD"]);
+            f.state["pushRefusal"] = json!("non-fast-forward");
+            f.state["moveHeadOnRefusal"] = json!(reviewed);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "ci=off");
+            run.says("push rejected; merging main again").await;
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(push_attempts(gh).len(), 2);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", BRANCH]),
+                format!("{reviewed} {main}")
+            );
             f.shutdown().await;
         },
     );
@@ -8701,6 +8744,186 @@ fn a_moved_head_leaves_review_threads_to_people() {
     with_fake_gh("a_moved_head_leaves_review_threads_to_people", async |gh| {
         leaves_reviews_to_people(gh, Mode::MovedHead).await
     });
+}
+
+#[test]
+fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_round() {
+    with_fake_gh(
+        "a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_round",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let dir = f.contributor();
+            // Two merges between reads, then another during the restarted round.
+            f.merge_main_file(&dir, "before-first.txt");
+            let mut moves = Vec::new();
+            for file in ["first.txt", "second.txt"] {
+                moves.push(f.merge_main_file(&dir, file));
+                f.reviewer.release_run.notify_one();
+                wait_for("the review model on the merged head", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == moves.len() + 1
+                        || !f.summaries().is_empty()
+                })
+                .await;
+                assert!(f.summaries().is_empty(), "{:?}", f.summaries());
+                assert!(f.calls("ReplyToReviewThread").is_empty());
+            }
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            let first = "review rounds 1 of 3, CI fixes 0 of 2): addressing";
+            let mut cards = progress.iter();
+            for merged in &moves {
+                assert!(cards.any(|p| p.text.contains(first)));
+                let note = format!(
+                    "head moved (main merged in): addressing the comments again on `{}`",
+                    &merged[..7]
+                );
+                assert!(cards.any(|p| p.text.contains(&note)));
+            }
+            assert!(cards.any(|p| p.text.contains(first)));
+            assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                f.parent_and_readme(&f.head()),
+                (moves.pop().unwrap(), "valid reviewed work".into())
+            );
+            assert_eq!(f.summaries().len(), 1);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            assert_eq!(f.calls("ResolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_closed_during_review_reports_closure_even_if_main_was_merged_in() {
+    with_fake_gh(
+        "a_pull_request_closed_during_review_reports_closure_even_if_main_was_merged_in",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let merged = f.merge_main_as_contributor();
+            f.state["state"] = json!("CLOSED");
+            f.save();
+            f.reviewer.release_run.notify_one();
+            let (done, progress) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            assert!(!done.ok);
+            let closed = "the pull request closed while addressing comments";
+            assert!(progress.iter().any(|p| p.text.contains(closed)));
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert!(
+                body.contains(closed) && !body.contains("head moved"),
+                "{body}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(f.head(), merged);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+enum ContributorChange {
+    Commit,
+    ManualResolution,
+    KeepOurs,
+}
+
+async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
+    let (mut f, run) = round_about_to_start(gh, false).await;
+    wait_for("the review model", || {
+        f.reviewer.calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let dir = f.contributor();
+    if !matches!(change, ContributorChange::Commit) {
+        fs::write(dir.join("README.md"), "valid change on main\n").unwrap();
+        git(&dir, &["commit", "-qam", "Change the same line on main"]);
+        git(&dir, &["push", "-q", "origin", "main"]);
+    }
+    git(
+        &dir,
+        &["switch", "-q", "--detach", &format!("origin/{BRANCH}")],
+    );
+    if !matches!(change, ContributorChange::Commit) {
+        git(&dir, &["merge", "--no-commit", "-X", "ours", "main"]);
+        if matches!(change, ContributorChange::ManualResolution) {
+            fs::write(dir.join("README.md"), "valid manual resolution\n").unwrap();
+        }
+    } else {
+        fs::write(dir.join("other.txt"), "unrelated work\n").unwrap();
+    }
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "Contributor update"]);
+    if matches!(change, ContributorChange::KeepOurs) {
+        assert_eq!(
+            git(&dir, &["rev-parse", "HEAD:README.md"]),
+            git(&dir, &["rev-parse", "HEAD^1:README.md"])
+        );
+    }
+    git(
+        &dir,
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
+    );
+    let moved = f.head();
+    f.state["headAuthor"] = json!("another-login");
+    f.save();
+    f.reviewer.release_run.notify_one();
+    wait_for("the stopped review's summary", || !f.summaries().is_empty()).await;
+    f.wait_polls(2).await;
+    let progress = f.finish(run, false).await;
+    let names_move = |text: &str| {
+        says_needs_person(text) && text.contains(&moved[..7]) && text.contains("another-login")
+    };
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.waiting == Some(Waiting::Person) && names_move(&p.text))
+    );
+    let summaries = f.summaries();
+    assert_eq!(summaries.len(), 1);
+    let body = summaries[0]["body"].as_str().unwrap();
+    assert!(names_move(body), "{body}");
+    assert_eq!(tried_in(body), ["fix-initial"]);
+    assert_eq!(f.head(), moved);
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+    assert!(f.calls("ReplyToReviewThread").is_empty());
+    assert!(f.calls("ResolveReviewThread").is_empty());
+    f.shutdown().await;
+}
+
+#[test]
+fn an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login() {
+    with_fake_gh(
+        "an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login",
+        async |gh| review_stopped_by_contributor(gh, ContributorChange::Commit).await,
+    );
+}
+
+#[test]
+fn a_merge_resolution_changing_a_reviewed_file_stops_the_review() {
+    with_fake_gh(
+        "a_merge_resolution_changing_a_reviewed_file_stops_the_review",
+        async |gh| review_stopped_by_contributor(gh, ContributorChange::ManualResolution).await,
+    );
+}
+
+#[test]
+fn resolving_a_reviewed_file_by_keeping_the_branch_version_still_stops_the_review() {
+    with_fake_gh(
+        "resolving_a_reviewed_file_by_keeping_the_branch_version_still_stops_the_review",
+        async |gh| review_stopped_by_contributor(gh, ContributorChange::KeepOurs).await,
+    );
 }
 
 #[test]
@@ -17716,25 +17939,22 @@ fn fail_checks_after_rounds(f: &mut Fixture, used_up: bool) -> Profile {
     let profile = f.queue_profile(PlanMergeQueue::Off);
     f.fail_ci_here();
     f.state["mergeStateStatus"] = json!("UNSTABLE");
-    let mut conversation: Vec<Value> = (1..=3)
-        .map(|n| {
-            recorded_round(
-                &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
-                &format!("earlier-{n}"),
-            )
-        })
-        .collect();
+    if used_up {
+        f.state["conversation"] = used_up_conversation(f);
+    }
+    f.save();
+    profile
+}
+
+fn used_up_conversation(f: &Fixture) -> Value {
+    let mut conversation = three_earlier_rounds();
     for head in [f.reviewer.initial.as_str(), NOT_ON_BRANCH] {
-        conversation.push(json!({
+        conversation.as_array_mut().unwrap().push(json!({
             "author": {"login": "Worker", "__typename": "User"},
             "body": format!("Fixed CI: `{JOB}`.\n\n<!-- proofkin-ci-round: {head} -->"),
         }));
     }
-    if used_up {
-        f.state["conversation"] = json!(conversation);
-    }
-    f.save();
-    profile
+    conversation
 }
 
 #[test]
@@ -21059,6 +21279,310 @@ impl proofkin::github_policy::GithubPolicy for PushesWithRepoAccount {
     }
 }
 
+async fn review_member(
+    f: &Fixture,
+    member_key: SecretKey,
+    version: &str,
+) -> (Agent, Arc<HandedRound>) {
+    let root = f.dir.path();
+    let clone = root.join("member-clone");
+    let origin = f.reviewer.origin.to_str().unwrap();
+    git(root, &["clone", "-q", origin, clone.to_str().unwrap()]);
+    git(&clone, &["config", "core.autocrlf", "false"]);
+    let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "member").unwrap();
+    // The round history is scoped to the repository's GitHub account, not the agent.
+    profile.config.github.clone_from(&f.profile.config.github);
+    profile.save().unwrap();
+    let mut config = AgentConfig::new("member", member_key);
+    config.version = version.to_owned();
+    config.network = Network::Local;
+    config.repos_path = Some(profile.repos_path());
+    config.worktrees_dir = profile.worktrees_dir();
+    let check = f.signed_work.checks[0].command.clone();
+    let share = config
+        .shares
+        .add_with(
+            "app",
+            &clone,
+            Access::Full,
+            [(CHECK.to_owned(), check)].into(),
+            true,
+        )
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: share.name.clone(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: share.path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    config.shares.set_pull_requests("app", true, true).unwrap();
+    config
+        .shares
+        .set_review_from("app", &["writer".into(), "maintainer".into()])
+        .unwrap();
+    config.pulls = Some(Arc::new(FastPulls(
+        ProfilePulls::new(profile),
+        f.mode,
+        Mutex::new(None),
+        f.checks_start_wait.clone(),
+        f.approvals.clone(),
+        f.actions.clone(),
+    )));
+    let member_model = Arc::new(HandedRound::default());
+    config.executor = Some(member_model.clone());
+    config.github_policy = Some(Arc::new(PushesWithRepoAccount));
+    let mut allowed = f.worker.trusted().get(&f.boss.id()).unwrap().clone();
+    allowed.can_upgrade = false;
+    config.trust.allow(allowed);
+    let (member, _member_events) = Box::pin(Agent::bind(config)).await.unwrap();
+    f.boss.connect(member.addr()).await.unwrap();
+    wait_for("the boss to see the member can push to acme/app", || {
+        f.boss.peers().iter().any(|peer| {
+            peer.name == "member"
+                && peer.shares.iter().any(|share| {
+                    share.name == "app"
+                        && share
+                            .github_check
+                            .as_ref()
+                            .is_some_and(|check| check.ok && check.repo_account)
+                })
+        })
+    })
+    .await;
+    (member, member_model)
+}
+
+#[test]
+fn an_asked_for_review_moves_off_a_full_machine_and_runs_once_on_the_new_peer() {
+    with_fake_gh(
+        "an_asked_for_review_moves_off_a_full_machine_and_runs_once_on_the_new_peer",
+        async |gh| queued_review_move(gh, ReviewMove::Address).await,
+    );
+}
+
+#[test]
+fn try_another_round_moves_with_the_review_even_after_both_budgets_are_spent() {
+    with_fake_gh(
+        "try_another_round_moves_with_the_review_even_after_both_budgets_are_spent",
+        async |gh| queued_review_move(gh, ReviewMove::Retry).await,
+    );
+}
+
+#[test]
+fn a_peer_too_old_to_take_the_requested_review_leaves_a_warning_on_the_card() {
+    with_fake_gh(
+        "a_peer_too_old_to_take_the_requested_review_leaves_a_warning_on_the_card",
+        async |gh| queued_review_move(gh, ReviewMove::Older).await,
+    );
+}
+
+enum ReviewMove {
+    Address,
+    Retry,
+    Older,
+}
+
+async fn queued_review_move(gh: &Path, case: ReviewMove) {
+    let older = matches!(case, ReviewMove::Older);
+    let retry = matches!(case, ReviewMove::Retry);
+    let machine = gh.join("worker-machine");
+    let limits = Profile::open_in(&gh.join("limits"), "worker").unwrap();
+    limits.save().unwrap();
+    limits
+        .update_limits(
+            &proofkin::protocol::ResourceLimits {
+                machine_tasks: Some(1),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let mut f = Fixture::build(
+        gh,
+        Mode::Replies,
+        vec![thread("fix", "writer", "User")],
+        None,
+        None,
+        Some("0.56.41"),
+        |worker, _| {
+            worker.machine_home = Some(machine);
+            worker.pause_profile = Some(limits);
+        },
+    )
+    .await;
+    // Neither worker can act automatically: the thread was tried, or both budgets ran out.
+    f.state["conversation"] = if retry {
+        used_up_conversation(&f)
+    } else {
+        json!([recorded_review_round("fix-initial")])
+    };
+    f.save();
+    let owner = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+    owner.save().unwrap();
+    let member_key = SecretKey::generate();
+    let id = f.boss.id();
+    f.boss.shutdown().await;
+    wait_for("the worker sees the old boss gone", || {
+        f.worker.peers().iter().all(|peer| peer.id != id)
+    })
+    .await;
+    let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+    config.version = "0.56.41".into();
+    config.pull_retries = Some(owner.clone());
+    let mut allowed = config.trust.get(&f.worker.id()).unwrap().clone();
+    allowed.id = member_key.public();
+    allowed.name = "member".into();
+    config.trust.allow(allowed);
+    f.rebind_boss_config(config).await;
+
+    let mut squads = SquadStore::default();
+    squads
+        .set("devboxes", vec!["worker".into(), "member".into()])
+        .unwrap();
+    let mut ctx = RunContext {
+        owner_profile: Some(owner.clone()),
+        run_id: Some("move-asked-review".into()),
+        ..RunContext::default()
+    };
+    ctx.resume.finished.insert("impl".into(), f.signed_impl());
+    let plan = Plan::parse(
+        "track: off\nimpl @worker:app Signed work\n\
+         ship after impl pr #devboxes:app update=off ci=off",
+    )
+    .unwrap();
+    let cards = Arc::new(Mutex::new(Vec::new()));
+    let (seen, boss) = (cards.clone(), f.boss.clone());
+    let run = tokio::spawn(async move {
+        run_plan_with(&boss, &squads, &plan, &ctx, |step, state| {
+            if step == "ship"
+                && let StepState::Running {
+                    peer,
+                    progress: Some(progress),
+                } = state
+            {
+                eprintln!("{peer}: {}", progress.text);
+                seen.lock().unwrap().push((peer.clone(), progress.clone()));
+            }
+        })
+        .await
+    });
+    let said = |peer: &str, text: &str| {
+        cards
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(on, p)| on == peer && p.text.contains(text))
+    };
+    wait_for("the manual review offer", || {
+        cards
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(on, p)| on == "worker" && p.address_reviews && (!retry || p.retry))
+    })
+    .await;
+    let hold = LlmTask::new(Provider::Copilot, HOLD_SLOT).in_share("app");
+    let held = f.boss.send_task(f.worker.id(), hold, None).unwrap();
+    wait_for("the only machine slot to fill", || {
+        f.boss
+            .peers()
+            .iter()
+            .any(|p| p.name == "worker" && p.load.is_some_and(|l| l.running == 1))
+    })
+    .await;
+    if retry {
+        assert!(matches!(
+            proofkin::pulls::retry::request(&owner, "7").unwrap(),
+            proofkin::pulls::retry::Requested::Live(_)
+        ));
+    } else {
+        proofkin::pulls::retry::request_address_reviews(&owner, "7").unwrap();
+    }
+    wait_for("the requested round to queue", || {
+        said(
+            "worker",
+            "waiting for a free slot on this machine: 1 of 1 in use",
+        )
+    })
+    .await;
+    let version = if older { "0.56.40" } else { "0.56.41" };
+    let (member, model) = review_member(&f, member_key, version).await;
+    wait_for("the new member to take over", || {
+        said(
+            "member",
+            "worker's machine had no free slot for its review round",
+        )
+    })
+    .await;
+    drop(held);
+    let old_worker_idle = || {
+        f.boss
+            .peers()
+            .iter()
+            .any(|p| p.name == "worker" && p.load.is_some_and(|l| l.running == 0 && l.queued == 0))
+    };
+    wait_for("the old worker to release its slot", old_worker_idle).await;
+    if !older {
+        assert!(f.boss.disconnect(f.worker.id()));
+        wait_for("the old worker to disconnect", || {
+            f.boss.peers().iter().all(|p| p.id != f.worker.id()) && f.worker.peers().is_empty()
+        })
+        .await;
+        f.boss.connect(f.worker.addr()).await.unwrap();
+        wait_for("the old worker to return with a free slot", old_worker_idle).await;
+    }
+    if older {
+        wait_for("the member's waiting card", || {
+            cards
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(peer, p)| peer == "member" && p.address_reviews)
+                || !f.summaries().is_empty()
+        })
+        .await;
+        let cards = cards.lock().unwrap();
+        let (_, card) = cards.iter().rfind(|(peer, _)| peer == "member").unwrap();
+        assert_eq!(card.waiting, Some(Waiting::Person), "{card:?}");
+        assert!(
+            card.text
+                .contains("Address review comments couldn't be carried over"),
+            "{card:?}"
+        );
+        assert!(
+            card.warnings.iter().any(|w| w.contains("v0.56.41")),
+            "{card:?}"
+        );
+    } else {
+        wait_for("the member to finish the requested round", || {
+            !f.summaries().is_empty()
+        })
+        .await;
+        assert!(said(
+            "member",
+            "review round asked for: waiting for a slot on member"
+        ));
+    }
+    f.wait_polls(2).await;
+    f.state["state"] = json!("MERGED");
+    f.save();
+    let states = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+    assert!(matches!(&states["ship"], StepState::Done { peer, .. } if peer == "member"));
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+    let expected = usize::from(!older);
+    assert_eq!(model.readmes.lock().unwrap().len(), expected);
+    assert_eq!(f.calls("ReplyToReviewThread").len(), expected);
+    assert_eq!(f.calls("ResolveReviewThread").len(), expected);
+    assert_eq!(f.summaries().len(), expected);
+    member.shutdown().await;
+    f.shutdown().await;
+}
+
 /// Issue #2898: a pull request step on a squad whose peer has waited past the round drain time
 /// to upgrade goes, in the middle of a review round, to another member of the squad that pushes
 /// with the repository's own account. The boss's run stops the round on the peer, which hands
@@ -21159,77 +21683,8 @@ fn a_drained_peers_round_goes_with_its_kept_work_to_a_squad_member_and_the_peer_
 
             // The member: its own clone of the repository, which it pushes to with the
             // repository's own account.
-            let root = f.dir.path().to_owned();
-            let clone = root.join("member-clone");
-            let origin = f.reviewer.origin.to_str().unwrap();
-            git(&root, &["clone", "-q", origin, clone.to_str().unwrap()]);
-            git(&clone, &["config", "core.autocrlf", "false"]);
-            let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "member").unwrap();
-            profile.config.github = Some(GithubAuth::Gh {
-                user: "member".into(),
-                host: "github.com".into(),
-            });
-            profile.save().unwrap();
-            let mut config = AgentConfig::new("member", member_key);
-            config.network = Network::Local;
-            config.repos_path = Some(profile.repos_path());
-            config.worktrees_dir = profile.worktrees_dir();
-            let check = f.signed_work.checks[0].command.clone();
-            let share = config
-                .shares
-                .add_with(
-                    "app",
-                    &clone,
-                    Access::Full,
-                    [(CHECK.to_owned(), check)].into(),
-                    true,
-                )
-                .unwrap();
-            RepoStore {
-                repos: vec![Repo {
-                    name: share.name.clone(),
-                    slug: "acme/app".into(),
-                    host: "github.com".into(),
-                    path: share.path.clone(),
-                    branch: "main".into(),
-                }],
-            }
-            .save(&profile.repos_path())
-            .unwrap();
-            config.shares.set_pull_requests("app", true, true).unwrap();
-            config
-                .shares
-                .set_review_from("app", &["writer".into(), "maintainer".into()])
-                .unwrap();
-            config.pulls = Some(Arc::new(FastPulls(
-                ProfilePulls::new(profile),
-                f.mode,
-                Mutex::new(None),
-                f.checks_start_wait.clone(),
-                f.approvals.clone(),
-                f.actions.clone(),
-            )));
-            let member_model = Arc::new(HandedRound::default());
-            config.executor = Some(member_model.clone());
-            config.github_policy = Some(Arc::new(PushesWithRepoAccount));
-            let mut allowed = f.worker.trusted().get(&f.boss.id()).unwrap().clone();
-            allowed.can_upgrade = false;
-            config.trust.allow(allowed);
-            let (member, _member_events) = Box::pin(Agent::bind(config)).await.unwrap();
-            f.boss.connect(member.addr()).await.unwrap();
-            wait_for("the boss to see the member can push to acme/app", || {
-                f.boss.peers().iter().any(|peer| {
-                    peer.name == "member"
-                        && peer.shares.iter().any(|share| {
-                            share.name == "app"
-                                && share
-                                    .github_check
-                                    .as_ref()
-                                    .is_some_and(|check| check.ok && check.repo_account)
-                        })
-                })
-            })
-            .await;
+            let (member, member_model) =
+                review_member(&f, member_key, env!("CARGO_PKG_VERSION")).await;
 
             // The worker waits to upgrade past the round drain time.
             f.boss.set_upgrade_round_drain(Some(Duration::ZERO));

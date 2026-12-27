@@ -768,6 +768,12 @@ impl Inner {
                 if pending.peer != peer {
                     return false;
                 }
+                // A handover is waiting for the old worker's cancellation receipt.
+                // Repeat the stop, never the request that was waiting for a slot.
+                if pending.pull.handed {
+                    let _ = handle.tx.send(Message::TaskCancel { task_id: *task_id });
+                    return false;
+                }
                 let lost = std::mem::take(&mut pending.outages.lost);
                 let Some(request) = pending.request.clone() else {
                     return false;
@@ -3377,6 +3383,65 @@ pub(super) mod tests {
             ..Origin::default()
         };
         (task, Some(origin))
+    }
+
+    #[tokio::test]
+    async fn a_worker_reconnecting_during_handover_gets_the_stop_not_the_step_again() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let mut first = connected_peer(&boss, peer, 1);
+        let (task, origin) = step_task("ship", None);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let step = boss
+            .send_task(peer, task, origin)
+            .unwrap()
+            .handing_over(stopped);
+        let id = step.task_id();
+        let finish = tokio::spawn(step.finish(|_| {}));
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = first.recv().await {
+                if matches!(message, Message::TaskCancel { task_id } if task_id == id) {
+                    return;
+                }
+            }
+            panic!("the boss didn't cancel the old task");
+        })
+        .await
+        .unwrap();
+
+        let _lost = boss.inner.unregister(peer, 1).unwrap();
+        let mut back = connected_peer(&boss, peer, 2);
+        boss.inner
+            .send_pending_again(peer, 2, Some(&[id]), |_| true);
+        let mut cancelled = false;
+        while let Ok(message) = back.try_recv() {
+            match message {
+                Message::TaskRequest { .. } => panic!("replayed the step during handover"),
+                Message::TaskCancel { task_id } => cancelled |= task_id == id,
+                _ => {}
+            }
+        }
+        assert!(cancelled);
+        assert!(!finish.is_finished());
+        boss.inner
+            .complete_pending(&peer, id, Err("stopped".into()));
+        assert!(finish.await.unwrap().is_err());
+
+        // If disconnected before the stop could be sent, even a worker that lost
+        // the step must not receive the original request when it returns.
+        let (task, origin) = step_task("ship", None);
+        let step = boss.send_task(peer, task, origin).unwrap();
+        let _lost = boss.inner.unregister(peer, 2).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        assert!(step.handing_over(stopped).finish(|_| {}).await.is_err());
+        let mut back = connected_peer(&boss, peer, 3);
+        boss.inner.send_pending_again(peer, 3, Some(&[]), |_| true);
+        assert!(
+            !std::iter::from_fn(|| back.try_recv().ok())
+                .any(|m| matches!(m, Message::TaskRequest { .. }))
+        );
     }
 
     /// Issue #2620: a cancelled run's step says Cancelling… until its peer confirms the stop.

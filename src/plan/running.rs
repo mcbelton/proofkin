@@ -3142,7 +3142,23 @@ pub(crate) async fn run_plan_reporting(
                                         squads,
                                     );
                                 }
-                                if let Some(takeover) = &ask.takeover {
+                                if let Some(takeover) = &mut ask.takeover {
+                                    let pending = takeover.round.as_ref().and_then(|r| r.pending);
+                                    if let Some(request) = pending {
+                                        if let Some(why) = request.refusal(&peer) {
+                                            skipped.push(why);
+                                            takeover.round = None;
+                                        }
+                                    } else if let Some(request) =
+                                        routes.get(&step.id).and_then(|route| route.queued_request)
+                                    {
+                                        skipped.push(format!(
+                                            "{} couldn't be carried over: {} didn't confirm \
+                                             it was still waiting for a slot",
+                                            request.name(),
+                                            takeover.from
+                                        ));
+                                    }
                                     note = Some(still_branch_here(
                                         note.as_deref(),
                                         takeover.assignment_note(&peer.name),
@@ -3295,6 +3311,17 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
                         route.member = None;
+                        route.queued_request = None;
+                        // Never attach an already dispatched request to another attempt.
+                        if let Some(pull) = &mut route.pull
+                            && pull
+                                .request
+                                .round
+                                .as_ref()
+                                .is_some_and(|r| r.pending.is_some())
+                        {
+                            pull.request.round = None;
+                        }
                     }
                     // What a move hands on with the pull request it follows (#1519).
                     if let Some(ask) = pull_ask {
@@ -3734,6 +3761,14 @@ pub(crate) async fn run_plan_reporting(
                                     peer: member,
                                     drained_from: None,
                                 });
+                                if let StepState::Running {
+                                    progress: Some(progress),
+                                    ..
+                                } = &states[&id]
+                                {
+                                    routes.entry(id.clone()).or_default().queued_request =
+                                        progress.queued_request;
+                                }
                                 moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                 round_waits.moved_off(&id, &peer, now);
                             }

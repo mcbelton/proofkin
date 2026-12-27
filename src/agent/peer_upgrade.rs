@@ -2905,6 +2905,7 @@ mod tests {
             round: name.into(),
         };
         let moved = |head: &str, answer: &str| MovedRound {
+            pending: None,
             head: head.into(),
             check: None,
             threads: vec!["c1".into()],

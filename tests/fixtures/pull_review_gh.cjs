@@ -1056,6 +1056,7 @@ switch (op) {
     break;
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
+    assert.ok(query.includes("author { name user { login } } committer { user { login } }"));
     assert.ok(query.includes("baseRef { target { oid } }"));
     assert.ok(query.includes("timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }"));
     if (other(variables.number)) {
@@ -1119,6 +1120,7 @@ switch (op) {
       baseRefChanges: { totalCount: 2 * prior.filter((c) => c.op === "RetargetedAndBack").length },
       baseRefOid: state.conflict?.base ?? updateConflict?.variables.base ?? state.baseRefOid ?? base,
       commits: { nodes: [{ commit: { oid,
+        author: { name: "Other Contributor", user: state.headAuthor ? user(state.headAuthor) : null },
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });

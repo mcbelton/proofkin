@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "REQUESTED-ROUND-HANDOFF-3962",
+      "area": "pull-requests",
+      "claim": "When a review the owner asked for queues on a full machine, the step moves and runs it once on another member, even after both automatic budgets ran out. Reconnecting the first worker during or after the move doesn't replay the step. An older replacement's waiting card names the request it couldn't take (#3962).",
+      "tests": [
+        "pull_reviews::an_asked_for_review_moves_off_a_full_machine_and_runs_once_on_the_new_peer",
+        "pull_reviews::try_another_round_moves_with_the_review_even_after_both_budgets_are_spent",
+        "pull_reviews::a_peer_too_old_to_take_the_requested_review_leaves_a_warning_on_the_card",
+        "lib::agent::connections::a_worker_reconnecting_during_handover_gets_the_stop_not_the_step_again"
+      ]
+    },
+    {
+      "id": "UPDATE-REMOTE-HEAD-3962",
+      "area": "pull-requests",
+      "claim": "After a non-fast-forward rejection, an update merges the base again on the other peer's remote commit and pushes once more (#3962).",
+      "tests": [
+        "pull_reviews::an_update_rejected_as_non_fast_forward_merges_again_on_the_remote_head_once"
+      ]
+    }
+  ]
+}

@@ -13,7 +13,8 @@ use super::{
     pause, peer_control, peer_upgrade,
 };
 use crate::llm::LlmTask;
-use crate::protocol::{Message, Origin, Progress, Rank};
+use crate::protocol::{Message, Origin, Phase, Progress, Rank};
+use crate::pulls::RoundRequest;
 use crate::pulls::reviews::Ask;
 use crate::shares::ShareInfo;
 
@@ -34,6 +35,21 @@ pub(super) struct CancelOnDrop {
 }
 
 impl CancelOnDrop {
+    fn carried_request(&self) -> Option<RoundRequest> {
+        let pending = self.inner.pending.lock().unwrap();
+        let Message::TaskRequest { task, .. } = pending.get(&self.task_id)?.request.as_ref()?
+        else {
+            return None;
+        };
+        task.pull_request
+            .as_ref()?
+            .takeover
+            .as_ref()?
+            .round
+            .as_ref()?
+            .pending
+    }
+
     fn pull_run(&self) -> Option<(PathBuf, String, String, crate::pulls::retry::PullWork)> {
         let profile = self.inner.pull_retries.as_ref()?;
         let peer = self
@@ -422,6 +438,11 @@ impl Delegation {
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
         let mut run = self.guard.pull_run();
+        // A worker can return an unstarted request, not invent one for another peer.
+        let mut sent = self
+            .hand_over
+            .as_ref()
+            .and_then(|_| self.guard.carried_request());
         let task = self.guard.task_id;
         let mut repo = run.as_ref().and_then(|(_, _, _, work)| work.repo.clone());
         let mut last_rustc = None;
@@ -492,10 +513,21 @@ impl Delegation {
         // (#2803), and how often it tells the peer again whether that forward listens.
         let mut relay: Option<EventRelay> = None;
         let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
+        let mut received = false;
         let result = loop {
             tokio::select! {
-                result = &mut self.reply => break result,
-                Some(progress) = self.progress.recv() => {
+                result = &mut self.reply => {
+                    received = true;
+                    break result;
+                }
+                Some(mut progress) = self.progress.recv() => {
+                    if progress.last_round.is_some() || progress.notice.is_some() {
+                        sent = None;
+                    } else if progress.phase == Phase::Queued && progress.pull.is_some() {
+                        // Older workers don't return a request on cancellation. Still tell
+                        // the owner which request we couldn't confirm.
+                        progress.queued_request = sent;
+                    }
                     observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
                     if let Some(watch) = &mut watch
@@ -518,10 +550,16 @@ impl Delegation {
                         on_progress(progress);
                     }
                 }
-                _ = retry.tick(), if watch.is_some() => {
+                _ = retry.tick(), if watch.is_some() && handing.is_none() => {
                     if let Some(watch) = &mut watch
                         && let Err(error) = watch.send(|ask, offer| match ask {
-                            Ask::Retry => self.guard.send_pull_retry(offer),
+                            Ask::Retry => {
+                                let sent_retry = self.guard.send_pull_retry(offer);
+                                if sent_retry {
+                                    sent = Some(RoundRequest::RetryReviews);
+                                }
+                                sent_retry
+                            }
                             Ask::RunCi => self.guard.send_pull_run_ci(offer),
                         })
                     {
@@ -529,7 +567,16 @@ impl Delegation {
                     }
                     if let Some(watch) = &watch
                         && let Err(error) = watch.send_reviews(|grant| {
-                            self.guard.send_pull_address_reviews(grant)
+                            let request = if grant.is_some() {
+                                RoundRequest::GrantedReviews
+                            } else {
+                                RoundRequest::AddressReviews
+                            };
+                            let sent_reviews = self.guard.send_pull_address_reviews(grant);
+                            if sent_reviews {
+                                sent = Some(request);
+                            }
+                            sent_reviews
                         })
                     {
                         eprintln!("could not send the ask to address review comments: {error:#}");
@@ -574,10 +621,10 @@ impl Delegation {
                     let cancel = Message::TaskCancel {
                         task_id: self.guard.task_id,
                     };
+                    self.guard.handing_on();
                     if !self.guard.send_to_peer(cancel) {
                         break Ok(Err("its peer isn't connected".to_owned()));
                     }
-                    self.guard.handing_on();
                     pause = None;
                     handing = Some(Box::pin(tokio::time::sleep(HANDOVER_WAIT)));
                 }
@@ -612,8 +659,16 @@ impl Delegation {
                 Err(error) => eprintln!("could not close the pull request's actions: {error:#}"),
             }
         }
-        self.guard.armed = false;
-        reply_result(result)
+        // A failed send or timed-out handover still needs CancelOnDrop to remove the
+        // pending task so a reconnect cannot replay it.
+        self.guard.armed = !received;
+        let mut done = reply_result(result)?;
+        if let Some(returned) = done.round.as_ref().and_then(|r| r.pending)
+            && !sent.is_some_and(|request| request.allows(returned))
+        {
+            done.round = None;
+        }
+        Ok(done)
     }
 }
 

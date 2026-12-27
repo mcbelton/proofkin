@@ -150,9 +150,12 @@ ship after ok pr @alice:shop
   name that doesn't resolve or a secondary rate limit, the step says why and tries again
   up to three times, waiting 5, 15 and 45 seconds. Non-fast-forward updates, stale
   leases, protected branches, denied permissions, failed sign-ins and declined hooks
-  aren't retried.
+  aren't retried as-is.
   Pushes that update an open pull request keep the same lease on every try: they won't
-  overwrite a branch that moved while the step waited.
+  overwrite a branch that moved while the step waited. Review, CI-fix and update rounds
+  fetch the remote branch after getting a slot, even on a peer that already has a local
+  copy. If an update's push is rejected as non-fast-forward or its lease is stale, the
+  step fetches again, verifies the head, redoes the merge and tries the push once more.
 - With `--approve` (**Ask me to approve each one**), the folder's owner approves each pull
   request before anything is pushed: the request waits under their **Waiting for your
   approval**, saying who asks, the title, the branch and commit (the GitHub card's task
@@ -624,6 +627,19 @@ ship after ok pr @alice:shop
   ([challenging a declined thread](#challenging-a-declined-thread)). If all threads are
   declined, nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
+- **The head moves during a round** (#3959). If the pull request's head moves while a round
+  addresses comments, the step looks at what moved it:
+  - **A clean merge of the base into the branch** (for example `gh pr update-branch`)
+    restarts the round on the new head without spending another round. This also works for
+    successive merges. The step checks up to 20 merges between reads. Each must have the
+    previous head as its first parent and a commit from the base as its second. Git must
+    merge them without conflicts and reproduce the whole tree exactly. The card says why:
+    ``head moved (main merged in): addressing the comments again on `1e4b681` ``.
+  - **Any other change stops the round.** That includes a separate commit or a conflict
+    resolved by keeping one parent's file. The card and pull request comment name the new
+    commit and its author (the GitHub login when available). For threads still open, the card
+    offers **Address review comments**. If the pull request closed or merged, the step says
+    that instead.
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
   reads it against the code and the tests: is it right, would the change break something that
   works, is it already done on the branch? It fixes only what holds and runs the checks and the
@@ -742,6 +758,14 @@ ship after ok pr @alice:shop
   reasons and stays open for a person or the boss. Threads with comments from collaborators
   its rounds don't act on stay for a person. Unlike **Try another round**, it starts no
   conflict or CI round. A step with `comments=off` says it did nothing.
+  - <a id="address-reviews-moves"></a>**The request goes with the step** (#3962). If the
+    boss moves a step waiting for a slot for **Address review comments** or **Try another
+    round**, the first worker confirms the request is still queued and stops it. The new peer
+    starts the round once it has a slot, without a second request. For a review the card says
+    "review round asked for: waiting for a slot on `<peer>`". Reconnecting to the first worker
+    doesn't start the round there again. If the first worker can't confirm, the new peer
+    predates v0.56.41 or serves no model, or the request included file permissions that can't
+    move, the card names the request that couldn't be carried over and says why.
 - <a id="rounds-and-proofkin-files"></a>**What a round may change in `.proofkin/`** (#3975,
   #2300). A review round or CI fix may change the `.proofkin/` files its pull request already
   changes against its base when the round starts. Changes only on the base, uncommitted
@@ -1421,7 +1445,9 @@ ship after ok pr @alice:shop
   a peer taking over an open pull request fetches its branch and follows it only if the
   branch still contains the signed commit. It never opens a replacement pull request.
   It runs maintenance as usual, after the sign-offs. Progress, a pull request comment and
-  the evidence run say which peer it took over from and why.
+  the evidence run say which peer it took over from and why. A review round that was asked
+  for and still waits for a slot goes with the step
+  ([the request goes with the step](#address-reviews-moves)).
   The boss records the step folder's linked GitHub repository when it keeps the pull
   request receipt. It refuses to keep a URL outside that repository. Takeover and boss
   watching both stay in the recorded repository.

@@ -104,11 +104,19 @@ impl PullAsks {
     /// The round it handed on, once its worktree went: none when no round was in progress,
     /// or it changed nothing.
     pub(super) fn moved_round(&self) -> Option<MovedRound> {
+        if let Some(pending) = self.pending_round.lock().unwrap().take() {
+            return Some(MovedRound {
+                pending: Some(pending),
+                head: self.head.lock().unwrap().as_deref()?.to_owned(),
+                ..MovedRound::default()
+            });
+        }
         let round = self.round.lock().unwrap();
         let round = round.as_ref()?;
         let patch = round.left.take()?;
         let answer = round.answer.clone();
         Some(MovedRound {
+            pending: None,
             head: round.head.clone(),
             check: round.check.clone(),
             threads: round.threads.clone(),

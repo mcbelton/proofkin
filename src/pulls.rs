@@ -427,14 +427,67 @@ pub struct PullTakeover {
     pub workers: Vec<String>,
 }
 
+/// An owner's request still waiting for its first slot when the worker stopped (#3962).
+/// Never forward file grants from the stopped worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoundRequest {
+    AddressReviews,
+    GrantedReviews,
+    RetryReviews,
+    RetryCi,
+    RetryUpdate,
+}
+
+impl RoundRequest {
+    /// Retry is a single button. The worker knows which kind of round took it.
+    pub(crate) fn allows(self, returned: Self) -> bool {
+        match self {
+            Self::AddressReviews | Self::GrantedReviews => self == returned,
+            Self::RetryReviews | Self::RetryCi | Self::RetryUpdate => matches!(
+                returned,
+                Self::RetryReviews | Self::RetryCi | Self::RetryUpdate
+            ),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::AddressReviews | Self::GrantedReviews => "Address review comments",
+            Self::RetryReviews | Self::RetryCi | Self::RetryUpdate => "Try another round",
+        }
+    }
+
+    pub(crate) fn refusal(self, peer: &crate::agent::PeerInfo) -> Option<String> {
+        const SINCE: &str = "0.56.41";
+        let why = if self == Self::GrantedReviews {
+            "file permissions belong to the original worker".to_owned()
+        } else if peer
+            .version
+            .as_deref()
+            .and_then(|v| v.parse::<crate::upgrade::Version>().ok())
+            .is_none_or(|v| v < SINCE.parse().expect("release version"))
+        {
+            format!("{} needs Proofkin v{SINCE} or later", peer.name)
+        } else if peer.capabilities.is_empty() {
+            format!("{} serves no model provider", peer.name)
+        } else {
+            return None;
+        };
+        Some(format!("{} couldn't be carried over: {why}", self.name()))
+    }
+}
+
 /// A review or CI-fix round a pull request step's peer stopped because its owner moved the
 /// step (#1600): which round it was, what it changed and hadn't committed, and its model's
 /// answer once its model had finished. The peer hands it on with the stopped task's result,
 /// and the boss with the takeover ([`PullTakeover::round`]): the peer the step moves to
 /// applies the changes in that round on the same head, and runs the round's checks on them,
 /// without its model when the answer came with them, rather than starting the round over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MovedRound {
+    /// No worktree yet: the stopped peer returns the request instead of a patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<RoundRequest>,
     /// The pull request's head the round worked on.
     pub head: String,
     /// The failed check a CI fix fixed; none for a review round.
@@ -1206,6 +1259,8 @@ pub struct Status {
     pub conflict: Option<Conflict>,
     /// The head of a pull request whose branch is in the linked repository.
     pub head: Option<PullHead>,
+    /// The head commit's author login, then its committer's, else the Git author name.
+    pub head_author: Option<String>,
     /// The branch it merges into.
     pub base: Option<String>,
     /// The target commit reported with this head.
@@ -2684,7 +2739,8 @@ impl PullRequests for ProfilePulls {
         let merge_state = draft.and(pr["mergeStateStatus"].as_str());
         // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
         // It can report the actual merge state only after the draft is promoted.
-        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        let checks = &commit["statusCheckRollup"];
         let head_commit = pr["headRefOid"].as_str().unwrap_or_default();
         // A cancelled check run counts by whether another run of its job replaced it (#1717).
         let jobs = self.head_jobs(&repo, &creds, head_commit, checks).await;
@@ -2692,6 +2748,12 @@ impl PullRequests for ProfilePulls {
             state: state.to_owned(),
             conflict,
             head,
+            head_author: commit["author"]["user"]["login"]
+                .as_str()
+                .or_else(|| commit["committer"]["user"]["login"].as_str())
+                .or_else(|| commit["author"]["name"].as_str())
+                .filter(|_| commit["oid"].as_str() == Some(head_commit))
+                .map(crate::runs::one_line),
             base: pr["baseRefName"].as_str().map(str::to_owned),
             base_commit: pr["baseRef"]["target"]["oid"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),

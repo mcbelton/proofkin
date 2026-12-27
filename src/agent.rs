@@ -1238,6 +1238,8 @@ struct PullAsks {
     /// Run a review round now on every open thread, the declined ones included (#1388).
     /// `Some` holds that round's grants (empty for an ordinary ask).
     address_reviews: Mutex<Option<Vec<String>>>,
+    /// Taken on acquiring the first slot, or returned after cancellation, never both.
+    pending_round: Mutex<Option<crate::pulls::RoundRequest>>,
     /// Report only, never permissions: the grants to include in the step's signed output.
     round_grants: Mutex<Vec<String>>,
     /// Whether `round_grants` has those of the rounds before this step moved here or its agent
