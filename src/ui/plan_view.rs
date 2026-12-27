@@ -843,7 +843,8 @@ pub(super) fn plan_seen(running: &crate::plan::waits::Running, tasks: &[TaskView
 
 /// Follow a particular pull across resumes, or the plan an overlap waits for.
 /// For a whole plan, show a step holding it up before one still making progress.
-/// `frozen` says whether every merge is held.
+/// `frozen` says whether every merge is held, `settling` names the plans whose run ended but
+/// whose resume isn't known yet, and `resumes` says whether a saved run is still resumed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn follow_work(
     line: &mut WaitLine,
@@ -853,6 +854,7 @@ pub(super) fn follow_work(
     tasks: &[TaskView],
     running: &[crate::plan::waits::Running],
     frozen: bool,
+    settling: &[u64],
     resumes: impl Fn(&str) -> bool,
 ) {
     use crate::plan::waits::{WaitWork, pull_stuck};
@@ -870,6 +872,26 @@ pub(super) fn follow_work(
                 || (t.approval && t.finished() && t.status != "done")
         })
     };
+    let no_resume = |plan: u64, t: &TaskView| {
+        let why = match t.status {
+            "failed" => "The step failed with no resume",
+            "cancelled" => "The step was cancelled with no resume",
+            "skipped" => "The step was skipped with no resume",
+            _ => return None,
+        };
+        // While its run goes on, only the plan's failed steps say what follows it, a moment
+        // after they end.
+        let mut retries = tasks
+            .iter()
+            .filter(|t| t.plan == Some(plan))
+            .filter_map(|t| t.retry.as_ref())
+            .peekable();
+        let unknown = retries.peek().is_none() && running.iter().any(|r| r.plan == plan);
+        let coming = settling.contains(&plan)
+            || retries.any(|r| r.kind != RetryKind::Offer)
+            || t.run.as_deref().map_or(unknown, &resumes);
+        (!coming).then_some(why)
+    };
     let Some((plan, step, task, pull, why)) = tasks
         .iter()
         .filter(|t| t.plan != Some(waiting_plan))
@@ -883,14 +905,12 @@ pub(super) fn follow_work(
             } else if !t.pull_request || !line.wait.matches_pull(host, repo, pull?) {
                 return None;
             }
-            let failed = t.status == "failed"
-                && t.retry.as_ref().is_none_or(|r| r.kind == RetryKind::Offer)
-                && !t.run.as_deref().is_some_and(&resumes);
             let why = if matches!(t.approval_wait, Some(ApprovalWait::Answer { owner: true })) {
                 Some("Waiting for a sign-off")
             } else {
                 let held = frozen || t.paused.merge.is_some();
-                pull_stuck(t.progress.as_ref(), held, signoff_due(plan), failed).or_else(|| {
+                let ended = no_resume(plan, t);
+                pull_stuck(t.progress.as_ref(), held, signoff_due(plan), ended).or_else(|| {
                     if t.finished() {
                         None
                     } else if t.paused.plan.is_some() {
@@ -914,7 +934,7 @@ pub(super) fn follow_work(
     else {
         return;
     };
-    if task.finished() && task.status != "failed" {
+    if task.status == "done" {
         return;
     }
     let status = task

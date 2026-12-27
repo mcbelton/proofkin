@@ -908,6 +908,7 @@ mod tests {
             tasks,
             &[running],
             frozen,
+            &[],
             |id| pending && id == "original",
         );
         t
@@ -992,6 +993,7 @@ mod tests {
     #[test]
     fn an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume() {
         use crate::protocol::{Phase, Progress, PullNeeds, Waiting};
+        use crate::resume::retries::{Retry, RetryKind, RetryMode};
 
         let mut ship = super::super::tests::task(4271, "running", Some(4269));
         ship.step = Some("ship".into());
@@ -1072,6 +1074,208 @@ mod tests {
         ship.progress = None;
         ship.run = Some("again".into());
         check(&ship, Some("The step failed with no resume"));
+        // Skipped as `make` failed: while the run goes on, `make` says whether a resume follows.
+        ship.status = "skipped";
+        ship.run = None;
+        let mut make = super::super::tests::task(4270, "failed", Some(4269));
+        make.step = Some("make".into());
+        for (kind, why) in [
+            (None, None),
+            (Some(RetryKind::Automatic), None),
+            (Some(RetryKind::Queued), None),
+            (
+                Some(RetryKind::Offer),
+                Some("The step was skipped with no resume"),
+            ),
+        ] {
+            make.retry = kind.map(|kind| Retry {
+                kind,
+                run: "again".into(),
+                waits_for: Vec::new(),
+                mode: RetryMode::Again,
+                send_back: Vec::new(),
+                time_factor: 1,
+                timeout_secs: None,
+                next_timeout_secs: None,
+                automatic_n: None,
+                automatic_of: None,
+                now: false,
+            });
+            check_with(&[make.clone(), ship.clone()], false, why);
+        }
+    }
+
+    /// A waiting plan's `paused.waits[0].work` in `GET /api/state` as the pull request's step,
+    /// its run and that run's resumes change. It needs its owner once nothing follows the pull
+    /// request any more, never while a run that ended is saved or a resume is coming or going.
+    #[tokio::test]
+    async fn the_state_follows_a_pull_wait_until_nothing_resumes_its_step() {
+        use crate::plan::{Wait, WaitOn, waits::Running};
+        use crate::protocol::{Phase, Progress, PullNeeds, Waiting};
+
+        const FIRST: (u64, u64) = (90_002, 90_004);
+        const AGAIN: (u64, u64) = (90_012, 90_014);
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let body = PlanBody {
+            text: "retro: off\nok approve @me Go on?".to_owned(),
+            images: Default::default(),
+        };
+        let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the plan started");
+        let pauses = s.plans.lock().unwrap()[&plan["plan"].as_u64().unwrap()]
+            .pauses
+            .clone();
+        assert!(pauses.wait_for(WaitOn {
+            files: vec!["src/x.rs".into()],
+            ..WaitOn::new(Wait::parse("acme/app#4170").unwrap())
+        }));
+        let ok = plan["steps"]["ok"].to_string();
+        // Each stage has a status of its own, so one that must not need its owner fails if it
+        // says so even for a moment.
+        let shows = async |task: u64, status: &str, why: Option<&str>| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let now = snapshot(&s).unwrap();
+                    let row = &now.tasks.iter().find(|(id, _)| *id == ok).unwrap().1;
+                    let work = &row["paused"]["waits"][0]["work"];
+                    if work["task"] == task && work["status"] == status {
+                        if work["why"] == json!(why) {
+                            assert_eq!(work["stuck"], why.is_some(), "{status}: {work}");
+                            return;
+                        }
+                        assert!(why.is_some(), "{status}: {work}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never showed: {status}, {why:?}"));
+        };
+
+        let text = "make @w:app Change src/x.rs\nship after make pr @w:app Ship it";
+        let parsed = Plan::parse(text).unwrap();
+        let add = |(plan, task): (u64, u64)| {
+            let mut ship = step_view(task, plan, &parsed.steps[1], None);
+            ship.pull = Some(crate::pulls::retry::PullRef {
+                number: 4170,
+                url: "https://github.com/acme/app/pull/4170".into(),
+            });
+            s.add_task(&ship);
+        };
+        let ends = |task: u64, status: &'static str, run: Option<&str>, says: &str| {
+            s.update_task(task, |t| {
+                t.status = status;
+                t.progress = None;
+                t.run = run.map(str::to_owned);
+                t.card.failure = Some(says.to_owned());
+            });
+        };
+        let done: StepState = serde_json::from_value(json!({
+            "status": "done", "peer": "w", "output": "made"
+        }))
+        .unwrap();
+
+        add(FIRST);
+        s.update_task(FIRST.1, |t| {
+            t.status = "running";
+            t.progress = Some(Progress::new(Phase::Checking, "running checks"));
+        });
+        shows(FIRST.1, "running checks", None).await;
+        // As its run ends: its record isn't saved yet.
+        let settling = s.settling.mark(Running {
+            plan: FIRST.0,
+            run: "original".into(),
+            ..Running::default()
+        });
+        s.update_task(FIRST.1, |t| {
+            let mut p = Progress::new(Phase::PullRequest, "waiting");
+            p.waiting = Some(Waiting::Person);
+            p.needs = Some(PullNeeds::person("resolve the review"));
+            t.progress = Some(p);
+        });
+        let why = "The step needs a person";
+        shows(FIRST.1, "resolve the review", Some(why)).await;
+        ends(FIRST.1, "failed", None, "the run is ending");
+        shows(FIRST.1, "the run is ending", None).await;
+        let stopped = StepState::Failed {
+            peer: Some("w".into()),
+            error: "machine stopped".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some("machine stopped".into()),
+        };
+        let states = vec![("make", done.clone()), ("ship", stopped)];
+        let run = super::super::tests::record("original", text, states, FIRST.0);
+        run.save(&profile.runs_dir()).unwrap();
+        ends(FIRST.1, "failed", Some("original"), "saved, no ticket yet");
+        shows(FIRST.1, "saved, no ticket yet", None).await;
+        let ticket = profile
+            .runs_dir()
+            .join("original")
+            .join("auto-resume.pending");
+        std::fs::write(&ticket, "").unwrap();
+        s.runs_changed();
+        drop(settling);
+        ends(FIRST.1, "failed", Some("original"), "a resume is coming");
+        shows(FIRST.1, "a resume is coming", None).await;
+
+        // The resume goes on, then ends without merging the pull request.
+        let going = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "again".into(),
+            text: text.into(),
+            plan: AGAIN.0,
+            resumes: Some(
+                serde_json::from_value(json!({
+                    "run": "original",
+                    "automatic": { "try_number": 1, "message": "resuming" },
+                }))
+                .unwrap(),
+            ),
+            ..PlanProgress::default()
+        }
+        .keep(&going)
+        .unwrap();
+        s.runs_changed();
+        std::fs::remove_file(&ticket).unwrap();
+        s.runs_changed();
+        ends(FIRST.1, "failed", Some("original"), "its resume goes on");
+        shows(FIRST.1, "its resume goes on", None).await;
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "boss".into(),
+            why: None,
+        };
+        let states = vec![("make", done), ("ship", cancelled)];
+        let mut run = super::super::tests::record("again", text, states, AGAIN.0);
+        run.resumes = Some("original".into());
+        run.save(&profile.runs_dir()).unwrap();
+        std::fs::remove_file(PlanProgress::path(&going, AGAIN.0)).unwrap();
+        // No task changes: the saved run alone has the plan look again.
+        s.runs_changed();
+        let why = "The step failed with no resume";
+        shows(FIRST.1, "its resume goes on", Some(why)).await;
+
+        add(AGAIN);
+        ends(AGAIN.1, "cancelled", Some("again"), "cancelled by you");
+        let why = "The step was cancelled with no resume";
+        shows(AGAIN.1, "cancelled by you", Some(why)).await;
+        ends(AGAIN.1, "skipped", Some("again"), "make did not succeed");
+        let why = "The step was skipped with no resume";
+        shows(AGAIN.1, "make did not succeed", Some(why)).await;
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
     }
 
     #[test]
@@ -1117,6 +1321,7 @@ mod tests {
                 &tasks,
                 std::slice::from_ref(&running),
                 false,
+                &[],
                 |_| false,
             );
             lines.remove(0).work.unwrap()

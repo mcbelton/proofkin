@@ -758,9 +758,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   *Waiting for #4170 (Update the parser) to merge: both change src/parser.rs. Plan 4269's
   ship step (it resumed plan 4102) runs on belton-devbox2: running check clippy (2 of 3)*.
   The pull request number also shows on the step and on the original plan's card when a
-  resumed step follows it.   If the work needs a person, failed without a resume, is
-    paused, or waits for an owner to merge, release a hold (**Hold all merges** too) or give a
-    sign-off they were asked for, the waiting plan moves to **Needs you**.
+  resumed step follows it. If the work needs a person, ended (failed, cancelled or skipped)
+  with no resume pending or going, is paused, or waits for an owner to merge, release a hold
+  (**Hold all merges** too) or give a sign-off they were asked for, the waiting plan moves to
+  **Needs you**.
   Its strip entry goes to the waiting plan, not the pull request step. **Not a real overlap**
   and **Start without waiting** stay on that plan's card in either group (#1094).
   This doesn't change when a wait ends (#4172): a wait for a pull request clears when it

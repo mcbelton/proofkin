@@ -807,9 +807,10 @@ async fn watch_waits(
         let tracker = going.iter().any(following).then(|| {
             let profile = shared.profile_now();
             let host = profile.github_host().unwrap_or_else(|| "github.com".into());
+            // Before the lists: a run that settles in between has its resume in them.
+            let settling = shared.settling.now();
             let lists = shared.run_lists.now(&profile);
-            let frozen = profile.config.plan_merge_freeze.is_some();
-            (host, lists, profile.config.auto_resume_off, frozen)
+            (profile, host, settling, lists)
         });
         let lines = {
             let tasks = shared.tasks.lock().unwrap();
@@ -819,14 +820,16 @@ async fn watch_waits(
                 Some(plan_view::plan_seen(r, &tasks))
             };
             let mut lines = plan_view::wait_lines(&asked, &paused, is_open, by);
-            if let Some((host, lists, off, frozen)) = tracker {
-                let resumes = |id: &str| {
-                    (!off && lists.auto_resumes.iter().any(|a| a.run == id))
-                        || lists
-                            .links
-                            .iter()
-                            .any(|l| l.id == id && !l.resumed_by.is_empty())
+            if let Some((profile, host, settling, lists)) = tracker {
+                let frozen = profile.config.plan_merge_freeze.is_some();
+                let ended: Vec<u64> = settling.iter().map(|r| r.plan).collect();
+                let coming = |id: &str| {
+                    settling.iter().any(|r| r.run == id)
+                        || (!profile.config.auto_resume_off
+                            && lists.auto_resumes.iter().any(|a| a.run == id))
+                        || matches!(crate::resume::queued::queued(&profile, id), Ok(Some(_)))
                 };
+                let resumes = |id: &str| lists.goes_on(id, coming);
                 for line in &mut lines {
                     if !going.iter().any(|on| on.wait == line.wait && following(on)) {
                         continue;
@@ -839,6 +842,7 @@ async fn watch_waits(
                         &tasks,
                         &running,
                         frozen,
+                        &ended,
                         resumes,
                     );
                 }
@@ -1718,6 +1722,12 @@ async fn run_plan_here(
     if let Some(t) = &tracking {
         t.set_keep(|_| {});
     }
+    // Settling until its resume, if one follows, is known: its steps don't say so meanwhile.
+    let settling = shared.settling.mark(crate::plan::waits::Running {
+        plan: plan_id,
+        run: run_id.clone(),
+        ..Default::default()
+    });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
     // Only once it isn't running: no check at another plan's start sees it as started then.
@@ -1859,6 +1869,8 @@ async fn run_plan_here(
         retries.saved(&run);
         develop::follow::resume_coming(&shared, &run.id, plan_id);
     }
+    // Before the change below, which wakes the plans that wait for its work.
+    drop(settling);
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
     let end = if run.cancelled() {

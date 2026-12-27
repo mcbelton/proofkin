@@ -286,17 +286,18 @@ pub struct WaitWork {
 
 /// What stops a pull request going on by itself. A normal wait for the boss to
 /// merge, GitHub checks or a later automatic try doesn't need the owner, nor does a
-/// plan sign-off that holds the merge until it is their turn (`signoff_due`).
+/// plan sign-off that holds the merge until it is their turn (`signoff_due`). `no_resume`
+/// says how the step ended when nothing resumes it.
 pub(crate) fn pull_stuck(
     progress: Option<&crate::protocol::Progress>,
     held: bool,
     signoff_due: bool,
-    failed_without_resume: bool,
+    no_resume: Option<&'static str>,
 ) -> Option<&'static str> {
     use crate::protocol::Waiting;
 
-    if failed_without_resume {
-        return Some("The step failed with no resume");
+    if no_resume.is_some() {
+        return no_resume;
     }
     let p = progress?;
     if p.merge_left || p.merge_owner || p.owner_merge.as_ref().is_some_and(|m| !m.approved) {

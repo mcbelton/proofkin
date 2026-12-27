@@ -946,6 +946,9 @@ struct Shared {
     /// The plans whose run has ended, from before they leave `plans` until their record is
     /// saved (#1763): only `wait: plan N` checks see them (see [`plan_runs::leave_running`]).
     ending: crate::plan::waits::Ending,
+    /// The plans whose run has ended, from before they leave `plans` until the resume that
+    /// follows, if one does, is known: later than `ending`, as it is made from the saved record.
+    settling: crate::plan::waits::Ending,
     /// The plans of `plans` that haven't started (#1593): until they pass the check at their
     /// start (see [`plan_runs::check_start`]), they hold no other plan. Held while that check
     /// runs, so that the checks run one at a time.
@@ -1147,6 +1150,35 @@ struct ReadRunLists {
     /// Every saved run's ID, so a task card can tell its run is saved without the page reading
     /// every run (see [`Shared::saved_runs`]).
     saved: HashSet<String>,
+}
+
+impl ReadRunLists {
+    /// Whether the work of run `id` still goes on in a resume: one is `coming` for it, a run
+    /// that resumes it hasn't ended, or that run's own work goes on so.
+    fn goes_on(&self, id: &str, coming: impl Fn(&str) -> bool) -> bool {
+        let mut seen = HashSet::new();
+        let mut next = vec![id];
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if coming(id) {
+                return true;
+            }
+            for by in self
+                .links
+                .iter()
+                .filter(|l| l.id == id)
+                .flat_map(|l| &l.resumed_by)
+            {
+                if !self.saved.contains(by) {
+                    return true;
+                }
+                next.push(by);
+            }
+        }
+        false
+    }
 }
 
 /// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
@@ -1799,6 +1831,8 @@ impl Shared {
     /// the members' checks take.
     fn runs_changed(&self) {
         self.run_lists.changed();
+        // A plan that waits for a run's work looks at it again.
+        self.changed.notify_waiters();
         self.check_times.lock().unwrap().read = None;
         self.send(json!({ "type": "runs" }));
         self.broadcast_peers();
@@ -2299,6 +2333,7 @@ async fn start_inner(
         plans: Mutex::default(),
         run_retries: Mutex::default(),
         ending: crate::plan::waits::Ending::default(),
+        settling: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
         line: crate::plan::Line::default(),
         next_task_id: AtomicU64::new(next_task_id),
