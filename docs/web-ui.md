@@ -530,7 +530,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   nothing changes until you press its button (**Send**, **Accept**, …), which makes exactly
   the change the card shows, once. A reply card's draft reads the conversation first (the
   Teams thread before and after the message, or the mail's conversation), with a **Context**
-  choice and a line saying what it used. See
+  choice and a line saying what it used. A reminder's card can **Make it a meeting**, and a
+  meeting's **Make it a reminder**, until you sign it off. See
   [Next steps from an answer](work-iq.md#next-steps-from-an-answer).
 
   The answer can also propose steps through your other tools
@@ -2195,8 +2196,9 @@ It opens these screens and dialogs:
   archived one), the Peers pane, and Lead with its **About** folded and open;
 - an Ask an agent conversation's [next steps in Microsoft 365](work-iq.md): a card in
   each state (a draft, one edited after its sign-off, one being made, done, refused, failed,
-  one that can't be made, of unknown outcome, and one with a recipient flagged), and a draft
-  being edited in its card. The test agent has no Work IQ to propose or make them, so the
+  one that can't be made, of unknown outcome, and one with a recipient flagged), a draft
+  being edited in its card, and a reminder made a meeting, its card asking who to invite. The
+  test agent has no Work IQ to propose or make them, so the
   page gets that conversation from routes of the check's own
   ([e2e/ux/chat-actions.mjs](../e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
 - a long Ask an agent conversation's panel of what it remembers

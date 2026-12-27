@@ -31288,8 +31288,10 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
 /// after, after a reload too, nothing sends it again. The card says how it ended or what it
 /// lacks, with its draft to copy and its item to open. A reply card that read around its message
 /// shows what it used, and its Context… redrafts it with the sources ticked, saying
-/// "Redrafting…", keeping them on a refusal (#2826) (tests/chat_action_cards.test.cjs, run in
-/// node).
+/// "Redrafting…", keeping them on a refusal (#2826). Until its sign-off, a reminder's card makes it
+/// a meeting and a meeting's a reminder; a meeting without attendees asks who to invite and can't
+/// be signed off until it has one, and an address added that no one named is flagged (#4261)
+/// (tests/chat_action_cards.test.cjs, run in node).
 #[test]
 fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
     let cases =

@@ -78,7 +78,8 @@ const MEMORY = [
 /** The screens that show the list of conversations and the message box. */
 const CONVERSATIONS = [
   "Conversation", "Conversations", "Archived conversation", "Next steps in Microsoft 365",
-  "Next steps in Microsoft 365: editing a draft", ...MEMORY, "Lead", "Lead: About",
+  "Next steps in Microsoft 365: editing a draft", "Next steps in Microsoft 365: a reminder made a meeting",
+  ...MEMORY, "Lead", "Lead: About",
 ];
 
 // Rules 1 and 2: targets under 24 × 24 px.
@@ -87,7 +88,8 @@ known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8
 known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8 px tall text links", 1, "axe",
   /^button\[data-focus="[0-9a-f]+:(pin|rename|archive|delete|restore)"\]$/, at(CONVERSATIONS));
 known("Change how long conversations are kept is a 15 px tall link", 2, "target-size",
-  'a "Change how long conversations are kept" in #chat-list', at(["Conversation", "Next steps in Microsoft 365: editing a draft", ...MEMORY.slice(1)], PHONE));
+  'a "Change how long conversations are kept" in #chat-list',
+  at(["Conversation", "Next steps in Microsoft 365: editing a draft", "Next steps in Microsoft 365: a reminder made a meeting", ...MEMORY.slice(1)], PHONE));
 known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 2, "target-size",
   /^button\.btn\.link "[^"]*" in #chat-memory-(items|corrections|forgotten-list)$/, { ...at([MEMORY[0], ...MEMORY.slice(2)]), [MEMORY[1]]: [390, 1024, 1440] });
 known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 1, "axe",
@@ -142,7 +144,8 @@ known("Plan table on a phone: the sticky step column covers each row's Show its 
 
 // Rule 15: the checks from before #2565 at 390 px.
 known("An answer's long path spills past its list on a phone", 15, "overflow",
-  /^span\.whole-word "[^"]*" in #ask-turn-\d+$/, at(["Next steps in Microsoft 365", "Next steps in Microsoft 365: editing a draft"], PHONE));
+  /^span\.whole-word "[^"]*" in #ask-turn-\d+$/,
+  at(["Next steps in Microsoft 365", "Next steps in Microsoft 365: editing a draft", "Next steps in Microsoft 365: a reminder made a meeting"], PHONE));
 known("Run performance on a phone: the runs table's caption is wider than its column", 15, "overflow",
   'caption "Premium requests: ', at(["Run performance", "Run performance: filters"], PHONE));
 known("Long words break on a phone: the tunnel's install command, --serve and the data folder's path", 15, "word-break",
