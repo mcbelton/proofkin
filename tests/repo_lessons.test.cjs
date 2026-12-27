@@ -171,14 +171,22 @@ async function repairChoiceCases() {
   lightFirst(wait());
   assert.ok(wait().includes(`${grants})${size}`), wait());
 
-  // With repairs set to ask, no repair starts by itself, so none is promised.
-  current.repairs = "ask";
-  current.pull_request.waiting = "checks failed; no worker can repair it: bo isn't yours";
-  await sandbox.loadLessonsPulls();
-  requests.length = 0;
-  lightFirst(wait());
-  assert.match(wait(), /mark a peer yours so Address now… needs no confirmation/);
-  assert.doesNotMatch(wait(), /by themselves/);
+  // With repairs set to ask or off, no repair starts by itself, so none is promised, whatever the
+  // boss's saved words said under the setting it last looked with.
+  const choice = (then) => `checks failed: none of your own workers can repair it by itself. Address now… runs one round on a worker you pick, such as bo, after you confirm; or mark a peer yours so ${then} (${grants})`;
+  const itself = "repairs start by themselves";
+  const asked = "Address now… needs no confirmation";
+  for (const [repairs, then] of [["ask", asked], ["off", asked], ["automatic", itself]]) {
+    for (const waiting of [choice(itself), choice(asked), "checks failed; no worker can repair it: bo isn't yours"]) {
+      await show({ waiting }, confirmable);
+      current.repairs = repairs;
+      await sandbox.loadLessonsPulls();
+      requests.length = 0;
+      lightFirst(wait());
+      assert.ok(wait().includes(`mark a peer yours so ${then} (${grants})`), `${repairs}: ${wait()}`);
+      assert.ok(!wait().includes(then === itself ? asked : itself), `${repairs}: ${wait()}`);
+    }
+  }
 
   // With a worker of its owner's able to, the old words give way too, with no trust change.
   await show({ waiting: "checks failed; no worker can repair it: bo is offline", waits_for_worker: false }, [peer("bo", { eligible: true })]);

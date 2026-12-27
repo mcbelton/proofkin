@@ -598,8 +598,11 @@ updated as the worker reports:
   starts its lessons pull requests' repairs by itself: `automatic`, the default, as above;
   `ask`, where no round starts by itself and the row says what needs a repair and that
   **Address now** runs a round; or `off`, where no round starts by itself and the row says
-  only why it waits, as before repairs existed. A round already running ends as it would. The
-  repository's **Lessons** button sets it, under **Repairs of its lessons pull requests**.
+  only why it waits, as before repairs existed. Once you switch from `automatic`, the web UI no
+  longer says that marking a peer yours starts repairs by themselves, only that **Address now…**
+  then needs no confirmation,   even before the boss looks again. A round already running
+    ends as it would. The repository's **Lessons** button sets it, under **Repairs of its lessons
+    pull requests**.
 - **Address now** (#2889) runs one repair round now, in every mode, and counts it toward the 5:
   on the worker you pick, or the first that may repair it. When none of your own workers can
   repair it, it is the light choice: one round on a worker you pick, after you confirm, that

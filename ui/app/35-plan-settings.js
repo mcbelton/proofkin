@@ -508,9 +508,12 @@ function lessonsApproved(p) {
 /** Why lessons pull request `p` waits, for its row, its worker picker and its repository's
  * Lessons dialog: the boss's words when it last looked. While a worker can run a round its owner
  * asks for, they never say that none can (#3995), as a peer may have connected since: they name
- * Address now… and that worker, and keep the boss's warning of the skill's size. */
+ * Address now… and that worker, and keep the boss's warning of the skill's size. What marking a
+ * peer yours brings follows the repair setting now, which may have changed since too. */
 function lessonsWaitSaid(p) {
-  const waiting = p.pull_request.waiting ?? "";
+  const then = `mark a peer yours so ${p.repairs === "automatic" ? "repairs start by themselves" : "Address now… needs no confirmation"}`;
+  const waiting = (p.pull_request.waiting ?? "")
+    .replace(/mark a peer yours so (?:repairs start by themselves|Address now… needs no confirmation)/, then);
   const workers = p.workers ?? [];
   const worker = workers.find((w) => w.eligible) ?? workers.find((w) => w.confirm);
   const none = waiting.indexOf("no worker can repair it");
@@ -518,7 +521,7 @@ function lessonsWaitSaid(p) {
   const why = waiting.slice(0, none).replace(/[\s;:,.]+$/, "");
   const round = `Address now… runs one round on a worker you pick, such as ${peerShown(worker.name)}`;
   const trust = worker.eligible ? ""
-    : `, after you confirm; or mark a peer yours so ${p.repairs === "ask" ? "Address now… needs no confirmation" : "repairs start by themselves"} (that also grants it Microsoft 365 as you, knowledge topics and MCP servers)`;
+    : `, after you confirm; or ${then} (that also grants it Microsoft 365 as you, knowledge topics and MCP servers)`;
   const size = /\. Warning: the development skill exceeds .*$/.exec(waiting)?.[0] ?? "";
   return `${why ? `${why}. ` : ""}${round}${trust}${size}`;
 }
