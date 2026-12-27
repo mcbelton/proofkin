@@ -1683,6 +1683,8 @@ impl Merges {
         show_ready_note(pull, progress);
         // A ready pull request the boss doesn't merge is its owner's to merge (#2620).
         progress.merge_owner = ready(progress).is_some() && !boss_merges(&pull.sent);
+        progress.merge_signoff =
+            ready(progress).is_some() && !progress.merge_owner && !pull.signoffs.is_empty();
         // The `.proofkin/` change of the ready head its owner may approve with Merge as owner,
         // or approved (#3040).
         progress.owner_merge = pull
@@ -4808,6 +4810,7 @@ pub(super) async fn watch_without_peer(
                 progress.merge_left = left.is_some();
                 progress.ready_pull_request = left.cloned();
                 progress.merge_owner = owner;
+                progress.merge_signoff = kind == Waiting::Signoff;
                 progress.ci = ci;
                 progress.main_failing = held.map(Box::new);
                 progress.merge_queue = queue_words.clone();
