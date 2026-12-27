@@ -4300,6 +4300,7 @@ pub(super) mod tests {
                     followed.to_owned(),
                     "a running pull request step follows it".to_owned(),
                 )]),
+                ..InUse::default()
             }
         );
 
@@ -4344,6 +4345,7 @@ pub(super) mod tests {
                     (followed.to_owned(), waits.to_owned()),
                     (made.to_owned(), waits.to_owned()),
                 ]),
+                ..InUse::default()
             }
         );
 

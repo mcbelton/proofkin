@@ -132,9 +132,11 @@ can. Rule 6 decides, by what the boss says about the run:
   hasn't said its run no longer needs it stays too.
 
 How the worker knows: the boss tells it. It says so also of runs that ended while the worker
-was offline, at the worker's next pass, and of earlier runs the boss still has. The worker
-doesn't ask GitHub during a pass. With an older worker or an older boss, these branches stay
-as before.
+was offline, at the worker's next pass, and of earlier runs the boss still has. A resumed run
+counts as going on however it was resumed: in the web UI, with `proofkin runs resume`, or by
+the boss itself. The worker doesn't ask GitHub during a pass. A pass goes by the boss's last
+word, which it checks again right before it deletes the branch. With an older worker or an
+older boss, these branches stay as before.
 
 Housekeeping never deletes a branch on the repository, whatever the boss says (rule 5), and
 rules 1 to 5, 7 and 8 are as they were.

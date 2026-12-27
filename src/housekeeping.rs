@@ -300,6 +300,10 @@ pub struct InUse {
     /// The task branches its pull request steps follow and its waiting results name, with what
     /// uses each, in words.
     pub branches: BTreeMap<String, String>,
+    /// What bosses (by endpoint id) said of their tasks' branches that the agent hasn't kept in
+    /// its profile yet: newer than what it kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<(String, BranchNeed)>,
 }
 
 /// A folder shared with worktrees, whose task branches a pass cleans.
@@ -390,6 +394,8 @@ enum Target {
         hooks: PathBuf,
         branch: String,
         commit: String,
+        /// The boss's word it goes by, if it goes by one.
+        said: Option<Box<Said>>,
     },
     /// An idle slot's caches, whole.
     Caches(NumberedWorktree),
@@ -400,6 +406,31 @@ enum Target {
     },
     /// A build tree cleared before its slot's next task, waiting in its peer's trash.
     Trash(PathBuf),
+}
+
+/// The word of boss `boss` (an endpoint id) a branch goes by, and where the words are kept.
+#[derive(Debug, Clone)]
+struct Said {
+    kept_at: PathBuf,
+    boss: String,
+    word: BranchNeed,
+}
+
+/// The word a boss (by endpoint id) gave on its task that the agent hasn't kept yet.
+type Waiting<'a> = &'a dyn Fn(&str, u64) -> Option<BranchNeed>;
+
+impl Said {
+    /// Whether it is still the boss's last word: none waiting to be kept, nor the one kept, says
+    /// otherwise.
+    fn stands(&self, waiting: Waiting<'_>) -> Result<bool> {
+        let task_id = self.word.task_id;
+        // The waiting ones first: a word is kept before it stops waiting.
+        if let Some(word) = waiting(&self.boss, task_id) {
+            return Ok(word == self.word);
+        }
+        let kept = Kept::load(&self.kept_at)?;
+        Ok(kept.of(&self.boss, task_id) == Some(&self.word))
+    }
 }
 
 /// What a pass would remove now, the task branches it keeps and why, and what it couldn't look
@@ -810,13 +841,16 @@ impl Housekeeping {
         });
         let needs = self.branch_needs.as_deref();
         let said = needs.map_or(Ok(Kept::default()), Kept::load);
-        let said = said.unwrap_or_else(|error| {
+        let mut said = said.unwrap_or_else(|error| {
             plan.notes.push(format!(
                 "couldn't read what bosses said of their runs' branches, so no branch goes for \
                  that: {error:#}"
             ));
             Kept::default()
         });
+        for (boss, word) in &in_use.said {
+            said.hear(boss, word.clone());
+        }
         let tasks = Tasks { entries, said };
         let mut repos = HashSet::new();
         for folder in &self.folders {
@@ -835,6 +869,12 @@ impl Housekeeping {
     /// run at once: one waits for the other, in this process or another
     /// (`proofkin worktrees --clean` beside the agent's own).
     pub fn run(&self, in_use: &InUse) -> Record {
+        self.run_hearing(in_use, &|_, _| None)
+    }
+
+    /// [`Housekeeping::run`] in the agent that hears the bosses: a branch that goes by its
+    /// boss's word stays when `waiting` has a newer one by the time it would be deleted.
+    pub(crate) fn run_hearing(&self, in_use: &InUse, waiting: Waiting<'_>) -> Record {
         let _pass = PassLock::take(&self.record)
             .inspect_err(|error| eprintln!("housekeeping: {error:#}"))
             .ok();
@@ -846,7 +886,7 @@ impl Housekeeping {
         };
         for planned in plan.items {
             let item = planned.item.clone();
-            match remove(&planned.target) {
+            match remove(&planned.target, waiting) {
                 Ok(Done::Removed) => {
                     eprintln!(
                         "housekeeping: removed {} ({}): {}",
@@ -1154,6 +1194,14 @@ impl Housekeeping {
                 plan.kept.push(item);
                 continue;
             }
+            let said = facts.goes_by().zip(self.branch_needs.clone());
+            let said = said.map(|((boss, word), kept_at)| {
+                Box::new(Said {
+                    kept_at,
+                    boss: boss.to_owned(),
+                    word: word.clone(),
+                })
+            });
             plan.items.push(Planned {
                 item,
                 target: Target::Branch {
@@ -1162,6 +1210,7 @@ impl Housekeeping {
                     hooks: hooks.clone(),
                     branch: branch.name,
                     commit: branch.commit,
+                    said,
                 },
             });
         }
@@ -1270,7 +1319,7 @@ enum Done {
     Kept,
 }
 
-fn remove(target: &Target) -> Result<Done> {
+fn remove(target: &Target, waiting: Waiting<'_>) -> Result<Done> {
     match target {
         Target::Session { home, id, path } => {
             if is_live(home, id) {
@@ -1284,8 +1333,17 @@ fn remove(target: &Target) -> Result<Done> {
             hooks,
             branch,
             commit,
+            said,
             ..
         } => {
+            // Held until the branch is gone, so no other word is kept meanwhile.
+            let mut _keeping = None;
+            if let Some(said) = said {
+                _keeping = Some(crate::store::FileLock::acquire(&said.kept_at)?);
+                if !said.stands(waiting)? {
+                    return Ok(Done::Kept);
+                }
+            }
             // Only while it is where the plan saw it: a task's push since keeps it.
             let reference = format!("refs/heads/{branch}");
             crate::worktree::git_blocking(repo, hooks, &["update-ref", "-d", &reference, commit])?;
@@ -1348,6 +1406,14 @@ struct Facts<'a> {
 }
 
 impl Facts<'_> {
+    /// The boss, by endpoint id, and its word that decide whether the branch goes, when no
+    /// other fact does.
+    fn goes_by(&self) -> Option<(&str, &BranchNeed)> {
+        let ending = self.ending.filter(Ending::left_work)?;
+        let word = ending.said.filter(|_| self.merged_into.is_none())?;
+        Some((ending.boss, word))
+    }
+
     /// Whether the branch goes at `now`, with `keep` the branches' retention, and why.
     fn verdict(&self, keep: Duration, now: SystemTime) -> Verdict {
         let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
@@ -1373,9 +1439,7 @@ impl Facts<'_> {
             );
         }
         match self.ending {
-            Some(ending) if ending.outcome == Outcome::Done && !ending.superseded => {
-                done_verdict(ending.said, keep, now)
-            }
+            Some(ending) if ending.left_work() => done_verdict(ending.said, keep, now),
             Some(ending) if age(ending.at) >= keep => Verdict::Delete(format!(
                 "its task {} {} ago; such branches are kept {}",
                 ending.words(),
@@ -1470,11 +1534,18 @@ struct Ending<'a> {
     at: SystemTime,
     /// A later task did the same plan step again.
     superseded: bool,
+    /// Its boss, by endpoint id.
+    boss: &'a str,
     /// What its boss last said its runs need of the branch.
     said: Option<&'a BranchNeed>,
 }
 
 impl Ending<'_> {
+    /// Whether the task left work its plan's run may still use, so its boss's word decides.
+    fn left_work(&self) -> bool {
+        self.outcome == Outcome::Done && !self.superseded
+    }
+
     /// What became of the task, in words: "failed", "was stopped".
     fn words(&self) -> &'static str {
         if self.superseded {
@@ -1538,6 +1609,7 @@ impl Tasks {
             outcome: entry.outcome,
             at: UNIX_EPOCH + Duration::from_millis(entry.ts_ms + entry.duration_ms),
             superseded,
+            boss: &entry.peer_id,
             said,
         })
     }
@@ -2110,6 +2182,25 @@ pub(crate) mod tests {
             name
         }
 
+        /// Boss's word `need` on the branch of its task `task`, in run r1.
+        fn word(&self, task: u64, need: Need) -> BranchNeed {
+            BranchNeed {
+                task_id: task,
+                run: "r1".into(),
+                step: format!("s{task}"),
+                ended: self.made() + 30,
+                need,
+            }
+        }
+
+        /// What the agent uses while boss's word `need` on its task `task` waits to be kept.
+        fn waiting(&self, task: u64, need: Need) -> InUse {
+            InUse {
+                said: vec![(self.boss.to_string(), self.word(task, need))],
+                ..InUse::default()
+            }
+        }
+
         /// Keeps that boss said `need` of the branch of its task `task`, in run r1.
         fn say(&self, task: u64, need: Need) {
             self.say_of(task, self.made() + 30, need);
@@ -2118,11 +2209,8 @@ pub(crate) mod tests {
         /// As [`DoneSteps::say`], of a task `task` that ended at `ended`.
         fn say_of(&self, task: u64, ended: u64, need: Need) {
             let word = BranchNeed {
-                task_id: task,
-                run: "r1".into(),
-                step: format!("s{task}"),
                 ended,
-                need,
+                ..self.word(task, need)
             };
             let boss = self.boss.to_string();
             let kept = crate::branch_needs::keep(&self.profile, &boss, vec![word]).unwrap();
@@ -2335,6 +2423,58 @@ pub(crate) mod tests {
             record.failed[0].starts_with("couldn't read what bosses said"),
             "{record:?}"
         );
+    }
+
+    /// Issue #4182: a boss's word the agent heard and hasn't kept yet counts over the older one
+    /// it kept: that its run goes on again, or that it was superseded only lately.
+    #[tokio::test]
+    async fn a_bosss_word_waiting_to_be_kept_counts_over_the_one_kept() {
+        let steps = DoneSteps::new().await;
+        let branch = steps.branch(1, "Fix the form");
+        steps.say(1, superseded(steps.days_ago(20)));
+        assert!(steps.verdict(&InUse::default(), &branch).0);
+        let lately = superseded(steps.days_ago(3));
+        for (need, why) in [
+            (Need::Going, "run r1 hasn't ended"),
+            (
+                lately,
+                "its plan's run r1 was superseded by run r2 3 days ago, kept 14 days",
+            ),
+        ] {
+            let in_use = steps.waiting(1, need);
+            assert_eq!(steps.verdict(&in_use, &branch), (false, why.to_owned()));
+            assert!(steps.keeper.run(&in_use).removed.is_empty());
+        }
+        assert!(steps.has(&branch));
+    }
+
+    /// Issue #4182: a word that its run needs a branch again, come after a pass planned to
+    /// delete it, keeps it: whether that word still waits to be kept or was kept meanwhile.
+    #[tokio::test]
+    async fn a_bosss_word_that_comes_after_a_pass_planned_its_branchs_removal_keeps_it() {
+        let steps = DoneSteps::new().await;
+        let branch = steps.branch(1, "Fix the form");
+        let expired = superseded(steps.days_ago(20));
+        steps.say(1, expired.clone());
+        let boss = steps.boss.to_string();
+        let going =
+            |of: &str, task: u64| (of == boss && task == 1).then(|| steps.word(1, Need::Going));
+        let record = steps.keeper.run_hearing(&InUse::default(), &going);
+        assert!(record.removed.is_empty(), "{record:?}");
+        assert!(steps.has(&branch));
+
+        // The pass planned with the older word, which waited then; the newer one is kept now.
+        steps.say(1, Need::Going);
+        let planned = steps.waiting(1, expired.clone());
+        assert!(steps.verdict(&planned, &branch).0);
+        let record = steps.keeper.run(&planned);
+        assert!(record.removed.is_empty(), "{record:?}");
+        assert!(steps.has(&branch));
+
+        steps.say(1, expired);
+        let record = steps.keeper.run(&InUse::default());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(!steps.has(&branch));
     }
 
     /// Issue #4182: a branch on the repository stays whatever the boss said, and a pass that

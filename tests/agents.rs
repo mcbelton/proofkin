@@ -11851,19 +11851,25 @@ async fn asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed() {
 /// `proofkin runs resume` resumes a stopped run as the agent that ran it, while that agent
 /// doesn't run: what can't go on as asked is refused before it dials anyone; sending the
 /// failed review's work back, it says what it reuses and runs and which step is done again
-/// first, only those steps get tasks, and the new run's record resumes the stopped one.
+/// first, only those steps get tasks, and the new run's record resumes the stopped one. The
+/// worker is told that the new run speaks for the reused step's branch (#4182).
 #[tokio::test]
 async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
     let repo = git_repo();
     let mut boss = Node::new("boss");
-    let worker = checked_worker("worker", repo.path(), "changes.txt", &mut boss);
+    let boss_id = boss.id().to_string();
+    let mut worker = checked_worker("worker", repo.path(), "changes.txt", &mut boss);
+    let at_worker = Profile::open_in(&home.path().join("workers"), "worker").unwrap();
+    worker.audit = Some(Arc::new(AuditLog::new(at_worker.audit_path())));
     // The program runs as the same agent: it has the boss's identity.
     let identity = data_encoding::HEXLOWER.encode(&boss.key.to_bytes());
     std::fs::create_dir_all(profile.dir.join("secrets")).unwrap();
     std::fs::write(profile.dir.join("secrets").join("identity"), identity).unwrap();
-    let (worker, mut we) = worker.start().await;
+    let (worker, mut we) = worker
+        .start_with(|config| config.housekeeping = Some(at_worker.clone()))
+        .await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -11970,6 +11976,29 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         ) && output.contains("The plan's owner adds:\n\nKeep it short\n\n"),
         "{output}"
     );
+
+    // The program told the worker, as the run went on, that it speaks for design's branch.
+    let StepState::Done {
+        evidence: Some(design),
+        ..
+    } = state_in(&first, "design")
+    else {
+        panic!("design is done");
+    };
+    timeout(wait(), async {
+        loop {
+            let kept = proofkin::branch_needs::Kept::load(&at_worker.branch_needs_path());
+            let kept = kept.unwrap_or_default();
+            if let Some(word) = kept.of(&boss_id, design.task_id)
+                && word.run == resumed.id
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the worker keeps the word of the run that resumes the stopped one");
 }
 
 /// Issue #3830: `proofkin runs resume --model STEP=MODEL --effort STEP=EFFORT` runs a failed

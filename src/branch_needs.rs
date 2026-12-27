@@ -24,7 +24,7 @@ use crate::ui::GoingPlan;
 pub(crate) const PER_MESSAGE: usize = 100;
 /// The longest run or step id a worker keeps from a peer, in bytes.
 const MAX_ID: usize = 200;
-/// The most pull requests a word names.
+/// The most pull requests a word names: the last to merge.
 const MAX_PULLS: usize = 50;
 
 /// A boss's word on the branch that one done step's task left at the worker that ran it.
@@ -87,7 +87,7 @@ impl BranchNeed {
     }
 
     /// Whether a worker may keep it, as a peer sent it.
-    fn is_sound(&self) -> bool {
+    pub(crate) fn is_sound(&self) -> bool {
         let id = |id: &str| !id.is_empty() && id.len() <= MAX_ID && !id.contains(char::is_control);
         let need = match &self.need {
             Need::Merged { pulls } => !pulls.is_empty() && pulls.len() <= MAX_PULLS,
@@ -196,16 +196,19 @@ impl RunBranches {
         } else if !run.steps.iter().all(done) {
             Ended::Stopped
         } else if let Some(pulls) = crate::tracker::all_pulls_merged(run) {
-            Ended::Merged(
-                pulls
-                    .into_iter()
-                    .take(MAX_PULLS)
-                    .map(|(step, number)| MergedPull {
-                        number,
-                        at: merged_at(&step),
-                    })
-                    .collect(),
-            )
+            let mut pulls: Vec<MergedPull> = pulls
+                .into_iter()
+                .map(|(step, number)| MergedPull {
+                    number,
+                    at: merged_at(&step),
+                })
+                .collect();
+            // The branch's retention counts from the last merge, so the latest ones are named.
+            if pulls.len() > MAX_PULLS {
+                pulls.sort_by_key(|pull| pull.at);
+                pulls.drain(..pulls.len() - MAX_PULLS);
+            }
+            Ended::Merged(pulls)
         } else {
             Ended::Done
         };
@@ -340,6 +343,12 @@ impl Kept {
     /// The word of the boss with endpoint id `boss` on its task `task_id`, if it gave one.
     pub fn of(&self, boss: &str, task_id: u64) -> Option<&BranchNeed> {
         self.bosses.get(boss)?.get(&task_id)
+    }
+
+    /// Takes `word` as the last one of boss `boss` on its task, here only: see [`keep`].
+    pub(crate) fn hear(&mut self, boss: &str, word: BranchNeed) {
+        let of_boss = self.bosses.entry(boss.to_owned()).or_default();
+        of_boss.insert(word.task_id, word);
     }
 }
 
@@ -671,6 +680,42 @@ pub(crate) mod tests {
             let word = word(runs, &[], boss, worker, task_id);
             assert_eq!(word.need, Need::Merged { pulls });
         }
+    }
+
+    /// Issue #4182: the word on a run with more pull requests than one names has the last to
+    /// merge, wherever the plan lists it, as its branches' retention counts from that merge.
+    #[test]
+    fn a_word_on_a_run_with_too_many_pull_requests_to_name_has_the_last_to_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let count = MAX_PULLS as u64 + 1;
+        // The first listed merged first, but for the last two, which swapped.
+        let task_of = |n: u64| match n {
+            n if n == count => count - 1,
+            n if n == count - 1 => count,
+            n => n,
+        };
+        let steps: Vec<String> = (1..=count).map(|n| format!("ship{n}")).collect();
+        let text = steps
+            .iter()
+            .map(|step| format!("{step} after fix pr @worker:app"))
+            .fold("fix @worker:app Fix it".to_owned(), |text, step| {
+                format!("{text}\n{step}")
+            });
+        let mut states = vec![("fix", done(worker, boss, 100, Some("patch")))];
+        for (n, step) in (1..=count).zip(&steps) {
+            states.push((step.as_str(), merged(worker, boss, task_of(n), n)));
+        }
+        run("r1", &text, &states, 10).save(runs).unwrap();
+        let word = word(runs, &[], boss, worker, 100);
+        assert!(word.is_sound());
+        let Need::Merged { pulls } = word.need else {
+            panic!("{word:?}");
+        };
+        assert_eq!(pulls.len(), MAX_PULLS);
+        assert!(pulls.iter().all(|pull| pull.number != 1), "{pulls:?}");
+        let last = pulls.iter().max_by_key(|pull| pull.at).unwrap();
+        assert_eq!((last.number, last.at), (count - 1, 1_000 + count));
     }
 
     /// Issue #4182: once a run is resumed, the run that resumes it speaks for its branches:

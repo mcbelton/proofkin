@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-LATEST-WORD",
+      "area": "housekeeping",
+      "claim": "Housekeeping goes by the last word a boss gave on a task's branch (#4182). A word the worker heard and hasn't kept in its profile yet counts over the older one it kept, and a branch goes by its boss's word only if that is still the last word as it is deleted: one that comes after the pass planned the removal keeps the branch. A word that couldn't be written is tried again until it is, without another message from the boss.",
+      "tests": [
+        "lib::housekeeping::a_bosss_word_waiting_to_be_kept_counts_over_the_one_kept",
+        "lib::housekeeping::a_bosss_word_that_comes_after_a_pass_planned_its_branchs_removal_keeps_it",
+        "lib::agent::branch_needs::a_word_that_could_not_be_kept_is_kept_later_without_another_message"
+      ]
+    },
+    {
+      "id": "BRANCH-NEEDS-LAST-MERGE",
+      "area": "housekeeping",
+      "claim": "A word on a run with more merged pull requests than one names (50) has the last ones to merge, wherever the plan lists them, so its branches' retention counts from the last merge (#4182).",
+      "tests": [
+        "lib::branch_needs::a_word_on_a_run_with_too_many_pull_requests_to_name_has_the_last_to_merge"
+      ]
+    },
+    {
+      "id": "BRANCH-NEEDS-CLI-RESUME",
+      "area": "housekeeping",
+      "claim": "A run resumed outside the web UI speaks for the branches of the run it resumes, as one resumed there does: `proofkin runs resume` tells the worker of a reused step's branch that the new run decides (#4182).",
+      "tests": [
+        "agents::the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back"
+      ]
+    }
+  ]
+}

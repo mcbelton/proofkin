@@ -1455,6 +1455,9 @@ struct Inner {
     housekeeping_due: Notify,
     /// What its bosses' runs still need of its tasks' branches (#4182).
     heard: branch_needs::Heard,
+    /// Its runs going on that resume others, but the web UI's (see
+    /// [`Agent::resume_in_progress`]).
+    resuming: watch::Sender<branch_needs::Resuming>,
     /// Peers reported via `PeerConnected` and not yet via `PeerDisconnected`.
     announced: Mutex<HashSet<EndpointId>>,
     /// Alerts for allowlisted peers that weren't connected, with when they were
@@ -1757,6 +1760,7 @@ impl Agent {
             served_finished: Notify::new(),
             housekeeping_due: Notify::new(),
             heard: branch_needs::Heard::new(config.housekeeping.clone()),
+            resuming: watch::Sender::default(),
             announced: Mutex::new(HashSet::new()),
             held: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(first_task_id(config.task_ids.as_deref())),
@@ -1863,6 +1867,7 @@ impl Agent {
         }
         if let Some(profile) = config.housekeeping {
             tokio::spawn(inner.clone().watch_housekeeping(profile));
+            tokio::spawn(inner.clone().keep_branch_needs());
         }
         if let Some(profile) = config.branch_needs {
             tokio::spawn(inner.clone().watch_branch_needs(profile));

@@ -9,25 +9,67 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use iroh::EndpointId;
+use tokio::sync::Notify;
 
-use super::{Inner, Message};
+use super::{Agent, Inner, Message};
 use crate::branch_needs::{self, BranchNeed, PER_MESSAGE, Words};
 use crate::profile::Profile;
 use crate::runs::index::RunIndex;
+use crate::ui::GoingPlan;
 
 /// How often the boss looks whether its runs changed, for the workers connected meanwhile.
 const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
+/// How long the worker waits before it tries again to keep words it couldn't.
+const KEEP_AGAIN: Duration = LOOK_EVERY;
 /// The most words waiting to be kept.
 const MAX_HEARD: usize = 20_000;
+
+/// The runs going on that resume a run and have no journal, each with the run it resumes.
+pub(super) type Resuming = BTreeMap<String, String>;
+
+/// A resumed run going on, until this is dropped (see [`Agent::resume_in_progress`]).
+pub(crate) struct ResumeGoing {
+    inner: Arc<Inner>,
+    run: String,
+}
+
+impl Drop for ResumeGoing {
+    fn drop(&mut self) {
+        self.inner.resuming.send_modify(|resuming| {
+            resuming.remove(&self.run);
+        });
+    }
+}
+
+impl Agent {
+    /// Has run `run`, which resumes `earlier`, speak for that run's branches while it goes on.
+    /// Only the web UI's runs have a journal that says so. Drop it once the run is saved.
+    pub(crate) fn resume_in_progress(&self, run: &str, earlier: &str) -> ResumeGoing {
+        self.inner.resuming.send_modify(|resuming| {
+            resuming.insert(run.to_owned(), earlier.to_owned());
+        });
+        ResumeGoing {
+            inner: self.inner.clone(),
+            run: run.to_owned(),
+        }
+    }
+
+    /// Tells workers what `profile`'s runs need of their branches from now on, for an agent
+    /// started without [`AgentConfig::branch_needs`](super::AgentConfig::branch_needs).
+    pub(crate) fn say_branch_needs(&self, profile: &Profile) {
+        tokio::spawn(self.inner.clone().watch_branch_needs(profile.clone()));
+    }
+}
 
 /// What this agent's bosses said of its tasks' branches, until it is kept in its profile.
 pub(super) struct Heard {
     /// None: it cleans no branches, so it keeps none of it.
     profile: Option<Profile>,
-    /// The last word on each task: a newer one replaces it.
+    /// The last word on each task: a newer one replaces it. A word waits until it is kept, so
+    /// who looks here, then in the profile, misses none.
     waiting: Mutex<BTreeMap<(EndpointId, u64), BranchNeed>>,
-    /// Held while words are kept, so an older one never replaces a newer one.
-    keeping: Mutex<()>,
+    /// Wakes [`Inner::keep_branch_needs`] when a word came.
+    came: Notify,
 }
 
 impl Heard {
@@ -35,27 +77,51 @@ impl Heard {
         Self {
             profile,
             waiting: Mutex::default(),
-            keeping: Mutex::default(),
+            came: Notify::new(),
         }
     }
 
-    /// Keeps the words waiting; those it can't keep wait for the next time. It blocks.
-    fn keep(&self) {
-        let Some(profile) = &self.profile else { return };
-        let _keeping = self.keeping.lock().unwrap();
+    /// The words waiting to be kept, each with its boss's endpoint id.
+    pub(super) fn waiting(&self) -> Vec<(String, BranchNeed)> {
+        let waiting = self.waiting.lock().unwrap();
+        waiting
+            .iter()
+            .map(|((boss, _), word)| (boss.to_string(), word.clone()))
+            .collect()
+    }
+
+    /// The word of the boss with endpoint id `boss` on its task `task_id`, if one waits.
+    pub(super) fn word(&self, boss: &str, task_id: u64) -> Option<BranchNeed> {
+        let boss = boss.parse().ok()?;
+        self.waiting.lock().unwrap().get(&(boss, task_id)).cloned()
+    }
+
+    /// Keeps the words waiting; those it can't keep go on waiting. It blocks. Only one call
+    /// runs at a time, so an older word never replaces a newer one.
+    fn keep(&self) -> anyhow::Result<()> {
+        let Some(profile) = &self.profile else {
+            return Ok(());
+        };
         let mut said: BTreeMap<EndpointId, Vec<BranchNeed>> = BTreeMap::new();
-        for ((boss, _), word) in std::mem::take(&mut *self.waiting.lock().unwrap()) {
-            said.entry(boss).or_default().push(word);
+        for ((boss, _), word) in self.waiting.lock().unwrap().iter() {
+            said.entry(*boss).or_default().push(word.clone());
         }
+        let mut all = Ok(());
         for (boss, words) in said {
             if let Err(e) = branch_needs::keep(profile, &boss.to_string(), words.clone()) {
-                eprintln!("what a boss's runs need of branches here isn't kept: {e:#}");
-                let mut waiting = self.waiting.lock().unwrap();
-                for word in words {
-                    waiting.entry((boss, word.task_id)).or_insert(word);
+                all = Err(e);
+                continue;
+            }
+            let mut waiting = self.waiting.lock().unwrap();
+            for word in words {
+                let key = (boss, word.task_id);
+                // A newer one that came meanwhile waits still.
+                if waiting.get(&key) == Some(&word) {
+                    waiting.remove(&key);
                 }
             }
         }
+        all
     }
 }
 
@@ -64,19 +130,39 @@ impl Heard {
 struct Looked {
     version: Option<u64>,
     going: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    resuming: Resuming,
     words: Arc<Words>,
 }
 
 impl Looked {
-    /// Looks again, working the words out anew only when a run changed. It blocks.
-    fn again(self, index: &Arc<RunIndex>, profile: &Profile, boss: &str) -> Self {
+    /// Looks again, with the runs `resuming` others now, working the words out anew only when a
+    /// run changed. It blocks.
+    fn again(
+        self,
+        index: &Arc<RunIndex>,
+        profile: &Profile,
+        boss: &str,
+        resuming: Resuming,
+    ) -> Self {
         let (runs, progress) = (profile.runs_dir(), profile.runs_in_progress_dir());
-        // The journals first: a run is saved before its journal goes.
+        // The journals first, as `resuming`: a run is saved before its journal goes.
         let going = journals(&progress);
-        if self.version == Some(index.version()) && self.going == going {
+        if self.version == Some(index.version()) && self.going == going && self.resuming == resuming
+        {
             return self;
         }
-        let plans = crate::ui::plans_going(&progress);
+        let mut plans = crate::ui::plans_going(&progress);
+        // The steps it reuses are told from the saved run it resumes.
+        plans.extend(resuming.iter().map(|(run, earlier)| GoingPlan {
+            run_id: run.clone(),
+            resumes: Some(earlier.clone()),
+            plan: 0,
+            text: String::new(),
+            started: 0,
+            tracked: None,
+            finished: BTreeMap::new(),
+            running: BTreeMap::new(),
+        }));
         let (version, saved) = index.kept();
         let words = branch_needs::words(boss, &saved, &plans, |run, step| {
             runs.join(run).join(format!("{step}.patch")).is_file()
@@ -84,6 +170,7 @@ impl Looked {
         Self {
             version: Some(version),
             going,
+            resuming,
             words: Arc::new(words),
         }
     }
@@ -113,14 +200,17 @@ impl Inner {
     pub(super) async fn watch_branch_needs(self: Arc<Self>, profile: Profile) {
         let mut shutdown = self.shutdown.subscribe();
         let mut connected = self.peer_connected.subscribe();
+        let mut resuming = self.resuming.subscribe();
         let index = RunIndex::open(&profile.runs_dir());
         let boss = self.endpoint.id().to_string();
         let (mut looked, mut told) = (Looked::default(), Told::new());
         loop {
             connected.borrow_and_update();
+            let resumes = resuming.borrow_and_update().clone();
             let (last, index, profile, boss) =
                 (looked.clone(), index.clone(), profile.clone(), boss.clone());
-            let look = tokio::task::spawn_blocking(move || last.again(&index, &profile, &boss));
+            let look =
+                tokio::task::spawn_blocking(move || last.again(&index, &profile, &boss, resumes));
             match look.await {
                 Ok(now) => {
                     looked = now;
@@ -131,7 +221,37 @@ impl Inner {
             tokio::select! {
                 _ = shutdown.wait_for(|stopping| *stopping) => return,
                 _ = connected.changed() => {}
+                _ = resuming.changed() => {}
                 () = tokio::time::sleep(LOOK_EVERY) => {}
+            }
+        }
+    }
+
+    /// Keeps the bosses' words in the profile as they come, until the agent stops. Those it
+    /// couldn't keep it tries again on its own: a boss says a word once on a connection.
+    pub(super) async fn keep_branch_needs(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        let mut failing = false;
+        loop {
+            let stopping = tokio::select! {
+                _ = shutdown.wait_for(|stopping| *stopping) => true,
+                () = self.heard.came.notified() => false,
+                () = tokio::time::sleep(KEEP_AGAIN), if failing => false,
+            };
+            let inner = self.clone();
+            let kept = tokio::task::spawn_blocking(move || inner.heard.keep()).await;
+            let kept = kept.unwrap_or_else(|e| Err(e.into()));
+            if let Err(e) = &kept
+                && !failing
+            {
+                eprintln!(
+                    "what a boss's runs need of branches here isn't kept yet, and is tried \
+                     again: {e:#}"
+                );
+            }
+            failing = kept.is_err();
+            if stopping {
+                return;
             }
         }
     }
@@ -169,12 +289,7 @@ impl Inner {
     /// Keeps what boss `peer` said on connection `conn_id` of the branches its tasks left here.
     /// Its key is the connection's, never one the message names, so it speaks only for its own
     /// tasks.
-    pub(super) fn hear_branch_needs(
-        self: &Arc<Self>,
-        peer: EndpointId,
-        conn_id: u64,
-        words: Vec<BranchNeed>,
-    ) {
+    pub(super) fn hear_branch_needs(&self, peer: EndpointId, conn_id: u64, words: Vec<BranchNeed>) {
         if words.is_empty() || self.heard.profile.is_none() {
             return;
         }
@@ -185,15 +300,14 @@ impl Inner {
                 return;
             }
             let mut waiting = self.heard.waiting.lock().unwrap();
-            for word in words {
+            for word in words.into_iter().filter(BranchNeed::is_sound) {
                 let key = (peer, word.task_id);
                 if waiting.len() < MAX_HEARD || waiting.contains_key(&key) {
                     waiting.insert(key, word);
                 }
             }
         }
-        let inner = self.clone();
-        tokio::task::spawn_blocking(move || inner.heard.keep());
+        self.heard.came.notify_one();
     }
 }
 
@@ -323,6 +437,49 @@ mod tests {
         assert!(removed.name.ends_with(&branch), "{removed:?}");
         let landed = "its plan's pull request #9 merged ";
         assert!(removed.why.starts_with(landed), "{removed:?}");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4182: a word the worker can't write to its profile counts in its housekeeping
+    /// meanwhile, and is kept once it can, though its boss says nothing more.
+    #[tokio::test]
+    async fn a_word_that_could_not_be_kept_is_kept_later_without_another_message() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        ran(&at_worker, boss_id, &[1]);
+        let fix = ("fix", done(worker_id, boss_id, 1, None));
+        let broke = run("r1", PLAN, &[fix, ("ship", failed())], 10);
+        broke.save(&at_boss.runs_dir()).unwrap();
+        // A folder where the words' file goes: they can't be written.
+        let path = at_worker.branch_needs_path();
+        std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+
+        let config = agent("worker", &worker_key, ("boss", boss_id), &at_worker);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let config = agent("boss", &boss_key, ("worker", worker_id), &at_boss);
+        let (boss, _be) = Agent::bind(config).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while worker.housekeeping_in_use().said.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the worker hears the boss's word");
+        let inner = worker.inner.clone();
+        let tried = tokio::task::spawn_blocking(move || inner.heard.keep()).await;
+        tried.unwrap().expect_err("it can't be written");
+        let said = worker.housekeeping_in_use().said;
+        assert_eq!((said.len(), said[0].1.task_id), (1, 1));
+
+        std::fs::remove_dir_all(&path).unwrap();
+        let may_resume = |need: &Need| matches!(need, Need::MayResume { .. });
+        let kept = kept_once(&at_worker, boss_id, 1..=1, may_resume).await;
+        assert_eq!(kept.of(&boss_id.to_string(), 1), Some(&said[0].1));
         boss.shutdown().await;
         worker.shutdown().await;
     }

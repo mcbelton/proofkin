@@ -2086,6 +2086,7 @@ pub async fn connect(
         "Tasks › the run's card › Resume…",
     )
     .await?;
+    agent.say_branch_needs(profile);
     let trust = profile.trust()?;
     for peer in &trust.peers {
         let (agent, addr) = (agent.clone(), peer.addr());
@@ -2346,6 +2347,7 @@ impl ReadyResume {
             resume.escalated.clone_from(&automatic.escalated);
         }
         let run_id = crate::runs::new_run_id();
+        let going = agent.resume_in_progress(&run_id, &resumed.earlier.id);
         let tracking = match resumed.tracked() {
             None => None,
             Some(tracked) => {
@@ -2481,6 +2483,7 @@ impl ReadyResume {
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
+        drop(going);
         ctx.ledger.finish(&run);
         plan::save_knowledge(
             &self.kb,

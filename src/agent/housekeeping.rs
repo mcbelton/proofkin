@@ -66,11 +66,14 @@ impl Inner {
 
     /// What this agent's running and resumable work uses: the model sessions of its running
     /// tasks and of the plan steps and lessons repairs (#2848) whose results wait for their
-    /// requesters, the branches its pull request steps follow, and those its waiting results
-    /// name.
+    /// requesters, the branches its pull request steps follow, those its waiting results name,
+    /// and what its bosses said of their tasks' branches that it hasn't kept yet.
     pub(super) fn in_use(&self) -> InUse {
+        let mut in_use = InUse {
+            said: self.heard.waiting(),
+            ..InUse::default()
+        };
         let served = self.served.lock().unwrap();
-        let mut in_use = InUse::default();
         for task in served.running.values() {
             in_use.sessions.extend(task.sessions.ids());
             if let Some(branch) = &task.branch {
@@ -147,13 +150,15 @@ impl Inner {
 
     /// One pass, keeping what this agent's running and resumable work uses now; what it
     /// removed goes to the agent's feed too, and what its work keeps on disk then to its peers.
-    async fn housekeep(&self, profile: &Profile) {
+    async fn housekeep(self: &Arc<Self>, profile: &Profile) {
         let in_use = self.in_use();
+        let inner = self.clone();
         let (profile, worktrees) = (profile.clone(), self.worktrees_dir.clone());
         let pass = tokio::task::spawn_blocking(move || {
             let profile = profile.reload()?;
             let keeper = Housekeeping::of(&profile, &worktrees)?;
-            let record = keeper.run(&in_use);
+            let record =
+                keeper.run_hearing(&in_use, &|boss, task_id| inner.heard.word(boss, task_id));
             anyhow::Ok((record, keeper.report()))
         })
         .await;
