@@ -2710,6 +2710,7 @@ fn an_unattended_pull_request_waits_for_signoffs_before_or_alongside_its_step_an
             run.says("ready to merge once sign-off `along` is approved")
                 .await;
             assert!(f.calls("MergeAttempt").is_empty(), "the boss waits for it");
+            assert!(run.updates.lock().unwrap().last().unwrap().merge_signoff);
             f.boss
                 .answer_approval(signoff("along").unwrap(), true, "Merge it")
                 .await

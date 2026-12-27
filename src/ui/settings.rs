@@ -866,6 +866,8 @@ pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::
         if let Some(s) = changed.upgrade() {
             s.run_lists.changed();
             s.page_state.changed();
+            // A plan that waits for the run's work may need its owner now.
+            s.changed.notify_waiters();
         }
     })
 }

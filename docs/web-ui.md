@@ -721,9 +721,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   storage: see [Finding in the Tasks pane](tasks-find.md).
   The **Needs you** strip, pinned at the top of the pane above everything else, lists what
   waits on you in one place, headed *2 need you*: approvals waiting for you, merge holds and
-  merges left to you, held releases, pull request steps that need a person, and Inbox requests waiting for
-  an answer, a sign-off or a draft's grade. Each row says what, where, why and since when,
-  and its link goes to the step, approval, release card or request. Sign-offs and merges come
+  merges left to you, held releases, pull request steps that need a person, plans whose start
+  is blocked or waits on stuck work, and Inbox requests waiting for an answer, a sign-off or
+  a draft's grade. Each row says what, where, why and since when, and its link goes to the
+  step, waiting plan, approval, release card or request. Sign-offs and merges come
   first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
   It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
   What failed, timed out or lost contact isn't in it. The strip's status line
@@ -743,8 +744,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
   [Searching evidence runs and the audit log](runs-and-audit-search.md#in-the-web-ui)).
   **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
-  held merge, a sign-off or question for you, a plan whose start waits on an overlap; not a
-  failed step that waits for an automatic or queued resume),
+  held merge, a sign-off or question for you, a plan whose start waits on an overlap with work
+  that is stuck; not a failed step that waits for an automatic or queued resume),
   **Running**, **Waiting** and **Ended**, whose work that ended before today starts
   collapsed. Each group collapses and shows its count, and what you collapse is kept. Its
   toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
@@ -752,6 +753,19 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   priority, a pull request and a held merge, and sorts within each group; the find bar
   applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
   [Tasks by status](tasks-groups.md).
+  An overlap alone puts a plan under **Waiting**, not **Needs you** (#4176). If Proofkin
+  knows the step doing the work, the wait links to it and shows its progress. For example:
+  *Waiting for #4170 (Update the parser) to merge: both change src/parser.rs. Plan 4269's
+  ship step (it resumed plan 4102) runs on belton-devbox2: running check clippy (2 of 3)*.
+  The pull request number also shows on the step and on the original plan's card when a
+  resumed step follows it. If the work needs a person, ended (failed, cancelled or skipped)
+  with no resume pending or going, is paused, waits for a paused peer, or waits for an owner
+  to merge, release a hold (**Hold all merges** too) or give a sign-off they were asked for,
+  the waiting plan moves to **Needs you**.
+  Its strip entry goes to the waiting plan, not the pull request step. **Not a real overlap**
+  and **Start without waiting** stay on that plan's card in either group (#1094).
+  This doesn't change when a wait ends (#4172): a wait for a pull request clears when it
+  merges, not when its step stops. Closing it without merging still needs a decision.
   A strip above **Tasks**, "2 need you", pins what waits for you (a sign-off,
   a merge hold, a question): each item says what, where, why and since when, and stays until
   you resolve it. **Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run
@@ -1119,7 +1133,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   N: it stays while that plan runs.*), and goes with the next **Clear finished** once that
   plan ends. A cleared run can still be opened from the continuing plan's card (*Builds on
   run R*). A stopped run whose work goes on in another plan leads its card with that plan
-  (#2785): *Its work goes on in plan 71 · ship runs there on worker*, linked, for the run that
+  (#2785): *Its work goes on in plan 71 · ship (#4170) runs there on worker*, linked, for the run that
   resumed it or a plan that builds on its work, and *Its work was done in plan 74 · pull
   request #9* for a later plan on its issue that passed with its pull requests merged, the
   same plan the tracker names when it closes the stopped run's leftover step issues as not
