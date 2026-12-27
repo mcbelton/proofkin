@@ -18,9 +18,11 @@
 // The agent is the one start.mjs runs: build it with cargo build --locked --features test-peers.
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startAgent } from "../agent/start.mjs";
 import { testNow } from "./clock.cjs";
+import { stateTiming, waited } from "./measure.mjs";
 
 /** How many of each the fixture has. The agent keeps the newest 500 of the feed's lines
  * (FEED_LIMIT in src/ui.rs), as a busy boss does. */
@@ -366,9 +368,9 @@ export function feedLines(count = COUNTS.feed) {
 
 /** Calls the agent's API, `method` `route` with `body`, as the page does, and returns its JSON
  * answer; throws with the server's error otherwise. */
-export async function call(agent, method, route, body) {
+export async function call(agent, method, route, body, signal) {
   const res = await fetch(`${agent.origin}${route}`, {
-    method,
+    method, signal,
     headers: { Authorization: `Bearer ${agent.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -381,6 +383,86 @@ export async function call(agent, method, route, body) {
   }
   if (!res.ok) throw new Error(`${method} ${route}: ${res.status} ${json?.error ?? text}`);
   return json;
+}
+
+/** Probe outside the browser's cold load. Check both ends of each read: a refresh
+ * may finish during the probe, or the read may discover a change on disk. */
+export async function settleBoss(agent, timeoutMs = 15000) {
+  const start = performance.now();
+  const signal = AbortSignal.timeout(timeoutMs);
+  let refresh_in_flight;
+  try {
+    for (;;) {
+      const state = await call(agent, "GET", "/api/state", undefined, signal);
+      const wait = state?.state_refresh_wait_ms;
+      if (!Number.isFinite(wait) || wait < 0 || typeof state.state_refresh_in_flight !== "boolean"
+          || typeof state.state_refreshing !== "boolean") {
+        throw new Error("GET /api/state did not report valid refresh timing and activity");
+      }
+      refresh_in_flight ??= state.state_refresh_in_flight;
+      if (!state.state_refreshing && !state.state_refresh_in_flight && wait === 0) {
+        return { refresh_in_flight, settle_ms: Math.round(performance.now() - start) };
+      }
+      await sleep(25, undefined, { signal });
+    }
+  } catch (err) {
+    if (!signal.aborted) throw err;
+    throw new Error(`GET /api/state: the boss did not settle within ${timeoutMs} ms before cold load`, { cause: err });
+  }
+}
+
+/** The JSON events of `agent`'s live stream, as they arrive. */
+async function* liveEvents(agent, signal) {
+  const res = await fetch(`${agent.origin}/api/events`, { signal, headers: { Authorization: `Bearer ${agent.token}` } });
+  if (!res.ok) throw new Error(`GET /api/events: ${res.status}`);
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of res.body) {
+    text += decoder.decode(chunk, { stream: true });
+    const lines = text.split("\n");
+    text = lines.pop();
+    for (const line of lines) if (line.startsWith("data:")) yield JSON.parse(line.slice(5));
+  }
+}
+
+/**
+ * Adds a feed line and reads `GET /api/state` as soon as its event arrives, while the refresh
+ * it starts still runs (about 50 ms at 10x). It doesn't wait for the POST's reply, which comes
+ * only once the state has caught up (live::after_action), nor for a page, which loads too
+ * slowly to see the refresh. A read that came too late is tried again with another line, up to
+ * `attempts` times. Returns every read, for the report to judge.
+ */
+export async function readAfterChange(agent, { attempts = 5, timeoutMs = 15000 } = {}) {
+  const done = new AbortController();
+  const signal = AbortSignal.any([done.signal, AbortSignal.timeout(timeoutMs)]);
+  const events = liveEvents(agent, signal);
+  const heard = async (matches) => {
+    for (;;) {
+      const { value, done: ended } = await events.next();
+      if (ended) throw new Error("GET /api/events ended before the change came");
+      if (matches(value)) return;
+    }
+  };
+  const answers = [];
+  try {
+    await heard((event) => event.type === "opened");
+    while (answers.length < attempts && !waited(answers.at(-1))) {
+      const text = `Performance fixture: change ${answers.length + 1}`;
+      const read = async () => {
+        await heard((event) => event.type === "feed" && event.item?.text === text);
+        const start = performance.now();
+        const answer = await call(agent, "GET", "/api/state", undefined, signal);
+        return stateTiming(performance.now() - start, answer);
+      };
+      const [timing] = await Promise.all([
+        read(), call(agent, "POST", "/api/test/feed", { items: [{ level: "info", text }] }, signal),
+      ]);
+      answers.push(timing);
+    }
+    return { state: { endpoint: "GET /api/state", state_answers: answers } };
+  } finally {
+    done.abort();
+  }
 }
 
 /**
