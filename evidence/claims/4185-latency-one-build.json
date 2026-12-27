@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "LATENCY-ONE-BUILD",
+      "area": "ci",
+      "claim": "CI's latency job builds in release once for its three strict gates (#4185): one Cargo command builds both test targets, chat_memory_latency and ui, after node is set up, and no gate is a unit test, which would build the library again. Each gate (the chat memory's context build, the first view's load budget, a Tasks progress event's draw) then runs alone in a step of its own with its own flag, its tests named exactly and run one at a time, and a gate that fails doesn't stop the gates after it.",
+      "tests": [
+        "build_profiles::the_latency_job_builds_once_and_runs_each_strict_gate_alone_from_that_build"
+      ]
+    },
+    {
+      "id": "LATENCY-GATE-RAN",
+      "area": "ci",
+      "claim": "The build and each strict gate of CI's latency job write how long they took, and whether they passed, to the job's summary, also when they fail (#4185). A gate fails with its command's exit code, and also when not every test it names passed, as when a renamed test no longer matches its filter, when Cargo compiled anything again, or when it doesn't name its tests in full.",
+      "tests": [
+        "build_profiles::a_latency_gate_fails_unless_its_named_tests_ran_from_the_jobs_one_build"
+      ]
+    },
+    {
+      "id": "LATENCY-GATE-VERDICT",
+      "area": "chat conversations",
+      "claim": "The chat memory's strict latency gate, now an integration test that measures through one hidden function of the library (#4185), passes a p95 just under 150 ms and fails one of 150 ms, saying the p95, the number of builds and the slowest.",
+      "tests": [
+        "lib::chats::evals::the_strict_latency_gate_passes_under_150_ms_and_fails_from_150_ms"
+      ]
+    }
+  ]
+}

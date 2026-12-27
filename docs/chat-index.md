@@ -185,7 +185,7 @@ conversation's own chunks, so it stays quick in a debug build, with SQLite unopt
 
 The chat memory's eval set ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) holds
 the context a question gets, recall's excerpts among it, to gates that run as unit tests
-(`src/chats/evals.rs`):
+(`src/chats/evals.rs`), but for the strict latency gate (`tests/chat_memory_latency.rs`):
 
 - **The set** is four synthetic conversations of 50 to 200 turns, committed as data in
   `tests/fixtures/chat_memory_evals/`, with what the light model proposed for their working
