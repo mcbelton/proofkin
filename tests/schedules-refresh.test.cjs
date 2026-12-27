@@ -241,6 +241,59 @@ test("a late Delete cannot remove a replacement with the same name", async () =>
   await reply(paused);
 });
 
+test("a late Delete leaves an identical recreated schedule for the fresh read to confirm", async () => {
+  const none = { schedules: [], time_zone: active.time_zone };
+  for (const [fresh, count] of [[active, 1], [none, 0]]) {
+    const deleted = hold(`DELETE ${path}/daily`);
+    const reply = hold();
+    button("Delete").click();
+    $("#confirm-ok").click();
+    await settle();
+    events();
+    await settle();
+    await reply(active);
+    await deleted(none);
+    assert.ok(card(), "the late Delete reply cannot hide the row the newer read shows");
+    assert.ok(!context.buttonBusy(button("Delete")));
+    await reply(fresh);
+    assert.equal(state().schedules.length, count);
+    assert.equal(Boolean(card()), count === 1, "the fresh read decides");
+  }
+});
+
+test("a skipped read's finished run shows if its follow-up fails, but never replaces newer rows", async () => {
+  answer(get, running);
+  events();
+  await settle();
+  const reply = hold();
+  const failed = { status: 503, body: { error: "Follow-up failed" } };
+  events();
+  await settle();
+  events();
+  await reply(finished);
+  assert.equal(card().querySelector(".task-top .tag").textContent, "Running", "the follow-up is to draw");
+  await reply(failed);
+  checkFinished();
+  await checkOpenRun();
+
+  // This time the follow-up succeeds, so a later failure has nothing to fall back to.
+  // A read is skipped only after one that drew.
+  events();
+  await settle();
+  await reply(finished);
+  events();
+  await settle();
+  events();
+  await reply(running);
+  checkFinished();
+  await reply(finished);
+  checkFinished();
+  events();
+  await settle();
+  await reply(failed);
+  checkFinished();
+});
+
 test("a page read after invalidation cannot share the pending pre-change answer", async (t) => {
   const load = context.beginLoad();
   t.after(() => context.endLoad(load));
@@ -388,6 +441,54 @@ async function startSave() {
   $("#schedule-form").dispatchEvent(new Event("submit"));
   await settle();
 }
+
+test("a skipped read drawn for its failed follow-up keeps what action replies showed", async () => {
+  const none = { schedules: [], time_zone: active.time_zone };
+  const failed = { status: 503, body: { error: "Follow-up failed" } };
+  const reply = hold();
+  events();
+  await settle();
+  await reply(running);
+
+  // A Pause overlapping the skipped read shows with that read's verdict.
+  const pause = hold(`PATCH ${path}/daily`);
+  events();
+  await settle();
+  button("Pause").click();
+  await settle();
+  events();
+  await reply(finished);
+  await pause(list({ enabled: false, running: true, last_status: "running" }));
+  assert.ok(button("Resume"));
+  await reply(failed);
+  checkPaused();
+  assert.equal(card().querySelector(".last-run .tag")?.textContent, "Passed");
+  await reply(active);
+
+  // A save sent after the skipped read arrived is newer, even if it changes nothing on screen.
+  const save = hold(`PUT ${path}/daily`);
+  events();
+  await settle();
+  events();
+  await reply(paused);
+  await startSave();
+  await save(active);
+  await reply(failed);
+  assert.ok(button("Pause"), "the older read cannot undo the save's reply");
+  await reply(active);
+
+  // The skipped read was sent before the save, so it can't remove the row the save's reply has.
+  events();
+  await settle();
+  await startSave();
+  events();
+  await reply(none);
+  await save(active);
+  await reply(failed);
+  assert.ok(card(), "the older read cannot hide the row the save's reply shows");
+  await reply(none);
+  assert.equal(card(), null, "the fresh read confirms the deletion");
+});
 
 test("a late Pause reply shows with the same schedule's newer verdict", async () => {
   answer(get, running);
