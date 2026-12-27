@@ -600,7 +600,8 @@ pub(super) fn add_note(text: &mut String, note: &str) {
 /// waits for a member elsewhere instead ([`IndependentWait`]). Only a pull request step whose
 /// branch a peer there holds (`holder`) still goes to that peer, while no member elsewhere can
 /// run it, its note saying so ([`BRANCH_HERE`], #3938). While a peer drains to upgrade
-/// (`draining`), a model step pinned to it waits for the upgrade ([`UpgradeHold`], #4163).
+/// (`draining`), a model or team step pinned to it waits for the upgrade ([`UpgradeHold`],
+/// #4163).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choose_peer_with(
     step: &Step,
@@ -644,7 +645,7 @@ pub(super) fn choose_peer_with(
             }
             // It drains to upgrade: started now, the step would hold the upgrade off (#4163).
             // A pull request step for a branch it holds still goes there (#1249).
-            if step.runs_model()
+            if (step.runs_model() || step.team.is_some())
                 && let Some(text) = draining.get(name).and_then(|drain| drain.pinned_wait(name))
             {
                 return Err(UpgradeHold(text).into());
@@ -2902,6 +2903,7 @@ mod tests {
         let mut peers = checked_peers(&["w1", "w2"]);
         for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
             share.pull_requests = true;
+            share.team = true;
         }
         let mut squads = SquadStore::default();
         squads
@@ -2966,8 +2968,8 @@ mod tests {
         assert_eq!(place_by_drain(&solo, &failed).unwrap().peer.name, "w1");
     }
 
-    /// Issue #4163: a model step pinned to a draining peer waits for its upgrade, saying how
-    /// many steps still run there; so does one with a fallback squad. It starts there if the
+    /// Issue #4163: a model or team step pinned to a draining peer waits for its upgrade, saying
+    /// how many steps still run there; so does one with a fallback squad. It starts there if the
     /// peer doesn't drain, if its upgrade failed or if none came in time.
     #[test]
     fn a_step_pinned_to_a_draining_peer_waits_for_its_upgrade_until_it_fails_or_is_overdue() {
@@ -2979,6 +2981,7 @@ mod tests {
         for text in [
             "work @w1:app check it",
             "work @w1:app or #devboxes check it",
+            "work team @w1:app check it",
         ] {
             let step = Plan::parse(text).unwrap().steps.remove(0);
             for (running, state) in [

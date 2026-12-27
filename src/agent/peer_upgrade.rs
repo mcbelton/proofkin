@@ -336,7 +336,7 @@ pub struct UpgradeWait {
     pub now: bool,
     /// It is idle and installing the release.
     pub installing: bool,
-    /// Steps still running, including other agents' work the peer reports.
+    /// Steps still running or queued, including other agents' running work the peer reports.
     pub running: usize,
     /// What holds it off, as this boss sees it (#2898): its steps on the peer, and its pull
     /// request steps' rounds in progress there. Kept with the wait across this boss's
@@ -430,6 +430,8 @@ fn step_key(plan: Option<u64>, step: &str) -> String {
 #[derive(Debug, Default)]
 struct PeerHolds {
     live: Vec<HeldBy>,
+    /// Those of `live` that wait in the peer's queue: they hold its upgrade off, but don't run.
+    queued: HashSet<HeldBy>,
     known: HashSet<String>,
 }
 
@@ -545,6 +547,8 @@ impl Asked {
             }
             self.seen.insert(held.clone());
         }
+        // In one order, whichever of them the peer reported first.
+        self.holds.sort();
         changed
     }
 
@@ -585,13 +589,27 @@ fn runs_none(peer: &PeerHandle) -> bool {
 }
 
 /// How many steps run on `peer`, asked to upgrade as `asked`: at least those this boss sees
-/// hold it, and, with other agents', as many as it says.
-fn steps_on(peer: &PeerHandle, asked: &Asked) -> usize {
+/// hold it, but for those `now` has in its queue, and, with other agents', as many as it says.
+fn steps_on(peer: &PeerHandle, asked: &Asked, now: &PeerHolds) -> usize {
     let says = peer.load.map_or(0, |load| load.running as usize);
-    asked.holds.len().max(says)
+    let running = asked.holds.iter().filter(|held| !now.queued.contains(held));
+    running.count().max(says)
 }
 
 impl Attempts {
+    /// `peer` answered its request on connection `conn`: how long it has been idle, as counted
+    /// on the request that ended before it, goes on in it (#4163).
+    fn take_over_ended(&mut self, peer: EndpointId, conn: u64) {
+        if let Some(ended) = self.ended.remove(&peer)
+            && ended.conn == conn
+            && !ended.failed
+            && let Some(asked) = self.asked.get_mut(&peer.to_string())
+        {
+            asked.idle_since = ended.asked.idle_since;
+            asked.overdue |= ended.asked.overdue;
+        }
+    }
+
     /// `peer`'s upgrade failed for good: no step waits for it any more (#4163).
     fn drain_failed(&mut self, peer: EndpointId) {
         if let Some(ended) = self.ended.get_mut(&peer) {
@@ -1433,6 +1451,9 @@ impl Inner {
                     step: step.clone(),
                 },
             };
+            if task.queued {
+                peer.queued.insert(held.clone());
+            }
             if !peer.live.contains(&held) {
                 peer.live.push(held);
             }
@@ -1441,6 +1462,18 @@ impl Inner {
             peer.live.sort();
         }
         holds
+    }
+
+    /// What `peer` runs may have changed: once it is asked to upgrade, its idle time counts
+    /// from now, not from when its upgrade is next looked at (#4163).
+    pub(super) fn upgrade_steps_changed(&self, peer: EndpointId) {
+        let asked = {
+            let attempts = self.upgrades.attempts.lock().unwrap();
+            attempts.asked.contains_key(&peer.to_string()) || attempts.ended.contains_key(&peer)
+        };
+        if asked {
+            self.upgrade_waits();
+        }
     }
 
     /// The upgrade requests connected peers accepted and haven't finished, and the peers that
@@ -1464,6 +1497,7 @@ impl Inner {
         let drain = *self.upgrades.drain_after.lock().unwrap();
         let round_drain = *self.upgrades.round_drain_after.lock().unwrap();
         let live = self.upgrade_holds();
+        let none = PeerHolds::default();
         let peers = self.peers.lock().unwrap();
         let mut attempts = self.upgrades.attempts.lock().unwrap();
         let mut waits = HashMap::new();
@@ -1473,11 +1507,9 @@ impl Inner {
             .retain(|id, ended| peers.get(id).is_some_and(|peer| peer.conn_id == ended.conn));
         for (id, ended) in &mut attempts.ended {
             let asked = &mut ended.asked;
-            asked.hold(
-                live.get(id).unwrap_or(&PeerHolds::default()),
-                runs_none(&peers[id]),
-            );
-            let running = steps_on(&peers[id], asked);
+            let holds = live.get(id).unwrap_or(&none);
+            asked.hold(holds, runs_none(&peers[id]));
+            let running = steps_on(&peers[id], asked, holds);
             let drains = asked.drains(drain, now);
             asked.track_idle(running, drains, now);
             if drains {
@@ -1504,14 +1536,12 @@ impl Inner {
                 continue;
             };
             let asked = attempts.asked.get_mut(&endpoint).expect("asked");
-            held |= asked.hold(
-                live.get(id).unwrap_or(&PeerHolds::default()),
-                runs_none(peer),
-            );
+            let holds = live.get(id).unwrap_or(&none);
+            held |= asked.hold(holds, runs_none(peer));
             let since = asked.since.unwrap_or(asked.at);
             let waited = now.saturating_sub(since);
             let drains = asked.drains(drain, now);
-            let running = steps_on(peer, asked);
+            let running = steps_on(peer, asked, holds);
             held |= asked.track_idle(running, drains, now);
             if drains {
                 drains_now.insert(*id, asked.drain(running, false));
@@ -1532,7 +1562,7 @@ impl Inner {
                     rounds,
                     now: matches!(phase, UpgradeStatus::Waiting { now: true, .. }),
                     installing: !matches!(phase, UpgradeStatus::Waiting { .. }),
-                    running,
+                    running: running.max(asked.holds.len()),
                     holds: asked.holds.clone(),
                 },
             );
@@ -1668,7 +1698,7 @@ impl Inner {
             | UpgradeStatus::Installed { .. } => {
                 asked.phase = Some(status);
                 asked.previous_phase = None;
-                attempts.ended.remove(&peer);
+                attempts.take_over_ended(peer, conn);
             }
             _ => {
                 // It restarts onto the upgrade: a pull request step whose branch it holds waits
@@ -1679,7 +1709,7 @@ impl Inner {
                 if restarts && !restarted {
                     self.upgrades.holds.restarting(peer, &name, conn);
                 }
-                attempts.ended.remove(&peer);
+                attempts.take_over_ended(peer, conn);
                 // The steps pinned to it go on waiting until it is gone to restart, or is asked
                 // again; with its upgrade failed, they start (#4163).
                 if let Some(asked) = attempts.asked.remove(&endpoint)
@@ -2176,7 +2206,16 @@ impl Inner {
         };
         let version = self.begin_install()?;
         self.report_pending(UpgradeStatus::Installing);
-        let Installed { restart, note } = updater.install(version).await?;
+        // Stuck in it, this agent would refuse the steps that no longer wait for it (#4163).
+        let limit = updater.install_limit();
+        let Installed { restart, note } = tokio::time::timeout(limit, updater.install(version))
+            .await
+            .with_context(|| {
+                format!(
+                    "the installation didn't finish within {}; nothing was changed",
+                    waited_text(limit.as_secs())
+                )
+            })??;
         self.report_pending(UpgradeStatus::Installed { note });
         if let Err(error) = restart() {
             let reason = crate::redact::redact(&format!("{error:#}")).0;
@@ -2889,6 +2928,146 @@ mod tests {
         boss.shutdown().await;
     }
 
+    /// Issue #4163: a step queued on a draining peer, such as one waiting for memory there, holds
+    /// its upgrade off but doesn't run: the 30 minutes the steps pinned to the peer wait go on.
+    /// Once it runs, they start again.
+    #[tokio::test]
+    async fn a_step_queued_on_a_draining_peer_doesnt_keep_its_pinned_steps_waiting() {
+        use crate::llm::{LlmTask, Provider};
+        use crate::protocol::{Origin, Phase, Progress};
+
+        let (boss, worker, _sent) = boss_of_draining(0).await;
+        let start = crate::runs::unix_now();
+        let origin = Origin {
+            run: Some("run".into()),
+            plan: Some(7),
+            step: Some("first".into()),
+            task: None,
+            repair: None,
+        };
+        let first = boss
+            .send_task(
+                worker,
+                LlmTask::new(Provider::Copilot, "first"),
+                Some(origin),
+            )
+            .unwrap();
+        let says = |phase| {
+            let progress = Progress::new(phase, "first");
+            boss.inner.progress_from(worker, first.task_id(), progress);
+        };
+        let drain_at = |secs: u64| boss.inner.upgrade_waits_at(start + secs).1[&worker].clone();
+        says(Phase::Running);
+        assert_eq!((drain_at(0).running, drain_at(0).idle_since), (1, None));
+
+        says(Phase::Queued);
+        let drain = drain_at(60);
+        assert_eq!(drain.running, 0);
+        assert!(drain.idle_since.is_some(), "{drain:?}");
+        let wait = boss.inner.upgrade_waits_at(start + 60).0[&worker].clone();
+        assert_eq!((wait.running, wait.holds.len()), (1, 1), "it holds it off");
+        says(Phase::Running);
+        assert_eq!(drain_at(120).idle_since, None);
+        says(Phase::Queued);
+        assert!(drain_at(180).pinned_wait("worker").is_some());
+        assert!(drain_at(180 + 1800).overdue);
+        boss.shutdown().await;
+    }
+
+    /// Issue #4163: a peer asked again after a "try again" refusal answers once the steps pinned
+    /// to it stopped waiting: the first of them, running there by then, doesn't make the next
+    /// ones wait again.
+    #[tokio::test]
+    async fn a_retry_answered_after_the_idle_wait_keeps_the_pinned_steps_going() {
+        let (boss, worker, mut sent) = boss_of_draining(0).await;
+        let start = crate::runs::unix_now();
+        let drain_at = |secs: u64| boss.inner.upgrade_waits_at(start + secs).1[&worker].clone();
+        assert!(drain_at(0).pinned_wait("worker").is_some());
+        let request = {
+            let attempts = boss.inner.upgrades.attempts.lock().unwrap();
+            attempts.asked[&worker.to_string()].request_id
+        };
+        tokio::time::pause();
+        let busy = format!("/agents/bin/proofkin {}", crate::upgrade::INSTALL_BUSY);
+        let refused = UpgradeStatus::Refused { reason: busy };
+        boss.inner.upgrade_status(worker, request, refused);
+        let retry = next_ask(&mut sent).await;
+        assert!(drain_at(1799).pinned_wait("worker").is_some());
+        assert!(drain_at(1800).overdue, "the first pinned step starts");
+        runs_steps(&boss, worker, 1);
+        boss.inner.upgrade_status(worker, retry, WAITS);
+        let drain = drain_at(1801);
+        assert!(drain.overdue && !drain.failed, "{drain:?}");
+        assert_eq!(drain.pinned_wait("worker"), None);
+        tokio::time::resume();
+        boss.shutdown().await;
+    }
+
+    /// Issue #4163: an agent without an upgrade profile looks at a peer's upgrade only when it
+    /// places a step or shows a card. The 30 minutes its pinned steps wait still count from when
+    /// the peer said its last step ended, though nothing looked since.
+    #[tokio::test]
+    async fn the_idle_wait_counts_from_the_peers_report_not_from_the_next_look() {
+        use crate::agent::tests::{grant, local_peer};
+
+        let (mut boss, mut worker) = (local_peer("boss"), local_peer("worker"));
+        boss.version = "0.40.0".into();
+        worker.version = "0.39.0".into();
+        worker.updater = Some(Arc::new(NoInstall));
+        let share = crate::shares::DATA_SHARE;
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), share));
+        let mut allowed = grant("boss", boss.secret_key.public(), share);
+        allowed.can_upgrade = true;
+        worker.trust.allow(allowed);
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        let _busy = worker.try_work_in_progress().unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        boss.set_upgrade_drain(Some(Duration::ZERO));
+
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        }
+        until("it may be upgraded", || boss.peer_can_upgrade(worker.id())).await;
+        boss.request_peer_upgrade("worker").unwrap();
+        // Read as kept, without looking at the peer's upgrade.
+        let idle_since = || {
+            let attempts = boss.inner.upgrades.attempts.lock().unwrap();
+            let asked = attempts.asked.get(&worker.id().to_string())?;
+            asked.phase.as_ref().map(|_| asked.idle_since)
+        };
+        until("it waits to upgrade", || idle_since().is_some()).await;
+        let report = |running: u32| {
+            let load = serde_json::json!(
+                {"type": "load", "running": running, "queued": 0, "slots": 2});
+            let peers = worker.inner.peers.lock().unwrap();
+            let tx = &peers[&boss.id()].tx;
+            tx.send(serde_json::from_value(load).unwrap()).unwrap();
+        };
+        let runs = |running: u32| {
+            let peers = boss.inner.peers.lock().unwrap();
+            let load = peers[&worker.id()].load;
+            load.is_some_and(|load| load.running == running)
+        };
+        report(1);
+        until("its step runs", || runs(1) && idle_since() == Some(None)).await;
+        report(0);
+        until("its last step ended", || idle_since().flatten().is_some()).await;
+        let ended = idle_since().flatten().unwrap();
+        let drain_at = |at| boss.inner.upgrade_waits_at(at).1[&worker.id()].clone();
+        assert!(drain_at(ended + 1799).pinned_wait("worker").is_some());
+        assert_eq!(drain_at(ended + 1800).pinned_wait("worker"), None);
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
     /// Someone asks a peer again while the boss waits to retry its "try again" refusal: the
     /// boss doesn't ask on top of that request, and the feed doesn't warn that it couldn't.
     #[tokio::test]
@@ -3138,6 +3317,7 @@ mod tests {
                 },
             ],
             known: known(false),
+            ..Default::default()
         };
         asked.hold(&now, false);
         assert!(asked.holds.contains(&round("review round 1 of 3")));
@@ -3145,6 +3325,7 @@ mod tests {
         let now = PeerHolds {
             live: vec![other.clone(), round("review round 2 of 3")],
             known: known(true),
+            ..Default::default()
         };
         assert!(asked.hold(&now, false));
         assert_eq!(asked.holds, [other.clone(), round("review round 2 of 3")]);
@@ -3154,6 +3335,7 @@ mod tests {
         let now = PeerHolds {
             live: vec![other.clone()],
             known: known(true),
+            ..Default::default()
         };
         assert!(asked.hold(&now, false));
         assert_eq!(asked.holds, [other]);

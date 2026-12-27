@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-STEP-UPGRADE-RETURN-4163",
+      "area": "peer upgrades",
+      "claim": "A step pinned to a peer waits on for its upgrade while the peer restarts onto it, also with no fallback of its own (issue #4163). If the peer doesn't come back within the grace a lost connection gets, counted from when it went away, a `pin=strict` step stops as a machine stop, which the boss resumes, and a plain one follows its squad after its `move-after=` minutes.",
+      "tests": [
+        "upgrade::a_pinned_step_waits_through_its_peers_restart_rather_than_follow_its_squad",
+        "upgrade::a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_after_the_grace"
+      ]
+    },
+    {
+      "id": "PINNED-STEP-UPGRADE-STUCK-INSTALL-4163",
+      "area": "peer upgrades",
+      "claim": "An agent stuck installing a release gives up after 25 minutes, with nothing changed, says so and takes tasks again: a step pinned to it that waited for the upgrade runs there on the release it has (issue #4163).",
+      "tests": [
+        "agents::a_worker_stuck_installing_gives_up_and_runs_the_step_that_waited_for_it"
+      ]
+    },
+    {
+      "id": "PINNED-STEP-UPGRADE-IDLE-CLOCK-4163",
+      "area": "peer upgrades",
+      "claim": "The 30 minutes steps pinned to a draining peer wait count from when the peer says its last running step ended, whether or not the boss looked at its upgrade since (issue #4163). A step queued there doesn't count as running, and a retry the peer answers after those 30 minutes doesn't make the next pinned steps wait again. Team steps pinned to the peer wait for its upgrade too.",
+      "tests": [
+        "lib::agent::peer_upgrade::the_idle_wait_counts_from_the_peers_report_not_from_the_next_look",
+        "lib::agent::peer_upgrade::a_step_queued_on_a_draining_peer_doesnt_keep_its_pinned_steps_waiting",
+        "lib::agent::peer_upgrade::a_retry_answered_after_the_idle_wait_keeps_the_pinned_steps_going",
+        "lib::plan::placement::a_step_pinned_to_a_draining_peer_waits_for_its_upgrade_until_it_fails_or_is_overdue"
+      ]
+    }
+  ]
+}

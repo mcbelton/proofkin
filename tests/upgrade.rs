@@ -2377,6 +2377,82 @@ async fn a_step_waiting_for_its_peers_upgrade_moves_to_its_squad_after_move_afte
     boss.shutdown().await;
 }
 
+/// Issue #4163: a step pinned to a worker with no fallback of its own waits on for the upgrade
+/// while the worker restarts onto it, though another member of its folder's squad could take it
+/// and its `move-after=` minutes are over at once: it runs on the worker, back on the release.
+#[tokio::test]
+async fn a_pinned_step_waits_through_its_peers_restart_rather_than_follow_its_squad() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let shares = json!([{"name": "data", "access": "read-only"}]);
+    let _other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_UPGRADE, shares, false).await;
+    let (mut worker, request_id, first_task, first) = draining_worker(&boss, &key).await;
+    let (run, mut waiting) = run_pinned_step(&boss, "build @worker Build it");
+    assert_eq!(next_card(&mut waiting).await, ONE_STEP_LEFT);
+    worker.answer(first_task, true, "read", None).await;
+    assert_eq!(done_on(first, "first").await, "worker");
+    for state in ["installing", "restarting"] {
+        worker.say(upgrade_status(request_id, state)).await;
+    }
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    worker.leave(&boss).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(boss.pending_steps_to(other_key.public()), 0);
+    let mut worker = StepPeer::connect(&boss, &key, PEER_UPGRADE).await;
+    let task = worker.task().await;
+    worker.answer(task, true, "built", None).await;
+    assert_eq!(done_on(run, "build").await, "worker");
+    boss.shutdown().await;
+}
+
+/// Issue #4163: the worker a pinned step waits for goes away to restart and never comes back.
+/// Once it had the grace a lost connection gets, counted from when it went away, a `pin=strict`
+/// step stops as a machine stop, which the boss resumes, and a plain one goes to its squad.
+#[tokio::test]
+async fn a_step_whose_upgrading_peer_never_returns_stops_or_follows_its_squad_after_the_grace() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let grace = Duration::from_secs(2);
+    let (boss, _events) = holder_boss(&key, &other_key, Some(grace)).await;
+    let shares = json!([{"name": "data", "access": "read-only"}]);
+    let mut other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_UPGRADE, shares, false).await;
+    let (mut worker, request_id, first_task, first) = draining_worker(&boss, &key).await;
+    let (strict, mut strict_waits) = run_pinned_step(&boss, "build @worker pin=strict Build it");
+    let (plain, mut plain_waits) = run_pinned_step(&boss, "build @worker Build it");
+    assert_eq!(next_card(&mut strict_waits).await, ONE_STEP_LEFT);
+    assert_eq!(next_card(&mut plain_waits).await, ONE_STEP_LEFT);
+    // While it is connected, waiting longer than the grace ends nothing.
+    tokio::time::sleep(grace + Duration::from_secs(1)).await;
+    assert!(!strict.is_finished() && !plain.is_finished());
+    worker.answer(first_task, true, "read", None).await;
+    assert_eq!(done_on(first, "first").await, "worker");
+    for state in ["installing", "restarting"] {
+        worker.say(upgrade_status(request_id, state)).await;
+    }
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    worker.leave(&boss).await;
+
+    let states = tokio::time::timeout(PEER_WAIT, strict)
+        .await
+        .expect("the strict step gave up waiting")
+        .unwrap();
+    let StepState::Failed { machine_stop, .. } = &states["build"] else {
+        panic!("{states:?}")
+    };
+    assert_eq!(
+        machine_stop.as_deref(),
+        Some(
+            "worker went away while this step waited for its upgrade and didn't come back \
+             within 2 s"
+        )
+    );
+    let task = other.task().await;
+    other.answer(task, true, "built", None).await;
+    assert_eq!(done_on(plain, "build").await, "other");
+    boss.shutdown().await;
+}
+
 /// The step whose branch the pull request steps below open, made on worker.
 const REVIEW: &str = "review @worker:app Review the change";
 /// The pull request step on #devboxes that opens review's branch.

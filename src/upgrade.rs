@@ -39,6 +39,10 @@ const LOCK_SUFFIX: &str = ".upgrade.lock";
 /// How long an agent waits while another process, such as another agent of the same install,
 /// installs a release where it runs from, before it refuses with "try again".
 pub const INSTALL_WAIT: Duration = Duration::from_secs(120);
+/// How long an agent's installation may take: less than [`crate::profile::UPGRADE_IDLE_WAIT`],
+/// so an agent stuck in one takes tasks again before the steps pinned to it come (#4163).
+const INSTALL_LIMIT: Duration = Duration::from_secs(25 * 60);
+const _: () = assert!(INSTALL_LIMIT.as_secs() < crate::profile::UPGRADE_IDLE_WAIT.as_secs());
 /// How often an agent that waits for another process's install looks again.
 const INSTALL_POLL: Duration = Duration::from_millis(250);
 /// How an upgrade refused because another process installs a release at the same path ends:
@@ -197,8 +201,15 @@ pub trait PeerUpdater: Send + Sync {
     }
 
     /// Install the named release and prepare its restart. The sign-in service, when
-    /// present, starts the replacement after this agent exits instead.
+    /// present, starts the replacement after this agent exits instead. Dropped before it
+    /// ends, it leaves the installed binary as it was.
     async fn install(&self, version: Version) -> Result<Installed>;
+
+    /// How long an agent, which takes no tasks while it installs, gives [`Self::install`]
+    /// before it drops it and goes on with the release it runs.
+    fn install_limit(&self) -> Duration {
+        INSTALL_LIMIT
+    }
 }
 
 const RESTART_PROFILE: &str = "PROOFKIN_RESTART_PROFILE";

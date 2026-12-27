@@ -678,15 +678,17 @@ impl Inner {
     /// [`super::Delegation`], and whether it waits in `peer`'s queue (#1839).
     pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, mut progress: Progress) {
         let mut holds_changed = false;
+        let mut runs_changed = false;
         if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
             && task.peer == peer
             && let Some(tx) = &task.progress
         {
             // A step sent to it again reached it (#3219).
             task.outages.reached = true;
-            task.queued = progress.phase == Phase::Queued;
+            let queued = std::mem::replace(&mut task.queued, progress.phase == Phase::Queued);
             // What holds its peer's upgrade off: its pull request's round in progress (#2898).
             holds_changed = task.pull.saw(&progress);
+            runs_changed = holds_changed || queued != task.queued;
             // Only a question's answer reports its tool calls (#2757), and only as counts.
             let question = matches!(
                 &task.request,
@@ -697,6 +699,9 @@ impl Inner {
                 .filter(|_| question)
                 .map(crate::tool_progress::ToolSummary::checked);
             let _ = tx.send(progress);
+        }
+        if runs_changed {
+            self.upgrade_steps_changed(peer);
         }
         // Its peer's card and Settings show what holds its upgrade off now, without waiting
         // for an unrelated change to the peer (#2898).
@@ -2447,6 +2452,7 @@ async fn run_connection(
                                 .collect(),
                         }),
                     );
+                    inner.upgrade_steps_changed(peer_id);
                 }
                 Message::TaskProgress { task_id, progress } => {
                     inner.progress_from(peer_id, task_id, progress);
@@ -2531,6 +2537,7 @@ async fn run_connection(
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
                     }
+                    inner.upgrade_steps_changed(peer_id);
                 }
                 Message::Telemetry { machine, samples } => {
                     let current = inner

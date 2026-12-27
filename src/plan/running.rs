@@ -377,8 +377,12 @@ impl UpgradeWait {
     /// The step's end when the peer didn't come back in time: a machine stop, which the boss
     /// resumes by itself.
     fn gave_up(&self) -> StepState {
+        self.stopped("was installing a Proofkin upgrade")
+    }
+
+    fn stopped(&self, did: &str) -> StepState {
         let why = format!(
-            "{} was installing a Proofkin upgrade and didn't come back within {} s",
+            "{} {did} and didn't come back within {} s",
             self.peer,
             self.grace.as_secs()
         );
@@ -397,6 +401,27 @@ impl UpgradeWait {
 impl Drop for UpgradeWait {
     fn drop(&mut self) {
         self.timer.abort();
+    }
+}
+
+/// The steps whose peer went away while they waited for its upgrade (#4163), by step: each
+/// waits on for the grace a lost connection gets, counted from when the peer went away.
+#[derive(Default)]
+struct UpgradeAways(HashMap<String, UpgradeWait>);
+
+impl UpgradeAways {
+    /// Whether step `id` waits on for `peer`, away now.
+    fn waits(&mut self, id: &str, peer: &str, grace: Duration) -> bool {
+        if self.0.get(id).is_none_or(|wait| wait.peer != peer) {
+            self.0.insert(id.to_owned(), UpgradeWait::new(peer, grace));
+        }
+        !self.0[id].over()
+    }
+
+    /// The end of step `id`, whose peer didn't come back in time: a machine stop.
+    fn gave_up(&mut self, id: &str) -> Option<StepState> {
+        let wait = self.0.remove(id)?;
+        Some(wait.stopped("went away while this step waited for its upgrade"))
     }
 }
 
@@ -843,13 +868,22 @@ fn wait_for_upgrade(
     show_wait(id, states, progress, on_update);
 }
 
-/// Whether step `step`, which waited for its peer to upgrade, waits on now that the peer went
-/// away to restart onto it (#4163), rather than go to its fallback squad at once: its
-/// `move-after=` still ends the wait.
-fn restarts_for(agent: &Agent, step: &Step, state: &StepState) -> bool {
+/// The peer that step `step`, as its card `state` says, waits for to upgrade (#4163).
+fn upgrading_peer<'a>(step: &'a Step, state: &StepState) -> Option<&'a str> {
     let waited = matches!(state, StepState::WaitingForPeer { progress }
         if progress.waiting == Some(Waiting::Upgrade));
-    waited && matches!(&step.target, Target::Peer(name) if agent.restarts_for_upgrade(name))
+    match &step.target {
+        Target::Peer(name) if waited => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether step `step`, which waited for its peer to upgrade, waits on now that the peer went
+/// away to restart onto it (#4163), rather than go to its squad at once or count as away: the
+/// `move-after=` of its own fallback, else the grace its peer has to come back
+/// ([`UpgradeAways`]), still ends the wait.
+fn restarts_for(agent: &Agent, step: &Step, state: &StepState) -> bool {
+    upgrading_peer(step, state).is_some_and(|name| agent.restarts_for_upgrade(name))
 }
 
 fn show_wait(
@@ -1397,6 +1431,7 @@ pub(crate) async fn run_plan_reporting(
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
+    let mut upgrade_aways = Box::<UpgradeAways>::default();
     // Pull request steps waiting for the member that holds their branch, and the branches its
     // pull request steps are about to take: the boss asks the members holding them to upgrade
     // when idle only once they are taken (#2111).
@@ -2357,6 +2392,10 @@ pub(crate) async fn run_plan_reporting(
                         .filter(Result::is_ok)
                         .unwrap_or_else(|| pick_for_step(step, &states, route, &history))
                         .map(Box::new);
+                    // Its peer is there again: away later, it has the whole grace again.
+                    if !matches!(&picked, Err(error) if error.is::<PeerGone>()) {
+                        upgrade_aways.0.remove(&step.id);
+                    }
                     if let Some(route) = routes.get_mut(&step.id) {
                         for name in &drain_tried {
                             route.tried.remove(name);
@@ -2625,11 +2664,19 @@ pub(crate) async fn run_plan_reporting(
                             wait_for_independent(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
-                        // Its peer is away only to restart onto the upgrade it waits for.
+                        // Its peer is away only to restart onto the upgrade it waits for: with a
+                        // fallback of its own, its `move-after=` ends the wait.
                         Err(error)
                             if error.is::<PeerGone>()
-                                && step.fallback.is_some()
-                                && restarts_for(agent, step, &states[&step.id]) =>
+                                && restarts_for(agent, step, &states[&step.id])
+                                && ((step.fallback.is_some()
+                                    && !targets.contains_key(&step.id))
+                                    || upgrading_peer(step, &states[&step.id]).is_some_and(
+                                        |peer| {
+                                            let grace = agent.step_task_grace();
+                                            upgrade_aways.waits(&step.id, peer, grace)
+                                        },
+                                    )) =>
                         {
                             continue;
                         }
@@ -2685,6 +2732,22 @@ pub(crate) async fn run_plan_reporting(
                             let error = super::devbox_waits::pinned_wait(agent, peer, error);
                             let text = super::away::waiting_text(&error, peer, &away[&step.id]);
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        // Its peer went away while it waited for its upgrade, and it has no
+                        // squad to go to: it stops once the peer had its grace to come back.
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && upgrading_peer(step, &states[&step.id]).is_some() =>
+                        {
+                            let peer = upgrading_peer(step, &states[&step.id]).expect("its peer");
+                            if !upgrade_aways.waits(&step.id, peer, agent.step_task_grace())
+                                && let Some(state) = upgrade_aways.gave_up(&step.id)
+                            {
+                                on_update(&step.id, &state, None);
+                                states.insert(step.id.clone(), state);
+                                changed = true;
+                            }
                             continue;
                         }
                         Err(error)

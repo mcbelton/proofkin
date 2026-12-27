@@ -3422,6 +3422,87 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     boss.shutdown().await;
 }
 
+/// Issue #4163: a worker asked to upgrade gets stuck installing the release. It gives up, takes
+/// tasks again, and the step pinned to it that waited for the upgrade runs there on the release
+/// it has.
+#[tokio::test]
+async fn a_worker_stuck_installing_gives_up_and_runs_the_step_that_waited_for_it() {
+    use proofkin::upgrade::{Installed, PeerUpdater, Version};
+
+    #[derive(Default)]
+    struct Stuck(Notify);
+
+    #[async_trait]
+    impl PeerUpdater for Stuck {
+        async fn install(&self, _: Version) -> anyhow::Result<Installed> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+
+        fn install_limit(&self) -> Duration {
+            Duration::from_secs(3)
+        }
+    }
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    boss.trusts(&worker, None);
+    worker.trusts(&boss, Some(10));
+    worker.trust.peers[0].can_upgrade = true;
+    let updater = Arc::new(Stuck::default());
+    let (worker, _we) = worker
+        .start_with(|config| {
+            config.version = "0.39.0".into();
+            config.updater = Some(updater.clone());
+        })
+        .await;
+    let (boss, _be) = boss
+        .start_with(|config| config.version = "0.40.0".into())
+        .await;
+    boss.set_upgrade_drain(Some(Duration::ZERO));
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    timeout(wait(), updater.0.notified()).await.unwrap();
+    timeout(wait(), async {
+        while !boss.upgrade_drains().contains_key("worker") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("it drains");
+    let plan = Plan::parse("build @worker pin=strict Build it").unwrap();
+    let mut cards = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                cards.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .expect("the plan finished");
+    assert!(
+        cards
+            .first()
+            .is_some_and(|card| card.starts_with("waits for worker to upgrade to v0.40.0")),
+        "{cards:?} {states:?}"
+    );
+    assert!(
+        matches!(&states["build"], StepState::Done { peer, .. } if peer == "worker"),
+        "{states:?}"
+    );
+    let feed = boss.upgrade_activity();
+    assert!(
+        feed.iter()
+            .any(|note| note.text.contains("the installation didn't finish within")),
+        "{feed:?}"
+    );
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
 /// Issue #3219: a worker asked to upgrade when idle while it serves a task whose result is slow
 /// to write (a large result, to a requester that doesn't read it yet) holds the upgrade off
 /// until its requester has the whole result. The worker stops as soon as it restarts, as the
