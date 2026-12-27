@@ -181,6 +181,15 @@ impl CommentUpdates {
             can_continue && changes.unavailable.is_empty(),
         )
     }
+
+    pub(crate) fn continued(&self) -> usize {
+        self.continued
+    }
+
+    /// Counts the continuations the round had before its step moved here.
+    pub(crate) fn restore(&mut self, continued: usize) {
+        self.continued = self.continued.max(continued);
+    }
 }
 
 #[derive(Default)]

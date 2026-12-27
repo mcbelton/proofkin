@@ -34,8 +34,8 @@ use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
     LESSONS_BLOCKED, LESSONS_NOTHING, LessonsRepair, MergedPullRequest, Opened, ProfilePulls,
-    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_ready_idle,
-    lessons_waited,
+    PullRequestAsk, PullRequests, PullTakeover, Review, ReviewThreads, Status, lessons_idle,
+    lessons_ready_idle, lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
@@ -50,7 +50,7 @@ use proofkin::{
     Ran, SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -10058,6 +10058,149 @@ fn a_reply_while_a_timed_out_review_waits_keeps_its_edits_wait_and_continuation_
             assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
             f.update_review(5, |_| {}).await;
             wait_for("a second round", || f.summaries().len() == 2).await;
+            assert_eq!(
+                tried_in(f.summaries()[1]["body"].as_str().unwrap()),
+                ["reply-3"]
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The model times out with only edits to hand on, and their one thread is resolved during
+/// the wait while another arrives. The new thread keeps the wait, and its round starts
+/// without the edits, which would have been pushed under a thread they weren't for.
+#[test]
+fn a_new_thread_waits_out_a_timed_out_reviews_delay_and_drops_a_closed_threads_edits() {
+    with_fake_gh(
+        "a_new_thread_waits_out_a_timed_out_reviews_delay_and_drops_a_closed_threads_edits",
+        async |gh| {
+            const DELAY: Duration = Duration::from_secs(6);
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.actions.retry_delay.set(DELAY).unwrap();
+            // Both runs of the first try.
+            *f.reviewer.time_out.lock().unwrap() = vec![1, 2];
+            let run = f.start();
+            f.says_after(0, "trying again at ").await;
+            let waiting = std::time::Instant::now();
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.state["threads"]
+                .as_array_mut()
+                .unwrap()
+                .push(thread("second", "writer", "User"));
+            f.save();
+            f.update_review(3, |_| {}).await;
+            assert!(waiting.elapsed() > DELAY / 2, "{:?}", waiting.elapsed());
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            assert_eq!(
+                tried_in(f.summaries()[0]["body"].as_str().unwrap()),
+                ["second-initial"]
+            );
+            let (parent, text) = f.parent_and_readme(&f.head());
+            assert_eq!(parent, f.signed);
+            assert!(text.contains(r#""second": "#), "{text}");
+            assert!(!text.contains(r#""fix": "#), "{text}");
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id":"second"})]);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The folder's owner takes a login out of `--review-from` while the round's model runs. The
+/// round goes on for the requester's new thread, and the model never sees that login's.
+#[test]
+fn a_reviewer_removed_while_a_review_runs_does_not_reach_its_continuation() {
+    with_fake_gh(
+        "a_reviewer_removed_while_a_review_runs_does_not_reach_its_continuation",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.state["permissions"]["boss"] = json!("write");
+            let run = f.start();
+            wait_for("the review model to be at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let mut shares = f.worker.shares();
+            shares.set_review_from("app", &["writer".into()]).unwrap();
+            f.worker.set_shares(shares);
+            f.update_review(1, |threads| {
+                threads.push(thread("second", "maintainer", "User"));
+                threads.push(thread("third", "boss", "User"));
+            })
+            .await;
+            f.update_review(2, |_| {}).await;
+            let text = f
+                .review_push(&["fix-initial", "third-initial"], &f.signed)
+                .await;
+            assert!(text.contains(r#""third": "#), "{text}");
+            assert!(!text.contains(r#""second": "#), "{text}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The step moves after its review round went on twice for new replies. The peer that takes
+/// it over goes on from the edits with no continuation left: it pushes its work and leaves
+/// the next reply for the next round.
+#[test]
+fn a_moved_review_round_does_not_get_new_continuations() {
+    with_fake_gh(
+        "a_moved_review_round_does_not_get_new_continuations",
+        async |gh| {
+            let add = |threads: &mut Vec<Value>, n: usize| {
+                let evidence = format!("More evidence {n}");
+                let reply = comment(&format!("reply-{n}"), "writer", "User", &evidence);
+                threads[0]["comments"].as_array_mut().unwrap().push(reply);
+            };
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let (stop, stopped) = oneshot::channel();
+            let wait = f.boss.send_task(f.worker.id(), f.pull_task(), None);
+            let run = f.follow(wait.unwrap().handing_over(stopped));
+            f.update_review(1, |threads| add(threads, 1)).await;
+            f.update_review(2, |threads| add(threads, 2)).await;
+            wait_for("the last continuation", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 3
+            })
+            .await;
+            stop.send(()).unwrap();
+            let (moved, _) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            let round = moved.round.expect("it hands its round on");
+            assert_eq!(round.continued, 2);
+
+            let mut task = f.pull_task();
+            task.pull_request.as_mut().unwrap().takeover = Some(Box::new(PullTakeover {
+                pull: PullRef {
+                    number: 7,
+                    url: "https://github.com/acme/app/pull/7".into(),
+                },
+                signed: f.signed_work.clone(),
+                from: "first".into(),
+                why: "moved by you".into(),
+                round: Some(round),
+                workers: Vec::new(),
+            }));
+            let run = f.send(task);
+            f.says_after(0, "applied what first's round changed").await;
+            f.update_review(4, |threads| add(threads, 3)).await;
+            let text = f.review_push(&["second-initial"], &f.signed).await;
+            assert!(
+                text.contains("More evidence 1") && text.contains("More evidence 2"),
+                "{text}"
+            );
+            assert!(!text.contains("More evidence 3"), "{text}");
+            f.update_review(5, |_| {}).await;
+            wait_for("the next round", || f.summaries().len() == 2).await;
             assert_eq!(
                 tried_in(f.summaries()[1]["body"].as_str().unwrap()),
                 ["reply-3"]

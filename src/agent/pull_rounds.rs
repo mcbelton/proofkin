@@ -61,7 +61,8 @@ pub(super) struct ReviewWatch<'a> {
     pub(super) pulls: &'a dyn PullRequests,
     pub(super) number: u64,
     pub(super) tip: &'a PullHead,
-    pub(super) acts_on: &'a [String],
+    /// The accounts whose comments the round acts on, as its owner's settings say now.
+    pub(super) acts_on: &'a (dyn Fn() -> Vec<String> + Send + Sync),
     pub(super) skipped: Vec<&'a ReviewThread>,
 }
 
@@ -74,7 +75,7 @@ impl ReviewWatch<'_> {
         })
         .await?
         .context("the pull request's review threads are no longer available")?;
-        reviews.hold_others(self.acts_on);
+        reviews.hold_others(&(self.acts_on)());
         // A candidate left out as already tried isn't a new thread.
         reviews.candidates.retain(|now| {
             !self
@@ -2286,13 +2287,13 @@ impl Inner {
                         Some(checks.as_str()),
                         Vec::new(),
                         (&retry.pull_changes, &[]),
+                        &mut retry.updates,
                     )
                     .await;
                 Some((failures, caused, merged, handed))
             } else {
                 None
             };
-            let carried = model.is_some();
             loop {
                 let changed = matches!(retry.ci_instructions, CiInstructions::Changed);
                 if let Some((failures, caused, merged, mut handed)) = model.take() {
@@ -2515,11 +2516,15 @@ impl Inner {
                     "{round}: {CI_COMMENT} Continuing from the checked fix with the new comments."
                 ));
                 let merged = retry.resume_edits(&mut wt).await?;
-                if !carried {
-                    self.carry_revised_round(
-                        id, task_id, &mut wt, &tip.commit, Some(&checks), Vec::new(),
-                    );
-                }
+                self.carry_revised_round(
+                    id,
+                    task_id,
+                    &mut wt,
+                    &tip.commit,
+                    Some(&checks),
+                    Vec::new(),
+                    retry.updates.continued(),
+                );
                 model = Some((failures, caused, merged, None));
                 retry.comments = latest;
             }
@@ -5530,6 +5535,7 @@ mod tests {
 
     use crate::agent::PullAsks;
     use crate::evidence::CHECK_TIMEOUT;
+    use crate::pulls::maintenance::CommentUpdates;
 
     fn ci_share(ci_checks: &[&str]) -> Share {
         Share {
@@ -6240,6 +6246,7 @@ mod tests {
             answer: answer.map(str::to_owned),
             model: Some("claude-opus".to_owned()),
             provider: Some(Provider::Claude),
+            continued: 1,
         };
 
         let model = Arc::new(Finisher::default());
@@ -6309,6 +6316,7 @@ mod tests {
                 lint,
                 vec![],
                 (&[], &[]),
+                &mut CommentUpdates::default(),
             )
             .await;
         assert!(carried.is_none());
@@ -6317,6 +6325,7 @@ mod tests {
 
         // With its model's answer: its checks run on the work handed on, without the model.
         let mut wt = worktree().await.unwrap();
+        let mut updates = CommentUpdates::default();
         let carried = inner
             .carry_round(
                 &requester,
@@ -6328,8 +6337,10 @@ mod tests {
                 build,
                 vec![],
                 (&[], &[]),
+                &mut updates,
             )
             .await;
+        assert_eq!(updates.continued(), 1, "w1's continuation still counts");
         let work = PullTask::Ci(&failures, None, &head);
         let mut retry = RetryRound::default();
         let fixed = inner
@@ -6372,6 +6383,7 @@ mod tests {
         drop(wt);
         let again = asks.moved_round().expect("handed on again");
         assert_eq!(again.answer.as_deref(), Some("Reason: fixed the build"));
+        assert_eq!(again.continued, 1);
         assert_eq!(
             (again.head.as_str(), again.check.as_deref(), again.provider),
             (head.as_str(), build, Some(Provider::Claude))
@@ -6396,6 +6408,7 @@ mod tests {
                 build,
                 vec![],
                 (&[], &[]),
+                &mut CommentUpdates::default(),
             )
             .await;
         let work = PullTask::Ci(&failures, None, &head);
@@ -6996,6 +7009,7 @@ mod tests {
                 answer: None,
                 model: None,
                 provider: None,
+                continued: 0,
             };
             *asks.handed.lock().unwrap() = Some(("w1".to_owned(), moved));
             let mut wt = worktree().await.unwrap();
@@ -7011,6 +7025,7 @@ mod tests {
                     None,
                     Vec::new(),
                     (pull_changes, allow),
+                    &mut CommentUpdates::default(),
                 )
                 .await;
             assert_eq!(carried.is_some(), applies);
@@ -8200,6 +8215,7 @@ mod tests {
                 None,
                 key.clone(),
                 (&[], &[]),
+                &mut CommentUpdates::default(),
             )
             .await;
         assert!(carried.is_none(), "nothing was handed on to w1");
@@ -8270,6 +8286,7 @@ mod tests {
                 None,
                 key.clone(),
                 (&[], &[]),
+                &mut CommentUpdates::default(),
             )
             .await;
         assert!(carried.is_some(), "w2's round goes on with w1's work");
@@ -8516,6 +8533,7 @@ mod tests {
                     Some("CI / build"),
                     Vec::new(),
                     (&[], &[]),
+                    &mut CommentUpdates::default(),
                 )
                 .await;
             (wt, carried)

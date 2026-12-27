@@ -647,13 +647,17 @@ ship after ok pr @alice:shop
   round runs** ([#4181](https://github.com/mcbelton/proofkin/issues/4181)). A person often
   reviews after Copilot, so their comments land while the round's model is still working.
   The round reads the threads again before its final checks and before pushing or replying.
-  The same rules about whose comments it acts on apply on every read.
+  The same rules about whose comments it acts on apply on every read, with the folder's
+  `--review-from` setting as it is then.
   - **Up to two continuations in one round.** As with
     [a comment while a CI fix runs](#a-comment-while-a-ci-fix-runs) (#4047), the model
     keeps its edits in the same workspace. It takes new threads and replies together and
     checks the combined work once. If comments arrive during checks, it checks the revised
     work again. A delayed retry or a person's retry of the same work doesn't reset the
-    two-continuation limit, even if the last try timed out with only unchecked edits.
+    two-continuation limit, even if the last try timed out with only unchecked edits. Nor
+    does moving the step to another peer. New threads don't cut a delayed retry's wait
+    short, or restart one that waits for a person. If all the threads behind unchecked
+    edits closed meanwhile, the next try starts without those edits.
   - **When it can't continue.** After two continuations, or if a thread closed or became
     ineligible, the round pushes its checked work and replies only on unchanged threads.
     If all its fixes were for threads that closed or became ineligible, it doesn't push, and

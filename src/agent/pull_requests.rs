@@ -1846,7 +1846,7 @@ impl Inner {
                     None
                 }
             };
-            let mut acts_on = Vec::new();
+            let mut asked = Vec::new();
             if let Some(snapshot) = &mut snapshot {
                 rounds.sync(snapshot);
                 asks.restore_grants(|| rounds.grants(&opened.url, &workers));
@@ -1871,15 +1871,19 @@ impl Inner {
                             continue;
                         }
                     }
-                    let asked = plan_reviewers
+                    asked = plan_reviewers
                         .iter()
                         .map(String::as_str)
                         .chain(reviewing.iter().copied())
-                        .chain(approvals_watch.asked_people());
-                    acts_on = self.review_from(id, &share.name, ask, asked);
-                    snapshot.hold_others(&acts_on);
+                        .chain(approvals_watch.asked_people())
+                        .map(str::to_owned)
+                        .collect();
+                    snapshot.hold_others(&self.review_from(id, &share.name, ask, &asked));
                 }
             }
+            // A review round asks again whenever it reads the threads: the owner may have
+            // changed the folder's setting since.
+            let acts_on = || self.review_from(id, &share.name, ask, &asked);
             if unasked_push && rounds.loaded {
                 unasked_push = false;
                 if !rounds.reviews_exhausted() {
@@ -3854,12 +3858,12 @@ impl Inner {
     /// from `requester` act on, besides Copilot's and this agent's own (#1213): the
     /// requester's, the reviewers the step asked (`asked`) and those folder `share`'s owner
     /// names (`proofkin share pull-requests --review-from`).
-    fn review_from<'a>(
+    fn review_from(
         &self,
         requester: &EndpointId,
         share: &str,
         ask: &PullRequestAsk,
-        asked: impl Iterator<Item = &'a str>,
+        asked: &[String],
     ) -> Vec<String> {
         let mut logins: Vec<String> = ask.requester_github.iter().cloned().collect();
         let listed = self
@@ -3869,7 +3873,7 @@ impl Inner {
             .get(requester)
             .and_then(|peer| peer.github.clone());
         logins.extend(listed);
-        logins.extend(asked.map(str::to_owned));
+        logins.extend_from_slice(asked);
         if let Some(live) = self.shares.lock().unwrap().get(share) {
             logins.extend(live.review_from.iter().cloned());
         }
@@ -3906,7 +3910,7 @@ impl Inner {
         rounds: &mut MaintenanceRounds,
         last_note: &mut String,
         reviews: &ReviewThreads,
-        acts_on: &[String],
+        acts_on: &(dyn Fn() -> Vec<String> + Send + Sync),
         statuses: &mut PullStatuses<'_>,
         waiting: &mut Vec<(String, Waiting)>,
         retry_requested: &mut bool,
@@ -4075,6 +4079,10 @@ impl Inner {
         if manual && (retrying.is_none() || addressing.is_some()) {
             // A person's ask goes on at once with the work a stopped try kept (#1588).
             retry.restart();
+            // The ask takes every open thread, so the edits go on for all of them.
+            if let Some((_, threads)) = &mut retry.review.edits {
+                *threads = pending.iter().map(|thread| (*thread).clone()).collect();
+            }
             let unanswered = retrying.as_ref().is_some_and(RequestedReview::unanswered);
             *retrying = Some(RequestedReview {
                 head: tip.commit.clone(),
@@ -4083,7 +4091,9 @@ impl Inner {
                 started: false,
                 asked: std::mem::take(retry_requested) || unanswered,
             });
-        } else if moved_on {
+        } else if moved_on && !matches!(&retry.review.edits, Some((head, _)) if *head == tip.commit)
+        {
+            // While only the threads changed, the edits on this head keep their wait.
             retry.restart();
         }
         if let Some(wait) = retry.waiting() {
@@ -4203,8 +4213,11 @@ impl Inner {
             // goes on with the model's checked work if the try kept it (#1588).
             Err(error) if retry.defer_transient(&error, pulls) => {
                 let wait = retry.scheduled().clone();
-                retry.review.edits =
-                    self.review_edits(id, task_id, retry.kept.is_some(), tip, &reviewing);
+                // A try that stopped before it took the edits up leaves them as they were.
+                if retry.review.edits.is_none() {
+                    retry.review.edits =
+                        self.review_edits(id, task_id, retry.kept.is_some(), tip, &reviewing);
+                }
                 // A later try must find the kept work under the revised thread key,
                 // including after some replies have already landed (#1588).
                 rounds.move_review_retry(&pending, &tried);
@@ -4237,8 +4250,10 @@ impl Inner {
                     *retry = RetryRound::default();
                 } else {
                     // A person's retry goes on from the edits, with what the round learned.
-                    retry.review.edits =
-                        self.review_edits(id, task_id, kept.is_some(), tip, &reviewing);
+                    if retry.review.edits.is_none() {
+                        retry.review.edits =
+                            self.review_edits(id, task_id, kept.is_some(), tip, &reviewing);
+                    }
                     rounds.move_review_retry(&pending, &tried);
                 }
                 let (based_on, pushed, fact) = match kept {
@@ -4413,8 +4428,22 @@ impl Inner {
                     let before: Vec<_> = threads.iter().collect();
                     let changes = ThreadChanges::between(&before, &current);
                     let can_continue = allow.is_empty() && !retry.review.granted;
-                    if !changes.is_empty() && retry.updates.review(&changes, can_continue) {
-                        retry.revise_reviews(reviewing, changes);
+                    if !changes.is_empty() {
+                        if retry.updates.review(&changes, can_continue) {
+                            reviewing.clone_from(&threads);
+                            retry.revise_reviews(reviewing, changes);
+                        } else if reviews::review_key(&reviewing.iter().collect::<Vec<_>>())
+                            != reviews::review_key(&before)
+                        {
+                            // The round took other threads, and can't revise the edits for
+                            // them: it never pushes them, and its model starts without them.
+                            retry.discard_review_work();
+                            retry.review.granted = !allow.is_empty();
+                            retry.updates.left = false;
+                            if let Some(asks) = self.pull_asks(id, task_id) {
+                                asks.drop_kept();
+                            }
+                        }
                     }
                 }
                 Some(_) => retry.discard_review_work(),
@@ -4441,6 +4470,7 @@ impl Inner {
                     None,
                     threads_key,
                     (&retry.pull_changes, allow),
+                    &mut retry.updates,
                 )
                 .await;
             if handed.is_none() {
@@ -4459,6 +4489,7 @@ impl Inner {
                         &tip.commit,
                         None,
                         reviews::review_key(&threads),
+                        retry.updates.continued(),
                     );
                 }
                 // A lessons repair pushes only what its rules allow, and replies to nothing when

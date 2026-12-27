@@ -2162,8 +2162,9 @@ impl MaintenanceRounds {
             .map(|(_, threads)| threads.clone())
     }
 
-    /// Edits a stopped try handed on go into the next round on `head`, whatever threads it
-    /// takes. Their continuation count and refused writes go with them.
+    /// Edits a stopped try handed on go with the whole of its retry to the next round on
+    /// `head`, whatever threads it takes: its wait, tries and limits, and the threads the edits
+    /// were for, so that round sees what changed. Only a person's ask starts it over.
     pub(crate) fn carry_edits(&mut self, head: &str, threads: &[&ReviewThread]) {
         let to = review_key(threads);
         if self
@@ -2177,10 +2178,7 @@ impl MaintenanceRounds {
             let (on, _) = retry.review.edits.as_ref()?;
             (retry.kept.is_none() && on == head).then(|| key.clone())
         });
-        if let Some(mut retry) = from.and_then(|from| self.review_retries.remove(&from)) {
-            retry.restart();
-            let threads = threads.iter().map(|thread| (*thread).clone()).collect();
-            retry.review.edits = Some((head.to_owned(), threads));
+        if let Some(retry) = from.and_then(|from| self.review_retries.remove(&from)) {
             self.review_retries.insert(to, retry);
         }
     }
@@ -3387,7 +3385,8 @@ mod tests {
     }
 
     /// A stopped try that handed on only edits is found by the threads those were for, though
-    /// a reply changed the current ones. Its retry goes with the edits to a round on others.
+    /// a reply changed the current ones. Its retry goes with the edits to a round on others:
+    /// their threads, its wait for a person and its continuations stay as they were.
     #[test]
     fn edits_of_a_stopped_review_try_keep_their_retry_when_the_threads_change() {
         let head = "a".repeat(40);
@@ -3413,9 +3412,11 @@ mod tests {
 
         rounds.carry_edits("moved", &[&second]);
         assert!(rounds.review_retry(&[&second]).review.edits.is_none());
+        rounds.review_retry(&[&fix]).done = true;
         rounds.carry_edits(&head, &[&second]);
         let retry = rounds.review_retry(&[&second]);
-        assert_eq!(retry.review.edits, Some((head, vec![second.clone()])));
+        assert_eq!(retry.review.edits, Some((head, vec![fix.clone()])));
+        assert!(retry.done);
         assert!(!retry.updates.take(1, true));
         assert!(rounds.review_retry(&[&fix]).review.edits.is_none());
     }
