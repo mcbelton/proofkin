@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { waited } from "./measure.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -104,13 +105,22 @@ function steadyEndpoint(e, timed) {
       || !answers.every(valid) || Math.max(...answers.map((a) => a.ms)) !== e.ms) {
     return { ...e, failure: "incomplete state timings" };
   }
-  return { ...e, ms: Math.max(...answers.map((a) => a.own_ms ?? a.ms)) };
+  return {
+    ...e, ms: Math.max(...answers.map((a) => a.own_ms ?? a.ms)),
+    refresh_wait_ms: Math.max(...answers.map((a) => a.refresh_wait_ms ?? 0)),
+  };
 }
 
 function budgetValue(results, b, path) {
   const value = valueAt(results, path);
-  return b.id === "cold-slowest-endpoint" && Array.isArray(value)
-    ? value.map((e) => steadyEndpoint(e, results.cold?.settle_ms != null)) : value;
+  if (!Array.isArray(value)) return value;
+  const steady = (e) => steadyEndpoint(e, results.cold?.settle_ms != null);
+  if (b.id === "cold-slowest-endpoint") return value.map(steady);
+  // The wait the budget above leaves out.
+  if (b.id === "cold-refresh-wait") return value.filter((e) => e.endpoint === "GET /api/state").map(steady);
+  // A read that didn't wait never saw the change's refresh: it can't pass at 0 ms.
+  if (b.id === "after-change-refresh-wait") return value.filter(waited);
+  return value;
 }
 
 /** At most `n` of `list`, in its order: the first of each `kind` before a second of any, so
@@ -314,7 +324,7 @@ export function markdown(results, verdicts) {
   }
   if (results.after_change?.state) {
     const state = results.after_change.state;
-    out.push("### Load after a change: 10x", "", stateTimings(state.state_answers), "");
+    out.push("### Read after a change: 10x", "", stateTimings(state.state_answers), "");
     if (state.failure || state.pending_ms != null) out.push(describeEndpoint(state, "ms"), "");
   }
   const live = results.live;

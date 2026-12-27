@@ -6,7 +6,7 @@
 //
 // - the cold load: API requests and their bytes on the wire, by endpoint; the time to first
 //   interaction; long tasks;
-// - on 10x, a separate page's wait for the state refresh just after a change;
+// - on 10x, how long a state read sent just after a change waits for its refresh;
 // - 60 s with nothing new, then 60 s of the fixture's live stream (stream.mjs): API bytes a
 //   minute, by endpoint; long tasks; redraw time a minute (script, style, layout and paint);
 // - opening Settings, the stand-in card, the Inbox, a plan's view and Lead from the main page:
@@ -21,13 +21,12 @@
 //   cd e2e && npm run perf
 //
 // Its own tests, on regressions put into the page, are in regressions.spec.mjs.
-import { on } from "node:events";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import { call, startPerfAgent } from "./fixture.mjs";
-import { NetworkLog, afterChange, analyzeTrace, liveResult } from "./measure.mjs";
+import { readAfterChange, startPerfAgent } from "./fixture.mjs";
+import { analyzeTrace, liveResult } from "./measure.mjs";
 import { REPORT_DIR, describeMissed, failing, judge, loadBudgets, writeReport } from "./report.mjs";
-import { LIVE_SHAPED_VIEWPORT, VIEWPORT, coldLoad, liveWindow, showTasks, shown, startTrace, stopTrace } from "./browser.mjs";
+import { LIVE_SHAPED_VIEWPORT, VIEWPORT, coldLoad, liveWindow, showTasks, startTrace, stopTrace } from "./browser.mjs";
 
 test.use({ viewport: VIEWPORT });
 
@@ -136,38 +135,6 @@ async function liveShapedLoad(browser, warnings) {
   }
 }
 
-/** The POST itself waits for the state to catch up (live::after_action). Navigate as soon
- * as the original page hears the feed event, without waiting for the POST's reply. */
-async function loadAfterChange(context, agent, watching) {
-  const next = await context.newPage();
-  try {
-    await next.clock.setFixedTime(agent.nowMs);
-    await next.addInitScript(shown);
-    const cdp = await context.newCDPSession(next);
-    const net = new NetworkLog(agent.origin);
-    net.attach(cdp);
-    await cdp.send("Network.enable");
-    const text = "Performance fixture: load after a change";
-    const signal = AbortSignal.timeout(15000);
-    const navigate = async () => {
-      for await (const [{ data }] of on(watching, "Network.eventSourceMessageReceived", { signal })) {
-        const event = JSON.parse(data);
-        if (event.type === "feed" && event.item?.text === text) {
-          return next.goto(agent.link, { waitUntil: "commit" });
-        }
-      }
-    };
-    const start = net.now();
-    await Promise.all([navigate(), call(agent, "POST", "/api/test/feed", { items: [{ level: "info", text }] }, signal)]);
-    await expect(next.locator("#me-name")).toHaveText("boss");
-    const quiet = await net.waitForQuiet({ since: start });
-    await net.readStateTimings(cdp, start, quiet.at);
-    return afterChange(net.usage(start, quiet.at));
-  } finally {
-    await next.close();
-  }
-}
-
 test("the web UI's budgets on a live-shaped boss and ten times its data", async ({ browser, page }, testInfo) => {
   const warnings = [];
   const liveShaped = await liveShapedLoad(browser, warnings);
@@ -237,7 +204,7 @@ test("the web UI's budgets on a live-shaped boss and ten times its data", async 
     }
 
     Object.assign(results, { live: liveResult(stream, idle), openings, elements });
-    results.after_change = await loadAfterChange(page.context(), agent, cdp);
+    results.after_change = await readAfterChange(agent);
     const verdicts = judge(results, budgets);
     const { json, md } = writeReport(dir, results, verdicts, { summary: true });
     await testInfo.attach("summary.md", { path: md, contentType: "text/markdown" });

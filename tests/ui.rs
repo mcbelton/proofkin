@@ -27179,7 +27179,8 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// their mode says; and a missed long task budget names each kind of long task before a second
 /// of one kind. Cold tasks over 200 ms fail on both fixtures. API answers over 100 ms fail
 /// on 1x but warn on 10x; one that failed or never finished fails on both. On 10x the
-/// report separates change-refresh waits from the steady-state budget (#4152).
+/// report separates change-refresh waits from the steady-state budget (#4152), and a read that
+/// never waited for a change's refresh doesn't pass that wait's budget.
 #[test]
 fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
     let cases =
@@ -27193,8 +27194,8 @@ fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_t
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.lines().any(|line| line.trim() == "# pass 14"),
-        "all fourteen cases must run and pass: {stdout}"
+        stdout.lines().any(|line| line.trim() == "# pass 16"),
+        "all sixteen cases must run and pass: {stdout}"
     );
 }
 

@@ -48,9 +48,20 @@
       "behind": [{ "kind": "endpoints", "from": "cold.endpoints", "by": "ms", "over_limit": true }]
     },
     {
+      "id": "cold-refresh-wait",
+      "title": "10x: Cold load: longest refresh wait",
+      "measure": "cold.endpoints",
+      "max": "refresh_wait_ms",
+      "limit": 100,
+      "unit": "ms",
+      "margin_percent": 0,
+      "mode": "warn"
+    },
+    {
       "id": "after-change-refresh-wait",
-      "title": "10x: Load after a change: refresh wait",
-      "measure": "after_change.refresh_wait_ms",
+      "title": "10x: Read after a change: refresh wait",
+      "measure": "after_change.state.state_answers",
+      "max": "refresh_wait_ms",
       "limit": 100,
       "unit": "ms",
       "margin_percent": 0,

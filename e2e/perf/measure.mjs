@@ -170,12 +170,7 @@ export class NetworkLog {
       }
       try {
         const { body, base64Encoded } = await cdp.send("Network.getResponseBody", { requestId: r.id });
-        const answer = JSON.parse(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body);
-        const wait = answer.state_refresh_wait_ms;
-        if (!Number.isFinite(wait) || wait < 0 || wait > r.ms) throw new Error("invalid state_refresh_wait_ms");
-        const active = answer.state_refresh_in_flight;
-        if (typeof active !== "boolean") throw new Error("invalid state_refresh_in_flight");
-        r.state = { ms: r.ms, own_ms: r.ms - wait, refresh_wait_ms: wait, refresh_in_flight: active };
+        r.state = stateTiming(r.ms, JSON.parse(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body));
       } catch (err) {
         r.timingError = `could not measure refresh wait: ${err.message}`;
       }
@@ -225,12 +220,18 @@ export class NetworkLog {
   }
 }
 
-/** The first state read on the page opened immediately after a change, not the slowest. */
-export function afterChange(usage) {
-  const state = usage.endpoints.find((e) => e.endpoint === "GET /api/state");
-  const first = state?.failure || state?.pending_ms != null ? null : state?.state_answers?.[0];
-  return { refresh_wait_ms: first?.refresh_wait_ms ?? null, state };
+/** A `GET /api/state` read that took `ms`, split by what its JSON `answer` says of the refresh. */
+export function stateTiming(ms, answer) {
+  const wait = answer.state_refresh_wait_ms;
+  if (!Number.isFinite(wait) || wait < 0 || wait > ms) throw new Error("invalid state_refresh_wait_ms");
+  const active = answer.state_refresh_in_flight;
+  if (typeof active !== "boolean") throw new Error("invalid state_refresh_in_flight");
+  return { ms, own_ms: ms - wait, refresh_wait_ms: wait, refresh_in_flight: active };
 }
+
+/** Whether a state read waited for a refresh. One that came too late, or that only saw a
+ * refresh for the state's age, measures no wait. */
+export const waited = (read) => read?.refresh_in_flight === true && read.refresh_wait_ms > 0;
 
 /**
  * A static file as the report shows it: whether it came compressed (judged only for types that
