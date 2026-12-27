@@ -18,6 +18,7 @@
 // The agent is the one start.mjs runs: build it with cargo build --locked --features test-peers.
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startAgent } from "../agent/start.mjs";
 import { testNow } from "./clock.cjs";
@@ -366,9 +367,9 @@ export function feedLines(count = COUNTS.feed) {
 
 /** Calls the agent's API, `method` `route` with `body`, as the page does, and returns its JSON
  * answer; throws with the server's error otherwise. */
-export async function call(agent, method, route, body) {
+export async function call(agent, method, route, body, signal) {
   const res = await fetch(`${agent.origin}${route}`, {
-    method,
+    method, signal,
     headers: { Authorization: `Bearer ${agent.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -381,6 +382,32 @@ export async function call(agent, method, route, body) {
   }
   if (!res.ok) throw new Error(`${method} ${route}: ${res.status} ${json?.error ?? text}`);
   return json;
+}
+
+/** Probe outside the browser's cold load. Check both ends of each read: a refresh
+ * may finish during the probe, or the read may discover a change on disk. */
+export async function settleBoss(agent, timeoutMs = 15000) {
+  const start = performance.now();
+  const signal = AbortSignal.timeout(timeoutMs);
+  let refresh_in_flight;
+  try {
+    for (;;) {
+      const state = await call(agent, "GET", "/api/state", undefined, signal);
+      const wait = state?.state_refresh_wait_ms;
+      if (!Number.isFinite(wait) || wait < 0 || typeof state.state_refresh_in_flight !== "boolean"
+          || typeof state.state_refreshing !== "boolean") {
+        throw new Error("GET /api/state did not report valid refresh timing and activity");
+      }
+      refresh_in_flight ??= state.state_refresh_in_flight;
+      if (!state.state_refreshing && !state.state_refresh_in_flight && wait === 0) {
+        return { refresh_in_flight, settle_ms: Math.round(performance.now() - start) };
+      }
+      await sleep(25, undefined, { signal });
+    }
+  } catch (err) {
+    if (!signal.aborted) throw err;
+    throw new Error(`GET /api/state: the boss did not settle within ${timeoutMs} ms before cold load`, { cause: err });
+  }
 }
 
 /**

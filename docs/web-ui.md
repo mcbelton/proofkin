@@ -1394,6 +1394,10 @@ from, such as whether a linked repository has a CI workflow, and the saved peer 
 which commands such as `proofkin peers ignore` change, and waits the same way when they
 changed. If that refresh takes longer, such as while a slow peer holds it up,
 the read answers from the last snapshot with `state_refreshing: true`.
+`GET /api/state` also reports whether a refresh was running or due at the first cache
+lookup (`state_refresh_in_flight`) and the total time this request spent waiting for
+refreshes (`state_refresh_wait_ms`). A refresh for age alone doesn't make the read wait.
+These fields describe the read, not the shared snapshot.
 An edit that publishes changes gives the snapshots up to a second to catch up.
 `GET /api/skills` checks the modification times and sizes of the folders and files the
 listing depends on, including sharing scopes, agents, the active releases of factory
@@ -2562,13 +2566,22 @@ updates run as they do in a tab someone is looking at. Through the DevTools prot
 - **Cold load**: the page opened from its link with nothing cached. Before each load, and not
   measured, a separate page draws a few lines in the web UI's fonts and closes, so the first
   load doesn't also pay for a newly started browser finding the system's fonts. That page asks
-  the agent for nothing. The check counts the API requests
-  and their bytes on the wire, by endpoint, waiting for a second of API quiet and at least
-  five seconds after the page shows who you are. It times each request through completion,
+  the agent for nothing. Just before tracing, the fixture probes `GET /api/state` outside
+  the browser until a read sees no refresh at either end and spends no time waiting for one.
+  It fails if the boss hasn't settled within 15 seconds. The report shows the time spent
+  checking and whether the first probe caught a refresh, even one it waited out (#4152).
+  The check counts the API requests and their bytes on the wire, by endpoint, waiting
+  for a second of API quiet and at least five seconds after the page shows who you are.
+  It times each request through completion,
   or through the response headers for an event stream that stays open. The time
   to first interaction runs from navigation to when the page shows who you are and its
   DOMContentLoaded has run, then past any long task that follows within 5 seconds. It also
   records the longest task.
+- **Right after a change (10x)**: as soon as the open page receives a new feed line, another
+  page opens without the settle check. Its first `GET /api/state` answer reports the refresh
+  wait as its own number (`state_refresh_wait_ms`), so the wait is visible instead of showing
+  up at random in the cold load. A separate budget warns if that wait alone exceeds
+  **100 ms**, the time allowed for a whole API answer.
 - **Live updates**: 60 seconds with nothing new, then 60 seconds of the stream. For each it
   records API bytes and requests a minute, by endpoint (ids in a path count as `:id`, and an
   open event stream counts the bytes it sent in the window), long tasks, and redraw time a
@@ -2591,11 +2604,15 @@ fixture (#3688): **100 ms per API request** and **200 ms per main-thread task**.
 no margin; exactly the limit passes. Missing measurements fail the check on both fixtures,
 including a request that failed or is still waiting at the 30-second cap.
 
-Until #4152 makes the measurement steady, only the **10x** fixture's "Cold load: slowest
-API answer" budget (`cold-slowest-endpoint`) warns instead of failing (#4153), and only for
-a measured answer over the limit. An answer over 100 ms still appears in the job summary
-and a warning annotation with the fixture, budget, endpoint and measured time. #4152
-switches it back to `fail`. The live-shaped (1x) slowest-answer budget and
+For **10x**, "Cold load: slowest API answer" (`cold-slowest-endpoint`) compares each answer's
+own time with 100 ms, the limit for the settled steady state. For `GET /api/state` this is the
+browser's elapsed time minus the change-refresh wait the boss reports in `state_refresh_wait_ms`.
+The report shows the slowest total per endpoint. A conditional `304` has no body to report
+a wait, so the check counts its full time. Until main's perf runs show the numbers are
+steady (the 10x slowest answer under 100 ms and within
+15 ms of each other on CI's runners, over main's next five pushes), an own time over the limit
+only warns (#4153), with the fixture, endpoint and time in the summary and annotation. A follow-up
+issue switches it back to `fail`. The live-shaped (1x) slowest-answer budget (total time) and
 `cold-longest-task` on **both** fixtures still fail the job when missed.
 
 The other budgets keep their 10% margin and `warn` mode: cold-load
@@ -2603,10 +2620,13 @@ requests, API data and time to first interaction; API data a minute with nothing
 longest task during live updates; elements; and uncompressed or uncached static files.
 
 The report goes to `e2e/perf-report/` (or `$PERF_REPORT_DIR`) as `results.json`, with the
-measurements (`cold` for 10x and `live_shaped.cold` for 1x) and each budget's verdict, and
-`summary.md`. In GitHub Actions the Markdown is
-also added to the job's summary. `report.mjs` judges saved results again, for example after a
-budget changes; with `--annotate` it also prints a GitHub Actions warning for each missed `warn`
+measurements (`cold` for 10x, `live_shaped.cold` for 1x and `after_change` for the extra
+10x page) and each budget's verdict, and `summary.md`. Both show the settle time before
+each cold load. For each `GET /api/state` read on those three loads they give the total,
+own time, refresh wait and whether a refresh was in flight at the read. This can differ
+from what the first probe saw. In GitHub Actions the Markdown is also added to the job's
+summary. `report.mjs` judges saved results again, for example after a budget changes;
+with `--annotate` it also prints a GitHub Actions warning for each missed `warn`
 budget (an error for a `fail` one), naming it and by how much it was missed:
 
 ```sh

@@ -136,6 +136,135 @@ test("the shipped check warns for a slow 10x API answer but fails for a slow 1x 
   }
 });
 
+/** Replay the actual JSON report command on the measurements, including its CI summary. */
+async function savedReport(t, cold, wait) {
+  const { afterChange } = await load("measure.mjs");
+  const changed = afterChange(await stateReads([wait + 60, wait, wait > 0], [230, 185, true]));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-settled-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const results = path.join(dir, "results.json");
+  const summary = path.join(dir, "job.md");
+  fs.writeFileSync(results, JSON.stringify({
+    cold: { ...EMPTY_TRACE, ...cold },
+    live_shaped: { cold: { ...EMPTY_TRACE, endpoints: [{ endpoint: "GET /api/state", ms: 60 }] } },
+    after_change: changed,
+  }));
+  const run = spawnSync(process.execPath, [path.join(PERF, "report.mjs"), results, "--summary", "--annotate"], {
+    encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: summary },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const md = fs.readFileSync(path.join(dir, "summary.md"), "utf8");
+  assert.equal(fs.readFileSync(summary, "utf8").trim(), md.trim());
+  const saved = JSON.parse(fs.readFileSync(results, "utf8"));
+  assert.deepEqual(saved.cold.endpoints, cold.endpoints);
+  assert.equal(saved.cold.refresh_in_flight, cold.refresh_in_flight);
+  assert.equal(saved.cold.settle_ms, cold.settle_ms);
+  assert.deepEqual(saved.after_change, changed);
+  const { verdicts } = saved;
+  const after = verdicts.find((v) => v.title === "10x: Load after a change: refresh wait");
+  assert.deepEqual([after.value, after.mode, after.limit, after.allowed, after.missed], [wait, "warn", 100, 100, wait > 100]);
+  assert.ok(md.includes(`10x: Load after a change: refresh wait | ${wait} ms | 100 ms (100 ms) | warn |`));
+  assert.equal(/^::warning .*::10x: Load after a change: refresh wait:/m.test(run.stdout), wait > 100);
+  const section = md.split("### Load after a change: 10x")[1];
+  assert.ok(section.includes(`Read 1 | ${wait + 60} ms | 60 ms | ${wait} ms | ${wait > 0 ? "yes" : "no"}`));
+  return { md, stdout: run.stdout, slowest: verdicts.find((v) => v.id === "cold-slowest-endpoint") };
+}
+
+const settled = { state_refreshing: false, state_refresh_in_flight: false, state_refresh_wait_ms: 0 };
+
+async function probe(t, ...states) {
+  const { settleBoss } = await load("fixture.mjs");
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    assert.equal(url, `${ORIGIN}/api/state`);
+    assert.ok(signal instanceof AbortSignal);
+    return Response.json(states.shift());
+  });
+  const result = await settleBoss({ origin: ORIGIN });
+  assert.equal(states.length, 0, "wait for a read with no wait and no refresh still running");
+  return result;
+}
+
+async function stateReads(...reads) {
+  const { NetworkLog } = await load("measure.mjs");
+  const clock = { t: 0 };
+  const net = new NetworkLog(ORIGIN, () => clock.t);
+  for (const [id, [ms]] of reads.entries()) {
+    answer(net, clock, { id: String(id), url: `${ORIGIN}/api/state`, at: clock.t, body: 1000, ms });
+  }
+  await net.readStateTimings({
+    async send(method, { requestId }) {
+      assert.equal(method, "Network.getResponseBody");
+      const [, state_refresh_wait_ms, state_refresh_in_flight] = reads[requestId];
+      const body = JSON.stringify({ state_refresh_wait_ms, state_refresh_in_flight });
+      return requestId === "0" ? { body } : { base64Encoded: true, body: Buffer.from(body).toString("base64") };
+    },
+  }, 0, clock.t);
+  return net.usage(0, clock.t);
+}
+
+test("10x saved load with a refresh in flight separates the state wait from the budget", async (t) => {
+  // The first probe caught a change but its refresh finished before the probe returned.
+  const before = await probe(t, { ...settled, state_refresh_in_flight: true, state_refresh_wait_ms: 50 },
+    { ...settled, state_refresh_in_flight: true }, { ...settled, state_refreshing: true },
+    { ...settled, state_refresh_wait_ms: 10 }, settled);
+  assert.equal(before.refresh_in_flight, true);
+  assert.ok(before.settle_ms > 0);
+  const cold = { ...before, ...await stateReads([127, 53, true], [85, 0, false]) };
+  const { md, slowest } = await savedReport(t, cold, 140);
+  assert.match(md, /Refresh in flight before settling: \*\*yes\*\*/);
+  assert.ok(md.includes(`Boss settle time: **${before.settle_ms.toLocaleString("en-US")} ms**`));
+  assert.match(md, /GET \/api\/state \| Total \| Own time \| Refresh wait \| Refresh in flight at read/);
+  assert.match(md, /Read 1 \| 127 ms \| 74 ms \| 53 ms \| yes/);
+  assert.match(md, /Read 2 \| 85 ms \| 85 ms \| 0 ms \| no/);
+  assert.deepEqual([slowest.value, slowest.allowed, slowest.mode, slowest.missed], [85, 100, "warn", false]);
+  assert.match(md, /10x: Cold load: slowest API answer \| 85 ms \| 100 ms \(100 ms\) \| warn \| ✅ within/);
+});
+
+test("10x saved settled load warns for a slow read and reports the after-change wait separately", async (t) => {
+  const before = await probe(t, settled);
+  assert.equal(before.refresh_in_flight, false);
+  assert.ok(before.settle_ms >= 0);
+  // A refresh can start after the probe and run without holding up the read.
+  const cold = { ...before, ...await stateReads([101, 0, true]) };
+  const { md, stdout, slowest } = await savedReport(t, cold, 0);
+  assert.match(md, /Refresh in flight before settling: \*\*no\*\*/);
+  assert.ok(md.includes(`Boss settle time: **${before.settle_ms.toLocaleString("en-US")} ms**`));
+  assert.match(md, /Read 1 \| 101 ms \| 101 ms \| 0 ms \| yes/);
+  assert.deepEqual([slowest.value, slowest.allowed, slowest.mode, slowest.missed], [101, 100, "warn", true]);
+  assert.match(stdout, /^::warning .*::10x: Cold load: slowest API answer: 101 ms.*GET \/api\/state/m);
+});
+
+test("the cold load refuses an unsettled boss within one deadline", async (t) => {
+  const { settleBoss } = await load("fixture.mjs");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...settled, state_refresh_in_flight: true }));
+  await assert.rejects(settleBoss({ origin: ORIGIN }, 10), /boss did not settle within 10 ms/);
+});
+
+test("the 10x budget takes the largest own time across reads and never discounts 1x or missing timings", async () => {
+  const { judge, loadBudgets } = await load("report.mjs");
+  const budget = loadBudgets().filter((b) => b.id === "cold-slowest-endpoint");
+  const cold = await stateReads([130, 60, true], [115, 10, true]);
+  const [large, small] = judge({ cold, live_shaped: { cold } }, budget);
+  assert.deepEqual([large.value, small.value], [105, 130]);
+  assert.match(large.behind[0], /GET \/api\/state: 105 ms/);
+  const [invalid] = judge({ cold: await stateReads([130, undefined, true], [70, 0, false]) }, budget);
+  assert.deepEqual([invalid.mode, invalid.missed, invalid.value], ["fail", true, null]);
+  assert.match(invalid.behind[0], /invalid state_refresh_wait_ms/);
+  const [missing] = judge({ cold: await stateReads([130, 60]) }, budget);
+  assert.match(missing.behind[0], /invalid state_refresh_in_flight/);
+  cold.endpoints[0].state_answers[1].own_ms = 5;
+  const [inconsistent] = judge({ cold }, budget);
+  assert.deepEqual([inconsistent.mode, inconsistent.missed, inconsistent.value], ["fail", true, null]);
+  assert.match(inconsistent.behind[0], /incomplete state timings/);
+  const { NetworkLog } = await load("measure.mjs");
+  const clock = { t: 0 };
+  const net = new NetworkLog(ORIGIN, () => clock.t);
+  answer(net, clock, { id: "late", url: `${ORIGIN}/api/state`, at: 29950, body: 100 });
+  const [late] = judge({ cold: net.usage(0, 30000) }, budget);
+  assert.equal(late.mode, "fail");
+  assert.match(late.behind[0], /still waiting after 50 ms/);
+});
+
 test("cold loads time stream setup on Chromium's clock and fail on missing, pending or failed answers", async () => {
   const { NetworkLog } = await load("measure.mjs");
   const { describeMissed, judge, loadBudgets } = await load("report.mjs");
