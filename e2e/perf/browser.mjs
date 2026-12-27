@@ -4,6 +4,7 @@
 // updates measured.
 import fs from "node:fs";
 import { expect } from "@playwright/test";
+import { settleBoss } from "./fixture.mjs";
 import { runStream } from "./stream.mjs";
 import { NetworkLog, TRACE_CATEGORIES, analyzeTrace, interactiveAt, staticSummary, windowResult } from "./measure.mjs";
 
@@ -82,6 +83,7 @@ export async function coldLoad(page, agent, warnings, label) {
   net.attach(cdp);
   await cdp.send("Network.enable");
   await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const before = await settleBoss(agent);
   await startTrace(cdp);
   const from = net.now();
   await page.goto(agent.link, { waitUntil: "commit" });
@@ -92,14 +94,16 @@ export async function coldLoad(page, agent, warnings, label) {
   expect(await page.evaluate(() => document.visibilityState), "the page must say it is shown").toBe("visible");
   await sleep(INTERACTIVE_QUIET);
   const settled = await net.waitForQuiet({ since: from, quiet: 1000, cap: 30000 });
-  const use = net.usage(from, settled.at);
   const trace = analyzeTrace(await stopTrace(cdp, warnings, `${label} cold load`), { origin: agent.origin, zero: "navigation" });
+  await net.readStateTimings(cdp, from, settled.at);
+  const use = net.usage(from, settled.at);
   const timing = await page.evaluate(() => {
     const nav = performance.getEntriesByType("navigation")[0];
     const fcp = performance.getEntriesByName("first-contentful-paint")[0];
     return { dcl: nav?.domContentLoadedEventEnd ?? 0, fcp: fcp?.startTime ?? null };
   });
   const cold = {
+    ...before,
     requests: use.requests,
     api_bytes: use.bytes,
     interactive_ms: trace.longest_task_ms === null

@@ -6,6 +6,7 @@
 //
 // - the cold load: API requests and their bytes on the wire, by endpoint; the time to first
 //   interaction; long tasks;
+// - on 10x, how long a state read sent just after a change waits for its refresh;
 // - 60 s with nothing new, then 60 s of the fixture's live stream (stream.mjs): API bytes a
 //   minute, by endpoint; long tasks; redraw time a minute (script, style, layout and paint);
 // - opening Settings, the stand-in card, the Inbox, a plan's view and Lead from the main page:
@@ -22,7 +23,7 @@
 // Its own tests, on regressions put into the page, are in regressions.spec.mjs.
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import { startPerfAgent } from "./fixture.mjs";
+import { readAfterChange, startPerfAgent } from "./fixture.mjs";
 import { analyzeTrace, liveResult } from "./measure.mjs";
 import { REPORT_DIR, describeMissed, failing, judge, loadBudgets, writeReport } from "./report.mjs";
 import { LIVE_SHAPED_VIEWPORT, VIEWPORT, coldLoad, liveWindow, showTasks, startTrace, stopTrace } from "./browser.mjs";
@@ -203,6 +204,7 @@ test("the web UI's budgets on a live-shaped boss and ten times its data", async 
     }
 
     Object.assign(results, { live: liveResult(stream, idle), openings, elements });
+    results.after_change = await readAfterChange(agent);
     const verdicts = judge(results, budgets);
     const { json, md } = writeReport(dir, results, verdicts, { summary: true });
     await testInfo.attach("summary.md", { path: md, contentType: "text/markdown" });

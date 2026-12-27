@@ -283,7 +283,7 @@ impl StateChanges {
         &self,
         since: Option<u64>,
         headers: &HeaderMap,
-        kept: &cached::Snapshot<Result<Arc<Self>, String>>,
+        kept: &cached::Current<Result<Arc<Self>, String>>,
     ) -> Response {
         let now = &self.now;
         let reading = self.collection.reading(since);
@@ -336,19 +336,19 @@ impl StateChanges {
 async fn current(
     s: &AppState,
     refresh: &cached::Refresh,
-) -> cached::Snapshot<Result<Arc<StateChanges>, String>> {
+) -> cached::Current<Result<Arc<StateChanges>, String>> {
     let until = tokio::time::Instant::now() + READ_WAIT;
     let shared = s.clone();
     let saved = tokio::task::spawn_blocking(move || (shared.shares_json(), shared.saved_trust()));
-    let kept = s.page_state.read_current(refresh, READ_WAIT).await;
+    let mut kept = s.page_state.read_current(refresh, READ_WAIT).await;
     let Ok(Ok((shares, trust))) = tokio::time::timeout_at(until, saved).await else {
         return kept;
     };
-    if let Some(Ok(page)) = &kept.value
+    if let Some(Ok(page)) = &kept.snapshot.value
         && (page.now.fields["me"]["shares"] != shares || page.now.trust != trust)
     {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        return s.page_state.refreshed_within(left).await;
+        s.page_state.refresh_current(&mut kept, left).await;
     }
     kept
 }
@@ -366,6 +366,7 @@ pub(super) async fn state(
     s.page_watchers.read();
     let kept = current(&s, &refresh).await;
     let page = kept
+        .snapshot
         .value
         .as_ref()
         .ok_or_else(|| internal("no page state yet"))?
@@ -666,7 +667,20 @@ mod tests {
             s.system("info", format!("item {n}"));
         }
 
-        let v = snapshot(&s).unwrap().fields;
+        let response = state(
+            State(s.clone()),
+            Query(Since::default()),
+            Query(cached::Refresh::default()),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["state_refresh_in_flight"].is_boolean());
+        assert!(v["state_refresh_wait_ms"].as_f64().unwrap() >= 0.0);
         let texts: Vec<&str> = v["feed"]
             .as_array()
             .unwrap()
