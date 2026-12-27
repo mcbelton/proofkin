@@ -256,6 +256,7 @@ async function reviewForm() {
   for (const file of ["models.js", "settings.js"]) {
     vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), page, { filename: file });
   }
+  const appApi = page.api;
   Object.assign(page, {
     api: async (path, options) => {
       assert.equal(path, "/api/reviews");
@@ -290,7 +291,7 @@ async function reviewForm() {
     }
     for (const option of field("form").querySelectorAll("option")) option.selected = option.hasAttribute("selected");
   };
-  return { page, state, info, document, field, box, folder, edit, fire, posts, failures };
+  return { page, state, info, document, field, box, folder, edit, fire, posts, failures, appApi };
 }
 
 async function modelCases() {
@@ -375,9 +376,13 @@ async function modelCases() {
   await edit("org/site");
   assert.equal(model.value, "haiku");
   model.value = "*other*";
+  await fire(model, "change");
   field("model-name").value = "sonnet";
+  assert.equal(document.activeElement, field("model-name"));
   state.me.models.claude.allowed = ["opus"];
   page.renderPeerReviews();
+  assert.ok(field("model-name-field").hidden);
+  assert.equal(document.activeElement, model, "the hidden name hands its focus to the list");
   assert.deepEqual(options(), ["Default (this agent's default: opus)", "sonnet (not offered now)"]);
   assert.equal(model.value, "sonnet", "a new limit doesn't turn a typed name into Default");
   console.log("ok: reviews save the chosen model, omit Default and keep unavailable choices");
@@ -592,7 +597,7 @@ async function retryCases() {
 }
 
 async function editCases() {
-  const { page, info, document, field, folder, box, edit, fire, posts } = await reviewForm();
+  const { page, info, document, field, folder, box, edit, fire, posts, appApi } = await reviewForm();
   field("list").querySelector("button").focus();
   info.offers[0].requesters.push("online");
   await page.loadPeerReviews();
@@ -684,6 +689,24 @@ async function editCases() {
   await slow;
   assert.ok(field("list").textContent.includes("org/second"));
   assert.ok(field("list").textContent.includes("org/after"));
+
+  // While the page loads, api() shares reads: the one after the save must not get the answer of
+  // a read made during it, before the agent saved the offer.
+  Object.assign(page, {
+    api: appApi, signIn: null, authLost: false, token: "token",
+    limitedFetch: async (path, options) => {
+      const post = options.method === "POST";
+      if (post) await page.loadPeerReviews();
+      const body = await api(path, post ? options : undefined);
+      return { ok: true, status: 200, json: async () => body };
+    },
+  });
+  page.beginLoad();
+  box("online").checked = true;
+  field("other").value = "org/loading";
+  await fire(field("form"), "submit");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(field("list").textContent.includes("org/loading"), "a shared read doesn't undo the save");
   console.log("ok: a saved offer is edited alone, not duplicated via its slug or another folder");
 }
 

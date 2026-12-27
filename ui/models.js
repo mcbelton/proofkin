@@ -283,7 +283,9 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
       model.disabled = !provider && !modelOnly;
     }
     if (pick.model === OTHER_MODEL && name.value !== previous.name) name.value = previous.name;
-    nameField.hidden = (!provider && !modelOnly) || pick.model !== OTHER_MODEL;
+    const hideName = (!provider && !modelOnly) || pick.model !== OTHER_MODEL;
+    if (hideName && document.activeElement === name) model.focus();
+    nameField.hidden = hideName;
     if (modelOnly) return;
     effort.replaceChildren(...modelOptionNodes(pick.efforts));
     effort.value = pick.effort;

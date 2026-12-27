@@ -2304,13 +2304,14 @@ async function requestPeerReviews(options) {
   return info;
 }
 
-async function loadPeerReviews() {
+/** `fresh`: doesn't share a read made earlier in the page's load, which can predate a save. */
+async function loadPeerReviews({ fresh = false } = {}) {
   const request = loadPeerReviews.request = (loadPeerReviews.request ?? 0) + 1;
   const before = peerReviews;
   loadPeerReviews.again = false;
   let info, problem = "";
   try {
-    info = await requestPeerReviews();
+    info = await requestPeerReviews(fresh ? { answered: {} } : undefined);
   } catch (err) {
     problem = err.message;
   }
@@ -2322,7 +2323,7 @@ async function loadPeerReviews() {
     return;
   }
   if (before !== peerReviews) {
-    await loadPeerReviews();
+    await loadPeerReviews({ fresh: true });
     return;
   }
   if (info) peerReviews = info;
@@ -2333,7 +2334,7 @@ async function loadPeerReviews() {
 function peerReviewsSaveEnded() {
   savingPeerReviews = false;
   renderPeerReviews();
-  if (loadPeerReviews.again) loadPeerReviews();
+  if (loadPeerReviews.again) loadPeerReviews({ fresh: true });
 }
 
 async function savePeerReviews(event) {
