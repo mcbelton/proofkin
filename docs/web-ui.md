@@ -722,12 +722,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   The **Needs you** strip, pinned at the top of the pane above everything else, lists what
   waits on you in one place, headed *2 need you*: approvals waiting for you, merge holds and
   merges left to you, held releases, pull request steps that need a person, plans whose start
-  is blocked or waits on stuck work, and Inbox requests waiting for an answer, a sign-off or
-  a draft's grade. Each row says what, where, why and since when, and its link goes to the
-  step, waiting plan, approval, release card or request. Sign-offs and merges come
+  is blocked or waits on stuck work, lessons pull requests whose repair waits for you to
+  pick a worker (#3995), and Inbox requests waiting for an answer, a sign-off or a draft's
+  grade. Each row says what, where, why and since when, and its link goes to the step,
+  waiting plan, approval, release card, request, or the lessons pull request's row in
+  Settings. Sign-offs and merges come
   first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
   It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
-  What failed, timed out or lost contact isn't in it. The strip's status line
+  What failed, timed out or lost contact isn't in it. A lessons pull request's button goes to its
+  row in Settings, whose **Address now…** runs one round on a worker you pick
+  ([when the strip lists one](skills.md#needs-you)). The strip's status line
   (`role="status"`) says what entered or left it, such as *Needs you now: …* and *No longer
   needs you: …* (#3142). After a reload it stays silent until tasks, approvals and the Inbox
   have all been read (or the Inbox is known to be unavailable), so the items already waiting
@@ -3123,7 +3127,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 - **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
   head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
   so the page doesn't have to read the list. A request waiting for both an answer and an
-  action's sign-off counts once.
+  action's sign-off counts once. The lessons pull requests that wait for you to pick a worker
+  come in the state too, as `lessons_need_you`, and in an event when they change, so the page
+  reads `/api/lessons/pulls` only while Settings shows it (#3995).
 - **The stand-in's digest comes as a summary.** `GET /api/standin/digest?summary=1` answers
   the digest's summary, and `GET /api/standin/digest` without it answers its details as
   before. The two have their own `ETag`s, and both keep the digest's versions and deltas.

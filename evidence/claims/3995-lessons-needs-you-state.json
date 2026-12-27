@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-NEEDS-YOU-STATE-3995",
+      "area": "repo-lessons",
+      "claim": "The page's state lists in lessons_need_you, and counts in what needs its owner, each lessons pull request whose repair waits for them to pick a worker. One event brings the list each time it changes, and none when it stays the same; held, the pull request leaves it.",
+      "tests": [
+        "lib::ui::repo_lessons::the_state_brings_the_lessons_pulls_that_wait_for_a_worker_as_they_change"
+      ]
+    },
+    {
+      "id": "LESSONS-APPROVED-LEFT-TO-OWNER-3995",
+      "area": "repo-lessons",
+      "claim": "While the boss leaves an approved lessons compaction to its owner at the approved head, as when it needs changes or the skill changed on its base, the lessons data leaves out approved and says why it is left; ready again at that head, the approval still counts.",
+      "tests": [
+        "lib::repo_lessons::proposals::an_approved_compaction_left_to_its_owner_at_the_same_head_shows_no_approval"
+      ]
+    }
+  ]
+}

@@ -91,6 +91,8 @@ const plansGraph = (() => {
       text: String(w.text ?? ""),
       open: typeof w.open === "boolean" ? w.open : null,
       by: Number.isFinite(w.by?.plan) ? w.by.plan : null,
+      // Why it ended before the plan it was for did (#4172).
+      ...(w.why ? { why: String(w.why) } : {}),
     }));
     for (const w of steps.find((t) => t.paused?.waits?.length)?.paused.waits ?? []) {
       if (lines.some((l) => l.wait === String(w.wait))) continue;
@@ -312,7 +314,8 @@ const plansGraph = (() => {
   ///   that wait for them), `flagged` (always: it holds its chain), `after` and `chain`.
   /// - `arrows`, chain by chain, by the node they go to, in its wait order: { from, to (node
   ///   keys), wait, label, text, state (the wait's), flagged (from a wait no plan will meet),
-  ///   chain }. A met wait keeps its arrow from the plan that met it; a dropped one has none.
+  ///   chain }. A met wait keeps its arrow from the plan that met it; a dropped one has none,
+  ///   nor has one that ended before the plan it was for did (`why`), even once that plan ends.
   /// - `chains`: each chain's node keys, in order: the chains with a plan that hasn't ended
   ///   first, then by their oldest plan.
   /// - `peers`: each of the squad's peers (`peers`), { id, name, machine, steps, slots, running,
@@ -358,7 +361,7 @@ const plansGraph = (() => {
         let from = [];
         let held = null;
         if (w.state === "met") {
-          from = workers.filter((p) => isShown.has(p.id) && endedWell(p.ended?.how));
+          from = w.why ? [] : workers.filter((p) => isShown.has(p.id) && endedWell(p.ended?.how));
         } else if (w.state === "blocked") {
           held = hold(w, "blocked", workers, b.node);
         } else if (workers.some((p) => p.live)) {

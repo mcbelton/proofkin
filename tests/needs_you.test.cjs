@@ -33,7 +33,11 @@
 //   what entered and left the strip, and the pane's head shows how many need you, a button that
 //   expands the pane at the strip (#3142);
 // - `line` (#3523): the Tasks pane holds one line for the Inbox, how many requests wait for the
-//   owner as the agent counts them and Open the Inbox, and no Inbox list, which it never reads.
+//   owner as the agent counts them and Open the Inbox, and no Inbox list, which it never reads;
+// - `lessons` (#3995): a lessons pull request whose repair waits for its owner to pick a worker
+//   is listed as the state and its event bring it, unsaid if it waited in the first state, and a
+//   repair round's progress reads nothing while Settings is closed; its button goes to its row
+//   in Settings, focused once Settings read it; it goes once the wait ends.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -50,7 +54,9 @@ mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
 
-const sandbox = Object.assign(loadApp({}, statement("const state")), {
+const lessonsState = ["let lessonsPulls;", "let lessonsPullsLoad", "let lessonsPullsError", "const lessonsActing",
+  "const lessonsCheckErrors", "let lessonsRepairLimits"].map(statement);
+const sandbox = Object.assign(loadApp({}, statement("const state"), ...lessonsState), {
   document, Node, HTMLElement: Element, console,
 });
 vm.runInContext(read("layout.js"), sandbox, { filename: "layout.js" });
@@ -744,6 +750,93 @@ const sections = {
     run("inboxState").available = false;
     run("renderNeedsYou()");
     assert.ok(line.hidden);
+  },
+
+  async lessons() {
+    const strip = $("#needs-you");
+    const status = $("#needs-you-status");
+    const entry = () => strip.querySelector('[data-needs-you="lessons:app#40"]');
+    const confirmable = { name: "bo", folder: "app", eligible: false, confirm: true, said: "isn't yours" };
+    const pull = {
+      number: 40, url: "https://github.com/acme/app/pull/40", asking: false, repair_needed: true, waits_for_worker: true,
+      waiting: "3 review threads open: none of your own workers can repair it by itself. Address now… runs one round on a worker you pick, such as bo, after you confirm",
+    };
+    const reads = [];
+    sandbox.CSS = { escape: (s) => s };
+    sandbox.api = async (url) => {
+      reads.push(url);
+      assert.equal(url, "/api/lessons/pulls");
+      return {
+        pulls: [{ name: "app", repository: "acme/app", merge: "ask", repairs: "automatic", workers: [confirmable], pull_request: pull }],
+        repair: { rounds: 5, tries: 3 },
+      };
+    };
+    const waits = [{ name: "app", repository: "acme/app", number: 40 }];
+    const changed = (next) => {
+      sandbox.applyEvent({ type: "lessons-need-you", lessons_need_you: next });
+      run("flushRedraws()");
+    };
+
+    // What waited in the first state is in the strip unsaid.
+    run("inboxState").info = { on: true, requests: [] };
+    Object.assign(run("state"), { tasks: [], approvals: [], lessonsNeedYou: waits });
+    run("renderNeedsYou()");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    assert.deepEqual([...entry().children].map(words), ["Needs you", "Lessons pull request #40", "acme/app",
+      "Its repair waits for you: Address now… runs one round on a worker you pick"]);
+    assert.equal(status.textContent, "");
+
+    // Its button goes to its row on Settings, which reads the list as its section shows: the
+    // list's heading has the focus until the row is there.
+    const listeners = [];
+    sandbox.location = { hash: "" };
+    sandbox.window = { addEventListener: (type, act, options) => listeners.push([type, act, options]) };
+    let reading;
+    sandbox.settingsRead = (key) => {
+      assert.equal(key, "lessons");
+      return (reading ??= run("loadLessonsPulls()"));
+    };
+    entry().querySelector("button").click();
+    assert.equal(sandbox.location.hash, "#settings/github");
+    assert.equal(listeners.length, 1);
+    const [type, arrive, options] = listeners.pop();
+    assert.deepEqual([type, options.once], ["hashchange", true]);
+    mount(index, "section", 'class="card setting" aria-labelledby="setting-merge-h" data-setting="merge"');
+    const row = () => $("#lessons-pulls").querySelector('[data-lessons-row="app"]');
+    const arrived = arrive();
+    assert.equal(document.activeElement, $("#lessons-pulls-h"));
+    await arrived;
+    assert.ok(row().querySelector("[data-repair-lessons]"), "the row has Address now…");
+    assert.equal(document.activeElement, row());
+    // The row keeps the focus as the list is drawn again; from Settings, the button goes at once.
+    run("renderLessonsPulls()");
+    assert.equal(document.activeElement, row());
+    entry().querySelector("button").focus();
+    entry().querySelector("button").click();
+    assert.equal(document.activeElement, row());
+    assert.equal(listeners.length, 0);
+    // Focus moved on while Settings reads the list stays where it went.
+    $("#lessons-pulls").replaceChildren();
+    entry().querySelector("button").click();
+    entry().querySelector("button").focus();
+    run("renderLessonsPulls()");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(document.activeElement, entry().querySelector("button"));
+
+    // A round started: it no longer waits. With Settings closed, its progress reads nothing.
+    reads.length = 0;
+    changed([]);
+    assert.ok(strip.hidden);
+    assert.equal(status.textContent, "No longer needs you: Lessons pull request #40.");
+    for (let i = 0; i < 3; i++) sandbox.applyEvent({ type: "lessons" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(reads, []);
+    // The round left it as it was: it waits again, and is said now.
+    changed(waits);
+    assert.equal(status.textContent, "Needs you now: Lessons pull request #40.");
+    // It merged or closed: the wait ended.
+    changed([]);
+    assert.ok(strip.hidden);
   },
 };
 
