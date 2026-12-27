@@ -25,8 +25,9 @@ resumed step is shown under the original plan.
 A plan waiting for overlapping work stays in **Waiting** unless it needs a decision
 (#1094, #4176). When Proofkin is following the pull request, the wait links to its step
 and shows the current plan, any plan it automatically resumed, the peer and the step's
-progress. If the step needs a person, failed without a resume, or needs an owner to merge,
-release a hold or sign off, the waiting plan moves to **Needs you** and says why.
+progress. If the step needs a person, failed without a resume, is paused, or needs an owner
+to merge, release a hold (**Hold all merges** too) or give a sign-off they were asked for,
+the waiting plan moves to **Needs you** and says why.
 **Not a real overlap** and **Start without waiting** stay on the waiting plan in either group.
 
 Each group's heading is a button that collapses or expands it, with its count: *Running 3*,

@@ -808,7 +808,8 @@ async fn watch_waits(
             let profile = shared.profile_now();
             let host = profile.github_host().unwrap_or_else(|| "github.com".into());
             let lists = shared.run_lists.now(&profile);
-            (host, lists, profile.config.auto_resume_off)
+            let frozen = profile.config.plan_merge_freeze.is_some();
+            (host, lists, profile.config.auto_resume_off, frozen)
         });
         let lines = {
             let tasks = shared.tasks.lock().unwrap();
@@ -818,7 +819,7 @@ async fn watch_waits(
                 Some(plan_view::plan_seen(r, &tasks))
             };
             let mut lines = plan_view::wait_lines(&asked, &paused, is_open, by);
-            if let Some((host, lists, off)) = tracker {
+            if let Some((host, lists, off, frozen)) = tracker {
                 let resumes = |id: &str| {
                     (!off && lists.auto_resumes.iter().any(|a| a.run == id))
                         || lists
@@ -837,6 +838,7 @@ async fn watch_waits(
                         repo.as_deref(),
                         &tasks,
                         &running,
+                        frozen,
                         resumes,
                     );
                 }

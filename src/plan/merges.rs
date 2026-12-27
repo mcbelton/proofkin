@@ -4810,6 +4810,7 @@ pub(super) async fn watch_without_peer(
                 progress.merge_left = left.is_some();
                 progress.ready_pull_request = left.cloned();
                 progress.merge_owner = owner;
+                progress.merge_signoff = kind == Waiting::Signoff;
                 progress.ci = ci;
                 progress.main_failing = held.map(Box::new);
                 progress.merge_queue = queue_words.clone();

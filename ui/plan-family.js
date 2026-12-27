@@ -270,7 +270,7 @@ function planFamilyPendingText(pending) {
  * stopped: { plan, run, text, more, pulls, issues, unneeded }, else null. In the run that
  * resumed it ("Its work goes on in plan 71", see planFamilyResume, with `offer` what
  * resumeOffer says of it, and `more` the step running there and where: "ship runs there on
- * worker"), else in a plan that builds on its work (base=, see planFamilyBuilds; one running
+ * worker", `pulls` its steps' other pull requests), else in a plan that builds on its work (base=, see planFamilyBuilds; one running
  * now, else the newest), else in the
  * plan that finished its issues and superseded its run, as the tracker finds it
  * (`superseded`, GET /api/state's `run_superseded`): "Its work was done in plan 74", with the
@@ -287,11 +287,14 @@ function planGoesOn(p, plans, offer, superseded = []) {
   const resumed = planFamilyResume(p, plans, offer).resumedIn;
   if (resumed) {
     const where = resumed.plan != null ? `plan ${resumed.plan}` : resumed.run != null ? `run ${resumed.run}` : "a new run";
-    const active = plans?.get(resumed.plan)?.steps.filter((s) => s.status === "running") ?? [];
+    const resumedSteps = plans?.get(resumed.plan)?.steps ?? [];
+    const active = resumedSteps.filter((s) => s.status === "running");
     const running = active.find(planStepPull) ?? active[0];
     const peer = running && peerShown(running.peer ?? running.target);
     const more = running ? `${running.step}${planStepPullLabel(running)} runs there${peer ? ` on ${peer}` : ""}` : null;
-    const pulls = active.filter((s) => s !== running).map(planStepPull).filter(Boolean);
+    const shown = running && planStepPull(running)?.url;
+    const others = resumedSteps.map(planStepPull).filter((pull) => pull && pull.url !== shown);
+    const pulls = [...new Map(others.map((pull) => [pull.url, pull])).values()];
     return { plan: resumed.plan, run: resumed.run, text: `Its work goes on in ${where}`, more, pulls };
   }
   const later = p.continuedIn ?? [];

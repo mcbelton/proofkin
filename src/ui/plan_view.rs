@@ -843,6 +843,8 @@ pub(super) fn plan_seen(running: &crate::plan::waits::Running, tasks: &[TaskView
 
 /// Follow a particular pull across resumes, or the plan an overlap waits for.
 /// For a whole plan, show a step holding it up before one still making progress.
+/// `frozen` says whether every merge is held.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn follow_work(
     line: &mut WaitLine,
     waiting_plan: u64,
@@ -850,6 +852,7 @@ pub(super) fn follow_work(
     repo: Option<&str>,
     tasks: &[TaskView],
     running: &[crate::plan::waits::Running],
+    frozen: bool,
     resumes: impl Fn(&str) -> bool,
 ) {
     use crate::plan::waits::{WaitWork, pull_stuck};
@@ -859,6 +862,14 @@ pub(super) fn follow_work(
         return;
     }
     let whole_plan = matches!(line.wait, Wait::Plan(_));
+    // A sign-off asked for while the pull request step still runs doesn't run after it, so it
+    // holds the merge. One that ended without approval holds it until its owner steps in.
+    let signoff_due = |plan: u64| {
+        tasks.iter().filter(|t| t.plan == Some(plan)).any(|t| {
+            matches!(t.approval_wait, Some(ApprovalWait::Answer { owner: true }))
+                || (t.approval && t.finished() && t.status != "done")
+        })
+    };
     let Some((plan, step, task, pull, why)) = tasks
         .iter()
         .filter(|t| t.plan != Some(waiting_plan))
@@ -878,7 +889,16 @@ pub(super) fn follow_work(
             let why = if matches!(t.approval_wait, Some(ApprovalWait::Answer { owner: true })) {
                 Some("Waiting for a sign-off")
             } else {
-                pull_stuck(t.progress.as_ref(), t.paused.merge.is_some(), failed)
+                let held = frozen || t.paused.merge.is_some();
+                pull_stuck(t.progress.as_ref(), held, signoff_due(plan), failed).or_else(|| {
+                    if t.finished() {
+                        None
+                    } else if t.paused.plan.is_some() {
+                        Some("The plan is paused")
+                    } else {
+                        t.paused.step.as_ref().map(|_| "The step is paused")
+                    }
+                })
             };
             Some((plan, step, t, pull, why))
         })

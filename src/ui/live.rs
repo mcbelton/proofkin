@@ -879,7 +879,7 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
-    fn waiting_for_ship(tasks: &[TaskView], pending: bool) -> TaskView {
+    fn waiting_for_ship(tasks: &[TaskView], pending: bool, frozen: bool) -> TaskView {
         use crate::plan::{Paused, Wait, WaitOn, waits::Running};
 
         let wait = Wait::parse("#4170").unwrap();
@@ -907,6 +907,7 @@ mod tests {
             Some("acme/app"),
             tasks,
             &[running],
+            frozen,
             |id| pending && id == "original",
         );
         t
@@ -936,7 +937,7 @@ mod tests {
         first.pull = Some(pull.clone());
         first.run = Some(run.id.clone());
         apply_state(&server.shared, &mut first, &stopped);
-        let pending = waiting_for_ship(std::slice::from_ref(&first), true);
+        let pending = waiting_for_ship(std::slice::from_ref(&first), true, false);
         assert_eq!(needs_you(&[pending]), 0, "a resume is coming");
 
         let checkpoint = PlanProgress {
@@ -972,7 +973,7 @@ mod tests {
             number: 4170,
             url: "https://github.com/other/app/pull/4170".into(),
         });
-        let waiting = waiting_for_ship(&[ship, first, other], false);
+        let waiting = waiting_for_ship(&[ship, first, other], false, false);
         let work = json!({
             "plan": 4269, "task": 4271, "step": "ship", "resumes_plan": 4102,
             "peer": "belton-devbox2", "status": status, "running": true, "stuck": false,
@@ -999,8 +1000,8 @@ mod tests {
             number: 4170,
             url: "https://github.com/acme/app/pull/4170".into(),
         });
-        let check = |ship: &TaskView, why: Option<&str>| {
-            let t = waiting_for_ship(std::slice::from_ref(ship), false);
+        let check_with = |tasks: &[TaskView], frozen: bool, why: Option<&str>| {
+            let t = waiting_for_ship(tasks, false, frozen);
             let row = t.summary();
             let work = &row["paused"]["waits"][0]["work"];
             assert_eq!(work["stuck"], why.is_some());
@@ -1008,6 +1009,7 @@ mod tests {
             assert_eq!(row["plan_run"]["waits"][0]["state"], "waiting");
             assert_eq!(needs_you(&[t.clone(), t]), usize::from(why.is_some()));
         };
+        let check = |ship: &TaskView, why| check_with(std::slice::from_ref(ship), false, why);
         let mut p = Progress::new(Phase::PullRequest, "waiting");
         p.waiting = Some(Waiting::Person);
         p.needs = Some(PullNeeds::person("resolve the review"));
@@ -1026,13 +1028,46 @@ mod tests {
         p.waiting = Some(Waiting::Signoff);
         ship.progress = Some(p.clone());
         check(&ship, Some("Waiting for a sign-off"));
-        p.waiting = Some(Waiting::Merge);
+        // A sign-off holds the merge, but needs its owner only once it is their turn, whether
+        // a peer (Merge) or the boss alone (Signoff) follows the pull request.
+        let mut sign = super::super::tests::task(4272, "waiting", Some(4269));
+        sign.step = Some("ok".into());
+        sign.approval = true;
         p.merge_signoff = true;
-        ship.progress = Some(p.clone());
-        check(&ship, Some("Waiting for a sign-off"));
+        for waiting in [Waiting::Merge, Waiting::Signoff] {
+            p.waiting = Some(waiting);
+            ship.progress = Some(p.clone());
+            for (status, asked, why) in [
+                ("waiting", None, None),
+                ("waiting", Some(false), None),
+                ("waiting", Some(true), Some("Waiting for a sign-off")),
+                ("failed", None, Some("Waiting for a sign-off")),
+                ("done", None, None),
+            ] {
+                sign.status = status;
+                sign.approval_wait = asked.map(|owner| ApprovalWait::Answer { owner });
+                check_with(&[ship.clone(), sign.clone()], false, why);
+            }
+        }
         p.merge_signoff = false;
-        ship.progress = Some(p);
+        p.waiting = Some(Waiting::Merge);
+        ship.progress = Some(p.clone());
         check(&ship, None);
+        // Hold all merges stops it only once it is ready.
+        check_with(std::slice::from_ref(&ship), true, Some("The merge is held"));
+        p.waiting = Some(Waiting::Github);
+        ship.progress = Some(p);
+        check_with(std::slice::from_ref(&ship), true, None);
+        let pause = PauseView {
+            by: "you".into(),
+            at_ms: 1,
+        };
+        ship.paused.step = Some(pause.clone());
+        check(&ship, Some("The step is paused"));
+        ship.paused.step = None;
+        ship.paused.plan = Some(pause);
+        check(&ship, Some("The plan is paused"));
+        ship.paused.plan = None;
         ship.status = "failed";
         ship.progress = None;
         ship.run = Some("again".into());
@@ -1081,6 +1116,7 @@ mod tests {
                 None,
                 &tasks,
                 std::slice::from_ref(&running),
+                false,
                 |_| false,
             );
             lines.remove(0).work.unwrap()
@@ -1093,6 +1129,15 @@ mod tests {
         assert_eq!(work.task, 4272);
         assert_eq!(work.why, Some("Waiting for a sign-off"));
         sign.approval_wait = None;
+        assert_eq!(follow(&sign).task, 4271);
+        // A paused step that can't start holds the plan up; once it ended, it doesn't.
+        sign.paused.step = Some(PauseView {
+            by: "you".into(),
+            at_ms: 1,
+        });
+        let work = follow(&sign);
+        assert_eq!((work.task, work.why), (4272, Some("The step is paused")));
+        sign.status = "done";
         assert_eq!(follow(&sign).task, 4271);
     }
 

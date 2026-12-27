@@ -102,6 +102,21 @@ function goesOnCases() {
   });
   assert.equal(lead(4102).textContent, "Its work goes on in plan 4269 · ship (#4170) runs there on belton-devbox2");
   assert.ok(card(4269).querySelectorAll(".step-chip").some((chip) => chip.textContent.startsWith("ship (#4170) ")));
+  // While ship itself waits, here for the peer holding its branch, its pull request is still named.
+  const resumedWith = (...steps) => show({
+    tasks: [step(4104, 4102, "ship", "failed", { run: "original" }), ...steps],
+    runs: [{ id: "original" }],
+    runLinks: [{ id: "again", resumes: "original", automatic: { try_number: 1, tries: 3 } }],
+  });
+  const docs = step(4270, 4269, "docs", "running", { resumes: "original" });
+  const waitingShip = { ...ship, resumes: "original", status: "waiting", progress: { waiting: "holder", text: "waiting" } };
+  resumedWith(docs, waitingShip);
+  assert.equal(lead(4102).textContent, "Its work goes on in plan 4269 · docs runs there on local · pull request #4170");
+  resumedWith(waitingShip);
+  assert.equal(lead(4102).textContent, "Its work goes on in plan 4269 · pull request #4170");
+  // Two steps on one pull request name it once.
+  resumedWith({ ...ship, resumes: "original" }, { ...waitingShip, id: 4272, step: "again" });
+  assert.equal(lead(4102).textContent, "Its work goes on in plan 4269 · ship (#4170) runs there on belton-devbox2");
   show({ tasks: [{ ...ship, pull: { number: 4171, url: "https://github.com/acme/app/pull/4171" } }] });
   const standalone = card(4269).querySelector(".step-chip");
   assert.match(standalone.textContent, /^ship \(#4171\) /);
