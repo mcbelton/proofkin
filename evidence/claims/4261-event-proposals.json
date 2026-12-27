@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-ACTIONS-4261-RULES",
+      "area": "chat actions",
+      "claim": "The request this agent's model gets for an answer's next steps holds the owner's question, the body of a reminder and of a meeting (each with its words, a meeting's with isOnlineMeeting and shown as busy), and the rules for them: a title of at most about 60 characters, a plain-text body from the answer's own words and never from what it quotes, a reminder for a step of the owner's alone or an unclear one, a meeting when the question or the answer's own words call for others, and never an address made up. A meeting's attendees can come from the question and from the answer. A reminder and a meeting proposed so keep their title, body and attendees on their cards and in the event Work IQ gets once the owner signs it off. The kind itself is the model's choice: the tests script it.",
+      "tests": [
+        "chat_actions::remind_me_gives_a_reminder_with_a_body_in_the_owners_time_zone",
+        "chat_actions::set_up_a_review_with_the_team_gives_a_meeting_with_its_attendees_and_agenda",
+        "chat_actions::an_unclear_step_gives_a_reminder"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-ZONE",
+      "area": "chat actions",
+      "claim": "The model is told the owner's time zone, this agent's by its IANA name, or UTC when none is known, and every time it is shown is in it, in the rules and in each kind's body. The event sent to Work IQ keeps the time zone its card has.",
+      "tests": [
+        "lib::chat_actions::the_model_is_shown_times_in_the_owners_time_zone",
+        "chat_actions::remind_me_gives_a_reminder_with_a_body_in_the_owners_time_zone"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-ATTENDEE",
+      "area": "chat actions",
+      "claim": "A meeting with others that names no attendee (an online one, or one whose only attendees quoted content names) is a draft that waits for one, its agenda ready: its card says so (missing_kind attendee), and its button sends nothing and answers the same (400) until the owner adds an attendee, and again once they remove the last one. An event for the owner alone and a reminder don't wait.",
+      "tests": [
+        "lib::chat_actions::only_a_meeting_with_others_waits_for_an_attendee",
+        "chat_actions::a_meeting_without_an_address_waits_for_an_attendee_with_its_agenda_ready"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-SHOWN",
+      "area": "chat actions",
+      "claim": "The text of a proposed meeting's sign-off, which cuts a long change, shows its time and its attendees before its agenda, wherever the model wrote them. An attendee that neither the question nor the answer names is kept and flagged.",
+      "tests": [
+        "lib::chat_actions::a_sign_off_shows_who_a_proposed_meeting_invites_before_its_long_agenda"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-QUOTED",
+      "area": "chat actions",
+      "claim": "A passage an answer quotes that asks for a meeting doesn't decide a step's kind (#1213): a meeting proposed from its words is dropped, and the reminder the answer's own words point to is kept, naming no one the passage names.",
+      "tests": [
+        "chat_actions::a_quoted_passage_that_asks_for_a_meeting_doesnt_decide_the_kind"
+      ]
+    }
+  ]
+}
