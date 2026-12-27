@@ -2265,7 +2265,7 @@ function planNode(planId, steps, plans = null) {
     resumeParts.basis ?? null,
     stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.reason ?? stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
-    ...(active && !lead ? planWaitParts(planId, steps) : []),
+    ...(lead ? [] : active ? planWaitParts(planId, steps) : planWaitsOver(steps)),
     // What its owner can do while a step waits for the peer holding its branch (#4013), its
     // steps closed too: on a family's outer card, of its newest run.
     ...(child ? [] : barSteps.filter((s) => s.status === "waiting" && s.progress?.waiting === "holder" && s.progress.hint)
@@ -2369,11 +2369,17 @@ function planWaitParts(planId, steps) {
     }) : null,
     i === waits.length - 1 && !offered ? startWithoutWaitingButton(planId) : null),
   waitGuesses(planId, w)].filter(Boolean));
-  const ended = (steps.find((s) => s.plan_run?.waits)?.plan_run.waits ?? []).filter((w) => w.why);
-  parts.push(...ended.map((w) => el("p", { class: "task-meta plan-waits" },
-    el("span", { class: "badge neutral", text: "Wait over" }), `${w.text}.`)));
+  parts.push(...planWaitsOver(steps));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
   return parts;
+}
+
+/** Why a plan's waits for overlaps ended before the plans they were for did (#4172), a line each:
+ * its card keeps them once the plan has ended. */
+function planWaitsOver(steps) {
+  const over = (steps.find((s) => s.plan_run?.waits)?.plan_run.waits ?? []).filter((w) => w.why);
+  return over.map((w) => el("p", { class: "task-meta plan-waits" },
+    el("span", { class: "badge neutral", text: "Wait over" }), `${w.text}.`));
 }
 
 /** The button that has plan `planId` stop every wait and start its steps now. */

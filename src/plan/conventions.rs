@@ -1827,7 +1827,7 @@ impl Linked {
                     let on = WaitOn {
                         guesses: overlap.guesses_for(&named),
                         files: named,
-                        overlap: true,
+                        overlap: Some(true),
                         ..WaitOn::new(wait)
                     };
                     added.push((on, repo));

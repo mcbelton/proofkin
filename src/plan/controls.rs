@@ -831,6 +831,11 @@ impl RunPauses {
                     continue;
                 };
                 if let waits::Status::Settled(why) = &status {
+                    // The owner may have cleared it and asked for it by hand (Run after it)
+                    // meanwhile: that wait is for all of the plan.
+                    if !p.waits[at].is_overlap() {
+                        continue;
+                    }
                     p.settled.push(SettledWait {
                         wait: wait.clone(),
                         why: why.clone(),
@@ -1829,6 +1834,38 @@ mod tests {
                 (seven, named(&["src/x.rs", "src/y.rs"])),
             ]
         );
+    }
+
+    /// Issue #4172: the owner clears a wait the plan conventions added and has the plan run
+    /// after plan 7 by hand while the watch still looks: what it saw of the wait that was
+    /// cleared doesn't end the one asked for, which holds the plan until plan 7 is done.
+    #[test]
+    fn a_wait_asked_for_again_by_hand_outlives_what_was_seen_of_the_overlap_it_replaces() {
+        let seven = Wait::Plan(7);
+        let overlap = WaitOn {
+            files: vec!["src/x.rs".to_owned()],
+            overlap: Some(true),
+            ..WaitOn::new(seven.clone())
+        };
+        let stale = || {
+            let why = "plan 7's pull request #5 merged".to_owned();
+            vec![(seven.clone(), waits::Status::Settled(why))]
+        };
+        let pauses = RunPauses::default();
+        assert!(pauses.wait_for(overlap.clone()));
+        assert!(pauses.not_overlapping(&seven));
+        assert!(pauses.wait_for(WaitOn::new(seven.clone())));
+        assert_eq!(pauses.saw(stale()), (Vec::new(), Vec::new()));
+        let now = pauses.now();
+        assert_eq!(now.waits.len(), 1, "{now:?}");
+        assert!(now.settled.is_empty() && now.met.is_empty(), "{now:?}");
+        assert!(pauses.holds("fix"));
+        let (met, _) = pauses.saw(vec![(seven.clone(), waits::Status::Met)]);
+        assert_eq!(met, std::slice::from_ref(&seven));
+
+        let pauses = RunPauses::default();
+        assert!(pauses.wait_for(overlap));
+        assert_eq!(pauses.saw(stale()).0, std::slice::from_ref(&seven));
     }
 
     /// Move to… takes `@peer` or `#squad` with no folder, and refuses a step that isn't a model

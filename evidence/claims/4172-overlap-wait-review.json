@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-WAIT-SCOPE-4172",
+      "area": "plans",
+      "claim": "An overlap wait that ends early never takes an explicit wait with it, nor misses a file the other plan may still change: Run after it, asked while the watch looks at the overlap wait it replaces, still waits for the whole plan; a step that runs again after its commit holds the files its text names as well as those its commit changed; and a plan that still waits for another shared file isn't ahead of a third plan at its start. After an upgrade, a kept run's automatic overlap waits are told from its wait: lines and its audited Run after it waits, so only the automatic ones can end early. The waiting plan's card says why the wait ended also once that plan has ended.",
+      "tests": [
+        "lib::plan::controls::a_wait_asked_for_again_by_hand_outlives_what_was_seen_of_the_overlap_it_replaces",
+        "lib::ui::plan_runs::a_step_that_runs_again_holds_the_files_its_text_names_too",
+        "lib::ui::plan_runs::a_plan_still_waiting_for_another_shared_file_is_not_ahead_of_a_third",
+        "lib::ui::plan_controls::overlap_waits_kept_by_an_older_release_are_told_from_those_asked_for",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when"
+      ]
+    }
+  ]
+}

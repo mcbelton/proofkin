@@ -625,12 +625,14 @@ fix @alice:app verify=test Build the settings form on the new page
   release doesn't hold the plans that overlap it
   ([#4172](https://github.com/mcbelton/proofkin/issues/4172)). Sign-offs, `@workiq` questions,
   `access=read` steps and online, pause and offline steps change no files. Any other step
-  changes those its text names, and holds the wait if they can't be known: a pull request or
-  team step, one with `apply=` or `base=`, or one whose text names no file. The waiting plan's
-  card and the feed say why, for example *No longer waits for plan 175: plan 175's pull request
-  #4166 merged; its remaining step `live` changes no files*. If that plan fails or is stopped,
-  the wait goes on as above. A `wait: plan N` line and **Run after it** wait for the whole plan,
-  sign-offs included.
+  changes those its text names, and those its commit changed if it runs again, and holds the
+  wait if they can't be known: a pull request or team step, one with `apply=` or `base=`, or one
+  whose text names no file or may mean others than it names (*Change docs/x.md and update every
+  file under src/*). The waiting plan's card, also once it has ended, and the feed say why, for
+  example *No longer waits for plan 175: plan 175's pull request #4166 merged; its remaining
+  step `live` changes no files*. If that plan fails or is stopped, the wait goes on as above. A
+  `wait: plan N` line and **Run after it** wait for the whole plan, sign-offs included. A wait
+  kept by a release from before this ends the same way after an upgrade, if the check added it.
 - **Start without waiting**, **Start now** (which uses it), **Not a real overlap** and **Run
   after it** (`POST /api/plans/{id}/waits`) on a running plan are each audited as `plan_wait`,
   like a plan's priority: who did it (a local tab or the owner's GitHub sign-in is **you**,
@@ -2640,8 +2642,8 @@ change in place, and its cards stay where they are under the pointer and the foc
   on the issue (the issue of one of its steps, or of its run), or from the plan the wait
   names, or the run that resumes that plan. A plan that waits for two issues gets two
   arrows. A met wait keeps its arrow, dotted ("· done"); a wait dropped when the plan started
-  without waiting has none ("· not waited for"), nor has one for an overlap that ended while
-  the other plan goes on ("· wait over").
+  without waiting has none ("· not waited for"), nor has one for an overlap that ended before
+  the other plan did ("· wait over"), also once that plan ends.
 - **Flagged waits**: a wait no plan will meet is a card of its own, flagged with a flag and a
   border in the warning color, with a dashed arrow to each plan it holds. It is an open issue
   no running, waiting or paused plan works on (its plan failed, was cancelled, or ended while

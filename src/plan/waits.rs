@@ -238,8 +238,9 @@ pub struct WaitOn {
     /// The plan conventions (`wait: overlapping`) added it for the files both change: a wait
     /// for a plan then ends once nothing left of that plan may change them (#4172: see
     /// [`Running::settled`]). A `wait:` line, or a wait added by hand, waits for all of it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub overlap: bool,
+    /// None: a run kept by a release before #4172 doesn't say (see [`WaitOn::is_overlap`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<bool>,
 }
 
 impl WaitOn {
@@ -252,8 +253,13 @@ impl WaitOn {
             blocked: false,
             files: Vec::new(),
             guesses: Vec::new(),
-            overlap: false,
+            overlap: Some(false),
         }
+    }
+
+    /// Whether the plan conventions added it (see [`Self::overlap`]), as far as known.
+    pub fn is_overlap(&self) -> bool {
+        self.overlap == Some(true)
     }
 }
 
@@ -493,17 +499,24 @@ impl Changes {
     /// What `step`, which hasn't ended, may still change, `changed` being what a commit of it
     /// changed already. A sign-off, an availability step, a `@workiq` step and one that only
     /// reads change nothing; a model step changes the files its text says it does (see
-    /// [`changes_named`]). A pull request step, whose work isn't merged yet, a team step, a
-    /// step that starts from other work (`apply=`, `base=`) and one whose text names no file
-    /// may change any.
+    /// [`changes_named`]), where that text is about nothing else (see [`names_its_files`]). A
+    /// pull request step, whose work isn't merged yet, a team step, a step that starts from
+    /// other work (`apply=`, `base=`) and one whose text names no file, or may mean files it
+    /// doesn't name, may change any.
     pub fn of(step: &Step, changed: Option<&BTreeSet<String>>) -> Self {
         if step.approve || step.availability.is_some() || step.is_workiq() || step.read_only {
             return Self::Nothing;
         }
-        let mut files = files_changed(&step.prompt);
-        if !step.runs_model() || !step.apply.is_empty() || step.base.is_some() || files.is_empty() {
+        let (named, complete) = read_changes(&step.prompt);
+        if !step.runs_model()
+            || !step.apply.is_empty()
+            || step.base.is_some()
+            || named.is_empty()
+            || !complete
+        {
             return Self::Unknown;
         }
+        let mut files: BTreeSet<String> = named.into_keys().collect();
         files.extend(changed.into_iter().flatten().cloned());
         Self::Files(files)
     }
@@ -1378,12 +1391,116 @@ struct Lead {
     text: String,
 }
 
+/// Words that mean files a sentence doesn't name (#4172): `update every file under src/`,
+/// `change docs/x.md and whatever else needs it`.
+const OPEN_ENDED_WORDS: &[&str] = &[
+    "across",
+    "all",
+    "any",
+    "anything",
+    "anywhere",
+    "codebase",
+    "corresponding",
+    "directories",
+    "directory",
+    "each",
+    "else",
+    "entire",
+    "etc",
+    "every",
+    "everything",
+    "everywhere",
+    "folder",
+    "folders",
+    "necessary",
+    "needed",
+    "other",
+    "others",
+    "related",
+    "relevant",
+    "remaining",
+    "repo",
+    "repository",
+    "rest",
+    "throughout",
+    "whatever",
+    "wherever",
+    "whole",
+];
+
+/// Words that add a part to a sentence, which may be about another file (#4172): `Change
+/// docs/x.md and fix the parser`.
+const PART_WORDS: &[&str] = &[
+    "along",
+    "alongside",
+    "also",
+    "and",
+    "but",
+    "including",
+    "or",
+    "plus",
+    "then",
+    "while",
+    "with",
+];
+
+/// Whether the sentence `words`, which says the step changes `changed` and `says` of a list
+/// under it, names each file it is about (#4172): each of its parts names a file the step
+/// changes or reads, and it names no folder and has no word for files it doesn't name
+/// ([`OPEN_ENDED_WORDS`]). The line above a list needs to name none in its last part, where it
+/// says what the step does with those listed. A guess that errs on the side of no.
+fn names_its_files(words: &[&str], changed: &[String], says: Says) -> bool {
+    let marks = ['"', '\'', '`', ')', ']', '*', '\u{201d}'];
+    let open_ended = words.iter().any(|word| {
+        OPEN_ENDED_WORDS.contains(&bare_word(word).as_str())
+            || (word.contains(['/', '\\']) && files_named(word).is_empty())
+    });
+    if open_ended {
+        return false;
+    }
+    let mut parts: Vec<Vec<&str>> = vec![Vec::new()];
+    for word in words {
+        let bare = bare_word(word);
+        let joins = bare.is_empty() || PART_WORDS.contains(&bare.as_str());
+        if joins || word.starts_with('(') {
+            parts.push(Vec::new());
+        }
+        if !joins && let Some(part) = parts.last_mut() {
+            part.push(word);
+        }
+        if word.trim_end_matches(marks).ends_with([',', ';']) {
+            parts.push(Vec::new());
+        }
+    }
+    parts.retain(|part| !part.is_empty());
+    let lead_in = words
+        .last()
+        .is_some_and(|word| word.trim_end_matches(marks).ends_with(':'));
+    if lead_in && says != Says::Other {
+        parts.pop();
+    }
+    parts.iter().all(|part| {
+        let files = files_named(&part.join(" "));
+        let reads = || {
+            let any = |of: &[&str]| part.iter().any(|w| of.contains(&bare_word(w).as_str()));
+            // Not `Read docs/x.md to fix the parser`.
+            any(READ_WORDS) && !any(CHANGE_WORDS)
+        };
+        // The next of a list: `Read src/a.rs, src/b.rs and src/c.rs`.
+        let listed = || part.iter().all(|word| !files_named(word).is_empty());
+        !files.is_empty()
+            && (files.iter().all(|file| changed.contains(file)) || reads() || listed())
+    })
+}
+
 /// A sentence of a step's text being read (see [`changes_named`]).
 #[derive(Debug, Default)]
 struct Open<'a> {
     words: Vec<&'a str>,
     /// The lead-in of the list it starts an item of.
     lead: Option<Lead>,
+    /// A sentence before it may mean files it doesn't name (see [`names_its_files`]).
+    open_ended: bool,
 }
 
 impl Open<'_> {
@@ -1397,6 +1514,7 @@ impl Open<'_> {
         }
         let start = lead.as_ref().map_or(Says::Other, |lead| lead.says);
         let (changed, says) = sentence_changes(&self.words, start);
+        self.open_ended |= !names_its_files(&self.words, &changed, says);
         let sentence = self.words.join(" ");
         self.words.clear();
         let text = match lead {
@@ -1447,6 +1565,12 @@ impl Open<'_> {
 /// A sentence goes on over a line break, but not into a list item or a heading, nor past a
 /// blank line.
 pub fn changes_named(text: &str) -> BTreeMap<String, String> {
+    read_changes(text).0
+}
+
+/// [`changes_named`], and whether each sentence of `text` names every file it is about (#4172:
+/// see [`names_its_files`]).
+fn read_changes(text: &str) -> (BTreeMap<String, String>, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = BTreeMap::new();
     let mut open = Open::default();
@@ -1500,7 +1624,7 @@ pub fn changes_named(text: &str) -> BTreeMap<String, String> {
         }
     }
     open.close(&mut found);
-    found
+    (found, !open.open_ended)
 }
 
 /// The files `text` says a step changes: those of [`changes_named`].
@@ -1515,8 +1639,9 @@ pub struct PlanFiles {
     pub files: BTreeSet<String>,
     /// Those a commit or a pull request's diff changes, not guessed from a step's text.
     pub sure: BTreeSet<String>,
-    /// Those the text of a step without a commit or a pull request names: a step may still
-    /// change them, whatever its plan's pull requests change (#1582).
+    /// Those the text of a step without a commit or a pull request names, or of one that runs
+    /// again after its commit: a step may still change them, whatever its plan's pull requests
+    /// change (#1582).
     pub named: BTreeSet<String>,
     /// For each of [`Self::named`] guessed from a step's text, the step and the sentence that
     /// says the step changes it, the first in the order of the steps: what made the guess
@@ -1542,6 +1667,15 @@ impl PlanFiles {
             }
         }
         self.fold_bare_names();
+    }
+
+    /// Adds the files the text of `step` says it changes (see [`changes_named`]).
+    pub fn add_step(&mut self, step: &Step) {
+        let named = changes_named(&step.prompt).into_iter().map(|(file, text)| {
+            let step = step.id.clone();
+            (file, Some(Sentence { step, text }))
+        });
+        self.add_named(named);
     }
 
     /// The step and the sentence of its text that say the plan changes `file`, or the file a
@@ -1678,14 +1812,7 @@ pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
     for step in &plan.steps {
         match changed.get(&step.id) {
             Some(real) => files.add_sure(real),
-            None => {
-                let mut named = Vec::new();
-                for (file, text) in changes_named(&step.prompt) {
-                    let id = step.id.clone();
-                    named.push((file, Some(Sentence { step: id, text })));
-                }
-                files.add_named(named);
-            }
+            None => files.add_step(step),
         }
     }
     files
@@ -3014,9 +3141,10 @@ mod tests {
     /// Issue #4172: once plan 7's pull requests have merged, a wait for the file it changed ends
     /// when none of its steps left may change it: a sign-off, a question, an availability step,
     /// one that only reads and one whose text names another file don't hold it. A pull request
-    /// step, a team step, a step that starts from other work, one that names the file and one
-    /// that names none do, as does a plan with a pull request not known to be merged (no
-    /// [`Running::left`]) or with no step left. A plan that holds nothing isn't an overlap.
+    /// step, a team step, a step that starts from other work, one that names the file, one
+    /// that names none and one that may mean files it doesn't name do, as does a plan with a
+    /// pull request not known to be merged (no [`Running::left`]) or with no step left. A plan
+    /// that holds nothing isn't an overlap.
     #[test]
     fn a_wait_for_an_overlap_ends_once_no_step_left_may_change_its_files() {
         let files = ["src/x.rs".to_owned()];
@@ -3058,6 +3186,12 @@ mod tests {
                 "plan 7's steps that change the same files are done; its remaining step `docs` \
                  changes none of the files both change",
             ),
+            (
+                "docs @w:f Read src/plan.rs, then change docs/x.md and docs/y.md: say how it works.",
+                &[],
+                "plan 7's steps that change the same files are done; its remaining step `docs` \
+                 changes none of the files both change",
+            ),
         ] {
             let running = left(steps, merged);
             assert_eq!(running.settled(7, &files).as_deref(), Some(said));
@@ -3081,6 +3215,12 @@ mod tests {
             "",
             "more @w:f Change src/x.rs",
             "more @w:f Fix what the review found",
+            "more @w:f Change docs/x.md and update every file under src/",
+            "more @w:f Change docs/x.md and src/",
+            "more @w:f Change docs/x.md and fix the parser",
+            "more @w:f Change docs/x.md. Fix what the review found.",
+            "more @w:f Change docs/x.md. Adapt src/x.rs.",
+            "more @w:f Change docs/x.md. Read docs/y.md to fix the parser.",
             "more after fix @w:f apply=fix Change docs/x.md",
             "ship after fix pr @w:f",
             "all team @w:f Change docs/x.md",

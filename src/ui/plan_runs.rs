@@ -621,13 +621,26 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                 control.wait_repo.as_deref(),
                 tracked.into_iter(),
             );
+            let mut files = crate::plan::waits::plan_files(&control.written, &changed);
+            // A step that runs again may change what its text names too, beside what its commit
+            // changed before (#4172).
+            for step in &control.written.steps {
+                let again = |t: &TaskView| {
+                    Some(&t.id) == control.steps.get(&step.id)
+                        && matches!(t.status, "waiting" | "running")
+                        && t.pull.is_none()
+                };
+                if changed.contains_key(&step.id) && tasks.iter().any(again) {
+                    files.add_step(step);
+                }
+            }
             crate::plan::waits::Running {
                 plan,
                 run: control.run,
                 resumes: control.resumes,
                 title: control.title,
                 repo: control.repo,
-                files: crate::plan::waits::plan_files(&control.written, &changed),
+                files,
                 pulls,
                 waits_for: control.waits_for,
                 issues,
@@ -696,6 +709,87 @@ fn leave_running(shared: &Shared, plan_id: u64) -> Option<crate::plan::waits::En
 /// How often a waiting plan asks GitHub again about the issues it waits for.
 const WAIT_POLL: Duration = Duration::from_secs(60);
 
+/// What a waiting plan's waits are looked at with: by its watch over them ([`watch_waits`]) and
+/// by the check at another plan's start ([`plans_ahead`]), so both see the same waits end.
+struct WaitLook<'a> {
+    linked: &'a crate::plan::conventions::Linked,
+    plan_id: u64,
+    plan: &'a Plan,
+    peers: &'a [PeerInfo],
+    squads: &'a crate::plan::SquadStore,
+    running: &'a [crate::plan::waits::Running],
+    runs_dir: &'a std::path::Path,
+    repo: Option<&'a str>,
+    /// The files the plan changes, without the shared docs.
+    mine: crate::plan::waits::PlanFiles,
+}
+
+impl<'a> WaitLook<'a> {
+    fn new(
+        linked: &'a crate::plan::conventions::Linked,
+        (plan_id, plan): (u64, &'a Plan),
+        (peers, squads): (&'a [PeerInfo], &'a crate::plan::SquadStore),
+        running: &'a [crate::plan::waits::Running],
+        runs_dir: &'a std::path::Path,
+        repo: Option<&'a str>,
+    ) -> Self {
+        let files = running.iter().find(|r| r.plan == plan_id).map_or_else(
+            || crate::plan::waits::plan_files(plan, &Default::default()),
+            |r| r.files.clone(),
+        );
+        Self {
+            linked,
+            plan_id,
+            plan,
+            peers,
+            squads,
+            running,
+            runs_dir,
+            repo,
+            mine: linked.waiting_files(plan, peers, squads, &files),
+        }
+    }
+
+    /// The files wait `on` names: those known as it was added, else, for a plan, those both
+    /// plans change now.
+    fn files_of(&self, on: &crate::plan::WaitOn) -> Vec<String> {
+        use crate::plan::waits;
+        if !on.files.is_empty() || !matches!(on.wait, crate::plan::Wait::Plan(_)) {
+            return self
+                .linked
+                .waiting_named(self.plan, self.peers, self.squads, &on.files);
+        }
+        waits::working_plan(self.runs_dir, self.running, &on.wait, self.repo)
+            .filter(|r| r.plan != self.plan_id)
+            .map(|r| waits::both_change(&self.mine, r))
+            .unwrap_or_default()
+    }
+
+    /// Where wait `on`, for plan `n`, is: one for an overlap is over too once nothing left of
+    /// that plan may change the files it was added for, nor those both plans change since
+    /// (#4172).
+    fn plan_status(
+        &self,
+        ending: &crate::plan::waits::Ending,
+        on: &crate::plan::WaitOn,
+        n: u64,
+        was_running: Option<&str>,
+    ) -> crate::plan::waits::Status {
+        use crate::plan::waits::{self, Status};
+        let status = waits::plan_status(self.runs_dir, self.running, ending, n, was_running);
+        if !on.is_overlap() || !matches!(status, Status::Waiting(_)) {
+            return status;
+        }
+        waits::working_plan(self.runs_dir, self.running, &on.wait, self.repo)
+            .and_then(|r| {
+                let mut files = self.files_of(on);
+                files.extend(waits::both_change(&self.mine, r));
+                r.settled(n, &files)
+            })
+            .map_or(status, Status::Settled)
+    }
+}
+
 /// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
 /// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
 /// and lets the plan start once all are met, unless the check at its start (see
@@ -758,45 +852,20 @@ async fn watch_waits(
         // known as it was added, else, for a plan, those both plans change now; never the
         // shared docs, which a Run after it's overlap may name too.
         let (peers, squads) = (shared.agent.peers(), shared.squads.lock().unwrap().clone());
-        let mine = {
-            let files = running.iter().find(|r| r.plan == plan_id).map_or_else(
-                || waits::plan_files(&plan, &Default::default()),
-                |r| r.files.clone(),
-            );
-            linked.waiting_files(&plan, &peers, &squads, &files)
-        };
-        let files_of = |on: &crate::plan::WaitOn| -> Vec<String> {
-            if !on.files.is_empty() || !matches!(on.wait, crate::plan::Wait::Plan(_)) {
-                return linked.waiting_named(&plan, &peers, &squads, &on.files);
-            }
-            waits::working_plan(&runs_dir, &running, &on.wait, repo.as_deref())
-                .filter(|r| r.plan != plan_id)
-                .map(|r| waits::both_change(&mine, r))
-                .unwrap_or_default()
-        };
+        let look = WaitLook::new(
+            &linked,
+            (plan_id, &plan),
+            (&peers, &squads),
+            &running,
+            &runs_dir,
+            repo.as_deref(),
+        );
         let mut seen = Vec::new();
         for on in &waiting {
             let status = match &on.wait {
                 crate::plan::Wait::Plan(n) => {
-                    let status = waits::plan_status(
-                        &runs_dir,
-                        &running,
-                        &shared.ending,
-                        *n,
-                        seen_running.get(n).map(String::as_str),
-                    );
-                    let settled = (on.overlap && matches!(status, Status::Waiting(_)))
-                        .then(|| {
-                            waits::working_plan(&runs_dir, &running, &on.wait, repo.as_deref())
-                        })
-                        .flatten()
-                        .and_then(|r| {
-                            // Those it was added for, and those both plans change since.
-                            let mut files = files_of(on);
-                            files.extend(waits::both_change(&mine, r));
-                            r.settled(*n, &files)
-                        });
-                    settled.map_or(status, Status::Settled)
+                    let was_running = seen_running.get(n).map(String::as_str);
+                    look.plan_status(&shared.ending, on, *n, was_running)
                 }
                 crate::plan::Wait::Issue(issue) => match issues.get(&on.wait.to_string()) {
                     Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
@@ -812,7 +881,7 @@ async fn watch_waits(
                     }
                 },
             };
-            seen.push((on.wait.clone(), status.naming(&files_of(on))));
+            seen.push((on.wait.clone(), status.naming(&look.files_of(on))));
         }
         // All it waits for is done, or cleared, so it reaches its start: the waits the check
         // there gives it hold it before these let it go (#1593).
@@ -1051,7 +1120,7 @@ pub(super) async fn check_start(
         linked.running = running_plans(shared);
         // The plans that reach their start now too and start before it go first (#1839): it
         // waits for those that change the same files, as for those that started before it.
-        let ahead = plans_ahead(shared, plan_id, &starting, &linked.running);
+        let ahead = plans_ahead(shared, plan_id, &starting, &linked, (&peers, &squads));
         linked.unstarted = starting
             .iter()
             .filter(|n| !ahead.contains(n))
@@ -1109,13 +1178,14 @@ pub(super) async fn check_start(
 /// The plans of `starting`, those that haven't started, that start before plan `plan_id` and
 /// reach their start now too (#1839): ahead of it by priority, then the order their owner set by
 /// hand, then the one started first; not paused, and waiting for nothing but plans that are
-/// done, or that hold an overlap no more (#4172), as `running` (the plans running here) and the
-/// saved runs say.
+/// done, or that hold an overlap no more (#4172), as `linked.running` (the plans running here)
+/// and the saved runs say, each looked at as the plan's own watch does (see [`WaitLook`]).
 fn plans_ahead(
     shared: &Shared,
     plan_id: u64,
     starting: &BTreeSet<u64>,
-    running: &[crate::plan::waits::Running],
+    linked: &crate::plan::conventions::Linked,
+    (peers, squads): (&[PeerInfo], &crate::plan::SquadStore),
 ) -> BTreeSet<u64> {
     let waiting: Vec<(u64, PlanControl)> = {
         let plans = shared.plans.lock().unwrap();
@@ -1128,14 +1198,25 @@ fn plans_ahead(
         return BTreeSet::new();
     };
     let runs_dir = shared.info.profile.runs_dir();
-    let done = |n: u64| {
-        let status = crate::plan::waits::plan_status(&runs_dir, running, &shared.ending, n, None);
-        matches!(status, crate::plan::waits::Status::Met)
-    };
-    let settled = |on: &crate::plan::WaitOn, waited: u64| {
-        on.overlap
-            && crate::plan::waits::working_plan(&runs_dir, running, &on.wait, None)
-                .is_some_and(|r| r.settled(waited, &on.files).is_some())
+    let waits_over = |n: u64, control: &PlanControl| {
+        let waits = control.pauses.waits();
+        if waits.is_empty() {
+            return true;
+        }
+        let look = WaitLook::new(
+            linked,
+            (n, &control.written),
+            (peers, squads),
+            &linked.running,
+            &runs_dir,
+            control.wait_repo.as_deref(),
+        );
+        waits.iter().all(|on| match on.wait {
+            crate::plan::Wait::Plan(waited) => {
+                look.plan_status(&shared.ending, on, waited, None).over()
+            }
+            crate::plan::Wait::Issue(_) => false,
+        })
     };
     waiting
         .iter()
@@ -1143,10 +1224,7 @@ fn plans_ahead(
             *n != plan_id
                 && control.order.starts_before(&me.order)
                 && !control.pauses.plan_paused()
-                && control.pauses.waits().iter().all(|on| match on.wait {
-                    crate::plan::Wait::Plan(waited) => done(waited) || settled(on, waited),
-                    crate::plan::Wait::Issue(_) => false,
-                })
+                && waits_over(*n, control)
         })
         .map(|(n, _)| *n)
         .collect()
@@ -2012,6 +2090,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
         };
         // First, as a run that can't go on isn't kept any longer.
         audit_waits_left(shared, &mut progress, &dir);
+        mark_kept_overlaps(shared, &mut progress, &dir);
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());
         let schedule = progress.schedule.clone();
@@ -2668,6 +2747,63 @@ mod tests {
         plans.still_waits(2).await;
         assert!(plans.pauses.now().settled.is_empty());
         plans.stop().await;
+    }
+
+    /// Issue #4172: a step that runs again after its commit may change the files its text names
+    /// as well as those the commit changed: a plan that starts meanwhile and changes one of
+    /// them waits for it. Once the step is done, its commit alone says what it changed.
+    #[tokio::test]
+    async fn a_step_that_runs_again_holds_the_files_its_text_names_too() {
+        let plans = Overlapping::new("").await;
+        let s = plans.shared.clone();
+        Overlapping::run(&s, 4, "fix @worker:data Change src/y.rs");
+        let changed = s.plans.lock().unwrap()[&4].changed.clone();
+        let commit = BTreeSet::from(["docs/z.md".to_owned()]);
+        changed.lock().unwrap().insert("fix".to_owned(), commit);
+        s.update_task(40, |t| t.status = "running");
+        let (plan, pauses) = Overlapping::run(&s, 5, "edit @worker:data Change src/y.rs");
+        s.starting.lock().unwrap().insert(5);
+        let found = check_start(&s, 5, &plan, &pauses, None).await;
+        assert_eq!(found, [crate::plan::Wait::Plan(4)]);
+        assert_eq!(pauses.waits()[0].files, ["src/y.rs"]);
+
+        s.update_task(40, |t| t.status = "done");
+        let running = running_plans(&s);
+        let four = running.iter().find(|r| r.plan == 4).unwrap();
+        assert_eq!(four.files.files, BTreeSet::from(["docs/z.md".to_owned()]));
+        plans.agent.shutdown().await;
+        plans.server.stopped().await.unwrap();
+    }
+
+    /// Issue #4172: a plan whose overlap wait goes on, because the plan it waits for may still
+    /// change another file both change, isn't ahead of a third plan at its start: that one
+    /// starts. Once nothing left may change that file either, it is ahead.
+    #[tokio::test]
+    async fn a_plan_still_waiting_for_another_shared_file_is_not_ahead_of_a_third() {
+        let plans = Overlapping::new("").await;
+        let s = plans.shared.clone();
+        let four = "fix @worker:data Change src/x.rs\n\
+                    more after fix @worker:data Change src/y.rs\n\
+                    live after more approve @me Is it live?";
+        Overlapping::run(&s, 4, four);
+        s.update_task(40, |t| t.status = "done");
+        let five = "edit @worker:data Change src/x.rs, src/y.rs and src/w.rs";
+        let (_, waiting) = Overlapping::run(&s, 5, five);
+        waiting.wait_for(crate::plan::WaitOn {
+            files: vec!["src/x.rs".to_owned()],
+            overlap: Some(true),
+            ..crate::plan::WaitOn::new(crate::plan::Wait::Plan(4))
+        });
+        let (six, pauses) = Overlapping::run(&s, 6, "edit @worker:data Change src/w.rs");
+        s.starting.lock().unwrap().extend([5, 6]);
+        assert!(check_start(&s, 6, &six, &pauses, None).await.is_empty());
+
+        s.starting.lock().unwrap().insert(6);
+        s.update_task(41, |t| t.status = "done");
+        let found = check_start(&s, 6, &six, &pauses, None).await;
+        assert_eq!(found, [crate::plan::Wait::Plan(5)]);
+        plans.agent.shutdown().await;
+        plans.server.stopped().await.unwrap();
     }
 
     /// Issue #1763: a plan whose run has ended leaves the running plans marked as ending, until
