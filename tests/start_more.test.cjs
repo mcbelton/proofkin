@@ -25,6 +25,7 @@ const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const stored = new Map();
 const sandbox = loadApp({
   document,
+  github: { repos: [] },
   Node,
   HTMLElement: Element,
   console,
@@ -36,7 +37,7 @@ const sandbox = loadApp({
     setItem: (k, v) => stored.set(k, String(v)),
     removeItem: (k) => stored.delete(k),
   },
-}, statement("const state ="), statement("let workiq ="), statement("let workiqChecking"), statement("let peerReviews;"),
+}, statement("const state ="), statement("let workiq ="), statement("let workiqChecking"), statement("let peerReviews ="),
 statement("let savingPeerReviews"), statement("const PEER_REVIEW_HOW"), statement("const relative"),
 statement("const andList"), statement("const DAY_KEYS"), statement("const LAST_STATUS"));
 mount(index, "a", 'class="btn small" id="start-open"');
@@ -376,6 +377,7 @@ async function main() {
     assert.equal(hash, "#settings/peers");
     assert.deepEqual(opened, ["add peer"], "step 1 clicks the allowlist's own Add peer");
 
+    S.state.trusted = [{ name: "carol", id: "c3" }];
     setLet("peerReviews", { ...reviews, peers: ["carol"] });
     S.renderPeerReviews();
     redraw();

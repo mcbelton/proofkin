@@ -1200,15 +1200,22 @@
             <div class="card-head"><h3 id="setting-pull-request-reviews-h">Pull request reviews</h3></div>
             <div class="setting-about"></div>
             <p class="small" id="peer-reviews-account" role="status">Loading…</p>
+            <p class="form-error" id="peer-reviews-load-error" role="alert"></p>
             <ul class="peer-reviews-list" id="peer-reviews-list" aria-label="Repositories this agent reviews"></ul>
             <form id="peer-reviews-form" novalidate>
-              <label class="field">
-                <span>Repository</span>
-                <input id="peer-reviews-repo" type="text" list="peer-reviews-folders" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-repo-hint">
-                <datalist id="peer-reviews-folders"></datalist>
-                <span class="muted small" id="peer-reviews-repo-hint">A shared folder linked to a GitHub repository, whose reviews can run its checks on the pull request's head; or owner/repo, to review only the diff.</span>
-              </label>
-              <fieldset class="field">
+              <fieldset class="field" id="peer-reviews-repo" tabindex="-1" aria-describedby="peer-reviews-repo-hint">
+                <legend>Repository</legend>
+                <span id="peer-reviews-editing" hidden></span>
+                <div id="peer-reviews-choices">
+                  <div id="peer-reviews-folders"></div>
+                  <label class="field">
+                    <span>Another repository (owner/repo), diff only</span>
+                    <input id="peer-reviews-other" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+                  </label>
+                </div>
+                <span class="muted small" id="peer-reviews-repo-hint">Choose one folder per repository. Reviews can run the folder's checks on the pull request's head. The same settings apply to every repository you choose.</span>
+              </fieldset>
+              <fieldset class="field" tabindex="-1">
                 <legend>Review for</legend>
                 <div id="peer-reviews-peers" class="peer-reviews-peers"></div>
                 <span class="muted small">The allowlisted peers that may ask this agent for reviews. Off for everyone else.</span>
@@ -1228,11 +1235,16 @@
                 <input id="peer-reviews-name" type="text" list="peer-reviews-names" autocomplete="off" spellcheck="false">
                 <datalist id="peer-reviews-names"></datalist>
               </label>
-              <label class="field" id="peer-reviews-model-field">
-                <span>Model</span>
-                <input id="peer-reviews-model" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-reviews-model-hint">
-                <span class="muted small" id="peer-reviews-model-hint">Empty: this agent's default model.</span>
-              </label>
+              <div id="peer-reviews-model-field">
+                <label class="field">
+                  <span>Model</span>
+                  <select id="peer-reviews-model"></select>
+                </label>
+                <label class="field" id="peer-reviews-model-name-field" hidden>
+                  <span>Model name</span>
+                  <input id="peer-reviews-model-name" type="text" class="mono" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off">
+                </label>
+              </div>
               <label class="field">
                 <span>Approve</span>
                 <select id="peer-reviews-approve" aria-describedby="peer-reviews-approve-hint peer-reviews-approve-forbidden">

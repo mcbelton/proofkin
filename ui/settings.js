@@ -421,6 +421,8 @@ function githubEventsValue(r) {
 /// `#settings` opens the first section; an unknown section opens the first one too. The
 /// stand-in's section takes the message it shows after it (#3801, standinFollow).
 function settingsRoute(hash) {
+  const peer = /^#?settings\/peers\/([a-z0-9]+)$/i.exec(hash ?? "");
+  if (peer) return { open: true, section: "peers", peer: peer[1] };
   const m = /^#?settings(?:\/([\w-]*)|\/(standin)\/message\/[^/]+)?$/.exec(hash ?? "");
   if (!m) return { open: false, section: null };
   const id = m[2] ?? m[1];
@@ -689,11 +691,15 @@ function settingsApply(hash, focus = true) {
   }
   const search = document.getElementById("settings-search");
   const modified = document.getElementById("settings-modified");
-  if (before.section !== route.section && search.value) search.value = "";
-  if (before.section !== route.section && modified?.checked) modified.checked = false;
+  if (before.section !== route.section || route.peer) {
+    search.value = "";
+    if (modified) modified.checked = false;
+  }
   settingsShow();
   settingsRefresh();
-  if (focus) document.getElementById(`settings-${route.section}-h`)?.focus();
+  const entry = route.peer && document.getElementById(`trust-peer-${route.peer}`);
+  if (entry) entry.focus();
+  else if (focus) document.getElementById(`settings-${route.section}-h`)?.focus();
   return route;
 }
 

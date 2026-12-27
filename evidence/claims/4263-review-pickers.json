@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-PICKERS-4263",
+      "area": "ui",
+      "claim": "Pull request reviews lists local models with the default first, keeps a saved model no longer offered and clears it when Default is chosen. Review for shows connected peers first, links peers away over seven days to their allowlist rows and keeps selections and focus through connection changes.",
+      "tests": [
+        "ui::pull_request_reviews_offer_local_models_and_keep_a_saved_model_no_longer_offered",
+        "ui::choosing_default_clears_the_saved_review_model_without_changing_other_peers",
+        "ui::review_for_groups_peers_by_connection_and_keeps_choices_and_focus_on_updates"
+      ]
+    }
+  ]
+}

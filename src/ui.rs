@@ -1717,6 +1717,7 @@ impl Shared {
                         .copied()
                         .unwrap_or_default(),
                     "connected": peers.iter().any(|p| p.id == t.id),
+                    "away_since_ms": self.agent.away_since(&t.id).map(|s| s.saturating_mul(1000)),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
                     // Where each of its grants comes from: its default for its kind of peer,

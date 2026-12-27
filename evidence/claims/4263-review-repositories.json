@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-REPOSITORIES-4263",
+      "area": "ui",
+      "claim": "The review form accepts linked folders by keyboard and a typed diff-only repository, requires a selection, saves shared settings once per repository, keeps existing offers separate for editing and retries only failed saves.",
+      "tests": [
+        "ui::review_repositories_support_keyboard_selection_and_save_once_per_repository",
+        "ui::partial_review_saves_report_each_outcome_and_retry_only_failed_repositories",
+        "ui::existing_reviews_can_only_be_edited_one_repository_at_a_time"
+      ]
+    }
+  ]
+}
