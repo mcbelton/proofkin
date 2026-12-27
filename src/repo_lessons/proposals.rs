@@ -199,12 +199,19 @@ pub struct OpenPull {
     /// approval names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// The commit whose merge its owner approved (#3995), as soon as they do, while the boss
+    /// knows its branch is still there: that merge needs no other approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
     /// Its repair assignment (#2816), if it has had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
     /// The boss found it needs a repair when it last looked (#2889): its checks failed or a
     /// review asks for changes, at the head GitHub checked. A round may run on it already.
     pub repair_needed: bool,
+    /// That repair waits for its owner to choose a worker for a round (#3995): none of their
+    /// own can run it, and another can once they confirm it. `waiting` names one.
+    pub waits_for_worker: bool,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -328,8 +335,11 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
+                approved: following.approved_head().map(str::to_owned),
                 repair: pull.repair.clone(),
                 repair_needed: following.needs_repair(),
+                // The setting may have changed since the boss last looked.
+                waits_for_worker: store.repairs.is_automatic() && following.waits_for_worker(),
             }
         }),
         lessons,
@@ -2422,6 +2432,61 @@ mod tests {
         assert_eq!(opened.len(), 2);
         let next = skill_at(&g, &opened[1].commit).await;
         assert!(next.contains(FIXTURES) && !next.contains("old.c"));
+    }
+
+    /// Issue #3995: an approved compaction the boss then leaves to its owner, at the same head,
+    /// doesn't say it is approved while it is left: when it needs changes, only until it is
+    /// ready again, and when the skill changed on its base.
+    #[tokio::test]
+    async fn an_approved_compaction_left_to_its_owner_at_the_same_head_shows_no_approval() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+        let now = 1_700_000_000;
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let model = Scripted::new(&[rewrite]);
+        after_run(Some(&model), &github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        let head = github.opened()[0].commit.clone();
+        let look = async |state: &'static str, at: u64| {
+            github.ready(31, state);
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+            listing(&g.profile, &g.repo).unwrap().pull_request.unwrap()
+        };
+        assert_eq!(look("ready", now + 1).await.asked.as_ref(), Some(&head));
+        merge::approve(&g.profile, &g.repo, &head, &owner(), "web UI").unwrap();
+        let mut frozen = g.profile.reload().unwrap();
+        frozen.config.plan_merge_freeze = Some(crate::plan::Pause {
+            by: "alice".into(),
+            at: 1,
+            from: None,
+        });
+        frozen.save().unwrap();
+        assert_eq!(look("ready", now + 2).await.approved.as_ref(), Some(&head));
+
+        let left = look("threads", now + 3).await;
+        assert_eq!(left.approved, None);
+        let why = left.waiting.unwrap();
+        assert!(
+            why.starts_with("Compaction: left to you: the compaction needs changes"),
+            "{why}"
+        );
+        assert_eq!(look("ready", now + 4).await.approved.as_ref(), Some(&head));
+
+        let skill = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+        let edited = skill.replacen("Use cents", "Always use cents", 1);
+        github.moved(&merge_skill(&g, edited.trim_end()).await);
+        let left = look("ready", now + 5).await;
+        assert_eq!(left.approved, None);
+        let why = left.waiting.unwrap();
+        assert!(
+            why.starts_with("Compaction: left to you: the development skill changed on the base"),
+            "{why}"
+        );
+        assert_eq!(github.branch(&github.opened()[0].branch), Some(head));
+        assert!(!github.calls().contains(&"merged #31".into()));
     }
 
     #[tokio::test]
