@@ -892,6 +892,14 @@ pub(super) fn follow_work(
             || t.run.as_deref().map_or(unknown, &resumes);
         (!coming).then_some(why)
     };
+    // As in ui/task-groups.js: a step waiting for the peer that holds its branch goes on by
+    // itself (#4013).
+    let peer_away = |t: &TaskView| {
+        t.status == "waiting"
+            && t.progress
+                .as_ref()
+                .is_some_and(|p| p.phase == Phase::PeerPaused && p.waiting != Some(Waiting::Holder))
+    };
     let Some((plan, step, task, pull, why)) = tasks
         .iter()
         .filter(|t| t.plan != Some(waiting_plan))
@@ -915,8 +923,10 @@ pub(super) fn follow_work(
                         None
                     } else if t.paused.plan.is_some() {
                         Some("The plan is paused")
+                    } else if t.paused.step.is_some() {
+                        Some("The step is paused")
                     } else {
-                        t.paused.step.as_ref().map(|_| "The step is paused")
+                        peer_away(t).then_some("The step is waiting for its peer")
                     }
                 })
             };

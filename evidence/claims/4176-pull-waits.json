@@ -3,7 +3,7 @@
     {
       "id": "PLAN-PULL-WAIT-4176",
       "area": "plans",
-      "claim": "Tasks links a pull request wait to the step following that pull request in the same repository, preferring the running resume to the failed attempt. It names the plan, step, automatic predecessor, peer and current status. The step and the original plan's continuation line show the pull request number during checks. A moving overlap stays in Waiting; a step needing a person, a failed step without a resume, an owner merge or a sign-off makes its waiting plan count once in Needs you. Both groups keep Not a real overlap and Start without waiting on that plan.",
+      "claim": "Tasks links a pull request wait to the step following that pull request in the same repository, preferring the running resume to the failed attempt. It names the plan, step, automatic predecessor, peer and current status. The step and the original plan's continuation line show the pull request number during checks. A moving overlap stays in Waiting; a step needing a person, a step waiting for a paused peer (not for the peer holding its branch to come back), a failed step without a resume, an owner merge or a sign-off makes its waiting plan count once in Needs you. Both groups keep Not a real overlap and Start without waiting on that plan.",
       "tests": [
         "lib::ui::live::an_overlap_wait_follows_the_automatic_resume_while_its_ship_step_runs_checks",
         "lib::ui::live::an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume",

@@ -1070,6 +1070,14 @@ mod tests {
         ship.paused.plan = Some(pause);
         check(&ship, Some("The plan is paused"));
         ship.paused.plan = None;
+        // A resumed step its paused peer didn't take, unlike one whose branch's peer is away.
+        ship.status = "waiting";
+        let mut p = Progress::new(Phase::PeerPaused, "waiting for w to resume");
+        ship.progress = Some(p.clone());
+        check(&ship, Some("The step is waiting for its peer"));
+        p.waiting = Some(Waiting::Holder);
+        ship.progress = Some(p);
+        check(&ship, None);
         ship.status = "failed";
         ship.progress = None;
         ship.run = Some("again".into());
