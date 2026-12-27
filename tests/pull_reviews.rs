@@ -9146,6 +9146,9 @@ fn a_moved_head_github_cannot_confirm_stops_the_round_and_is_named() {
 
 enum ContributorChange {
     Commit,
+    /// A commit on a clean merge of main, pushed once the round verified that merge and before
+    /// it starts again on it.
+    CommitAfterMerge,
     ManualResolution,
     KeepOurs,
 }
@@ -9157,7 +9160,10 @@ async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
     })
     .await;
     let dir = f.contributor();
-    if !matches!(change, ContributorChange::Commit) {
+    let after_merge = matches!(change, ContributorChange::CommitAfterMerge);
+    let commit = after_merge || matches!(change, ContributorChange::Commit);
+    let merged = after_merge.then(|| f.merge_main_file(&dir, "from-main.txt"));
+    if !commit {
         fs::write(dir.join("README.md"), "valid change on main\n").unwrap();
         git(&dir, &["commit", "-qam", "Change the same line on main"]);
         git(&dir, &["push", "-q", "origin", "main"]);
@@ -9166,7 +9172,7 @@ async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
         &dir,
         &["switch", "-q", "--detach", &format!("origin/{BRANCH}")],
     );
-    if !matches!(change, ContributorChange::Commit) {
+    if !commit {
         git(&dir, &["merge", "--no-commit", "-X", "ours", "main"]);
         if matches!(change, ContributorChange::ManualResolution) {
             fs::write(dir.join("README.md"), "valid manual resolution\n").unwrap();
@@ -9182,11 +9188,15 @@ async fn review_stopped_by_contributor(gh: &Path, change: ContributorChange) {
             git(&dir, &["rev-parse", "HEAD^1:README.md"])
         );
     }
+    let target = if after_merge { "later" } else { BRANCH };
     git(
         &dir,
-        &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{target}")],
     );
-    let moved = f.head();
+    let moved = git(&dir, &["rev-parse", "HEAD"]);
+    if let Some(merged) = merged {
+        f.state["headMovesBeforeReread"] = json!({ "from": merged, "to": moved });
+    }
     f.state["headAuthor"] = json!("another-login");
     f.save();
     f.reviewer.release_run.notify_one();
@@ -9218,6 +9228,243 @@ fn an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login() {
     with_fake_gh(
         "an_unrelated_commit_stops_the_review_and_names_its_head_and_author_login",
         async |gh| review_stopped_by_contributor(gh, ContributorChange::Commit).await,
+    );
+}
+
+/// The round verified a clean merge of main, and a contributor pushes a commit on it before the
+/// step looks again: the round stops and names that commit, rather than starting again on it.
+#[test]
+fn a_commit_pushed_before_the_review_restarts_on_a_merge_of_main_stops_it() {
+    with_fake_gh(
+        "a_commit_pushed_before_the_review_restarts_on_a_merge_of_main_stops_it",
+        async |gh| review_stopped_by_contributor(gh, ContributorChange::CommitAfterMerge).await,
+    );
+}
+
+/// Main is merged in once more before the step looks again: the round starts on that merge, with
+/// its files in the worktree.
+#[test]
+fn main_merged_in_again_before_the_review_restarts_goes_into_that_restart() {
+    with_fake_gh(
+        "main_merged_in_again_before_the_review_restarts_goes_into_that_restart",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let dir = f.contributor();
+            let first = f.merge_main_file(&dir, "first.txt");
+            let second = f.merge_main_file(&dir, "second.txt");
+            let branch = format!("refs/heads/{BRANCH}");
+            bare_git(&f.reviewer.origin, &["update-ref", &branch, &first]);
+            f.state["headMovesBeforeReread"] = json!({ "from": first, "to": second });
+            f.save();
+            f.reviewer.release_run.notify_one();
+            wait_for("the review model on the latest head", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 2 || !f.summaries().is_empty()
+            })
+            .await;
+            assert!(f.summaries().is_empty(), "{:?}", f.summaries());
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().all(|p| p.waiting != Some(Waiting::Person)));
+            let restarts = "head moved (main merged in): addressing the comments again on";
+            let notes = progress.iter().filter(|p| p.text.contains(restarts));
+            assert_eq!(notes.count(), 1, "the second merge cost no try");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                f.parent_and_readme(&f.head()),
+                (second.clone(), "valid reviewed work".into())
+            );
+            let changed = ["diff", "--name-only", second.as_str(), &f.head()];
+            assert_eq!(bare_git(&f.reviewer.origin, &changed), "README.md");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The merge of main the round starts again on conflicts with main's next commit, and the step
+/// pushes the resolution first: that push is its own, so the round goes on from it.
+#[test]
+fn the_steps_own_conflict_update_before_a_review_restarts_doesnt_stop_it() {
+    with_fake_gh(
+        "the_steps_own_conflict_update_before_a_review_restarts_doesnt_stop_it",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let held = f.hold_slots().await;
+            f.state["threads"] = json!([thread("fix", "writer", "User")]);
+            f.save();
+            wait_for("the round to wait for a slot", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.phase == Phase::Queued && p.text.contains("review"))
+            })
+            .await;
+            let dir = f.contributor();
+            let merged = f.merge_main_file(&dir, "from-main.txt");
+            git(&dir, &["switch", "-q", "main"]);
+            fs::write(dir.join("README.md"), "valid change on main\n").unwrap();
+            git(&dir, &["commit", "-qam", "Change the same line on main"]);
+            git(&dir, &["push", "-q", "origin", "main"]);
+            f.state["conflict"] =
+                json!({ "head": merged, "base": git(&dir, &["rev-parse", "HEAD"]) });
+            f.save();
+            drop(held);
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().all(|p| !says_needs_person(&p.text)),
+                "{:?}",
+                f.summaries()
+            );
+            let (resolved, readme) = f.parent_and_readme(&f.head());
+            assert_eq!(readme, "valid reviewed work");
+            assert_eq!(
+                f.parent_and_readme(&resolved),
+                (merged, "valid merged".into())
+            );
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A contributor's push makes GitHub refuse the round's, and GitHub doesn't answer when the round
+/// then looks at the pull request: it needs a person, rather than running on that head later.
+#[test]
+fn a_refused_review_push_github_cannot_explain_stops_the_round() {
+    with_fake_github(
+        "a_refused_review_push_github_cannot_explain_stops_the_round",
+        true,
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let dir = f.contributor();
+            git(
+                &dir,
+                &["switch", "-q", "--detach", &format!("origin/{BRANCH}")],
+            );
+            fs::write(dir.join("other.txt"), "unrelated work\n").unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", "Contributor update"]);
+            git(&dir, &["push", "-q", "origin", "HEAD:refs/heads/later"]);
+            let moved = git(&dir, &["rev-parse", "HEAD"]);
+            f.state["pushRefusal"] = json!("stale info");
+            f.state["moveHeadOnRefusal"] = json!(moved);
+            f.state["failsAfterRefusal"] = json!({ "PullRequestState": TLS_HANDSHAKE_TIMEOUT });
+            f.save();
+            f.reviewer.release_run.notify_one();
+            wait_for("the stopped round's summary", || !f.summaries().is_empty()).await;
+            f.state["failsAfterRefusal"] = Value::Null;
+            f.save();
+            f.wait_polls(3).await;
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1);
+            let body = summaries[0]["body"].as_str().unwrap();
+            let said = "review comments need a person: head moved while addressing comments: \
+                        GitHub refused the round's push; couldn't read the pull request";
+            assert!(body.starts_with(said), "{body}");
+            assert_eq!(tried_in(body), ["fix-initial"]);
+            assert_eq!(push_attempts(gh).len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            assert_eq!(f.head(), moved);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A round its owner asked for replied to one thread before GitHub failed, and main is merged in
+/// before its next try: what goes on is that round, not a request another peer could start anew.
+#[test]
+fn an_asked_for_round_that_already_replied_isnt_offered_as_a_new_request() {
+    with_fake_gh(
+        "an_asked_for_round_that_already_replied_isnt_offered_as_a_new_request",
+        async |gh| {
+            let threads = vec![
+                thread("human", "writer", "User"),
+                thread("uphold", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["conversation"] = json!([
+                recorded_review_round("human-initial"),
+                recorded_round("0b5c1d2e3f4a45968778695a4b3c2d1e", "uphold-initial"),
+            ]);
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let api = UiApi::start(&mut f, &profile).await;
+            wait_for("the offer to address the comments", || {
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.address_reviews)
+            })
+            .await;
+            let (status, body) = api
+                .post("/api/pr/address-reviews", json!({"pr": "7"}))
+                .await;
+            assert_eq!(status, 200, "{body}");
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let held = f.hold_slots().await;
+            let asked_for = "review round asked for: waiting for a slot on worker";
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains(asked_for))
+            );
+            let before = run.updates.lock().unwrap().len();
+            f.github_fails("ReplyToReviewThread:uphold", Some(TLS_HANDSHAKE_TIMEOUT));
+            f.reviewer.release_run.notify_one();
+            wait_for("the next try to wait for a slot", || {
+                run.updates.lock().unwrap()[before..]
+                    .iter()
+                    .any(|p| p.phase == Phase::Queued)
+            })
+            .await;
+            let merged = f.merge_main_as_contributor();
+            f.github_fails("ReplyToReviewThread:uphold", None);
+            drop(held);
+            let restarted = format!(
+                "head moved (main merged in): addressing the comments again on `{}`",
+                &merged[..7]
+            );
+            run.says(&restarted).await;
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            for card in &run.updates.lock().unwrap()[before..] {
+                assert!(
+                    card.asked_round.is_none() && !card.text.contains(asked_for),
+                    "{card:?}"
+                );
+            }
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            let replies = f.calls("ReplyToReviewThread");
+            let replied: Vec<_> = replies.iter().map(|reply| &reply["id"]).collect();
+            assert_eq!(replied, ["human", "uphold"]);
+            f.state["state"] = json!("MERGED");
+            f.save();
+            run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
     );
 }
 
@@ -21700,10 +21947,20 @@ fn an_owners_move_off_a_dropped_worker_names_the_request_it_could_not_confirm() 
     );
 }
 
+#[test]
+fn an_asked_for_review_paused_while_queued_still_moves_off_a_full_machine_once_resumed() {
+    with_fake_gh(
+        "an_asked_for_review_paused_while_queued_still_moves_off_a_full_machine_once_resumed",
+        async |gh| queued_review_move(gh, ReviewMove::Paused).await,
+    );
+}
+
 enum ReviewMove {
     Address,
     Retry,
     Older,
+    /// The owner pauses the step while its round waits, then resumes it.
+    Paused,
     /// The owner moves the pinned step once its worker dropped.
     Dropped,
 }
@@ -21772,9 +22029,11 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
     squads
         .set("devboxes", vec!["worker".into(), "member".into()])
         .unwrap();
+    let pauses = RunPauses::default();
     let mut ctx = RunContext {
         owner_profile: Some(owner.clone()),
         run_id: Some("move-asked-review".into()),
+        pauses: pauses.clone(),
         ..RunContext::default()
     };
     ctx.resume.finished.insert("impl".into(), f.signed_impl());
@@ -21853,6 +22112,21 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
             .any(|(on, p)| on == "worker" && p.asked_round == Some(asked)),
         "the worker says which asked-for round waits"
     );
+    if matches!(case, ReviewMove::Paused) {
+        assert!(pauses.pause_step("ship", "boss"));
+        wait_for("the queued round to pause", || {
+            said("worker", "paused by the plan's owner")
+        })
+        .await;
+        let paused = cards.lock().unwrap().len();
+        assert!(pauses.resume_step("ship"));
+        wait_for("the resumed step to queue the same request", || {
+            cards.lock().unwrap()[paused..]
+                .iter()
+                .any(|(_, p)| p.phase == Phase::Queued && p.asked_round == Some(asked))
+        })
+        .await;
+    }
     let version = if older { "0.56.40" } else { "0.56.41" };
     let (member, model) = review_member(&f, member_key, version).await;
     if dropped {

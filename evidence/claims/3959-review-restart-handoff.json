@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-RESTART-HEAD-CHECKED-3959",
+      "area": "pull-requests",
+      "claim": "A review round that restarts on a clean merge of the base first checks what moved the head since: a contributor's commit stops it and is named, while another clean merge or the step's own conflict update doesn't (#3959).",
+      "tests": [
+        "pull_reviews::a_commit_pushed_before_the_review_restarts_on_a_merge_of_main_stops_it",
+        "pull_reviews::main_merged_in_again_before_the_review_restarts_goes_into_that_restart",
+        "pull_reviews::the_steps_own_conflict_update_before_a_review_restarts_doesnt_stop_it"
+      ]
+    },
+    {
+      "id": "REVIEW-REFUSED-PUSH-UNREAD-3959",
+      "area": "pull-requests",
+      "claim": "When GitHub refuses a review round's push because the head moved and the pull request can't then be read, the round needs a person instead of running on the new head later (#3959).",
+      "tests": [
+        "pull_reviews::a_refused_review_push_github_cannot_explain_stops_the_round"
+      ]
+    },
+    {
+      "id": "REVIEW-REQUEST-STATE-HANDOFF-3962",
+      "area": "pull-requests",
+      "claim": "A requested review paused before its first slot still waits as the owner's request once resumed, and moves with the step. One that already replied to a thread goes on without being offered to another peer as a new request (#3962).",
+      "tests": [
+        "pull_reviews::an_asked_for_review_paused_while_queued_still_moves_off_a_full_machine_once_resumed",
+        "pull_reviews::an_asked_for_round_that_already_replied_isnt_offered_as_a_new_request"
+      ]
+    }
+  ]
+}

@@ -2089,6 +2089,23 @@ impl MaintenanceRounds {
         self.review_retries.entry(review_key(threads)).or_default()
     }
 
+    /// This step pushed `to` on `from`: a review round about to start again on `from` starts on
+    /// `to` instead, as its own push isn't someone else's move (#3959).
+    pub(crate) fn pushed_before_restart(&mut self, from: &str, to: &str) {
+        for retry in self.review_retries.values_mut() {
+            if retry.restarts_on.as_deref() == Some(from) {
+                retry.restarts_on = Some(to.to_owned());
+            }
+        }
+    }
+
+    /// A review round was paused: once resumed, it is a new round on the head it then finds.
+    pub(crate) fn forget_restarts(&mut self) {
+        for retry in self.review_retries.values_mut() {
+            retry.restarts_on = None;
+        }
+    }
+
     /// The threads of a review round that replied to some of them before its try stopped
     /// (#1588), as it read them when it began: its next try goes on with them before any other
     /// round, though its replies took them out of the threads that wait for one.

@@ -640,10 +640,12 @@ ship after ok pr @alice:shop
     that already pushed or replied goes on with that work instead of running its model again.
     A round whose model or checks failed looks for such a merge too, before it asks a person.
     If the branch moves again while the step looks at it, the step reads the head again, up
-    to three times in all.
+    to three times in all. A push between that look and the restart is checked the same way.
   - **Any other change stops the round.** That includes a separate commit or a conflict
     resolved by keeping one parent's file. The card and pull request comment name the new
-    commit and its author (the GitHub login when available). For threads still open, the card
+    commit and its author (the GitHub login when available). If GitHub refuses the round's push
+    because the head moved and then can't be read, the round stops too, without naming the
+    commit. For threads still open, the card
     offers **Address review comments**. If the pull request closed or merged, the step says
     that instead.
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
@@ -768,7 +770,9 @@ ship after ok pr @alice:shop
     the boss move a step waiting for a slot for **Address review comments** or **Try another
     round**, the first worker confirms the request is still queued and stops it. The new peer
     starts the round once it has a slot, without a second request. For a review the card says
-    "review round asked for: waiting for a slot on `<peer>`". Reconnecting to the first worker
+    "review round asked for: waiting for a slot on `<peer>`". Pausing the step while the
+    request waits, then resuming it, keeps the request. A round that already pushed or replied
+    isn't sent as a new request. Reconnecting to the first worker
     doesn't start the round there again. If the first worker can't confirm, the boss has no
     record of the request (such as after it restarted), the new peer predates v0.56.41 or
     serves no model, or the request included file permissions that can't move, the card names

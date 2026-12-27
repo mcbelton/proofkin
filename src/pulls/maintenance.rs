@@ -158,6 +158,9 @@ pub(crate) struct RetryRound {
     /// The heads that clean merges of the base moved the pull request to during a review
     /// round's tries (#3959), each of which cost it that try.
     base_merges: Vec<String>,
+    /// The clean merge of the base a review round starts again on: until its next try checked
+    /// what moved the head since, no other push is taken over (#3959).
+    pub(crate) restarts_on: Option<String>,
 }
 
 /// How many times a review round starts again for free because its base was merged in while it
@@ -429,8 +432,10 @@ impl RetryRound {
     /// merges of its base still count ([`BASE_RESTARTS`]).
     pub(crate) fn follow_head(&mut self) {
         let base_merges = std::mem::take(&mut self.base_merges);
+        let restarts_on = self.restarts_on.take();
         self.restart();
         self.base_merges = base_merges;
+        self.restarts_on = restarts_on;
     }
 
     /// Starts a review round's tries over on `head`, a clean merge of `base` made during its
@@ -454,6 +459,7 @@ impl RetryRound {
             self.kept = None;
         }
         self.follow_head();
+        self.restarts_on = Some(head.to_owned());
         Ok(())
     }
 

@@ -1029,7 +1029,9 @@ if (!boss && timedOut < (state.tlsTimeouts?.[op] ?? 0)) {
 // "ReplyToReviewThread:<thread id>", each of the worker's calls of it fails, the GitHub CLI saying
 // what it gives: GitHub's connection that keeps failing, or a refused sign-in (#1588).
 const fails = boss ? undefined
-  : state.githubFails?.[op] ?? state.githubFails?.[`${op}:${variables.id}`];
+  : state.githubFails?.[op] ?? state.githubFails?.[`${op}:${variables.id}`]
+    // `state.failsAfterRefusal` does so only once the fake git refused a push (#3959).
+    ?? (fs.existsSync(path.join(__dirname, "pushes")) ? state.failsAfterRefusal?.[op] : undefined);
 if (fails) {
   record({ op: "GithubFailed", variables: { op, said: fails } });
   fs.writeSync(2, fails + String.fromCharCode(10));
@@ -1079,6 +1081,17 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
+    // With `state.headMovesBeforeReread`, someone pushes `to` once the worker read the head
+    // `from` and acted on it, right before it reads the pull request again (#3959).
+    const moves = state.headMovesBeforeReread;
+    if (!boss && moves && head() === moves.from) {
+      if (prior.some((c) => c.op === "MovingHeadRead")) {
+        execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+          moves.to, moves.from]);
+      } else {
+        record({ op: "MovingHeadRead", variables: moves });
+      }
+    }
     const current = visibleHead();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");

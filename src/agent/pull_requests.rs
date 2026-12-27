@@ -2076,9 +2076,16 @@ impl Inner {
                     Err(began) => {
                         if began {
                             // Resumed, it addresses the comments in a new round, which says so.
-                            asks.pending_round.lock().unwrap().take();
+                            rounds.forget_restarts();
+                            let waited = asks.pending_round.lock().unwrap().take().is_some();
                             if let Some(request) = &mut retrying_reviews {
-                                request.allow.clear();
+                                if waited {
+                                    // Its round never got a slot: the request still stands, and
+                                    // goes with the step if it moves (#3962).
+                                    request.started = false;
+                                } else {
+                                    request.allow.clear();
+                                }
                             }
                             review_note.clear();
                             let stopped = "review round".to_owned();
@@ -2590,6 +2597,7 @@ impl Inner {
                 if std::mem::take(&mut run_ci_requested) {
                     notice("Run CI again didn't run: the step pushed a new head");
                 }
+                rounds.pushed_before_restart(&tip.commit, &commit);
                 head = commit;
                 approvals_watch.pushed(&head);
                 if rounds.loaded {
@@ -2648,6 +2656,7 @@ impl Inner {
                                 pushed_round =
                                     Some((commit.clone(), CI_RESTART_SUBJECT.to_owned()));
                                 approvals_watch.pushed(&commit);
+                                rounds.pushed_before_restart(&tip.commit, &commit);
                                 head = commit;
                                 last_wait.clear();
                                 continue;
@@ -4055,15 +4064,21 @@ impl Inner {
                 return Ok(ReviewPoll::RefreshHead);
             }
         };
-        let request = retrying.as_ref().filter(|r| !r.started).map(|r| {
-            if !r.allow.is_empty() {
-                RoundRequest::GrantedReviews
-            } else if r.asked {
-                RoundRequest::RetryReviews
-            } else {
-                RoundRequest::AddressReviews
-            }
-        });
+        // Work a try already posted goes on, so its wait for a slot isn't an unstarted request:
+        // another peer would take that as a new round and reply again to the threads it answered.
+        let posted = retry.kept.as_ref().is_some_and(KeptRound::posted);
+        let request = retrying
+            .as_ref()
+            .filter(|r| !r.started && !posted)
+            .map(|r| {
+                if !r.allow.is_empty() {
+                    RoundRequest::GrantedReviews
+                } else if r.asked {
+                    RoundRequest::RetryReviews
+                } else {
+                    RoundRequest::AddressReviews
+                }
+            });
         if retrying.as_ref().is_some_and(RequestedReview::unanswered)
             && let Some(asks) = self.pull_asks(id, task_id)
         {
@@ -4244,6 +4259,12 @@ impl Inner {
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Result<ReviewEnd> {
+        // From here a pause or a move finds the request still waiting, not a round that began.
+        if request.is_some()
+            && let Some(asks) = self.pull_asks(id, task_id)
+        {
+            *asks.pending_round.lock().unwrap() = request;
+        }
         let plural = if threads.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -4283,7 +4304,17 @@ impl Inner {
             .await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
         let read = || retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number));
-        if remote != tip.commit {
+        // A round that starts again on a clean merge of the base takes over only that head: a
+        // push since then is checked against it, though the step already follows the new one.
+        let verified = PullHead {
+            id: tip.id.clone(),
+            branch: tip.branch.clone(),
+            commit: retry
+                .restarts_on
+                .clone()
+                .unwrap_or_else(|| tip.commit.clone()),
+        };
+        if remote != tip.commit || verified.commit != tip.commit {
             // The head moved: a deferred try could start on one we couldn't verify.
             let short: String = remote.chars().take(7).collect();
             let current = read()
@@ -4295,14 +4326,17 @@ impl Inner {
                     )
                 })
                 .map_err(WorkFailed::hold)?;
-            if let Some(head) = review_head(&mut wt, &repo, &creds, tip, base, current, read)
+            match review_head(&mut wt, &repo, &creds, &verified, base, current, read)
                 .await
                 .map_err(WorkFailed::hold)?
             {
-                return Ok(ReviewEnd::BaseMerged(head));
+                // Only clean merges of the base since: the try starts on the head it follows.
+                Some(head) if head == tip.commit => wt.reset_to(&head).await?,
+                Some(head) => return Ok(ReviewEnd::BaseMerged(head)),
+                None => bail!("the fetched branch is not at GitHub's reported review head"),
             }
-            bail!("the fetched branch is not at GitHub's reported review head");
         }
+        retry.restarts_on = None;
         // A try that a failure stopped after the model's checked work goes on with that work,
         // without running the model again (#1588).
         match retry.kept.as_mut().map(|kept| kept.on_head(&tip.commit)) {
@@ -4495,7 +4529,17 @@ impl Inner {
                     // The lease can catch a push after the last read of the head.
                     let why = error.to_string();
                     if (why.contains("stale info") || why.contains("non-fast-forward"))
-                        && let Some(head) = base_merged(&mut wt).await?
+                        && let Some(head) = base_merged(&mut wt).await.map_err(|error| {
+                            if error.is::<WorkFailed>() {
+                                return error;
+                            }
+                            // The head moved, though GitHub doesn't say what moved it: a later
+                            // try would take it over unseen.
+                            WorkFailed::hold(error.context(
+                                "head moved while addressing comments: GitHub refused the \
+                                 round's push; couldn't read the pull request",
+                            ))
+                        })?
                     {
                         return Ok(ReviewEnd::BaseMerged(head));
                     }
