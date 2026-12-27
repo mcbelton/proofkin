@@ -1490,9 +1490,12 @@ impl Inner {
     /// Reports progress to the requester and keeps the last live update for a reconnect. A
     /// pull request step's progress names its pull request and how CI stands on its head.
     pub(super) fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
+        // A progress sent again says what waited when it was made.
+        progress.asked_round = None;
         {
             let served = self.served.lock().unwrap();
             if let Some((pull, _, asks)) = served.pulls.get(&(*peer, task_id)) {
+                progress.asked_round = *asks.pending_round.lock().unwrap();
                 if progress.pull.is_none() {
                     progress.pull = Some(pull.clone());
                 }

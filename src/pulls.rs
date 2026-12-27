@@ -488,6 +488,10 @@ pub struct MovedRound {
     /// No worktree yet: the stopped peer returns the request instead of a patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<RoundRequest>,
+    /// The boss has no record of asking the stopped peer for `pending`, such as after it
+    /// restarted: the next peer doesn't run it, and its card says so. Set by the boss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmatched: bool,
     /// The pull request's head the round worked on.
     pub head: String,
     /// The failed check a CI fix fixed; none for a review round.
@@ -562,6 +566,38 @@ pub(crate) fn without_takeover(note: &str) -> Option<String> {
 }
 
 impl PullTakeover {
+    /// Drops a request `to` can't take over, and says why. `queued` is the one its first peer
+    /// last said waited for a slot, which that peer may not have returned.
+    pub(crate) fn lost_request(
+        &mut self,
+        to: &crate::agent::PeerInfo,
+        queued: Option<RoundRequest>,
+    ) -> Option<String> {
+        let returned = self
+            .round
+            .as_ref()
+            .and_then(|round| Some((round.pending?, round.unmatched)));
+        let Some((request, unmatched)) = returned else {
+            let name = queued?.name();
+            return Some(format!(
+                "{name} couldn't be carried over: {} didn't confirm it was still waiting for a \
+                 slot",
+                self.from
+            ));
+        };
+        let why = if unmatched {
+            format!(
+                "{} couldn't be carried over: this agent has no record of asking {} for it",
+                request.name(),
+                self.from
+            )
+        } else {
+            request.refusal(to)?
+        };
+        self.round = None;
+        Some(why)
+    }
+
     pub(crate) fn note(&self, peer: &str) -> String {
         if peer == self.from {
             // The assignment and activity log keep the earlier try's failure.

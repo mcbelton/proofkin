@@ -34,8 +34,8 @@ use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
     LESSONS_BLOCKED, LESSONS_NOTHING, LessonsRepair, MergedPullRequest, Opened, ProfilePulls,
-    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_ready_idle,
-    lessons_waited,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, RoundRequest, Status, lessons_idle,
+    lessons_ready_idle, lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
@@ -8806,6 +8806,73 @@ fn a_clean_merge_of_main_restarts_the_review_on_the_new_head_without_spending_a_
             assert_eq!(f.summaries().len(), 1);
             assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
             assert_eq!(f.calls("ResolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3959: main is merged in during each try of a review round, so none can publish. After
+/// three model runs the round counts and leaves its comments to a person, naming the merges; so
+/// does the round its owner then asks for.
+#[test]
+fn main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges() {
+    with_fake_gh(
+        "main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let api = UiApi::start(&mut f, &profile).await;
+            let dir = f.contributor();
+            for round in 1..=2 {
+                let mut merges = Vec::new();
+                for n in 1..=3 {
+                    let runs = (round - 1) * 3 + n;
+                    wait_for("the review model", || {
+                        f.reviewer.calls.load(Ordering::SeqCst) == runs
+                    })
+                    .await;
+                    assert_eq!(f.summaries().len(), round - 1, "{:?}", f.summaries());
+                    merges.push(f.merge_main_file(&dir, &format!("main-{runs}.txt")));
+                    f.reviewer.release_run.notify_one();
+                }
+                wait_for("the round left to a person", || {
+                    f.summaries().len() == round
+                })
+                .await;
+                let shorts: Vec<_> = merges.iter().map(|m| format!("`{}`", &m[..7])).collect();
+                let why = format!(
+                    "need a person: main was merged into the branch during each of the round's 3 \
+                     tries ({})",
+                    shorts.join(", ")
+                );
+                let summary = f.summaries()[round - 1]["body"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(summary.contains(&why), "{why}: {summary}");
+                run.says(&why).await;
+                f.wait_polls(2).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), round * 3);
+                assert_eq!(f.head(), merges[2], "nothing was pushed");
+                let card = run.updates.lock().unwrap().last().unwrap().clone();
+                assert!(card.address_reviews, "{card:?}");
+                if round == 1 {
+                    let (status, body) = api
+                        .post("/api/pr/address-reviews", json!({"pr": "7"}))
+                        .await;
+                    assert_eq!(status, 200, "{body}");
+                }
+            }
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            f.state["state"] = json!("MERGED");
+            f.save();
+            run.finish().await;
+            drop(api);
             f.shutdown().await;
         },
     );
@@ -21725,6 +21792,19 @@ async fn queued_review_move(gh: &Path, case: ReviewMove) {
         )
     })
     .await;
+    let asked = if retry {
+        RoundRequest::RetryReviews
+    } else {
+        RoundRequest::AddressReviews
+    };
+    assert!(
+        cards
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(on, p)| on == "worker" && p.asked_round == Some(asked)),
+        "the worker says which asked-for round waits"
+    );
     let version = if older { "0.56.40" } else { "0.56.41" };
     let (member, model) = review_member(&f, member_key, version).await;
     if dropped {

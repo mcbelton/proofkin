@@ -630,11 +630,13 @@ ship after ok pr @alice:shop
 - **The head moves during a round** (#3959). If the pull request's head moves while a round
   addresses comments, the step looks at what moved it:
   - **A clean merge of the base into the branch** (for example `gh pr update-branch`)
-    restarts the round on the new head without spending another round. This also works for
-    successive merges. The step checks up to 20 merges between reads. Each must have the
-    previous head as its first parent and a commit from the base as its second. Git must
-    merge them without conflicts and reproduce the whole tree exactly. The card says why:
-    ``head moved (main merged in): addressing the comments again on `1e4b681` ``. A round
+    restarts the round on the new head without spending another round, up to twice. If the
+    base is merged in during the third try too, the round counts and its comments wait for a
+    person; the card and the pull request comment name the merges. **Address review
+    comments** starts the count again. The step checks up to 20 merges between reads. Each
+    must have the previous head as its first parent and a commit from the base as its second.
+    Git must merge them without conflicts and reproduce the whole tree exactly. The card says
+    why: ``head moved (main merged in): addressing the comments again on `1e4b681` ``. A round
     that already pushed or replied goes on with that work instead of running its model again.
     A round whose model or checks failed looks for such a merge too, before it asks a person.
   - **Any other change stops the round.** That includes a separate commit or a conflict
@@ -765,9 +767,10 @@ ship after ok pr @alice:shop
     round**, the first worker confirms the request is still queued and stops it. The new peer
     starts the round once it has a slot, without a second request. For a review the card says
     "review round asked for: waiting for a slot on `<peer>`". Reconnecting to the first worker
-    doesn't start the round there again. If the first worker can't confirm, the new peer
-    predates v0.56.41 or serves no model, or the request included file permissions that can't
-    move, the card names the request that couldn't be carried over and says why.
+    doesn't start the round there again. If the first worker can't confirm, the boss has no
+    record of the request (such as after it restarted), the new peer predates v0.56.41 or
+    serves no model, or the request included file permissions that can't move, the card names
+    the request that couldn't be carried over and says why.
 - <a id="rounds-and-proofkin-files"></a>**What a round may change in `.proofkin/`** (#3975,
   #2300). A review round or CI fix may change the `.proofkin/` files its pull request already
   changes against its base when the round starts. Changes only on the base, uncommitted

@@ -2056,6 +2056,7 @@ mod tests {
     async fn a_moved_pull_request_step_waits_for_its_peer_to_hand_on_its_round() {
         let round = crate::pulls::MovedRound {
             pending: None,
+            unmatched: false,
             head: "abc1234".into(),
             check: Some("CI / build".into()),
             threads: Vec::new(),

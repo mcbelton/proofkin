@@ -25,6 +25,74 @@ fn step_on_peer(origin: Option<&Origin>) -> Option<peer_upgrade::WorkKind> {
     (is_plan_step(origin) || origin.is_some_and(|origin| origin.repair.is_some()))
         .then_some(peer_upgrade::WorkKind::StepOnPeer)
 }
+
+/// The round a pull request step's owner asked its peer for, which goes along if the step
+/// moves before the round starts (#3962).
+struct Asked {
+    /// A worker can return an unstarted request, not invent one for another peer.
+    request: Option<RoundRequest>,
+    /// The worker says `request` waits for a slot.
+    waiting: bool,
+    /// It waited, and no longer does: its round's report ends it. A pause can also stop the
+    /// round before it starts, and then the request waits again.
+    started: bool,
+    /// What an older worker, which doesn't say what waits, may not have started.
+    unsaid: Option<RoundRequest>,
+    /// The request the last progress named, also while the worker is away.
+    queued: Option<RoundRequest>,
+}
+
+impl Asked {
+    fn new(request: Option<RoundRequest>) -> Self {
+        Self {
+            request,
+            waiting: false,
+            started: false,
+            unsaid: request,
+            queued: None,
+        }
+    }
+
+    fn ask(&mut self, request: RoundRequest) {
+        *self = Self {
+            queued: self.queued,
+            ..Self::new(Some(request))
+        };
+    }
+
+    fn allows(&self, returned: RoundRequest) -> bool {
+        self.request.is_some_and(|asked| asked.allows(returned))
+    }
+
+    /// Follows what `progress` says of the request, and names in it the one that waits.
+    fn saw(&mut self, progress: &mut Progress) {
+        if progress.phase == Phase::Reconnecting {
+            progress.queued_request = self.queued;
+            return;
+        }
+        if let Some(waits) = progress.asked_round {
+            self.waiting = self.allows(waits);
+            self.started = false;
+            progress.queued_request = Some(waits);
+        } else if progress.pull.is_some() {
+            // This boss's own notes on the task don't name its pull request.
+            self.started |= std::mem::take(&mut self.waiting);
+            if self.started && progress.last_round.is_some() {
+                self.started = false;
+                self.request = None;
+            }
+            if progress.last_round.is_some() || progress.notice.is_some() {
+                self.unsaid = None;
+            } else if progress.phase == Phase::Queued {
+                // Older workers don't return a request on cancellation. Still tell the owner
+                // which request we couldn't confirm.
+                progress.queued_request = self.unsaid;
+            }
+        }
+        self.queued = progress.queued_request;
+    }
+}
+
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
 /// the result arrives (and withdraws a local approval request).
 pub(super) struct CancelOnDrop {
@@ -438,11 +506,11 @@ impl Delegation {
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
         let mut run = self.guard.pull_run();
-        // A worker can return an unstarted request, not invent one for another peer.
-        let mut sent = self
-            .hand_over
-            .as_ref()
-            .and_then(|_| self.guard.carried_request());
+        let mut request = Asked::new(
+            self.hand_over
+                .as_ref()
+                .and_then(|_| self.guard.carried_request()),
+        );
         let task = self.guard.task_id;
         let mut repo = run.as_ref().and_then(|(_, _, _, work)| work.repo.clone());
         let mut last_rustc = None;
@@ -514,7 +582,6 @@ impl Delegation {
         let mut relay: Option<EventRelay> = None;
         let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
         let mut received = false;
-        let mut queued = None;
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => {
@@ -522,16 +589,7 @@ impl Delegation {
                     break result;
                 }
                 Some(mut progress) = self.progress.recv() => {
-                    if progress.last_round.is_some() || progress.notice.is_some() {
-                        sent = None;
-                    } else if progress.phase == Phase::Queued && progress.pull.is_some() {
-                        // Older workers don't return a request on cancellation. Still tell
-                        // the owner which request we couldn't confirm.
-                        progress.queued_request = sent;
-                    } else if progress.phase == Phase::Reconnecting {
-                        progress.queued_request = queued;
-                    }
-                    queued = progress.queued_request;
+                    request.saw(&mut progress);
                     observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
                     if let Some(watch) = &mut watch
@@ -560,7 +618,7 @@ impl Delegation {
                             Ask::Retry => {
                                 let sent_retry = self.guard.send_pull_retry(offer);
                                 if sent_retry {
-                                    sent = Some(RoundRequest::RetryReviews);
+                                    request.ask(RoundRequest::RetryReviews);
                                 }
                                 sent_retry
                             }
@@ -571,14 +629,14 @@ impl Delegation {
                     }
                     if let Some(watch) = &watch
                         && let Err(error) = watch.send_reviews(|grant| {
-                            let request = if grant.is_some() {
+                            let asked = if grant.is_some() {
                                 RoundRequest::GrantedReviews
                             } else {
                                 RoundRequest::AddressReviews
                             };
                             let sent_reviews = self.guard.send_pull_address_reviews(grant);
                             if sent_reviews {
-                                sent = Some(request);
+                                request.ask(asked);
                             }
                             sent_reviews
                         })
@@ -642,7 +700,8 @@ impl Delegation {
         };
         // The reply and progress use separate channels. Deliver facts already queued
         // for this task even when the reply was selected first.
-        while let Ok(progress) = self.progress.try_recv() {
+        while let Ok(mut progress) = self.progress.try_recv() {
+            request.saw(&mut progress);
             observe_ci(&progress);
             watch = watch.or_else(|| keep(&progress));
             if let Some(watch) = &mut watch {
@@ -667,10 +726,10 @@ impl Delegation {
         // pending task so a reconnect cannot replay it.
         self.guard.armed = !received;
         let mut done = reply_result(result)?;
-        if let Some(returned) = done.round.as_ref().and_then(|r| r.pending)
-            && !sent.is_some_and(|request| request.allows(returned))
+        if let Some(round) = &mut done.round
+            && let Some(returned) = round.pending
         {
-            done.round = None;
+            round.unmatched = !request.allows(returned);
         }
         Ok(done)
     }
@@ -1087,5 +1146,118 @@ mod tests {
         assert_eq!(step_on_peer(Some(&repair)), step_on);
         assert_eq!(step_on_peer(Some(&Origin::default())), None);
         assert_eq!(step_on_peer(None), None);
+    }
+
+    /// Issue #3962: a peer took over a pull request with a round its owner asked for, and the
+    /// step moves again. A round still waiting goes along, also after a notice or another
+    /// round's report. One this boss has no record of asking for, or that already ran, doesn't,
+    /// and the next peer's card says so.
+    #[tokio::test]
+    async fn a_waiting_request_goes_on_after_a_notice_and_an_unknown_one_is_named() {
+        use crate::evidence::{Evidence, EvidenceKind};
+        use crate::llm::Provider;
+        use crate::pulls::retry::PullRef;
+        use crate::pulls::{MovedRound, PullRequestAsk, PullTakeover};
+
+        let (boss, _events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        let key = iroh::SecretKey::generate().public();
+        let _sent = crate::agent::connections::tests::connected_peer(&boss, key, 1);
+        let mut next = crate::capacity::tests::peer("next", 1, 0, 0);
+        next.version = Some("0.56.41".into());
+        next.capabilities = vec![Provider::Copilot];
+        let pull = PullRef {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+        };
+        let returned = |unmatched| MovedRound {
+            pending: Some(RoundRequest::AddressReviews),
+            unmatched,
+            head: "abc123".into(),
+            ..MovedRound::default()
+        };
+        let takeover = |round: Option<MovedRound>| PullTakeover {
+            pull: pull.clone(),
+            signed: Evidence::new(EvidenceKind::Task, "worker", key, key, 1),
+            from: "worker".into(),
+            why: "it moved".into(),
+            round: round.map(Box::new),
+            workers: Vec::new(),
+        };
+        let says = |phase| {
+            let mut progress = Progress::new(phase, "following its pull request");
+            progress.pull = Some(pull.clone());
+            progress
+        };
+        let following = || says(Phase::PullRequest);
+        let waits = || {
+            let mut progress = says(Phase::Queued);
+            progress.asked_round = Some(RoundRequest::AddressReviews);
+            progress
+        };
+        let notice = || {
+            let mut progress = following();
+            progress.notice = Some("CI didn't start".into());
+            progress
+        };
+        let report = || {
+            let mut progress = following();
+            progress.last_round = Some("Fixed CI: `test`".into());
+            progress
+        };
+        let unknown = "Address review comments couldn't be carried over: this agent has no \
+                       record of asking worker for it";
+        for (case, carried, said, lost) in [
+            ("a notice", true, vec![notice(), waits()], None),
+            ("another round", true, vec![report(), waits()], None),
+            ("a pause", true, vec![waits(), following(), waits()], None),
+            ("no record", false, vec![waits()], Some(unknown)),
+            (
+                "it ran",
+                true,
+                vec![waits(), following(), report()],
+                Some(unknown),
+            ),
+        ] {
+            let mut ask: PullRequestAsk = serde_json::from_value(serde_json::json!({
+                "branch": "p2p/boss/1-1", "commit": "abc123", "title": "Ship",
+            }))
+            .unwrap();
+            ask.takeover = Some(Box::new(takeover(carried.then(|| returned(false)))));
+            let mut task = LlmTask::new(Provider::Copilot, "ship");
+            task.pull_request = Some(Box::new(ask));
+            let (_hand, handing) = oneshot::channel();
+            let ship = boss
+                .send_task(key, task, None)
+                .unwrap()
+                .handing_over(handing);
+            let id = ship.task_id();
+            let waiting = said.last().unwrap().asked_round;
+            let mut named = None;
+            let finish = ship.finish(|progress| named = progress.queued_request);
+            // `finish` is polled first: it reads what the step carried before the peer answers.
+            let (done, ()) = tokio::join!(finish, async {
+                for progress in said {
+                    boss.inner.progress_from(key, id, progress);
+                }
+                boss.inner.complete_pending(
+                    &key,
+                    id,
+                    Ok(Delivered {
+                        round: Some(Box::new(returned(false))),
+                        ..Delivered::default()
+                    }),
+                );
+            });
+            assert_eq!(named, waiting, "{case}: what the card's route keeps");
+            let round = *done.unwrap().round.unwrap();
+            assert_eq!(round, returned(lost.is_some()), "{case}");
+            let mut next_takes = takeover(Some(round));
+            let note = next_takes.lost_request(&next, named);
+            assert_eq!(note.as_deref(), lost, "{case}");
+            assert_eq!(next_takes.round.is_none(), lost.is_some(), "{case}");
+        }
+        boss.shutdown().await;
     }
 }

@@ -3157,22 +3157,9 @@ pub(crate) async fn run_plan_reporting(
                                     );
                                 }
                                 if let Some(takeover) = &mut ask.takeover {
-                                    let pending = takeover.round.as_ref().and_then(|r| r.pending);
-                                    if let Some(request) = pending {
-                                        if let Some(why) = request.refusal(&peer) {
-                                            skipped.push(why);
-                                            takeover.round = None;
-                                        }
-                                    } else if let Some(request) =
-                                        routes.get(&step.id).and_then(|route| route.queued_request)
-                                    {
-                                        skipped.push(format!(
-                                            "{} couldn't be carried over: {} didn't confirm \
-                                             it was still waiting for a slot",
-                                            request.name(),
-                                            takeover.from
-                                        ));
-                                    }
+                                    let queued =
+                                        routes.get(&step.id).and_then(|route| route.queued_request);
+                                    skipped.extend(takeover.lost_request(&peer, queued));
                                     note = Some(still_branch_here(
                                         note.as_deref(),
                                         takeover.assignment_note(&peer.name),

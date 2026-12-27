@@ -435,7 +435,8 @@ async fn review_base_merge(
     wt.is_plain_merge_on(&head, &tip.commit, &fetched).await
 }
 
-/// None: the round can publish. Some: discard its work and poll again on the new head.
+/// None: the round can publish. Some: the new head, a clean merge of the base, on which the
+/// round starts again.
 pub(super) async fn review_head(
     wt: &mut Worktree,
     repo: &Repo,
@@ -471,9 +472,7 @@ pub(super) async fn review_head(
             .await
             .with_context(|| format!("{moved}; couldn't verify the merge of {base}"))?
     {
-        return Ok(Some(format!(
-            "head moved ({base} merged in): addressing the comments again on `{short}`"
-        )));
+        return Ok(Some(next.commit.clone()));
     }
     bail!("{moved}")
 }
@@ -6175,6 +6174,7 @@ mod tests {
         assert!(!patch.contains("__pycache__"), "{patch}");
         let moved = |check: &str, answer: Option<&str>| crate::pulls::MovedRound {
             pending: None,
+            unmatched: false,
             head: head.clone(),
             check: Some(check.to_owned()),
             threads: Vec::new(),
@@ -6932,6 +6932,7 @@ mod tests {
         ] {
             let moved = crate::pulls::MovedRound {
                 pending: None,
+                unmatched: false,
                 head: head.clone(),
                 check: None,
                 threads: Vec::new(),

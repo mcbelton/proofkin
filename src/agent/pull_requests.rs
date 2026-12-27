@@ -298,6 +298,13 @@ type ReviewTry = (
     Option<crate::repo_lessons::Observed>,
 );
 
+/// How a review round's try ended without failing.
+enum ReviewEnd {
+    Ended(Box<ReviewTry>),
+    /// The head is now this commit, a clean merge of the base (#3959).
+    BaseMerged(String),
+}
+
 /// Whether `named`, the commit an already_fixed answer for `thread` names, shows the thread
 /// fixed (#1388): its full id when it is on the branch whose head is `head` and came after
 /// the thread's latest comment from a person, not the commit they commented on or one of
@@ -4021,7 +4028,7 @@ impl Inner {
                 asked: std::mem::take(retry_requested) || unanswered,
             });
         } else if moved_on {
-            retry.restart();
+            retry.follow_head();
         }
         if let Some(wait) = retry.waiting() {
             return Err(wait.clone());
@@ -4092,25 +4099,37 @@ impl Inner {
                 statuses,
             )
             .await;
+        let result = match result {
+            Ok(ReviewEnd::Ended(ended)) => Ok(*ended),
+            Ok(ReviewEnd::BaseMerged(head)) => {
+                let base = base.as_deref().unwrap_or("the base branch");
+                match retry.follow_base_merge(base, &head) {
+                    Ok(()) => {
+                        // Re-read the head and the threads through the usual adoption checks.
+                        // Keep a manual ask past the round limit, but never its old head's file
+                        // grants. GitHub has a posted round's work: the next try goes on with
+                        // it, so no thread gets a second reply.
+                        if let Some(request) = retrying {
+                            request.started = false;
+                            request.allow.clear();
+                        }
+                        let short: String = head.chars().take(7).collect();
+                        let note = format!(
+                            "head moved ({base} merged in): addressing the comments again on \
+                             `{short}`"
+                        );
+                        self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
+                        return Ok(ReviewPoll::Restart);
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
         // The round's comment names the commit it pushed, also when it then ends needing a
         // person (#1588).
         let (based_on, pushed, head, summary, count, needs_person, fact) = match result {
-            Ok(None) => {
-                // Re-read the head and the threads through the usual adoption checks. Keep
-                // a manual ask past the round limit, but never its old head's file grants.
-                // GitHub has a posted round's work: the next try goes on with it, so no
-                // thread gets a second reply.
-                retry.restart();
-                if !retry.kept.as_ref().is_some_and(KeptRound::posted) {
-                    retry.kept = None;
-                }
-                if let Some(request) = retrying {
-                    request.started = false;
-                    request.allow.clear();
-                }
-                return Ok(ReviewPoll::Restart);
-            }
-            Ok(Some((based_on, head, summary, needs_person, fact))) => (
+            Ok((based_on, head, summary, needs_person, fact)) => (
                 based_on,
                 head.clone(),
                 head,
@@ -4204,8 +4223,8 @@ impl Inner {
         })
     }
 
-    /// A try of a review round on `threads` ([`ReviewTry`]), or None to try again on a merge
-    /// of the base: from the start, or with its kept work if it already pushed or replied.
+    /// A try of a review round on `threads` ([`ReviewTry`]), or the merge of the base to try
+    /// again on: from the start, or with its kept work if it already pushed or replied.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -4224,7 +4243,7 @@ impl Inner {
         round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Result<Option<ReviewTry>> {
+    ) -> Result<ReviewEnd> {
         let plural = if threads.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -4276,12 +4295,11 @@ impl Inner {
                         )
                     })
                     .map_err(WorkFailed::hold)?;
-            if let Some(note) = review_head(&mut wt, &repo, &creds, tip, base, &current)
+            if let Some(head) = review_head(&mut wt, &repo, &creds, tip, base, &current)
                 .await
                 .map_err(WorkFailed::hold)?
             {
-                self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
-                return Ok(None);
+                return Ok(ReviewEnd::BaseMerged(head));
             }
             bail!("the fetched branch is not at GitHub's reported review head");
         }
@@ -4301,19 +4319,14 @@ impl Inner {
                 }
             }
         }
-        let restart = async |wt: &mut Worktree| -> Result<bool> {
+        let base_merged = async |wt: &mut Worktree| -> Result<Option<String>> {
             let current =
                 retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
             // Once a move is known, even a failed fetch must not let a deferred try
             // discard the old head and start on one we couldn't verify.
-            let Some(note) = review_head(wt, &repo, &creds, tip, base, &current)
+            review_head(wt, &repo, &creds, tip, base, &current)
                 .await
-                .map_err(WorkFailed::hold)?
-            else {
-                return Ok(false);
-            };
-            self.pull_progress(id, task_id, opened, &crate::redact::redact(&note).0);
-            Ok(true)
+                .map_err(WorkFailed::hold)
         };
         if retry.kept.is_some() {
             let note = format!(
@@ -4402,10 +4415,10 @@ impl Inner {
                 Ok(kept) => kept,
                 Err(error) if Stop::of(&error).is_some() => return Err(error),
                 // A move or closure meanwhile matters more than why the work failed.
-                Err(error) => match restart(&mut wt).await {
-                    Ok(true) => return Ok(None),
+                Err(error) => match base_merged(&mut wt).await {
+                    Ok(Some(head)) => return Ok(ReviewEnd::BaseMerged(head)),
                     Err(moved) if moved.is::<WorkFailed>() => return Err(moved),
-                    Ok(false) | Err(_) => return Err(error),
+                    Ok(None) | Err(_) => return Err(error),
                 },
             };
             retry.kept = Some(kept);
@@ -4419,8 +4432,8 @@ impl Inner {
             && !kept.pushed
         {
             // Don't resolve conflicts or run checks for a late merge on an obsolete head.
-            if restart(&mut wt).await? {
-                return Ok(None);
+            if let Some(head) = base_merged(&mut wt).await? {
+                return Ok(ReviewEnd::BaseMerged(head));
             }
             // The base's latest commit goes in right before the push (#2804): a later try,
             // after a push that failed, merges it again if it moved on.
@@ -4457,8 +4470,8 @@ impl Inner {
         // The model's checked work is kept if a call to GitHub fails for a moment now: each is
         // made again a few times first, and a later try goes on with the work (#1588). The
         // merge's checks took their time too.
-        if restart(&mut wt).await? {
-            return Ok(None);
+        if let Some(head) = base_merged(&mut wt).await? {
+            return Ok(ReviewEnd::BaseMerged(head));
         }
         let current = retry_transient(Repeat::Safe, || {
             pulls.review_threads(&share.name, &tip.id, false)
@@ -4483,9 +4496,9 @@ impl Inner {
                     // The lease can catch a push after the last read of the head.
                     let why = error.to_string();
                     if (why.contains("stale info") || why.contains("non-fast-forward"))
-                        && restart(&mut wt).await?
+                        && let Some(head) = base_merged(&mut wt).await?
                     {
-                        return Ok(None);
+                        return Ok(ReviewEnd::BaseMerged(head));
                     }
                     return Err(error);
                 }
@@ -4566,7 +4579,13 @@ impl Inner {
         let kept = retry.kept.take().expect("the round's checked work is kept");
         let pushed = kept.tip().cloned();
         let KeptRound { head, fact, .. } = kept;
-        Ok(Some((head, pushed, summary, !problems.is_empty(), fact)))
+        Ok(ReviewEnd::Ended(Box::new((
+            head,
+            pushed,
+            summary,
+            !problems.is_empty(),
+            fact,
+        ))))
     }
 }
 

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-RESTART-LIMIT-3959",
+      "area": "pull-requests",
+      "claim": "A review round whose base is merged in during each try stops after three model runs. It counts, leaves the comments to a person and names the merges, and so does a round the owner asked for (#3959).",
+      "tests": [
+        "pull_reviews::main_merged_in_during_every_try_ends_the_review_round_and_names_the_merges"
+      ]
+    },
+    {
+      "id": "REQUESTED-ROUND-AFTER-NOTICE-3962",
+      "area": "pull-requests",
+      "claim": "A round the owner asked for that still waits for a slot goes with the step when it moves again, also after a notice or another round's report. If the boss has no record of asking for it, the next peer's card names it and says so (#3962).",
+      "tests": [
+        "lib::agent::delegation::a_waiting_request_goes_on_after_a_notice_and_an_unknown_one_is_named"
+      ]
+    }
+  ]
+}

@@ -117,6 +117,7 @@ impl PullAsks {
         let answer = round.answer.clone();
         Some(MovedRound {
             pending: None,
+            unmatched: false,
             head: round.head.clone(),
             check: round.check.clone(),
             threads: round.threads.clone(),
