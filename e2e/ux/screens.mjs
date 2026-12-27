@@ -194,10 +194,10 @@ export const SCREENS = [
       // neither the question nor the answer names.
       await openNextSteps(page);
       const card = (key) => page.locator(`#ask-feed [data-chat-action="${NEXT_STEPS[key]}"]`);
-      await expect(page.locator("#ask-feed .chat-action")).toHaveCount(9);
+      await expect(page.locator("#ask-feed .chat-action")).toHaveCount(10);
       const shown = {
         draft: "draft", making: "making", done: "done", refused: "refused", failed: "failed",
-        unavailable: "unavailable", flagged: "draft", uncertain: "uncertain",
+        unavailable: "unavailable", flagged: "draft", uncertain: "uncertain", reminder: "draft",
       };
       for (const [key, state] of Object.entries(shown)) await expect(card(key)).toHaveAttribute("data-state", state);
       await expect(card("flagged").locator(".chat-action-flag")).toBeVisible();
@@ -225,6 +225,23 @@ export const SCREENS = [
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-form`)).toBeVisible();
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-to`)).toBeFocused();
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-save`)).toHaveText("Save draft");
+    },
+  },
+  {
+    name: "Next steps in Microsoft 365: a reminder made a meeting",
+    root: "#main",
+    open: async (page) => {
+      // From the keyboard, a reminder's draft made a meeting (#4261): its card asks who to invite,
+      // with the focus there, and can't be signed off until it has an attendee.
+      await openNextSteps(page);
+      const part = (name) => page.locator(`#chat-action-${NEXT_STEPS.reminder}-${name}`);
+      await expect(part("switch")).toHaveText("Make it a meeting");
+      await part("switch").press("Enter");
+      await expect(part("invite")).toBeFocused();
+      await expect(part("switch")).toHaveText("Make it a reminder");
+      await expect(part("said")).toContainText("needs an attendee");
+      await expect(part("words")).toContainText("Agenda:");
+      await expect(part("make")).toBeDisabled();
     },
   },
   {

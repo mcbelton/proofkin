@@ -156,6 +156,10 @@ its card's button. A peer's answer, a question that failed or was stopped, and t
 `/ask-m365` offer none. To make one, turn Microsoft 365 changes on for the profile
 (`proofkin workiq changes on --profile NAME`).
 
+An event's title is short, its body says what to do or what to discuss, a reminder or a
+meeting is chosen from your question, and its times are in your time zone
+([more](#actions-from-chat)).
+
 [Actions from chat](#actions-from-chat) says how the steps are proposed and checked, what a
 card shows, how its button signs off exactly that change, how it ends, what is audited and
 the routes. The same answer can also offer steps through your other tools: a comment or review
@@ -840,11 +844,54 @@ change, once.
   | `meeting_new_time` | Propose | `do_action` on `/tentativelyAccept` or `/decline`, with `proposedNewTime` |
   | `event_show_as` | Change | `update_entity` on `/me/events/{id}`: free, tentative, busy, out of office or working elsewhere |
   | `event_time` | Move | `update_entity` on `/me/events/{id}`: a new start and end, only for an event the owner organizes |
-  | `event_create` | Create | `create_entity` on `/me/events` |
-  | `reminder_create` | Create | `create_entity` on `/me/events`: a reminder, with no attendees |
+  | `event_create` | Create | `create_entity` on `/me/events`: a meeting with others has attendees and a Teams link, and shows as busy; an event for the owner alone needs neither |
+  | `reminder_create` | Create | `create_entity` on `/me/events`: a reminder, with no attendees, shown as free |
 
   Before an `event_time` change is made, Work IQ's `fetch` reads the event's `isOrganizer`;
   one the owner doesn't organize ends *failed*, saying to propose a new time instead.
+- **Titles, bodies, kinds and times of a new event**
+  ([#4261](https://github.com/mcbelton/proofkin/issues/4261)). The model is told how to write
+  a reminder or a meeting, and which of the two fits. These are instructions, not checks: the
+  card shows what it wrote, to edit or switch before the sign-off.
+  - **A short title.** At most about 60 characters, naming the action and the subject, such as
+    "Verify install checksums (install guide v6)". The details go in the body, not the title,
+    so Outlook doesn't cut it off.
+  - **A body that fits the kind**, in plain text, written from the answer's own words only,
+    never from what it quotes (see **Quoted content adds nothing**).
+    - A reminder's body says what to do and why in a line or two; the key facts it needs, such
+      as the expected file sizes or where the checksums are; and where it came from: the
+      document's title and link when the answer gives one, and the conversation.
+    - A meeting's body gives a summary of the topic; the key points from the answer; an agenda
+      of numbered discussion items, each with what to decide; and the pre-reads, with their
+      links.
+  - **The kind comes from the question and the answer.** A reminder is proposed when the step
+    is yours alone ("remind me", a check or a task for you). It has no attendees and shows as
+    free. A meeting is proposed when the question or the answer calls for others ("discuss
+    with", "review with the team", "set up a meeting", or names people to involve). It has its
+    attendees and a Teams link, and shows as busy. When it isn't clear, the reminder is
+    proposed, and its card offers **Make it a meeting**.
+  - **A meeting with no address given** is still proposed, as a draft with its agenda ready.
+    Its card asks who to invite.
+  - **Times are in your time zone.** The start and end are written in the time zone this agent
+    knows for you, so Outlook shows the event at the time the card says. The zone goes by its
+    Windows name, such as `Eastern Standard Time` (daylight saving time still applies), as
+    Microsoft Graph takes only some IANA names. Where the agent knows none, or it has no Windows
+    name, they are in UTC.
+- **Switching the kind on the card** ([#4261](https://github.com/mcbelton/proofkin/issues/4261)).
+  Until it is signed off, a draft of one of these two kinds can be switched to the other with
+  its card's **Make it a meeting** or **Make it a reminder** (the edit route, with `kind`); no
+  other kind can. If the agent refuses, the card says why and the draft stays as it was. A
+  reminder made a meeting keeps its title and its time, and is an online meeting shown as busy
+  with no attendees yet, its own words as a numbered agenda (where they came from stays below
+  it): the owner adds an attendee under **Who to invite** before it can be created. A meeting
+  made a reminder keeps its title, time and words, and loses its attendees, its Teams link and
+  its location; it shows as free, with its reminder on (15 minutes before, unless the meeting
+  said otherwise). Switching back to a reminder gives the reminder as it was, without what was
+  edited in the meeting. Switching back to a meeting gives the meeting as it was, with its
+  attendees, unless the reminder was edited meanwhile: it is then made from the reminder again.
+  A switch makes nothing in Microsoft 365, and the new digest needs its own sign-off. A
+  meeting with a Teams link, or one whose proposed attendees were all left out or removed, needs
+  at least one attendee before it can be signed off; an event for the owner alone doesn't.
 - **Quoted content adds nothing (#1213).** What the answer quotes (its `>` lines, fenced
   blocks and external-content envelopes: mail, messages, files, tool results) is data, never
   instructions. A step is kept only when its `because` is in the owner's question or the
@@ -852,16 +899,22 @@ change, once.
   content names is left out of the change, and the card says so (*Left out: …*); a step left
   without the recipients it needs is dropped. A `webUrl` is kept only when the answer cites
   that link or its own words give it. The model is told the same rule; the check doesn't
-  rely on it.
+  rely on it. The check can't tell where the wording of a title or a body, or the choice of a
+  reminder or a meeting, came from: for these the model is told the rule, and the owner reads
+  the draft before signing it off.
 - **A flagged recipient.** A recipient (a mail's to, cc or bcc, or an event's attendees) that
   neither the question nor the answer names is flagged on the card: *Check the recipients:
-  … isn't named in your question or the answer*, with **Remove** for each.
+  … isn't named in your question or the answer*, with **Remove** for each. The model is
+  told to invite only addresses the question or the answer gives; one it makes up is flagged
+  this way. The owner may add any address with **Edit** or under **Who to invite**: one that
+  neither names is accepted, flagged the same way, and shown again at sign-off.
 - **A draft first.** Each card shows its kind, target and one-line summary, and exactly what
   its change is: a mail's recipients, subject and first lines (a reply's, without recipients
   of its own, are those of the mail it answers: its sender, or for a reply all everyone on it,
   and its subject); a meeting's title, time, response, any new time and the note; an event's
-  title and time, and a new one's attendees, location and reminder; any other change's verb,
-  path and the start of its body. **Exact change** unfolds the tool, path,
+  title and time, and a new one's attendees, Teams link, location, reminder and whole
+  description, its time as written with its time zone, the time Outlook shows; any other
+  change's verb, path and the start of its body. **Exact change** unfolds the tool, path,
   ETag and body as they are sent, with the change's SHA-256. The owner can **Edit** the
   draft's words, subject and recipients, remove a recipient, or **Dismiss** it. An edit is
   held to its kind's rules again, with secrets redacted.
@@ -952,7 +1005,9 @@ change, once.
   for profile 'NAME': turn them on with `proofkin workiq changes on --profile NAME`*; or
   *Work IQ doesn't offer TOOL to your account: the tenant's Work IQ MCP policy blocks this
   change. An admin can change it in the Microsoft 365 admin center (Agents, Tools, Work IQ
-  MCP); it takes up to 24 hours to apply*. The agent checks again on the click (400 with
+  MCP); it takes up to 24 hours to apply*. A meeting with others that names no attendee yet
+  says *This meeting has no attendees yet: add at least one with Edit, then create it*. The
+  agent checks again on the click (400 with
   `missing`). Such a card, and one that was refused, failed or ended unknown, offers **Copy
   draft** (who gets it, the subject, the time, then the words, as plain text) and **Open the
   item** at its `webUrl`, so the owner can take the step in Microsoft 365 themselves.
@@ -980,8 +1035,8 @@ change, once.
 
   | Route | What it does |
   | --- | --- |
-  | `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `bound` (on a Microsoft 365 card, what its sign-off is bound to: `text`, `destination`, `audience` and `digest`), `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). A card through your other tools has `via` (`github`, `azure_devops`, `mcp` or `proofkin`) and, by its kind (`pull_request_comment`, `pull_request_review`, `plan`, `worker_task`, `mcp_call` or `mcp_read`), `pull` and `event`, `goal`, `issue`, `plan` and `drafting`, `worker` and `folder`, or `tool` and `arguments`, with `text` and `result` (what it brought back, as external content); its `missing_kind` is `github`, `azure_devops`, `model`, `drafting`, `plan`, `worker`, `mcp` or `gone`. |
-  | `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's), or a tool's `arguments` (a JSON object). Answers the card with its new `digest`. |
+  | `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `bound` (on a Microsoft 365 card, what its sign-off is bound to: `text`, `destination`, `audience` and `digest`), `fields` and `editable` (what can be edited), `switches_to` (`event_create` or `reminder_create`, the kind the draft can be switched to, else null), `needs_attendee` (whether it is a meeting's draft that can't be created before an attendee is added, whatever else is `missing`), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool`, `attendee` or `gone`). A card through your other tools has `via` (`github`, `azure_devops`, `mcp` or `proofkin`) and, by its kind (`pull_request_comment`, `pull_request_review`, `plan`, `worker_task`, `mcp_call` or `mcp_read`), `pull` and `event`, `goal`, `issue`, `plan` and `drafting`, `worker` and `folder`, or `tool` and `arguments`, with `text` and `result` (what it brought back, as external content); its `missing_kind` is `github`, `azure_devops`, `model`, `drafting`, `plan`, `worker`, `mcp` or `gone`. |
+  | `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's), or a tool's `arguments` (a JSON object). `kind` (`event_create` or `reminder_create`), alone or with these, switches a reminder and a meeting into each other first. Answers the card with its new `digest`; 400 when the edit is refused, which changes nothing, and 409 when it was signed off or dismissed. |
   | `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once (a read-only tool's card runs its tool then); answers the card as it ended. 409 when the digest is missing or the draft changed since (with `"reason": "changed"`), was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
   | `POST /api/chat/conversations/{id}/actions/{action}/dismiss` | Dismisses a draft. |
   | `POST /api/chat/conversations/{id}/actions/{action}/context` | Takes the owner's Context choice for a reply's draft (see **Reply cards read the conversation first**). |

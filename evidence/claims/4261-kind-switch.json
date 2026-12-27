@@ -1,0 +1,69 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-ACTIONS-4261-SWITCH",
+      "area": "chat actions",
+      "claim": "An edit that names the kind makes a reminder's draft a meeting's, or a meeting's a reminder's, and the answer is the card as it is then. A reminder made a meeting keeps its title and its start and end with their time zone, is online and shown as busy, has no attendees, and has the reminder's own words as a numbered agenda. A meeting made a reminder keeps its title, time and words, without attendees or a Teams link, shown as free with its reminder on; one that waits for an attendee can be made one too, and then waits for no one. What is made is the kind and change the card showed at the sign-off, and Work IQ gets nothing before it.",
+      "tests": [
+        "chat_actions::a_reminder_made_a_meeting_is_created_only_with_an_attendee",
+        "chat_actions::a_proposed_meeting_can_become_a_reminder_instead",
+        "lib::chat_actions::a_reminders_words_become_a_numbered_agenda"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-SWITCH-BACK",
+      "area": "chat actions",
+      "claim": "A reminder made a meeting goes back to the very reminder it was, also once the meeting was edited. A meeting made a reminder goes back to the meeting it was, with its attendees, unless the reminder was edited since: the meeting is then made from what the reminder says now.",
+      "tests": [
+        "chat_actions::going_back_gives_the_first_reminder_and_no_other_kind_is_taken",
+        "lib::chat_actions::switching_back_to_a_meeting_keeps_what_the_owner_said_last"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-SWITCH-REFUSED",
+      "area": "chat actions",
+      "claim": "Only a reminder and a meeting switch into each other: another kind, or a switch of another kind of action, is refused (400) and changes nothing. An action that was signed off and made doesn't switch (409).",
+      "tests": [
+        "chat_actions::going_back_gives_the_first_reminder_and_no_other_kind_is_taken",
+        "chat_actions::a_reminder_made_a_meeting_is_created_only_with_an_attendee"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-ADDED",
+      "area": "chat actions",
+      "claim": "A reminder made a meeting can't be signed off without an attendee: its card says it needs one (needs_attendee) and its button sends nothing (400) until the owner adds one. The owner may add an address that neither the question nor the answer names: it is accepted, and flagged on the card the owner signs off, which names it in what the sign-off is bound to. One the answer names isn't flagged.",
+      "tests": [
+        "chat_actions::a_reminder_made_a_meeting_is_created_only_with_an_attendee",
+        "chat_actions::a_proposed_meeting_can_become_a_reminder_instead",
+        "chat_actions::a_meeting_without_an_address_waits_for_an_attendee_with_its_agenda_ready"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-UI-SWITCH",
+      "area": "ui",
+      "claim": "Until it is signed off, a reminder's card in Chat offers Make it a meeting and a meeting's Make it a reminder; no other kind's card and no signed-off one does. The button says what it is doing and sends one request; the focus then goes to who to invite when the meeting has no attendees, else to the card's heading, and a refusal shows on the card in the agent's words, the draft unchanged and the focus on the button. The card shows all of a new event's or reminder's words with their line breaks, as text and never HTML, and its start and end as written with their time zone.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-UI-INVITE",
+      "area": "ui",
+      "claim": "A meeting without attendees, proposed so or made from a reminder, says on its card that it needs one and can't be signed off until it has one: its button is disabled, and Who to invite takes addresses, with Make it a reminder as the other way on. What is typed stays while the conversation is drawn again and after a refusal, which shows under the field. An address added that neither the question nor the answer names is flagged on the card, and the sign-off button is described by that warning and by who gets the invitation.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-UX-CHECK",
+      "area": "ui",
+      "claim": "The UX check makes a reminder's draft a meeting from the keyboard and holds its card, which asks who to invite, to its checks at 1024, 1440 and 1920 px wide, in the light and the dark theme. The page gets the conversation and the switch from routes of the check's own (e2e/ux/chat-actions.mjs).",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Next steps in Microsoft 365: a reminder made a meeting",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

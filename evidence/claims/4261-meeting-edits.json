@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-ACTIONS-4261-LAST-ATTENDEE",
+      "area": "chat actions",
+      "claim": "A meeting proposed with attendees waits for one again once the owner removes the last of them, also when it isn't online. An event proposed for the owner alone doesn't, also once an attendee the owner added is removed.",
+      "tests": [
+        "lib::chat_actions::only_a_meeting_with_others_waits_for_an_attendee"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-SWITCH-TEXT",
+      "area": "chat actions",
+      "claim": "An edit that switches the kind and gives a text is held to the text it gives, not to the agenda the switch alone would make: a reminder whose text is too long as an agenda becomes a meeting with a text within the limit. A refused one changes nothing.",
+      "tests": [
+        "lib::chat_actions::a_switch_is_held_to_the_text_given_with_it"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-4261-WINDOWS-ZONE",
+      "area": "chat actions",
+      "claim": "The time zone of a proposed event is named as Windows names it, which Microsoft Graph takes: an IANA name, also an old one such as Asia/Calcutta, is mapped to its Windows name, Etc/UTC and its aliases to UTC, and a name without one falls back to UTC.",
+      "tests": [
+        "lib::windows_zones::an_iana_zone_is_named_as_microsoft_graph_takes_it"
+      ]
+    }
+  ]
+}
