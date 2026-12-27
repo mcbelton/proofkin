@@ -210,6 +210,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   its queue limit, or "waiting on GitHub"), live. Hover for the counts, how many may wait
   and whether its queue is full, and your running tasks' latest progress; other agents'
   work is shown only as counts.
+  A peer with a queue and free slots of its own says what holds the next queued task, after
+  its counts: "1/4 busy · 1 queued: waiting for memory", "waiting for disk" or "machine at 5
+  of 5" (the machine's task budget, shared by the peers on it). When several hold the queue,
+  the badge gives the one that holds the next queued task and the tooltip lists the others.
+  Busy processors ("waiting for CPU") and full check slots ("waiting for a check slot") hold
+  a machine's checks, not its queued tasks, so the tooltip gives them apart, after "Holding
+  its machine's checks". The squad's line, and a queued step's card and plan graph in
+  **Tasks** ("Waiting for memory", "Waiting: machine at 5 of 5"), use the same words. A peer
+  whose own slots are all busy, or that reports nothing holding its queue, shows only its
+  counts, as in "4/4 busy · 2 queued".
   If an older peer reports no work but still has a task of yours, it says "waiting".
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
   no work left. Hover to see who paused it; **Squads** shows the same state on each member.

@@ -1048,6 +1048,14 @@ function waitsCases() {
     }),
     task(74, "slot", "running", { after: ["design"], target: "w4", waiting_since_ms: ago(2), progress: { phase: "queued", text: "waiting for a free slot" } }),
     task(75, "checks", "running", { after: ["design"], progress: { phase: "pull_request", waiting: "github", ci: "pending", text: "waiting for CI" } }),
+    // Its peer's machine holds it, not its slots (#4247).
+    ...[
+      [77, "memory", "waiting for memory: 4.7 GiB available, the floor is 6.4 GiB (next in line)"],
+      [78, "budget", "waiting for a free slot on this machine: 5 of 5 in use (1 task ahead)"],
+    ].map(([id, step, text]) => task(id, step, "running", {
+      after: ["design"], target: "w1", progress: { phase: "queued", text },
+      card: { kind: "model", peer: "w1", started_ms: ago(3), waits: [{ kind: "slot", since_ms: ago(3) }] },
+    })),
   ];
   page = liveBox(tasks);
   const waiting = tasks.filter((t) => !["design", "impl"].includes(t.step));
@@ -1066,6 +1074,8 @@ function waitsCases() {
     github: "Waiting on GitHub for 4 min",
     slot: "Waiting for a free slot on w4 for 2 min",
     checks: "Waiting for CI",
+    memory: "Waiting for memory for 3 min",
+    budget: "Waiting: machine at 5 of 5 for 3 min",
   });
   // Each in its status: one that waits for its owner, or for its held merge's release, needs
   // them, and a paused one is paused.

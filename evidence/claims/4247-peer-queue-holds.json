@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PEER-QUEUE-HOLDS-4247-1",
+      "area": "ui",
+      "claim": "A connected peer with queued tasks and free task slots of its own says on its badge, after the queue's count, what holds the next queued task (issue #4247), such as 1/4 busy · 1 queued: waiting for memory. The hold is the one the boss's own next task in that queue reports, else what the peer's machine readings say keeps a task from starting: memory or disk space under its floor, or its task budget in use (machine at 5 of 5). Any other hold is in the tooltip, with what holds only the machine's checks (the processors or a check slot). An agent in WSL counted with its Windows host isn't held by the host's readings or budget. The squad's line, a queued task's waiting text in Tasks and its card on the plan graph use the same words, and the task's progress line keeps what was measured. The badge reads as before with every slot busy, with nothing queued, with only tasks waiting for a folder, and for a peer that reports no hold, an older release among them.",
+      "tests": [
+        "ui::peer_badges_show_work_waiting_outside_task_slots",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "ui::a_waiting_plan_graph_card_says_what_it_waits_for",
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any"
+      ]
+    }
+  ]
+}

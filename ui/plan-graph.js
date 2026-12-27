@@ -101,7 +101,9 @@ const planGraph = (() => {
   /// What a step under way only waits for (the kind of its card's last wait, or what its
   /// progress says), as its card says it: `t` is its task.
   const WAITS = {
-    slot: (t) => `Waiting for a free slot${onPeer(t)}`,
+    // Held back by its peer's machine, in the words of the peer's badge (#4247).
+    slot: (t) => (typeof holdWaitText === "function" ? holdWaitText(t.progress) : null)
+      ?? `Waiting for a free slot${onPeer(t)}`,
     folder: (t) => `Waiting for a free folder${onPeer(t)}`,
     ci: () => "Waiting for CI",
     github: () => "Waiting on GitHub",

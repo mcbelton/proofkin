@@ -279,7 +279,65 @@ function peerReportsPause(peer) {
   return report == null ? !!peer.load?.paused : report !== "online";
 }
 
-/** How busy the peer says it is, with the latest progress of our own tasks there. */
+/** What holds a queued task back on its peer's machine, in the words the peer's badge, the
+ * squad's line and Tasks share (#4247). `kind` is memory, disk, cpu, budget or check; `used` is
+ * how much of its task budget the machine runs ("5 of 5"), when known. */
+function holdWords(kind, used) {
+  if (kind === "budget") return used ? `machine at ${used}` : "machine at its task budget";
+  return `waiting for ${{ memory: "memory", disk: "disk", cpu: "CPU", check: "a check slot" }[kind]}`;
+}
+
+/** The hold a queued task's progress line reports: { kind, words }, or null for any other wait.
+ * A pull request step's line may name its round first ("CI fix 1 of 3: waiting for memory: …").
+ * A line saying why a step left another peer names that peer's hold, so it doesn't count. */
+function reportedHold(progress) {
+  if (progress?.phase !== "queued" || progress.waiting) return null;
+  const said = (progress.text ?? "").match(/^(?:(?:review round|CI fix|conflict update|update with|merge before) .*?: )?waiting for (?:(memory|disk space|the processors|a check slot)\b|a free slot on this machine\b(?:: (\d+ of \d+) in use)?)/);
+  if (!said) return null;
+  const kind = { memory: "memory", "disk space": "disk", "the processors": "cpu", "a check slot": "check" }[said[1]] ?? "budget";
+  return { kind, words: holdWords(kind, said[2]) };
+}
+
+/** What holds the queue of `peer`, which has free slots of its own: `queue`, the words for the
+ * next queued task first, and `checks`, those for what holds only its machine's checks. The next
+ * of this agent's tasks there (`own`) says it best: a peer reports one hold for its whole queue,
+ * apart from tasks waiting for a folder. Then its machine's own readings, in the order the peer
+ * looks at them; not for an agent in WSL counted with its Windows host (#2268), which `budgets`
+ * leaves out: those are the host's readings and budget, and hold none of its tasks. Both are
+ * empty for a peer that reports none (an older release). */
+function peerQueueHolds(peer, own) {
+  const places = peer.queue?.tasks ?? [];
+  const place = (t) => places.find(({ origin }) => origin && (t.step
+    ? origin.plan === t.plan && origin.step === t.step : origin.task === t.id))?.place ?? Number.MAX_SAFE_INTEGER;
+  const waiting = own.filter((t) => t.progress?.phase === "queued").sort((a, b) => place(a) - place(b));
+  const queue = new Map();
+  const checks = new Map();
+  for (const hold of waiting.map((t) => reportedHold(t.progress)).filter(Boolean)) {
+    if (!queue.has(hold.kind)) queue.set(hold.kind, hold.words);
+  }
+  const m = peer.machine;
+  const budget = m?.budgets?.enforced?.[peer.name];
+  if (budget != null || m?.budgets?.without?.includes(peer.name)) {
+    const add = (to, kind, used) => {
+      if (!queue.has(kind)) to.set(kind, holdWords(kind, used));
+    };
+    const crossed = machineCrossings(m).map(({ kind }) => kind);
+    // With every queued task waiting for a folder, its machine holds none of them.
+    const folders = waiting.filter(({ progress }) => progress.waiting === "folder"
+      || /(?:^|: )waiting for folder /.test(progress.text ?? "")).length;
+    if (folders < (peer.load?.queued ?? 0)) {
+      for (const kind of ["memory", "disk"]) if (crossed.includes(kind)) add(queue, kind);
+      if (budget != null && m.tasks_running >= budget) add(queue, "budget", `${m.tasks_running} of ${budget}`);
+    }
+    // The processors and check slots never keep a task from starting, only a check.
+    if (crossed.includes("cpu")) add(checks, "cpu");
+    if (m.checks_waiting > 0 && (m.check_slots == null || m.checks_running >= m.check_slots)) add(checks, "check");
+  }
+  return { queue: [...queue.values()], checks: [...checks.values()] };
+}
+
+/** How busy the peer says it is, with the latest progress of our own tasks there, and what
+ * holds its queue while it has free slots of its own (#4247). */
 function peerState(peer, tasks) {
   const control = availabilityNotice(peer.availability);
   if (control) return { kind: "paused", text: control, squad: control, title: control };
@@ -318,10 +376,17 @@ function peerState(peer, tasks) {
     const text = finishing ? `paused · finishing ${finishing}` : "paused";
     return { kind: "paused", text, squad: text, title: lines.join(String.fromCharCode(10)) };
   }
+  const holds = queued && running < slots ? peerQueueHolds(peer, own) : { queue: [], checks: [] };
+  const [next, ...others] = holds.queue;
+  if (others.length) lines.push(`Also holding its queue: ${others.join("; ")}`);
+  if (holds.checks.length) lines.push(`Holding its machine's checks: ${holds.checks.join("; ")}`);
   const title = lines.join(String.fromCharCode(10));
   if (running || queued) {
     const details = waits.map(([n, where]) => `${n} ${where}`);
-    if (queued) details.unshift(limit != null ? `${queued} of ${limit} queued` : `${queued} queued`);
+    if (queued) {
+      const count = limit != null ? `${queued} of ${limit} queued` : `${queued} queued`;
+      details.unshift(next ? `${count}: ${next}` : count);
+    }
     return { kind: "busy", text: [`${running}/${slots} busy`, ...details].join(" · "),
       squad: [`${running} running`, ...details].join(" · "), title };
   }
@@ -1423,8 +1488,8 @@ function machineNotes(peers) {
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
  * defaults (as the agent holds work back): memory and disk under their floors, CPU over its
- * ceiling. */
-function machineWarnings(m) {
+ * ceiling, each as its `kind` and the warning's `text`. */
+function machineCrossings(m) {
   const r = m.resources;
   if (!r) return [];
   const GIB = 2 ** 30;
@@ -1434,24 +1499,28 @@ function machineWarnings(m) {
     const tenths = Math.ceil((bytes * 10) / GIB);
     return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
   };
-  const warnings = [];
+  const crossings = [];
   if (n(r.memory_total) && n(r.memory_available) && r.memory_total > 0) {
     const min = limits.memory_floor ?? Math.max(Math.floor(r.memory_total / 10), 2 * GIB);
     if (r.memory_available < min) {
-      warnings.push(`Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}`);
+      crossings.push({ kind: "memory", text: `Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}` });
     }
   }
   for (const disk of [r.home_disk, ...(r.worktree_disks || [])].filter(Boolean)) {
     const min = limits.disk_floor ?? Math.max(Math.floor(disk.total / 10), 10 * GIB);
     if (disk.total > 0 && disk.free < min) {
-      warnings.push(`Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}`);
+      crossings.push({ kind: "disk", text: `Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}` });
     }
   }
   const ceiling = limits.cpu_ceiling ?? 90;
   if (n(r.cpu_percent) && r.cpu_percent > ceiling) {
-    warnings.push(`CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%`);
+    crossings.push({ kind: "cpu", text: `CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%` });
   }
-  return warnings;
+  return crossings;
+}
+
+function machineWarnings(m) {
+  return machineCrossings(m).map(({ text }) => text);
 }
 
 /** A machine's row in the connected peers list: its heading with its mark (#1816), that this

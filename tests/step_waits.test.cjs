@@ -65,7 +65,7 @@ function waitingStep(t, key, text, title) {
   assert.equal(status.attrs["data-wait"], undefined, "no second look for one status");
   assert.equal(chip.attrs["data-wait"], undefined, "no second look for one status");
   assert.equal(status.textContent, { waiting: "Waiting", needs_you: "Needs you" }[key]);
-  const detail = text.replace(/^Waiting (?=on |to |for )/, "");
+  const detail = text.replace(/^Waiting(?:: | (?=on |to |for ))/, "");
   assert.equal(byClass(task, "status-detail")?.textContent,
     text === "Waiting" || detail === "for you" ? undefined : detail);
   assert.equal(status.attrs.title, title);
@@ -147,6 +147,19 @@ waitingStep(step({ phase: "pull_request", waiting: "retry" }), "waiting", "Waiti
 waitingStep(step({ waiting: "peer" }), "waiting", "Waiting for its peer", "Waiting for the peer to finish its work");
 waitingStep(step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" }),
   "waiting", "Queued for a slot", "Waiting for a free task slot on its peer");
+// Held by its peer's machine, it says so in the words of the peer's badge (#4247); its progress
+// line keeps what was measured.
+for (const [round, said, words, text] of [
+  ["", "waiting for memory: 4.7 GiB available, the floor is 6.4 GiB", "waiting for memory", "Waiting for memory"],
+  ["CI fix 1 of 3: ", "waiting for disk space: 8.2 GiB free, the floor is 10 GiB", "waiting for disk", "Waiting for disk"],
+  ["", "waiting for the processors: 95% busy over the last minute, the ceiling is 90%", "waiting for CPU", "Waiting for CPU"],
+  ["", "waiting for a check slot on this machine", "waiting for a check slot", "Waiting for a check slot"],
+  ["", "waiting for a free slot on this machine: 5 of 5 in use", "machine at 5 of 5", "Waiting: machine at 5 of 5"],
+]) {
+  const task = waitingStep(step({ phase: "queued", text: `${round}${said} (next in line)` }),
+    "waiting", text, `Held by its peer's machine: ${words}`);
+  assert.ok(byClass(task, "task-progress").textContent.includes(said), byClass(task, "task-progress").textContent);
+}
 // A squad step whose member's folder is busy (#1286): waiting for a folder, not running.
 waitingStep(step({ phase: "queued", waiting: "folder",
   text: "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)" }),

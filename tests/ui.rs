@@ -22274,7 +22274,8 @@ fn a_waiting_pull_requests_plan_graph_card_warns_of_the_check_it_left_to_ci() {
 /// A waiting step's card on the plan graph says what it waits for (#1399), for each kind of
 /// wait: the plan's wait: issues and whether each is open, and the plans it waits for (or that
 /// it waits for you); the steps before it that haven't ended; its owner's pause of the step or
-/// the plan; a free slot on its peer, CI, a person, the merge, GitHub, a sign-off's approver
+/// the plan; a free slot on its peer, or what its peer's machine holds it for in the words of
+/// the peer's badge (#4247); CI, a person, the merge, GitHub, a sign-off's approver
 /// (or you) and the steps a sign-off sent back; each with how long it has waited where that is
 /// known, its waiting icon, and the same in its accessible name.
 #[test]
@@ -26111,7 +26112,8 @@ fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
 }
 
 /// Connected peers distinguishes busy and off-slot work, colors waits on GitHub or its
-/// team apart from waits for its owner, and shows your task progress.
+/// team apart from waits for its owner, and shows your task progress. A peer with free slots
+/// says what holds its queue (#4247).
 #[test]
 fn peer_badges_show_work_waiting_outside_task_slots() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
