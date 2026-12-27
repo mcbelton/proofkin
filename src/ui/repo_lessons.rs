@@ -692,7 +692,7 @@ fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
 }
 
 pub(super) fn watch(shared: &AppState) {
-    let mut changed = repo_lessons::PULLS_CHANGED.subscribe();
+    let mut changed = repo_lessons::pull_changes(&shared.info.profile.dir);
     let weak = Arc::downgrade(shared);
     let wake = shared.lessons.wake.clone();
     tokio::spawn(async move {
@@ -1267,7 +1267,9 @@ mod tests {
     #[tokio::test]
     async fn lessons_pulls_explains_an_older_pull_saved_before_its_first_look() {
         let boss = super::super::images::tests::boss().await;
-        save_open(&boss.server.shared.profile_now());
+        let s = &boss.server.shared;
+        let mut profile = s.profile_now();
+        save_open(&profile);
         let (status, body) = boss.get("/api/lessons/pulls").await;
         assert_eq!(status, 200, "{body}");
         let pull = &body["pulls"][0]["pull_request"];
@@ -1275,11 +1277,35 @@ mod tests {
         assert_eq!(pull["repair_needed"], false);
         assert!(pull.get("repair").is_none());
         let next = DateTime::parse_from_rfc3339(pull["next_look"].as_str().unwrap()).unwrap();
+
+        // Turning lessons off changes the open pull through Store::update. The same
+        // repository in another profile must not prompt this boss's first look.
+        let root = tempfile::tempdir().unwrap();
+        let other = Profile::open_in(root.path(), "boss").unwrap();
+        let boss_changes = repo_lessons::pull_changes(&profile.dir);
+        let other_changes = repo_lessons::pull_changes(&other.dir);
+        save_open(&other);
+        assert!(repo_lessons::set_on(&other, &app(), false, &owner(s), "test").unwrap());
+        assert!(other_changes.has_changed().unwrap());
+        assert!(!boss_changes.has_changed().unwrap());
         let (_, again) = boss.get("/api/lessons/pulls").await;
         assert_eq!(
             again["pulls"][0]["pull_request"]["next_look"],
             next.to_rfc3339()
         );
+        assert!(s.lessons.looks.lock().unwrap()["app"].fresh);
+
+        // The boss's own change must wake the scan, even via another path to its folder.
+        profile.dir = profile.dir.join("repo-lessons").join("..");
+        assert!(repo_lessons::set_on(&profile, &app(), false, &owner(s), "test").unwrap());
+        assert!(boss_changes.has_changed().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.lessons.looks.lock().unwrap().contains_key("app") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the boss should stop tracking its disabled pull");
     }
 
     #[tokio::test]

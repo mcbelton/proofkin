@@ -50,6 +50,7 @@ use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap};
@@ -2069,8 +2070,30 @@ struct Store {
 }
 
 /// A plan can open, replace or close a pull between the web UI's scheduled looks.
-pub(crate) static PULLS_CHANGED: LazyLock<tokio::sync::watch::Sender<()>> =
-    LazyLock::new(|| tokio::sync::watch::Sender::new(()));
+static PULL_WATCHERS: Mutex<BTreeMap<PathBuf, watch::Sender<()>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn pull_changes(profile_dir: &Path) -> watch::Receiver<()> {
+    let mut watchers = PULL_WATCHERS.lock().unwrap();
+    watchers.retain(|_, sender| sender.receiver_count() > 0);
+    watchers
+        .entry(profile_dir.to_owned())
+        .or_insert_with(|| watch::Sender::new(()))
+        .subscribe()
+}
+
+fn pulls_changed(profile_dir: &Path) {
+    // Resolve aliases after the write: the profile folder may not exist at subscription.
+    let watchers = PULL_WATCHERS.lock().unwrap().clone();
+    for (dir, sender) in watchers {
+        if dir == profile_dir
+            || dir
+                .canonicalize()
+                .is_ok_and(|dir| profile_dir.canonicalize().is_ok_and(|path| path == dir))
+        {
+            sender.send_replace(());
+        }
+    }
+}
 
 pub(crate) fn open_pull(profile: &Profile, repo: &Repo) -> Result<Option<LessonsPull>> {
     let store = Store::read(&profile.dir, repo)?;
@@ -2114,7 +2137,7 @@ impl Store {
         let result = edit(&mut store);
         write_atomic(&path, &serde_json::to_vec_pretty(&store)?)?;
         if open(&store) != before {
-            PULLS_CHANGED.send_replace(());
+            pulls_changed(profile_dir);
         }
         Ok(result)
     }
