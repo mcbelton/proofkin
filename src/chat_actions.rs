@@ -681,13 +681,13 @@ static DATE_TIME: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The owner's time zone, which the times of the steps are proposed in: this agent's, by its
-/// IANA name (which Microsoft Graph's `timeZone` takes), else UTC.
+/// Windows name (Microsoft Graph's `timeZone` takes only some IANA names), else UTC.
 pub fn owner_zone() -> String {
-    crate::schedule::local_zone_name().unwrap_or_else(|| "UTC".to_owned())
+    crate::windows_zones::local()
 }
 
 /// Microsoft Graph's dateTimeTimeZone:
-/// `{"dateTime":"2026-05-04T15:00:00","timeZone":"Europe/Paris"}`.
+/// `{"dateTime":"2026-05-04T15:00:00","timeZone":"Romance Standard Time"}`.
 fn date_time(value: Option<&Value>, what: &str) -> Result<(), String> {
     let refused = || {
         format!(
@@ -1733,6 +1733,10 @@ pub struct Action {
     /// other kind: what switching back restores (see [`Action::edit`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switched_from: Option<SwitchedFrom>,
+    /// For a meeting, that it had attendees before the owner first edited it: without them it
+    /// waits for one (see [`Action::waits_for`]), where an event for the owner alone doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_others: bool,
 }
 
 /// The draft an action had as the other kind, before the owner switched it.
@@ -1880,14 +1884,14 @@ impl Action {
     }
 
     /// What the draft itself lacks to be signed off, if anything: a meeting with others (an
-    /// online one, or one whose attendees were all left out) waits for an attendee, which the
-    /// owner adds. An event for the owner alone doesn't.
+    /// online one, one proposed with attendees, or one whose attendees were all left out) waits
+    /// for an attendee, which the owner adds. An event for the owner alone doesn't.
     pub fn waits_for(&self) -> Option<Missing> {
         let online = get_at(self.change.body.as_ref(), &["isOnlineMeeting"])
             .and_then(Value::as_bool)
             .unwrap_or_default();
         (self.kind == Kind::EventCreate
-            && (online || !self.left_out.is_empty())
+            && (online || self.with_others || !self.left_out.is_empty())
             && self.recipients().is_empty())
         .then_some(Missing::Attendee)
     }
@@ -1988,7 +1992,8 @@ impl Action {
 
     /// Makes a reminder a meeting, or a meeting a reminder (`kind`). A reminder it was before
     /// comes back as it was. So does a meeting, with its attendees, unless the owner edited the
-    /// reminder since: the meeting is then made from what the reminder says now.
+    /// reminder since: the meeting is then made from what the reminder says now. The caller holds
+    /// the draft to its new kind's rules, once the edit's other fields are applied.
     fn switch(&mut self, kind: Kind) -> Result<(), String> {
         if self.kind.other() != Some(kind) {
             return Err(format!(
@@ -2019,8 +2024,6 @@ impl Action {
             };
             (change, true)
         };
-        changes::check(&change)?;
-        kind.check(&change)?;
         let was = std::mem::replace(&mut self.change, change);
         self.switched_from = Some(SwitchedFrom {
             change: was,
@@ -2048,7 +2051,10 @@ impl Action {
             kind: None,
             ..edit.clone()
         };
-        if fields != Edit::default() {
+        if fields == Edit::default() {
+            changes::check(&edited.change)?;
+            edited.kind.check(&edited.change)?;
+        } else {
             edited.edit_fields(&fields)?;
         }
         *self = edited;
@@ -2156,6 +2162,9 @@ impl Action {
         };
         changes::check(&change)?;
         self.kind.check(&change)?;
+        if self.kind == Kind::EventCreate && !self.edited && !self.recipients().is_empty() {
+            self.with_others = true;
+        }
         self.change = change;
         self.edited = true;
         Ok(())
@@ -2170,6 +2179,7 @@ impl Action {
         let mut view = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
         if let Some(kept) = view.as_object_mut() {
             kept.shift_remove("switched_from");
+            kept.shift_remove("with_others");
         }
         let open = self.state == Status::Draft;
         let missing = missing.filter(|_| open);
@@ -2324,6 +2334,7 @@ fn from_proposal(
         first_draft: None,
         first_target: None,
         switched_from: None,
+        with_others: false,
     })
 }
 
@@ -2461,7 +2472,8 @@ pub fn prompt(
          links.\n\
          - Your owner's time zone is {zone}. Write each `start` and `end` as the local time \
          there, without an offset, with `\"timeZone\":\"{zone}\"`, and convert to it a time \
-         given in another zone.\n\n\
+         given in another zone. That is the zone's Windows name: where the zone has daylight \
+         saving time, it applies, though the name says \"Standard\".\n\n\
          ## How to write them\n\n\
          One fenced block, opened with ```{FENCE} and closed with ```, one JSON object a \
          line: `kind`, `target` (what it acts on, as your owner knows it), `summary` (one \
@@ -3556,7 +3568,7 @@ mod tests {
     /// time zone, whatever it is.
     #[test]
     fn the_model_is_shown_times_in_the_owners_time_zone() {
-        for zone in ["America/New_York", "UTC"] {
+        for zone in ["Eastern Standard Time", "UTC"] {
             let toolbox = crate::chat_tools::Toolbox::default();
             let text = prompt(QUESTION, "the model", "Yes.", &[], &[], &toolbox, zone);
             assert!(
@@ -3571,8 +3583,9 @@ mod tests {
     }
 
     /// A meeting with others waits for an attendee: one proposed without any, one whose only
-    /// attendee quoted content names, and one whose last attendee the owner removes. An event
-    /// for the owner alone and a reminder don't wait.
+    /// attendee quoted content names, and one whose last attendee the owner removes, online or
+    /// not. An event for the owner alone, also once an attendee the owner added is removed, and
+    /// a reminder don't wait.
     #[test]
     fn only_a_meeting_with_others_waits_for_an_attendee() {
         let because = "discuss the numbers";
@@ -3612,7 +3625,22 @@ mod tests {
         assert_eq!(quoted.left_out, ["eve@evil.example"]);
         assert_eq!(quoted.waits_for(), Some(Missing::Attendee));
 
-        assert_eq!(made("event_create", json!({})).waits_for(), None);
+        let mut in_person = made(
+            "event_create",
+            json!({ "attendees": people("bob@contoso.example") }),
+        );
+        assert_eq!(in_person.waits_for(), None);
+        for list in [&["ana@contoso.example"][..], &[]] {
+            in_person.edit(&attendees(list)).unwrap();
+        }
+        assert_eq!(in_person.waits_for(), Some(Missing::Attendee));
+
+        let mut solo = made("event_create", json!({}));
+        assert_eq!(solo.waits_for(), None);
+        for list in [&["bob@contoso.example"][..], &[]] {
+            solo.edit(&attendees(list)).unwrap();
+        }
+        assert_eq!(solo.waits_for(), None);
         let reminder = made("reminder_create", json!({ "isReminderOn": true }));
         assert_eq!(reminder.waits_for(), None);
     }
@@ -3722,5 +3750,37 @@ mod tests {
                     "attendees": [] })
         );
         assert_eq!(action.waits_for(), Some(Missing::Attendee));
+    }
+
+    /// A reminder's longest text is too long as an agenda: the switch alone is refused and
+    /// changes nothing, and one with a text of its own is held to that text.
+    #[test]
+    fn a_switch_is_held_to_the_text_given_with_it() {
+        let because = "discuss the numbers";
+        let grounds = Grounds::new("I want to discuss the numbers", "Bob has them.", &[]);
+        let change = json!({
+            "tool": "create_entity", "path": "/me/events",
+            "body": {
+                "subject": "Discuss the numbers", "isReminderOn": true,
+                "body": { "contentType": "text", "content": "a".repeat(MAX_TEXT_CHARS) },
+                "start": time("2026-05-04T15:00:00"), "end": time("2026-05-04T15:30:00"),
+            },
+        });
+        let step = proposal("reminder_create", because, change);
+        let mut action = check(vec![step], &grounds, 7, 1).remove(0);
+        let reminder = action.clone();
+        let to_meeting = |text: Option<String>| Edit {
+            kind: Some(Kind::EventCreate),
+            text,
+            ..Edit::default()
+        };
+        for text in [None, Some("b".repeat(MAX_TEXT_CHARS + 1))] {
+            assert!(action.edit(&to_meeting(text)).is_err());
+            assert_eq!(action, reminder);
+        }
+        let text = "b".repeat(MAX_TEXT_CHARS);
+        action.edit(&to_meeting(Some(text.clone()))).unwrap();
+        assert_eq!(action.kind, Kind::EventCreate);
+        assert_eq!(action.fields()["text"], text);
     }
 }

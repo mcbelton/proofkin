@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::audit::{AuditLog, AuditRecord, ChatActionOutcome, ChatActionRecord};
-use proofkin::chat_actions::Kind;
+use proofkin::chat_actions::{Kind, owner_zone};
 use proofkin::profile::{WorkIqAccount, WorkIqChanges, WorkIqConnection};
 use proofkin::ui::{self, UiInfo};
 use proofkin::workiq::audit::{FILE, read};
@@ -161,7 +161,7 @@ fn asked_in(prompt: &str) -> &str {
 fn event_steps(prompt: &str) -> Vec<Value> {
     let zone = prompt
         .split_once("Your owner's time zone is ")
-        .and_then(|(_, rest)| rest.split_once(". "))
+        .and_then(|(_, rest)| rest.split_once(". Write "))
         .map_or("", |(zone, _)| zone);
     let event = |kind: &str, because: &str, subject: &str, text: &str, more: Value| {
         let at = |time: &str| json!({ "dateTime": time, "timeZone": zone });
@@ -234,11 +234,6 @@ fn event_steps(prompt: &str) -> Vec<Value> {
         ],
         _ => Vec::new(),
     }
-}
-
-/// The time zone the next steps' times are in: this agent's, else UTC.
-fn owner_zone() -> String {
-    proofkin::schedule::local_zone_name().unwrap_or_else(|| "UTC".into())
 }
 
 /// The fake Work IQ CLI at a path of its own, started as the real one is (`workiq.cmd` on

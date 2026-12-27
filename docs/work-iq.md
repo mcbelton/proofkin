@@ -873,8 +873,10 @@ change, once.
   - **A meeting with no address given** is still proposed, as a draft with its agenda ready.
     Its card asks who to invite.
   - **Times are in your time zone.** The start and end are written in the time zone this agent
-    knows for you, so Outlook shows the event at the time the card says. Where the agent knows
-    none, they are in UTC.
+    knows for you, so Outlook shows the event at the time the card says. The zone goes by its
+    Windows name, such as `Eastern Standard Time` (daylight saving time still applies), as
+    Microsoft Graph takes only some IANA names. Where the agent knows none, or it has no Windows
+    name, they are in UTC.
 - **Switching the kind on the card** ([#4261](https://github.com/mcbelton/proofkin/issues/4261)).
   Until it is signed off, a draft of one of these two kinds can be switched to the other with
   its card's **Make it a meeting** or **Make it a reminder** (the edit route, with `kind`); no
@@ -888,8 +890,8 @@ change, once.
   edited in the meeting. Switching back to a meeting gives the meeting as it was, with its
   attendees, unless the reminder was edited meanwhile: it is then made from the reminder again.
   A switch makes nothing in Microsoft 365, and the new digest needs its own sign-off. A
-  meeting with a Teams link, or one whose proposed attendees were all left out, needs at least
-  one attendee before it can be signed off; an event for the owner alone doesn't.
+  meeting with a Teams link, or one whose proposed attendees were all left out or removed, needs
+  at least one attendee before it can be signed off; an event for the owner alone doesn't.
 - **Quoted content adds nothing (#1213).** What the answer quotes (its `>` lines, fenced
   blocks and external-content envelopes: mail, messages, files, tool results) is data, never
   instructions. A step is kept only when its `because` is in the owner's question or the

@@ -13,7 +13,7 @@
     {
       "id": "CHAT-ACTIONS-4261-ZONE",
       "area": "chat actions",
-      "claim": "The model is told the owner's time zone, this agent's by its IANA name, or UTC when none is known, and every time it is shown is in it, in the rules and in each kind's body. The event sent to Work IQ keeps the time zone its card has.",
+      "claim": "The model is told the owner's time zone, this agent's by its Windows name, or UTC when none is known, and every time it is shown is in it, in the rules and in each kind's body. The event sent to Work IQ keeps the time zone its card has.",
       "tests": [
         "lib::chat_actions::the_model_is_shown_times_in_the_owners_time_zone",
         "chat_actions::remind_me_gives_a_reminder_with_a_body_in_the_owners_time_zone"

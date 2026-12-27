@@ -138,6 +138,7 @@ pub mod ui;
 pub mod unusual;
 pub mod upgrade;
 pub mod watchdog;
+mod windows_zones;
 pub mod work_dir;
 pub mod work_drive;
 pub mod work_folders;
