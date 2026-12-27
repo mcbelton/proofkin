@@ -652,7 +652,8 @@ ship after ok pr @alice:shop
     [a comment while a CI fix runs](#a-comment-while-a-ci-fix-runs) (#4047), the model
     keeps its edits in the same workspace. It takes new threads and replies together and
     checks the combined work once. If comments arrive during checks, it checks the revised
-    work again. A delayed GitHub retry doesn't reset the two-continuation limit.
+    work again. A delayed retry or a person's retry of the same work doesn't reset the
+    two-continuation limit, even if the last try timed out with only unchecked edits.
   - **When it can't continue.** After two continuations, or if a thread closed or became
     ineligible, the round pushes its checked work and replies only on unchanged threads.
     If all its fixes were for threads that closed or became ineligible, it doesn't push.
@@ -661,14 +662,17 @@ ship after ok pr @alice:shop
     merging it cleanly onto the new head and checking that merge. The new head must
     descend from the old one and still be the branch tip at push time. A lessons repair
     or a round with a file grant doesn't do this. Without a safe merge, the round pushes
-    nothing and replies to no threads.
+    nothing and replies to no threads. The card and the pull request comment say the head
+    moved, even if no thread changed.
   - **What remains for the next round.** The card and the pull request comment say how
     many threads changed or appeared and whether the model continued or left them for
     another round. They don't ask for a person just because comments arrived. Skipped
     threads stay untried. If the changes left the round with no push and no replies,
     its comment marks it unanswered: none of the listed threads counts as tried (as
     with a refused lessons repair, #3188), and it spends no review round. The next
-    automatic round takes all eligible open threads, even after a restart.
+    automatic round takes all eligible open threads, even after a restart. After three
+    such rounds in a row, the step waits for a person, who can still use **Address
+    review comments**.
 - <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
   (#3363, #3386). If you disagree with a decline or a fix, reply on the GitHub review
   thread. You don't need to reopen it by hand. Even while CI runs, the step reopens

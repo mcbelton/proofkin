@@ -533,6 +533,7 @@ pub(super) async fn kept_review(
             replied: false,
             resolved: false,
             answered: false,
+            followed_up: false,
         });
     }
     let mut report = result.details;
@@ -3912,13 +3913,6 @@ impl Inner {
                 *last_note = note;
             }
         };
-        // Resume under the key of the checked work. The fresh snapshot may have
-        // gained comments or lost threads while GitHub was unavailable (#1588).
-        let kept = rounds.kept_threads(&tip.commit);
-        let mut pending: Vec<_> = match &kept {
-            Some(threads) => threads.iter().collect(),
-            None => reviews.candidates.iter().chain(&reviews.replied).collect(),
-        };
         let exhausted = rounds.reviews_exhausted();
         let no_model = self
             .executor
@@ -3926,6 +3920,20 @@ impl Inner {
             .is_none_or(|e| e.providers().is_empty());
         let can_retry =
             !no_model && (!reviews.candidates.is_empty() || !reviews.replied.is_empty());
+        // Resume under the key of the checked work, or of the edits a stopped try left. The
+        // fresh snapshot may have gained comments or lost threads since (#1588). A person's
+        // new ask takes every open thread, so it only goes on with checked work.
+        let asked = address.is_some()
+            || (retrying.is_none() && *retry_requested && can_retry && rounds.exhausted());
+        let kept = rounds.kept_threads(&tip.commit).or_else(|| {
+            (!asked)
+                .then(|| rounds.edited_threads(&tip.commit, reviews))
+                .flatten()
+        });
+        let mut pending: Vec<_> = match &kept {
+            Some(threads) => threads.iter().collect(),
+            None => reviews.candidates.iter().chain(&reviews.replied).collect(),
+        };
         // Address review comments (#1388): a round on every open thread its rounds act on,
         // the declined ones included, even after the automatic rounds stopped.
         let mut moved_on = false;
@@ -3979,6 +3987,7 @@ impl Inner {
                 ReviewPoll::NoChange
             });
         }
+        rounds.carry_edits(&tip.commit, &pending);
         // A round whose earlier try kept the model's checked work goes on without the model,
         // whatever rounds are left (#1588).
         let goes_on = rounds.review_retry(&pending).kept.is_some();
@@ -3986,6 +3995,11 @@ impl Inner {
             None
         } else if exhausted && !manual {
             Some("the pull request's review rounds are used up")
+        } else if rounds.reviews_unsettled() && !manual && kept.is_none() {
+            Some(
+                "3 review rounds in a row pushed and answered nothing, because the pull request \
+                 kept changing",
+            )
         } else if no_model {
             Some("this agent serves no model provider")
         } else {
@@ -4131,14 +4145,13 @@ impl Inner {
         // person (#1588).
         let (based_on, pushed, head, summary, mark, needs_person, fact) = match result {
             Ok(None) => {
-                let mut changes = std::mem::take(&mut retry.review);
+                let changes = std::mem::take(&mut retry.review);
                 *retry = RetryRound::default();
-                if changes.left.is_empty() && changes.continued.is_empty() {
+                if changes.left.is_empty() && changes.continued.is_empty() && !changes.head_moved {
                     return Ok(ReviewPoll::RefreshHead);
                 }
                 // No safe push on the new head. Not even the unchanged threads got replies.
                 tried.clear();
-                changes.head_moved = true;
                 change_note = review_change_note(&changes, false, false);
                 (
                     tip.commit.clone(),
@@ -4169,11 +4182,13 @@ impl Inner {
             // goes on with the model's checked work if the try kept it (#1588).
             Err(error) if retry.defer_transient(&error, pulls) => {
                 let wait = retry.scheduled().clone();
+                retry.review.edits =
+                    self.review_edits(id, task_id, retry.kept.is_some(), tip, &reviewing);
                 // A later try must find the kept work under the revised thread key,
                 // including after some replies have already landed (#1588).
-                if reviews::review_key(&pending) != reviews::review_key(&tried) {
-                    let moved = std::mem::take(retry);
-                    *rounds.review_retry(&tried) = moved;
+                rounds.move_review_retry(&pending, &tried);
+                if let Some(request) = retrying {
+                    request.comments = reviews::review_key(&tried);
                 }
                 return Err(wait);
             }
@@ -4196,6 +4211,15 @@ impl Inner {
                 let posted = kept.as_ref().is_some_and(KeptRound::posted);
                 let lessons_blocked = format!("{error:#}").contains(crate::pulls::LESSONS_BLOCKED);
                 let count = posted || (Stop::of(&error).is_none() && !lessons_blocked);
+                if count {
+                    tried.retain(|thread| !retry.review.left.skips(&thread.id));
+                    *retry = RetryRound::default();
+                } else {
+                    // A person's retry goes on from the edits, with what the round learned.
+                    retry.review.edits =
+                        self.review_edits(id, task_id, kept.is_some(), tip, &reviewing);
+                    rounds.move_review_retry(&pending, &tried);
+                }
                 let (based_on, pushed, fact) = match kept {
                     Some(kept) => {
                         let tip = kept.tip().cloned().filter(|_| kept.pushed);
@@ -4272,6 +4296,20 @@ impl Inner {
         })
     }
 
+    /// What a stopped review round's next try goes on from when it has no checked work: the
+    /// head and `threads` its edits were for, if the round handed any on.
+    fn review_edits(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        checked: bool,
+        tip: &PullHead,
+        threads: &[ReviewThread],
+    ) -> Option<(String, Vec<ReviewThread>)> {
+        let handed = !checked && self.pull_asks(id, task_id)?.keeps_round();
+        handed.then(|| (tip.commit.clone(), threads.to_vec()))
+    }
+
     /// A try of a review round. `None` means the head moved and no work was posted.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
@@ -4321,7 +4359,8 @@ impl Inner {
         match retry.kept.as_mut().map(|kept| kept.on_head(&tip.commit)) {
             None | Some(KeptOn::GoesOn) => {}
             // The head moved before the round pushed or replied: the model works on the new one.
-            Some(KeptOn::Redo) => retry.kept = None,
+            // What the old one's work was refused no longer counts.
+            Some(KeptOn::Redo) => retry.discard_review_work(),
             Some(KeptOn::Has(on)) => {
                 if wt.commit_on(&on, &tip.commit).await?.is_none() {
                     let short: String = on.chars().take(7).collect();
@@ -4340,6 +4379,29 @@ impl Inner {
             self.pull_progress(id, task_id, opened, &note);
             (None, None)
         } else {
+            match retry.review.edits.take() {
+                Some((head, threads)) if head == tip.commit => {
+                    // Comments that came while the try waited revise the round, within its limit.
+                    let (_, current) = match watch.read(&share.name).await {
+                        Ok(read) => read,
+                        Err(error) => {
+                            retry.review.edits = Some((head, threads));
+                            return Err(error);
+                        }
+                    };
+                    let before: Vec<_> = threads.iter().collect();
+                    let changes = ThreadChanges::between(&before, &current);
+                    let can_continue = allow.is_empty() && !retry.review.granted;
+                    if !changes.is_empty() && retry.updates.review(&changes, can_continue) {
+                        retry.revise_reviews(reviewing, changes);
+                    }
+                }
+                Some(_) => retry.discard_review_work(),
+                None => {}
+            }
+            if let Some(refusals) = &retry.review_refusals {
+                refusals.granted(allow);
+            }
             let (merged, fetched) = Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
             retry.pull_changes = wt
                 .pull_proofkin_files(fetched.as_deref(), &tip.commit)
@@ -4360,6 +4422,9 @@ impl Inner {
                     (&retry.pull_changes, allow),
                 )
                 .await;
+            if handed.is_none() {
+                retry.discard_review_work();
+            }
             (merged, handed)
         };
         loop {
@@ -4497,10 +4562,14 @@ impl Inner {
                     head.id == tip.id && head.branch == tip.branch && head.commit == *expected
                 })
             {
+                retry.review.left = changes.unwrap_or_default();
                 if kept.posted() {
                     bail!("the pull request closed or its head changed while addressing comments");
                 }
-                retry.review.left = changes.unwrap_or_default();
+                let moved = status
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| head.commit != *expected);
                 let Some(head) = status.head.filter(|head| {
                     !retry.review.head_moved
                         && head.id == tip.id
@@ -4513,6 +4582,7 @@ impl Inner {
                         && !retry.review.granted
                         && self.lessons_repair(id, task_id).is_none()
                 }) else {
+                    retry.review.head_moved |= moved;
                     return Ok(None);
                 };
                 let Some((merged, timed_out)) = Box::pin(self.review_on_new_head(
@@ -4524,10 +4594,12 @@ impl Inner {
                     (&repo, &creds),
                     &head,
                     kept,
+                    &mut retry.loaded,
                     pulls.maintenance_check_timeout(),
                 ))
                 .await?
                 else {
+                    retry.review.head_moved |= moved;
                     return Ok(None);
                 };
                 let note = timed_out_note(&timed_out);
@@ -4655,7 +4727,9 @@ impl Inner {
         }
         // A decline stays open, but don't announce a person wait from the old
         // snapshot when the next poll has fresh comments to address first.
-        let more = !retry.review.left.new.is_empty() || !retry.review.left.changed.is_empty();
+        let more = !retry.review.left.new.is_empty()
+            || !retry.review.left.changed.is_empty()
+            || kept.replies.iter().any(|reply| reply.followed_up);
         if kept.commit.is_none()
             && !more
             && kept

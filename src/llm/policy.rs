@@ -1133,6 +1133,14 @@ impl WriteRefusals {
     pub(crate) fn records(&self) -> Vec<WriteRefusal> {
         self.records.lock().unwrap().clone()
     }
+
+    /// Drops the refusals of `files`, which the owner has granted since.
+    pub(crate) fn granted(&self, files: &[String]) {
+        self.records
+            .lock()
+            .unwrap()
+            .retain(|refusal| !files.iter().any(|file| refusal.matches(file)));
+    }
 }
 
 impl WriteRefusal {

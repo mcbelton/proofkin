@@ -189,6 +189,8 @@ pub(crate) struct ReviewChanges {
     pub(crate) left: ThreadChanges,
     pub(crate) head_moved: bool,
     pub(crate) granted: bool,
+    /// The head and threads behind the edits a stopped try handed on before its checks passed.
+    pub(crate) edits: Option<(String, Vec<ReviewThread>)>,
 }
 
 /// A fresh snapshot for each new or changed concern. A resolved thread or one no
@@ -336,6 +338,8 @@ pub(crate) struct KeptReply {
     /// Whether someone answered the round's reply, or resolved the thread, before the round
     /// resolved it: the round then leaves the thread as they left it.
     pub(crate) answered: bool,
+    /// Whether the thread, already replied to, has a newer comment for the next round.
+    pub(crate) followed_up: bool,
 }
 
 impl KeptReply {
@@ -427,6 +431,9 @@ impl KeptRound {
             } else if reply.replied && reply.resolves() {
                 reply.answered = true;
             }
+            reply.followed_up = reply.replied
+                && changes.changed.iter().any(|t| t.id == reply.thread.id)
+                && current.candidates.iter().any(|t| t.id == reply.thread.id);
             if reply.replied {
                 changes.changed.retain(|t| t.id != reply.thread.id);
                 changes.unavailable.retain(|id| *id != reply.thread.id);
@@ -518,7 +525,7 @@ impl RetryRound {
     }
 
     /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
-    /// for the next try to go on with (#1588).
+    /// for the next try to go on with (#1588), checked or only edited.
     pub(crate) fn restart(&mut self) {
         if self.kept.is_some() {
             // A request can bring the next try forward, not renew the continuation
@@ -527,9 +534,28 @@ impl RetryRound {
             self.load_waits = 0;
             self.wait = None;
             self.done = false;
+        } else if self.review.edits.is_some() {
+            // The grant belonged to the stopped request. The new one sets its own.
+            self.review.granted = false;
+            *self = Self {
+                updates: std::mem::take(&mut self.updates),
+                review: std::mem::take(&mut self.review),
+                review_refusals: self.review_refusals.take(),
+                ..Self::default()
+            };
         } else {
             *self = Self::default();
         }
+    }
+
+    /// Forgets a review round's earlier work, which its next model run starts without. The
+    /// round keeps its count of continuations.
+    pub(crate) fn discard_review_work(&mut self) {
+        self.kept = None;
+        self.review_refusals = None;
+        self.review.edits = None;
+        self.review.continued.clear();
+        self.review.left = ThreadChanges::default();
     }
 
     pub(crate) fn waiting(&self) -> Option<&RetryWait> {
@@ -739,10 +765,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, WorkFailed, why_failed,
+        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, ThreadChanges, WorkFailed,
+        why_failed,
     };
     use crate::github::Transient;
     use crate::llm::Access;
+    use crate::llm::policy::WriteRefusals;
 
     #[test]
     fn smaller_test_batches_are_compared_with_the_base_again() {
@@ -940,6 +968,51 @@ mod tests {
         retry.restart();
         assert!(retry.waiting().is_none() && !retry.already_tried());
         assert_eq!(retry.kept.map(|kept| kept.commit), Some(Some(commit)));
+    }
+
+    /// A person's retry of a review round keeps its two continuations and what its edits were
+    /// refused, whether the stopped try had checked work or only edits. Work dropped for a new
+    /// head takes its refusals with it, but not the count.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_keeps_the_continuation_limit_and_refusals_of_checked_or_edited_work() {
+        let head = "a".repeat(40);
+        let kept = KeptRound {
+            head: head.clone(),
+            check: None,
+            merged: None,
+            commit: Some("b".repeat(40)),
+            pushed: false,
+            access: Access::Full,
+            status: String::new(),
+            report: String::new(),
+            replies: Vec::new(),
+            fact: None,
+            late: None,
+        };
+        let stop: anyhow::Error = MachineStop("the model timed out".to_owned()).into();
+        let changes = ThreadChanges::default();
+        for (kept, edits) in [(Some(kept), None), (None, Some((head, Vec::new())))] {
+            let mut retry = RetryRound {
+                kept,
+                review_refusals: Some(WriteRefusals::new(true)),
+                ..RetryRound::default()
+            };
+            retry.review.edits = edits;
+            assert!(retry.updates.review(&changes, true));
+            assert!(retry.updates.review(&changes, true));
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
+
+            retry.restart();
+            assert!(retry.waiting().is_none() && !retry.already_tried());
+            assert!(retry.kept.is_some() || retry.review.edits.is_some());
+            assert!(retry.review_refusals.is_some());
+            assert!(!retry.updates.review(&changes, true));
+
+            retry.discard_review_work();
+            assert!(retry.kept.is_none() && retry.review.edits.is_none());
+            assert!(retry.review_refusals.is_none());
+            assert!(!retry.updates.review(&changes, true));
+        }
     }
 
     /// Issue #1588: a CI fix's try goes on with the fix an earlier try kept only for the failed

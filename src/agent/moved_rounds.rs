@@ -78,6 +78,12 @@ impl PullAsks {
         }
     }
 
+    /// Whether the round's stopped try handed its edits on to the next ([`Self::keep_round`]).
+    pub(super) fn keeps_round(&self) -> bool {
+        let round = self.round.lock().unwrap();
+        round.as_ref().is_some_and(|round| round.stopped.is_some())
+    }
+
     /// What the round's last try here kept for its next try ([`Self::keep_round`]), once its
     /// worktree went: why it stopped, and the round, as a move hands one on. Taken once.
     fn take_kept(&self) -> Option<(String, MovedRound)> {

@@ -3565,6 +3565,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         (repo, creds): (&Repo, &GithubCredentials),
         head: &PullHead,
         kept: &KeptRound,
+        loaded: &mut Option<String>,
         timeout: Duration,
     ) -> Result<Option<(String, Vec<CheckResult>)>> {
         let Some(commit) = kept.tip() else {
@@ -3581,6 +3582,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         else {
             return Ok(None);
         };
+        let mut scratch = RetryRound::default();
         let checked = Box::pin(self.check_clean_merge(
             id,
             task_id,
@@ -3589,11 +3591,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             wt,
             signed,
             &head.commit,
-            &mut RetryRound::default(),
+            &mut scratch,
             timeout,
             MergeTimeout::LeaveToCi,
         ))
-        .await?;
+        .await;
+        *loaded = scratch.loaded;
+        let checked = checked?;
         Ok((checked.unverified.is_none() && checked.changed.is_empty())
             .then_some((merged, checked.timed_out)))
     }
