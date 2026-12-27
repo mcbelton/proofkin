@@ -1708,7 +1708,11 @@ function taskNode(t, planGoing = false) {
       case "paused": return "Pause";
       case "offline": return t.availability.now ? "Take offline now" : "Take offline";
     }
-    return t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider));
+    if (t.pull_request) {
+      const pull = planStepPull(t);
+      return pull ? `Pull request #${pull.number}` : "Pull request";
+    }
+    return t.approval ? "Approval" : t.team_step ? "Team" : runs(providerLabel(t.provider));
   };
   // Its peer by the name you show it by (#1890): as words for its names, and as parts with its
   // real name in its tooltip.
@@ -2097,6 +2101,15 @@ function showStep(id) {
   taskGroupsReveal(`task:${id}`);
 }
 
+function planStepPull(s) {
+  return s.pull ?? s.card?.continuing_pull;
+}
+
+function planStepPullLabel(s) {
+  const pull = planStepPull(s);
+  return pull ? ` (#${pull.number})` : "";
+}
+
 /** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
  * and when it started. */
 function planTitle(planId, steps) {
@@ -2178,12 +2191,13 @@ function planNode(planId, steps, plans = null) {
         // how it stands.
         const said = [s.approval_wait ? null : status, pausedBy, redo?.note, progress].filter(Boolean).join(", ");
         const reveal = goesOn && typeof taskGroupsReveal === "function";
+        const pull = planStepPullLabel(s);
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           title: s.approval_wait ? chipText : detail || s.title || s.prompt,
-          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
+          "aria-label": `${[s.step + pull, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
-        }, el("span", { class: "mono", text: s.step }),
+        }, el("span", { class: "mono", text: s.step }), pull || null,
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
         chipText ? [" ", el("span", { class: "chip-review", text: chipText })] : null);
@@ -2365,6 +2379,29 @@ function planPullGroups(steps) {
 /** Plans whose overlap Details are open: the cards are drawn again on each change. */
 const openOverlaps = new Set();
 
+/** The step doing the work, even inside a collapsed family (#4176). */
+function planWaitLine(w) {
+  const { work } = w;
+  const needs = w.blocked || work?.stuck;
+  const parts = [
+    el("span", { class: `badge ${needs ? "warn" : "neutral"}`, text: needs ? "Waits for you" : "Waiting" }),
+    ...wholeWords(`${w.text}.`),
+  ];
+  if (!work) return parts;
+  const step = el("a", {
+    href: `#task-${work.task}`,
+    onclick: (e) => { e.preventDefault(); showStep(work.task); },
+  }, ...wholeWords(`Plan ${work.plan}'s ${work.step} step`));
+  return [
+    ...parts, " ", step,
+    work.pull != null ? ` (#${work.pull})` : null,
+    work.resumes_plan != null ? ` (it resumed plan ${work.resumes_plan})` : null,
+    ...peerTargetParts(work.peer, work.running ? " runs on " : " on ", ": "),
+    ...pullProgressParts(stepStatusLine(work.status, null)),
+    work.stuck && work.why !== work.status ? ` · ${work.why}` : null,
+  ];
+}
+
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
  * sentences that made it (#2346); and one short line counting the running plans and open pull
@@ -2377,8 +2414,7 @@ function planWaitParts(planId, steps) {
   // An urgent plan's first line offers it already (planUrgentWaitLine).
   const offered = planUrgentOverlapWaits(steps).length > 0;
   const parts = waits.flatMap((w, i) => [el("p", { class: "task-meta plan-waits" },
-    el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
-    `${w.text}.`,
+    ...planWaitLine(w),
     // A wait for an overlap names the files that make the plan wait; one of its own `wait:`
     // lines names none.
     w.files?.length ? waitButton(planId, w.wait, {

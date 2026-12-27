@@ -2015,6 +2015,10 @@ pub struct Progress {
     /// boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
+    /// The boss is holding a ready merge for a plan sign-off, whether or not anyone was
+    /// asked for it yet. Local to the boss: the peer still reports an ordinary merge wait.
+    #[serde(skip)]
+    pub merge_signoff: bool,
     /// For a ready pull request step whose merge the boss left to its owner because it changes
     /// `.proofkin/` (#3040): that change, which its owner may approve with Merge as owner, and
     /// whether they did. Set by the boss. Boxed, as `usual`, to keep [`Message`] small.
