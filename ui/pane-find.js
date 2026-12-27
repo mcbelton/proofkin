@@ -228,15 +228,16 @@ function paneFindTaskRecord(t) {
   const shown = typeof shownStatus === "function" ? shownStatus(t) : t.status;
   const peer = typeof peerShown === "function" ? peerShown(t.target) : t.target;
   const paused = t.paused?.plan || t.paused?.step;
+  const pull = planStepPull(t);
   return {
     text: [t.prompt ?? t.title, t.step, t.plan_run?.title, t.folder],
     numbers: [t.id],
     is: [t.status, shown, paused ? "paused" : null, t.approval ? "approval" : null, ...paneFindNeeds([t])],
     peer: [t.target, peer, t.squad, t.for_peer],
-    repo: [t.shape?.repo, t.shape?.project, paneFindRepoOf(t.pull?.url), paneFindRepoOf(t.issue?.url),
+    repo: [t.shape?.repo, t.shape?.project, paneFindRepoOf(pull?.url), paneFindRepoOf(t.issue?.url),
       paneFindRepoOf(t.plan_issue?.url)],
     plan: [t.plan],
-    pr: [t.pull?.number],
+    pr: [pull?.number],
     issue: [t.issue?.number, t.plan_issue?.number, t.plan_run?.p0_issue?.number],
     model: [t.model, t.shape?.model],
     priority: t.plan != null ? [t.plan_run?.priority ?? "normal"] : [],
