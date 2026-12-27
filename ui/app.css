@@ -756,6 +756,10 @@ textarea { resize: vertical; }
 .chat-action-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .chat-action-field label { font-size: 13px; font-weight: 600; }
 .chat-action-field :is(input, textarea) { width: 100%; }
+/* Who to invite to a meeting without attendees (#4261): its line, and Add attendees beside it, or
+   under it where the card is narrow. */
+.chat-action-invite { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-action-invite input { flex: 1 1 14rem; width: auto; min-width: 0; }
 .chat-action-form-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 /* A step through the owner's other tools (#1746): the words, plan or arguments it makes, whole, in
    a block that scrolls; and what it brought back, external content, on a dashed inset of its own. */

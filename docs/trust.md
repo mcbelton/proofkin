@@ -300,6 +300,13 @@ section is the source.
     watch or improve ([threat model, TM-10](agent-factory/design/threat-model.md#threats));
   - in Chat, a step that would approve or merge a pull request gets no card, whatever the
     model proposes ([the web UI](web-ui.md));
+  - in Chat's Next steps, a step that only the words an answer quotes point to gets no card, and
+    an attendee only they name is left out. The model is also told to take a new event's title,
+    body and kind (a reminder or a meeting) only from the question and the answer's own words.
+    No check can tell where its wording came from, so the card shows all of it, and nothing is
+    made until you sign it off. An address you add on a card is your own act: when neither the
+    question nor the answer names it, it is flagged there and shown again at sign-off
+    ([Actions from chat](work-iq.md#actions-from-chat));
   - no approve, merge or sign-off control is ever built from request content
     ([security-sensitive UX](ux-guidelines.md#security-sensitive-ux));
   - Work IQ content never approves a tool, and changes need a person's sign-off

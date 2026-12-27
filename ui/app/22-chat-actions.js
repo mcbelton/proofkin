@@ -10,7 +10,9 @@
 // The owner edits a draft's words and recipients in its card, and its button (Send, Accept,
 // Decline, …) signs off exactly the change shown, by its digest: the agent makes it once, and the
 // card says how it ended. A card whose change can't be made says what is missing, and offers its
-// draft to copy and its item to open.
+// draft to copy and its item to open. A reminder's draft can be made a meeting, and a meeting's a
+// reminder, with one button (#4261); a meeting that names no one yet asks who to invite on its
+// card, and can't be signed off until it has an attendee.
 //
 // The same answer offers next steps through the owner's other tools (#1746, src/chat_tools.rs),
 // in the same cards, sign-off and keys: a comment on a pull request or a review of it (a comment or
@@ -23,11 +25,13 @@
 
 /** What the page holds of the cards it shows, by action: the draft being edited (what was typed,
  * its error, whether it saves), the request running for one (`make`, `save`, `dismiss`,
- * `context`, or `remove <address>`), the agent's refusal of the last one, the digest of a sign-off
- * the draft had changed since (it needs a new one), the cards whose exact change is open, and a
- * reply's Context choice being made (#2826: what is ticked, its error, whether it redrafts). */
+ * `context`, `switch`, `invite`, or `remove <address>`), the agent's refusal of the last one, the
+ * digest of a sign-off the draft had changed since (it needs a new one), the cards whose exact
+ * change is open, a reply's Context choice being made (#2826: what is ticked, its error, whether it
+ * redrafts), and who a meeting without attendees is to invite (#4261: what was typed, its error). */
 const chatActions = {
   editing: new Map(), busy: new Map(), errors: new Map(), resign: new Map(), exact: new Set(), context: new Map(),
+  invites: new Map(),
 };
 /** The most cards an answer shows. */
 const CHAT_ACTIONS_MOST = 6;
@@ -114,8 +118,8 @@ function chatActionEditable(action) {
 
 /** An action's card: its kind and state, what it acts on and does, exactly its change (or its
  * draft as it is edited), its warnings, what a reply's draft read (#2826), with its Context
- * choice while the owner makes one, how it ended or what it lacks, what it brought back, and its
- * buttons. */
+ * choice while the owner makes one, how it ended or what it lacks, who to invite to a meeting that
+ * has no attendees yet, what it brought back, and its buttons. */
 function chatActionCard(action) {
   const id = action.id;
   const state = chatActionState(action);
@@ -143,6 +147,7 @@ function chatActionCard(action) {
     choosing ? chatActionContextForm(action, choosing) : null,
     editing ? null : chatActionExact(action),
     chatActionSaid(action, state),
+    form ? null : chatActionInvite(action),
     tool ? chatToolResult(action) : null,
     !form && action.state === "draft" && action.missing_kind !== "gone"
       ? approvalBound(action.bound, { id: chatActionId(id, "bound") }) : null,
@@ -168,7 +173,9 @@ function chatActionState(action) {
     if (chatActions.busy.get(action.id) === "make") return { key: "making", label: "Being made", tone: "running" };
     if (action.missing_kind === "gone") return { key: "gone", label: "Can't be made any more", tone: "warn" };
     if (action.drafting || action.missing_kind === "drafting") return { key: "drafting", label: "Drafting the plan", tone: "running" };
-    if (!action.available) return { key: "unavailable", label: "Can't be made now", tone: "warn" };
+    if (!action.available) {
+      return { key: "unavailable", label: action.missing_kind === "attendee" ? "Needs an attendee" : "Can't be made now", tone: "warn" };
+    }
     if (chatActions.resign.has(action.id)) return { key: "changed", label: "Changed since your sign-off", tone: "warn" };
     return { key: "draft", label: "Draft", tone: "waiting" };
   }
@@ -201,8 +208,8 @@ function chatActionWords(text) {
 
 /** Exactly the change an action makes, as a person reads it: a mail's recipients, subject and
  * first lines (a reply's as the mail it answers has them); a meeting's title, time, response, the
- * new time it proposes and its note; an event's title and time; any other change's verb, path and
- * the start of its body. */
+ * new time it proposes and its note; an event's title and time, and all of a new event's or
+ * reminder's words; any other change's verb, path and the start of its body. */
 function chatActionChange(action) {
   const { kind } = action;
   const fields = action.fields ?? {};
@@ -238,15 +245,17 @@ function chatActionChange(action) {
     if (String(fields.text ?? "").trim()) row("Note", chatActionLines(fields.text));
   } else if (kind === "event_create" || kind === "reminder_create") {
     row("Title", ...wholeWords(fields.subject || "(none)"));
-    row("Time", chatActionSpan(body.start, body.end));
+    // As written, with its time zone: the time Outlook gets, not this browser's (#4261).
+    row("Time", chatActionSpan(body.start, body.end, true));
     if (kind === "event_create") {
       const people = fields.attendees ?? [];
-      row("Attendees", people.length ? chatActionPeople(action, people) : none("No one but you"));
+      row("Attendees", people.length ? chatActionPeople(action, people) : none(action.needs_attendee ? "No one yet" : "No one but you"));
+      if (body.isOnlineMeeting) row("Teams link", "On");
     }
     if (body.location?.displayName) row("Location", ...wholeWords(body.location.displayName));
     if (body.isReminderOn) row("Reminder", `${nOf(body.reminderMinutesBeforeStart ?? 15, "minute")} before`);
     if (body.showAs) row("Shows as", CHAT_ACTION_SHOW_AS[body.showAs] ?? String(body.showAs));
-    if (String(fields.text ?? "").trim()) row("Description", chatActionLines(fields.text));
+    if (String(fields.text ?? "").trim()) row("Description", chatToolText(chatActionId(action.id, "words"), fields.text));
   } else if (kind === "event_time") {
     event();
     row("New time", chatActionSpan(body.start, body.end));
@@ -434,20 +443,21 @@ function chatActionPeople(action, people) {
 }
 
 /** When `time` is ({ dateTime, timeZone }, as Microsoft Graph writes it): in this browser's time
- * when it is in UTC, else as written, with its time zone. */
-function chatActionWhen(time) {
+ * when it is in UTC, else (and always when `asWritten`) as written, with its time zone. */
+function chatActionWhen(time, asWritten = false) {
   const written = String(time?.dateTime ?? "");
   const zone = String(time?.timeZone ?? "").trim();
-  if (/^(utc|etc\/utc|gmt|coordinated universal time)$/i.test(zone)) {
+  if (!asWritten && /^(utc|etc\/utc|gmt|coordinated universal time)$/i.test(zone)) {
     const ms = Date.parse(`${written.replace(/(\.\d{3})\d+$/, "$1")}Z`);
     if (Number.isFinite(ms)) return stamp(ms);
   }
   return `${written.replace("T", " ").replace(/(\d{2}:\d{2}):\d{2}(\.\d+)?$/, "$1")} (${zone})`;
 }
 
-/** An event's time from its start to its end, the day and time zone they share said once. */
-function chatActionSpan(start, end) {
-  const [from, to] = [chatActionWhen(start), chatActionWhen(end)];
+/** An event's time from its start to its end, the day and time zone they share said once; in the
+ * time zone it is written in when `asWritten`. */
+function chatActionSpan(start, end, asWritten = false) {
+  const [from, to] = [chatActionWhen(start, asWritten), chatActionWhen(end, asWritten)];
   const day = from.lastIndexOf(", ");
   if (day > 0 && to.startsWith(from.slice(0, day + 2))) return `${from} to ${to.slice(day + 2)}`;
   const zone = / \([^()]*\)$/.exec(from)?.[0];
@@ -506,7 +516,7 @@ function chatActionFlags(action, editing) {
   const one = flagged.length === 1;
   const removable = chatActionEditable(action) && !editing;
   return el("div", { class: "chat-action-flag" },
-    el("p", {}, el("strong", { text: "Check the recipients: " }),
+    el("p", { id: chatActionId(id, "flag"), tabindex: "-1" }, el("strong", { text: "Check the recipients: " }),
       `${flagged.join(", ")} ${one ? "isn't" : "aren't"} named in your question or the answer. Remove ${one ? "it" : "them"} unless you mean to include ${one ? "it" : "them"}.`),
     removable ? el("div", { class: "chat-action-flag-buttons" }, flagged.map((address, at) => {
       const removing = busy === `remove ${address}`;
@@ -540,6 +550,7 @@ function chatActionSaid(action, state) {
   if (state.key === "drafting") {
     return said("", ...chatActionWords(chatActionSentence(action.missing || "The plan is being drafted: it can start once it is")));
   }
+  if (state.key === "unavailable" && action.missing_kind === "attendee") return said("warn-text", chatActionNeeds());
   if (state.key === "unavailable" || state.key === "gone") {
     return said("warn-text", ...chatActionWords(chatActionSentence(action.missing || "It can't be made now")));
   }
@@ -558,10 +569,73 @@ function chatActionSaid(action, state) {
   return parts;
 }
 
-/** A card's buttons: Edit, Context… (a reply's, #2826) and Dismiss while its draft can change;
- * Copy draft and Open the item when it can't be made; and the button that signs off exactly the
- * change shown and makes it, named for what it does (Send, Accept, …), disabled with the reason
- * while it can't be made. */
+/** What a meeting without attendees needs before its sign-off, and the other way on. */
+function chatActionNeeds() {
+  return "This meeting needs an attendee: it can't be signed off until it has one. Add who to invite, or make it a reminder.";
+}
+
+/** Who to invite to a meeting that has no attendees yet (#4261): a line for their addresses and
+ * Add attendees. What was typed stays while the card is drawn again; a refusal shows under it. */
+function chatActionInvite(action) {
+  if (!action.needs_attendee || !chatActionEditable(action)) return null;
+  const id = action.id;
+  const busy = chatActions.busy.get(id);
+  const adding = busy === "invite";
+  const held = chatActions.invites.get(id) ?? { typed: "", error: "" };
+  const [inputId, hintId, errorId] = ["invite", "invite-hint", "invite-error"].map((part) => chatActionId(id, part));
+  // The card says above what it lacks: when that is something else, this is said here.
+  const needsId = action.missing_kind === "attendee" ? null : chatActionId(id, "needs");
+  const input = el("input", {
+    type: "text", id: inputId, autocomplete: "off", spellcheck: "false", "aria-invalid": held.error ? "true" : null,
+    "aria-describedby": [needsId ?? chatActionId(id, "said"), hintId, errorId].join(" "),
+  });
+  input.value = held.typed;
+  input.addEventListener("input", () => {
+    chatActions.invites.set(id, { typed: input.value, error: chatActions.invites.get(id)?.error ?? "" });
+  });
+  const form = el("form", { class: "chat-action-form", id: chatActionId(id, "invite-form"), "aria-labelledby": chatActionId(id, "h"), novalidate: true },
+    needsId ? el("p", { class: "warn-text", id: needsId, text: chatActionNeeds() }) : null,
+    el("div", { class: "chat-action-field" },
+      el("label", { for: inputId }, "Who to invite"),
+      el("div", { class: "chat-action-invite" }, input,
+        el("button", {
+          type: "submit", class: "btn small", "data-icon": "add", id: chatActionId(id, "add"),
+          ...drawnBusy(adding), disabled: !adding && (Boolean(busy) || authLost),
+        }, adding ? "Adding…" : "Add attendees")),
+      el("p", { class: "muted small", id: hintId, text: "Email addresses, separated by commas. No one is invited until you create the meeting." }),
+      el("p", { class: "form-error", id: errorId, role: "alert", text: chatActionCapital(held.error) })));
+  form.addEventListener("submit", (submit) => {
+    submit.preventDefault();
+    return chatActionAdd(id);
+  });
+  return form;
+}
+
+/** The button that makes a reminder's draft a meeting, or a meeting's a reminder (#4261), while
+ * the agent says it can switch; null for any other card. */
+function chatActionSwitchButton(action) {
+  const [label, doing] = {
+    event_create: ["Make it a meeting", "Making it a meeting…"],
+    reminder_create: ["Make it a reminder", "Making it a reminder…"],
+  }[action.switches_to] ?? [];
+  if (!label || !chatActionEditable(action)) return null;
+  const id = action.id;
+  const busy = chatActions.busy.get(id);
+  const switching = busy === "switch";
+  const text = switching ? doing : label;
+  const title = String(action.fields?.subject ?? "").trim();
+  return el("button", {
+    type: "button", class: "btn small", id: chatActionId(id, "switch"), "aria-label": title ? `${text}: ${title}` : null,
+    "aria-describedby": chatActions.errors.has(id) ? chatActionId(id, "error") : null,
+    ...drawnBusy(switching), disabled: !switching && (Boolean(busy) || authLost),
+    onclick: () => chatActionSwitch(id),
+  }, text);
+}
+
+/** A card's buttons: Edit, Make it a meeting or Make it a reminder (#4261), Context… (a reply's,
+ * #2826) and Dismiss while its draft can change; Copy draft and Open the item when it can't be
+ * made; and the button that signs off exactly the change shown and makes it, named for what it does
+ * (Send, Accept, …), disabled with the reason while it can't be made. */
 function chatActionButtons(action, state) {
   const id = action.id;
   const busy = chatActions.busy.get(id);
@@ -577,6 +651,7 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small", "data-icon": "edit", id: chatActionId(id, "edit"), disabled: stopped,
       onclick: () => chatActionEdit(id),
     }, "Edit") : null,
+    chatActionSwitchButton(action),
     chatActionChoosable(action) ? el("button", {
       type: "button", class: "btn small", id: chatActionId(id, "context"), disabled: stopped,
       "aria-describedby": action.context?.line ? chatActionId(id, "used") : null,
@@ -597,6 +672,7 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small primary chat-action-make", "data-icon": how.icon, id: chatActionId(id, "make"),
       disabled: stopped || !action.available,
       "aria-describedby": [chatActionId(id, "summary"), action.kind === "mcp_read" ? chatActionId(id, "note") : null,
+        action.flagged?.length ? chatActionId(id, "flag") : null,
         action.bound ? chatActionId(id, "bound") : null,
         action.available ? null : chatActionId(id, "said")].filter(Boolean).join(" "),
       onclick: () => chatActionMake(id),
@@ -729,8 +805,9 @@ function chatActionFind(id) {
 }
 
 /** Keeps `card`, an action as the agent answered with it, in conversation `conversation`, when
- * that is still the one open. */
+ * that is still the one open. Who to invite is let go once the card doesn't ask for it. */
 function chatActionPut(conversation, card) {
+  if (!card?.needs_attendee) chatActions.invites.delete(card?.id);
   const kept = chat.thread.conversation;
   if (chat.thread.id !== conversation || !kept?.actions || !card?.id) return;
   const at = kept.actions.findIndex((a) => a.id === card.id);
@@ -798,6 +875,11 @@ function chatActionCancel(id) {
   chatActionRedraw(id, chatActionId(id, "edit"));
 }
 
+/** The addresses in `typed`, separated by commas, semicolons or spaces. */
+function chatActionAddresses(typed) {
+  return String(typed ?? "").split(/[\s,;]+/).filter(Boolean);
+}
+
 /** What the owner changed of a draft (`values`, as typed), as the agent takes it: the subject and
  * words as typed, a list of recipients as its addresses, a tool's arguments as the JSON object
  * typed. Arguments that aren't one throw, saying so. */
@@ -820,7 +902,7 @@ function chatActionChanges(action, values) {
       if (!given || typeof given !== "object" || Array.isArray(given)) throw new Error("The arguments are a JSON object, in braces.");
       if (JSON.stringify(given) !== JSON.stringify(fields.arguments ?? {})) changes.arguments = given;
     } else {
-      const people = typed.split(/[\s,;]+/).filter(Boolean);
+      const people = chatActionAddresses(typed);
       const were = (fields[name] ?? []).map((address) => address.toLowerCase());
       if (people.length !== were.length || people.some((address, at) => address.toLowerCase() !== were[at])) changes[name] = people;
     }
@@ -959,9 +1041,64 @@ async function chatActionRemove(id, address) {
   }
 }
 
+/** Make it a meeting, or Make it a reminder (#4261): the agent makes the draft one of the other
+ * kind, to sign off anew. The focus goes to who to invite when the card asks for it, else to the
+ * card's heading, which names its kind now; after a refusal it stays on the button, the agent's
+ * words on the card. */
+async function chatActionSwitch(id) {
+  const action = chatActionFind(id);
+  const conversation = chat.thread.id;
+  if (!action?.switches_to || !chatActionEditable(action) || chatActions.busy.has(id) || chatActions.editing.has(id) || authLost) return;
+  chatActions.busy.set(id, "switch");
+  chatActions.errors.delete(id);
+  chatActionRedraw(id);
+  try {
+    const card = await api(chatActionPath(conversation, id), { method: "POST", body: JSON.stringify({ kind: action.switches_to }) });
+    chatActions.busy.delete(id);
+    chatActions.resign.delete(id);
+    chatActionPut(conversation, card);
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, card.needs_attendee ? "invite" : "h"));
+  } catch (err) {
+    chatActions.busy.delete(id);
+    chatActions.errors.set(id, err.message);
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "switch"));
+  }
+}
+
+/** Add attendees (#4261): the addresses typed become the meeting's attendees, to sign off anew. The
+ * focus goes to the warning about one neither the question nor the answer names, else to Edit,
+ * never to the button that sends the invitations. A refusal keeps what was typed. */
+async function chatActionAdd(id) {
+  const action = chatActionFind(id);
+  const conversation = chat.thread.id;
+  if (!action?.needs_attendee || !chatActionEditable(action) || chatActions.busy.has(id) || chatActions.editing.has(id) || authLost) return;
+  const typed = chatActions.invites.get(id)?.typed ?? "";
+  const attendees = chatActionAddresses(typed);
+  if (!attendees.length) {
+    chatActions.invites.set(id, { typed, error: "Type at least one email address." });
+    chatActionRedraw(id, chatActionId(id, "invite"));
+    return;
+  }
+  chatActions.invites.set(id, { typed, error: "" });
+  chatActions.busy.set(id, "invite");
+  chatActions.errors.delete(id);
+  chatActionRedraw(id);
+  try {
+    const card = await api(chatActionPath(conversation, id), { method: "POST", body: JSON.stringify({ attendees }) });
+    chatActions.busy.delete(id);
+    chatActions.resign.delete(id);
+    chatActionPut(conversation, card);
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, (card.flagged ?? []).length ? "flag" : "edit"));
+  } catch (err) {
+    chatActions.busy.delete(id);
+    chatActions.invites.set(id, { typed: chatActions.invites.get(id)?.typed ?? typed, error: err.message });
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "invite"));
+  }
+}
+
 /** The session ended: the page forgets what it held of the cards. */
 function forgetChatActions() {
-  for (const held of [chatActions.editing, chatActions.busy, chatActions.errors, chatActions.resign, chatActions.exact, chatActions.context]) held.clear();
+  for (const held of Object.values(chatActions)) held.clear();
 }
 
 /** Whether a Context choice may be made for action `action` (#2826): a reply's draft, still

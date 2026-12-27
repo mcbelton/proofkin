@@ -9,7 +9,9 @@
 // answer don't name, which the card flags. The button names the action and signs off exactly the
 // change shown, by its digest; a draft edited since needs a new sign-off; while the change is made,
 // and after, nothing can send it again, after a reload too. A reply's card says what its draft
-// used, and Context… redrafts it with the sources the owner ticks (#2826). The card says how it ended (done with
+// used, and Context… redrafts it with the sources the owner ticks (#2826). A reminder's card makes it
+// a meeting and a meeting's a reminder, a meeting without attendees asking who to invite (#4261).
+// The card says how it ended (done with
 // the item's link, refused with who can fix it, failed with why, of unknown outcome), or what it
 // lacks to be made, offering its draft to copy and its item to open. The page is ui/index.html's
 // markup and app.js's own code on the small fake page of tests/fake-page.cjs, the agent played by
@@ -339,7 +341,8 @@ function cardCases() {
   assert.equal(label("a2", "bound"),
     "Approves exactly this text, to the launch team, for launch@contoso.example, eve@fabrikam.example, ana@contoso.example: any change needs a new look");
   assert.equal(card("a2").querySelector("[data-trust=bound]").id, "chat-action-a2-bound");
-  assert.equal(button("a2", "make").getAttribute("aria-describedby"), "chat-action-a2-summary chat-action-a2-bound");
+  assert.equal(button("a2", "make").getAttribute("aria-describedby"), "chat-action-a2-summary chat-action-a2-flag chat-action-a2-bound",
+    "the sign-off is described by the flagged recipient too");
   assert.equal(label("a3", "draft"), null);
   assert.equal(label("a3", "bound"), null);
 
@@ -421,15 +424,16 @@ function cardCases() {
   assert.deepEqual(rows("b3"), [["To", "vera@vendor.examplesam@contoso.example"], ["Cc", "legal@contoso.example"],
     ["Subject", "RE: Vendor terms"], ["Message", "Thanks all."]]);
   assert.deepEqual(buttons("b3"), ["Edit", "Dismiss", "Copy draft", "Send"]);
-  // Archived or deleted since it was proposed: read only, to copy.
+  // Archived or deleted since it was proposed: read only, to copy. A new reminder's or event's time
+  // is as written, with its time zone, in UTC too: the time Outlook gets (#4261).
   assert.equal(badge("b2"), "Can't be made any more");
-  assert.deepEqual(rows("b2"), [["Title", "Pack the demo kit"], ["Time", `T${Date.UTC(2026, 4, 8, 9)} to T${Date.UTC(2026, 4, 8, 9, 15)}`],
+  assert.deepEqual(rows("b2"), [["Title", "Pack the demo kit"], ["Time", "2026-05-08 09:00 to 09:15 (UTC)"],
     ["Reminder", "30 minutes before"], ["Shows as", "Free"]]);
   assert.deepEqual(buttons("b2"), ["Copy draft"]);
   // Of unknown outcome: check in Microsoft 365 before trying again.
   assert.equal(badge("b4"), "Outcome unknown");
   assert.equal(said("b4"), "Outcome unknown: the create_entity tool answered 504. Check in Microsoft 365 whether it was made before trying again.");
-  assert.deepEqual(rows("b4"), [["Title", "Prepare the demo"], ["Time", `T${Date.UTC(2026, 4, 6, 10)} to T${Date.UTC(2026, 4, 6, 11)}`],
+  assert.deepEqual(rows("b4"), [["Title", "Prepare the demo"], ["Time", "2026-05-06 10:00 to 11:00 (UTC)"],
     ["Attendees", "ana@contoso.example"], ["Location", "Room 4"]]);
   // Nothing to edit in how an event shows: its button says what it does.
   assert.deepEqual(rows("b5"), [["Title", "Not read from Microsoft 365"], ["Shows as", "Out of office"]]);
@@ -829,6 +833,180 @@ async function attendeeCases() {
  assert.equal(button("b4", "attendees-hint").textContent, "Email addresses, separated by commas.");
 }
 
+// ---------- a reminder made a meeting, or a meeting a reminder (#4261) ----------
+const ZONE = "America/New_York";
+const CHECKSUMS = "Verify install checksums";
+const WHY = "Check the hashes in the install guide.\n\nKey facts:\n- v6 changed <b>two</b> of them\n- the page is public\n- Ana wrote it\n- it ships Friday\n\nFrom: Install guide v6";
+const AGENDA = "Agenda:\n1. Check the hashes in the install guide.\nKey facts:\n2. v6 changed <b>two</b> of them\n\nFrom: Install guide v6";
+/** The fields of a reminder's (or a meeting's, with `attendees`) card as the agent answers with it,
+ * those that change with its kind. */
+function eventCard(kind, digest, text, attendees = null) {
+  const meeting = kind === "event_create";
+  const needs = meeting && !attendees.length;
+  return {
+    kind, kind_text: meeting ? "Create an event" : "Create a reminder", digest,
+    switches_to: meeting ? "reminder_create" : "event_create", needs_attendee: needs,
+    change: { tool: "create_entity", path: "/me/events", body: {
+      subject: CHECKSUMS, body: { contentType: "text", content: text },
+      start: { dateTime: "2026-05-08T09:00:00", timeZone: ZONE }, end: { dateTime: "2026-05-08T09:30:00", timeZone: ZONE },
+      ...(meeting ? { showAs: "busy", isOnlineMeeting: true, attendees: attendees.map((address) => ({ emailAddress: { address }, type: "required" })) }
+        : { showAs: "free", isReminderOn: true, reminderMinutesBeforeStart: 15 }),
+    } },
+    fields: { subject: CHECKSUMS, text, ...(meeting ? { attendees } : {}) },
+    editable: meeting ? ["subject", "text", "attendees"] : ["subject", "text"],
+    flagged: (attendees ?? []).filter((address) => address.startsWith("eve@")),
+    bound: { kind: "send", text, destination: "/me/events", audience: attendees ?? [], digest },
+    available: !needs, missing_kind: needs ? "attendee" : null,
+    missing: needs ? "This meeting has no attendees yet: add at least one with Edit, then create it" : null,
+  };
+}
+const NEEDS = "This meeting needs an attendee: it can't be signed off until it has one. Add who to invite, or make it a reminder.";
+const TIME = ["Time", `2026-05-08 09:00 to 09:30 (${ZONE})`];
+/** Puts action `id`, of kind `kind`, under the last answer, and draws the conversation. */
+async function offer(id, card) {
+  server.conversation.actions.push(action(id, 14, card.kind, card.kind_text, "Create", { target: "your calendar", summary: "Remind you to check the hashes", ...card }));
+  await sandbox.chatReloadThread();
+  await tick();
+}
+
+async function switchCases() {
+  // A reminder: all its words, with their line breaks and as text, and its time in its zone.
+  await offer("k1", eventCard("reminder_create", "k1-digest-1", WHY));
+  const reminder = [["Title", CHECKSUMS], TIME, ["Reminder", "15 minutes before"], ["Shows as", "Free"], ["Description", WHY]];
+  assert.deepEqual(rows("k1"), reminder);
+  assert.equal(button("k1", "words").children.length, 0, "the words are text, never HTML");
+  assert.match(css, /\.chat-action-text \{[^}]*white-space: pre-wrap;/, "their line breaks show");
+  assert.deepEqual(buttons("k1"), ["Edit", "Make it a meeting", "Dismiss", "Create"]);
+  const toggle = button("k1", "switch");
+  assert.deepEqual([toggle.localName, toggle.getAttribute("type"), toggle.getAttribute("aria-label")], ["button", "button", `Make it a meeting: ${CHECKSUMS}`]);
+  assert.equal(button("k1", "invite"), null);
+
+  // Refused: the card stays as it was, the agent's words on it, the focus on the button.
+  routes[`POST ${route("k1")}`] = () => ({ status: 400, body: { error: "only a draft that isn't signed off yet can switch its kind" } });
+  await fire(toggle, "click");
+  await tick();
+  assert.equal(alert("k1"), "Only a draft that isn't signed off yet can switch its kind");
+  assert.equal(button("k1", "error").getAttribute("role"), "alert");
+  assert.deepEqual(rows("k1"), reminder);
+  assert.equal(document.activeElement, button("k1", "switch"));
+  assert.equal(button("k1", "switch").getAttribute("aria-describedby"), "chat-action-k1-error");
+
+  // Made a meeting: busy while asked, once, its focus kept; then the draft without an attendee,
+  // which asks who to invite and can't be signed off.
+  routes[`POST ${route("k1")}`] = (request) => ({ body: server.put("k1", request.body.kind === "event_create"
+    ? eventCard("event_create", "k1-digest-2", AGENDA, []) : eventCard("reminder_create", "k1-digest-1", WHY)) });
+  const release = hold();
+  button("k1", "switch").focus();
+  button("k1", "switch").click();
+  await tick();
+  assert.equal(button("k1", "switch").textContent, "Making it a meeting…");
+  assert.ok(busyHeld(button("k1", "switch")) && button("k1", "make").disabled && button("k1", "edit").disabled);
+  assert.equal(document.activeElement, button("k1", "switch"));
+  assert.equal(alert("k1"), "", "the last refusal is gone");
+  button("k1", "switch").click();
+  release();
+  await tick();
+  assert.deepEqual(posted(route("k1")), [{ kind: "event_create" }, { kind: "event_create" }], "the refused one, then one");
+  assert.equal(card("k1").querySelector("h4").textContent, "Create an event");
+  assert.deepEqual(rows("k1"), [["Title", CHECKSUMS], TIME, ["Attendees", "No one yet"], ["Teams link", "On"], ["Shows as", "Busy"], ["Description", AGENDA]]);
+  assert.equal(badge("k1"), "Needs an attendee");
+  assert.equal(said("k1"), NEEDS);
+  assert.ok(button("k1", "make").disabled);
+  assert.match(button("k1", "make").getAttribute("aria-describedby"), /chat-action-k1-said$/);
+  const input = button("k1", "invite");
+  assert.equal(document.activeElement, input, "the focus stays on the card, where it asks who to invite");
+  assert.equal(button("k1", "invite-form").querySelector("label").getAttribute("for"), input.id);
+  assert.equal(button("k1", "invite-form").querySelector("label").textContent, "Who to invite");
+  assert.equal(input.getAttribute("aria-describedby"), "chat-action-k1-said chat-action-k1-invite-hint chat-action-k1-invite-error");
+
+  // Back to the reminder, the focus on the card's heading, which names its kind.
+  assert.equal(button("k1", "switch").getAttribute("aria-label"), `Make it a reminder: ${CHECKSUMS}`);
+  await fire(button("k1", "switch"), "click");
+  await tick();
+  assert.deepEqual(posted(route("k1")).at(-1), { kind: "reminder_create" });
+  assert.deepEqual(rows("k1"), reminder);
+  assert.equal(button("k1", "invite"), null);
+  assert.ok(!button("k1", "make").disabled);
+  assert.equal(document.activeElement, button("k1", "h"));
+}
+
+async function inviteCases() {
+  // A meeting proposed with no attendees is the same draft from the start. When it lacks something
+  // else too, the card says both.
+  await offer("k2", eventCard("event_create", "k2-digest-1", AGENDA, []));
+  assert.equal(said("k2"), NEEDS);
+  assert.deepEqual(rows("k2")[2], ["Attendees", "No one yet"]);
+  assert.ok(button("k2", "invite") && button("k2", "make").disabled);
+  assert.ok(buttons("k2").includes("Make it a reminder"), "the other way on");
+  server.put("k2", { missing_kind: "changes", missing: "Microsoft 365 changes are off" });
+  await sandbox.chatReloadThread();
+  assert.equal(said("k2"), "Microsoft 365 changes are off.");
+  assert.equal(button("k2", "needs").textContent, NEEDS);
+  assert.match(button("k2", "invite").getAttribute("aria-describedby"), /^chat-action-k2-needs /);
+  server.put("k2", eventCard("event_create", "k2-digest-1", AGENDA, []));
+  await sandbox.chatReloadThread();
+
+  // Nothing typed sends nothing. What is typed stays while the conversation is drawn again, and
+  // after a refusal, shown under it.
+  await fire(button("k2", "invite-form"), "submit");
+  assert.deepEqual(posted(route("k2")), []);
+  assert.equal(button("k2", "invite-error").textContent, "Type at least one email address.");
+  assert.equal(document.activeElement, button("k2", "invite"));
+  const type = async (text) => {
+    button("k2", "invite").value = text;
+    await fire(button("k2", "invite"), "input");
+  };
+  await type("ana@contoso.example, eve@");
+  sandbox.onChatsEvent({ type: "chats", conversation: "c1" });
+  await tick();
+  assert.equal(button("k2", "invite").value, "ana@contoso.example, eve@");
+  assert.equal(document.activeElement, button("k2", "invite"));
+  routes[`POST ${route("k2")}`] = () => ({ status: 400, body: { error: "\"eve@\" isn't an email address" } });
+  const release = hold();
+  const adding = fire(button("k2", "invite-form"), "submit");
+  await tick();
+  assert.equal(button("k2", "add").textContent, "Adding…");
+  assert.ok(busyHeld(button("k2", "add")) && button("k2", "switch").disabled);
+  release();
+  await adding;
+  await tick();
+  assert.equal(button("k2", "invite-error").textContent, "\"eve@\" isn't an email address");
+  assert.equal(button("k2", "invite").value, "ana@contoso.example, eve@");
+  assert.equal(button("k2", "invite").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, button("k2", "invite"));
+
+  // Added: any address is taken, and one neither the question nor the answer names is flagged, on
+  // its chip and in words, which the sign-off is described by; it names who gets it.
+  routes[`POST ${route("k2")}`] = (request) => ({ body: server.put("k2", { edited: true, ...eventCard("event_create", "k2-digest-2", AGENDA, request.body.attendees) }) });
+  await type("ana@contoso.example; eve@fabrikam.example");
+  await fire(button("k2", "invite-form"), "submit");
+  await tick();
+  assert.deepEqual(posted(route("k2")).at(-1), { attendees: ["ana@contoso.example", "eve@fabrikam.example"] });
+  assert.equal(button("k2", "invite"), null);
+  assert.equal(badge("k2"), "Draft");
+  assert.equal(said("k2"), null);
+  assert.equal(rows("k2")[2][1], "ana@contoso.exampleeve@fabrikam.example (not named in your question or the answer)");
+  assert.equal(card("k2").querySelectorAll(".chat-action-person.flagged").length, 1);
+  assert.match(button("k2", "flag").textContent, /^Check the recipients: eve@fabrikam\.example isn't named in your question or the answer\./);
+  assert.equal(document.activeElement, button("k2", "flag"));
+  assert.ok(!button("k2", "make").disabled);
+  assert.equal(button("k2", "make").getAttribute("aria-describedby"), "chat-action-k2-summary chat-action-k2-flag chat-action-k2-bound");
+  assert.match(button("k2", "bound").textContent, /for ana@contoso\.example, eve@fabrikam\.example: any change needs a new look$/);
+
+  // Signed off, it can't switch any more.
+  routes[`POST ${route("k2", "/make")}`] = (request) => ({ body: server.put("k2", ended("done", { text: "Done" },
+    { switches_to: null, needs_attendee: false, signed_off: { digest: request.body.digest, at_ms: 990 } })) });
+  await fire(button("k2", "make"), "click");
+  await tick();
+  assert.deepEqual(posted(route("k2", "/make")), [{ digest: "k2-digest-2" }]);
+  assert.equal(badge("k2"), "Done");
+  assert.equal(button("k2", "switch"), null);
+  // Nor does a step of another kind, a draft or not.
+  const others = $("#ask-feed").querySelectorAll(".chat-action").map((c) => c.getAttribute("data-chat-action")).filter((id) => id !== "k1");
+  assert.ok(others.includes("d1") && others.includes("b3"));
+  for (const id of others) assert.equal(button(id, "switch"), null, id);
+}
+
 (async () => {
   layoutCases();
   await openCases();
@@ -842,8 +1020,10 @@ async function attendeeCases() {
   await dismissCases();
   await reloadCases();
   await contextCases();
+  await switchCases();
+  await inviteCases();
   await attendeeCases();
-  console.log("ok: an answer's next steps in Microsoft 365 show as cards, at most 6, none when there is none: each with its kind, target, summary and exactly its change, a flagged recipient to remove, a draft to edit; its button signs off exactly the change shown, once, an edited draft needs a new sign-off, and the card says how it ended or what is missing, with its draft to copy and its item to open; a reply's card says what its draft used, and Context… redrafts it with what the owner ticks");
+  console.log("ok: an answer's next steps in Microsoft 365 show as cards, at most 6, none when there is none: each with its kind, target, summary and exactly its change, a flagged recipient to remove, a draft to edit; its button signs off exactly the change shown, once, an edited draft needs a new sign-off, and the card says how it ended or what is missing, with its draft to copy and its item to open; a reply's card says what its draft used, and Context… redrafts it with what the owner ticks; a reminder's card makes it a meeting and a meeting's a reminder, and a meeting without attendees asks who to invite before its sign-off");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
