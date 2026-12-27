@@ -1657,6 +1657,46 @@ pub(super) fn audit_waits_left(s: &Shared, progress: &mut PlanProgress, dir: &st
     progress.save(dir);
 }
 
+/// Marks which waits of a run kept by a release before #4172 the plan conventions added for an
+/// overlap, so they end as those added since do: those that name files, aren't in the plan's
+/// `wait:` lines, and that **Run after it** didn't add last, as the audit log says. A **Run
+/// after it** wait from before those were audited (#3610) can't be told apart. With the log or
+/// the plan unreadable they stay unmarked: they wait for all of the other plan.
+pub(super) fn mark_kept_overlaps(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
+    if progress.paused.waits.iter().all(|on| on.overlap.is_some()) {
+        return;
+    }
+    let Ok(plan) = Plan::parse(&progress.text) else {
+        return;
+    };
+    let audited = match AuditLog::read_records(&s.info.profile.audit_path(), usize::MAX) {
+        Ok(records) => records,
+        Err(e) => {
+            s.system("warn", format!("Could not read the audit log: {e}"));
+            return;
+        }
+    };
+    let run = &progress.run_id;
+    let by_hand = |wait: &crate::plan::Wait| {
+        audited
+            .iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanWait(r) if r.run == *run && r.waits.contains(wait) => Some(r),
+                _ => None,
+            })
+            .next_back()
+            .is_some_and(|r| r.plan_wait == PlanWaitAction::RunAfter)
+    };
+    for on in &mut progress.paused.waits {
+        if on.overlap.is_none() {
+            let overlap =
+                !on.files.is_empty() && !plan.waits.contains(&on.wait) && !by_hand(&on.wait);
+            on.overlap = Some(overlap);
+        }
+    }
+    progress.save(dir);
+}
+
 /// **Run after it** on a running plan's card (#1094): holds it until what `wait` names is
 /// done.
 pub(super) async fn add_wait_route(
@@ -2143,6 +2183,92 @@ mod tests {
         assert_eq!(cancel_running(&s, 5, "boss", None).await, Ok(true));
         let run = RunRecord::load(&profile.runs_dir(), "run-4").unwrap();
         assert_eq!(run.released_waits, now.released_waits);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4172: a run kept by a release before waits said what added them goes on with its
+    /// automatic overlap wait marked as one, so it can end early; its `wait:` line and its
+    /// **Run after it** wait, which name files too, still wait for all of the other plan.
+    #[tokio::test]
+    async fn overlap_waits_kept_by_an_older_release_are_told_from_those_asked_for() {
+        use crate::agent::AgentConfig;
+        use crate::plan::{Wait, WaitOn};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: false,
+            access: Access::Full,
+            workspace: root.path().to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = start(agent.clone(), events, info, None, bind)
+            .await
+            .unwrap();
+        let s = server.shared.clone();
+        AuditLog::new(profile.audit_path()).record_plan_wait(&PlanWaitRecord {
+            ts_ms: 1,
+            plan_wait: PlanWaitAction::RunAfter,
+            plan: 4,
+            run: "run-4".to_owned(),
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            waits: vec![Wait::Plan(8)],
+        });
+        let mut check = task(5, "waiting", Some(4));
+        check.step = Some("check".to_owned());
+        s.tasks.lock().unwrap().push(check);
+        let dir = profile.runs_in_progress_dir();
+        let old = |n: u64| WaitOn {
+            files: vec!["src/x.rs".to_owned()],
+            overlap: None,
+            ..WaitOn::new(Wait::Plan(n))
+        };
+        PlanProgress {
+            run_id: "run-4".to_owned(),
+            text: "wait: plan 7\ncheck @worker Report the health of the service".to_owned(),
+            started: crate::runs::unix_now(),
+            plan: 4,
+            steps: HashMap::from([("check".to_owned(), 5)]),
+            paused: crate::plan::Paused {
+                waits: vec![old(7), old(8), old(9)],
+                ..Default::default()
+            },
+            ..PlanProgress::default()
+        }
+        .keep(&dir)
+        .unwrap();
+        let path = PlanProgress::path(&dir, 4);
+        let kept = || std::fs::read_to_string(&path).unwrap();
+        assert!(!kept().contains("overlap\""), "as an older release kept it");
+
+        assert_eq!(resume_plans(&s).tasks, 1);
+        let marked: PlanProgress = serde_json::from_str(&kept()).unwrap();
+        let marked: Vec<_> = marked
+            .paused
+            .waits
+            .iter()
+            .map(|on| (on.wait.clone(), on.overlap))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                (Wait::Plan(7), Some(false)),
+                (Wait::Plan(8), Some(false)),
+                (Wait::Plan(9), Some(true)),
+            ]
+        );
+        assert_eq!(cancel_running(&s, 5, "boss", None).await, Ok(true));
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

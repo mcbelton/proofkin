@@ -321,6 +321,11 @@ function waitsCases() {
   page.show(held(waits.map((w) => (w.wait === "#1393" ? { wait: "#1393", state: "met", text: "#1393 is done", open: false } : w))));
   assert.deepEqual([list.children[0].getAttribute("data-state"), list.children[0].textContent], ["met", "#1393 · closed · done"]);
   assert.equal(list.children.length, 6);
+  // A wait for an overlap that ended before the plan it was for did (#4172) doesn't say that
+  // plan is done.
+  const over = "plan 698's pull request #5 merged; its remaining step `live` changes no files";
+  page.show(held([{ wait: "plan 698", state: "met", text: `No longer waits for plan 698: ${over}`, why: over }]));
+  assert.equal(list.children[0].textContent, "plan 698 · wait over");
   // A plan without wait: lines has no chips.
   page.show(held([]));
   assert.ok(box.hidden);
