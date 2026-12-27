@@ -25,6 +25,7 @@ const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const stored = new Map();
 const sandbox = loadApp({
   document,
+  github: { repos: [] },
   Node,
   HTMLElement: Element,
   console,
@@ -376,6 +377,7 @@ async function main() {
     assert.equal(hash, "#settings/peers");
     assert.deepEqual(opened, ["add peer"], "step 1 clicks the allowlist's own Add peer");
 
+    S.state.trusted = [{ name: "carol", id: "c3" }];
     setLet("peerReviews", { ...reviews, peers: ["carol"] });
     S.renderPeerReviews();
     redraw();

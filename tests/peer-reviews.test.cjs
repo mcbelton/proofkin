@@ -1,7 +1,7 @@
 // Cases for peers that review pull requests (#1127), run by tests/ui.rs on ui/app.js's own
 // functions:
 //
-//   node tests/peer-reviews.test.cjs <card|badge|audit>
+//   node tests/peer-reviews.test.cjs <card|badge|audit|models|requesters|repositories|retry|edit>
 //
 // card:  a running pull request step's card has a line per reviewing peer: "belton-devbox
 //   reviewing (claude-opus-5.5, code-review), 3 min", then what it posted with a link to its
@@ -16,7 +16,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { loadApp, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["card", "badge", "audit"];
+const PARTS = ["card", "badge", "audit", "models", "requesters", "repositories", "retry", "edit"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: peer-reviews.test.cjs <${PARTS.join("|")}>`);
 
@@ -217,7 +217,369 @@ async function auditCases() {
   console.log("ok: the audit log records each review this agent did for a peer, with its link");
 }
 
-const cases = { card: cardCases, badge: badgeCases, audit: auditCases };
+async function reviewForm() {
+  const { document, Node, $, mount, fire } = require("./fake-page.cjs");
+  const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+  mount(index, "section", 'class="settings-page" id="settings"');
+  mount(index, "section", 'class="card" aria-labelledby="peers-h"');
+  const week = 7 * 24 * 60 * MIN;
+  const trusted = [
+    { name: "recent", id: "a1", away_since_ms: NOW - week + 1 },
+    { name: "long-away", id: "b2", away_since_ms: NOW - week - 1 },
+    { name: "online", id: "c3", connected: true },
+    { name: "unknown", id: "d4", away_since_ms: null },
+  ];
+  const me = {
+    providers: ["copilot", "claude"], models: { copilot: { default: "standard" } },
+    offers: { copilot: [{ id: "standard" }, { id: "fast", multiplier: 2 }], claude: [{ id: "other-provider" }] },
+    shares: [
+      { name: "app", max_access: "workspace-write" }, { name: "copy", max_access: "read-only" },
+      { name: "lib", max_access: "full" }, { name: "site", max_access: "read-only" },
+      { name: "unlinked", max_access: "full" },
+    ],
+  };
+  const github = { account: { host: "github.com" }, repos: [
+    { name: "app", slug: "org/app" }, { name: "copy", slug: "Org/App" },
+    { name: "lib", slug: "org/library" }, { name: "site", slug: "Org/Site" },
+  ].map((r) => ({ ...r, host: "github.com" })) };
+  const state = { me, trusted, peers: [trusted[2]], tasks: [] };
+  const info = {
+    serving: true, login: "bot", peers: trusted.map((p) => p.name), folders: github.repos.map((r) => r.name),
+    offers: [{ repo: "org/site", folder: false, requesters: ["recent"], engine: "skill:code-review",
+      engine_label: "code-review", model: "retired" }],
+  };
+  const posts = [];
+  const failures = new Map();
+  const page = loadApp({ document, Node, state, github, Date: class extends Date { static now() { return NOW; } } },
+    statement("const ACCESS_SHORT ="),
+    statement("let peerReviews;"), statement("let savingPeerReviews"), statement("const PEER_REVIEW_HOW"),
+    statement("const peerPausePending"));
+  for (const file of ["models.js", "settings.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), page, { filename: file });
+  }
+  Object.assign(page, {
+    api: async (path, options) => {
+      assert.equal(path, "/api/reviews");
+      if (options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        posts.push(body);
+        if (failures.has(body.repo)) throw new Error(failures.get(body.repo));
+        const offer = info.offers.find((o) => o.repo === body.repo);
+        if (!offer) info.offers.push({ ...body, folder: !body.repo.includes("/"), engine_label: body.engine });
+        else if (body.model !== undefined) offer.model = body.model || null;
+      }
+      return structuredClone(info);
+    },
+    stamp: (ms) => `at ${ms}`, toast() {}, settingReaders: () => ({}),
+    deferWhileMenuOpen: () => false, drawPeerList() {}, hideResolvedRefusals() {},
+    renderTaskOptions() {}, syncEditorModels() {}, avatar: () => null, icon: () => null, ICONS: {},
+  });
+  const field = (id) => $(`#peer-reviews-${id}`);
+  const box = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
+  const folder = (name) => field("folders").querySelector(`input[value="${name}"]`);
+  const edit = (repo) => fire(field("list").querySelector(`button[aria-label="Edit reviews for ${repo}"]`), "click");
+  // Get started can read reviews and a peers event can arrive before Settings first opens.
+  page.whenSettingsReady(page.initPeerReviews);
+  await page.loadPeerReviews();
+  page.renderPeers();
+  assert.equal(field("form"), null);
+  page.settingsApply("#settings/agent");
+  field("form").reset = () => {
+    for (const input of field("form").querySelectorAll("input")) {
+      if (input.getAttribute("type") === "checkbox") input.checked = input.hasAttribute("checked");
+      else input.value = "";
+    }
+    for (const option of field("form").querySelectorAll("option")) option.selected = option.hasAttribute("selected");
+  };
+  return { page, state, info, document, field, box, folder, edit, fire, posts, failures };
+}
+
+async function modelCases() {
+  const { page, state, document, field, box, folder, edit, fire, posts } = await reviewForm();
+  const model = field("model");
+  assert.equal(model.localName, "select");
+  assert.deepEqual(model.querySelectorAll("option").map((o) => [o.value, o.textContent]), [
+    ["", "Default (this agent's default: standard)"], ["fast", "fast · 2x"],
+  ]);
+  folder("app").checked = box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts[0], { repo: "app", requesters: ["online"], on: true, engine: "skill:code-review" });
+  await edit("app");
+  box("online").checked = true;
+  model.value = "fast";
+  await fire(model, "change");
+  await fire(field("form"), "submit");
+  assert.equal(posts[1].model, "fast");
+  await edit("org/site");
+  box("online").checked = true;
+  assert.equal(model.value, "retired");
+  assert.match(model.querySelector('option[value="retired"]').textContent, /not offered now/);
+  field("engine").value = "copilot-review";
+  await fire(field("engine"), "change");
+  assert.equal(field("model-field").hidden, true);
+  field("engine").value = "code-review";
+  await fire(field("engine"), "change");
+  assert.equal(model.value, "retired");
+  await fire(field("form"), "submit");
+  assert.equal(posts[2].model, "retired");
+  await edit("app");
+  assert.equal(model.value, "fast");
+  model.focus();
+  const fast = model.querySelector('option[value="fast"]');
+  await page.loadPeerReviews();
+  assert.equal(document.activeElement, model);
+  assert.equal(model.querySelector('option[value="fast"]'), fast, "an unchanged menu stays open");
+  model.value = "";
+  await fire(model, "change");
+  box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.equal(posts[3].model, "", "Default explicitly clears the model saved on the offer");
+  await edit("app");
+  assert.equal(model.value, "");
+  model.value = "fast";
+  state.me.models.copilot.allowed = ["standard", "fast"];
+  state.me.offers.copilot.pop();
+  page.renderPeerReviews();
+  assert.equal(model.value, "fast");
+  assert.match(model.querySelector('option[value="fast"]').textContent, /not offered now/);
+  state.me.offers.copilot = [{ id: "<b>model</b>" }];
+  state.me.models.copilot.allowed = [];
+  page.renderPeerReviews();
+  assert.match(model.textContent, /<b>model<\/b>/);
+  assert.equal(model.querySelector("b"), null);
+  console.log("ok: reviews save the chosen model, omit Default and keep unavailable choices");
+}
+
+async function requesterCases() {
+  const { page, state, document, field, box, folder, fire, posts } = await reviewForm();
+  const list = field("peers");
+  const names = () => list.querySelectorAll("input").map((i) => i.value);
+  const status = (name) => box(name).closest("label").textContent;
+  assert.deepEqual(names(), ["online", "recent", "long-away", "unknown"]);
+  assert.match(list.textContent, /online.*Connected.*Not connected.*recent/);
+  assert.ok(status("recent").includes(`Away since at ${state.trusted[0].away_since_ms}`));
+  assert.match(status("long-away"), /Not seen for over 7 days/);
+  assert.doesNotMatch(status("unknown"), /since|7 days/);
+  const link = list.querySelector("a");
+  assert.equal(link.getAttribute("href"), "#settings/peers/b2");
+  assert.equal(list.querySelectorAll("a").length, 1);
+  folder("app").checked = true;
+  field("model").value = "fast";
+  box("online").checked = box("recent").checked = true;
+  box("recent").focus();
+  state.peers = [state.trusted[0]];
+  state.trusted[0].connected = true;
+  state.trusted[2].connected = false;
+  page.renderPeers();
+  assert.deepEqual(names(), ["recent", "long-away", "online", "unknown"]);
+  assert.equal(document.activeElement, box("recent"));
+  assert.equal(box("recent").checked, true);
+  assert.equal(box("online").checked, true);
+  assert.equal(field("model").value, "fast");
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts[0].requesters, ["recent", "online"]);
+  page.settingsApply(link.getAttribute("href"));
+  assert.equal(document.activeElement.closest("#trust-list .peer").querySelector(".name").textContent, "long-away");
+  assert.match(document.activeElement.textContent, /Offline/, "the allowlist keeps its original wording");
+  page.renderPeers();
+  assert.equal(document.activeElement, document.getElementById("trust-peer-b2"));
+  page.settingsApply("#settings/agent");
+  list.querySelector("a").focus();
+  state.peers.push(state.trusted[1]);
+  state.trusted[1].connected = true;
+  page.renderPeers();
+  assert.equal(list.querySelector("a"), null);
+  assert.equal(document.activeElement, box("long-away"), "when the focused link disappears, focus stays with its peer");
+  state.peerNames = { online: "<b>online</b>" };
+  page.renderPeers();
+  assert.match(status("online"), /<b>online<\/b>/);
+  assert.equal(list.querySelector("b"), null);
+  console.log("ok: Review for groups peers by connection, links long absences and keeps choices and focus");
+}
+
+async function repositoryCases() {
+  const { page, state, info, document, field, box, folder, fire, posts } = await reviewForm();
+  const group = field("repo");
+  assert.equal(group.localName, "fieldset");
+  assert.equal(group.querySelector("legend").textContent, "Repository");
+  assert.equal(group.querySelector("datalist"), null);
+  assert.equal(folder("unlinked"), null);
+  assert.match(folder("app").closest("label").textContent, /app \(Edit files, org\/app\)/);
+  assert.match(folder("copy").closest("label").textContent, /copy \(Read only, Org\/App\)/);
+  assert.match(folder("lib").closest("label").textContent, /lib \(Full, org\/library\)/);
+  assert.match(folder("site").closest("label").textContent, /already review/i);
+  assert.ok(folder("site").disabled, "the diff-only offer covers this linked repository");
+  box("online").checked = box("recent").checked = true;
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, []);
+  assert.match(field("repo-problem").textContent, /choose.*repository/i);
+  assert.equal(document.activeElement, group);
+
+  // The fake page doesn't perform native Space activation. Supply its default only
+  // for a focusable checkbox whose key wasn't intercepted.
+  async function space(name) {
+    const input = folder(name);
+    assert.ok(input.matches('input[type="checkbox"]:not([disabled])'));
+    assert.notEqual(input.getAttribute("tabindex"), "-1");
+    input.focus();
+    assert.ok(!(await fire(document.activeElement, "keydown", { key: " " })).defaultPrevented);
+    input.checked = !input.checked;
+    await fire(input, "change");
+  }
+  await space("copy");
+  assert.equal(field("repo-problem"), null);
+  await space("app");
+  assert.ok(folder("app").checked && !folder("copy").checked, "one folder per repository");
+  await space("lib");
+  const github = page.github;
+  page.github = null;
+  page.renderPeerReviews();
+  assert.ok(folder("app").checked && folder("lib").checked);
+  assert.equal(document.activeElement, folder("lib"));
+  assert.match(folder("lib").closest("label").textContent, /Link unavailable/);
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, [], "missing link metadata cannot produce a partial or misdirected save");
+  page.github = github;
+  folder("lib").focus();
+  page.renderPeerReviewFolders();
+  assert.equal(document.activeElement, folder("lib"));
+  field("engine").value = "agent";
+  field("name").value = "security";
+  field("model").value = "fast";
+  field("approve").value = "ask";
+  field("max-lines").value = "200";
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, ["app", "lib"].map((repo) => ({
+    repo, requesters: ["online", "recent"], on: true, engine: "agent:security", model: "fast",
+    approve: "ask", max_lines: 200,
+  })));
+  assert.ok(folder("app").disabled && folder("copy").disabled && folder("lib").disabled);
+  assert.equal(group.querySelectorAll("input:checked").length, 0);
+  const name = "<b>folder</b>";
+  state.me.shares.push({ name, max_access: "full" });
+  github.repos.push({ name, slug: "org/extra", host: "github.com" });
+  info.folders.push(name);
+  await page.loadPeerReviews();
+  assert.ok(field("folders").textContent.includes(name));
+  assert.equal(field("folders").querySelector("b"), null);
+  console.log("ok: Repository validates, supports Space and saves one offer per linked repository");
+}
+
+async function retryCases() {
+  const { page, field, folder, box, failures, fire, posts } = await reviewForm();
+  const other = field("other");
+  assert.match(other.closest("label").textContent, /Another repository \(owner\/repo\), diff only/);
+  folder("app").checked = box("online").checked = true;
+  field("model").value = "fast";
+  other.value = "  org/tools  ";
+  failures.set("app", "folder is unavailable");
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts.map((p) => p.repo), ["app", "org/tools"]);
+  const api = page.api;
+  page.api = async () => { throw new Error("Could not refresh"); };
+  await page.loadPeerReviews();
+  assert.match(field("load-error").textContent, /Could not refresh/);
+  assert.match(field("error").textContent, /Saved: org\/tools/);
+  page.api = api;
+  await page.loadPeerReviews();
+  assert.equal(field("load-error").textContent, "");
+  assert.match(field("error").textContent, /Saved: org\/tools/);
+  assert.match(field("error").textContent, /Not saved: .*org\/app.*folder is unavailable/);
+  assert.equal(other.value, "");
+  assert.ok(folder("app").checked && box("online").checked);
+  failures.clear();
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts.slice(2), [posts[0]]);
+  assert.equal(field("error").textContent, "");
+
+  folder("lib").checked = box("online").checked = true;
+  other.value = "org/docs";
+  failures.set(other.value, "not found");
+  await fire(field("form"), "submit");
+  assert.match(field("error").textContent, /Saved: .*org\/library.*Not saved: org\/docs.*not found/s);
+  assert.ok(!folder("lib").checked && folder("lib").disabled);
+  assert.equal(other.value, "org/docs");
+  failures.clear();
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts.slice(3).map((p) => p.repo), ["lib", "org/docs", "org/docs"]);
+  page.api = async (path, options) => {
+    const reply = await api(path, options);
+    if (options?.method === "POST") throw new Error("Reply lost");
+    return reply;
+  };
+  box("online").checked = true;
+  other.value = "org/extra";
+  await fire(field("form"), "submit");
+  assert.match(field("error").textContent, /Reply lost/);
+  page.api = api;
+  await fire(field("form"), "submit");
+  assert.match(field("error").textContent, /Already reviewing org\/extra/);
+  assert.equal(posts.filter((p) => p.repo === "org/extra").length, 1);
+  console.log("ok: partial saves name each outcome and retry only the failed folder or typed repository");
+}
+
+async function editCases() {
+  const { page, info, document, field, folder, box, edit, fire, posts } = await reviewForm();
+  field("list").querySelector("button").focus();
+  info.offers[0].requesters.push("online");
+  await page.loadPeerReviews();
+  assert.equal(document.activeElement, field("list").querySelector("button"), "Edit keeps focus on a changed row");
+  box("online").checked = true;
+  field("other").value = "ORG/site";
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, []);
+  assert.match(field("other-problem").textContent, /already review/i);
+  folder("app").checked = true;
+  field("other").value = "Org/App";
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, [], "a linked folder and its diff-only form are mutually exclusive");
+  await edit("org/site");
+  assert.match(field("editing").textContent, /org\/site/);
+  assert.ok(field("choices").hidden);
+  box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.deepEqual(posts, [{
+    repo: "org/site", on: true, requesters: ["online"], engine: "skill:code-review", model: "retired",
+  }]);
+  assert.ok(!field("choices").hidden);
+  folder("app").checked = box("online").checked = true;
+  await fire(field("form"), "submit");
+  field("other").value = "ORG/App";
+  box("online").checked = true;
+  await fire(field("form"), "submit");
+  assert.equal(posts.length, 2, "typing the slug cannot duplicate a folder offer");
+  const github = page.github;
+  page.github = null;
+  page.renderPeerReviews();
+  await fire(field("form"), "submit");
+  assert.equal(posts.length, 2, "a folder offer cannot be checked against typed names until GitHub loads");
+  assert.match(field("other-problem").textContent, /linked repositories/i);
+  page.github = github;
+  page.renderPeerReviewFolders();
+  assert.ok(folder("copy").disabled);
+  await edit("app");
+  await fire(field("cancel"), "click");
+  assert.ok(!field("choices").hidden && field("editing").hidden);
+
+  // Two tools events overlap. An old read must not undo a more recent offer.
+  const api = page.api;
+  const pending = [];
+  page.api = () => new Promise((resolve) => pending.push(resolve));
+  const older = page.loadPeerReviews();
+  const newer = page.loadPeerReviews();
+  page.api = api;
+  pending[0](structuredClone(info));
+  await older;
+  info.offers.push({ repo: "org/library", folder: false, requesters: ["recent"], engine: "skill:code-review",
+    engine_label: "code-review" });
+  pending[1](structuredClone(info));
+  await newer;
+  assert.ok(folder("lib").disabled, "the older reply must not prevent the newer offer from showing");
+  console.log("ok: a saved offer is edited alone, not duplicated via its slug or another folder");
+}
+
+const cases = { card: cardCases, badge: badgeCases, audit: auditCases, models: modelCases, requesters: requesterCases,
+  repositories: repositoryCases, retry: retryCases, edit: editCases };
 Promise.resolve(cases[part]()).catch((err) => {
   console.error(err);
   process.exit(1);

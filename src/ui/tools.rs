@@ -1101,6 +1101,7 @@ pub(super) struct ReviewsBody {
     /// `skill:<name>`, `agent:<role>` or `copilot-review`; absent keeps how it is.
     #[serde(default)]
     engine: Option<String>,
+    /// Choosing Default sends an empty string. Omitting the field keeps the saved model.
     #[serde(default)]
     model: Option<String>,
     /// `off`, `ask` or `auto` (#1128); absent keeps how it is.
@@ -1185,6 +1186,14 @@ pub(super) async fn set_reviews(
                 )?;
             }
             shares.set_reviews(&body.repo, body.on, &requesters, engine, body.model.clone())?;
+            if body.on && body.model.as_deref() == Some("") {
+                let offer = shares
+                    .reviews
+                    .iter_mut()
+                    .find(|o| o.repo.eq_ignore_ascii_case(body.repo.trim()))
+                    .context("review offer missing after save")?;
+                offer.model = None;
+            }
             if let Some(mode) = approve.filter(|_| body.on) {
                 let policy = ApprovePolicy {
                     mode,

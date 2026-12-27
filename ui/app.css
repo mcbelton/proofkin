@@ -3297,7 +3297,23 @@ a.btn { text-decoration: none; }
 .peer-reviews-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
 .peer-reviews-list:empty { display: none; }
 .peer-reviews-offer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.peer-reviews-peers { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.peer-reviews-offer > span { flex: 1 1 240px; overflow-wrap: anywhere; }
+#peer-reviews-choices, #peer-reviews-folders { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+#peer-reviews-other { min-width: 0; }
+#peer-reviews-folders .check {
+  align-items: center; min-height: 36px; padding: 6px 8px; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+#peer-reviews-folders input { flex: none; margin: 0; }
+#peer-reviews-folders .check:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+#peer-reviews-folders .check:has(:disabled) { color: var(--muted); font-weight: 400; }
+#peer-reviews-repo, #peer-reviews-error { overflow-wrap: anywhere; }
+.peer-reviews-peers { display: grid; gap: 4px; }
+.peer-reviews-peer { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.peer-reviews-peer .check { align-items: center; min-height: 24px; overflow-wrap: anywhere; }
+.peer-reviews-peer .check input { margin-top: 0; }
+.peer-reviews-peer a { display: inline-flex; align-items: center; min-height: 24px; }
+#peer-reviews-model { min-width: 0; max-width: 100%; }
 /* Approving (#1128): its limits show only while it approves; peers that approve get a badge,
    and the step card a line per approval asked. */
 .peer-reviews-approve-limits { display: grid; gap: 12px; }

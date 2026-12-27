@@ -143,19 +143,27 @@ function effortDefaultText(agents, provider, pick, local) {
 }
 
 /** Choices and values for the Model and Reasoning lists, keeping a pick still offered. */
-function modelPickerOptions(agents, provider, previous, local = false, listing = false) {
-  const menu = modelMenu(agents, provider, local);
+function modelPickerOptions(agents, provider, previous, local = false, listing = false, modelOnly = false) {
+  const menu = modelOnly ? chatModelMenu(agents[0] ?? {}, provider) : modelMenu(agents, provider, local);
   const theirs = agents.length > 1 ? "Each peer's default" : "Its default";
-  const rest = menu.models.filter((m) => !menu.defaultModel || !sameModel(m.id, menu.defaultModel));
+  const rest = menu.models.filter((m) => !menu.defaultModel || !sameModel(m.id, menu.defaultModel)
+    || (modelOnly && sameModel(m.id, previous.model)));
   const pending = listing && !agents.some((agent) => agent?.offers?.[provider]?.length);
+  const first = menu.defaultModel ? `${menu.defaultModel} (default)` : theirs;
   const models = [
-    { value: "", text: menu.defaultModel ? `${menu.defaultModel} (default)` : theirs },
+    { value: "", text: first },
     ...(pending ? [{ value: "*listing*", text: "Listing the models your account offers…", disabled: true }] : []),
     ...modelOptionData(rest),
-    ...(menu.other ? [{ value: OTHER_MODEL, text: "Another model…" }] : []),
+    ...(menu.other && !modelOnly ? [{ value: OTHER_MODEL, text: "Another model…" }] : []),
   ];
+  const listed = rest.find((m) => sameModel(m.id, previous.model));
+  if (modelOnly) {
+    models[0].text = menu.defaultModel ? `Default (this agent's default: ${menu.defaultModel})` : "Default (this agent's default)";
+    if (previous.model && !listed) models.push({ value: previous.model, text: `${previous.model} (not offered now)` });
+    return { models, model: listed?.id ?? previous.model };
+  }
   const model = menu.other && previous.model === OTHER_MODEL
-    ? OTHER_MODEL : rest.find((m) => sameModel(m.id, previous.model))?.id ?? "";
+    ? OTHER_MODEL : listed?.id ?? "";
   const pick = effortChoices(menu, namedModel(model, previous.name));
   const efforts = [
     { value: "", text: effortDefaultText(agents, provider, pick, local) },
@@ -246,31 +254,39 @@ function planModelOptions(byProvider, current) {
   return { models, model, efforts, effort, fixed: pick.fixed && !effort };
 }
 
-/** The shared picker in Run task and Describe. */
-function modelPicker(prefix) {
+/** The shared picker in Run task and Describe. Reviews need just the list, without a
+ * free-text alternative or reasoning, and keep an explicit model even if it disappears. */
+function modelPicker(prefix, { modelOnly = false } = {}) {
   const model = $(`#${prefix}model`);
   const name = $(`#${prefix}model-name`);
   const nameField = $(`#${prefix}model-name-field`);
   const effort = $(`#${prefix}effort`);
   let agents = [], provider = "", local = false, listing = false;
-  function draw(redrawModel, previous = { model: model.value, name: name.value, effort: effort.value }) {
-    const pick = modelPickerOptions(agents, provider, previous, local, listing);
+  let reviewOptions;
+  function draw(redrawModel, previous = { model: model.value, name: name?.value, effort: effort?.value }) {
+    const pick = modelPickerOptions(agents, provider, previous, local, listing, modelOnly);
     if (redrawModel) {
-      model.replaceChildren(...modelOptionNodes(pick.models));
-      model.value = pick.model;
-      model.disabled = !provider;
+      // A live settings refresh must not close a list the owner is navigating.
+      const options = modelOnly && JSON.stringify(pick.models);
+      if (!modelOnly || options !== reviewOptions) {
+        model.replaceChildren(...modelOptionNodes(pick.models));
+        reviewOptions = options;
+      }
+      if (!modelOnly || model.value !== pick.model) model.value = pick.model;
+      model.disabled = !provider && !modelOnly;
     }
+    if (modelOnly) return;
     if (pick.model === OTHER_MODEL && name.value !== previous.name) name.value = previous.name;
     nameField.hidden = !provider || pick.model !== OTHER_MODEL;
     effort.replaceChildren(...modelOptionNodes(pick.efforts));
     effort.value = pick.effort;
     effort.disabled = !provider || pick.fixed;
   }
-  model.addEventListener("change", () => {
+  if (!modelOnly) model.addEventListener("change", () => {
     draw(false);
     if (!nameField.hidden) name.focus();
   });
-  name.addEventListener("input", () => draw(false));
+  name?.addEventListener("input", () => draw(false));
   return {
     render(nextAgents, nextProvider, localAgent = false, listingModels = false) {
       agents = nextAgents;
@@ -284,12 +300,12 @@ function modelPicker(prefix) {
      * its reasoning if the model takes it, else the default. */
     choose(pick) {
       let previous = { model: pick?.model ?? "", name: "", effort: pick?.effort ?? "" };
-      if (previous.model && !modelPickerOptions(agents, provider, previous, local, listing).model) {
+      if (!modelOnly && previous.model && !modelPickerOptions(agents, provider, previous, local, listing).model) {
         previous = { ...previous, model: OTHER_MODEL, name: previous.model };
       }
       draw(true, previous);
     },
-    selected: () => ({
+    selected: () => modelOnly ? { model: model.value || null } : ({
       model: provider ? namedModel(model.value, name.value) || null : null,
       effort: effort.disabled ? null : effort.value || null,
     }),

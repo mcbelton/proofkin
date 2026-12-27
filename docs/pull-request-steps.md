@@ -355,6 +355,27 @@ ship after ok pr @alice:shop
   custom skill, an agent role, or GitHub's Copilot code review requested with the peer's
   account; `--model` picks the model (empty: the peer's default).
 
+  In the web UI, the form's fields work like this:
+  - **Model** uses the task composer's picker for this agent's first provider.
+    **Default (this agent's default: …)** comes first. **Edit** selects the saved model,
+    marked **not offered now** if it is no longer offered. Choose **Default** to clear
+    that choice. An agent role can supply its own model. GitHub's Copilot code review
+    doesn't need a model.
+  - **Repository** is a picker of the folders linked to this agent. Each shows its name,
+    its repository and its access. Use Tab to move and Space to select. Tick one or
+    several: one save sets up reviews of each ticked repository with the same peers,
+    engine, model and approval, one offer per repository. Choosing a second folder for
+    the same repository clears the first choice. If some saves fail, the form
+    says which succeeded and why the others failed; save again to retry just those.
+    A repository this agent already reviews is marked **Already reviewing** and isn't
+    offered again. Use **Edit** on an existing offer to change just that repository; it
+    doesn't remove other peers. For a diff-only review, type `owner/repo` under
+    **Another repository (owner/repo), diff only**.
+  - **Review for** lists **Connected** peers first. Under **Not connected**, you can
+    still choose peers marked **Away since** with a time, or **Offline** if the time
+    isn't known. A peer marked **Not seen for over 7 days** has a **View in allowlist**
+    link to its row, where it can be removed. Connection changes keep your selections.
+
   The peer tells each peer it allows which repositories it reviews, with what engine and
   its GitHub login (its `proofkin github login`); never a token. The boss takes the login
   only once the peer proved that account to it, and none from a peer paused until it proves

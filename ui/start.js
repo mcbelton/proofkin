@@ -858,7 +858,7 @@ const START_MORE = [
         done: Boolean(r?.peers?.length),
       },
       {
-        text: "Name the repository under Pull request reviews: a shared folder linked to it, whose reviews can run its checks, or owner/repo.",
+        text: "Under Pull request reviews, choose linked folders, enter owner/repo for the diff only, or edit an existing review.",
         label: "Go to Repository", control: "#peer-reviews-repo", act: "focus",
       },
       { text: "Choose the peers it reviews for.", label: "Go to Review for", control: "#peer-reviews-peers input", act: "focus" },

@@ -59,6 +59,8 @@ function renderMe() {
 
 function renderMeSettings() {
   const me = state.me;
+  renderPeerReviewModel();
+  if (typeof peerReviews !== "undefined" && peerReviews) renderPeerReviewFolders();
   $("#ticket").textContent = me.ticket;
   // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
   // Drawn again, a busy button keeps its focus (#2670): Pause, or a host's Remove.
@@ -682,6 +684,7 @@ function renderPeers() {
   $("#peer-count").setAttribute("aria-label", `${state.peers.length} connected`);
   drawPeerList();
   drawTrustList();
+  if (typeof peerReviews !== "undefined" && peerReviews) whenSettingsReady(renderPeerReviewPeers);
   // The first steps are done once a peer is on the allowlist, online or not.
   if (state.trusted.length && $("#feed .get-started")) renderFeed();
   hideResolvedRefusals();
@@ -889,6 +892,8 @@ function drawTrustList() {
   if (deferUntilSettings(drawTrustList)) return;
   const trust = $("#trust-list");
   if (deferWhileHidden(trust, drawTrustList)) return;
+  const focused = globalThis.document?.activeElement;
+  const focusedRow = focused?.parentElement === trust ? focused.id : null;
   trust.replaceChildren();
   // An entry changed since it was drawn: its history is read again (#2622).
   if (typeof settingsHistoryWatch === "function") {
@@ -903,7 +908,7 @@ function drawTrustList() {
     // The machine a connected peer reports, and who else is on it (#1816).
     const machine = t.connected ? state.peers.find((p) => p.id === t.id)?.machine?.id : null;
     const same = sameMachineAs(machine, t.id);
-    trust.append(el("li", { class: "peer" },
+    trust.append(el("li", { class: "peer", id: `trust-peer-${t.id}`, tabindex: "-1" },
       avatar({ id: t.id }, t.connected),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
@@ -984,6 +989,7 @@ function drawTrustList() {
             onclick: () => removePeer(t),
           }, icon(ICONS.trash))))));
   }
+  if (focusedRow) (document.getElementById(focusedRow) ?? $("#add-peer-btn")).focus({ preventScroll: true });
 }
 
 /** Why a connected peer's card has no Availability or Machine limits… (#1216): the peer doesn't
