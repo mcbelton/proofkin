@@ -47925,6 +47925,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "the providers that could draft are still being read",
         ),
         (
+            "ui/app/50-health.js",
+            "for (const field of held) field.disabled = true;",
+            "a knowledge topic's fields while it saves, not buttons: the pressed button is busy",
+        ),
+        (
             "ui/app/55-github.js",
             "toggle.disabled = true;",
             "a checkbox",
