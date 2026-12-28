@@ -11,7 +11,7 @@ const SETTINGS_SECTIONS = [
   { id: "agent", name: "This agent", reads: ["plans", "reviews", "owner-name"] },
   { id: "peers", name: "Peers and allowlist", reads: ["invites", "history"] },
   { id: "folders", name: "Shared folders and checks", reads: ["plans"] },
-  { id: "models", name: "Models and providers", reads: [] },
+  { id: "models", name: "Models and providers", reads: ["draft-defaults"] },
   { id: "github", name: "GitHub and the tracker", reads: ["plans", "merge-freeze", "lessons", "deps", "accounts", "inbox-repos", "branches"] },
   { id: "workiq", name: "Work IQ and notices", reads: [] },
   { id: "inbox", name: "Inbox", reads: ["handlers", "inbox-assigned", "standing", "history"] },
@@ -170,6 +170,12 @@ const SETTINGS = [
     what: "The providers this agent runs tasks with, their accounts, and the models and reasoning levels your tasks use and peers may ask for.",
     words: "provider copilot claude codex model reasoning effort account",
     value: ({ me }) => me && (me.providers.length ? me.providers.map(settingsProvider).join(", ") : "None (delegates only)"),
+  },
+  {
+    id: "draft-plans", section: "models", name: "Drafting plans",
+    what: "The model and reasoning level that draft your plans unless you pick others in Describe, separate from this agent's default for tasks.",
+    words: "draft default defaults describe plan plans model reasoning effort level 4403",
+    value: ({ draftDefaults: d }) => d && draftDefaultsValue(d),
   },
   {
     id: "github", section: "github", name: "GitHub",
@@ -453,6 +459,7 @@ function settingsSnapshot() {
   };
   return {
     me: read(() => state.me),
+    draftDefaults: read(() => draftDefaults),
     trusted: read(() => state.trusted),
     squads: read(() => state.squads),
     projects: read(() => state.projects),

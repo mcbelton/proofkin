@@ -1,11 +1,564 @@
 //! `proofkin plan draft` end to end: the binary, against a profiles home of its own whose
 //! profile is signed in to Claude, with a stand-in bridge (tests/fixtures/plan_bridge.mjs)
-//! as its model.
+//! as its model. The drafting defaults, and how a draft is stopped, bounded and timed (#4403),
+//! are tested through the web UI's API, with a fake model that keeps what each draft asked it
+//! for and can hang until its run is ended.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use proofkin::models::Offered;
+use proofkin::ui::{self, UiInfo};
+use proofkin::{
+    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
+    TaskContext,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
+
+/// The route of the drafting defaults.
+const DEFAULTS: &str = "/api/plans/draft/defaults";
+
+/// The route that stops a draft.
+const CANCEL: &str = "/api/plans/draft/cancel";
+
+/// What a draft asked a model for.
+type Asked = (Provider, Option<String>, Option<String>);
+
+/// How a run of [`FakeModel`] goes, other than writing its plan.
+#[derive(Clone, Copy)]
+enum Goes {
+    /// It never answers: it runs until it is ended.
+    Hangs,
+    /// It writes a plan with an error, so the draft asks again.
+    Wrong,
+    Fails,
+}
+
+/// A fake model that writes the same plan each time, unless `next` says otherwise, and keeps
+/// what it was asked for. Copilot lists its models, of which `plain` takes no reasoning effort.
+#[derive(Default)]
+struct FakeModel {
+    asked: Mutex<Vec<Asked>>,
+    /// How its next runs go, one each.
+    next: Mutex<VecDeque<Goes>>,
+    /// Listing its models never answers.
+    lists_hang: AtomicBool,
+    /// Told as a run, or a listing, hangs.
+    hangs: Notify,
+    /// How many hanging runs were ended.
+    ended: AtomicUsize,
+}
+
+impl FakeModel {
+    fn goes(&self, next: &[Goes]) {
+        self.asked.lock().unwrap().clear();
+        self.next.lock().unwrap().extend(next);
+        self.ended.store(0, Ordering::SeqCst);
+    }
+
+    /// Waits until it hangs.
+    async fn hanging(&self) {
+        let wait = Duration::from_secs(60);
+        tokio::time::timeout(wait, self.hangs.notified())
+            .await
+            .expect("the model hangs");
+    }
+
+    /// How many runs started, and how many hanging ones were ended, a moment from now: by then
+    /// a run that wrongly follows would have started.
+    async fn runs(&self) -> (usize, usize) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = self.asked.lock().unwrap().len();
+        (started, self.ended.load(Ordering::SeqCst))
+    }
+}
+
+/// Counts a hanging run of [`FakeModel`] as ended once it is.
+struct Ends<'a>(&'a AtomicUsize);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Executor for FakeModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Claude]
+    }
+
+    async fn list_models(&self, provider: Provider) -> anyhow::Result<Vec<Offered>> {
+        if self.lists_hang.load(Ordering::SeqCst) {
+            self.hangs.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let model = |id: &str, efforts: &[&str]| Offered {
+            id: id.into(),
+            name: id.into(),
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            ..Default::default()
+        };
+        Ok(match provider {
+            Provider::Copilot => vec![
+                model("tasks", &["low", "medium", "high", "max"]),
+                model("deep", &["low", "medium", "high", "max"]),
+                model("plain", &[]),
+            ],
+            _ => Vec::new(),
+        })
+    }
+
+    async fn execute(&self, task: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        let asked = (task.provider, task.model.clone(), task.effort.clone());
+        self.asked.lock().unwrap().push(asked);
+        let goes = self.next.lock().unwrap().pop_front();
+        let plan = match goes {
+            None => "claim: C-1 It ships\nok approve @me claims=C-1 Ship it?",
+            Some(Goes::Wrong) => "claim: C-1 It ships\nfix @ghost:app Fix it",
+            Some(Goes::Fails) => anyhow::bail!("the model is out of order"),
+            Some(Goes::Hangs) => {
+                let _ends = Ends(&self.ended);
+                self.hangs.notify_one();
+                std::future::pending().await
+            }
+        };
+        let ran = Ran::new(format!("```plan\n{plan}\n```"), task.model.clone());
+        Ok(ran.with_effort(task.effort.clone()))
+    }
+}
+
+/// The web UI of profile planner in `home`, with a [`FakeModel`].
+struct DraftUi {
+    agent: Agent,
+    model: Arc<FakeModel>,
+    port: u16,
+    token: String,
+}
+
+impl DraftUi {
+    async fn start(home: &Path) -> Self {
+        let profile = Profile::open_in(home, "planner").unwrap();
+        let mut config = AgentConfig::new("planner", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.models = profile.models();
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: home.to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let model = Arc::new(FakeModel::default());
+        let address = "127.0.0.1:0".parse().unwrap();
+        let server = ui::start(agent.clone(), events, info, Some(model.clone()), address)
+            .await
+            .unwrap();
+        let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        Self {
+            agent,
+            model,
+            port: port.parse().unwrap(),
+            token: token.into(),
+        }
+    }
+
+    /// The status and body of `method path`, sent with `token`.
+    async fn send(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\
+             Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            self.port,
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("an HTTP response");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_owned())
+    }
+
+    async fn defaults(&self) -> Value {
+        let (status, body) = self.send("GET", DEFAULTS, &self.token, "").await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    async fn save(&self, defaults: Value) -> (u16, Value) {
+        let body = defaults.to_string();
+        let (status, body) = self.send("POST", DEFAULTS, &self.token, &body).await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// The status and answer of a draft asked with `more` besides its goal.
+    async fn ask(&self, more: Value) -> (u16, Value) {
+        let mut ask = more;
+        ask["goal"] = json!("Ship the release notes");
+        let (status, body) = self
+            .send("POST", "/api/plans/draft", &self.token, &ask.to_string())
+            .await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// The status and answer of stopping the draft `body` names.
+    async fn cancel(&self, body: Value) -> (u16, Value) {
+        let (status, body) = self
+            .send("POST", CANCEL, &self.token, &body.to_string())
+            .await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// The provider, model and effort each try of a draft with `choice` was asked at, which
+    /// the answer names too.
+    async fn draft(&self, choice: Value) -> Asked {
+        self.model.asked.lock().unwrap().clear();
+        let (status, drafted) = self.ask(choice).await;
+        assert_eq!(status, 200, "{drafted}");
+        let asked = self.model.asked.lock().unwrap().clone();
+        let first = asked.first().expect("the model was asked").clone();
+        assert!(asked.iter().all(|one| *one == first), "{asked:?}");
+        assert_eq!(drafted["model"], json!(first.1), "{drafted}");
+        assert_eq!(drafted["effort"], json!(first.2), "{drafted}");
+        first
+    }
+}
+
+fn on(provider: Provider, model: Option<&str>, effort: Option<&str>) -> Asked {
+    (provider, model.map(Into::into), effort.map(Into::into))
+}
+
+/// The drafting defaults as the route answers them for [`drafting_profile`], with no usual times
+/// yet: `model` and `effort` on Copilot, which its drafts run on, and Claude's own model at
+/// `claude`.
+fn answered(model: Option<&str>, effort: &str, claude: &str) -> Value {
+    json!({
+        "model": model,
+        "effort": effort,
+        "providers": [
+            { "provider": "copilot", "model": model, "effort": effort },
+            { "provider": "claude", "model": null, "effort": claude },
+        ],
+        "usual": [],
+    })
+}
+
+/// Writes the profile of [`DraftUi`] as a release before #4403 kept it: signed in to Copilot
+/// and Claude, with `copilot` as its Copilot models. Returns its file.
+fn drafting_profile(home: &Path, copilot: Value) -> PathBuf {
+    let dir = home.join("planner");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("profile.json");
+    let profile = json!({
+        "copilot": { "source": "token", "host": "github.com" },
+        "claude": { "source": "api-key" },
+        "models": { "copilot": copilot },
+    });
+    std::fs::write(&file, profile.to_string()).unwrap();
+    file
+}
+
+/// #4403: with nothing saved, as in an older profile, a draft is written at high effort by the
+/// agent's default model, whatever effort its tasks run at.
+#[tokio::test]
+async fn drafts_default_to_high_effort_and_the_agents_default_model() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks", "effort": "low" }));
+    let ui = DraftUi::start(home.path()).await;
+    assert_eq!(ui.defaults().await, answered(None, "high", "high"));
+    assert_eq!(
+        ui.draft(json!({})).await,
+        on(Provider::Copilot, Some("tasks"), Some("high"))
+    );
+    ui.agent.shutdown().await;
+}
+
+/// #4403: saved drafting defaults fill in what a request doesn't name, also after a restart,
+/// and what it names wins, such as the effort the autopilot asks for. The tasks' defaults stay.
+#[tokio::test]
+async fn saved_drafting_defaults_survive_a_restart_and_a_requests_own_choice_wins() {
+    let home = tempfile::tempdir().unwrap();
+    let tasks = json!({ "default": "tasks", "effort": "low" });
+    let file = drafting_profile(home.path(), tasks.clone());
+    let ui = DraftUi::start(home.path()).await;
+    let saved = answered(Some("deep"), "max", "max");
+    assert_eq!(
+        ui.save(json!({ "model": "deep", "effort": "max" })).await,
+        (200, saved.clone())
+    );
+    ui.agent.shutdown().await;
+
+    let ui = DraftUi::start(home.path()).await;
+    assert_eq!(ui.defaults().await, saved);
+    let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(kept["models"]["copilot"], tasks);
+    for (choice, model, effort) in [
+        (json!({}), "deep", "max"),
+        (json!({ "effort": "medium" }), "deep", "medium"),
+        (json!({ "model": "tasks" }), "tasks", "max"),
+        (json!({ "model": "tasks", "effort": "low" }), "tasks", "low"),
+    ] {
+        assert_eq!(
+            ui.draft(choice.clone()).await,
+            on(Provider::Copilot, Some(model), Some(effort)),
+            "{choice}"
+        );
+    }
+
+    // Null gives drafting the agent's default model back.
+    assert_eq!(
+        ui.save(json!({ "model": null, "effort": "medium" })).await,
+        (200, answered(None, "medium", "medium"))
+    );
+    assert_eq!(
+        ui.draft(json!({})).await,
+        on(Provider::Copilot, Some("tasks"), Some("medium"))
+    );
+    ui.agent.shutdown().await;
+}
+
+/// #4403: an unknown effort, or a model or effort the profile doesn't allow, is refused with
+/// the reason, and so is a request without the page's token; none of them saves anything.
+#[tokio::test]
+async fn bad_drafting_defaults_are_refused_and_save_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let file = drafting_profile(
+        home.path(),
+        json!({ "allowed": ["tasks", "deep"], "efforts": ["low", "medium"] }),
+    );
+    let ui = DraftUi::start(home.path()).await;
+    let (status, saved) = ui.save(json!({ "model": "deep", "effort": "low" })).await;
+    assert_eq!(status, 200, "{saved}");
+    let before = std::fs::read(&file).unwrap();
+    for (body, why) in [
+        (
+            json!({ "model": "tasks", "effort": "turbo" }),
+            "isn't a reasoning effort: use one of",
+        ),
+        (
+            json!({ "model": "tasks", "effort": "high" }),
+            "high isn't a reasoning effort allowed here: low, medium",
+        ),
+        (
+            json!({ "model": "other", "effort": "medium" }),
+            "other isn't a model allowed here: tasks, deep",
+        ),
+        (json!({ "model": "tasks" }), "missing field `effort`"),
+    ] {
+        let (status, refused) = ui.save(body.clone()).await;
+        assert_eq!(status, 400, "{body}: {refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{body}: {error}");
+    }
+    let body = json!({ "model": "tasks", "effort": "medium" }).to_string();
+    assert_eq!(ui.send("POST", DEFAULTS, "wrong", &body).await.0, 401);
+    assert_eq!(ui.send("GET", DEFAULTS, "wrong", "").await.0, 401);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(ui.defaults().await, saved);
+    ui.agent.shutdown().await;
+}
+
+/// #4403: the drafting defaults give way to what the model and the profile take: no effort for
+/// a model that takes none, no Copilot model for a draft on Claude, and, once the owner allows
+/// less, an allowed model and the nearest allowed effort.
+#[tokio::test]
+async fn drafting_defaults_fit_the_model_the_provider_and_the_allowed_choices() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let saved = ui.save(json!({ "model": "plain", "effort": "high" })).await;
+    assert_eq!(saved, (200, answered(Some("plain"), "high", "high")));
+    for choice in [json!({}), json!({ "effort": "low" })] {
+        assert_eq!(
+            ui.draft(choice).await,
+            on(Provider::Copilot, Some("plain"), None)
+        );
+    }
+    assert_eq!(
+        ui.draft(json!({ "provider": "claude" })).await,
+        on(Provider::Claude, None, Some("high"))
+    );
+
+    let mut profile = Profile::open_in(home.path(), "planner").unwrap();
+    let copilot = profile.config.models.get_mut(&Provider::Copilot).unwrap();
+    copilot.allowed = vec!["tasks".into()];
+    copilot.efforts = vec!["low".into(), "medium".into()];
+    profile.save().unwrap();
+    assert_eq!(ui.defaults().await, answered(None, "medium", "high"));
+    assert_eq!(
+        ui.draft(json!({})).await,
+        on(Provider::Copilot, Some("tasks"), Some("medium"))
+    );
+    ui.agent.shutdown().await;
+}
+
+/// What a draft that was stopped answers.
+fn stopped() -> (u16, Value) {
+    let answer = json!({ "error": "The draft was stopped.", "cancelled": true });
+    (409, answer)
+}
+
+/// Bounds each try of the drafts of `home`'s profile at `secs` seconds.
+fn bound_tries(home: &Path, secs: u64) {
+    let mut profile = Profile::open_in(home, "planner").unwrap();
+    profile.config.plan_drafting.try_secs = std::num::NonZeroU64::new(secs);
+    profile.save().unwrap();
+}
+
+/// #4403: stopping a draft by its id ends its model's run, here its second try, and no other
+/// starts; the draft answers that it was stopped. Meanwhile a second draft with its id is
+/// refused and leaves it running. Once it ended, its id stops nothing and is free again.
+#[tokio::test]
+async fn stopping_a_draft_ends_its_models_run_and_starts_no_other_try() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let not_running = (200, json!({ "cancelled": false }));
+    let id = json!({ "id": "page-1" });
+    assert_eq!(ui.cancel(id.clone()).await, not_running);
+
+    ui.model.goes(&[Goes::Wrong, Goes::Hangs]);
+    let (drafted, ()) = tokio::join!(ui.ask(id.clone()), async {
+        ui.model.hanging().await;
+        let (status, refused) = ui.ask(id.clone()).await;
+        assert_eq!(status, 409, "{refused}");
+        let why = refused["error"].as_str().unwrap();
+        assert!(why.contains("id is already running"), "{why}");
+        assert_eq!(refused["cancelled"], Value::Null, "{refused}");
+        assert_eq!(ui.cancel(json!({ "id": "page-2" })).await, not_running);
+        let body = id.to_string();
+        assert_eq!(ui.send("POST", CANCEL, "wrong", &body).await.0, 401);
+        assert_eq!(ui.model.runs().await, (2, 0));
+        let stops = (200, json!({ "cancelled": true }));
+        assert_eq!(ui.cancel(id.clone()).await, stops);
+    });
+    assert_eq!(drafted, stopped());
+    assert_eq!(ui.model.runs().await, (2, 1));
+    assert_eq!(ui.cancel(id.clone()).await, not_running);
+
+    let (status, drafted) = ui.ask(id.clone()).await;
+    assert_eq!(status, 200, "{drafted}");
+    assert_eq!(ui.cancel(id).await, not_running);
+    for bad in [json!({}), json!({ "id": 7 }), json!({ "id": " " })] {
+        assert_eq!(ui.cancel(bad.clone()).await.0, 400, "{bad}");
+    }
+    assert_eq!(ui.ask(json!({ "id": 7 })).await.0, 400);
+    ui.agent.shutdown().await;
+}
+
+/// #4403: a draft can be stopped before its model is asked, here while the models that take
+/// its image are listed. The model is then never asked.
+#[tokio::test]
+async fn a_draft_stopped_while_its_context_is_gathered_never_asks_the_model() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    ui.model.lists_hang.store(true, Ordering::SeqCst);
+    let image = json!({ "name": "shot.png", "data": "iVBORw0KGgo=" });
+    let ask = json!({ "id": "early", "images": [image] });
+    let (drafted, ()) = tokio::join!(ui.ask(ask), async {
+        ui.model.hanging().await;
+        let (status, answer) = ui.cancel(json!({ "id": "early" })).await;
+        assert_eq!((status, answer), (200, json!({ "cancelled": true })));
+    });
+    assert_eq!(drafted, stopped());
+    assert_eq!(ui.model.runs().await, (0, 0));
+    ui.agent.shutdown().await;
+}
+
+/// #4403: a try past its bound is ended, no other starts, and the draft answers 504, saying what
+/// to try instead. Each try has the whole bound, and saving the drafting defaults keeps it.
+#[tokio::test]
+async fn a_try_past_its_bound_is_ended_and_the_draft_answers_that_it_ran_too_long() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    bound_tries(home.path(), 1);
+    let ui = DraftUi::start(home.path()).await;
+    let (status, saved) = ui.save(json!({ "model": null, "effort": "low" })).await;
+    assert_eq!(status, 200, "{saved}");
+    let error = "The draft ran past its 1 second and was stopped. Try lower reasoning or a \
+                 smaller goal.";
+    for (goes, tries) in [
+        (&[Goes::Hangs][..], 1),
+        (&[Goes::Wrong, Goes::Hangs][..], 2),
+    ] {
+        ui.model.goes(goes);
+        assert_eq!(
+            ui.ask(json!({ "id": "slow" })).await,
+            (504, json!({ "error": error }))
+        );
+        assert_eq!(ui.model.runs().await, (tries, 1));
+    }
+    let gone = ui.cancel(json!({ "id": "slow" })).await;
+    assert_eq!(gone, (200, json!({ "cancelled": false })));
+    ui.agent.shutdown().await;
+}
+
+/// #4403: the usual time of an effort comes from its finished drafts only, not from ones that
+/// were stopped, failed or ran too long, and survives a restart. The profile keeps the efforts
+/// and times, nothing of the goal or the plan.
+#[tokio::test]
+async fn the_usual_draft_time_counts_only_finished_drafts_and_survives_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    for effort in ["high", "high", "low"] {
+        ui.draft(json!({ "effort": effort })).await;
+    }
+    ui.model.goes(&[Goes::Fails]);
+    let (status, failed) = ui.ask(json!({})).await;
+    assert_eq!(status, 500, "{failed}");
+    ui.model.goes(&[Goes::Hangs]);
+    let id = json!({ "id": "stop" });
+    let (drafted, _) = tokio::join!(ui.ask(id.clone()), async {
+        ui.model.hanging().await;
+        ui.cancel(id.clone()).await
+    });
+    assert_eq!(drafted, stopped());
+    bound_tries(home.path(), 1);
+    ui.model.goes(&[Goes::Hangs]);
+    assert_eq!(ui.ask(json!({})).await.0, 504);
+    assert_eq!(ui.defaults().await["usual"], json!([]));
+
+    ui.draft(json!({})).await;
+    let usual = ui.defaults().await["usual"].clone();
+    let one = &usual[0];
+    assert_eq!(usual.as_array().unwrap().len(), 1, "{usual}");
+    assert_eq!(
+        (&one["effort"], &one["drafts"]),
+        (&json!("high"), &json!(3))
+    );
+    let (from, to) = (one["from_secs"].as_u64(), one["to_secs"].as_u64());
+    assert!(from.unwrap() < to.unwrap(), "{usual}");
+    ui.agent.shutdown().await;
+
+    let kept = std::fs::read(home.path().join("planner").join("draft-times.json")).unwrap();
+    let kept: std::collections::BTreeMap<String, Vec<u64>> = serde_json::from_slice(&kept).unwrap();
+    let counts: Vec<_> = kept.iter().map(|(e, t)| (e.as_str(), t.len())).collect();
+    assert_eq!(counts, [("high", 3), ("low", 1)]);
+    let ui = DraftUi::start(home.path()).await;
+    assert_eq!(ui.defaults().await["usual"], usual);
+    ui.agent.shutdown().await;
+}
 
 struct Drafted {
     code: Option<i32>,

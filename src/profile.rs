@@ -800,6 +800,13 @@ pub struct ProfileConfig {
     /// for (see [`crate::models`] and `proofkin models`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub models: crate::models::Models,
+    /// The model and reasoning effort plans are drafted at when a request names none (#4403),
+    /// apart from the tasks' in `models`. Not set: the profile's default model, at high.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::plan_draft::DraftDefaults::is_empty"
+    )]
+    pub plan_drafting: crate::plan_draft::DraftDefaults,
     /// What this agent remembers when it serves tasks (see [`crate::factory::memory`]): the
     /// knowledge topics put in front of each, the topic the lessons of its verified work
     /// go to, and how many days they are kept.
@@ -1336,6 +1343,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.auto_resume_off = !enabled;
+        profile.write_config()
+    }
+
+    /// Sets what plans are drafted at when a request names no model or effort (see
+    /// [`crate::plan_draft::DraftDefaults::checked`]).
+    pub fn set_plan_drafting(&self, defaults: crate::plan_draft::DraftDefaults) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_drafting = defaults;
         profile.write_config()
     }
 
@@ -2688,6 +2704,12 @@ impl Profile {
     /// usually away (see [`crate::presence`]).
     pub fn peer_presence_path(&self) -> PathBuf {
         self.dir.join("peer-presence.json")
+    }
+
+    /// How long the plan drafts this profile's agent finished took, by reasoning effort (see
+    /// [`crate::plan_draft::times`]).
+    pub(crate) fn draft_times_path(&self) -> PathBuf {
+        self.dir.join("draft-times.json")
     }
 
     /// Log of tasks peers ran on this profile's agents (see [`crate::audit`]).

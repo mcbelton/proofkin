@@ -28370,6 +28370,7 @@ impl Executor for Planner {
             .map(|id| Offered {
                 id: id.into(),
                 name: id.into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
                 ..Default::default()
             })
             .collect())

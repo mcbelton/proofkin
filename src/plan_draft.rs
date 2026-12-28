@@ -74,15 +74,22 @@ use crate::team::{
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 mod decisions;
+mod defaults;
 mod kept_parts;
+mod limit;
 mod maps;
 mod questions;
 mod related;
+pub(crate) mod running;
 mod tidy;
+pub(crate) mod times;
 
 pub use crate::factory::draft::TRIES;
 pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
+pub use defaults::DraftDefaults;
 pub(crate) use kept_parts::{Revision, dropped_parts, still_dropped};
+pub use limit::TRY_LIMIT;
+pub(crate) use limit::TooLong;
 pub(crate) use maps::FileMap;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
@@ -126,10 +133,10 @@ pub struct Ask {
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
-    /// The model that writes it (none: the profile's default for the provider).
+    /// The model that writes it (none: the profile's drafting default, see [`DraftDefaults`]).
     #[serde(default)]
     pub model: Option<String>,
-    /// Its reasoning effort (none: the profile's default for the provider).
+    /// Its reasoning effort (none: the profile's drafting default, high until it saves one).
     #[serde(default)]
     pub effort: Option<String>,
     /// A plan to change, with `note`.
@@ -292,13 +299,19 @@ impl Ask {
         Ok(())
     }
 
-    /// Checks the model and effort before reading an issue or asking a model.
+    /// Checks the model and effort before reading an issue or asking a model. What it doesn't
+    /// name comes from the profile's drafting defaults ([`DraftDefaults`]).
     pub(crate) fn pick_model(&self, profile: &Profile, provider: Provider) -> Result<DraftModel> {
+        let models = profile.models();
+        let choice = crate::models::choice(&models, provider);
+        let defaults = &profile.config.plan_drafting;
+        let effort = defaults.effort_on(&choice);
+        let named = |text| Some(text_of(text)).filter(|text| !text.is_empty());
         DraftModel::pick(
-            &profile.models(),
+            &models,
             provider,
-            self.model.as_deref(),
-            self.effort.as_deref(),
+            named(&self.model).or_else(|| defaults.model_on(provider, &choice)),
+            named(&self.effort).or(effort.as_deref()),
         )
     }
 
@@ -1790,6 +1803,9 @@ async fn once(executor: &dyn Executor, model: DraftModel, prompt: String) -> Res
 /// errors. Then, without the model, option-shaped words in its steps' text go in
 /// backticks, and the placeholders left are taken out of its text: each but those in **Not
 /// included** is asked of the owner, with the questions the model asked after the plan.
+///
+/// A try that takes over [`TRY_LIMIT`] is ended, no other starts, and the draft fails with
+/// [`TooLong`].
 pub(crate) async fn write(
     executor: &dyn Executor,
     model: DraftModel,
@@ -1798,6 +1814,15 @@ pub(crate) async fn write(
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Drafted> {
     let provider = model.provider;
+    let model = model.fitted(executor).await;
+    let limited = limit::Limited {
+        of: executor,
+        limit: available
+            .profile
+            .as_ref()
+            .map_or(TRY_LIMIT, |p| p.config.plan_drafting.try_limit()),
+    };
+    let executor: &dyn Executor = &limited;
     let measuring = available.measuring(request.project.as_ref());
     let history = tokio::task::spawn_blocking(measuring)
         .await
@@ -3787,7 +3812,8 @@ mod tests {
                 Some("low"),
                 ("claude-sonnet-5.5", "low"),
             ),
-            (None, None, ("claude-opus-5.5", "medium")),
+            // Drafts have an effort default of their own, apart from the tasks' (#4403).
+            (None, None, ("claude-opus-5.5", "high")),
         ] {
             let ask = Ask {
                 goal: Some("Fix the parser".into()),
@@ -5893,6 +5919,49 @@ mod tests {
         assert_eq!(
             about(&drafted.plan),
             Some(format!("Empty lines go missing\n\n{said}"))
+        );
+    }
+
+    /// A fake model whose first try takes 19 minutes and has an error, and whose next never
+    /// ends.
+    struct Slow(Mutex<u32>);
+
+    #[async_trait::async_trait]
+    impl Executor for Slow {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &crate::llm::LlmTask, _: &TaskContext) -> Result<Ran> {
+            let run = {
+                let mut runs = self.0.lock().unwrap();
+                *runs += 1;
+                *runs
+            };
+            if run > 1 {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_secs(19 * 60)).await;
+            Ok(Ran::new(fenced(BAD), None))
+        }
+    }
+
+    /// #4403: each try has 20 minutes of its own, whoever asks for the draft.
+    #[tokio::test(start_paused = true)]
+    async fn every_try_is_bound_at_20_minutes_and_none_follows_one_that_ran_past_it() {
+        let f = fixture();
+        let model = Slow(Mutex::default());
+        let start = tokio::time::Instant::now();
+        let request = goal("Fix the parser");
+        let late = write(&model, default_model(), &request, &f.available, &|_| {})
+            .await
+            .expect_err("the draft ran too long");
+        assert_eq!(start.elapsed().as_secs() / 60, 39);
+        assert_eq!(*model.0.lock().unwrap(), 2);
+        assert_eq!(
+            late.downcast_ref::<TooLong>().unwrap().to_string(),
+            "The draft ran past its 20 minutes and was stopped. Try lower reasoning or a \
+             smaller goal."
         );
     }
 }

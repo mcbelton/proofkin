@@ -22,6 +22,9 @@ pub const TRIES: u32 = 3;
 /// The longest description, in characters.
 pub const MAX_DESCRIPTION: usize = 4000;
 
+/// How long a draft waits for the provider's model list (see [`DraftModel::fitted`]).
+const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What the owner asks for.
 #[derive(Debug, Clone)]
 pub struct Request<'a> {
@@ -220,6 +223,22 @@ impl DraftModel {
     /// The model it runs (none: the provider's default).
     pub(crate) fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    /// Its effort as its model takes it, as `executor` lists the model: a model that takes no
+    /// reasoning effort is sent none. Unchanged when the model isn't listed, or the list fails
+    /// or takes over [`LIST_WAIT`].
+    pub(crate) async fn fitted(mut self, executor: &dyn Executor) -> Self {
+        let (Some(model), Some(effort)) = (&self.model, &self.effort) else {
+            return self;
+        };
+        let listed = tokio::time::timeout(LIST_WAIT, executor.list_models(self.provider)).await;
+        if let Ok(Ok(offers)) = listed
+            && let Some(offer) = offers.iter().find(|m| m.id.eq_ignore_ascii_case(model))
+        {
+            self.effort = crate::models::fit_effort(effort, &offer.efforts);
+        }
+        self
     }
 
     /// It is asked with `images`, which keep to the limits (see [`crate::images::check`]).

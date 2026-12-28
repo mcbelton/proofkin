@@ -90,11 +90,11 @@ function describeView() {
   }
   $("#plan-editor-page").hidden = true;
   const page = {
-    requests: [], toasts: [], asked: [], views: [],
+    requests: [], ids: [], toasts: [], asked: [], views: [],
     answer: (request) => assert.fail(`no request was expected: ${request.at}`),
   };
   const sandbox = loadApp({
-    document, Node, HTMLElement: Element, console, setTimeout, clearTimeout,
+    document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, setInterval, clearInterval,
     Event: function Event(type) {
       return newEvent(type);
     },
@@ -105,6 +105,14 @@ function describeView() {
   Object.assign(sandbox, {
     api: async (url, options = {}) => {
       const request = { at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null };
+      // Drafting's own defaults and each draft's id (#4403) are tests/plan_draft_run.test.cjs's.
+      if (request.at === "GET /api/plans/draft/defaults") return { model: null, effort: "high", usual: [] };
+      if (request.at === "POST /api/plans/draft") {
+        const { id, ...rest } = request.body;
+        assert.ok(id && !page.ids.includes(id), "each draft goes with a new id");
+        page.ids.push(id);
+        request.body = rest;
+      }
       page.requests.push(request);
       const { status = 200, body: answered } = await page.answer(request);
       if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });
@@ -115,7 +123,7 @@ function describeView() {
       page.asked.push(question.title);
       return true;
     },
-    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }) },
+    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }), runsAt: () => null },
     renderPlanDraftModels() {}, syncPlanDraftImages() {}, planDraftImages: () => null, showPlanHint() {},
     renderPlanExplain() {}, schedulePlanCheck() {},
     planBuilder: {

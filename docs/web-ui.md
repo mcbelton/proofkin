@@ -880,7 +880,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   - **Describe**: say what the plan should do (or name an issue, or a work item in Azure
     Boards), and your profile's model writes it into the other two views, checked; with a
     plan in the editor, say what should change. **Draft with a model…**, beside **Start
-    from a playbook…**, opens the editor here. See
+    from a playbook…**, opens the editor here. **Model** and **Reasoning** start on plan
+    drafting's own defaults (**Settings › Models and providers › Drafting plans**): high,
+    shown as "high (drafting default)", not the agent's default for tasks. While a draft runs,
+    the page says how long it has run ("Drafting for 2 min 10 s · at high this usually takes
+    2 to 5 minutes"); the usual time is measured from recent drafts at that effort, and shows
+    once there are enough of them. **Stop** ends the model's run on the agent, not only the
+    page's request, and leaves the editor and what you wrote as they were. See
     [Drafting a plan with a model](plans.md#drafting-a-plan-with-a-model).
   - **Graph**: the plan's steps drawn from its text and drawn again as it changes, with the
     plan check's problems marked on their steps (red for an error, amber for a warning).
@@ -1410,7 +1416,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
-  providers**, **GitHub and the tracker** (with how pull requests merge, automatic releases and
+  providers** (with **Drafting plans**, below), **GitHub and the tracker** (with how pull requests merge, automatic releases and
   [projects](plans.md#projects-an-app-of-several-repositories)), **Work IQ and
   notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
   the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents), **Chat**
@@ -1425,6 +1431,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   after a number of merged items, after a set finishes, as soon as a P0 or P1 merges, or
   on a plan schedule in the boss's local time. **Save release settings** asks before
   allowing automatic releases and leaves the required workflows unchanged.
+  Under **Models and providers → Drafting plans**, set the default model and reasoning
+  for [drafting a plan](plans.md#drafting-a-plan-with-a-model). **Model** lists the models of
+  the provider drafts run on: the first your profile is signed in to of Copilot, Claude and
+  Codex. A draft on another takes that provider's default model. Reasoning is **high**
+  unless you change it. They are kept in the profile's settings, apart from the agent's
+  default for tasks, which stays as it is.
   **Search settings** filters them by name or by
   word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
   the search, and so does choosing a section. A value you can override (Where CI's checks run

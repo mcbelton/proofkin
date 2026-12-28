@@ -2,8 +2,8 @@
 // for, from what it says (its settings, and the models its account offers it), for the
 // Run task form and Describe view (app.js) and the plan builder's step cards; what a
 // squad member runs, for the squad dialog and card, and how lists of squads name them
-// (the built-in #any among them); and the Models dialog, where an owner picks them for
-// this agent and its digital workers.
+// (the built-in #any among them); the Models dialog, where an owner picks them for
+// this agent and its digital workers; and Settings' Drafting plans, plan drafting's own defaults.
 // The pure helpers at the top are tested in node (tests/models.test.cjs); the dialog
 // uses app.js helpers ($, el, api, toast, providerLabel, state) when it opens.
 "use strict";
@@ -142,16 +142,37 @@ function effortDefaultText(agents, provider, pick, local) {
   return pick.fitted === given ? `${given} (${source})` : `${pick.fitted} (nearest to ${source}, ${given})`;
 }
 
-/** Choices and values for the Model and Reasoning lists, keeping a pick still offered. */
-function modelPickerOptions(agents, provider, previous, local = false, listing = false, modelOnly = false) {
-  const menu = modelOnly ? chatModelMenu(agents[0] ?? {}, provider, local) : modelMenu(agents, provider, local);
+/** `menu` with plan drafting's own defaults (#4403, `drafting`: { model, effort }) in place of
+ * the agent's: its model where the provider lists it or takes one by name, else the agent's. */
+function draftingMenu(menu, { model, effort }) {
+  const listed = model && menu.models.find((m) => sameModel(m.id, model));
+  return {
+    ...menu,
+    defaultModel: listed?.id ?? (model && menu.other ? model : menu.defaultModel),
+    defaultEffort: effort ?? menu.defaultEffort,
+  };
+}
+
+/** The Reasoning list's first choice in Describe, as effortDefaultText names a task's. */
+function draftingEffortText(effort, pick) {
+  if (pick.fixed) return "None for this model";
+  return !pick.fitted || pick.fitted === effort ? `${effort} (drafting default)`
+    : `${pick.fitted} (nearest to the drafting default, ${effort})`;
+}
+
+/** Choices and values for the Model and Reasoning lists, keeping a pick still offered. With
+ * plan drafting's own defaults (`drafting`), the first choices name those. `runsAt`: the effort
+ * a task with these picks runs at; null when unknown. */
+function modelPickerOptions(agents, provider, previous, local = false, listing = false, modelOnly = false, drafting = null) {
+  let menu = modelOnly ? chatModelMenu(agents[0] ?? {}, provider, local) : modelMenu(agents, provider, local);
+  if (drafting) menu = draftingMenu(menu, drafting);
   // Reviews keep a typed name even once the owner's settings no longer let one be typed.
   if (modelOnly && previous.model === OTHER_MODEL && !menu.other) previous = { ...previous, model: previous.name.trim() };
   const theirs = agents.length > 1 ? "Each peer's default" : "Its default";
   const rest = menu.models.filter((m) => !menu.defaultModel || !sameModel(m.id, menu.defaultModel)
     || (modelOnly && sameModel(m.id, previous.model)));
   const pending = listing && !agents.some((agent) => agent?.offers?.[provider]?.length);
-  const first = menu.defaultModel ? `${menu.defaultModel} (default)` : theirs;
+  const first = menu.defaultModel ? `${menu.defaultModel} (${drafting ? "drafting default" : "default"})` : theirs;
   const models = [
     { value: "", text: first },
     ...(pending ? [{ value: "*listing*", text: "Listing the models your account offers…", disabled: true }] : []),
@@ -173,11 +194,11 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
     ? OTHER_MODEL : listed?.id ?? "";
   const pick = effortChoices(menu, namedModel(model, previous.name));
   const efforts = [
-    { value: "", text: effortDefaultText(agents, provider, pick, local) },
+    { value: "", text: drafting?.effort ? draftingEffortText(drafting.effort, pick) : effortDefaultText(agents, provider, pick, local) },
     ...pick.levels.filter((e) => e !== pick.fitted).map((e) => ({ value: e, text: e })),
   ];
   const effort = efforts.some((e) => e.value === previous.effort) ? previous.effort : "";
-  return { models, model, efforts, effort, fixed: pick.fixed };
+  return { models, model, efforts, effort, fixed: pick.fixed, runsAt: effort || pick.fitted || null };
 }
 
 function chatModelMenu(responder, provider, local = false) {
@@ -268,10 +289,12 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
   const name = $(`#${prefix}model-name`);
   const nameField = $(`#${prefix}model-name-field`);
   const effort = $(`#${prefix}effort`);
-  let agents = [], provider = "", local = false, listing = false;
+  let agents = [], provider = "", local = false, listing = false, drafting = null;
   let reviewOptions;
-  function draw(redrawModel, previous = { model: model.value, name: name.value, effort: effort?.value }) {
-    const pick = modelPickerOptions(agents, provider, previous, local, listing, modelOnly);
+  const shown = () => ({ model: model.value, name: name.value, effort: effort?.value });
+  const optionsFor = (previous) => modelPickerOptions(agents, provider, previous, local, listing, modelOnly, drafting);
+  function draw(redrawModel, previous = shown()) {
+    const pick = optionsFor(previous);
     if (redrawModel) {
       // A live settings refresh must not close a list the owner is navigating.
       const options = modelOnly && JSON.stringify(pick.models);
@@ -297,11 +320,12 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
   });
   name.addEventListener("input", () => draw(false));
   return {
-    render(nextAgents, nextProvider, localAgent = false, listingModels = false) {
+    render(nextAgents, nextProvider, localAgent = false, listingModels = false, draftingDefaults = null) {
       agents = nextAgents;
       provider = nextProvider;
       local = localAgent;
       listing = listingModels;
+      drafting = draftingDefaults;
       draw(true);
     },
     /** Chooses `pick` (a model and reasoning, as `selected` gives them) where it is offered: a
@@ -309,7 +333,7 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
      * its reasoning if the model takes it, else the default. */
     choose(pick) {
       let previous = { model: pick?.model ?? "", name: "", effort: pick?.effort ?? "" };
-      if (!modelOnly && previous.model && !modelPickerOptions(agents, provider, previous, local, listing).model) {
+      if (!modelOnly && previous.model && !optionsFor(previous).model) {
         previous = { ...previous, model: OTHER_MODEL, name: previous.model };
       }
       draw(true, previous);
@@ -318,6 +342,8 @@ function modelPicker(prefix, { modelOnly = false } = {}) {
       model: provider ? namedModel(model.value, name.value) || null : null,
       effort: effort.disabled ? null : effort.value || null,
     }),
+    /** The effort a task with these picks runs at, the default's too; null when unknown. */
+    runsAt: () => optionsFor(shown()).runsAt ?? null,
   };
 }
 
@@ -650,4 +676,155 @@ function initModelsDialog() {
     $("#models-error").textContent = "";
     renderModelsDialog();
   });
+}
+
+// ---------- Settings › Drafting plans (#4403) ----------
+/** `saved`: plan drafting's own defaults ({ model, effort }), null until the agent answers;
+ * `problem`: why they couldn't be read; `drawn`: the Model list's options as last drawn;
+ * `ready`: the form is on the page, from Settings' first visit. */
+const draftDefaults = { saved: null, saving: false, problem: "", drawn: "", ready: false };
+
+/** The Model list's choices: this agent's own default, the models it may use with `provider`,
+ * which its drafts run on (none: with any of its providers), those of `kept` it doesn't list, and
+ * a name where one may be typed. */
+function draftDefaultModels(me, kept = [], provider = null) {
+  const menus = (provider ? [provider] : me?.providers ?? []).map((p) => modelMenu([me], p, true));
+  const models = [];
+  const known = (id) => models.some((m) => sameModel(m.id, id));
+  for (const m of menus.flatMap((menu) => menu.models)) if (!known(m.id)) models.push(m);
+  const unlisted = [];
+  for (const id of kept) {
+    if (id && id !== OTHER_MODEL && !known(id) && !unlisted.some((other) => sameModel(other, id))) unlisted.push(id);
+  }
+  const own = sharedDefault(menus, "defaultModel");
+  return [
+    { value: "", text: own ? `${own} (this agent's default)` : "This agent's default model" },
+    ...modelOptionData(models),
+    ...unlisted.map((id) => ({ value: id, text: id })),
+    ...(!menus.length || menus.some((menu) => menu.other) ? [{ value: OTHER_MODEL, text: "Another model…" }] : []),
+  ];
+}
+
+/** The defaults in words, for Settings' lists; null until they are read. */
+function draftDefaultsValue({ saved, problem }) {
+  if (!saved) return problem ? "Couldn't be read" : null;
+  return `${saved.model ?? "This agent's default model"} · ${saved.effort} reasoning`;
+}
+
+function draftDefaultsPicked() {
+  return {
+    model: namedModel($("#draft-default-model").value, $("#draft-default-model-name").value) || null,
+    effort: $("#draft-default-effort").value,
+  };
+}
+
+/** Whether the form shows something else than what is saved. */
+function draftDefaultsChanged() {
+  const { saved } = draftDefaults;
+  if (!saved || !draftDefaults.ready) return false;
+  const picked = draftDefaultsPicked();
+  return !sameModel(picked.model ?? "", saved.model ?? "") || picked.effort !== saved.effort
+    || ($("#draft-default-model").value === OTHER_MODEL && !picked.model);
+}
+
+/** Draws the form: what is saved with `reset`, else keeping what the owner picked. */
+function renderDraftDefaults(reset = false) {
+  if (!draftDefaults.ready) return;
+  const model = $("#draft-default-model");
+  const name = $("#draft-default-model-name");
+  const effort = $("#draft-default-effort");
+  const { saved, saving } = draftDefaults;
+  const picked = reset ? saved?.model ?? "" : model.value;
+  const level = reset ? saved?.effort ?? "" : effort.value;
+  if (reset) name.value = "";
+  const options = draftDefaultModels(state.me, [saved?.model, picked], saved?.providers?.[0]?.provider);
+  const drawn = JSON.stringify(options);
+  // A live update must not close a list the owner is navigating.
+  if (drawn !== draftDefaults.drawn || !model.querySelector("option")) {
+    model.replaceChildren(...modelOptionNodes(options));
+    draftDefaults.drawn = drawn;
+  }
+  model.value = options.flatMap((o) => o.options ?? [o]).find((o) => sameModel(o.value, picked))?.value ?? "";
+  if (!effort.querySelector("option")) effort.replaceChildren(...EFFORTS.map((e) => el("option", { value: e, text: e })));
+  effort.value = level;
+  $("#draft-default-model-name-field").hidden = model.value !== OTHER_MODEL;
+  for (const field of [model, name, effort]) field.disabled = saving || !saved;
+  const unchanged = saving || !draftDefaultsChanged();
+  $("#draft-defaults-cancel").disabled = unchanged;
+  const save = $("#draft-defaults-save");
+  // Busy, Save keeps its focus and says "Saving…" (busyButton, #2670).
+  if (!buttonBusy(save)) save.disabled = unchanged;
+}
+
+function draftDefaultsSay(status, error = "") {
+  if (!draftDefaults.ready) return;
+  $("#draft-defaults-status").textContent = status;
+  $("#draft-defaults-error").textContent = error;
+  $("#draft-default-model-name").removeAttribute("aria-invalid");
+}
+
+async function loadDraftDefaults() {
+  const before = draftDefaults.saved;
+  try {
+    const answer = await api("/api/plans/draft/defaults");
+    // A late read must not undo a save.
+    if (draftDefaults.saved !== before || draftDefaults.saving) return;
+    const editing = draftDefaultsChanged();
+    draftDefaults.saved = answer;
+    draftDefaults.problem = "";
+    if (!before) draftDefaultsSay("");
+    renderDraftDefaults(!editing);
+  } catch (err) {
+    if (draftDefaults.saved) return;
+    draftDefaults.problem = err.message;
+    draftDefaultsSay("", err.message);
+  }
+}
+
+async function saveDraftDefaults(event) {
+  event.preventDefault();
+  if (draftDefaults.saving || !draftDefaultsChanged()) return;
+  const picked = draftDefaultsPicked();
+  draftDefaultsSay("");
+  if ($("#draft-default-model").value === OTHER_MODEL && !picked.model) {
+    draftDefaultsSay("", "Name the model, or pick one from the list.");
+    $("#draft-default-model-name").setAttribute("aria-invalid", "true");
+    $("#draft-default-model-name").focus();
+    return;
+  }
+  draftDefaults.saving = true;
+  try {
+    await busyButton($("#draft-defaults-save"), "Saving…", async () => {
+      renderDraftDefaults();
+      draftDefaults.saved = await api("/api/plans/draft/defaults", { method: "POST", body: JSON.stringify(picked) });
+      renderDraftDefaults(true);
+      draftDefaultsSay("Saved. The next draft uses these.");
+    });
+  } catch (err) {
+    draftDefaultsSay("", err.message);
+  } finally {
+    draftDefaults.saving = false;
+    renderDraftDefaults();
+  }
+}
+
+function initDraftDefaults() {
+  draftDefaults.ready = true;
+  $("#draft-defaults-form").addEventListener("submit", saveDraftDefaults);
+  const edited = () => {
+    draftDefaultsSay("");
+    renderDraftDefaults();
+  };
+  $("#draft-default-model").addEventListener("change", () => {
+    edited();
+    if ($("#draft-default-model").value === OTHER_MODEL) $("#draft-default-model-name").focus();
+  });
+  $("#draft-default-model-name").addEventListener("input", edited);
+  $("#draft-default-effort").addEventListener("change", edited);
+  $("#draft-defaults-cancel").addEventListener("click", () => {
+    draftDefaultsSay("");
+    renderDraftDefaults(true);
+  });
+  if (draftDefaults.saved || draftDefaults.problem) draftDefaultsSay("", draftDefaults.problem);
+  renderDraftDefaults(true);
 }

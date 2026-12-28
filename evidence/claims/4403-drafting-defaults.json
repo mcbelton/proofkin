@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFTING-DEFAULTS",
+      "area": "plans",
+      "claim": "Plan drafting has a default model and reasoning effort of its own (#4403), kept in the profile apart from the defaults tasks run at, which it never changes. With nothing saved, as in an older profile, a draft is written at high effort by the agent's default model. GET and POST /api/plans/draft/defaults read and save them behind the page's token; saved ones survive a restart and fill in only what a draft request doesn't name, so a request's own model or effort wins. An unknown effort, or a model or effort the profile doesn't allow, is refused with the reason and saves nothing. The answer also names the model and effort a draft takes on each provider the profile is signed in to, first the one drafts run on. A model listed as taking no reasoning effort is sent none, a model saved for one provider isn't sent to another, and a default the owner no longer allows gives way to the agent's default model or the nearest allowed effort.",
+      "tests": [
+        "plan_draft::bad_drafting_defaults_are_refused_and_save_nothing",
+        "plan_draft::drafting_defaults_fit_the_model_the_provider_and_the_allowed_choices",
+        "plan_draft::drafts_default_to_high_effort_and_the_agents_default_model",
+        "plan_draft::saved_drafting_defaults_survive_a_restart_and_a_requests_own_choice_wins"
+      ]
+    }
+  ]
+}

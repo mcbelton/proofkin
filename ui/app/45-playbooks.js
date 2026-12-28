@@ -984,11 +984,36 @@ function renderPlanDraftModels() {
   // A live update can arrive even before the options response.
   const lists = draftListState?.me === state.me ? draftListState?.options : state.me?.model_lists;
   const listing = lists?.listing?.includes(provider) ?? false;
-  draftModelPicker.render(state.me ? [state.me] : [], provider, true, listing);
+  draftModelPicker.render(state.me ? [state.me] : [], provider, true, listing, planDraftDefaultsOn(provider));
+  // Settings' Drafting plans lists the same models.
+  if (typeof renderDraftDefaults === "function") renderDraftDefaults();
   const error = listing ? null : lists?.list_errors?.[provider];
   const hint = $("#plan-draft-list-error");
   const message = error ? `Couldn't list the models your account offers: ${error.match(/^.*/)[0]}` : "";
   if (hint.textContent !== message) hint.textContent = message;
+}
+
+/** Plan drafting's own defaults and how long its drafts usually take (#4403), as the agent
+ * last answered; null until it does. */
+function planDraftDefaults() {
+  return planDraftDefaults.now ?? null;
+}
+
+/** Those defaults for a draft on `provider`: the saved model is only for the one it was saved
+ * for, and each allows its own efforts. */
+function planDraftDefaultsOn(provider) {
+  const defaults = planDraftDefaults();
+  return defaults?.providers?.find((p) => p.provider === provider) ?? defaults;
+}
+
+async function loadPlanDraftDefaults() {
+  try {
+    planDraftDefaults.now = await api("/api/plans/draft/defaults");
+  } catch {
+    // Drafting works without them: a default entry sends no model or effort anyway.
+    return;
+  }
+  renderPlanDraftModels();
 }
 
 /// Opens the plan editor on Describe, where the profile's own model drafts the plan; `opener`
@@ -1012,6 +1037,7 @@ async function showPlanDescribe({ focus = true } = {}) {
   const submit = $("#plan-draft-submit");
   submit.disabled = true;
   const me = state.me;
+  const defaults = loadPlanDraftDefaults();
   let options;
   try {
     options = await api("/api/plans/draft");
@@ -1035,6 +1061,7 @@ async function showPlanDescribe({ focus = true } = {}) {
   }
   showPlanDraftIssueHint();
   syncPlanDraftImages();
+  await defaults;
 }
 
 /** The images that go to the model that drafts the plan (#1401): made the first time, in place
@@ -1088,6 +1115,132 @@ function showPlanDraftIssueHint() {
 /// What the model says it is doing while it drafts (see `POST /api/plans/draft`).
 function onPlanDraftProgress(line) {
   if (planDrafting && line) $("#plan-draft-status").textContent = `${line}…`;
+}
+
+/** How long a draft has run, in words: "45 s", "2 min 10 s". */
+function planDraftTime(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+/** How long drafts at `effort` usually take, from the agent's `usual` times: "2 to 5 minutes";
+ * "" when it has too few of them to say. */
+function planDraftUsual(usual, effort) {
+  const found = (usual ?? []).find((u) => u.effort === effort);
+  if (!found || !(found.to_secs > 0)) return "";
+  const range = (from, to, unit) => from === to ? `about ${nOf(to, unit)}` : `${from} to ${nOf(to, unit)}`;
+  if (found.to_secs < 60) return range(Math.round(found.from_secs), Math.round(found.to_secs), "second");
+  const to = Math.round(found.to_secs / 60);
+  if (found.from_secs < 30) return `up to ${nOf(to, "minute")}`;
+  return range(Math.round(found.from_secs / 60), to, "minute");
+}
+
+/** The draft under way (#4403), or null: its `id`, what aborts its request, when it started,
+ * the effort it runs at, and `stopping`, the Stop under way. */
+function planDraftRun() {
+  return planDraftRun.now ?? null;
+}
+
+/** Shows how long `run` has taken, by the clock, as a hidden tab's timers run late. It isn't in
+ * a live region: a screen reader must not say every second. */
+function showPlanDraftElapsed(run) {
+  const usual = planDraftUsual(planDraftDefaults()?.usual, run.effort);
+  $("#plan-draft-elapsed").textContent = `Drafting for ${planDraftTime(Date.now() - run.started)}${
+    usual ? ` · at ${run.effort} this usually takes ${usual}` : ""}`;
+}
+
+/** Shows a draft at `effort` as running, with Stop. */
+function startPlanDraftRun(effort, images) {
+  const run = {
+    id: newIdempotencyKey(), controller: new AbortController(), started: Date.now(), effort, images,
+    stopped: false, answered: false, stopping: null,
+    letSubmit: markBusy($("#plan-draft-submit"), "Drafting…"), letStop: null, timer: null,
+  };
+  planDraftRun.now = run;
+  planDrafting = true;
+  images?.disable(true);
+  $("#plan-draft-status").textContent = "Your profile's model is writing the plan…";
+  showPlanDraftElapsed(run);
+  $("#plan-draft-running").hidden = false;
+  run.timer = setInterval(() => showPlanDraftElapsed(run), 1000);
+  return run;
+}
+
+/** Ends `run` on the page, however it ended, saying `status`: a new draft can start. Nothing
+ * once it has ended, so a stopped draft's late answer never ends the next one. */
+function endPlanDraftRun(run, status = "") {
+  if (planDraftRun() !== run) return;
+  planDraftRun.now = null;
+  planDrafting = false;
+  clearInterval(run.timer);
+  run.images?.disable(false);
+  run.letSubmit();
+  run.letStop?.();
+  const button = $("#plan-draft-submit");
+  button.disabled = $("#plan-draft-provider").disabled;
+  button.textContent = "Draft plan";
+  // Hiding Stop would drop the focus it has.
+  if (document.activeElement === $("#plan-draft-stop")) button.focus();
+  $("#plan-draft-running").hidden = true;
+  $("#plan-draft-elapsed").textContent = "";
+  $("#plan-draft-status").textContent = status;
+}
+
+/** Shows that `run` was stopped: the editor and the form keep their text, and the focus Stop
+ * had goes to the field to go on from. `had`: the agent still had the draft. */
+function planDraftStopped(run, had = true) {
+  if (planDraftRun() !== run) return;
+  run.stopped = true;
+  // A click doesn't give a button the focus in every browser.
+  const here = [$("#plan-draft-stop"), document.body, null].includes(document.activeElement);
+  endPlanDraftRun(run, `${had ? "Drafting stopped." : "Drafting stopped: the agent no longer had this draft."} The editor and what you wrote here are as they were.`);
+  run.controller.abort();
+  if (here) $($("#plan-draft-note-field").hidden ? "#plan-draft-goal" : "#plan-draft-note").focus();
+}
+
+/** Stop: cancels the draft under way on the agent, then ends its request. When the agent can't
+ * be asked, the draft goes on and stays shown as running. Resolves with whether it stopped. */
+function stopPlanDraft() {
+  const run = planDraftRun();
+  const button = $("#plan-draft-stop");
+  if (!run || buttonBusy(button)) return run?.stopping;
+  const error = $("#plan-draft-error");
+  error.textContent = "";
+  run.letStop = markBusy(button, "Stopping…");
+  run.stopping = (async () => {
+    try {
+      const { cancelled } = await api("/api/plans/draft/cancel", { method: "POST", body: JSON.stringify({ id: run.id }) });
+      planDraftStopped(run, cancelled !== false);
+      return true;
+    } catch (err) {
+      if (planDraftRun() === run && !run.answered) {
+        error.textContent = `Couldn't stop the draft, so it is still running: ${err.message}`;
+      }
+      return false;
+    } finally {
+      run.letStop();
+    }
+  })();
+  return run.stopping;
+}
+
+/** The agent's answer to `run`, asked with `body`; null once the draft was stopped, here or
+ * elsewhere. An answer that comes while Stop is under way counts only if Stop fails. */
+async function planDraftAnswer(run, body) {
+  let drafted = null;
+  let failure = null;
+  try {
+    drafted = await api("/api/plans/draft", {
+      method: "POST", body: JSON.stringify({ id: run.id, ...body }), signal: run.controller.signal,
+    });
+  } catch (err) {
+    failure = err;
+  }
+  run.answered = true;
+  if (failure?.status === 409 && failure.body?.cancelled) planDraftStopped(run);
+  if (run.stopped || await run.stopping) return null;
+  if (failure) throw failure;
+  return drafted;
 }
 
 /// Has the profile's model draft the plan the Describe view asks for, and puts it in the
@@ -1172,12 +1325,12 @@ async function submitPlanDraft(e) {
   // The plan to change goes with what should change in it: the note, the answers, or both.
   if (note || answers.length) Object.assign(body, { plan }, note ? { note } : {}, answers.length ? { answers } : {});
   if (earlier.length) body.earlier_answers = earlier;
-  planDrafting = true;
-  const restore = markBusy(button, "Drafting…");
-  images?.disable(true);
-  $("#plan-draft-status").textContent = "Your profile's model is writing the plan…";
+  const run = startPlanDraftRun(draftModelPicker.runsAt(), images);
   try {
-    const drafted = await api("/api/plans/draft", { method: "POST", body: JSON.stringify(body) });
+    const drafted = await planDraftAnswer(run, body);
+    if (!drafted) return;
+    // An earlier Stop that failed.
+    error.textContent = "";
     // The model wrote this plan: it no longer comes from a playbook.
     state.playbook = null;
     // The answers it got join the session's earlier ones, unless the editor closed or another
@@ -1231,12 +1384,7 @@ async function submitPlanDraft(e) {
       refuse(`Couldn't read ${item ? `work item ${item.id} of ${item.organization}/${item.project}` : `issue ${body.issue}`}: ${err.message}`);
     } else showRequestError(error, err);
   } finally {
-    planDrafting = false;
-    images?.disable(false);
-    restore();
-    button.disabled = $("#plan-draft-provider").disabled;
-    button.textContent = "Draft plan";
-    $("#plan-draft-status").textContent = "";
+    endPlanDraftRun(run);
   }
 }
 
