@@ -394,3 +394,397 @@ fn kb_lesson_lists_counts_and_adds_marks_and_pins_lessons() {
         "{stderr}"
     );
 }
+
+/// Runs git in `dir`, and answers what it printed.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Links acme/app, acme/web and acme/docs to profile planner, as folders app, web and docs.
+/// The first two have plan conventions, whose text says CONVENTIONS-OF-APP and
+/// CONVENTIONS-OF-WEB. Project shop is of acme/app, and project site of acme/docs.
+/// Answers the line a draft's header has for app's conventions, then for web's.
+fn linked_with_projects(home: &Path) -> [String; 2] {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::project::{Project, ProjectStore};
+
+    planner_profile(home);
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "planner").unwrap();
+    let link = |name: &str, conventions: Option<&str>| {
+        let path = home.join("clones").join(name);
+        std::fs::create_dir_all(path.join(".proofkin")).unwrap();
+        std::fs::write(path.join("README.md"), name).unwrap();
+        if let Some(text) = conventions {
+            std::fs::write(path.join(proofkin::plan::conventions::FILE), text).unwrap();
+        }
+        git(&path, &["init", "-q"]);
+        git(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-q", "-m", "Start"]);
+        Repo {
+            name: name.into(),
+            slug: format!("acme/{name}"),
+            host: "github.com".into(),
+            path,
+            branch: "main".into(),
+        }
+    };
+    let app = link(
+        "app",
+        Some("---\nchecks: ci\nverify: fmt\n---\nCONVENTIONS-OF-APP\n"),
+    );
+    let web = link("web", Some("---\nverify: lint\n---\nCONVENTIONS-OF-WEB\n"));
+    let header = [&app, &web].map(|repo| {
+        let commit = git(&repo.path, &["rev-parse", "HEAD"]);
+        format!(
+            "// Drafted with the plan conventions of {} at {} (main)\n",
+            repo.slug,
+            &commit[..7]
+        )
+    });
+    RepoStore {
+        repos: vec![app, web, link("docs", None)],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    ProjectStore::update(&profile.projects_path(), |store| {
+        for (name, repo) in [("shop", "acme/app"), ("site", "acme/docs")] {
+            store.set(Project::new(name, &[repo.to_owned()], &[], None)?);
+        }
+        Ok(())
+    })
+    .unwrap();
+    header
+}
+
+const GHOST_GOAL: &str = "Fix the bug on ghost's app";
+const GHOST_FIRST: &str = "// Drafted by claude (fake-planner): Fix the bug on ghost's app\n";
+const APP_APPLIED: &str =
+    "// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied\n";
+
+/// Issue #4421: the profile links repositories with plan conventions, and the draft is for a
+/// project of another, which has none. Neither the prompt, the draft's first lines nor its
+/// steps have anything of theirs, though the step's folder has the name of one of them. Nor
+/// when only the plan to change names the project.
+#[test]
+fn a_draft_for_a_project_without_conventions_has_none_of_the_other_linked_repositories() {
+    let home = tempfile::tempdir().unwrap();
+    linked_with_projects(home.path());
+    let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "site"]);
+    assert_eq!(
+        drafted.stdout,
+        format!("{GHOST_FIRST}project: site\nfix @ghost:app Fix the bug\n"),
+        "{}",
+        drafted.stderr
+    );
+
+    let file = home.path().join("site.plan");
+    std::fs::write(&file, "project: site\nfix @ghost:app Fix the bug\n").unwrap();
+    let file = file.to_str().unwrap();
+    let changed = draft(
+        home.path(),
+        &[GHOST_GOAL, "--from", file, "--note", "Say it shorter"],
+    );
+    assert_eq!(
+        changed.stdout,
+        format!("{GHOST_FIRST}fix @ghost:app Fix the bug\n"),
+        "{}",
+        changed.stderr
+    );
+}
+
+/// Issue #4421: a draft for a project whose repository has plan conventions follows those,
+/// and has none of the other linked repository's.
+#[test]
+fn a_draft_for_a_project_follows_the_conventions_of_its_own_repository_only() {
+    let home = tempfile::tempdir().unwrap();
+    let [app, _] = linked_with_projects(home.path());
+    let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "shop"]);
+    assert_eq!(
+        drafted.stdout,
+        format!(
+            "{GHOST_FIRST}{app}project: shop\n// told CONVENTIONS-OF-APP\n\
+             {APP_APPLIED}checks: ci\nfix @ghost:app verify=fmt Fix the bug\n"
+        ),
+        "{}",
+        drafted.stderr
+    );
+}
+
+/// Issue #4421: a draft for no project is told every linked repository's plan conventions, as
+/// before, though the profile has projects.
+#[test]
+fn a_draft_for_no_project_is_told_the_conventions_of_every_linked_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let [app, web] = linked_with_projects(home.path());
+    let drafted = draft(home.path(), &[GHOST_GOAL]);
+    assert_eq!(
+        drafted.stdout,
+        format!(
+            "{GHOST_FIRST}{app}{web}// told CONVENTIONS-OF-APP\n// told CONVENTIONS-OF-WEB\n\
+             {APP_APPLIED}checks: ci\nfix @ghost:app verify=fmt Fix the bug\n"
+        ),
+        "{}",
+        drafted.stderr
+    );
+}
+
+/// Adds project far, of acme/far on `host`, which only peers hold: profile planner links no
+/// clone of it (see [`linked_with_projects`] for those it links).
+fn with_far_project(home: &Path, host: &str) {
+    use proofkin::project::{Project, ProjectStore};
+
+    linked_with_projects(home);
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "planner").unwrap();
+    ProjectStore::update(&profile.projects_path(), |store| {
+        store.set(Project::new(
+            "far",
+            &[format!("{host}/acme/far")],
+            &[],
+            None,
+        )?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Connect a repository's own copy of acme/far on `host`, as folder app, with plan
+/// `conventions` on origin's main only: its working copy is a commit behind, and has none.
+/// Answers the commit origin's main is at.
+fn far_copy(home: &Path, host: &str, conventions: Option<&str>) -> String {
+    use proofkin::github::{Repo, RepoStore};
+
+    let reading = home.join("profiles/planner/repo-connect/reading");
+    let path = reading.join("repos").join("app");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("README.md"), "far").unwrap();
+    git(&path, &["init", "-q"]);
+    git(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "Start"]);
+    if let Some(text) = conventions {
+        std::fs::create_dir_all(path.join(".proofkin")).unwrap();
+        std::fs::write(path.join(proofkin::plan::conventions::FILE), text).unwrap();
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-q", "-m", "Conventions"]);
+    }
+    let commit = git(&path, &["rev-parse", "HEAD"]);
+    git(&path, &["update-ref", "refs/remotes/origin/main", &commit]);
+    if conventions.is_some() {
+        git(&path, &["reset", "-q", "--hard", "HEAD~1"]);
+    }
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/far".into(),
+            host: host.into(),
+            path,
+            branch: "main".into(),
+        }],
+    }
+    .save(&reading.join("repos.json"))
+    .unwrap();
+    commit
+}
+
+const FAR_UNREAD: &str =
+    "// Drafted without the plan conventions of acme/far, which weren't read: ";
+
+/// Issue #4421: only peers hold the project's repository. The draft follows the plan
+/// conventions of the copy Connect a repository reads, at origin's commit, which its first
+/// lines name. The same draft for no project has nothing of that copy, as before.
+#[test]
+fn a_draft_for_a_repository_only_peers_hold_follows_the_conventions_of_connects_copy() {
+    let home = tempfile::tempdir().unwrap();
+    with_far_project(home.path(), "github.com");
+    let commit = far_copy(
+        home.path(),
+        "github.com",
+        Some("---\nverify: spell\n---\nCONVENTIONS-OF-FAR\n"),
+    );
+    let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "far"]);
+    assert_eq!(
+        drafted.stdout,
+        format!(
+            "{GHOST_FIRST}// Drafted with the plan conventions of acme/far at {} (origin/main)\n\
+             project: far\n// told CONVENTIONS-OF-FAR\n\
+             // Plan conventions of app (acme/far, .proofkin/plan-conventions.md) applied\n\
+             fix @ghost:app verify=spell Fix the bug\n",
+            &commit[..7]
+        ),
+        "{}",
+        drafted.stderr
+    );
+
+    let none = draft(home.path(), &[GHOST_GOAL]);
+    assert!(
+        none.stdout.contains("CONVENTIONS-OF-APP") && !none.stdout.contains("acme/far"),
+        "{}",
+        none.stdout
+    );
+    assert!(!none.stderr.contains("acme/far"), "{}", none.stderr);
+}
+
+/// Issue #4421: Connect's copy of the repository only peers hold was read and has no plan
+/// conventions. The draft has none, of the linked repositories' neither, and doesn't say that
+/// any weren't read.
+#[test]
+fn a_draft_for_a_repository_only_peers_hold_that_has_no_conventions_says_nothing_of_them() {
+    let home = tempfile::tempdir().unwrap();
+    with_far_project(home.path(), "github.com");
+    far_copy(home.path(), "github.com", None);
+    let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "far"]);
+    assert_eq!(
+        drafted.stdout,
+        format!("{GHOST_FIRST}project: far\nfix @ghost:app Fix the bug\n"),
+        "{}",
+        drafted.stderr
+    );
+}
+
+/// Issue #4421: with no copy to read of the repository only peers hold, the draft goes on and
+/// its first lines say its plan conventions weren't read, and why; so when Connect's folder of
+/// it is gone. A draft that changes that plan says it once, not twice.
+#[test]
+fn a_draft_for_a_repository_only_peers_hold_says_when_there_was_no_copy_to_read() {
+    let home = tempfile::tempdir().unwrap();
+    with_far_project(home.path(), "github.com");
+    let no_copy = format!(
+        "{GHOST_FIRST}{FAR_UNREAD}no clone of it is linked here, and Connect a repository has \
+         no copy of it\nproject: far\nfix @ghost:app Fix the bug\n"
+    );
+    let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "far"]);
+    assert_eq!(drafted.stdout, no_copy, "{}", drafted.stderr);
+
+    far_copy(home.path(), "github.com", None);
+    let copy = home
+        .path()
+        .join("profiles/planner/repo-connect/reading/repos/app");
+    std::fs::rename(&copy, home.path().join("moved")).unwrap();
+    let gone = draft(home.path(), &[GHOST_GOAL, "--project", "far"]);
+    assert_eq!(gone.stdout, no_copy, "{}", gone.stderr);
+
+    let file = home.path().join("far.plan");
+    std::fs::write(&file, &drafted.stdout).unwrap();
+    let file = file.to_str().unwrap();
+    let changed = draft(
+        home.path(),
+        &[GHOST_GOAL, "--from", file, "--note", "Say it shorter"],
+    );
+    assert_eq!(
+        changed.stdout.matches(FAR_UNREAD).count(),
+        1,
+        "{}{}",
+        changed.stdout,
+        changed.stderr
+    );
+}
+
+/// Issue #4421: plan conventions that are there but can't be used, and a work repository's copy
+/// on a personal machine, which no one may read there (#2311), aren't taken for none: the
+/// draft's first lines say they weren't read, and its warnings say why in full.
+#[test]
+fn a_draft_says_when_connects_copy_of_a_repository_only_peers_hold_couldnt_be_read() {
+    for (host, conventions, said, warned) in [
+        (
+            "github.com",
+            "---\nchecks: sometimes\n---\nCONVENTIONS-OF-FAR\n",
+            "its .proofkin/plan-conventions.md can't be used",
+            "Plan conventions left out: app (acme/far): .proofkin/plan-conventions.md: checks:",
+        ),
+        (
+            "corp.ghe.com",
+            "---\nverify: spell\n---\nCONVENTIONS-OF-FAR\n",
+            "Connect a repository's copy of it can't be read on this machine",
+            "Plan conventions left out: corp.ghe.com/acme/far is a work repository",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        with_far_project(home.path(), host);
+        proofkin::Profile::open_in(&home.path().join("profiles"), "planner")
+            .unwrap()
+            .set_device(Some(proofkin::device::Management::Personal))
+            .unwrap();
+        far_copy(home.path(), host, Some(conventions));
+        let drafted = draft(home.path(), &[GHOST_GOAL, "--project", "far"]);
+        assert_eq!(
+            drafted.stdout,
+            format!("{GHOST_FIRST}{FAR_UNREAD}{said}\nproject: far\nfix @ghost:app Fix the bug\n"),
+            "{}",
+            drafted.stderr
+        );
+        assert!(drafted.stderr.contains(warned), "{}", drafted.stderr);
+    }
+}
+
+/// What the check of `plan` says of it, as `schedule add` runs it with no web UI.
+fn checked(home: &Path, plan: &str) -> String {
+    let file = home.join("checked.plan");
+    std::fs::write(&file, plan).unwrap();
+    let out = Command::new(EXE)
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(Stdio::null())
+        .args(["schedule", "add", "nightly", "--when", "daily 02:00"])
+        .args(["--plan", file.to_str().unwrap(), "--profile", "planner"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("ghost"), "the plan is checked: {stderr}");
+    stderr
+}
+
+/// Issue #4421: the plan check holds a plan in a project to the plan conventions of that
+/// project's repositories only: none for site, and app's for shop, as for the same plan in no
+/// project.
+#[test]
+fn the_check_of_a_plan_uses_the_conventions_of_its_projects_repositories_only() {
+    let home = tempfile::tempdir().unwrap();
+    linked_with_projects(home.path());
+    let warned = |project: &str| {
+        let plan = format!("{project}track: off\nchecks: local\nfix @ghost:app Fix the bug\n");
+        checked(home.path(), &plan).contains("the plan conventions of app (acme/app)")
+    };
+    assert!(warned(""), "a plan in no project");
+    assert!(warned("project: shop\n"), "a plan in acme/app's project");
+    assert!(!warned("project: site\n"), "a plan in another's project");
+}
+
+/// Issue #4421: the plan check of a project whose repository only peers hold reads the shared
+/// docs of Connect's copy too: it warns of a step that changes the CHANGELOG.md that
+/// repository doesn't have, as for a linked one (#2487).
+#[test]
+fn the_check_of_a_plan_warns_of_shared_docs_a_repository_only_peers_hold_doesnt_have() {
+    let home = tempfile::tempdir().unwrap();
+    with_far_project(home.path(), "github.com");
+    far_copy(
+        home.path(),
+        "github.com",
+        Some("---\nchecks: local\n---\nCONVENTIONS-OF-FAR\n"),
+    );
+    let copy = home
+        .path()
+        .join("profiles/planner/repo-connect/reading/repos/app");
+    git(&copy, &["reset", "-q", "--hard", "origin/main"]);
+    let said = checked(
+        home.path(),
+        "project: far\ntrack: off\nfix @ghost:app Add an entry to CHANGELOG.md\n",
+    );
+    assert!(
+        said.contains("changes CHANGELOG.md, which acme/far's branch doesn't have"),
+        "{said}"
+    );
+}

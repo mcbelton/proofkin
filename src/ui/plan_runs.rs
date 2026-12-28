@@ -760,7 +760,7 @@ async fn watch_waits(
     let mut open: HashMap<String, bool> = HashMap::new();
     // The conventions of its steps' folders: the shared docs they name make it wait for
     // nothing, so its waits don't name them (#2034).
-    let linked = crate::plan::conventions::Linked::of(&shared.profile_now());
+    let linked = crate::plan::conventions::Linked::of_plan(&shared.profile_now(), &plan);
     loop {
         // Made before looking, so a change while it looks wakes it.
         let changed_tasks = shared.changed.notified();
@@ -1147,7 +1147,7 @@ async fn settle_waits(
         let profile = shared.profile_now();
         let peers = shared.agent.peers();
         let squads = shared.squads.lock().unwrap().clone();
-        let mut linked = crate::plan::conventions::Linked::of(&profile);
+        let mut linked = crate::plan::conventions::Linked::of_plan(&profile, plan);
         if linked.waits_on_overlap(plan, &peers, &squads) {
             linked.read_pulls(&profile).await;
             check = Some((linked, peers, squads));

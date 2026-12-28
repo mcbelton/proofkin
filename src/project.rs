@@ -35,11 +35,11 @@ const ANY_HOST: &str = "any-host";
 
 /// A repository as a project names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Named {
+pub(crate) struct Named {
     /// None when it names none: it is the repository of its slug on any host.
-    host: Option<String>,
+    pub(crate) host: Option<String>,
     /// `owner/repo`, or `organization/project/repository` on Azure Repos.
-    slug: String,
+    pub(crate) slug: String,
 }
 
 impl Named {
@@ -99,7 +99,7 @@ impl Named {
     }
 
     /// Whether it is repository `slug` on `host` (none: not known).
-    fn is(&self, host: Option<&str>, slug: &str) -> bool {
+    pub(crate) fn is(&self, host: Option<&str>, slug: &str) -> bool {
         self.slug.eq_ignore_ascii_case(slug)
             && self
                 .host
@@ -312,6 +312,24 @@ impl Project {
             .position(|r| Named::saved(r).is(repo.host.as_deref(), &repo.slug))
     }
 
+    /// Whether `slug` on `host` is one of its repositories.
+    pub(crate) fn links(&self, host: &str, slug: &str) -> bool {
+        self.rank(&StepRepo {
+            host: Some(host.to_owned()),
+            slug: slug.to_owned(),
+        })
+        .is_some()
+    }
+
+    /// Its repositories that none of `linked` is.
+    pub(crate) fn unlinked(&self, linked: &[crate::github::Repo]) -> Vec<Named> {
+        self.repos
+            .iter()
+            .map(|text| Named::saved(text))
+            .filter(|named| !linked.iter().any(|r| named.is(Some(&r.host), &r.slug)))
+            .collect()
+    }
+
     /// Each place `repo` may come in that order, earliest first: its [`Self::rank`], or, while
     /// its host isn't known, that of each of the project's repositories of its name.
     fn possible_ranks(&self, repo: &StepRepo) -> Vec<usize> {
@@ -383,6 +401,18 @@ impl ProjectStore {
         })
     }
 
+    /// Project `name`, or one of no repositories when there is none: a plan that names it is
+    /// held to no repository's plan conventions, rather than to every linked one's (#4421).
+    /// The plan check says that there is no such project.
+    pub(crate) fn named(&self, name: &str) -> Project {
+        self.get(name).cloned().unwrap_or_else(|| Project {
+            name: name.to_owned(),
+            repos: Vec::new(),
+            tracker: None,
+            first: None,
+        })
+    }
+
     /// Adds `project`, or replaces the one of its name.
     pub fn set(&mut self, project: Project) {
         self.projects.retain(|p| p.name != project.name);
@@ -406,6 +436,15 @@ pub fn of_plan(profile: &Profile, plan: &Plan) -> Result<Option<Project>> {
         .find(name)
         .cloned()
         .map(Some)
+}
+
+/// The project whose repositories' plan conventions `plan` follows: the one it names, of no
+/// repositories when `profile` doesn't have it (see [`ProjectStore::named`]) or its projects
+/// can't be read; none when it names none, for every linked repository's.
+pub fn named_by(profile: &Profile, plan: &Plan) -> Option<Project> {
+    let name = plan.project.as_deref()?;
+    let projects = ProjectStore::load(&profile.projects_path()).unwrap_or_default();
+    Some(projects.named(name))
 }
 
 /// The repository step `step` works in: the one linked to its folder, as its peer shares it,

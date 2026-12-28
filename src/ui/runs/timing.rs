@@ -65,7 +65,7 @@ async fn setup(s: &Shared) -> TestPeers {
     }
     .save(&profile.repos_path())
     .unwrap();
-    let linked = conventions::Linked::of(profile);
+    let linked = conventions::Linked::of(profile, None);
     assert_eq!(linked.repos.len(), 1, "{:?}", linked.left_out);
     let checks = &linked.repos[0].conventions.verify;
     let names: Vec<_> = (1..=11).map(|i| format!("worker{i}")).collect();

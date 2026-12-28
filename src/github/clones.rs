@@ -22,8 +22,10 @@ use std::time::Duration;
 use super::{CloneUpdate, GithubCredentials, Repo, RepoStore, local_git};
 use crate::agent::{Agent, PeerInfo};
 use crate::azure_repos::AzureRepos;
+use crate::plan::conventions::Linked;
 use crate::plan::{Plan, Problem, SquadStore};
 use crate::profile::Profile;
+use crate::project::Project;
 use crate::repo_account::{Cli, RepoHost};
 
 /// How long after a clone's last fetch the boss fetches again before it reads the clone: as
@@ -181,23 +183,26 @@ impl Clones {
     }
 
     /// Brings every linked repository's clone up to date before a plan is drafted: the
-    /// drafter reads all their plan conventions, and the skills of those its plan uses. A
-    /// clone a task works in is read as it is.
-    pub async fn update_all(&self) -> Updated {
-        let repos = self.repos();
+    /// drafter reads all their plan conventions, and the skills of those its plan uses. For a
+    /// draft in `project`, so are the copies Connect a repository reads of its repositories
+    /// that only peers hold (#4421). A clone a task works in is read as it is.
+    pub async fn update_all(&self, project: Option<&Project>) -> Updated {
+        let repos = self.repos_with_copies(project);
         self.update(repos.iter().collect(), true).await
     }
 
     /// Brings the clones of the linked repositories `plan`'s steps' folders use up to date
     /// (see [`of_plan`]), before the plan check reads their plan conventions and skills or a
-    /// run's start looks its skills up in them. A clone a task works in is read as it is.
+    /// run's start looks its skills up in them, and so the copies [`Self::update_all`] does for
+    /// its project. A clone a task works in is read as it is.
     pub async fn update_plan(
         &self,
         plan: &Plan,
         peers: &[PeerInfo],
         squads: &SquadStore,
     ) -> Updated {
-        let repos = self.repos();
+        let project = crate::project::named_by(&self.profile, plan);
+        let repos = self.repos_with_copies(project.as_ref());
         self.update(of_plan(&repos, plan, peers, squads), true)
             .await
     }
@@ -215,6 +220,20 @@ impl Clones {
         RepoStore::load(&self.profile.repos_path())
             .map(|store| store.repos)
             .unwrap_or_default()
+    }
+
+    /// [`Self::repos`], then the copies the conventions of `project`'s other repositories are
+    /// read from (see [`Linked::repos_of`]).
+    fn repos_with_copies(&self, project: Option<&Project>) -> Vec<Repo> {
+        let mut repos = self.repos();
+        if project.is_some() {
+            for repo in Linked::repos_of(&self.profile, project).0.repos {
+                if !repos.iter().any(|r| r.path == repo.path) {
+                    repos.push(repo);
+                }
+            }
+        }
+        repos
     }
 
     fn in_use(&self, repo: &Repo) -> bool {
@@ -466,7 +485,7 @@ mod tests {
         .save(&profile.repos_path())
         .unwrap();
 
-        let updated = Clones::of(&profile).update_all().await;
+        let updated = Clones::of(&profile).update_all(None).await;
         assert!(updated.current.is_empty(), "{updated:?}");
         let [kept] = updated.kept.as_slice() else {
             panic!("{updated:?}")

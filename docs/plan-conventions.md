@@ -189,6 +189,33 @@ tool. A step follows the conventions of the repository its folder is linked to. 
 repository its peer (or each connected member of its squad) reports for the folder, or else
 the linked repository with the folder's name.
 
+A plan in a [project](plans.md#projects-an-app-of-several-repositories) follows the
+conventions of that project's repositories only, and none when they have none
+([#4421](https://github.com/mcbelton/proofkin/issues/4421)). This holds for a draft for a
+project, or of a change to a plan that has a `project:` line, for the plan check, and for
+what the boss gives the steps as the plan runs, such as `pr_labels:`. Another linked
+repository's conventions are neither told to the model nor applied, even to a step in a
+folder of that repository. A plan in no project follows those of every linked repository its
+folders are in.
+
+When only peers hold one of the project's repositories, so that none of the boss's linked clones
+is of it, its conventions are read from the copy that
+[Connect a repository](connect-repository.md) keeps for the boss (`repo-connect/reading` in the
+profile). The boss brings that copy up to date first, as it does a linked clone. A
+[work repository](work-repositories.md)'s copy is read only on a company-managed machine. If the
+conventions of one of the project's repositories can't be read, the draft goes on without them,
+and its first lines name the repository and say why:
+
+```text
+// Drafted by copilot (claude-opus-5.5): Export the orders as CSV
+// Drafted without the plan conventions of acme/web, which weren't read: no clone of it is linked here, and Connect a repository has no copy of it
+```
+
+They say so too when the file is there but can't be used, and the draft's problems then have the
+error. A repository that was read and has no conventions gets no such line. To have them read,
+connect the repository (`proofkin repo connect`) or link it (`proofkin repo link`), then draft
+again.
+
 Before it drafts, the boss fetches each of these clones, as a task's agent does before a task
 starts, and the drafter reads the file as the repository's default branch has it on origin
 (`origin/main`), at the commit the fetch brought: not from the clone's working copy, which
@@ -211,6 +238,8 @@ The boss brings each of these clones up to date before it reads them: it fetches
 repository's branch and moves the clone up to it where that is safe. Before a draft it
 updates the clone of every linked repository; before the plan check, the clone of each
 repository the plan's folders use; and while it runs, every linked clone every 10 minutes.
+Connect a repository's copies of a project's repositories are updated only before a draft or a
+check of a plan in that project.
 An update reuses a fetch from the last minute, so a plan checked as you type doesn't fetch
 each time. A clone on Azure Repos is updated with the account its repository was connected
 with, as a task's is.
@@ -230,12 +259,43 @@ It is a warning: the plan still runs, and the plan check compares it with the co
 the clone as it is. See
 [the boss's linked clones](lifecycle.md#linked-clones).
 
+### In a project
+
+Issue [#4421](https://github.com/mcbelton/proofkin/issues/4421). Which repositories' conventions
+a draft and a plan check use depends on whether the plan is for a
+[project](plans.md#projects-an-app-of-several-repositories):
+
+- **With a project** (`project` in the draft's request, `--project` in `plan draft`, or
+  `project:` in the plan), they use the conventions of that project's repositories only, and
+  none when those have none. The conventions of any other linked repository, such as one the
+  project doesn't name, reach neither the prompt nor the plan: no squad, `verify=`, claim,
+  `checks:` line, wait or model setting from it. Nor do they appear in the draft's header, or
+  as a departure warning in the plan check, so a plan that the project's own repositories
+  allow is not warned against another repository's rules. A documentation-only plan for a
+  project whose repositories have no Rust therefore gets no Rust claim and no
+  `verify=changed` from a repository outside it.
+- **Without a project**, they use the conventions of every repository the profile links, as
+  before.
+- **When the model picks the project** of a draft asked for in none, its prompt had every linked
+  repository's conventions, but the draft gets, and its header names, that project's only. The
+  header says which of the project's repositories weren't read. To have the model told only the
+  project's conventions, ask for the draft in that project.
+- **The header names the ones used.** The draft's `// Drafted with the plan conventions of
+  ...` lines name only the repositories whose conventions it read, so with a project they name
+  only that project's repositories.
+
+When only peers hold a project's repository, with no clone of it on the boss ([Connect a
+repository](connect-repository.md) with peers only), its conventions are read from the copy
+Connect reads, at its commit, and the header line names that commit. When that copy can't be
+read, the draft says the conventions of that repository weren't read, in its header, rather
+than leaving it out as it does for a repository that has none.
+
 ## How the drafter applies them
 
 1. **It tells the model.** The prompt gets a **Plan conventions** section with each linked
-   repository's conventions and its text, the model and effort each kind of work gets among
-   them (`models:`), which the model writes as each step's own
-   ([The owner's models](#the-owners-models)).
+   repository's conventions and their text ([in a project](#in-a-project), only its
+   repositories'), the model and effort each kind of work gets among them (`models:`), which
+   the model writes as each step's own ([The owner's models](#the-owners-models)).
 2. **It applies them to the plan the model writes**, before the plan check, so the check
    sees the plan you'll run:
    - A step in the folder runs on the conventions' squad (`#squad:folder`), unless your
@@ -627,7 +687,9 @@ again.
 
 A plan you write by hand, or change after drafting, is checked against the conventions of
 its steps' folders too, read from the boss's clones once it has brought them up to date (see
-[Where the drafter finds them](#where-the-drafter-finds-them)). The plan check warns where it
+[Where the drafter finds them](#where-the-drafter-finds-them)). A plan with `project:` is
+checked against its project's repositories' conventions only ([in a project](#in-a-project)).
+The plan check warns where it
 departs from them, and never refuses to run it. Each departure warning ends with the convention it is
 about, as the file writes it, and offers a fix where there is one. Warnings show where the
 plan check's other warnings do: under the plan in the web UI (the composer and the plan

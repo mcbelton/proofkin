@@ -74,6 +74,14 @@
 //! it sends it, after the step's own labels ([`Linked::pr_labels`]). So does `force:`: the
 //! boss forces those of a step's checks as it sends it, with the step's own `force=`
 //! ([`Linked::forced`]).
+//!
+//! A plan in a project (`project:`, see [`crate::project`]) follows the conventions of that
+//! project's repositories only, and none when they have none (#4421): its draft, its check and
+//! its run read no other linked repository's ([`Linked::of_plan`]). A repository of it that
+//! isn't linked to the profile, as only peers hold it, is read from the copy Connect a
+//! repository reads ([`crate::repo_connect`]), and a draft says which of them weren't read
+//! ([`Linked::unread`]). A plan in no project follows those of every linked repository its
+//! folders are in.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -93,6 +101,7 @@ use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::models::policy::Work;
 use crate::profile::{PlanChecks, Profile, validate_name};
+use crate::project::Project;
 use crate::pulls::approvals::path_matches;
 use crate::skills::Skills;
 
@@ -785,6 +794,7 @@ fn creates(sentence: &str, file: &str) -> bool {
 /// repository's branch, which a draft's first lines name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadAt {
+    pub host: String,
     /// `owner/repo`.
     pub repo: String,
     /// The branch read: `origin/main` as the clone last fetched it, or the clone's own `main`
@@ -792,6 +802,19 @@ pub struct ReadAt {
     pub branch: String,
     /// Its commit, abbreviated.
     pub commit: String,
+}
+
+/// A repository of the project a draft is for whose plan conventions weren't read (#4421): not
+/// one that was read and has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// None when its project names none.
+    pub host: Option<String>,
+    /// `owner/repo`.
+    pub repo: String,
+    /// Why, for a draft's first lines, which peers may get: with no path or error of this
+    /// machine, which [`Linked::left_out`] has.
+    pub why: String,
 }
 
 /// The plan conventions of a profile's linked repositories, and what drafting needs to
@@ -805,6 +828,14 @@ pub struct Linked {
     /// Where each of [`Self::repos`] was read, when it was read at a commit of its
     /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
     pub read_at: Vec<ReadAt>,
+    /// The repositories whose conventions weren't read ([`Self::for_draft`]). A draft in a
+    /// project names them ([`Self::in_project`]).
+    pub unread: Vec<Unread>,
+    /// Whether these are of a project's repositories only.
+    pub(crate) in_project: bool,
+    /// The repositories a draft looked for conventions in, those that have none too; none
+    /// where that wasn't kept.
+    pub(crate) looked_in: Option<Vec<crate::github::Repo>>,
     /// Tracked paths for step folders, once per repository (lowercase host/slug). The
     /// drafter's prompt bounds them.
     pub(crate) file_maps: BTreeMap<String, crate::plan_draft::FileMap>,
@@ -905,16 +936,133 @@ struct MissingPull<'a> {
 pub const APPLY_ALL: &str = "Apply the conventions";
 
 impl Linked {
-    /// The conventions of `profile`'s linked repositories (see [`Self::load`]); when its
-    /// list of them can't be read, none, with why.
-    pub fn of(profile: &Profile) -> Self {
-        match RepoStore::load(&profile.repos_path()) {
-            Ok(store) => Self::load(&store),
-            Err(e) => Self {
-                left_out: vec![format!("the linked repositories: {e:#}")],
-                ..Self::default()
-            },
+    /// The conventions of `profile`'s linked repositories (see [`Self::load`]): with a
+    /// `project`, of its repositories only (see [`Self::repos_of`]), else of all of them. When
+    /// the list of them can't be read, none, with why.
+    pub fn of(profile: &Profile, project: Option<&Project>) -> Self {
+        let (store, left) = Self::repos_of(profile, project);
+        let mut linked = Self::load(&store);
+        linked.left_out.extend(left.left_out);
+        linked
+    }
+
+    /// As [`Self::of`], for a draft: read as [`Self::load_for_draft`] does. [`Self::unread`]
+    /// names each repository, of the `project` if there is one, whose conventions weren't read.
+    pub(crate) async fn for_draft(
+        profile: &Profile,
+        project: Option<&Project>,
+        peers: &[PeerInfo],
+    ) -> Self {
+        let (store, left) = Self::repos_of(profile, project);
+        let mut linked = Self::load_for_draft(&store, peers).await;
+        linked.left_out.extend(left.left_out);
+        linked.unread.extend(left.unread);
+        linked.in_project = project.is_some();
+        linked.looked_in = Some(store.repos);
+        linked
+    }
+
+    /// The conventions `plan` follows: [`Self::of`] the project it names, or of every linked
+    /// repository when it names none. A project `profile` doesn't have gives none.
+    pub fn of_plan(profile: &Profile, plan: &Plan) -> Self {
+        Self::of(profile, crate::project::named_by(profile, plan).as_ref())
+    }
+
+    /// The repositories whose conventions `profile` reads: all it links, or with a `project`
+    /// that project's only (#4421), each from its linked clone, else from the copy Connect a
+    /// repository reads when only peers hold it. A work repository's copy is read only on a
+    /// managed machine, as Connect reads it (#2311). With them, conventions of none that say
+    /// which can't be read ([`Self::unread`], of a project's only), and why
+    /// ([`Self::left_out`]).
+    pub(crate) fn repos_of(profile: &Profile, project: Option<&Project>) -> (RepoStore, Self) {
+        let mut left = Self::default();
+        let listed = RepoStore::load(&profile.repos_path());
+        let broken = listed.is_err();
+        let mut store = listed.unwrap_or_else(|e| {
+            left.left_out
+                .push(format!("the linked repositories: {e:#}"));
+            RepoStore::default()
+        });
+        let Some(project) = project else {
+            return (store, left);
+        };
+        store.repos.retain(|r| project.links(&r.host, &r.slug));
+        let missing = project.unlinked(&store.repos);
+        if missing.is_empty() {
+            return (store, left);
         }
+        let copies = crate::repo_connect::reading_copies(profile)
+            .and_then(|path| RepoStore::load(&path))
+            .map_err(|e| {
+                left.left_out
+                    .push(format!("Connect a repository's copies: {e:#}"));
+            });
+        for named in missing {
+            let copy = copies.as_ref().map(|copies| {
+                copies
+                    .repos
+                    .iter()
+                    .find(|r| named.is(Some(&r.host), &r.slug) && r.path.is_dir())
+            });
+            let why = match copy {
+                _ if broken => "the list of linked repositories can't be read",
+                Err(()) => "the list of Connect a repository's copies can't be read",
+                Ok(None) => {
+                    "no clone of it is linked here, and Connect a repository has no copy of it"
+                }
+                Ok(Some(copy)) => {
+                    let repo = crate::repo_account::RepoRef {
+                        host: copy.host.clone(),
+                        slug: copy.slug.clone(),
+                    };
+                    match crate::work_guard::check_clone(profile, &repo, false) {
+                        Ok(()) => {
+                            store.repos.push(copy.clone());
+                            continue;
+                        }
+                        Err(e) => {
+                            left.left_out.push(format!("{e:#}"));
+                            "Connect a repository's copy of it can't be read on this machine"
+                        }
+                    }
+                }
+            };
+            left.unread.push(Unread {
+                host: named.host,
+                repo: named.slug,
+                why: why.to_owned(),
+            });
+        }
+        (store, left)
+    }
+
+    /// These, of `project`'s repositories only, for a plan the model put in it. Those of its
+    /// repositories the draft didn't look in, as it was asked for in no project or another, are
+    /// [`Self::unread`] too.
+    pub(crate) fn within(&self, project: &Project) -> Self {
+        let mut within = self.clone();
+        within.in_project = true;
+        within.repos.retain(|r| project.links(&r.host, &r.repo));
+        within.read_at.retain(|r| project.links(&r.host, &r.repo));
+        within.unread.retain(|r| {
+            let repo = crate::project::StepRepo {
+                host: r.host.clone(),
+                slug: r.repo.clone(),
+            };
+            project.rank(&repo).is_some()
+        });
+        let missing = self.looked_in.as_ref().map(|repos| project.unlinked(repos));
+        for named in missing.unwrap_or_default() {
+            let said = |r: &Unread| named.is(r.host.as_deref(), &r.repo);
+            if !within.unread.iter().any(said) {
+                within.unread.push(Unread {
+                    host: named.host,
+                    repo: named.slug,
+                    why: "the draft wasn't asked for in its project".to_owned(),
+                });
+            }
+        }
+        within
     }
 
     /// The conventions of the repositories linked in `store`, read from their clones.
@@ -951,7 +1099,8 @@ impl Linked {
     }
 
     /// Like [`Self::load_fetched`], also mapping the repositories of folders `peers` share,
-    /// even those without usable conventions.
+    /// even those without usable conventions. [`Self::unread`] names those whose clone is gone
+    /// or whose conventions can't be used.
     pub(crate) async fn load_for_draft(store: &RepoStore, peers: &[PeerInfo]) -> Self {
         let mut linked = Self::default();
         for repo in &store.repos {
@@ -982,6 +1131,7 @@ impl Linked {
                 Ok(Some(conventions)) => {
                     if let Some((branch, commit)) = at {
                         linked.read_at.push(ReadAt {
+                            host: repo.host.clone(),
                             repo: repo.slug.clone(),
                             branch,
                             commit: commit.chars().take(7).collect(),
@@ -995,10 +1145,22 @@ impl Linked {
                         missing_docs: missing,
                     });
                 }
-                Ok(None) => {}
-                Err(e) => linked
-                    .left_out
-                    .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug)),
+                Ok(None) if repo.path.is_dir() => {}
+                Ok(None) => linked.unread.push(Unread {
+                    host: Some(repo.host.clone()),
+                    repo: repo.slug.clone(),
+                    why: "its linked clone is gone".to_owned(),
+                }),
+                Err(e) => {
+                    linked.unread.push(Unread {
+                        host: Some(repo.host.clone()),
+                        repo: repo.slug.clone(),
+                        why: format!("its {FILE} can't be used"),
+                    });
+                    linked
+                        .left_out
+                        .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug));
+                }
             }
         }
         linked
@@ -3483,6 +3645,69 @@ mod tests {
             error.contains("force: \"a=b\" isn't a check's name"),
             "{error}"
         );
+    }
+
+    /// Issue #4421: a plan's squad, forced checks, waits and pull request labels come from the
+    /// plan conventions of its project's repositories only. acme/app's hold in shop and in no
+    /// project, but not in site, whose only repository is acme/app on another host, nor in a
+    /// project the profile doesn't have, though the plan's folder has acme/app's name.
+    #[test]
+    fn a_plan_in_a_project_takes_its_rules_from_that_projects_repositories_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let clone = dir.path().join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        std::fs::write(
+            clone.join(FILE),
+            "---\nsquad: devs\nforce: fmt\nwait: overlapping\npr_labels: windows\n---\n",
+        )
+        .unwrap();
+        let app = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        };
+        RepoStore { repos: vec![app] }
+            .save(&profile.repos_path())
+            .unwrap();
+        crate::project::ProjectStore::update(&profile.projects_path(), |store| {
+            for (name, repo) in [("shop", "acme/app"), ("site", "corp.ghe.com/acme/app")] {
+                store.set(Project::new(name, &[repo.to_owned()], &[], None)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut squads = SquadStore::default();
+        squads.set("devs", vec!["w1".into()]).unwrap();
+        for (project, held) in [
+            ("", true),
+            ("project: shop\n", true),
+            ("project: site\n", false),
+            ("project: gone\n", false),
+        ] {
+            let text = format!("{project}a @w1:app verify=fmt do\nship after a pr @w1:app");
+            let plan = Plan::parse(&text).unwrap();
+            let linked = Linked::of_plan(&profile, &plan);
+            let rules = (
+                linked.squad_of(&plan.steps[0], &[], &squads),
+                linked.forced(&plan.steps[0], &[], &squads),
+                linked.waits_on_overlap(&plan, &[], &squads),
+                linked.pr_labels(&plan.steps[1], &[], &squads),
+            );
+            let expected = if held {
+                (
+                    Some("devs"),
+                    vec!["fmt".into()],
+                    true,
+                    vec!["windows".into()],
+                )
+            } else {
+                (None, Vec::new(), false, Vec::new())
+            };
+            assert_eq!(rules, expected, "{text}");
+        }
     }
 
     /// This repository's own plan conventions (issue #1394): steps on #devboxes, checks in

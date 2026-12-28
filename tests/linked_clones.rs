@@ -11,8 +11,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
 
 use proofkin::audit::AuditLog;
+use proofkin::github::clones::{Clones, Updated};
 use proofkin::github::{Repo, RepoStore};
+use proofkin::plan::{Plan, SquadStore};
 use proofkin::profile::GithubAuth;
+use proofkin::project::{Project, ProjectStore};
 use proofkin::ui::{self, UiInfo};
 use proofkin::{Access, Agent, AgentConfig, Network, Profile, SecretKey, TrustedPeer};
 use serde_json::{Value, json};
@@ -398,4 +401,44 @@ async fn a_clone_with_local_changes_is_kept_and_the_check_warns_it_reads_an_old_
     assert_eq!(said.len(), 1, "{said:#?}");
     assert!(said[0].ends_with("the update would overwrite its local changes"));
     boss.agent.shutdown().await;
+}
+
+/// Issue #4421: only peers hold acme/app, and the boss has the copy Connect a repository
+/// reads, a commit behind GitHub, whose newer commit adds plan conventions. A draft for no
+/// project leaves that copy alone; one for a project of acme/app brings it up to date first,
+/// and so does the check of a plan in that project.
+#[tokio::test]
+async fn a_draft_for_a_project_brings_connects_copy_of_its_repository_up_to_date() {
+    let linked = Linked::new();
+    let reading = linked.profile.dir.join("repo-connect/reading");
+    std::fs::create_dir_all(&reading).unwrap();
+    std::fs::rename(linked.profile.repos_path(), reading.join("repos.json")).unwrap();
+    linked.push(
+        &[(".proofkin/plan-conventions.md", "---\nchecks: ci\n---\n")],
+        "Plan conventions",
+    );
+    let shop = Project::new("shop", &["acme/app".to_owned()], &[], None).unwrap();
+    let clones = Clones::of(&linked.profile);
+    let old = Linked::head(&linked.clone_path());
+
+    assert_eq!(clones.update_all(None).await, Updated::default());
+    assert_eq!(Linked::head(&linked.clone_path()), old);
+
+    let updated = clones.update_all(Some(&shop)).await;
+    assert_eq!(updated.current, [linked.clone_path()], "{updated:?}");
+    assert_eq!(
+        Linked::head(&linked.clone_path()),
+        Linked::head(&linked.seed())
+    );
+
+    ProjectStore::update(&linked.profile.projects_path(), |store| {
+        store.set(shop.clone());
+        Ok(())
+    })
+    .unwrap();
+    for (project, current) in [("", vec![]), ("project: shop\n", vec![linked.clone_path()])] {
+        let plan = Plan::parse(&format!("{project}fix @w1:app Fix the bug")).unwrap();
+        let updated = clones.update_plan(&plan, &[], &SquadStore::default()).await;
+        assert_eq!(updated.current, current, "{project}");
+    }
 }

@@ -2350,6 +2350,8 @@ lists those that make it wait first, then the shared docs, apart.
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](plan-conventions.md)).
+  A plan in a project gets only those of that project's repositories, including those only
+  peers hold when Connect a repository has a copy of them.
 - **Repository maps** for step folders: one per linked repository, even when several
   folders share it. Each map lists tracked paths, never file contents, at the
   [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
@@ -2477,7 +2479,11 @@ them and writes the whole plan again, at most 3 tries in all.
 Warnings are kept and shown. The plan starts with a comment naming the model and the
 goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`. Under it, a
 line for each linked repository whose plan conventions the drafter read names the commit it
-read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`. For a
+[project](#projects-an-app-of-several-repositories) it reads those of the project's
+repositories only ([docs/plan-conventions.md](plan-conventions.md#in-a-project)). In a project,
+a line names each of its repositories whose conventions
+[weren't read](plan-conventions.md#where-the-drafter-finds-them), and why.
 
 Before a draft is returned, Proofkin tidies it (issue #2277). A draft with no claims, or
 with a placeholder, goes back to the model once more with what is missing named, and if what
