@@ -646,7 +646,7 @@ pub(super) async fn resume_placements(
                 None => "preflight base".into(),
             };
             timed_preview(s, id, &label, || {
-                crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
+                crate::plan::preflight_untimed(plan, &peers, &squads, &kb, &skills, &recipients)
             })
         };
         let abandoned = || request.is_closed();

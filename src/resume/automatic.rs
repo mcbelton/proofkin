@@ -385,8 +385,9 @@ impl Retrier {
                 let mut plan = resumed.plan.clone();
                 let recipients = Recipients::of(&self.agent, &profile);
                 let (kb, skills) = (profile.knowledge(), profile.skills());
-                let check =
-                    |plan: &Plan| plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients);
+                let check = |plan: &Plan| {
+                    plan::preflight_untimed(plan, &peers, &squads, &kb, &skills, &recipients)
+                };
                 automatic.escalated =
                     escalations.apply(&mut plan, &peers, &squads, &recipients, check);
                 running = running_plan(&plan, &resumed.reused);

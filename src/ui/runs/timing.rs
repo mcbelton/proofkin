@@ -520,6 +520,42 @@ async fn a_repeat_preview_of_an_unchanged_run_doesnt_verify_it_again() {
     boss.agent.shutdown().await;
 }
 
+/// Issue #4402: the checks of the places a failed step could go read no run's ledger, as they
+/// use only a check's errors and how long steps take is a warning's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_checks_of_a_failed_steps_places_measure_no_step_times() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_live_run(s, &peers);
+    let dir = s.info.profile.runs_dir();
+    let text = "work @worker1:app Do it";
+    let gave_up = StepState::failed(Some("worker1".into()), "it gave up".into());
+    let mut run = RunRecord::new(
+        "boss",
+        &s.agent.id().to_string(),
+        text,
+        &Plan::parse(text).unwrap(),
+        &BTreeMap::from([("work".to_owned(), gave_up)]),
+        0,
+    );
+    run.id = "failed".into();
+    run.save(&dir).unwrap();
+    let path = "/api/runs/failed/resume-preview/placements";
+    let (_, _, times) = measured(&boss, path).await;
+    let checks: Vec<_> = times
+        .iter()
+        .filter(|(part, _)| part.starts_with("preflight"))
+        .collect();
+    assert!(checks.len() > 1, "{times:?}");
+    for (part, (_, counts)) in checks {
+        assert_eq!(counts.ledger_entries, 0, "{part}");
+    }
+    let (_, read) = counted(|| crate::plan::role_times::for_folder(&dir, "app"));
+    assert_eq!(read.ledger_entries, 8, "a measurement reads the run's");
+    boss.agent.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_preview_waits_for_no_more_verification_than_a_repeat_one() {
     let boss = live_boss().await;
