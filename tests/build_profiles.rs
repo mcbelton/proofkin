@@ -228,7 +228,9 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     for steps in [build, parts] {
         assert!(steps.contains("name: linux-test-build"));
     }
-    for step in ci.split("\n      - ") {
+    // report-failure's --what-failed runs no tests and matches no claims (#4336): it needs no cap.
+    let running = ci.replace("python3 scripts/evidence.py --what-failed ", "");
+    for step in running.split("\n      - ") {
         if [
             "cargo nextest ",
             "cargo test ",
@@ -254,7 +256,7 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     // Even complete, passing JUnit files can't excuse a cancelled or failed job.
     assert!(!join.contains("\n    name:"));
     assert!(join.contains("\n    needs: [fmt-clippy, test-build, test-part]\n    if: always()\n"));
-    assert_eq!(ci.matches("python3 scripts/evidence.py ").count(), 1);
+    assert_eq!(running.matches("python3 scripts/evidence.py ").count(), 1);
     assert!(join.contains("python3 scripts/evidence.py --no-gates"));
     for (name, var) in [
         ("fmt-clippy", "GATES"),
@@ -584,32 +586,36 @@ fn concurrency_group(job: &str) -> String {
     lines.join(" ")
 }
 
-/// Issues #2059 and #2883: the Windows tests run in three parts at once, each a job of its own
-/// on Windows, wherever the one test job ran them (the test above checks the events): split by
-/// the latest times main recorded (`--partition time:K/3 --times`), which test-windows-times
+/// Issues #2059, #2883 and #4336: the Windows tests run in five parts at once, each a job of its
+/// own on Windows, wherever the one test job ran them (the test above checks the events): split by
+/// the latest times main recorded (`--partition time:K/5 --times`), which test-windows-times
 /// hands every part as one artifact, through the claims gate as before, with its nextest
 /// profile and as many tests at once (nextest's default). Every part runs to the end though one
 /// fails, and each uploads its nextest JUnit file. fmt and clippy run once, in a job of their
 /// own, with the gate's commands. Each job asks only to read the repository, and has a
 /// concurrency group of its own, so the jobs of one run never cancel each other.
 #[test]
-fn the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_clippy_once() {
+fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_clippy_once() {
     let windows = workflow("windows.yml");
     let lint = job(&windows, "fmt-clippy");
     let parts = job(&windows, "test-windows-part");
     let claims = job(&windows, "test-windows");
     let times = job(&windows, "test-windows-times");
 
-    // Three parts at once, split by time, through the gate without its gates.
+    // Five parts at once, split by time, through the gate without its gates.
     let strategy = job_block(parts, "strategy");
-    for line in ["fail-fast: false", "part: [1, 2, 3]"] {
+    for line in ["fail-fast: false", "part: [1, 2, 3, 4, 5]"] {
         assert!(strategy.contains(&line), "{line:?} in {parts}");
     }
     assert!(
         parts.contains(
             "\n        run: python scripts/evidence.py --no-gates --partition \
-             time:${{ matrix.part }}/3 --times test-times/windows.json\n"
+             time:${{ matrix.part }}/5 --times test-times/windows.json\n"
         ),
+        "{parts}"
+    );
+    assert!(
+        parts.contains("- name: Tests (part ${{ matrix.part }} of 5)\n"),
         "{parts}"
     );
     let nextest = repo_file(".config/nextest.toml");
@@ -678,7 +684,7 @@ fn the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_
         upload.contains(
             "        if: always()\n        uses: actions/upload-artifact@v7\n        with:\n          \
              name: windows-tests-${{ matrix.part }}\n          path: |\n            \
-             target/nextest/evidence/junit.xml\n"
+             target/nextest/evidence/junit.xml\n            target/evidence/part-time.json\n"
         ),
         "{upload}"
     );
@@ -732,6 +738,46 @@ fn the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_
     assert_eq!(job_block(save, "permissions"), ["contents: read"], "{save}");
 }
 
+/// Issue #4336: each part records how long its Tests step took, from just before it to just
+/// after, though it failed or timed out, with that step's own timeout: the two copies of the
+/// timeout in windows.yml agree, and the job's leaves room for the steps around it.
+#[test]
+fn each_windows_part_records_its_time_with_the_timeout_its_tests_step_has() {
+    let windows = workflow("windows.yml");
+    let parts = job(&windows, "test-windows-part");
+    let steps: Vec<&str> = parts.split("\n      - ").collect();
+    let at = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step.starts_with(&format!("name: {name}")))
+            .unwrap_or_else(|| panic!("a step {name:?} in {parts}"))
+    };
+    let tests = at("Tests (part ");
+    assert_eq!(at("When the tests start\n") + 1, tests);
+    assert_eq!(at("The part's time\n"), tests + 1);
+    assert!(
+        steps[tests - 1].contains("\"TESTS_STARTED=$(date +%s)\" >> \"$GITHUB_ENV\""),
+        "{parts}"
+    );
+    let time = steps[tests + 1];
+    assert!(
+        time.contains("\n        if: always() && env.TESTS_STARTED != ''\n"),
+        "{time}"
+    );
+    assert!(time.contains("target/evidence/part-time.json"), "{time}");
+
+    let minutes = |text: &str, key: &str| -> u32 {
+        let line = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .unwrap_or_else(|| panic!("{key} in {text}"));
+        line.trim().parse().unwrap()
+    };
+    let timeout = minutes(steps[tests], "timeout-minutes:");
+    assert_eq!(minutes(time, "TIMEOUT_MINUTES:"), timeout, "{parts}");
+    assert!(minutes(steps[0], "timeout-minutes:") > timeout, "{parts}");
+}
+
 /// Issues #2059 and #2883: test-windows, named as the one job that ran all the Windows tests,
 /// checks the claims on every part's JUnit file whatever the parts ended with, on every event
 /// they run for. It runs on Windows, where the claims' Windows evidence counts, and builds
@@ -775,16 +821,22 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
         ),
         "{claims}"
     );
-    for part in [1, 2, 3] {
-        let junit = format!(
-            "--test-output target/windows-tests/windows-tests-{part}/nextest/evidence/junit.xml"
-        );
-        assert!(claims.contains(&junit), "{junit} in {claims}");
+    for part in 1..=5 {
+        let folder = format!("target/windows-tests/windows-tests-{part}");
+        for file in [
+            format!("--test-output {folder}/nextest/evidence/junit.xml"),
+            format!("--part-time {folder}/evidence/part-time.json"),
+        ] {
+            assert!(claims.contains(&file), "{file} in {claims}");
+        }
     }
     assert!(
-        !claims.contains("windows-tests-4"),
+        !claims.contains("windows-tests-6"),
         "as many parts as the matrix has: {claims}"
     );
+    assert!(claims.contains("for part in 1 2 3 4 5; do\n"), "{claims}");
+    // The run's ref, by which only main's summary says that a part came close to its timeout.
+    assert!(claims.contains(" --ref \"$GITHUB_REF\" \\\n"), "{claims}");
 
     // Every test's time, uploaded though tests failed, and kept from main only.
     assert!(
@@ -1141,7 +1193,7 @@ struct WindowsEvent {
     waits: bool,
 }
 
-/// Issue #2883: with the tests in three parts split by main's times, the Windows jobs still run
+/// Issue #2883: with the tests in parts split by main's times, the Windows jobs still run
 /// for the events they ran for: test-windows-times, the parts and fmt-clippy run alike on pushes
 /// to main and batch branches, nightly, by hand, and on pull requests labeled `windows` (as the
 /// label is added or from ci's call), and not for another label or without it. A part runs
@@ -1980,8 +2032,8 @@ const REPORT_CONDITION: [&str; 2] = [
 ];
 
 /// What every report-failure job asks for: actions: read and checks: read for
-/// scripts/ci_cancelled.py, which reads the run's jobs, annotations and logs, contents: read
-/// to check the script out, and issues: write.
+/// scripts/ci_cancelled.py and scripts/evidence.py, which read the run's jobs, annotations and
+/// logs, contents: read to check the scripts out, and issues: write.
 const REPORT_PERMISSIONS: [&str; 4] = [
     "actions: read",
     "checks: read",
@@ -2013,9 +2065,9 @@ const REPORT_START: [&str; 12] = [
 /// branch or another branch. Its CANCELLED_ONLY is true when no job it needs failed and one was
 /// cancelled. In the first three workflows, whose aggregates fail when a part or shard was cancelled
 /// or skipped, it reads the jobs under them: none failed, and one was cancelled or skipped. It
-/// checks out scripts/ci_cancelled.py alone, without credentials, runs every step whatever the
-/// run ended with, and its script stops before any issue when only a person cancelled; else
-/// the issue's body names the jobs cancelled at their time limit.
+/// checks out scripts/ci_cancelled.py and scripts/evidence.py alone, without credentials, runs
+/// every step whatever the run ended with, and its script stops before any issue when only a
+/// person cancelled; else the issue's body names the jobs cancelled at their time limit.
 #[test]
 fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_cancelled() {
     let text = |value: &str| Value::Text(value.to_string());
@@ -2132,8 +2184,9 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
         );
         assert!(
             report.contains(
-                "          sparse-checkout: scripts/ci_cancelled.py\n          \
-                 sparse-checkout-cone-mode: false\n          persist-credentials: false\n"
+                "          sparse-checkout: |\n            scripts/ci_cancelled.py\n            \
+                 scripts/evidence.py\n          sparse-checkout-cone-mode: false\n          \
+                 persist-credentials: false\n"
             ),
             "{file}: {report}"
         );
@@ -2161,6 +2214,73 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
                 .iter()
                 .any(|line| line.contains("\"$cancelled\"")),
             "{file}: the issue names the cancelled jobs: {script}"
+        );
+    }
+}
+
+/// Issue #4336: every report-failure job asks scripts/evidence.py for the steps GitHub stopped at
+/// their time limit and the failing tests, and puts them in the issue after the cancelled jobs.
+/// ci.yml's and windows.yml's give it the evidence report and every part's log, in order, from
+/// the artifact their test job uploads: a part uploads its log though its tests timed out.
+#[test]
+fn report_failure_names_timed_out_steps_with_each_parts_progress() {
+    for (file, artifact, tests_job, part_job, parts) in [
+        ("ci.yml", "ci-evidence", "test", "test-part", 3),
+        (
+            "windows.yml",
+            "windows-evidence",
+            "test-windows",
+            "test-windows-part",
+            5,
+        ),
+        ("ux.yml", "", "", "", 0),
+        ("whole-page.yml", "", "", "", 0),
+    ] {
+        let workflow = workflow(file);
+        let report = job(&workflow, "report-failure");
+        let what = report
+            .find("what=$(python3 scripts/evidence.py --what-failed")
+            .unwrap_or_else(|| panic!("{file}: {report}"));
+        let written = report.rfind("\"$what\"").unwrap();
+        assert!(what < written, "{file}: {report}");
+        assert!(
+            report.rfind("\"$cancelled\"").unwrap() < written,
+            "{file}: after the cancelled jobs: {report}"
+        );
+        let logs: Vec<&str> = report
+            .split("--part-log \"$logs/")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(log, _)| log))
+            .collect();
+        let expected: Vec<String> = (1..=parts).map(|part| format!("test-{part}.log")).collect();
+        assert_eq!(logs, expected, "{file}");
+        if parts == 0 {
+            continue;
+        }
+
+        assert!(
+            report.contains(&format!("logs={artifact}/logs\n")),
+            "{file}: {report}"
+        );
+        assert!(
+            report.contains(&format!("{artifact}/report.json")),
+            "{file}: {report}"
+        );
+        assert!(
+            job(&workflow, tests_job).contains("\"target/evidence/logs/test-$part.log\""),
+            "{file}"
+        );
+        let part = job(&workflow, part_job);
+        assert!(
+            part.contains(&format!(
+                "- name: Tests (part ${{{{ matrix.part }}}} of {parts})\n        \
+                 timeout-minutes: 50\n"
+            )),
+            "{file}: {part}"
+        );
+        assert!(
+            part.contains("- name: Upload the part's results\n        if: always()\n"),
+            "{file}: {part}"
         );
     }
 }
@@ -2456,7 +2576,7 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
     );
     assert!(report.contains("        if: always()\n"), "{report}");
     assert!(
-        report.contains(".failed_tests[]? | \"- `\\(.id)`\"' ci-evidence/report.json"),
+        report.contains("evidence.py --what-failed --report ci-evidence/report.json "),
         "{report}"
     );
 
@@ -2478,7 +2598,7 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
         "]($commit_url)",
         "$TEST_RESULT",
         "$IMAGE_RESULT",
-        "Failing tests:",
+        "\"$what\"",
     ] {
         assert!(body.contains(part), "the issue has {part:?}: {body}");
     }

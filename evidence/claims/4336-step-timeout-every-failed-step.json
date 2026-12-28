@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-STEP-TIMEOUT-EVERY-STEP-4336",
+      "area": "fix main first",
+      "claim": "Issue #4336: every step that failed in a job with a timed-out step must be explained by a timeout, not only the first. `clippy`, which runs though `fmt` timed out, makes the issue flaky when it failed by itself and the re-run passes, with the label and a plan, and doesn't when GitHub's annotation says it timed out too. A later step that fails only for want of the files the timed-out step didn't leave (keeping or uploading a part's results, or the evidence summary) isn't another failure.",
+      "tests": [
+        "fix_main::a_step_that_failed_after_a_timed_out_one_in_its_job_is_flaky",
+        "lib::fix_main::timed_out::each_failed_step_of_a_job_needs_a_timeout_that_explains_it"
+      ]
+    }
+  ]
+}

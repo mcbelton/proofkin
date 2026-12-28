@@ -221,8 +221,8 @@ ship after ok pr @alice:shop
     until one does, it holds the merge, and the step re-runs its job once
     ([cancelled checks](cancelled-checks.md)).
   - **Until its run finishes** (#2059). GitHub adds the check run of a job that needs others
-    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the three
-    parts of the Windows tests, `test-windows (part 1)` to `test-windows (part 3)`. So
+    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the five
+    parts of the Windows tests, `test-windows (part 1)` to `test-windows (part 5)`. So
     while a run of such a workflow, or of the workflow that calls it, hasn't finished, the
     boss waits for another check run to appear, for up to 5 minutes after its last one
     finished, and then for it to finish, as for any other: for `windows`, it waits for every
