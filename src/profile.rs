@@ -1237,6 +1237,17 @@ impl Profile {
         self.write_config()
     }
 
+    /// Changes the saved settings with `change`, under their lock: what another process saved
+    /// since this profile was opened stays. This copy then has the settings as saved.
+    pub(crate) fn update_config(&mut self, change: impl FnOnce(&mut ProfileConfig)) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        change(&mut profile.config);
+        profile.write_config()?;
+        self.config = profile.config;
+        Ok(())
+    }
+
     pub fn set_copilot_review(&self, enabled: bool) -> Result<()> {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;

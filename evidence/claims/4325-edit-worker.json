@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-EDIT-API-4325",
+      "area": "digital workers",
+      "claim": "PATCH /api/workers/{name} changes what a digital worker's Edit dialog edits (issue #4325): its role, providers, folders, Work IQ use, memory (context topics, lessons topic, retention days) and whether it starts with its owner's agent. A setting left out stays as it is, and the answer is the worker as GET /api/workers shows it. All of an edit is checked before any of it is saved: a role that is too long, a provider or Work IQ its owner isn't signed in to, a folder its owner doesn't share or that isn't there, a topic its owner doesn't have, a lessons topic that can't be one and a retention out of range are refused, naming the setting, with nothing changed. For a worker that runs a factory agent's release, its role, providers, folders and memory are refused, naming that release, and so are its models by PUT /api/workers/{name}/models; they are refused too when the release can't be read. The feed and the worker's audit log, also in the web UI, say what changed and who changed it. applies_on_start is in the answer only when the worker runs and reads some of the change when it starts. The worker keeps its key, squads and allowlist entries, a folder that stays keeps its settings and MCP servers, and its owner may give it tasks in just the folders it has.",
+      "tests": [
+        "workers::editing_a_worker_changes_each_setting_alone_and_records_it",
+        "workers::an_edit_refused_for_one_setting_changes_nothing_and_names_it",
+        "workers::a_deployed_workers_edit_is_refused_for_what_its_release_sets",
+        "workers::an_edit_says_when_a_running_worker_reads_it_only_at_its_next_start",
+        "workers::an_edited_worker_keeps_its_key_squads_allowlists_and_folder_settings",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    }
+  ]
+}

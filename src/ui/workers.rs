@@ -4,6 +4,7 @@
 //! their owner's sign-ins, so this profile can also sign in to Copilot here, with
 //! an account of the GitHub CLI.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -13,15 +14,18 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::runs::{AuditQuery, audit_of};
 use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, internal};
 use crate::agent::PeerInfo;
+use crate::audit::{AuditLog, WorkerEditRecord};
 use crate::auth::{LoginMethod, ProviderTools};
 use crate::llm::Provider;
+use crate::plan::SquadStore;
 use crate::profile::{CopilotAuth, Profile};
 use crate::protocol::ControlStatus;
 use crate::shares::DATA_SHARE;
 use crate::trust::TrustStore;
-use crate::workers::{self, Process, Supervisor, WorkerSpec};
+use crate::workers::{self, Process, Supervisor, WorkerEdit, WorkerSpec};
 
 fn supervisor(s: &Shared) -> Result<Arc<Supervisor>, ApiError> {
     s.info.workers.clone().ok_or_else(|| {
@@ -42,12 +46,31 @@ fn account(profile: &Profile, provider: Provider) -> String {
     }
 }
 
+/// The names of the MCP servers in each folder `worker` shares (its data folder too), for the
+/// folders with any. Only names: a server's command, address and secrets stay in the profile.
+fn mcp_json(worker: &Profile) -> BTreeMap<String, Vec<String>> {
+    let shares = worker.shares().map(|s| s.shares).unwrap_or_default();
+    shares
+        .into_iter()
+        .filter(|f| !f.mcp.is_empty())
+        .map(|f| (f.name, f.mcp.into_keys().collect()))
+        .collect()
+}
+
 fn worker_json(
     sup: &Supervisor,
     worker: &Profile,
     trusted: &TrustStore,
     peers: &[PeerInfo],
+    squads: &SquadStore,
 ) -> Value {
+    let memory = &worker.config.memory;
+    let squads: Vec<&str> = squads
+        .squads
+        .iter()
+        .filter(|squad| squad.members.contains(&worker.name))
+        .map(|squad| squad.name.as_str())
+        .collect();
     // Its id is on its owner's allowlist: no need to open its secrets.
     let id = trusted.get_by_name(&worker.name).map(|t| t.id);
     json!({
@@ -58,6 +81,15 @@ fn worker_json(
         // Its own model settings (for the providers it sets nothing for: its owner's).
         "models": worker.config.models,
         "folders": workers::folders(worker),
+        "mcp": mcp_json(worker),
+        // It uses its owner's Work IQ account.
+        "workiq": worker.config.workiq_from_owner,
+        "memory": {
+            "context": memory.context,
+            "lessons": memory.lessons,
+            "retention_days": memory.retention_days,
+        },
+        "squads": squads,
         "start_with_owner": worker.config.start_with_owner,
         "paused": worker.config.paused,
         // For a deployed factory agent: the release its owner pinned on it.
@@ -100,9 +132,10 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
     let list = match &s.info.workers {
         Some(sup) => {
             let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
+            let squads = s.squads.lock().unwrap().clone();
             workers::workers_of(&me)?
                 .iter()
-                .map(|w| worker_json(sup, w, &trusted, &peers))
+                .map(|w| worker_json(sup, w, &trusted, &peers, &squads))
                 .collect()
         }
         None => Vec::new(),
@@ -251,26 +284,95 @@ async fn set_paused(shared: &Shared, name: &str, paused: bool) -> Result<Json<Va
     Ok(Json(json!({ "paused": paused })))
 }
 
-#[derive(Deserialize)]
-pub(super) struct EditBody {
-    start_with_owner: bool,
-}
-
-/// Whether a worker starts (and stops) with this agent.
+/// Changes a worker's settings, all those asked for or none (see [`workers::edit`]), and
+/// answers with the worker as it is now. `applies_on_start` says that it runs, and reads some
+/// of what changed only when it next starts.
 pub(super) async fn edit(
     State(s): State<AppState>,
     Path(name): Path<String>,
-    Json(body): Json<EditBody>,
+    Json(body): Json<WorkerEdit>,
 ) -> Result<Json<Value>, ApiError> {
-    supervisor(&s)?;
+    let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
-    let mut worker = workers::worker_of(&me, &name).map_err(refused)?;
-    worker.config.start_with_owner = body.start_with_owner;
-    worker.save().map_err(internal)?;
+    let edited = tokio::task::spawn_blocking(move || {
+        let edited = workers::edit(&me, &name, &body)?;
+        if !edited.changes.is_empty() {
+            AuditLog::new(edited.worker.audit_path()).record_worker_edit(WorkerEditRecord {
+                ts_ms: 0,
+                worker_edit: edited.changes.clone(),
+                by: me.name,
+            });
+        }
+        anyhow::Ok(edited)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(refused)?;
+    let worker = &edited.worker;
+    let on_start = edited.read_on_start
+        && matches!(
+            sup.process(worker),
+            Process::Running { .. } | Process::Elsewhere
+        );
+    if !edited.changes.is_empty() {
+        s.system(
+            "info",
+            format!(
+                "Changed digital worker {}: {}{}",
+                worker.name,
+                edited.changes.join("; "),
+                if on_start {
+                    " (some of it applies when it next starts)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     s.send(json!({ "type": "workers" }));
-    Ok(Json(
-        json!({ "name": name, "start_with_owner": body.start_with_owner }),
-    ))
+    let squads = s.squads.lock().unwrap().clone();
+    let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
+    let mut answer = worker_json(&sup, worker, &trusted, &peers, &squads);
+    if on_start {
+        answer["applies_on_start"] = true.into();
+    }
+    Ok(Json(answer))
+}
+
+/// This profile's worker `name`, as its profile is now.
+fn own_worker(s: &Shared, name: &str) -> Result<Profile, ApiError> {
+    supervisor(s)?;
+    let me = s.info.profile.reload().map_err(internal)?;
+    workers::worker_of(&me, name).map_err(refused)
+}
+
+/// The end of a worker's log, running or not: empty until this agent first starts it.
+pub(super) async fn log(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let file = workers::log_path(&own_worker(&s, &name)?);
+    let path = file.clone();
+    let (text, cut) = tokio::task::spawn_blocking(move || workers::log_end(&path))
+        .await
+        .map_err(internal)?
+        .map_err(|e| internal(format!("reading the log of '{name}': {e}")))?;
+    Ok(Json(json!({
+        "name": name,
+        "file": file.display().to_string(),
+        "text": text,
+        "cut": cut,
+    })))
+}
+
+/// A page of a worker's audit log, asked for and answered as this agent's own is.
+pub(super) async fn audit(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let worker = own_worker(&s, &name)?;
+    audit_of(&s, worker.audit_path(), q).await
 }
 
 /// Stops a worker this agent runs, deletes it (ending a factory agent's deployment on it),

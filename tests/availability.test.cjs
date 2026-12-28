@@ -7,7 +7,7 @@ const { loadApp, slice } = require("./app-loader.cjs");
 
 const workers = fs.readFileSync(process.argv[3], "utf8");
 const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
-const workerCode = workers.slice(workers.indexOf("function workerOnline("), workers.indexOf("async function setStartWithOwner("));
+const workerCode = workers.slice(workers.indexOf("function workerOnline("), workers.indexOf("// ---------- new worker"));
 const calls = [];
 const confirmations = [];
 let confirm = false;
@@ -94,7 +94,8 @@ async function cases() {
   error = null;
 
   const worker = { name: "devbox", id: "peer1", providers: [], folders: [], process: { state: "stopped" } };
-  const workerMenu = () => workerNode(worker);
+  // Its row's first menu: More… follows it.
+  const workerMenu = () => findAll(workerNode(worker), (n) => n.attrs.class === "availability-control")[0];
   assert.equal(choices(workerMenu()), "Online | Paused (disabled) | Offline when idle (disabled) | *Offline (disabled)");
   await choose(workerMenu(), "Online");
   assert.deepEqual(calls.pop(), ["/api/workers/devbox/control", { state: "online", now: false }]);

@@ -127,9 +127,13 @@ impl Pinned {
 
 /// The release pinned on `worker`, as its owner wrote it (not verified: for showing it).
 pub fn pin_of(worker: &Profile) -> Option<Pin> {
+    saved_pin(worker).ok().flatten()
+}
+
+/// As [`pin_of`], but a pin that can't be read is an error, not none.
+pub fn saved_pin(worker: &Profile) -> Result<Option<Pin>> {
     read_json::<Pin>(&worker.dir.join(RELEASE_DIR).join(PIN_FILE))
-        .ok()
-        .flatten()
+        .context("the factory release it runs can't be read")
 }
 
 /// The tasks a worker whose audit log is `audit` took today (UTC) as release `label`

@@ -26,10 +26,11 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{Agent, Network};
+use crate::factory::memory;
 use crate::llm::{Access, Provider};
-use crate::profile::{InstanceProcess, Profile, validate_name};
+use crate::profile::{InstanceProcess, Profile, ProfileConfig, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
-use crate::shares::{DATA_SHARE, Share};
+use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
 /// Longest role, in characters (it goes into every task's prompt).
@@ -41,6 +42,8 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const UNLOCK_WAIT: Duration = Duration::from_secs(5);
 /// Lines of a worker's log kept when it ends on its own.
 const LOG_TAIL_LINES: usize = 40;
+/// The most of a worker's log the web UI shows at once, in bytes, from its end.
+const LOG_END_BYTES: u64 = 256 * 1024;
 /// How long a digital worker whose owner's agent closed its input gets to stop, before it
 /// ends itself (see [`owner_input`]).
 pub const INPUT_CLOSED_GRACE: Duration = Duration::from_secs(30);
@@ -99,49 +102,10 @@ pub fn create(
     if allowlist.get_by_name(name).is_some() {
         bail!("'{name}' is already on your allowlist; pick another name");
     }
-    let role = spec
-        .role
-        .as_deref()
-        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|r| !r.is_empty());
-    if role
-        .as_ref()
-        .is_some_and(|r| r.chars().count() > MAX_ROLE_CHARS)
-    {
-        bail!("a role is at most {MAX_ROLE_CHARS} characters");
-    }
-    let mut providers = spec.providers.clone();
-    providers.sort();
-    providers.dedup();
-    for provider in &providers {
-        if !owner.is_configured(*provider) {
-            bail!(
-                "'{}' isn't signed in to {provider}, and its workers run on its sign-ins: {}",
-                owner.name,
-                owner.login_hint(*provider)
-            );
-        }
-    }
-    if spec.workiq && owner.config.workiq.is_none() {
-        bail!(
-            "'{}' isn't signed in to Work IQ, and its workers use its account: {}",
-            owner.name,
-            owner.workiq_login_hint()
-        );
-    }
-    let shares = owner.shares()?;
-    let mut folders: Vec<Share> = Vec::new();
-    for folder in &spec.folders {
-        if folder == DATA_SHARE {
-            bail!("every worker has its own data folder; pick folders you share");
-        }
-        let share = shares
-            .get(folder)
-            .ok_or_else(|| anyhow!("you share no folder '{folder}'"))?;
-        if !folders.iter().any(|f| f.name == share.name) {
-            folders.push(share.clone());
-        }
-    }
+    let role = role_given(spec.role.as_deref())?;
+    let providers = providers_given(owner, &spec.providers)?;
+    check_workiq(owner, spec.workiq)?;
+    let folders = folders_given(owner, &spec.folders)?;
     let worker = owner.create_digital_worker(name, role)?;
     finish(
         owner,
@@ -155,6 +119,78 @@ pub fn create(
     .inspect_err(|_| {
         let _ = worker.delete();
     })
+}
+
+/// The role `role` gives a worker: its words, none when it has none.
+fn role_given(role: Option<&str>) -> Result<Option<String>> {
+    let role = role
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|r| !r.is_empty());
+    if role
+        .as_ref()
+        .is_some_and(|r| r.chars().count() > MAX_ROLE_CHARS)
+    {
+        bail!("a role is at most {MAX_ROLE_CHARS} characters");
+    }
+    Ok(role)
+}
+
+/// `providers`, each once: refused when `owner` isn't signed in to one.
+fn providers_given(owner: &Profile, providers: &[Provider]) -> Result<Vec<Provider>> {
+    let mut providers = providers.to_vec();
+    providers.sort();
+    providers.dedup();
+    for provider in &providers {
+        if !owner.is_configured(*provider) {
+            bail!(
+                "'{}' isn't signed in to {provider}, and its workers run on its sign-ins: {}",
+                owner.name,
+                owner.login_hint(*provider)
+            );
+        }
+    }
+    Ok(providers)
+}
+
+fn check_workiq(owner: &Profile, workiq: bool) -> Result<()> {
+    if workiq && owner.config.workiq.is_none() {
+        bail!(
+            "'{}' isn't signed in to Work IQ, and its workers use its account: {}",
+            owner.name,
+            owner.workiq_login_hint()
+        );
+    }
+    Ok(())
+}
+
+/// The folders `owner` shares that `names` names, each once.
+fn folders_given(owner: &Profile, names: &[String]) -> Result<Vec<Share>> {
+    let shares = owner.shares()?;
+    let mut folders: Vec<Share> = Vec::new();
+    for folder in names {
+        if folder == DATA_SHARE {
+            bail!("every worker has its own data folder; pick folders you share");
+        }
+        let share = shares
+            .get(folder)
+            .ok_or_else(|| anyhow!("you share no folder '{folder}'"))?;
+        if !folders.iter().any(|f| f.name == share.name) {
+            folders.push(share.clone());
+        }
+    }
+    Ok(folders)
+}
+
+/// Shares its owner's folder `folder` on a worker, as its owner does.
+fn share_as_owner(shares: &mut ShareStore, folder: &Share) -> Result<()> {
+    shares.add_with(
+        &folder.name,
+        &folder.path,
+        folder.max_access,
+        folder.checks.clone(),
+        folder.worktrees,
+    )?;
+    shares.set_task_limit(&folder.name, folder.task_limit)
 }
 
 fn finish(
@@ -172,15 +208,8 @@ fn finish(
     worker.save()?;
     if !folders.is_empty() {
         worker.update_shares(|shares| {
-            for f in &folders {
-                shares.add_with(
-                    &f.name,
-                    &f.path,
-                    f.max_access,
-                    f.checks.clone(),
-                    f.worktrees,
-                )?;
-                shares.set_task_limit(&f.name, f.task_limit)?;
+            for folder in &folders {
+                share_as_owner(shares, folder)?;
             }
             Ok(())
         })?;
@@ -229,6 +258,312 @@ fn finish(
         agents: Vec::new(),
     };
     Ok(Created { worker, id, entry })
+}
+
+/// Changes to a worker, in the names and forms of [`WorkerSpec`]: what is left out stays as
+/// it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerEdit {
+    /// Null, or no words, clears it.
+    #[serde(default, deserialize_with = "given")]
+    pub role: Option<Option<String>>,
+    #[serde(default)]
+    pub providers: Option<Vec<Provider>>,
+    /// All the folders it works in, besides its data folder.
+    #[serde(default)]
+    pub folders: Option<Vec<String>>,
+    #[serde(default)]
+    pub workiq: Option<bool>,
+    #[serde(default)]
+    pub memory: Option<MemoryEdit>,
+    #[serde(default)]
+    pub start_with_owner: Option<bool>,
+}
+
+/// Changes to a worker's memory (see [`memory::Memory`]): what is left out stays as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEdit {
+    /// All the topics it reads; none clears them.
+    #[serde(default)]
+    pub context: Option<Vec<String>>,
+    /// Null, or no name, clears it.
+    #[serde(default, deserialize_with = "given")]
+    pub lessons: Option<Option<String>>,
+    /// Null goes back to the default.
+    #[serde(default, deserialize_with = "given")]
+    pub retention_days: Option<Option<u32>>,
+}
+
+/// A field that is there, null or not: one left out is `None` by its default.
+fn given<'de, D, T>(field: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(field).map(Some)
+}
+
+/// A worker just changed (see [`edit`]).
+#[derive(Debug)]
+pub struct Edited {
+    pub worker: Profile,
+    /// What changed, in words: empty when it already was as asked.
+    pub changes: Vec<String>,
+    /// A worker that runs reads some of it only when it starts.
+    pub read_on_start: bool,
+}
+
+/// Changes `owner`'s digital worker `name` as `edit` says, held to what [`create`] and
+/// [`memory::configure`] hold it to. All of it is checked first: a refusal names the field,
+/// and nothing has changed. A folder that stays keeps its settings and MCP servers, also one
+/// its owner no longer shares. The role, providers, folders and memory of a worker that runs
+/// a factory agent's release come from that release, so they are refused.
+pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
+    let mut worker = worker_of(owner, name)?;
+    let of_release: Vec<&str> = [
+        ("role", edit.role.is_some()),
+        ("providers", edit.providers.is_some()),
+        ("folders", edit.folders.is_some()),
+        ("memory", edit.memory.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(field, asked)| asked.then_some(field))
+    .collect();
+    if !of_release.is_empty() {
+        not_set_by_release(&worker).with_context(|| of_release.join(", "))?;
+    }
+
+    let was = worker.config.clone();
+    let mut now = was.clone();
+    if let Some(role) = &edit.role {
+        now.role = role_given(role.as_deref()).context("role")?;
+    }
+    if let Some(providers) = &edit.providers {
+        now.providers = providers_given(owner, providers).context("providers")?;
+    }
+    if let Some(workiq) = edit.workiq {
+        check_workiq(owner, workiq).context("workiq")?;
+        now.workiq_from_owner = workiq;
+    }
+    if let Some(start) = edit.start_with_owner {
+        now.start_with_owner = start;
+    }
+    let mut topics = Vec::new();
+    if let Some(asked) = &edit.memory {
+        if let Some(lessons) = &asked.lessons {
+            now.memory.lessons = lessons
+                .as_deref()
+                .map(|topic| topic.trim().to_owned())
+                .filter(|topic| !topic.is_empty());
+            memory::check_lessons(&owner.name, now.memory.lessons.as_deref())
+                .context("memory.lessons")?;
+        }
+        if let Some(days) = asked.retention_days {
+            memory::check_retention(days).context("memory.retention_days")?;
+            now.memory.retention_days = days;
+        }
+        if let Some(context) = &asked.context {
+            now.memory.context = context
+                .iter()
+                .map(|topic| topic.trim().to_owned())
+                .filter(|topic| !topic.is_empty())
+                .collect();
+            let lessons = now.memory.lessons.as_deref();
+            topics = memory::check_context(&worker, &now.memory.context, lessons)
+                .context("memory.context")?;
+            if now.memory.context == was.memory.context {
+                topics.clear();
+            }
+        }
+    }
+    let (added, removed) = match &edit.folders {
+        Some(names) => folder_changes(owner, &worker, names).context("folders")?,
+        None => Default::default(),
+    };
+
+    memory::copy_topics(&worker, &topics)?;
+    if !added.is_empty() || !removed.is_empty() {
+        change_folders(owner, &worker, &added, &removed)?;
+    }
+    if now != was {
+        worker.update_config(|config| {
+            // Only what was asked for: another change saved meanwhile stays.
+            if edit.role.is_some() {
+                config.role.clone_from(&now.role);
+            }
+            if edit.providers.is_some() {
+                config.providers.clone_from(&now.providers);
+            }
+            if edit.workiq.is_some() {
+                config.workiq_from_owner = now.workiq_from_owner;
+            }
+            if edit.start_with_owner.is_some() {
+                config.start_with_owner = now.start_with_owner;
+            }
+            if let Some(asked) = &edit.memory {
+                if asked.context.is_some() {
+                    config.memory.context.clone_from(&now.memory.context);
+                }
+                if asked.lessons.is_some() {
+                    config.memory.lessons.clone_from(&now.memory.lessons);
+                }
+                if asked.retention_days.is_some() {
+                    config.memory.retention_days = now.memory.retention_days;
+                }
+            }
+        })?;
+    }
+    Ok(Edited {
+        worker,
+        changes: changes(&was, &now, &added, &removed),
+        // Its shared folders are watched while it runs, but its allowlist, which lets its
+        // owner give it tasks in a new one, isn't.
+        read_on_start: now.role != was.role
+            || now.providers != was.providers
+            || now.memory != was.memory
+            || !added.is_empty(),
+    })
+}
+
+/// Refuses a change to what a factory agent's release sets on `worker` (its role, providers,
+/// models, folders and memory) while it runs one, also when its release can't be read.
+pub fn not_set_by_release(worker: &Profile) -> Result<()> {
+    if let Some(pin) = crate::factory::deploy::saved_pin(worker)? {
+        bail!(
+            "Set by release {} of factory agent {}: change them there",
+            pin.version,
+            pin.agent
+        );
+    }
+    Ok(())
+}
+
+/// The folders to share on `worker`, and the names of those to stop sharing, for it to work
+/// in `names`.
+fn folder_changes(
+    owner: &Profile,
+    worker: &Profile,
+    names: &[String],
+) -> Result<(Vec<Share>, Vec<String>)> {
+    let mut shares = worker.shares()?;
+    let has: Vec<String> = shares
+        .shares
+        .iter()
+        .filter(|folder| folder.name != DATA_SHARE)
+        .map(|folder| folder.name.clone())
+        .collect();
+    let new: Vec<String> = names
+        .iter()
+        .filter(|name| !has.contains(name))
+        .cloned()
+        .collect();
+    let added = folders_given(owner, &new)?;
+    // Tried on a copy: a folder that is gone is refused before anything changes.
+    for folder in &added {
+        share_as_owner(&mut shares, folder)?;
+    }
+    let removed = has
+        .into_iter()
+        .filter(|name| !names.contains(name))
+        .collect();
+    Ok((added, removed))
+}
+
+/// Shares `added` on `worker` and stops sharing `removed`, and has its owner give it tasks in
+/// the folders it shares now, with the most access its owner had and one of them allows.
+fn change_folders(
+    owner: &Profile,
+    worker: &Profile,
+    added: &[Share],
+    removed: &[String],
+) -> Result<()> {
+    let ((), shares) = worker.update_shares(|shares| {
+        for name in removed {
+            shares.remove(name)?;
+        }
+        added
+            .iter()
+            .try_for_each(|folder| share_as_owner(shares, folder))
+    })?;
+    let most = |folders: &[Share]| {
+        folders
+            .iter()
+            .filter(|folder| folder.name != DATA_SHARE)
+            .map(|folder| folder.max_access)
+            .max()
+            .unwrap_or(Access::ReadOnly)
+    };
+    worker.update_trust(|trust| {
+        if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == owner.name) {
+            entry.shares.retain(|name| !removed.contains(name));
+            for folder in added {
+                if !entry.shares.contains(&folder.name) {
+                    entry.shares.push(folder.name.clone());
+                }
+            }
+            entry.access = entry.access.max(most(added)).min(most(&shares.shares));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// What changed on a worker from `was` to `now`, in words.
+fn changes(
+    was: &ProfileConfig,
+    now: &ProfileConfig,
+    added: &[Share],
+    removed: &[String],
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    if now.role != was.role {
+        changes.push(match &now.role {
+            Some(role) => format!("role set to {role:?}"),
+            None => "role cleared".to_owned(),
+        });
+    }
+    if now.providers != was.providers {
+        let names: Vec<String> = now.providers.iter().map(|p| p.to_string()).collect();
+        changes.push(format!("providers set to {}", listed(&names)));
+    }
+    changes.extend(added.iter().map(|f| format!("folder {} added", f.name)));
+    changes.extend(removed.iter().map(|name| format!("folder {name} removed")));
+    if now.workiq_from_owner != was.workiq_from_owner {
+        let on = if now.workiq_from_owner { "on" } else { "off" };
+        changes.push(format!("Work IQ turned {on}"));
+    }
+    if now.memory.context != was.memory.context {
+        let topics = listed(&now.memory.context);
+        changes.push(format!("memory topics set to {topics}"));
+    }
+    if now.memory.lessons != was.memory.lessons {
+        let topic = now.memory.lessons.as_deref().unwrap_or("none");
+        changes.push(format!("lessons topic set to {topic}"));
+    }
+    if now.memory.retention_days != was.memory.retention_days {
+        changes.push(match now.memory.retention_days {
+            Some(days) => format!("lessons kept {days} days"),
+            None => "lessons kept as long as by default".to_owned(),
+        });
+    }
+    if now.start_with_owner != was.start_with_owner {
+        changes.push(if now.start_with_owner {
+            "starts with its owner's agent".to_owned()
+        } else {
+            "no longer starts with its owner's agent".to_owned()
+        });
+    }
+    changes
+}
+
+fn listed(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// `owner`'s digital worker `name`.
@@ -550,7 +885,7 @@ impl Supervisor {
         if worker.is_running() {
             return Ok(Launched::Outside);
         }
-        let log_path = worker.dir.join("agent.log");
+        let log_path = log_path(&worker);
         let log = std::fs::File::create(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
         let mut output_log = tokio::fs::File::from_std(log.try_clone()?);
@@ -1239,6 +1574,33 @@ async fn wait(
             child.wait().await.ok()
         }
     }
+}
+
+/// Where a worker its owner's agent starts writes its output.
+pub(crate) fn log_path(worker: &Profile) -> PathBuf {
+    worker.dir.join("agent.log")
+}
+
+/// The end of the log at `path`, in whole lines (at most [`LOG_END_BYTES`]; empty when there is
+/// no log), and whether earlier lines were left out.
+pub(crate) fn log_end(path: &Path) -> io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((String::new(), false)),
+        Err(e) => return Err(e),
+    };
+    let start = file.metadata()?.len().saturating_sub(LOG_END_BYTES);
+    // From the byte before, so a line that starts right there is kept whole.
+    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut end = Vec::new();
+    file.take(LOG_END_BYTES + 1).read_to_end(&mut end)?;
+    if start > 0 {
+        let line = end.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+        end.drain(..line);
+    }
+    Ok((String::from_utf8_lossy(&end).into_owned(), start > 0))
 }
 
 /// The last `lines` lines of the log at `path` (at most 4000 characters).

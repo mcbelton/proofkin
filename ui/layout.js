@@ -350,6 +350,14 @@ function layoutTabs() {
   }
 }
 
+/** Shows the composer: open, in the conversation's tab, no other pane maximized over it. */
+function layoutShowComposer() {
+  if (paneLayout.composer.collapsed) setLayout(layoutToggleComposer(paneLayout));
+  if (paneLayout.tab !== "main") setLayout(layoutTab(paneLayout, "main"));
+  const max = paneLayout.maximized;
+  if (max && max !== "main") setLayout(layoutMaximize(paneLayout, max));
+}
+
 function initLayout(storage) {
   if (storage === undefined) {
     try {
@@ -378,12 +386,7 @@ function initLayout(storage) {
     if (typeof toast === "function") toast("Layout reset: every pane, card and the composer are back to their defaults");
   });
   // Skip to composer: the composer shows first, in the conversation's tab.
-  $(".skip-link")?.addEventListener("click", () => {
-    if (paneLayout.composer.collapsed) setLayout(layoutToggleComposer(paneLayout));
-    if (paneLayout.tab !== "main") setLayout(layoutTab(paneLayout, "main"));
-    const max = paneLayout.maximized;
-    if (max && max !== "main") setLayout(layoutMaximize(paneLayout, max));
-  });
+  $(".skip-link")?.addEventListener("click", layoutShowComposer);
   applyLayout();
   layoutCounts();
 }

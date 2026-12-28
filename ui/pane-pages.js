@@ -163,6 +163,7 @@ const PANE_PAGES_SPECS = {
         ["kind", "inbox_delete", "Inbox deletes"],
         ["kind", "inbox_done", "Inbox requests marked done"],
         ["kind", "branch_removed", "Task branches removed"],
+        ["kind", "worker_edit", "Digital worker changes"],
       ].map(([param, value, label]) => ({ param, value, label })),
     },
     ask: (parsed, on) => panePagesAuditAsk(parsed, on),

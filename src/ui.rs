@@ -3339,6 +3339,8 @@ async fn start_inner(
         .route("/api/workers/{name}/pause", post(workers::pause))
         .route("/api/workers/{name}/control", post(workers::control))
         .route("/api/workers/{name}/resume", post(workers::resume))
+        .route("/api/workers/{name}/log", get(workers::log))
+        .route("/api/workers/{name}/audit", get(workers::audit))
         .route(
             "/api/workers/{name}/models",
             get(models::get_worker).put(models::put_worker),

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
@@ -211,13 +212,17 @@ pub(super) async fn get_worker(
 }
 
 /// Sets one of a digital worker's providers' settings (or has it use its owner's); a
-/// running worker applies them within seconds.
+/// running worker applies them within seconds. Those of a worker that runs a factory
+/// agent's release come from that release, so they are refused.
 pub(super) async fn put_worker(
     State(s): State<AppState>,
     Path(name): Path<String>,
     Json(body): Json<ChoiceBody>,
 ) -> Result<Json<Value>, ApiError> {
     let (me, mut worker) = worker_of(&s, &name)?;
+    crate::workers::not_set_by_release(&worker)
+        .context("models")
+        .map_err(refused)?;
     if !worker.config.providers.contains(&body.provider) {
         return Err(bad_request(format!(
             "{name} doesn't run {}",

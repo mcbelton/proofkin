@@ -235,6 +235,7 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::InboxDelete(_) | AuditRecord::InboxDone(_) => Asker::Owner,
         // This agent's housekeeping deleted a task branch by its owner's limits (#4182).
         AuditRecord::BranchRemoved(_) => Asker::Owner,
+        AuditRecord::WorkerEdit(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

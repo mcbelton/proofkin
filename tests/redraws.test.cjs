@@ -138,6 +138,7 @@ mount(index, "aside", 'class="sidebar pane" id="peers-pane"');
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mountSettings(index);
 mount(index, "dialog", 'id="worker-dialog"');
+mount(index, "dialog", 'id="worker-view-dialog"');
 const status = document.createElement("p");
 status.setAttribute("id", "needs-you-status");
 body.append(status);

@@ -1046,6 +1046,15 @@ pub(super) async fn audit(
             json!({ "enabled": false, "entries": [], "next": null }),
         ));
     }
+    audit_of(&s, path, q).await
+}
+
+/// The page `q` asks for of the audit log at `path`: this agent's, or a digital worker's.
+pub(super) async fn audit_of(
+    s: &Shared,
+    path: std::path::PathBuf,
+    q: AuditQuery,
+) -> Result<Json<Value>, ApiError> {
     let filter = crate::audit::search::Filter::of_query(
         q.q.as_deref(),
         q.kind.as_deref(),
@@ -1140,6 +1149,9 @@ pub(super) async fn audit(
                 }
                 crate::audit::AuditRecord::BranchRemoved(removed) => {
                     Some(("branch_removed_text", removed.describe()))
+                }
+                crate::audit::AuditRecord::WorkerEdit(edit) => {
+                    Some(("worker_edit_text", edit.describe()))
                 }
                 _ => None,
             };
