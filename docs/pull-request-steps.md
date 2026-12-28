@@ -400,7 +400,9 @@ ship after ok pr @alice:shop
   their logins there, and sends github.com nothing about it, so a repository with the same
   `owner/repo` on another host is never read or written. A peer reviews and approves only on
   the host of its profile's GitHub account (`proofkin github login`), so one whose account is
-  on another host isn't asked, and the card doesn't name it. Without an account for that host
+  on another host isn't asked, and the card doesn't name it. Nor does it name a peer that
+  hasn't proven its account on that host, which the boss checks there with its own sign-in or a
+  connected repository's account. Without an account for the pull request's repository
   the boss asks no peer, and the step's card says so for each it would have asked, e.g.
   `the boss isn't signed in to GitHub on corp.ghe.com`: connect the repository with an
   account there. The boss then asks for approvals the next time it looks, within minutes, but
@@ -425,6 +427,7 @@ ship after ok pr @alice:shop
   `ui::the_audit_log_shows_each_review_done_for_a_peer`. The pull request's host and account,
   for reviews and approvals:
   `pull_reviews::a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account`,
+  `pull_reviews::a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account`,
   `pull_reviews::a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone` and
   `pull_reviews::without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why`.
 - **Peers that approve.** Where a repository requires approving reviews (a count, code

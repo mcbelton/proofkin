@@ -13,6 +13,9 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
+use proofkin::account_proof::{
+    AccountChecks, AccountLookup, AccountStatus, GithubLookup, Prover, sshsig,
+};
 use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent, OwnerMergeEvent};
 use proofkin::device::Management;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
@@ -23565,6 +23568,49 @@ impl PeerReviewer for CorpReviewer {
     }
 }
 
+/// Ada proves her account on [`CORP`] with this signing key.
+struct CorpProver(SecretKey);
+
+impl Prover for CorpProver {
+    fn account(&self) -> Result<(GithubAccount, SecretKey), String> {
+        Ok((GithubAccount::new(CORP, "ada-corp")?, self.0.clone()))
+    }
+}
+
+/// [`CORP`] as the boss asks it about ada's account: like GHE.com, it answers no call without a
+/// sign-in there, which the boss has only as the account it connected the repository with.
+struct CorpAccounts {
+    boss: GithubLookup,
+    /// Ada's signing key, as GitHub lists it.
+    key: String,
+}
+
+impl CorpAccounts {
+    async fn signed_in(&self, account: &GithubAccount) -> Result<(), String> {
+        let token = self.boss.token(&account.host).await;
+        if account.host == CORP && token.as_deref() == Some("corp-token") {
+            Ok(())
+        } else {
+            Err(format!("{} answered 401", account.host))
+        }
+    }
+}
+
+#[async_trait]
+impl AccountLookup for CorpAccounts {
+    async fn status(&self, account: &GithubAccount) -> Result<AccountStatus, String> {
+        self.signed_in(account).await?;
+        Ok(AccountStatus::Active {
+            login: account.login.clone(),
+        })
+    }
+
+    async fn signing_keys(&self, account: &GithubAccount) -> Result<Vec<String>, String> {
+        self.signed_in(account).await?;
+        Ok(vec![self.key.clone()])
+    }
+}
+
 /// A plan whose step opened acme/app#7 on [`CORP`], for a boss signed in to github.com, with
 /// peer ada there, who reviews acme/app's pull requests for the boss and approves them by
 /// asking her owner.
@@ -23580,6 +23626,12 @@ impl CorpPlan {
     /// `connected`: the boss connected the repository on [`CORP`] with its account there.
     /// `pulls`: the pull requests the boss's fake gh knows, by host.
     async fn start(gh: &Path, connected: bool, pulls: Value) -> Self {
+        Self::start_with(gh, connected, false, pulls).await
+    }
+
+    /// [`CorpPlan::start`]; `proven`: as in production, the boss checks peers' accounts, so it
+    /// asks ada only once she proved hers on [`CORP`].
+    async fn start_with(gh: &Path, connected: bool, proven: bool, pulls: Value) -> Self {
         // Work repositories, as each one on GitHub Enterprise is, stay on managed machines.
         let managed = || proofkin::device::Facts {
             device: Some(proofkin::device::DeviceFact {
@@ -23596,6 +23648,31 @@ impl CorpPlan {
         .await;
         f.state["peerPulls"] = pulls;
         f.save();
+        let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "boss".into(),
+            host: "github.com".into(),
+        });
+        profile.config.plan_merge = PlanMerge::Owner;
+        profile.save().unwrap();
+        if connected {
+            let accounts = RepoAccounts {
+                accounts: vec![Connected {
+                    repo: RepoRef {
+                        host: CORP.into(),
+                        slug: "acme/app".into(),
+                    },
+                    account: RepoAccount::GhAuth {
+                        user: "boss-corp".into(),
+                    },
+                }],
+            };
+            fs::write(
+                RepoAccounts::path(&profile.dir),
+                serde_json::to_string(&accounts).unwrap(),
+            )
+            .unwrap();
+        }
 
         let ada_key = SecretKey::generate();
         let old = f.boss.id();
@@ -23609,6 +23686,16 @@ impl CorpPlan {
         allowed.id = ada_key.public();
         allowed.name = "ada".into();
         config.trust.allow(allowed);
+        let signing = SecretKey::generate();
+        if proven {
+            config.accounts = Some(AccountChecks {
+                lookup: Some(Arc::new(CorpAccounts {
+                    boss: GithubLookup::new(profile.clone()),
+                    key: sshsig::public_key_line(&signing, "ada"),
+                })),
+                ..AccountChecks::default()
+            });
+        }
         f.rebind_boss_config(config).await;
 
         let reviewer = Arc::new(CorpReviewer::default());
@@ -23616,6 +23703,10 @@ impl CorpPlan {
         config.network = Network::Local;
         config.device = managed();
         config.reviewer = Some(reviewer.clone());
+        config.accounts = Some(AccountChecks {
+            prover: Some(Arc::new(CorpProver(signing))),
+            ..AccountChecks::default()
+        });
         let boss = ["boss".to_owned()];
         config
             .shares
@@ -23645,31 +23736,6 @@ impl CorpPlan {
         })
         .await;
 
-        let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
-        profile.config.github = Some(GithubAuth::Gh {
-            user: "boss".into(),
-            host: "github.com".into(),
-        });
-        profile.config.plan_merge = PlanMerge::Owner;
-        profile.save().unwrap();
-        if connected {
-            let accounts = RepoAccounts {
-                accounts: vec![Connected {
-                    repo: RepoRef {
-                        host: CORP.into(),
-                        slug: "acme/app".into(),
-                    },
-                    account: RepoAccount::GhAuth {
-                        user: "boss-corp".into(),
-                    },
-                }],
-            };
-            fs::write(
-                RepoAccounts::path(&profile.dir),
-                serde_json::to_string(&accounts).unwrap(),
-            )
-            .unwrap();
-        }
         let ctx = RunContext {
             owner_profile: Some(profile),
             run_id: Some("asks-peers-on-corp".into()),
@@ -23756,6 +23822,27 @@ fn a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account() {
         async |gh| {
             let plan = CorpPlan::start(gh, true, json!({ CORP: corp_pull() })).await;
             plan.asked_on_corp().await;
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: a boss that checks its peers' accounts, as every production agent does, asks the
+/// pull request's host about ada's with the account it connected the repository there with, so
+/// she proves hers and is asked. That account's token goes to no other host.
+#[test]
+fn a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account() {
+    with_fake_gh(
+        "a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull() });
+            let plan = CorpPlan::start_with(gh, true, true, pulls).await;
+            plan.asked_on_corp().await;
+            let root = plan.f.profile.dir.parent().unwrap();
+            let lookup = GithubLookup::new(Profile::open_in(root, "boss").unwrap());
+            let own = lookup.token("github.com").await;
+            assert_eq!(own.as_deref(), Some("boss-token"));
+            assert_eq!(lookup.token("other.ghe.com").await, None);
             plan.end().await;
         },
     );

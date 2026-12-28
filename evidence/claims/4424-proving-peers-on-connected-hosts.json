@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PEERS-PROVEN-ON-CONNECTED-HOST-4424",
+      "area": "pull-requests",
+      "claim": "A boss signed in to github.com that checks its peers' GitHub accounts asks another GitHub host about a peer's account there with the account it connected a repository on that host with, so the peer proves it and is asked to review and approve; that account's token goes to no other host. A repository connected on a GitHub Enterprise Server host, also while the agent runs, lets a peer prove its account there.",
+      "tests": [
+        "pull_reviews::a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account",
+        "lib::agent::peer_accounts::a_peer_proves_its_account_on_a_connected_repositorys_enterprise_server"
+      ]
+    }
+  ]
+}
