@@ -873,8 +873,8 @@ of `test-build` to the end of `test` in the pull request's `ci` run, not just th
 claims step. For a Windows CI comparison, add the `windows`
 label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
 manually from Actions: [How long CI takes](#how-long-ci-takes) says when it runs and how it
-splits the tests in three parts, each part's `Tests (part K of 3)` step building all the tests
-and running a third of them.
+splits the tests in five parts, each part's `Tests (part K of 5)` step building all the tests
+and running a fifth of them.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
@@ -983,22 +983,27 @@ each job does to stay short (issue #1120):
   none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its jobs
   skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
   also runs on `main`, nightly at 03:00 UTC and by hand.
-- **The Windows tests in three parts, split by time** (#2059, #2883). Wherever `windows.yml`
-  runs them, on its own or in `ci`'s call, it runs them as three jobs at once,
-  `test-windows (part 1)` to `test-windows (part 3)`, and fmt and clippy once, in
+- **The Windows tests in five parts, split by time** (#2059, #2883, #4336). Wherever
+  `windows.yml` runs them, on its own or in `ci`'s call, it runs them as five jobs at once,
+  `test-windows (part 1)` to `test-windows (part 5)`, and fmt and clippy once, in
   `fmt-clippy`. The parts split the tests by the time each took in `main`'s latest run
-  (`scripts/evidence.py --partition time:K/3 --times`): the longest first, each to the part
+  (`scripts/evidence.py --partition time:K/5 --times`): the longest first, each to the part
   with the least time so far, and a new test, without a recorded time, counts the median. So
-  the parts end within a couple of minutes of each other, where splitting by name (nextest's
-  `count:1/2`) left halves of 27.9 and 20.8 minutes. Three, not two: even balanced, two
-  halves would take about 24 minutes each. Each part lists the tests (`cargo nextest list`)
+  the parts have about the same work, and how long each takes depends on how fast its runner
+  is. Five, not three: the three parts of one run took 28.8 to 48.2 minutes, close to the
+  50-minute timeout of a part's `Tests` step. The run's summary has a **Time of each part**
+  table, on pull requests too: how long each part's `Tests` step took, building included, and
+  how much of its timeout that is, or `not recorded` for a part whose tests never started. On
+  `main`, a **Close to the timeout** line below it names the slowest part when it took over 80%
+  of its timeout (40 minutes): time to add a part or make the slowest tests faster. Each part
+  lists the tests (`cargo nextest list`)
   and runs its own through a copy of `.config/nextest.toml` whose `default-filter` names
   them. `test-windows` saves every test's time from the parts' JUnit files (`--save-times`)
   and uploads them as `windows-test-times`; on `main`, `save-test-times` keeps them in the
   Actions cache, and `test-windows-times` restores the latest of them at the next run's start
   and hands the same file to every part. Pull requests and batch branches read `main`'s
   times but never save their own. Until a run on `main` has saved them, or when the cache
-  can't be read, the parts split the tests by name (`count:K/3`). A push to a pull request or
+  can't be read, the parts split the tests by name (`count:K/5`). A push to a pull request or
   batch branch cancels the older run's `test-windows-times`, and that run's parts then don't
   start: started after the newer run's, they would cancel them. Then its `test-windows`
   job checks the claims on every part's JUnit files (`--test-output` once for each), with
@@ -1070,6 +1075,21 @@ failed and it passes, the issue closes with no `flaky` label and no plan, and a 
 only if the re-run fails too (#3120). If the script can't read the run's jobs, their
 annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
 when no other job failed `report-failure` fails rather than guess.
+
+A step that GitHub stopped at the step's own time limit (`timeout-minutes`) fails its job
+instead of cancelling it. All four issues name such a step on a line of its own (#4336):
+
+```text
+Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069
+```
+
+The count is for a part of the Linux or Windows tests, from the log the part uploads after a
+timeout too. When that log shows that no test had started, the line ends with `, before any test
+started` instead; for another step, or a part whose log was lost, it ends after the minutes. Tests
+known to have failed are listed below it, with those the stopped part's log names.
+`scripts/evidence.py --what-failed` writes these lines from GitHub's annotation on the job
+("The action '…' has timed out after 50 minutes"). If it can't read the annotations, the run's
+log has a warning and the issue lists only the failing tests.
 
 ## Commits the boss adds to a pull request
 

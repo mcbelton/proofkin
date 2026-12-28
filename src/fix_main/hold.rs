@@ -253,6 +253,8 @@ mod tests {
             facts: None,
             cancelled: Vec::new(),
             only_cancelled: false,
+            timed_out: Vec::new(),
+            only_timed_out: false,
             joined: None,
             fix: None,
             plan: plan.map(|(plan, run)| PlanRef {

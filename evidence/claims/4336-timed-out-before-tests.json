@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TIMED-OUT-BEFORE-TESTS-4336",
+      "area": "fix main first",
+      "claim": "Issue #4336: when the log of a part of the tests that GitHub stopped at its step's time limit shows that no test had started, also when the part was still listing the tests to split them by time, `scripts/evidence.py --what-failed` ends the part's line with ', before any test started'; a lost log doesn't. Fix main first then reads the run's jobs and their annotations as for a line with a count: when nothing else failed and the re-run passes, the issue gets no flaky label and no plan, whether the boss or the workflow's close job closes it.",
+      "tests": [
+        "evidence::a_part_stopped_before_any_test_started_says_so",
+        "fix_main::a_test_part_that_timed_out_before_any_test_started_gets_no_label_and_no_plan",
+        "lib::fix_main::timed_out::only_a_line_of_its_own_names_a_step_that_timed_out"
+      ]
+    }
+  ]
+}

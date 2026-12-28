@@ -38,8 +38,10 @@
 //!   it fails without a change, never raising a timeout or adding a retry. An issue whose text
 //!   reports only jobs GitHub cancelled after they ran past its time limit, naming no failing
 //!   test, is **GitHub's failure** when its re-run passes (#3120): the boss closes it with no
-//!   `flaky` label and no plan. Its run's cancelled attempt counts as failed. Failed again, it
-//!   is a **real** break: the boss drafts an urgent plan that names the failing tests, the failing
+//!   `flaky` label and no plan. Its run's cancelled attempt counts as failed. So is one whose
+//!   text names a step that timed out, when nothing else failed (#4336, see [`timed_out`]):
+//!   GitHub's or a slow runner's failure. Failed again, it is a **real** break: the boss drafts
+//!   an urgent plan that names the failing tests, or the step that timed out, the failing
 //!   commit, the last commit main passed on and the pull requests merged between; its first step
 //!   finds the merge that broke main by testing the merges in that range, then it fixes the
 //!   break forward. Before it calls a failure real, and again right before it drafts that plan,
@@ -111,6 +113,7 @@ mod recovered;
 mod resolved;
 pub mod revert;
 mod takers;
+mod timed_out;
 mod wakes;
 
 pub(crate) use github::already_running;
@@ -121,6 +124,7 @@ pub use placing::Members;
 use recovered::{MainNow, recovered_answer};
 use takers::Claim;
 pub use takers::TakenByOther;
+pub use timed_out::TimedOut;
 pub use wakes::Wakes;
 
 /// The label of the issues the boss takes.
@@ -148,7 +152,8 @@ pub const VIA: &str = "Fix main first";
 const REAL: &str = "**Real**: ";
 /// How the comment that closes an issue whose failure main recovered from starts.
 const RECOVERED: &str = "**Recovered**: ";
-/// How the comment that closes an issue whose only failure was GitHub's starts (#3120).
+/// How the comment that closes an issue whose only failure was GitHub's, or a slow runner's,
+/// starts (#3120, #4336).
 const GITHUBS: &str = "**GitHub's failure**: ";
 /// How report-failure says GitHub cancelled a job after it ran past its time limit (#3120), on a
 /// line that a line saying whether GitHub kept its log ([`KEPT_LOG`]) follows. The line names
@@ -249,7 +254,8 @@ pub enum Verdict {
     Recovered,
     /// GitHub's failure, not the tests' (#3120): the issue reports only jobs GitHub cancelled
     /// after they ran past its time limit, as when their runner stopped answering, and they
-    /// passed when run again with no change. The boss closed the issue: it gets no plan, no
+    /// passed when run again with no change. Or a slow runner's: it reports only steps that
+    /// timed out, whose jobs passed so (#4336). The boss closed the issue: it gets no plan, no
     /// `flaky` label, and holds no merge.
     GithubFailure,
 }
@@ -364,6 +370,15 @@ pub struct Taken {
     /// needs failed besides those GitHub cancelled (#3120).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_cancelled: bool,
+    /// The steps its text says timed out (#4336): with no failing test named and no other job
+    /// failed, as its text ([`Taken::only_cancelled`]) or GitHub's list of the run's jobs
+    /// ([`Taken::only_timed_out`]) says, a re-run that passes makes it GitHub's or a slow
+    /// runner's failure, not a flaky one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_out: Vec<TimedOut>,
+    /// GitHub's list of its run's jobs shows none that failed but for those steps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_timed_out: bool,
     /// The issue whose plan takes this failure into account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<u64>,
@@ -413,15 +428,19 @@ pub struct Taken {
 }
 
 impl Taken {
-    /// Whether its run failed only for GitHub's reasons, as its text says (#3120): it names jobs
-    /// GitHub cancelled after they ran past its time limit, says no other job failed, and names
-    /// no failing test. One whose other jobs failed too, as an image build or a UX check that
-    /// lists no test, is triaged as a failure, flaky if its re-run passes, as a CI-fix round
-    /// re-runs GitHub's failures only when no other check failed (#1267).
+    /// Whether its run failed only for GitHub's or a slow runner's reasons (#3120): its text
+    /// names jobs GitHub cancelled after they ran past its time limit, or steps that timed out
+    /// (#4336), no other job failed, and it names no failing test. One whose other jobs failed
+    /// too, as an image build or a UX check that lists no test, is triaged as a failure, flaky
+    /// if its re-run passes, as a CI-fix round re-runs GitHub's failures only when no other
+    /// check failed (#1267).
     fn githubs_only(&self) -> bool {
-        !self.cancelled.is_empty()
-            && self.only_cancelled
-            && self.facts.as_ref().is_none_or(|f| f.tests.is_empty())
+        let named = !self.cancelled.is_empty() || !self.timed_out.is_empty();
+        named && (self.only_cancelled || self.only_timed_out) && self.names_no_test()
+    }
+
+    fn names_no_test(&self) -> bool {
+        self.facts.as_ref().is_none_or(|f| f.tests.is_empty())
     }
 }
 
@@ -1184,7 +1203,7 @@ impl Intake<'_> {
             Claim::Free => (None, None),
         };
         let urgent = matches!(source, Source::Person { run: None, .. });
-        let taken = Taken {
+        let mut taken = Taken {
             title: issue.title.clone(),
             url: issue.url.clone(),
             taken_ms: now_ms(),
@@ -1205,6 +1224,8 @@ impl Intake<'_> {
             }),
             cancelled: cancelled_jobs(&issue.body),
             only_cancelled: only_cancelled(&issue.body),
+            timed_out: timed_out::steps(&issue.body),
+            only_timed_out: false,
             joined: None,
             fix: None,
             plan: None,
@@ -1219,6 +1240,17 @@ impl Intake<'_> {
             comment: mine.as_ref().map(|mark| mark.comment),
             acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
         };
+        if let Source::Workflow { run } | Source::Person { run: Some(run), .. } = taken.source
+            && taken.asks_jobs()
+        {
+            // For what it says as it takes the issue: the triage reads them again before its
+            // verdict, so a failed read holds nothing back here.
+            taken.only_timed_out = self
+                .gh
+                .fails_only_timed_out(repo, run, &taken)
+                .await
+                .unwrap_or(false);
+        }
         let issues = self.state.repos.entry(key(repo)).or_default();
         issues.others.remove(&issue.number);
         issues.issues.insert(issue.number, taken);
@@ -1358,9 +1390,10 @@ impl Intake<'_> {
     /// refusing that re-run because one already runs is no verdict: that one answers. Before it
     /// calls the failure real, it reads main again: recovered since, the issue is recovered. An
     /// issue that reports only jobs GitHub cancelled after they ran past its time limit
-    /// ([`Taken::githubs_only`]) that passes so is GitHub's failure, not flaky (#3120).
+    /// ([`Taken::githubs_only`]) that passes so is GitHub's failure, not flaky (#3120), and so is
+    /// one that reports only steps that timed out (#4336).
     async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
-        let Some(taken) = self.taken(repo, number) else {
+        let Some(mut taken) = self.taken(repo, number) else {
             return Ok(());
         };
         let (Source::Workflow { run: id } | Source::Person { run: Some(id), .. }) = taken.source
@@ -1409,6 +1442,14 @@ impl Intake<'_> {
         let Some((mut verdict, mut answer)) = found else {
             return Ok(());
         };
+        if verdict == Verdict::Flaky && taken.asks_jobs() {
+            // Read again: a job may have failed since the boss took the issue.
+            let attempt = failed.unwrap_or(run.attempt);
+            taken.only_timed_out = self
+                .gh
+                .only_timed_out(repo, run.id, attempt, &taken)
+                .await?;
+        }
         if verdict == Verdict::Flaky && taken.githubs_only() {
             verdict = Verdict::GithubFailure;
         }
@@ -1440,6 +1481,7 @@ impl Intake<'_> {
             t.verdict = Some(verdict);
             t.answer = Some(answer);
             t.facts = Some(facts);
+            t.only_timed_out = taken.only_timed_out;
             if verdict == Verdict::Real {
                 t.real_ms = Some(now_ms());
             }
@@ -1473,6 +1515,15 @@ impl Github {
             .ended_failing(timed_out(run.attempt))
             .then_some(run.attempt))
     }
+
+    /// [`Github::only_timed_out`] for the attempt run `run` of `repo` failed on, else its latest,
+    /// as while the workflow that opened the issue still runs.
+    async fn fails_only_timed_out(&self, repo: &str, run: u64, taken: &Taken) -> Result<bool> {
+        let run = self.run(repo, run).await?;
+        let failed = self.failed_attempt(repo, &run, &taken.cancelled).await?;
+        self.only_timed_out(repo, run.id, failed.unwrap_or(run.attempt), taken)
+            .await
+    }
 }
 
 impl Intake<'_> {
@@ -1495,11 +1546,10 @@ impl Intake<'_> {
         match self.gh.rerun_failed(repo, run.id).await {
             Ok(Rerun::Started) => {
                 self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
-                let tell = if self.taken(repo, number).is_some_and(|t| t.githubs_only()) {
-                    "GitHub's failure"
-                } else {
-                    "a flaky test"
-                };
+                let tell = self
+                    .taken(repo, number)
+                    .filter(Taken::githubs_only)
+                    .map_or("a flaky test", |t| t.whose());
                 self.boss.tell(
                     "info",
                     &format!(
@@ -1620,14 +1670,25 @@ impl Intake<'_> {
             ),
             Verdict::GithubFailure => (
                 format!(
-                    "{GITHUBS}{answer}, with no change. GitHub cancelled {} after running past \
-                     its time limit, and no test failed, so main isn't broken. The boss closes \
-                     this issue: it drafts no plan and labels nothing `{FLAKY}`.",
-                    cancelled_words(&taken.cancelled)
+                    "{GITHUBS}{answer}, with no change. {}{}, and no test failed, so main isn't \
+                     broken{}. The boss closes this issue: it drafts no plan and labels nothing \
+                     `{FLAKY}`.",
+                    if taken.cancelled.is_empty() {
+                        "The "
+                    } else {
+                        ""
+                    },
+                    taken.githubs_words(),
+                    if taken.timed_out.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": it was {}", taken.whose())
+                    }
                 ),
                 format!(
-                    "Fix main first: {repo}#{number} was GitHub's failure, not the tests', so the \
-                     boss closed it, drafting no plan: {answer}"
+                    "Fix main first: {repo}#{number} was {}, not the tests', so the boss closed \
+                     it, drafting no plan: {answer}",
+                    taken.whose()
                 ),
                 FixMainEvent::GithubFailure,
             ),
@@ -1901,7 +1962,10 @@ impl Intake<'_> {
         let text = match (taken.verdict, taken.facts.as_ref().and_then(|f| f.run)) {
             (Some(Verdict::Real), Some(run)) => {
                 let ux = evidence::ux_check(&taken.title);
-                let found = evidence::gather(self.gh, repo, run, ux).await;
+                let mut found = evidence::gather(self.gh, repo, run, ux).await;
+                if !taken.timed_out.is_empty() {
+                    found.timed_out = Some(timed_out::words(&taken.timed_out));
+                }
                 evidence::insert(&text, &found).unwrap_or_else(|| {
                     self.boss.tell(
                         "warn",
@@ -2128,12 +2192,12 @@ fn will_do(taken: &Taken) -> String {
         if taken.githubs_only() {
             return format!(
                 "it re-runs the failed jobs of run {run} once, unless a newer run of that \
-                 workflow already passed or someone else re-ran them: GitHub cancelled {} after \
-                 running past its time limit, and no test failed. Passed, it closes this issue \
-                 as GitHub's failure, with no `{FLAKY}` label and no plan. Failed again, it \
-                 drafts an urgent plan that finds the merge that broke main and fixes it \
-                 forward.",
-                cancelled_words(&taken.cancelled)
+                 workflow already passed or someone else re-ran them: {}, and no test failed. \
+                 Passed, it closes this issue as {}, with no `{FLAKY}` label and no plan. Failed \
+                 again, it drafts an urgent plan that finds the merge that broke main and fixes \
+                 it forward.",
+                taken.githubs_words(),
+                taken.whose()
             );
         }
         format!(
@@ -2174,11 +2238,19 @@ fn range_words(facts: &Break) -> String {
 
 /// The goal of the plan for `taken`, issue `number` of `repo`, and its priority; none before
 /// its triage ends. Its words are the boss's and what it checked of GitHub's: test ids, commit
-/// hashes and numbers, never the issue's text, which the drafter reads as external content.
+/// hashes, numbers and the plain names of steps that timed out, never the rest of the issue's
+/// text, which the drafter reads as external content.
 fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
     let issue = format!("{repo}#{number}");
     let facts = taken.facts.clone().unwrap_or_default();
-    let tests = if facts.tests.is_empty() {
+    let hung = taken.verdict == Some(Verdict::Real) && !taken.timed_out.is_empty();
+    let tests = if facts.tests.is_empty() && hung {
+        format!(
+            "the issue names none, but says {}: find what hangs or became slow there. Its run \
+             shows what else failed, if anything did",
+            timed_out::words(&taken.timed_out)
+        )
+    } else if facts.tests.is_empty() {
         "the issue and its run name them".to_owned()
     } else {
         let mut named = String::new();

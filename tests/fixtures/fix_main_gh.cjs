@@ -19,7 +19,9 @@
 // miss the comments whose ids `hide` names, as GitHub's lists may lag behind a comment just
 // posted. With `state.fail["METHOD endpoint"]` (`{ status, message, done }`), the next such call
 // fails with HTTP `status` saying `message`; with `done`, GitHub carried it out first, as when a
-// gateway loses its answer. `state.jobs[run]` are a run's jobs, and `state.logs[job]` the log
+// gateway loses its answer. `state.jobs[run]` are a run's jobs, `state.attempt_jobs[run][attempt]`
+// those of one of its attempts with their steps, `state.annotations[job]` GitHub's annotations
+// on a job's check run (none: 404), and `state.logs[job]` the log
 // `gh run view --job` gives of a job's failed steps (none: it fails). `state.pulls[number]` is
 // the commit pull request `number` merged as (none: it is open).
 const fs = require("node:fs");
@@ -274,6 +276,13 @@ if (rest[0] === "actions" && rest[1] === "runs") {
     if (!attempt) refuse(404, "Not Found");
     reply(runJson({ ...run, ...attempt }));
   }
+  if (rest[3] === "attempts" && rest[5] === "jobs" && rest.length === 6 && method === "GET") {
+    const jobs = ((state.attempt_jobs ?? {})[run.id] ?? {})[rest[4]];
+    if (!jobs) refuse(404, "Not Found");
+    const perPage = Number(params.get("per_page") ?? 30);
+    const page = Number(params.get("page") ?? 1);
+    reply({ total_count: jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) });
+  }
   if (rest[3] === "jobs" && rest.length === 4 && method === "GET") {
     const jobs = (state.jobs ?? {})[run.id];
     if (!jobs) refuse(404, "Not Found");
@@ -291,6 +300,13 @@ if (rest[0] === "actions" && rest[1] === "runs") {
     save();
     reply({});
   }
+}
+if (rest[0] === "check-runs" && rest[2] === "annotations" && method === "GET") {
+  const annotations = (state.annotations ?? {})[rest[1]];
+  if (!annotations) refuse(404, "Not Found");
+  const perPage = Number(params.get("per_page") ?? 30);
+  const page = Number(params.get("page") ?? 1);
+  reply(annotations.slice((page - 1) * perPage, page * perPage));
 }
 if (rest[0] === "actions" && rest[1] === "workflows" && rest[3] === "runs" && method === "GET") {
   const later = state.runs_later;

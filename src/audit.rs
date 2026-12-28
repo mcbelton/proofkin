@@ -707,9 +707,9 @@ pub enum FixMainEvent {
     /// Main recovered before a plan: the boss closed the issue, drafting no plan and holding no
     /// merge.
     Recovered,
-    /// Its only failure was GitHub's: jobs GitHub cancelled after they ran past its time limit
-    /// passed when re-run (#3120). The boss closed the issue, drafting no plan and labeling
-    /// nothing flaky.
+    /// Its only failure was GitHub's or a slow runner's: jobs GitHub cancelled after they ran
+    /// past its time limit (#3120), or whose step timed out (#4336), passed when re-run. The
+    /// boss closed the issue, drafting no plan and labeling nothing flaky.
     GithubFailure,
     /// A plan already fixing main takes it into account, or the plan it names works on it
     /// already (#3851): no other plan starts.
@@ -756,8 +756,8 @@ impl FixMainRecord {
                 self.repo
             ),
             FixMainEvent::GithubFailure => format!(
-                "The boss found {issue} GitHub's failure, not the tests': the jobs GitHub \
-                 cancelled past its time limit passed when re-run, so it closed the issue, \
+                "The boss found {issue} GitHub's or a slow runner's failure, not the tests': the \
+                 jobs that ran past a time limit passed when re-run, so it closed the issue, \
                  drafting no plan"
             ),
             FixMainEvent::Joined if self.plan.is_some() => {

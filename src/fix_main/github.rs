@@ -14,6 +14,12 @@ use crate::tracker::GhApi;
 /// The most pages of an issue's comments read, 100 a page.
 const COMMENT_PAGES: u32 = 10;
 
+/// The most pages of an attempt's jobs read, 100 a page.
+const JOB_PAGES: u32 = 10;
+
+/// The most pages of a job's annotations read, 100 a page.
+const ANNOTATION_PAGES: u32 = 10;
+
 /// The completed push runs of a workflow read at a time, and the most pages of them: GitHub
 /// lists at most 1,000 runs of a filtered search.
 const PUSH_RUNS_PER_PAGE: usize = 20;
@@ -140,6 +146,50 @@ impl Job {
             id: v["id"].as_u64()?,
             name: v["name"].as_str().unwrap_or_default().to_owned(),
             conclusion: v["conclusion"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// A job of one attempt of a workflow run, with its steps that failed, in order (see
+/// [`super::timed_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AttemptJob {
+    pub(super) job: Job,
+    pub(super) failed_steps: Vec<FailedStep>,
+    /// The id of its check run, which has its annotations.
+    check_run: u64,
+}
+
+/// A step of an [`AttemptJob`] that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FailedStep {
+    pub(super) name: String,
+    /// GitHub's annotation on the job says it ran past its time limit: false until
+    /// [`Github::mark_timed_out`] read them.
+    pub(super) timed_out: bool,
+}
+
+impl AttemptJob {
+    pub(super) fn of(v: &Value) -> Option<AttemptJob> {
+        let failed_steps = v["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|step| matches!(step["conclusion"].as_str(), Some("failure" | "timed_out")))
+            .map(|step| FailedStep {
+                name: step["name"].as_str().unwrap_or_default().trim().to_owned(),
+                timed_out: false,
+            })
+            .collect();
+        let job = Job::of(v)?;
+        let check_run = v["check_run_url"]
+            .as_str()
+            .and_then(|url| url.trim_end_matches('/').rsplit('/').next()?.parse().ok())
+            .unwrap_or(job.id);
+        Some(AttemptJob {
+            job,
+            failed_steps,
+            check_run,
         })
     }
 }
@@ -392,6 +442,65 @@ impl Github {
             .collect();
         let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
         Ok((jobs, total))
+    }
+
+    /// The jobs of attempt `attempt` of run `id` of `repo`, all of them: none when GitHub has no
+    /// such list, or one of more than [`JOB_PAGES`] pages.
+    pub(super) async fn attempt_jobs(
+        &self,
+        repo: &str,
+        id: u64,
+        attempt: u32,
+    ) -> Result<Option<Vec<AttemptJob>>> {
+        let mut jobs = Vec::new();
+        for page in 1..=JOB_PAGES {
+            let endpoint = format!(
+                "repos/{repo}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=100&page={page}"
+            );
+            let listed = match self.get(&endpoint).await {
+                Ok(listed) => listed,
+                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let rows = listed["jobs"].as_array().with_context(|| {
+                format!("GitHub didn't list the jobs of attempt {attempt} of run {id} of {repo}")
+            })?;
+            jobs.extend(rows.iter().filter_map(AttemptJob::of));
+            if rows.len() < 100 {
+                return Ok(Some(jobs));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Marks each failed step of `job` of `repo` that GitHub's annotations on the job say ran past
+    /// its time limit, as `scripts/evidence.py --what-failed` reads them. None when GitHub has no
+    /// annotations.
+    pub(super) async fn mark_timed_out(&self, repo: &str, job: &mut AttemptJob) -> Result<()> {
+        let run = job.check_run;
+        for page in 1..=ANNOTATION_PAGES {
+            let endpoint =
+                format!("repos/{repo}/check-runs/{run}/annotations?per_page=100&page={page}");
+            let listed = match self.get(&endpoint).await {
+                Ok(listed) => listed,
+                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let rows = listed.as_array().with_context(|| {
+                format!("GitHub didn't list the annotations of check run {run} of {repo}")
+            })?;
+            for step in &mut job.failed_steps {
+                let start = format!("The action '{}' has timed out after ", step.name);
+                step.timed_out |= rows
+                    .iter()
+                    .filter_map(|row| row["message"].as_str())
+                    .any(|message| message.starts_with(&start));
+            }
+            if rows.len() < 100 || job.failed_steps.iter().all(|step| step.timed_out) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The failed steps' log of job `job` of `repo`, as a CI-fix round reads it, tried once

@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "TIMED-OUT-STEPS-4336-1",
+      "area": "evidence",
+      "claim": "`scripts/evidence.py --what-failed` reports a step of the run that GitHub stopped at its time limit, told by the annotation \"The action 'NAME' has timed out after N minutes\" on its failed job, as a timeout: `Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069`. The count comes from that part's own nextest output, and tests ended with the step count neither as done nor as failed; without that output the line ends after the minutes. A step whose job went on after its timeout isn't named. Failing tests are listed beside the line, each once: the evidence report's, and those only the timed-out part's output names. An ordinary failure gives only its failing tests, as before, also when GitHub can't be read, and a job cancelled at the job's time limit keeps its #3120 lines alone (issue #4336).",
+      "tests": [
+        "evidence::a_part_stopped_at_its_time_limit_is_reported_as_a_timeout_with_the_test_it_got_to",
+        "evidence::failing_tests_are_listed_beside_a_timed_out_part",
+        "evidence::an_ordinary_failure_is_reported_as_before_the_timeouts",
+        "evidence::a_job_cancelled_at_its_time_limit_is_still_reported_as_cancelled"
+      ]
+    },
+    {
+      "id": "TIMED-OUT-STEPS-4336-2",
+      "area": "evidence",
+      "claim": "The report-failure jobs of ci.yml, windows.yml, ux.yml and whole-page.yml put what `scripts/evidence.py --what-failed` prints in their issue, after the jobs cancelled at their time limit. ci.yml's and windows.yml's give it the evidence report and the log of every part of the tests, in order, which each part uploads though its tests step timed out. The jobs keep the permissions they had: actions, checks and contents read, and issues write (issue #4336).",
+      "tests": [
+        "build_profiles::report_failure_names_timed_out_steps_with_each_parts_progress",
+        "build_profiles::report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_cancelled"
+      ]
+    }
+  ]
+}

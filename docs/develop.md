@@ -199,14 +199,14 @@ them as it opens, so the two runs don't cancel each other and leave a cancelled 
 [.github/workflows/windows.yml](../.github/workflows/windows.yml) runs them on its own on pushes
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
 a pull request (runs named **Windows tests: …**). Wherever the Windows tests run, `ci`'s call
-too, they run in three parts at once (#2059, #2883): `test-windows (part 1)` to
-`test-windows (part 3)` each run a third of the tests, split by the time each test took in
-`main`'s latest Windows run, so the parts take about as long as each other (`--partition
-time:K/3`; a test without a recorded time counts the median), and fmt and clippy run once, in
+too, they run in five parts at once (#2059, #2883, #4336): `test-windows (part 1)` to
+`test-windows (part 5)` each run a fifth of the tests, split by the time each test took in
+`main`'s latest Windows run, so the parts have about the same work (`--partition
+time:K/5`; a test without a recorded time counts the median), and fmt and clippy run once, in
 `fmt-clippy`. `test-windows-times` hands every part the same recorded times, which
 `test-windows` saves from every part's JUnit results and `save-test-times` keeps in the
 Actions cache from `main` only; until a run on `main` has recorded them, the parts split the
-tests by name (nextest's `--partition count:K/3`). On a pull request or batch branch, a newer
+tests by name (nextest's `--partition count:K/5`). On a pull request or batch branch, a newer
 run cancels an older run's `test-windows-times`, and the older run's parts then don't start,
 so they can't cancel the newer run's. Then
 the `test-windows` job checks the claims on every part's JUnit results, with the same report,
@@ -324,12 +324,16 @@ evidence --message-format json`. A missing, extra or repeated test in the combin
 files fails the gate even if every claim is proven.
 `--partition count:1/2` runs only that part of the tests, with nextest's `--partition`, and
 matches no claims, as no part's results prove them all; `--gate NAME=RESULT` reports a gate
-that ran elsewhere, which passed only if `RESULT` is `success` (#2059). `--partition time:1/3
+that ran elsewhere, which passed only if `RESULT` is `success` (#2059). `--partition time:1/5
 --times FILE` splits the tests by the times in `FILE` instead, the longest first, each to the
 part with the least time so far, a test without a time counting the median, and runs only
 the first part's (#2883); without `FILE`, or without a time for any test, it splits them by
-name, as `count:1/3`. `--save-times FILE`, with `--test-output`, writes each test's time from
-nextest's JUnit files to `FILE` for `--times`, and nothing when one of them can't be read. Where
+name, as `count:1/5`. `--save-times FILE`, with `--test-output`, writes each test's time from
+nextest's JUnit files to `FILE` for `--times`, and nothing when one of them can't be read.
+`--part-time FILE`, with `--test-output` and once for each part in order, lists how long each
+part's test step took of its timeout in the report and `summary.md`; with `--ref
+refs/heads/main`, a line names the slowest part when it took over 80% of its timeout
+([how long CI takes](troubleshooting.md#how-long-ci-takes), #4336). Where
 [cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
 (each test in a process of its own, the test files in parallel; a test still running after 5
 minutes is ended and fails) and reads its results under

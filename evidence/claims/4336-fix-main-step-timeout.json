@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-STEP-TIMEOUT-4336",
+      "area": "fix main first",
+      "claim": "Issue #4336: a P0 issue whose text has the line '<step> timed out after N minutes', with ', at test DONE of TOTAL' or ', before any test started' for a step that runs tests, lists no failing test, and whose run has no other failure, is re-run once. Every step with a time limit in ci.yml, windows.yml, ux.yml and whole-page.yml is read from its line, also one whose name has an apostrophe or is its action's. If the re-run passes, the boss closes the issue as GitHub's or a slow runner's failure, with no flaky label, no plan and no merge hold; if the workflow's close job closes the issue first, the boss labels nothing and drafts no plan either.",
+      "tests": [
+        "fix_main::a_step_that_timed_out_is_rerun_once_and_its_pass_closes_the_issue",
+        "fix_main::a_timed_out_step_whose_issue_the_close_job_closes_first_gets_no_label_and_no_plan",
+        "fix_main::a_timed_out_step_that_runs_no_tests_needs_no_count",
+        "lib::fix_main::timed_out::only_a_line_of_its_own_names_a_step_that_timed_out",
+        "lib::fix_main::timed_out::every_step_with_a_time_limit_in_the_workflows_is_read_from_its_line"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-STEP-TIMEOUT-TWICE-4336",
+      "area": "fix main first",
+      "claim": "Issue #4336: a step that times out again when its job is re-run is a real break: the boss drafts an urgent plan, whose goal and first step name the step and how far its tests got, and holds merges while the issue is open.",
+      "tests": [
+        "fix_main::a_step_that_times_out_twice_is_a_real_break_whose_plan_names_it"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-STEP-TIMEOUT-ONLY-4336",
+      "area": "fix main first",
+      "claim": "Issue #4336: a step that timed out doesn't make a failure GitHub's or a slow runner's when the issue also lists failing tests, when GitHub's list of the attempt's jobs shows another job that really failed, also one that failed after the boss took the issue, or when only a comment on the issue has the line: when its re-run passes it is flaky, labeled so, with a plan at priority high, as any other failure. The job of the same workflow that fails with a timed-out job because it needs it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for `test-build`) doesn't count as another failure when it fails at the step that reports the jobs it needs.",
+      "tests": [
+        "fix_main::an_issue_with_failing_tests_besides_a_timed_out_step_is_flaky",
+        "fix_main::a_job_that_really_failed_besides_a_timed_out_step_is_flaky",
+        "fix_main::a_timed_out_step_named_only_in_a_comment_changes_nothing",
+        "lib::fix_main::timed_out::a_timed_out_step_explains_only_its_job_and_the_one_that_sums_up_its_parts"
+      ]
+    }
+  ]
+}

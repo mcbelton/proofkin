@@ -685,6 +685,57 @@ fn the_tests_split_by_time_into_parts_within_two_minutes_each_test_once_and_new_
     assert_eq!(split_by_time(&few, &[("p", "gone", 5.0)], 2), Some(None));
 }
 
+/// Issue #4336: windows.yml's five parts, split by uneven times (one test of 4 minutes, a few
+/// over a minute in one binary, most under 2 s), have every test exactly once, those without a
+/// recorded time too, and recorded times within 5% of each other.
+#[test]
+fn five_parts_have_every_test_once_new_ones_too_and_even_times_for_uneven_tests() {
+    let names: Vec<(String, String)> = (0..1500)
+        .map(|i| (format!("proofkin::t{}", i / 300), format!("test_{i:04}")))
+        .collect();
+    let tests: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(b, n)| (b.as_str(), n.as_str()))
+        .collect();
+    let is_new = |i: usize| i % 25 == 7;
+    let times: Vec<(&str, &str, f64)> = tests
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !is_new(*i))
+        .map(|(i, (binary, name))| {
+            let secs = match i {
+                0 => 240.0,
+                1..=30 => 60.0 + 2.5 * i as f64,
+                _ => 0.1 + (i * 37 % 190) as f64 / 100.0,
+            };
+            (*binary, *name, secs)
+        })
+        .collect();
+    let Some(split) = split_by_time(&tests, &times, 5) else {
+        return;
+    };
+    let (groups, _) = split.expect("a split by time");
+    assert_eq!(groups.len(), 5);
+    let mut each: Vec<(String, String)> = groups.concat();
+    each.sort();
+    assert_eq!(each, names, "every test in exactly one part");
+
+    let recorded: std::collections::HashMap<(&str, &str), f64> =
+        times.iter().map(|(b, n, secs)| ((*b, *n), *secs)).collect();
+    let loads: Vec<f64> = groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .filter_map(|(b, n)| recorded.get(&(b.as_str(), n.as_str())))
+                .sum()
+        })
+        .collect();
+    let most = loads.iter().copied().fold(f64::MIN, f64::max);
+    let least = loads.iter().copied().fold(f64::MAX, f64::min);
+    assert!(most <= least * 1.05, "{loads:?}");
+}
+
 /// The four tests of [`NEXTEST_JUNIT`] as `cargo nextest list --message-format json` lists them,
 /// with an ignored one, which no part runs.
 const NEXTEST_LIST: &str = r#"{"rust-build-meta": {}, "test-count": 5, "rust-suites": {
@@ -974,6 +1025,366 @@ fn the_gate_saves_every_parts_test_times_and_nothing_when_a_parts_results_are_mi
         "{text}"
     );
     assert!(!repo.path().join("target/test-times").exists());
+}
+
+/// Issue #4336: with `--part-time` for each part, as test-windows runs it, the summary, the
+/// report and the saved times have each part's time, on a pull request too, and a part that left
+/// none is `not recorded`. On main only, a line names the slowest part, its time and its timeout
+/// once it took over 80% of it: not at 80% exactly (40 of 50 minutes), nor below.
+#[test]
+fn each_parts_time_is_in_the_summary_and_main_says_when_the_slowest_passed_80_percent() {
+    const MAIN: &str = "refs/heads/main";
+    const LINE: &str = "Close to the timeout";
+    let run = |git_ref: &str, seconds: [Option<u32>; 2]| {
+        let times = seconds.map(|secs| {
+            secs.map(|secs| format!(r#"{{"seconds": {secs}, "timeout_minutes": 50}}"#))
+        });
+        let mut files = vec![
+            ("evidence/claims.json", FOUR_TESTS_CLAIM),
+            ("part-1.xml", FIRST_HALF_JUNIT),
+            ("part-2.xml", SECOND_HALF_JUNIT),
+        ];
+        for (path, time) in ["time-1.json", "time-2.json"].into_iter().zip(&times) {
+            if let Some(time) = time {
+                files.push((path, time));
+            }
+        }
+        let args = [
+            "--no-gates",
+            "--test-output",
+            "part-1.xml",
+            "--test-output",
+            "part-2.xml",
+            "--part-time",
+            "time-1.json",
+            "--part-time",
+            "time-2.json",
+            "--ref",
+            git_ref,
+            "--save-times",
+            "saved.json",
+        ];
+        let (out, repo) = gate_in(&files, &args, None)?;
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}");
+        let read = |path: &str| {
+            let text = std::fs::read_to_string(repo.path().join(path)).unwrap();
+            text.replace("\r\n", "\n")
+        };
+        let summary = read("target/evidence/summary.md");
+        let report = read("target/evidence/report.md");
+        for other in [&report, &text] {
+            assert_eq!(other.contains(LINE), summary.contains(LINE), "{other}");
+        }
+        let saved: serde_json::Value = serde_json::from_str(&read("saved.json")).unwrap();
+        Some((summary, saved))
+    };
+
+    let Some((summary, saved)) = run(MAIN, [Some(1500), Some(2401)]) else {
+        return;
+    };
+    assert!(
+        summary.contains("| 1 of 2 | 25 min 0 s | 50 min | 50.0% |\n| 2 of 2 | 40 min 1 s |"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(
+            "**Close to the timeout:** Tests (part 2 of 2) took 40 min 1 s, over 80% of its \
+             50-minute step timeout."
+        ),
+        "{summary}"
+    );
+    assert_eq!(saved["parts"][1]["seconds"], 2401.0, "{saved}");
+
+    for seconds in [2400, 2399] {
+        let (summary, _) = run(MAIN, [Some(1500), Some(seconds)]).unwrap();
+        assert!(!summary.contains(LINE), "{seconds} s: {summary}");
+    }
+
+    let (summary, _) = run("refs/pull/5/merge", [Some(2900), Some(1500)]).unwrap();
+    assert!(
+        summary.contains("| 1 of 2 | 48 min 20 s | 50 min | 96.7% |"),
+        "{summary}"
+    );
+    assert!(!summary.contains(LINE), "{summary}");
+
+    // A part without a time doesn't hide that another came close.
+    let (summary, _) = run(MAIN, [None, Some(2900)]).unwrap();
+    assert!(
+        summary.contains("| 1 of 2 | not recorded | | |"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Tests (part 2 of 2) took 48 min 20 s"),
+        "{summary}"
+    );
+}
+
+/// A stand-in for gh, run through PROOFKIN_GH: it answers from run.json, the jobs of attempt 2 of
+/// run 7 of o/r (null: GitHub fails) and each check run's annotations, and has every job's log.
+const FAKE_GH: &str = r#"import json, os, sys
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.json")) as saved:
+    run = json.load(saved)
+path = next(arg for arg in sys.argv if arg.startswith("repos/o/r/"))[len("repos/o/r/"):]
+if path == "actions/runs/7/attempts/2/jobs" and run["jobs"] is not None:
+    print(json.dumps({"total_count": len(run["jobs"]), "jobs": run["jobs"]}))
+elif path.startswith("check-runs/"):
+    print(json.dumps(run["annotations"].get(path.split("/")[1], [])))
+elif not path.endswith("/logs"):
+    sys.exit("gh: Server Error (HTTP 502)")
+"#;
+
+/// GitHub's annotations on a failed job: a step's exit code, and a step it stopped at its time
+/// limit, as on part 1 in run 52204533040 (#4336).
+const EXIT_CODE: &str = "Process completed with exit code 100.";
+const PART_1_TIMED_OUT: &str = "The action 'Tests (part 1 of 5)' has timed out after 50 minutes.";
+
+/// The nextest output of a part GitHub stopped in its 1,695th test: one test failed, one was
+/// still running, and a test's own output shows another nextest run.
+const STOPPED_PART_LOG: &str = "    Finished `test` profile [unoptimized] target(s) in 9m 12s
+    Starting 2069 tests across 41 binaries (8276 tests skipped)
+        PASS [   0.018s] (   1/2069) proofkin agent::tests::starts
+        SLOW [> 60.000s] (─────────) proofkin::ui the_page_loads
+        FAIL [   0.002s] (1/3) fixture tests::fails
+        FAIL [   2.104s] (1693/2069) proofkin plan::tests::waits
+        PASS [  61.310s] (1694/2069) proofkin::ui the_page_loads
+  Cancelling due to interrupt: 1 test still running
+      SIGINT [   3.000s] (1695/2069) proofkin::agents a_task_ends
+";
+
+/// A job of the fake run: its id, conclusion, annotation, and its steps' names and conclusions.
+type RunJob<'a> = (u64, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// What report-failure's two scripts print for a run with `jobs`: `scripts/evidence.py
+/// --what-failed` with report.json and five parts' logs, of which `files` has some, and
+/// `scripts/ci_cancelled.py`. None (and a note) when there is no Python.
+fn what_failed(jobs: Option<&[RunJob]>, files: &[(&str, &str)]) -> Option<(String, String)> {
+    let Some(python) = python() else {
+        eprintln!("skipping: no python3 or python on PATH to run scripts/evidence.py");
+        return None;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    let annotations: serde_json::Map<_, _> = jobs
+        .unwrap_or_default()
+        .iter()
+        .map(|(id, _, message, _)| (id.to_string(), serde_json::json!([{ "message": message }])))
+        .collect();
+    let jobs = jobs.map(|jobs| {
+        jobs.iter()
+            .map(|(id, conclusion, _, steps)| {
+                let steps: Vec<_> = steps
+                    .iter()
+                    .map(|(name, end)| serde_json::json!({ "name": name, "conclusion": end }))
+                    .collect();
+                serde_json::json!({
+                    "id": id, "name": format!("job {id}"), "conclusion": conclusion, "steps": steps,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let run = serde_json::json!({ "jobs": jobs, "annotations": annotations });
+    write("run.json", &run.to_string());
+    write("fake_gh.py", FAKE_GH);
+    for (path, text) in files {
+        write(path, text);
+    }
+    let launcher = if cfg!(windows) {
+        write("gh.cmd", &format!("@{python} \"%~dp0fake_gh.py\" %*\r\n"));
+        dir.path().join("gh.cmd")
+    } else {
+        write(
+            "gh",
+            &format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/fake_gh.py\" \"$@\"\n"),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(dir.path().join("gh"), mode).unwrap();
+        }
+        dir.path().join("gh")
+    };
+    // Only these two, as report-failure checks them out: no claims.
+    std::fs::create_dir(dir.path().join("scripts")).unwrap();
+    for script in ["scripts/evidence.py", "scripts/ci_cancelled.py"] {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join(script);
+        std::fs::copy(from, dir.path().join(script)).unwrap();
+    }
+    let run = |script: &str, args: &[&str]| {
+        let out = Command::new(python)
+            .arg(script)
+            .args(args)
+            .current_dir(dir.path())
+            .env("PROOFKIN_GH", &launcher)
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("GITHUB_RUN_ID", "7")
+            .env("GITHUB_RUN_ATTEMPT", "2")
+            .env_remove("CANCELLED_ONLY")
+            .output()
+            .unwrap();
+        (out.status.success(), stdout(&out).replace("\r\n", "\n"))
+    };
+    let mut args = vec!["--what-failed", "--report", "report.json"];
+    for log in ["1.log", "2.log", "3.log", "4.log", "5.log"] {
+        args.extend(["--part-log", log]);
+    }
+    let (ok, what) = run("scripts/evidence.py", &args);
+    assert!(ok, "{what}");
+    Some((what, run("scripts/ci_cancelled.py", &[]).1))
+}
+
+/// Issue #4336: a part GitHub stopped at its step's time limit is a timeout, with how far its own
+/// output got, on one line. A test it ended with the step is neither done nor failed. The count
+/// is known without nextest's counters too, and without the part's output the line ends after
+/// the minutes. A step whose job went on after its timeout isn't named.
+#[test]
+fn a_part_stopped_at_its_time_limit_is_reported_as_a_timeout_with_the_test_it_got_to() {
+    const LINE: &str = "Tests (part 1 of 5) timed out after 50 minutes";
+    let part = [("Tests (part 1 of 5)", "failure")];
+    let jobs = [
+        (11, "failure", PART_1_TIMED_OUT, &part[..]),
+        (12, "success", "", &[]),
+        (13, "failure", EXIT_CODE, &[]),
+    ];
+    let passed = STOPPED_PART_LOG.replace("FAIL [   2.104s]", "PASS [   2.104s]");
+    let other_part = "    Starting 9 tests across 2 binaries\n";
+    let Some((what, _)) = what_failed(Some(&jobs), &[("1.log", &passed), ("2.log", other_part)])
+    else {
+        return;
+    };
+    assert_eq!(what, format!("{LINE}, at test 1,694 of 2,069\n"));
+
+    // Another step that timed out has a line of its own, without a count.
+    let upload = "The action 'Upload the part's results' has timed out after 2 minutes.";
+    let two = [jobs[0], (14, "failure", upload, &[])];
+    let (what, _) = what_failed(Some(&two), &[("1.log", &passed)]).unwrap();
+    assert_eq!(
+        what,
+        format!(
+            "{LINE}, at test 1,694 of 2,069\n\nUpload the part's results timed out after 2 \
+             minutes\n"
+        )
+    );
+
+    let without_counters = "    Starting 3 tests across 1 binary\n        \
+                            PASS [   0.018s] proofkin agent::tests::starts\n        \
+                            PASS [   0.020s] proofkin agent::tests::stops\n";
+    let (what, _) = what_failed(Some(&jobs), &[("1.log", without_counters)]).unwrap();
+    assert_eq!(what, format!("{LINE}, at test 2 of 3\n"));
+
+    let (what, _) = what_failed(Some(&jobs), &[]).unwrap();
+    assert_eq!(what, format!("{LINE}\n"));
+
+    let went_on = [("Tests (part 1 of 5)", "success")];
+    let jobs = [(11, "failure", PART_1_TIMED_OUT, &went_on[..])];
+    let (what, _) = what_failed(Some(&jobs), &[("1.log", &passed)]).unwrap();
+    assert_eq!(what, "");
+}
+
+/// Issue #4336: a part whose output shows that GitHub stopped it before any test started says so,
+/// which tells it from one whose output was lost: stopped as it built the tests, before it wrote
+/// anything, or as it listed them to split them by time. Output that shows a finished test but
+/// not how many tests run doesn't.
+#[test]
+fn a_part_stopped_before_any_test_started_says_so() {
+    let args = [
+        "--no-gates",
+        "--partition",
+        "time:1/5",
+        "--times",
+        "times.json",
+    ];
+    // Without list.json the run ends as it lists the tests, and leaves the log it had then.
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("times.json", SAVED_TIMES),
+    ];
+    let Some((_, repo)) = gate_in(&files, &args, Some(true)) else {
+        return;
+    };
+    let listing = std::fs::read_to_string(repo.path().join("target/evidence/logs/test.log"))
+        .expect("a log from before the tests are listed");
+
+    let jobs = [(11, "failure", PART_1_TIMED_OUT, &[][..])];
+    let unstarted = ", before any test started";
+    for (log, end) in [
+        ("   Compiling proofkin v0.1.0\n", unstarted),
+        ("", unstarted),
+        (&listing, unstarted),
+        (
+            "        PASS [   0.018s] proofkin agent::tests::starts\n",
+            "",
+        ),
+    ] {
+        let (what, _) = what_failed(Some(&jobs), &[("1.log", log)]).unwrap();
+        assert_eq!(
+            what,
+            format!("Tests (part 1 of 5) timed out after 50 minutes{end}\n"),
+            "{log:?}"
+        );
+    }
+}
+
+/// Issue #4336: beside the timeout line, the failing tests are listed as before: the evidence
+/// report's, then those only the timed-out part's output names, each once. A test that couldn't
+/// start (XFAIL), or that failed and left a process running (FAIL + LEAK), failed too.
+#[test]
+fn failing_tests_are_listed_beside_a_timed_out_part() {
+    let jobs = [(11, "failure", PART_1_TIMED_OUT, &[][..])];
+    let report = r#"{"failed_tests": [{"id": "agents::a_step_fails", "output": []}]}"#;
+    for result in ["FAIL", "XFAIL", "FAIL + LEAK"] {
+        let log = STOPPED_PART_LOG.replace(
+            "        FAIL [   2.104s]",
+            &format!("{result:>12} [   2.104s]"),
+        );
+        assert!(log.contains(&format!("{result} [   2.104s]")), "{log}");
+        let files = [("1.log", log.as_str()), ("report.json", report)];
+        let Some((what, _)) = what_failed(Some(&jobs), &files) else {
+            return;
+        };
+        assert_eq!(
+            what,
+            "Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069\n\n\
+             Failing tests:\n\n- `agents::a_step_fails`\n- `lib::plan::waits`\n",
+            "{result}"
+        );
+    }
+}
+
+/// Issue #4336: an ordinary failure's issue stays as it was: the report's failing tests, or
+/// nothing when it lists none. So do the tests when GitHub can't be read.
+#[test]
+fn an_ordinary_failure_is_reported_as_before_the_timeouts() {
+    let jobs = [(11, "failure", EXIT_CODE, &[][..])];
+    let report = r#"{"failed_tests": [{"id": "ui::one", "output": []}, {"id": "lib::two"}]}"#;
+    let files = [("1.log", STOPPED_PART_LOG), ("report.json", report)];
+    let tests = "Failing tests:\n\n- `ui::one`\n- `lib::two`\n";
+    let Some((what, cancelled)) = what_failed(Some(&jobs), &files) else {
+        return;
+    };
+    assert_eq!((what.as_str(), cancelled.as_str()), (tests, ""));
+    assert_eq!(what_failed(None, &files).unwrap().0, tests);
+
+    let none = [("report.json", r#"{"failed_tests": []}"#)];
+    assert_eq!(what_failed(Some(&jobs), &none).unwrap().0, "");
+}
+
+/// Issue #4336: a job GitHub cancelled at the job's time limit keeps its #3120 lines from
+/// scripts/ci_cancelled.py, and isn't reported as a timed-out step too.
+#[test]
+fn a_job_cancelled_at_its_time_limit_is_still_reported_as_cancelled() {
+    let limit = "The job has exceeded the maximum execution time of 1h0m0s";
+    let jobs = [(11, "cancelled", limit, &[][..])];
+    let Some((what, cancelled)) = what_failed(Some(&jobs), &[("1.log", STOPPED_PART_LOG)]) else {
+        return;
+    };
+    assert_eq!(what, "");
+    assert_eq!(
+        cancelled,
+        "Job `job 11` was cancelled after running past its time limit in attempt 2.\n\
+         GitHub kept its log: yes\n"
+    );
 }
 
 #[test]

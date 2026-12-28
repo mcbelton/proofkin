@@ -3,9 +3,9 @@
     {
       "id": "WINDOWS-HALVES-2059-1",
       "area": "evidence",
-      "claim": "windows.yml runs the Windows tests in three parts at once (two until #2883), wherever its one test job ran them (pushes to main, the nightly run, by hand, the `windows` label and ci.yml's call): a matrix job, test-windows (part 1) to test-windows (part 3), runs `scripts/evidence.py --no-gates --partition time:K/3 --times test-times/windows.json` on Windows, with the gate's nextest profile and as many tests at once as before, runs every part to the end though one fails, and uploads each part's nextest JUnit file as windows-tests-1 to windows-tests-3. fmt and clippy run once, in fmt-clippy, with the gate's commands, clippy though fmt failed. Each job asks only to read the repository, and has a concurrency group of its own, by the pull request (or commit, or for another label the run), so the jobs of one run never cancel each other (issue #2059).",
+      "claim": "windows.yml runs the Windows tests in five parts at once (two until #2883, three until #4336), wherever its one test job ran them (pushes to main, the nightly run, by hand, the `windows` label and ci.yml's call): a matrix job, test-windows (part 1) to test-windows (part 5), runs `scripts/evidence.py --no-gates --partition time:K/5 --times test-times/windows.json` on Windows, with the gate's nextest profile and as many tests at once as before, runs every part to the end though one fails, and uploads each part's nextest JUnit file as windows-tests-1 to windows-tests-5. fmt and clippy run once, in fmt-clippy, with the gate's commands, clippy though fmt failed. Each job asks only to read the repository, and has a concurrency group of its own, by the pull request (or commit, or for another label the run), so the jobs of one run never cancel each other (issue #2059).",
       "tests": [
-        "build_profiles::the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_clippy_once",
+        "build_profiles::the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_clippy_once",
         "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
       ]
     },

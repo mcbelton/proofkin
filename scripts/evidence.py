@@ -27,9 +27,10 @@ file.
   python scripts/evidence.py --no-gates --test-output A --test-output B  # parts' results
   python scripts/evidence.py --no-gates --test-list LIST --test-output A --test-output B  # exact split
   python scripts/evidence.py --no-gates --partition count:1/2  # half the tests, no claims
-  python scripts/evidence.py --no-gates --partition time:1/3 --times FILE  # a third, by time
+  python scripts/evidence.py --no-gates --partition time:1/5 --times FILE  # a fifth, by time
   python scripts/evidence.py --no-gates --test-output A --save-times FILE  # record test times
   python scripts/evidence.py --cargo-test  # run the tests with `cargo test` even with nextest
+  python scripts/evidence.py --what-failed --report FILE --part-log A --part-log B  # for an issue
 
 It runs the tests with cargo-nextest (`cargo nextest run --profile evidence`, each test in a
 process of its own, in parallel) where it is installed, as on CI, and reads their results from
@@ -49,9 +50,26 @@ recorded ones, assigns the longest first, each to the part with the least time s
 runs part K with a copy of .config/nextest.toml whose evidence profile's default-filter is
 that part's tests. Without any recorded time for the tests, it splits them by name, as
 count:K/N. --save-times FILE, with --test-output, writes the per-test times of the nextest
-JUnit files read to FILE, for --times; it writes nothing when one can't be read. --gate
+JUnit files read to FILE, for --times; it writes nothing when one can't be read. --part-time
+FILE, with --test-output, once for each part in order, reads how long that part's test step took
+and its timeout ({"seconds": S, "timeout_minutes": M}, as CI's parts write it), and lists every
+part's time in the report, the summary and --save-times's file (#4336). With --ref
+refs/heads/main, a line says so when the slowest part took over 80% of its timeout. --gate
 NAME=RESULT reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own: it
 passed only when RESULT is `success`.
+
+--what-failed runs and matches nothing: it prints what the report-failure jobs of CI's workflows
+put in their issue (#4336). First, a line for each step of the workflow run that GitHub stopped
+at the step's time limit, which GitHub's annotation on the job tells:
+
+    Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069
+
+The count comes from the part's nextest output, --part-log, once for each part in order. When that
+output shows that no test had started, the line ends with ", before any test started" instead;
+without the output it ends after "minutes". Then the failing tests: --report's (report.json), and those a
+timed-out part's output names, as such a part leaves no JUnit file. It prints nothing when it
+knows of neither. It reads GitHub as scripts/ci_cancelled.py does, which must be beside it; when
+it can't, it warns and still prints the failing tests.
 
 With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live Work IQ check
 (scripts/live_workiq.py) against your tenant. A claim's live entry is a check name (a trailing
@@ -79,6 +97,15 @@ LOGS = os.path.join(OUT, "logs")
 # The nextest profile in .config/nextest.toml that writes the JUnit file.
 NEXTEST_PROFILE = "evidence"
 SLOWEST = 10
+# The share of its step timeout a part of a run on main may take before the summary says so.
+PART_MARGIN = 0.8
+MAIN_REF = "refs/heads/main"
+# GitHub's annotation on the job of a step it stopped at its timeout-minutes.
+STEP_TIMEOUT = re.compile(r"The action '(.+)' has timed out after (\d+) minutes?\b")
+# nextest's line for a test that finished: its result, how many finished (recent versions), its
+# binary id and its name. A SLOW or TERMINATING test is still running.
+FINISHED_TEST = re.compile(r"\s*(PASS|LEAK|LEAK-FAIL|FAIL|FAIL \+ LEAK|XFAIL|TIMEOUT|ABORT|SIG[A-Z]+)"
+                           r" +\[[^\]]*\] +(?:\( *(\d+)/(\d+)\) +)?(\S+) +(\S+)")
 
 
 def cargo():
@@ -335,10 +362,48 @@ def junit_times(text):
     return times
 
 
-def save_times(paths, out):
+def read_part_times(paths):
+    """[{part, of, seconds, timeout_minutes}] from --part-time's files, one for each part in
+    order. Both times are None for a file that is missing or can't be read, as when the part's
+    tests never started."""
+    parts = []
+    for number, path in enumerate(paths, 1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = json.load(f)
+            seconds, timeout = float(saved["seconds"]), float(saved["timeout_minutes"])
+            if not (0 <= seconds < float("inf") and 0 < timeout < float("inf")):
+                raise ValueError("not a time and a timeout")
+        except (OSError, ValueError, KeyError, TypeError):
+            seconds = timeout = None
+        parts.append({"part": number, "of": len(paths), "seconds": seconds, "timeout_minutes": timeout})
+    return parts
+
+
+def margin_line(parts, ref):
+    """For a run on main, the line that names the slowest of `parts` (read_part_times) when it
+    took over PART_MARGIN of its step timeout, else None."""
+    timed = [part for part in parts if part["seconds"] is not None]
+    if ref != MAIN_REF or not timed:
+        return None
+    slow = max(timed, key=lambda part: part["seconds"] / part["timeout_minutes"])
+    if slow["seconds"] <= PART_MARGIN * slow["timeout_minutes"] * 60:
+        return None
+    return (f"**Close to the timeout:** Tests (part {slow['part']} of {slow['of']}) took "
+            f"{duration(slow['seconds'])}, over {PART_MARGIN:.0%} of its "
+            f"{slow['timeout_minutes']:g}-minute step timeout.")
+
+
+def duration(seconds):
+    minutes, rest = divmod(round(seconds), 60)
+    return f"{minutes} min {rest} s"
+
+
+def save_times(paths, out, parts=()):
     """Writes the per-test times in the nextest JUnit files `paths` to `out`, as
-    {"tests": {binary id: {test name: seconds}}}, for --times. Writes nothing when a file can't
-    be read or has no times, so a part's missing results never become the latest times."""
+    {"tests": {binary id: {test name: seconds}}}, for --times, with `parts` (read_part_times)
+    as "parts" when there are any. Writes nothing when a file can't be read or has no times, so
+    a part's missing results never become the latest times."""
     times = {}
     for path in paths:
         try:
@@ -357,8 +422,9 @@ def save_times(paths, out):
     folder = os.path.dirname(out)
     if folder:
         os.makedirs(folder, exist_ok=True)
+    saved = {"tests": times, **({"parts": parts} if parts else {})}
     with open(out, "w", encoding="utf-8") as f:
-        json.dump({"tests": times}, f, indent=1, sort_keys=True)
+        json.dump(saved, f, indent=1, sort_keys=True)
     count = sum(len(cases) for cases in times.values())
     print(f"   saved the times of {count} tests to {out}", flush=True)
     return True
@@ -470,6 +536,9 @@ def time_partition(part, parts, times_file, env):
         print(f"   no recorded test times in {times_file or '(no --times)'}: splitting the tests by name "
               f"(count:{part}/{parts})", flush=True)
         return by_name
+    # Listing builds the tests: a part stopped meanwhile leaves this log, not none, for --what-failed.
+    with open(os.path.join(LOGS, "test.log"), "w", encoding="utf-8") as log:
+        log.write("Listing the tests to split them by time: none has started.\n")
     tests = list_tests(env)
     if tests is None:
         return None
@@ -492,6 +561,89 @@ def time_partition(part, parts, times_file, env):
     with open(path, "w", encoding="utf-8") as f:
         f.write(part_config(config, groups[part - 1]))
     return ["--config-file", path]
+
+
+def part_progress(output):
+    """How far a part's nextest `output` got: (tests finished, tests to run, [failed test ids]),
+    with None for the tests to run when it doesn't say how many, and then for those finished too
+    when it shows any. Once nextest is told to stop, the tests it ends count neither as finished
+    nor as failed."""
+    total, done, finished, failed = None, 0, set(), []
+    for line in output.splitlines():
+        if total is None:
+            starting = re.match(r"\s*Starting (\d+) tests? across ", line)
+            total = int(starting.group(1)) if starting else None
+            if FINISHED_TEST.fullmatch(line.rstrip()):
+                done = None
+            continue
+        if re.match(r"\s*Cancell?ing due to ", line):
+            break
+        test = FINISHED_TEST.fullmatch(line.rstrip())
+        # Another total is a nextest run that a test's own output shows.
+        if not test or (test.group(3) and int(test.group(3)) != total):
+            continue
+        result, count, _, binary, name = test.groups()
+        finished.add((binary, name))
+        done = max(done or 0, int(count) if count else len(finished))
+        if result not in ("PASS", "LEAK"):
+            failed.append(f"{binary_target(binary)}::{short_name(name)}")
+    return done, total, list(dict.fromkeys(failed))
+
+
+def timed_out_steps():
+    """[(step name, minutes)] for each step of this workflow run's failed jobs that GitHub stopped
+    at its time limit, except one its job went on after (continue-on-error)."""
+    # Only here: the other modes run without ci_cancelled.py beside this file.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ci_cancelled
+
+    repo, run_id = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
+    found = []
+    for job in ci_cancelled.run_jobs(repo, run_id, os.environ.get("GITHUB_RUN_ATTEMPT") or "1"):
+        if job.get("conclusion") not in ("failure", "timed_out"):
+            continue
+        went_on = {step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == "success"}
+        for annotation in ci_cancelled.annotations(repo, job):
+            timeout = STEP_TIMEOUT.match(annotation.get("message") or "")
+            if timeout and timeout.group(1) not in went_on:
+                found.append((timeout.group(1), int(timeout.group(2))))
+    return list(dict.fromkeys(found))
+
+
+def what_failed(report, part_logs):
+    """Prints the timed-out steps and failing tests for a workflow's issue: see --what-failed."""
+    try:
+        steps = timed_out_steps()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"::warning::Could not read this run's timed-out steps: {e}", file=sys.stderr)
+        steps = []
+    lines, failing = [], []
+    try:
+        with open(report or os.devnull, encoding="utf-8") as f:
+            failing += [test["id"] for test in json.load(f)["failed_tests"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # No report, as when the job that writes it didn't run.
+    for name, minutes in steps:
+        line = f"{name} timed out after {minutes} minutes"
+        part = re.search(r"\(part (\d+) of (\d+)\)$", name)
+        if part and 1 <= int(part.group(1)) <= int(part.group(2)) == len(part_logs):
+            try:
+                with open(part_logs[int(part.group(1)) - 1], encoding="utf-8", errors="replace") as f:
+                    done, total, failed = part_progress(f.read())
+            except OSError:
+                done, total, failed = None, None, []
+            if total:
+                line += f", at test {done or 0:,} of {total:,}"
+            elif done == 0:
+                line += ", before any test started"
+            failing += failed
+        lines.append(line)
+    sections = ["\n\n".join(lines)] if lines else []
+    if failing:
+        sections.append("Failing tests:\n\n" + "\n".join(f"- `{test}`" for test in dict.fromkeys(failing)))
+    if sections:
+        print("\n\n".join(sections))
+    return 0
 
 
 def applies(evidence):
@@ -603,12 +755,30 @@ def main():
     parser.add_argument("--save-times", metavar="FILE",
                         help="with --test-output: write the per-test times of the nextest JUnit files "
                              "read to FILE, for --times")
+    parser.add_argument("--part-time", metavar="FILE", action="append", default=[],
+                        help="with --test-output: how long a part's test step took and its timeout, to "
+                             "list in the report and summary; repeat it for each part, in order")
+    parser.add_argument("--ref", metavar="REF",
+                        help=f"with --part-time: the git ref the run is for; on {MAIN_REF}, a line says "
+                             f"when the slowest part took over {PART_MARGIN * 100:.0f}%% of its timeout")
     parser.add_argument("--gate", metavar="NAME=RESULT", action="append", default=[],
                         help="also report gate NAME, which ran elsewhere (as in another CI job), with its "
                              "result there: it passed only when RESULT is success")
     parser.add_argument("--cargo-test", action="store_true",
                         help="run the tests with `cargo test` even where cargo-nextest is installed")
+    parser.add_argument("--what-failed", action="store_true",
+                        help="only print this workflow run's timed-out steps and failing tests, for the "
+                             "issue about main failing")
+    parser.add_argument("--report", metavar="FILE",
+                        help="with --what-failed: the report.json that lists the failing tests")
+    parser.add_argument("--part-log", metavar="FILE", action="append", default=[],
+                        help="with --what-failed: the nextest output of a part of the tests, to say how far "
+                             "a timed-out part got; repeat it for each part, in order")
     args = parser.parse_args()
+    if (args.report or args.part_log) and not args.what_failed:
+        parser.error("--report and --part-log go with --what-failed")
+    if args.what_failed:
+        return what_failed(args.report, args.part_log)
     if args.partition and (args.test_output or args.cargo_test or args.live):
         parser.error("--partition runs a part of the tests with cargo-nextest: "
                      "not with --test-output, --cargo-test or --live")
@@ -622,6 +792,10 @@ def main():
         parser.error("--times goes with --partition time:K/N")
     if args.save_times and not args.test_output:
         parser.error("--save-times goes with --test-output")
+    if args.part_time and not args.test_output:
+        parser.error("--part-time goes with --test-output")
+    if args.ref is not None and not args.part_time:
+        parser.error("--ref goes with --part-time")
     if args.test_list and not args.test_output:
         parser.error("--test-list goes with --test-output")
     elsewhere = {}
@@ -670,11 +844,12 @@ def main():
     # docs/accounts-and-profiles.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
+    part_times = read_part_times(args.part_time)
     if args.test_output:
         (tests, sections, seconds), runner, unread = read_saved_results(args.test_output, args.test_list)
         tests_ok = not unread and not sections and all(s != "FAILED" for s in tests.values())
         if args.save_times and not (args.test_list and unread):
-            save_times(args.test_output, args.save_times)
+            save_times(args.test_output, args.save_times, part_times)
     else:
         nextest = None if args.cargo_test else nextest_version()
         if args.partition and not nextest:
@@ -811,7 +986,8 @@ def main():
     }
     report = {"meta": meta, "gates": [{"gate": g, "ok": o} for g, o in gates], "claims": report_claims,
               "orphan_tests": orphan_tests, "orphan_live_checks": orphan_live, "failed_tests": failed_tests,
-              "slowest_tests": slowest_tests, "unread_test_outputs": unread}
+              "slowest_tests": slowest_tests, "unread_test_outputs": unread,
+              "part_times": part_times, "part_margin": margin_line(part_times, args.ref)}
     with open(os.path.join(OUT, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     with open(os.path.join(OUT, "report.md"), "w", encoding="utf-8") as f:
@@ -823,6 +999,8 @@ def main():
     for claim in report_claims:
         print(f"  {claim['status']:<22} {claim['id']:<7} {claim['claim'][:90]}")
     print_tests(failed_tests, tests_ok, runner, test_out, unread, slowest_tests)
+    for line in markdown_parts(report):
+        print(f"  {line}".rstrip())
     for name in orphan_tests:
         print(f"  ORPHAN TEST            {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
     for name in orphan_live:
@@ -883,6 +1061,25 @@ def markdown_head(report, title):
     ]
 
 
+def markdown_parts(report):
+    """How long each part's test step took against its timeout (--part-time), with margin_line's
+    line; nothing for a run that isn't in parts."""
+    if not report.get("part_times"):
+        return []
+    lines = ["## Time of each part", "", "| Part | Time | Step timeout | Used |", "| --- | --- | --- | --- |"]
+    for part in report["part_times"]:
+        name = f"{part['part']} of {part['of']}"
+        if part["seconds"] is None:
+            lines.append(f"| {name} | not recorded | | |")
+            continue
+        used = part["seconds"] / (part["timeout_minutes"] * 60)
+        lines.append(f"| {name} | {duration(part['seconds'])} | {part['timeout_minutes']:g} min | {used:.1%} |")
+    lines.append("")
+    if report.get("part_margin"):
+        lines += [report["part_margin"], ""]
+    return lines
+
+
 def markdown_claim_evidence(claim):
     lines = [f"### {claim['id']}: {claim['claim']}", ""]
     lines += [f"- {e['kind']} `{e['id']}`: {e['status']}" for e in claim["evidence"]]
@@ -914,6 +1111,7 @@ def markdown_tests(report):
 def render_markdown(report):
     lines = [
         *markdown_head(report, "evidence report"),
+        *markdown_parts(report),
         "## Claims", "",
         "| Claim | Area | Status | Statement |", "| --- | --- | --- | --- |",
         *[f"| {c['id']} | {c['area']} | {c['status'] if c['status'] != 'unproven' else '**unproven**'} | {c['claim']} |"
@@ -946,6 +1144,7 @@ def render_summary(report):
     unproven = [c for c in report["claims"] if c["status"] == "unproven"]
     lines = [
         *markdown_head(report, "evidence summary"),
+        *markdown_parts(report),
         "## Claims", "",
         "| Status | Claims |", "| --- | --- |",
         *[f"| {status if status != 'unproven' else '**unproven**'} | {count} |"
