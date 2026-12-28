@@ -732,8 +732,13 @@ proofkin peers verify bob --profile alice           # check bob's account now
   signing key its owner registered to the account (`proofkin github signing-key`, kept in
   the profile's secret store). The agent that asked fetches the account's signing keys from
   GitHub (`GET /users/{login}/ssh_signing_keys`) and checks the signature, and asks GitHub
-  whether it still finds the account and whether it is suspended. No token is sent: each
-  agent asks GitHub with its own sign-in. The proof holds only for that pair of endpoint
+  whether it still finds the account and whether it is suspended. No token is sent to the
+  peer: each agent asks GitHub with its own sign-in if that is on the account's host, else,
+  on a GHE.com or GitHub Enterprise Server host, with the account of a repository
+  [connected](repository-accounts.md) there, whose token goes only to that host. GHE.com
+  answers no call without one, so a peer's account there stays unproven until you sign in or
+  connect a repository there. On an Enterprise Server host where you have neither, nor one of
+  your own accounts, a proof is refused. The proof holds only for that pair of endpoint
   IDs and for 5 minutes, so it can't be replayed to a third agent or kept for later.
   Enterprise Managed Users, who can't create public content, can register signing keys.
 - **Shown apart.** `peers list`, the web UI's **Allowlist** and `/api/state` (`proven`:
@@ -773,6 +778,9 @@ tests: `lib::account_proof::a_proof_for_the_pair_is_accepted`,
 `lib::trust::github_accounts_parse_only_plain_hosts_and_logins`,
 `lib::agent::peer_accounts::a_suspended_or_missing_account_pauses_the_peer_and_stops_its_shares`,
 `lib::agent::peer_accounts::a_peer_that_no_longer_proves_the_account_it_proved_is_paused`.
+Accounts on a connected repository's host:
+`lib::agent::peer_accounts::a_peer_proves_its_account_on_a_connected_repositorys_enterprise_server` and
+`pull_reviews::a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account`.
 
 ## Add a worker on another machine
 

@@ -13,7 +13,11 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
+use proofkin::account_proof::{
+    AccountChecks, AccountLookup, AccountStatus, GithubLookup, Prover, sshsig,
+};
 use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent, OwnerMergeEvent};
+use proofkin::device::Management;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::fix_main;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
@@ -30,6 +34,10 @@ use proofkin::protocol::{
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
 };
+use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy, PeerApprovalState};
+use proofkin::pulls::peer_review::{
+    PeerReviewState, PeerReviewer, ResolvedOffer, ReviewAnswer, ReviewAsk, ReviewHub, ReviewOutcome,
+};
 use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
@@ -40,6 +48,7 @@ use proofkin::pulls::{
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
+use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
 use proofkin::repo_lessons::{Cited, Kind, Lesson, MAX_LESSON, Thread, line_of};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
@@ -1732,6 +1741,11 @@ fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
 if "%~1"=="auth" (
   if "%~4"=="boss" (
     echo boss-token
+  ) else if "%~4"=="boss-corp" (
+    echo corp-token
+  ) else if "%~4"=="signed-out" (
+    echo no oauth token found 1>&2
+    exit /b 1
   ) else (
     echo fake-token
   )
@@ -1746,7 +1760,12 @@ node "{}" %*
         format!(
             r#"#!/bin/sh
 if [ "$1" = auth ]; then
-  if [ "$4" = boss ]; then echo boss-token; else echo fake-token; fi
+  case "$4" in
+    boss) echo boss-token ;;
+    boss-corp) echo corp-token ;;
+    signed-out) echo no oauth token found >&2; exit 1 ;;
+    *) echo fake-token ;;
+  esac
   exit 0
 fi
 exec node '{}' "$@"
@@ -24271,6 +24290,543 @@ fn a_drained_peers_round_goes_with_its_kept_work_to_a_squad_member_and_the_peer_
             assert_eq!(peer, "member");
             member.shutdown().await;
             f.shutdown().await;
+        },
+    );
+}
+
+/// The GitHub host of the pull request in the tests of a boss signed in elsewhere (#4424).
+const CORP: &str = "corp.ghe.com";
+const CORP_PULL: &str = "https://corp.ghe.com/acme/app/pull/7";
+/// The heads of acme/app's pull request #7 on the two hosts.
+const CORP_HEAD: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+const PUBLIC_HEAD: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+
+/// The worker's own GitHub: its step opens #7 on [`CORP`], which needs its code owner's
+/// approval, until `closed`. It runs no `gh`, so every call the fake gh records is the boss's.
+#[derive(Default)]
+struct CorpPulls {
+    /// The step's branch and the commit it opened #7 at.
+    tip: Mutex<(String, String)>,
+    closed: AtomicBool,
+}
+
+#[async_trait]
+impl PullRequests for CorpPulls {
+    async fn open(
+        &self,
+        _share: &str,
+        ask: &PullRequestAsk,
+        _issues: &[String],
+        _asked: &Asked,
+    ) -> Result<Opened> {
+        *self.tip.lock().unwrap() = (ask.branch.clone(), ask.commit.clone());
+        Ok(Opened {
+            number: 7,
+            url: CORP_PULL.into(),
+            state: "OPEN".into(),
+            existed: false,
+            proof: true,
+        })
+    }
+
+    async fn find(&self, _share: &str, _ask: &PullRequestAsk) -> Result<Option<Opened>> {
+        Ok(None)
+    }
+
+    async fn status(&self, _share: &str, _number: u64) -> Result<Status> {
+        let (branch, commit) = self.tip.lock().unwrap().clone();
+        let closed = self.closed.load(Ordering::SeqCst);
+        Ok(Status {
+            state: if closed { "CLOSED" } else { "OPEN" }.into(),
+            head: Some(proofkin::pulls::PullHead {
+                id: "PR_7".into(),
+                branch,
+                commit,
+            }),
+            base: Some("main".into()),
+            merge_state: Some("BLOCKED".into()),
+            ci_started: true,
+            ..Status::default()
+        })
+    }
+
+    async fn comment(&self, _share: &str, _id: &str, _body: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_commit_status(
+        &self,
+        _share: &str,
+        _commit: &str,
+        _state: CommitStatus,
+        _description: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn request_reviews(&self, _: &str, _: u64, _: &[String]) -> Vec<Review> {
+        Vec::new()
+    }
+
+    async fn approval_policy(&self, _: &str, _: u64, _: &str) -> Result<Option<Policy>> {
+        Ok(Some(Policy {
+            required: 1,
+            code_owners: true,
+            owned: vec![OwnedPaths {
+                pattern: "*".into(),
+                owners: vec![Owner {
+                    reviewer: ApprovalReviewer::User("ada-corp".into()),
+                    members: None,
+                }],
+            }],
+            ..Policy::default()
+        }))
+    }
+
+    async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<PullReviews> {
+        Ok(PullReviews {
+            decision: Some("REVIEW_REQUIRED".into()),
+            author: Some("worker".into()),
+            viewer: Some("worker".into()),
+            ..PullReviews::default()
+        })
+    }
+
+    async fn request_review(&self, _: &str, _: u64, _: &ApprovalReviewer) -> Result<()> {
+        Ok(())
+    }
+
+    fn poll(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+}
+
+/// Peer ada's GitHub account, `ada-corp` on [`CORP`], with the reviews she was asked for.
+#[derive(Default)]
+struct CorpReviewer {
+    asks: Mutex<Vec<ReviewAsk>>,
+}
+
+/// #7 on [`CORP`] as ada's account reads it, for the first of her approval's conditions; her
+/// owner decides on the others.
+struct CorpHub;
+
+#[async_trait]
+impl ReviewHub for CorpHub {
+    async fn rest(&self, method: &str, endpoint: &str, _body: Option<Value>) -> Result<Value> {
+        if (method, endpoint) == ("GET", "repos/acme/app/pulls/7") {
+            return Ok(json!({"state": "open", "title": "Signed work", "body": "",
+                "head": {"sha": CORP_HEAD, "ref": BRANCH}}));
+        }
+        bail!("the fake GitHub has no {method} {endpoint}")
+    }
+
+    async fn diff(&self, _slug: &str, _number: u64) -> Result<String> {
+        Ok(String::new())
+    }
+
+    async fn copilot(&self, _slug: &str, _number: u64) -> Result<u16> {
+        bail!("ada doesn't ask Copilot")
+    }
+}
+
+#[async_trait]
+impl PeerReviewer for CorpReviewer {
+    fn account(&self) -> Option<(String, String)> {
+        Some((CORP.into(), "ada-corp".into()))
+    }
+
+    async fn review(&self, _offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+        self.asks.lock().unwrap().push(ask.clone());
+        ReviewAnswer {
+            outcome: ReviewOutcome::Commented,
+            ..ReviewAnswer::default()
+        }
+    }
+
+    fn hub(&self, _host: &str) -> Result<Arc<dyn ReviewHub>> {
+        Ok(Arc::new(CorpHub))
+    }
+}
+
+/// Ada proves her account on [`CORP`] with this signing key.
+struct CorpProver(SecretKey);
+
+impl Prover for CorpProver {
+    fn account(&self) -> Result<(GithubAccount, SecretKey), String> {
+        Ok((GithubAccount::new(CORP, "ada-corp")?, self.0.clone()))
+    }
+}
+
+/// [`CORP`] as the boss asks it about ada's account: like GHE.com, it answers no call without a
+/// sign-in there, which the boss has only as the account it connected the repository with.
+struct CorpAccounts {
+    boss: GithubLookup,
+    /// Ada's signing key, as GitHub lists it.
+    key: String,
+}
+
+impl CorpAccounts {
+    async fn signed_in(&self, account: &GithubAccount) -> Result<(), String> {
+        let token = self.boss.token(&account.host).await;
+        if account.host == CORP && token.as_deref() == Some("corp-token") {
+            Ok(())
+        } else {
+            Err(format!("{} answered 401", account.host))
+        }
+    }
+}
+
+#[async_trait]
+impl AccountLookup for CorpAccounts {
+    async fn status(&self, account: &GithubAccount) -> Result<AccountStatus, String> {
+        self.signed_in(account).await?;
+        Ok(AccountStatus::Active {
+            login: account.login.clone(),
+        })
+    }
+
+    async fn signing_keys(&self, account: &GithubAccount) -> Result<Vec<String>, String> {
+        self.signed_in(account).await?;
+        Ok(vec![self.key.clone()])
+    }
+}
+
+/// A plan whose step opened acme/app#7 on [`CORP`], for a boss signed in to github.com, with
+/// peer ada there, who reviews acme/app's pull requests for the boss and approves them by
+/// asking her owner.
+struct CorpPlan {
+    f: Fixture,
+    pulls: Arc<CorpPulls>,
+    ada: Agent,
+    reviewer: Arc<CorpReviewer>,
+    run: MergePlan,
+}
+
+impl CorpPlan {
+    /// `connected`: the boss connected the repository on [`CORP`] with its account there.
+    /// `pulls`: the pull requests the boss's fake gh knows, by host.
+    async fn start(gh: &Path, connected: bool, pulls: Value) -> Self {
+        Self::start_with(gh, connected.then_some("boss-corp"), false, pulls).await
+    }
+
+    /// [`CorpPlan::start`], the repository connected with the account `connected`; `checked`: as
+    /// in production, the boss checks peers' accounts, so it asks ada only once she proved hers
+    /// on [`CORP`], which the boss can check only with an account there.
+    async fn start_with(gh: &Path, connected: Option<&str>, checked: bool, pulls: Value) -> Self {
+        // Work repositories, as each one on GitHub Enterprise is, stay on managed machines.
+        let managed = || proofkin::device::Facts {
+            device: Some(proofkin::device::DeviceFact {
+                management: Management::Managed,
+                source: proofkin::device::Source::Found,
+            }),
+            devbox: None,
+        };
+        let corp = Arc::new(CorpPulls::default());
+        let mut f = Fixture::with_worker(gh, env!("CARGO_PKG_VERSION"), |worker, _| {
+            worker.pulls = Some(corp.clone());
+            worker.device = managed();
+        })
+        .await;
+        f.state["peerPulls"] = pulls;
+        f.save();
+        let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "boss".into(),
+            host: "github.com".into(),
+        });
+        profile.config.plan_merge = PlanMerge::Owner;
+        profile.save().unwrap();
+        if let Some(user) = connected {
+            let accounts = RepoAccounts {
+                accounts: vec![Connected {
+                    repo: RepoRef {
+                        host: CORP.into(),
+                        slug: "acme/app".into(),
+                    },
+                    account: RepoAccount::GhAuth { user: user.into() },
+                }],
+            };
+            fs::write(
+                RepoAccounts::path(&profile.dir),
+                serde_json::to_string(&accounts).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let ada_key = SecretKey::generate();
+        let old = f.boss.id();
+        f.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            f.worker.peers().iter().all(|peer| peer.id != old)
+        })
+        .await;
+        let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+        let mut allowed = config.trust.get(&f.worker.id()).unwrap().clone();
+        allowed.id = ada_key.public();
+        allowed.name = "ada".into();
+        config.trust.allow(allowed);
+        let signing = SecretKey::generate();
+        if checked {
+            config.accounts = Some(AccountChecks {
+                lookup: Some(Arc::new(CorpAccounts {
+                    boss: GithubLookup::new(profile.clone()),
+                    key: sshsig::public_key_line(&signing, "ada"),
+                })),
+                ..AccountChecks::default()
+            });
+        }
+        f.rebind_boss_config(config).await;
+
+        let reviewer = Arc::new(CorpReviewer::default());
+        let mut config = AgentConfig::new("ada", ada_key);
+        config.network = Network::Local;
+        config.device = managed();
+        config.reviewer = Some(reviewer.clone());
+        config.accounts = Some(AccountChecks {
+            prover: Some(Arc::new(CorpProver(signing))),
+            ..AccountChecks::default()
+        });
+        let boss = ["boss".to_owned()];
+        config
+            .shares
+            .set_reviews("acme/app", true, &boss, None, None)
+            .unwrap();
+        let by_asking = ApprovePolicy {
+            mode: ApproveMode::Ask,
+            ..ApprovePolicy::default()
+        };
+        config
+            .shares
+            .set_approve("acme/app", &boss, by_asking)
+            .unwrap();
+        config
+            .trust
+            .allow(f.worker.trusted().get(&f.boss.id()).unwrap().clone());
+        let (ada, _) = Box::pin(Agent::bind(config)).await.unwrap();
+        f.boss.connect(ada.addr()).await.unwrap();
+        wait_for("the boss to learn what ada reviews and approves", || {
+            let peers = if checked && connected.is_none() {
+                f.boss.review_offers()
+            } else {
+                f.boss.review_peers()
+            };
+            let offers = peers.iter().any(|(id, _, infos)| {
+                *id == ada.id()
+                    && infos.iter().any(|info| {
+                        info.covers(CORP, "acme/app") && info.approve_mode() == ApproveMode::Ask
+                    })
+            });
+            offers && f.boss.trusted().management_of("ada") == Management::Managed
+        })
+        .await;
+
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            run_id: Some("asks-peers-on-corp".into()),
+            ..RunContext::default()
+        };
+        let run = f.run_merge_plan(
+            &[
+                "track: off",
+                "impl @worker:app Signed work",
+                "ship after impl pr @worker:app approvers=ask update=off comments=off ci=off Ship it",
+            ],
+            ctx,
+        );
+        Self {
+            f,
+            pulls: corp,
+            ada,
+            reviewer,
+            run,
+        }
+    }
+
+    /// Ada's review and her owner's approval were each asked for on [`CORP`], of #7's head
+    /// there and from its code owner's account, and no call went to another host.
+    async fn asked_on_corp(&self) {
+        wait_for("ada to be asked for a review and an approval", || {
+            let reviewed = !self.reviewer.asks.lock().unwrap().is_empty();
+            (reviewed && self.approval_asked().is_some()) || self.run.task.is_finished()
+        })
+        .await;
+        let asks = self.reviewer.asks.lock().unwrap().clone();
+        assert!(!asks.is_empty(), "ada wasn't asked for a review");
+        for ask in &asks {
+            assert_eq!((ask.host.as_str(), ask.url.as_str()), (CORP, CORP_PULL));
+            assert_eq!(ask.head.as_deref(), Some(CORP_HEAD));
+        }
+        assert_eq!(self.approval_asked().as_deref(), Some(CORP_PULL));
+
+        let calls = all_calls(&self.f);
+        assert!(calls.iter().all(|call| call["host"] == CORP), "{calls:?}");
+        let requested: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["op"] == "POST repos/acme/app/pulls/7/requested_reviewers")
+            .map(|call| &call["variables"])
+            .collect();
+        let by_login = json!({"reviewers": ["ada-corp"]});
+        assert!(!requested.is_empty(), "{calls:?}");
+        assert!(requested.iter().all(|ask| **ask == by_login), "{calls:?}");
+    }
+
+    /// Ada was asked for neither a review nor an approval, no host was called about #7, and the
+    /// step's card says `why` for each.
+    async fn asked_no_one(&self, why: &str) {
+        let card_says_why = || {
+            self.run.updates.lock().unwrap().iter().any(|progress| {
+                progress.peer_reviews.iter().any(|line| {
+                    line.peer == "ada"
+                        && line.state == PeerReviewState::Skipped
+                        && line.error.as_deref() == Some(why)
+                }) && progress.peer_approvals.iter().any(|line| {
+                    line.peer == "ada"
+                        && line.state == PeerApprovalState::Skipped
+                        && line.reason.as_deref() == Some(why)
+                })
+            })
+        };
+        wait_for("the card to say why no peer is asked", || {
+            card_says_why() || self.run.task.is_finished()
+        })
+        .await;
+        assert!(
+            card_says_why(),
+            "the step ended without its card saying why"
+        );
+        assert_eq!(all_calls(&self.f), Vec::<Value>::new());
+        assert!(self.reviewer.asks.lock().unwrap().is_empty());
+        assert_eq!(self.approval_asked(), None);
+    }
+
+    /// The pull request ada's owner is asked to approve, if any.
+    fn approval_asked(&self) -> Option<String> {
+        self.ada
+            .approvals()
+            .into_iter()
+            .find_map(|approval| approval.pull_request)
+    }
+
+    async fn end(self) {
+        self.pulls.closed.store(true, Ordering::SeqCst);
+        self.run.finish().await;
+        self.ada.shutdown().await;
+        self.f.shutdown().await;
+    }
+}
+
+/// #7 on [`CORP`], reached with the account the boss connected the repository there with.
+fn corp_pull() -> Value {
+    json!({"token": "corp-token", "number": 7, "head": CORP_HEAD, "owner": "ada-corp"})
+}
+
+/// #7 of the acme/app on github.com, reached with the account the boss is signed in with.
+fn public_pull() -> Value {
+    json!({"token": "boss-token", "number": 7, "head": PUBLIC_HEAD, "owner": "bob"})
+}
+
+/// Issue #4424: a boss signed in to github.com asks peers to review and approve a pull request
+/// on another GitHub host with the account it connected that repository with, and sends
+/// github.com nothing about it.
+#[test]
+fn a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account() {
+    with_fake_gh(
+        "a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account",
+        async |gh| {
+            let plan = CorpPlan::start(gh, true, json!({ CORP: corp_pull() })).await;
+            plan.asked_on_corp().await;
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: a boss that checks its peers' accounts, as every production agent does, asks the
+/// pull request's host about ada's with the account it connected the repository there with, so
+/// she proves hers and is asked. That account's token goes to no other host.
+#[test]
+fn a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account() {
+    with_fake_gh(
+        "a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull() });
+            let plan = CorpPlan::start_with(gh, Some("boss-corp"), true, pulls).await;
+            plan.asked_on_corp().await;
+            let root = plan.f.profile.dir.parent().unwrap();
+            let lookup = GithubLookup::new(Profile::open_in(root, "boss").unwrap());
+            let own = lookup.token("github.com").await;
+            assert_eq!(own.as_deref(), Some("boss-token"));
+            assert_eq!(lookup.token("other.ghe.com").await, None);
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: with the same `owner/repo` on both hosts, each with a pull request #7, the boss
+/// reads and writes only the one its step opened, and peers get its head.
+#[test]
+fn a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone() {
+    with_fake_gh(
+        "a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
+            let plan = CorpPlan::start(gh, true, pulls).await;
+            plan.asked_on_corp().await;
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: without an account on the pull request's host, the boss asks no peer and calls
+/// no host about it, its own included, and the step's card says why, for the review and for the
+/// approval.
+#[test]
+fn without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why() {
+    with_fake_gh(
+        "without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
+            let plan = CorpPlan::start(gh, false, pulls).await;
+            plan.asked_no_one("the boss isn't signed in to GitHub on corp.ghe.com")
+                .await;
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: a boss that checks its peers' accounts can't check ada's without an account of
+/// its own on her host, so she stays unproven; the card still names her and says why.
+#[test]
+fn without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check() {
+    with_fake_gh(
+        "without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
+            let plan = CorpPlan::start_with(gh, None, true, pulls).await;
+            plan.asked_no_one("the boss isn't signed in to GitHub on corp.ghe.com")
+                .await;
+            assert!(plan.f.boss.review_peers().is_empty());
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4424: when gh signed out the account the repository was connected to, the boss asks no
+/// peer, and the card says that, for the review and for the approval.
+#[test]
+fn when_gh_signed_out_the_connected_account_the_card_says_so() {
+    with_fake_gh(
+        "when_gh_signed_out_the_connected_account_the_card_says_so",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
+            let plan = CorpPlan::start_with(gh, Some("signed-out"), false, pulls).await;
+            plan.asked_no_one(
+                "the boss can't use its GitHub account on corp.ghe.com: gh has no token for \
+                 signed-out on corp.ghe.com (no oauth token found); sign that account in with: \
+                 gh auth login --hostname corp.ghe.com",
+            )
+            .await;
+            plan.end().await;
         },
     );
 }

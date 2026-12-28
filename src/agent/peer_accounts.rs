@@ -17,6 +17,7 @@ use crate::account_proof::{self, AccountLookup, AccountProof, AccountStatus, Che
 use crate::audit::{PeerAccountEvent, PeerAccountRecord};
 use crate::protocol::Message;
 use crate::pulls::peer_review::now_ms;
+use crate::repo_account::kept_github_accounts;
 use crate::trust::{GithubAccount, ProvenAccount, TrustStore};
 
 /// How long a peer has to answer a challenge.
@@ -146,13 +147,21 @@ impl Inner {
     }
 
     /// The hosts this agent asks about peers' accounts besides github.com and GHE.com: its
-    /// owner's, and those of the owner's own accounts.
+    /// owner's, those of the owner's own accounts, and those of the repositories they
+    /// connected to an account, as they are now.
     fn account_hosts(&self) -> Vec<String> {
         let mut hosts = self
             .accounts
             .as_ref()
             .map(|accounts| accounts.hosts.clone())
             .unwrap_or_default();
+        let profile = self.accounts.as_ref().and_then(|a| a.profile.as_ref());
+        if let Some(profile) = profile {
+            match kept_github_accounts(profile) {
+                Ok(kept) => hosts.extend(kept.into_iter().map(|kept| kept.repo.host)),
+                Err(error) => eprintln!("couldn't read the connected repositories: {error:#}"),
+            }
+        }
         let trust = self.trust.lock().unwrap();
         hosts.extend(trust.own_accounts.iter().map(|own| own.host.clone()));
         hosts
@@ -514,6 +523,7 @@ mod tests {
     use crate::audit::{AuditLog, AuditRecord};
     use crate::llm::Access;
     use crate::profile::Profile;
+    use crate::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
     use crate::shares::{DATA_SHARE, ShareStore};
     use crate::trust::TrustedPeer;
 
@@ -762,6 +772,75 @@ mod tests {
              github.com/carol-gh suspended"
         );
         assert!(other.trust().unwrap().is_held(&carol_id));
+    }
+
+    /// A peer proves an account on a GitHub Enterprise Server host its boss doesn't sign in at
+    /// once the boss connects a repository there, with no restart: until then the boss asks that
+    /// host nothing, and the peer is paused (#4424).
+    #[tokio::test]
+    async fn a_peer_proves_its_account_on_a_connected_repositorys_enterprise_server() {
+        const GHES: &str = "ghe.acme.example";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&dir.path().join("profiles"), "boss").unwrap();
+        let [boss_key, carol_key, signing] = [(); 3].map(|()| SecretKey::generate());
+        let (boss_id, carol_id) = (boss_key.public(), carol_key.public());
+        let mut boss = peer("boss", boss_key);
+        (_, boss.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("carol", carol_id));
+                Ok(())
+            })
+            .unwrap();
+        boss.accounts = Some(AccountChecks {
+            lookup: Some(Arc::new(Github {
+                status: Mutex::new(AccountStatus::Active {
+                    login: "carol-gh".into(),
+                }),
+                keys: vec![sshsig::public_key_line(&signing, "carol's laptop")],
+            })),
+            hosts: vec!["github.com".into()],
+            profile: Some(profile.clone()),
+            ..AccountChecks::default()
+        });
+        let mut carol = peer("carol", carol_key);
+        carol.trust.allow(grant("boss", boss_id));
+        carol.accounts = Some(AccountChecks {
+            prover: Some(Arc::new(Carol {
+                account: GithubAccount::new(GHES, "carol-gh").unwrap(),
+                key: signing,
+            })),
+            ..AccountChecks::default()
+        });
+        let (boss, mut feed) = Agent::bind(boss).await.unwrap();
+        let (carol, _carol_events) = Agent::bind(carol).await.unwrap();
+        carol.connect(boss.addr()).await.unwrap();
+        let (warn, text) = notice(&mut feed).await;
+        assert!(
+            warn && text.contains("ghe.acme.example isn't github.com"),
+            "{text}"
+        );
+
+        let connected = RepoAccounts {
+            accounts: vec![Connected {
+                repo: RepoRef {
+                    host: GHES.into(),
+                    slug: "acme/app".into(),
+                },
+                account: RepoAccount::GhAuth {
+                    user: "boss-acme".into(),
+                },
+            }],
+        };
+        std::fs::write(
+            RepoAccounts::path(&profile.dir),
+            serde_json::to_string(&connected).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            boss.verify_peer_account("carol").await.unwrap(),
+            "carol proved GitHub account ghe.acme.example/carol-gh again and got its grants back"
+        );
+        assert!(boss.trusted().reviews_as(&carol_id, GHES, "carol-gh"));
     }
 
     /// What a check comes to on the allowlist: a peer that never proved an account and sends

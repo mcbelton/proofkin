@@ -1563,8 +1563,8 @@ struct Inner {
     /// Knowledge of other people's that tasks from their agents carried, waiting for its
     /// owner to keep it or not (#1551).
     received: Mutex<knowledge_shares::ReceivedStore>,
-    /// When it approved a pull request for a peer: (requester, repository, Unix ms), for
-    /// the hourly limit.
+    /// When it approved a pull request for a peer: (requester, host/owner/repo, Unix ms),
+    /// for the hourly limit.
     approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
