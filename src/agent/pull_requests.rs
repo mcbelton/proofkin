@@ -2322,14 +2322,13 @@ impl Inner {
                             .iter()
                             .any(|check| rounds.ci_rerun(&head, &check.name).is_some());
                         let flakes = rounds.flakes.entry(head.clone()).or_default();
-                        if reran {
-                            flakes.judge(&queued);
-                        }
                         let mut rerun = FlakeRerun::No;
                         if !flakes.judged(&queued) {
                             let work = async {
                                 let (repo, creds) = self.ci_repository(pulls, id, share).await?;
-                                flakes.rerun_unasked(&repo, &creds, closes, &queued).await
+                                flakes
+                                    .rerun_unasked(&repo, &creds, closes, &head, &queued, reran)
+                                    .await
                             };
                             let looked = unless_paused(&mut paused, work).await;
                             if let Some(version) = flakes.ci_rustc.as_deref() {
@@ -2428,6 +2427,8 @@ impl Inner {
                                 (format!("{why}; or {fix}"), Waiting::Person)
                             }
                             FlakeRerun::Person(why) => (why, Waiting::Person),
+                            // Whether it needs a person shows once the run completes (#4364).
+                            FlakeRerun::ForLog(what) => (what, Waiting::Github),
                             FlakeRerun::Waiting(note) => {
                                 report(&mut last_wait, &note, Waiting::Github);
                                 continue;
@@ -2684,9 +2685,10 @@ impl Inner {
                 ));
             }
             let ci_waits = ci_fix_wait.is_some();
-            let ci_names_retry = ci_waits && rounds.ci_names_retry(&head, lessons);
+            let ci_person = matches!(&ci_fix_wait, Some((_, Waiting::Person)));
+            let ci_names_retry = ci_person && rounds.ci_names_retry(&head, lessons);
             can_retry |= review_retry && (lessons || (!ci_waits && rounds.exhausted()));
-            if ci_waits {
+            if ci_person {
                 can_retry |= ci_names_retry || lessons;
                 other_retry |= ci_names_retry;
             }
@@ -3216,6 +3218,9 @@ impl Inner {
                 {
                     // What it says of the failed check says what it waits for, though other
                     // checks can still run (#1680).
+                } else if ci_waits && !ci_person && why == crate::pulls::BLOCKED_WAIT {
+                    // The failed job, whose log it waits for, says why GitHub blocks the merge
+                    // (#4364). The approvals it lacks are waits of their own.
                 } else if why == crate::pulls::CHECKS_TO_START && stalling {
                     let short: String = tip.commit.chars().take(7).collect();
                     let waited = crate::pulls::duration_words(start_wait);
@@ -3433,7 +3438,7 @@ impl Inner {
                         &others,
                     );
                 }
-                let mut actions = rounds.actions(&head, &now, ask.ci_off, ci_waits);
+                let mut actions = rounds.actions(&head, &now, ask.ci_off, ci_person);
                 actions.retry = can_retry || cancelled_retry;
                 actions.run_ci = run_ci;
                 // Retry can also refresh the step's own status after a person acts (#1388).
@@ -3898,6 +3903,9 @@ impl Inner {
         let status = format!("Re-ran CI: {}", names.join(", "));
         for (name, rerun) in &jobs {
             rounds.record_ci_rerun(head, name, rerun.clone());
+        }
+        if let Some(flakes) = rounds.flakes.get_mut(head) {
+            flakes.reran(&jobs);
         }
         statuses.set(head, CommitStatus::Success, &status).await;
         if let Some(saved) = saved {
