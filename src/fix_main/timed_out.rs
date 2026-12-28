@@ -4,7 +4,9 @@
 //! 2,069". Fix main first then does as for a job GitHub cancelled at its time limit (#3120): it
 //! re-runs the run's failed jobs once, and a pass closes the issue as GitHub's or a slow
 //! runner's failure. That holds only while nothing else failed: the text names no failing test,
-//! and says no other job failed or GitHub's list of the attempt's jobs shows it ([`explain`]).
+//! a step that runs tests has its count, which shows that its output was read for failed ones
+//! ([`TimedOut::may_hide_a_failure`]), and the text says no other job failed or GitHub's list of
+//! the attempt's jobs shows it ([`explain`]).
 
 use std::sync::LazyLock;
 
@@ -27,6 +29,18 @@ const SUMMED: [(&str, &str); 3] = [
     ("fmt-clippy", "test-windows"),
     ("test-build", "test"),
 ];
+
+/// The steps at which a job that sums up others fails because one of them didn't pass, as this
+/// repository's workflows name them. At another step, as its checkout or a download, it failed by
+/// itself.
+const SUM_STEPS: [&str; 3] = [
+    "Evidence (gates, tests, claims)",
+    "The jobs it needs",
+    "The shards",
+];
+
+/// The step of whole-page.yml that runs tests, and goes on after one fails.
+const WHOLE_PAGE_TESTS: &str = "Whole-page tests at 00:30 and 12:00 UTC";
 
 /// The whole line that names a step that timed out: its name, plain words only as they go into
 /// comments and a plan's goal (in backticks, so an `@` mentions nobody), its limit, then how far
@@ -74,6 +88,14 @@ impl TimedOut {
         })
     }
 
+    /// Whether a test may have failed in it that the issue doesn't list: it runs tests, as this
+    /// repository's workflows name such steps, and its line has no count. report-failure writes
+    /// the count only once it read the step's output, whose failed tests it lists.
+    fn may_hide_a_failure(&self) -> bool {
+        self.at.is_none()
+            && (self.step.starts_with("Tests (part ") || self.step == WHOLE_PAGE_TESTS)
+    }
+
     /// "step `Tests (part 1 of 5)` timed out after 50 minutes, at test 1,694 of 2,069".
     fn words(&self) -> String {
         let at = self
@@ -106,16 +128,27 @@ pub(super) fn words(steps: &[TimedOut]) -> String {
         .join(", and ")
 }
 
+/// Whether the first step that failed in `job` has the name of one of `steps`. Jobs may share a
+/// step's name, so only GitHub's annotation on the job tells that it timed out there
+/// ([`AttemptJob::timed_out`]).
+fn failed_at(job: &AttemptJob, steps: &[TimedOut]) -> bool {
+    job.failed_step
+        .as_deref()
+        .is_some_and(|failed| steps.iter().any(|s| s.step == failed.trim()))
+}
+
 /// Whether every failed job of `jobs`, those of attempt `attempt`, failed because one of `steps`
-/// timed out: the first step that failed in it is one of them, or it is the job that sums up such
-/// a job, or one GitHub cancelled at its time limit (`cancelled`), and so fails with it (see
-/// [`sums_up`]). A job whose other step failed, or a job of its own, really failed.
+/// timed out: the first step that failed in it is one of them and timed out in that job, or it is
+/// the job that sums up such a job, or one GitHub cancelled at its time limit (`cancelled`), and
+/// fails with it (see [`sums_up`]) at one of [`SUM_STEPS`]. A job whose other step failed, or a
+/// job of its own, really failed.
 fn explain(jobs: &[AttemptJob], steps: &[TimedOut], cancelled: &[Cancelled], attempt: u32) -> bool {
     let failed: Vec<&AttemptJob> = jobs.iter().filter(|j| j.job.failed()).collect();
-    let timed_out = |job: &AttemptJob| {
+    let timed_out = |job: &AttemptJob| job.timed_out && failed_at(job, steps);
+    let sums = |job: &AttemptJob| {
         job.failed_step
             .as_deref()
-            .is_some_and(|failed| steps.iter().any(|s| s.step == failed.trim()))
+            .is_some_and(|failed| SUM_STEPS.contains(&failed.trim()))
     };
     let mut ended: Vec<&str> = failed
         .iter()
@@ -131,9 +164,9 @@ fn explain(jobs: &[AttemptJob], steps: &[TimedOut], cancelled: &[Cancelled], att
             .filter(|c| c.of_attempt(attempt))
             .map(|c| c.job.as_str()),
     );
-    failed
-        .iter()
-        .all(|job| timed_out(job) || ended.iter().any(|name| sums_up(&job.job.name, name)))
+    failed.iter().all(|job| {
+        timed_out(job) || (sums(job) && ended.iter().any(|name| sums_up(&job.job.name, name)))
+    })
 }
 
 /// Whether job `sum` fails because job `name`, which it needs, didn't pass: it sums up the matrix
@@ -156,10 +189,13 @@ fn matrix_sum(part: &str) -> Option<&str> {
 
 impl Taken {
     /// Whether only GitHub's list of its run's jobs can say that nothing failed but the steps
-    /// its text names as timed out: the text names no failing test, and doesn't say that no
-    /// other job failed.
+    /// its text names as timed out: the text names no failing test, none of those steps may hide
+    /// one, and it doesn't say that no other job failed.
     pub(super) fn asks_jobs(&self) -> bool {
-        !self.timed_out.is_empty() && !self.only_cancelled && self.names_no_test()
+        !self.timed_out.is_empty()
+            && !self.only_cancelled
+            && self.names_no_test()
+            && !self.timed_out.iter().any(TimedOut::may_hide_a_failure)
     }
 
     /// What failed for GitHub's or a slow runner's reasons, in words that go on a sentence:
@@ -192,8 +228,8 @@ impl Taken {
 
 impl Github {
     /// Whether nothing failed in attempt `attempt` of run `run` of `repo` but the steps `taken`'s
-    /// text names as timed out, by GitHub's list of the attempt's jobs (see [`explain`]). False
-    /// when GitHub has no such list.
+    /// text names as timed out, by GitHub's list of the attempt's jobs and its annotations on
+    /// those that failed at such a step (see [`explain`]). False when GitHub has no such list.
     pub(super) async fn only_timed_out(
         &self,
         repo: &str,
@@ -201,8 +237,15 @@ impl Github {
         attempt: u32,
         taken: &Taken,
     ) -> Result<bool> {
-        let jobs = self.attempt_jobs(repo, run, attempt).await?;
-        Ok(jobs.is_some_and(|jobs| explain(&jobs, &taken.timed_out, &taken.cancelled, attempt)))
+        let Some(mut jobs) = self.attempt_jobs(repo, run, attempt).await? else {
+            return Ok(false);
+        };
+        for job in &mut jobs {
+            if job.job.failed() && failed_at(job, &taken.timed_out) {
+                job.timed_out = self.step_timed_out(repo, job).await?;
+            }
+        }
+        Ok(explain(&jobs, &taken.timed_out, &taken.cancelled, attempt))
     }
 }
 
@@ -264,7 +307,8 @@ mod tests {
 
     /// Issue #4336: every step with a time limit in the four workflows that open an issue about
     /// main failing is read from the line `scripts/evidence.py --what-failed` writes for it,
-    /// whatever its name has: an apostrophe, or the `@` of an action without a name.
+    /// whatever its name has: an apostrophe, or the `@` of an action without a name. Without a
+    /// count, only the steps that run tests may hide a failed one.
     #[test]
     fn every_step_with_a_time_limit_in_the_workflows_is_read_from_its_line() {
         let mut names = Vec::new();
@@ -309,6 +353,17 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
         }
+        names.retain(|name| {
+            steps(&format!("{name} timed out after 50 minutes"))[0].may_hide_a_failure()
+        });
+        assert_eq!(
+            names,
+            [
+                "Tests (part 1 of 3)",
+                "Tests (part 1 of 5)",
+                WHOLE_PAGE_TESTS
+            ]
+        );
     }
 
     fn job(name: &str, conclusion: &str, steps: &[(&str, &str)]) -> AttemptJob {
@@ -322,6 +377,12 @@ mod tests {
         .unwrap()
     }
 
+    /// `job`, whose first failed step GitHub's annotation says timed out.
+    fn stopped(mut job: AttemptJob) -> AttemptJob {
+        job.timed_out = true;
+        job
+    }
+
     /// Issue #4336: a timed-out step explains its own job's failure and that of the job that
     /// sums up its parts, and nothing else: not another job, another part whose tests failed, nor
     /// a job whose earlier step failed.
@@ -330,7 +391,7 @@ mod tests {
         let line = "Tests (part 1 of 5) timed out after 50 minutes";
         let named = steps(line);
         let part = || {
-            job(
+            stopped(job(
                 "windows / test-windows (part 1)",
                 "failure",
                 &[
@@ -338,7 +399,7 @@ mod tests {
                     ("Tests (part 1 of 5)", "failure"),
                     ("Upload the part's results", "failure"),
                 ],
-            )
+            ))
         };
         let sum = || {
             job(
@@ -371,7 +432,7 @@ mod tests {
         // The build or the gates timed out: the job that sums up the tests fails with them, in
         // its own workflow only, and no other job does.
         let build = steps("Build the Linux tests once timed out after 50 minutes");
-        let built = || failed("test-build", "Build the Linux tests once");
+        let built = || stopped(failed("test-build", "Build the Linux tests once"));
         let evidence = |name: &str| failed(name, "Evidence (gates, tests, claims)");
         assert!(explain(&[built(), evidence("test")], &build, &[], 1));
         for other in ["windows / test", "test-windows", "image"] {
@@ -382,7 +443,7 @@ mod tests {
         }
         let clippy = steps("clippy timed out after 50 minutes");
         for sum in ["test", "test-windows"] {
-            let jobs = [failed("fmt-clippy", "clippy"), evidence(sum)];
+            let jobs = [stopped(failed("fmt-clippy", "clippy")), evidence(sum)];
             assert!(explain(&jobs, &clippy, &[], 1), "{sum}");
         }
 
@@ -395,5 +456,30 @@ mod tests {
         let ux = || failed("ux", "The shards");
         assert!(explain(&[part(), sum(), ux()], &named, &cancelled, 1));
         assert!(!explain(&[part(), sum(), ux()], &named, &cancelled, 2));
+    }
+
+    /// Issue #4336: a job that failed by itself at a step named as one that timed out in another
+    /// job isn't explained, nor is a job that sums up a timed-out one but failed before the step
+    /// that says how the jobs it needs ended.
+    #[test]
+    fn a_shared_step_name_or_a_sum_that_failed_by_itself_explains_nothing() {
+        let failed = |name: &str, step: &str| job(name, "failure", &[(step, "failure")]);
+        let step = "Install Linux build dependencies";
+        let named = steps(&format!("{step} timed out after 6 minutes"));
+        let build = || stopped(failed("test-build", step));
+        let gates = || failed("fmt-clippy", step);
+        assert!(explain(&[build(), stopped(gates())], &named, &[], 1));
+        assert!(!explain(&[build(), gates()], &named, &[], 1));
+
+        let named = steps("Tests (part 1 of 5) timed out after 50 minutes");
+        let part = || stopped(failed("test-windows (part 1)", "Tests (part 1 of 5)"));
+        for own in ["Run actions/checkout@v7", "Download every part's results"] {
+            let sum = job(
+                "test-windows",
+                "failure",
+                &[(own, "failure"), ("The jobs it needs", "failure")],
+            );
+            assert!(!explain(&[part(), sum], &named, &[], 1), "{own}");
+        }
     }
 }

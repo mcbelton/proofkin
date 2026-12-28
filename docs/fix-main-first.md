@@ -145,9 +145,14 @@ again, the issue is **Real**, and the plan's goal names the step.
 
 That holds only while nothing else failed. The issue doesn't say `No other job failed.` here, so
 the boss reads the jobs of the failed attempt from GitHub: each failed job must have failed at a
-step the issue names, or be the job that fails with it (`test` or `test-windows` for one of its
-parts or `fmt-clippy`, `test` for `test-build`). When another job failed, or the issue also names
-failing tests, it is triaged as **Flaky** or **Real**, like any other.
+step the issue names, with GitHub's annotation on that job saying the step timed out, or be the
+job that fails with it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for
+`test-build`) at the step that reports the jobs it needs, not at its own checkout or download.
+When another job failed, or the issue also names failing tests, it is triaged as **Flaky** or
+**Real**, like any other. So is a timed-out step that runs tests when its line has no count, as
+a test may have failed in it before the time limit: the whole-page tests, whose output
+report-failure doesn't read, or a part of the Linux or Windows tests whose log was lost or shows
+no test started.
 
 **Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing

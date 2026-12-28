@@ -17,6 +17,9 @@ const COMMENT_PAGES: u32 = 10;
 /// The most pages of an attempt's jobs read, 100 a page.
 const JOB_PAGES: u32 = 10;
 
+/// The most pages of a job's annotations read, 100 a page.
+const ANNOTATION_PAGES: u32 = 10;
+
 /// The completed push runs of a workflow read at a time, and the most pages of them: GitHub
 /// lists at most 1,000 runs of a filtered search.
 const PUSH_RUNS_PER_PAGE: usize = 20;
@@ -153,6 +156,11 @@ impl Job {
 pub(super) struct AttemptJob {
     pub(super) job: Job,
     pub(super) failed_step: Option<String>,
+    /// The id of its check run, which has its annotations.
+    check_run: u64,
+    /// GitHub's annotation on it says `failed_step` ran past its time limit: false until
+    /// [`Github::step_timed_out`] was asked.
+    pub(super) timed_out: bool,
 }
 
 impl AttemptJob {
@@ -164,9 +172,16 @@ impl AttemptJob {
             .find(|step| matches!(step["conclusion"].as_str(), Some("failure" | "timed_out")))
             .and_then(|step| step["name"].as_str())
             .map(str::to_owned);
+        let job = Job::of(v)?;
+        let check_run = v["check_run_url"]
+            .as_str()
+            .and_then(|url| url.trim_end_matches('/').rsplit('/').next()?.parse().ok())
+            .unwrap_or(job.id);
         Some(AttemptJob {
-            job: Job::of(v)?,
+            job,
             failed_step,
+            check_run,
+            timed_out: false,
         })
     }
 }
@@ -448,6 +463,39 @@ impl Github {
             }
         }
         Ok(None)
+    }
+
+    /// Whether GitHub's annotations on `job` of `repo` say its first failed step ran past its time
+    /// limit, as `scripts/evidence.py --what-failed` reads them. False when GitHub has none.
+    pub(super) async fn step_timed_out(&self, repo: &str, job: &AttemptJob) -> Result<bool> {
+        let Some(step) = job.failed_step.as_deref() else {
+            return Ok(false);
+        };
+        let start = format!("The action '{}' has timed out after ", step.trim());
+        let run = job.check_run;
+        for page in 1..=ANNOTATION_PAGES {
+            let endpoint =
+                format!("repos/{repo}/check-runs/{run}/annotations?per_page=100&page={page}");
+            let listed = match self.get(&endpoint).await {
+                Ok(listed) => listed,
+                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let rows = listed.as_array().with_context(|| {
+                format!("GitHub didn't list the annotations of check run {run} of {repo}")
+            })?;
+            if rows
+                .iter()
+                .filter_map(|row| row["message"].as_str())
+                .any(|message| message.starts_with(&start))
+            {
+                return Ok(true);
+            }
+            if rows.len() < 100 {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     /// The failed steps' log of job `job` of `repo`, as a CI-fix round reads it, tried once

@@ -4785,7 +4785,7 @@ fn timed_out_jobs(image: &str) -> Value {
 /// Issue #7 as report-failure opens it about run 100 when a step of it timed out (#4336): its
 /// job failed, so the text doesn't say that no other job failed. `said` follows the jobs'
 /// results in the text, `jobs` are those of the failed attempt, and `rerun` is how the re-run
-/// ends.
+/// ends. GitHub's annotation on job 1 says its step `said` starts with timed out.
 fn step_timeout_issue(gh: &Path, said: &str, jobs: Value, rerun: &str) {
     let mut issue = ci_issue();
     issue["body"] = json!(format!(
@@ -4794,7 +4794,11 @@ fn step_timeout_issue(gh: &Path, said: &str, jobs: Value, rerun: &str) {
          failure.\n\n{said}\n"
     ));
     seed(gh, json!([issue]), json!({ "conclusion": rerun }));
+    let step = said.split(" timed out after ").next().unwrap();
     change_state(gh, |state| {
+        state["annotations"] = json!({ "1": [
+            { "message": format!("The action '{step}' has timed out after 50 minutes.") },
+        ] });
         state["attempt_jobs"] = json!({ "100": { "1": jobs } });
     });
 }
@@ -4905,26 +4909,27 @@ fn a_timed_out_step_whose_issue_the_close_job_closes_first_gets_no_label_and_no_
     );
 }
 
-/// Issue #4336: a step whose line has no test count is treated as one with it.
+/// Issue #4336: a step that runs no tests has no test count, and is treated as one with it.
 #[test]
-fn a_timed_out_step_whose_line_has_no_test_count_is_treated_the_same() {
+fn a_timed_out_step_that_runs_no_tests_needs_no_count() {
     with_fake_gh(
-        "a_timed_out_step_whose_line_has_no_test_count_is_treated_the_same",
+        "a_timed_out_step_that_runs_no_tests_needs_no_count",
         async |gh| {
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
-            step_timeout_issue(
-                gh,
-                "Tests (part 1 of 5) timed out after 50 minutes",
-                timed_out_jobs("success"),
-                "success",
-            );
+            let jobs = json!([{
+                "id": 1, "name": "test-build", "conclusion": "failure",
+                "steps": [{ "name": "Build the Linux tests once", "conclusion": "failure" }],
+            }]);
+            let line = "Build the Linux tests once timed out after 50 minutes";
+            step_timeout_issue(gh, line, jobs, "success");
 
             let fake = FakeBoss::default();
             let said = look_twice(gh, &profile, &fake).await;
             assert!(
                 said[1].contains(
-                    "The step `Tests (part 1 of 5)` timed out after 50 minutes, and no test failed"
+                    "The step `Build the Linux tests once` timed out after 50 minutes, and no \
+                     test failed"
                 ),
                 "{}",
                 said[1]
@@ -5020,6 +5025,79 @@ fn a_job_that_really_failed_besides_a_timed_out_step_is_flaky() {
                 assert!(looked.problems.is_empty(), "{:?}", looked.problems);
                 assert_eq!(reruns(gh), 1);
                 assert_flaky(gh, &profile, &fake, &comments(gh, 7));
+            }
+        },
+    );
+}
+
+/// Issue #4336: a job that failed by itself at a step with the name of the one that timed out in
+/// another job, which only GitHub's annotations tell apart, or a job that sums up the parts but
+/// failed at its own download, is a failure of its own: flaky when the re-run passes.
+#[test]
+fn a_failure_that_only_looks_like_the_timed_out_step_is_flaky() {
+    with_fake_gh(
+        "a_failure_that_only_looks_like_the_timed_out_step_is_flaky",
+        async |gh| {
+            let step = "Install Linux build dependencies";
+            let failed = |id: u64, name: &str, step: &str| {
+                json!({
+                    "id": id, "name": name, "conclusion": "failure",
+                    "steps": [{ "name": step, "conclusion": "failure" }],
+                })
+            };
+            let shared = json!([failed(1, "test-build", step), failed(2, "fmt-clippy", step)]);
+            let mut download = timed_out_jobs("success");
+            download[2] = failed(3, "windows / test-windows", "Download every part's results");
+            for (line, jobs) in [
+                (format!("{step} timed out after 6 minutes"), shared),
+                (STEP_LINE.to_owned(), download),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                step_timeout_issue(gh, &line, jobs, "success");
+                change_state(gh, |state| {
+                    state["annotations"]["2"] =
+                        json!([{ "message": "Process completed with exit code 100." }]);
+                });
+
+                let fake = FakeBoss::default();
+                let said = look_twice(gh, &profile, &fake).await;
+                assert_flaky(gh, &profile, &fake, &said);
+            }
+        },
+    );
+}
+
+/// Issue #4336: a step that runs tests and whose line has no count, as the whole-page tests',
+/// whose output report-failure doesn't read, or a part's whose log was lost, may hide a test that
+/// failed before the time limit: flaky when its re-run passes.
+#[test]
+fn a_timed_out_test_step_whose_output_was_not_read_is_flaky() {
+    with_fake_gh(
+        "a_timed_out_test_step_whose_output_was_not_read_is_flaky",
+        async |gh| {
+            let whole_page = "Whole-page tests at 00:30 and 12:00 UTC";
+            let whole_page_jobs = json!([{
+                "id": 1, "name": "whole-page", "conclusion": "failure",
+                "steps": [{ "name": whole_page, "conclusion": "failure" }],
+            }]);
+            for (step, jobs) in [
+                (whole_page, whole_page_jobs),
+                ("Tests (part 1 of 5)", timed_out_jobs("success")),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                let line = format!("{step} timed out after 50 minutes");
+                step_timeout_issue(gh, &line, jobs, "success");
+
+                let fake = FakeBoss::default();
+                let said = look_twice(gh, &profile, &fake).await;
+                assert!(
+                    said[0].contains("to tell a flaky test from a real break"),
+                    "{}",
+                    said[0]
+                );
+                assert_flaky(gh, &profile, &fake, &said);
             }
         },
     );
