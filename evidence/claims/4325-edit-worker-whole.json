@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-EDIT-WHOLE-4325",
+      "area": "digital workers",
+      "claim": "PATCH /api/workers/{name} saves an edit of a digital worker whole or not at all (issue #4325). When its allowlist can't be read, or saving fails after its folders and a topic were saved, every file of its profile is as it was and nothing is recorded in its audit log. Edits of one worker take turns: of two folders lists sent at once, the worker, and what its allowlist lets its owner do, end up with one of them, not both together.",
+      "tests": [
+        "workers::folder_lists_sent_at_once_replace_each_other",
+        "workers::an_edit_that_fails_while_it_is_saved_is_undone"
+      ]
+    },
+    {
+      "id": "WORKER-EDIT-LESSONS-CHOICE-4325",
+      "area": "digital workers",
+      "claim": "In the web UI, the Edit… dialog of a digital worker offers its lessons topic among the topics it reads, since the worker gets its lessons only from a topic it reads (issue #4325). The choice goes by the name typed in Lessons topic and keeps its tick while that changes, the other choices keep theirs, and a name that is already a choice or can't be a topic of its memory adds none.",
+      "tests": [
+        "ui::a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field"
+      ]
+    }
+  ]
+}

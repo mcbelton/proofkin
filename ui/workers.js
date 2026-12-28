@@ -607,19 +607,40 @@ function renderWorkerFolders(picked = []) {
 }
 
 /// The topics of the owner's knowledge the edited worker can read, its own (`picked`) first and
-/// ticked, those that are gone too.
-function renderWorkerContext(picked) {
+/// ticked, those that are gone too, then the lessons topic (see offerWorkerLessons).
+function renderWorkerContext(picked, lessons = "") {
   // Private decisions stay the owner's: a worker's memory is refused them.
   const refused = (k) => k.name === "owner-decisions" && (k.sharing?.scope ?? "private") === "private";
   const topics = (state.knowledge ?? []).filter((k) => !refused(k)).map((k) => k.name);
   const known = new Set((state.knowledge ?? []).map((k) => k.name));
   const note = (text) => el("span", { class: "muted small", text });
-  const choices = [...picked, ...topics.filter((t) => !picked.includes(t))].map((t) => el("label", { class: "check" },
+  const own = (t) => t === lessons && !known.has(t);
+  const choices = [...picked.filter((t) => !own(t)), ...topics.filter((t) => !picked.includes(t))].map((t) => el("label", { class: "check" },
     el("input", { type: "checkbox", value: t, checked: picked.includes(t) || undefined }),
     el("span", {}, t, state.knowledge && !known.has(t) ? note(" · not in your knowledge") : null)));
   $("#worker-context").replaceChildren(...choices,
     ...(!state.knowledge ? [note("Your knowledge couldn't be read. Open this dialog again to add topics.")]
       : choices.length ? [] : [note("You have no knowledge topics yet.")]));
+  offerWorkerLessons(picked.some(own));
+}
+
+/// Offers the lessons topic as the dialog names it now among the topics the edited worker reads,
+/// unless it is one of the others: the worker gets its lessons only from a topic it reads. Whether
+/// it is ticked (`reads`) stays while its name changes; the other choices are left alone.
+function offerWorkerLessons(reads = null) {
+  if (!workerEdit) return;
+  const box = $("#worker-context");
+  const shown = box.querySelector("[data-worker-lessons]");
+  if (reads !== null) workerEdit.readsLessons = reads;
+  else if (shown) workerEdit.readsLessons = shown.querySelector("input").checked;
+  shown?.remove();
+  const topic = $("#worker-lessons").value.trim();
+  // The agent refuses these two as topics of a worker's memory.
+  if (!WORKER_NAME.test(topic) || ["all", "owner-decisions"].includes(topic)) return;
+  if ([...box.querySelectorAll("input")].some((i) => i.value === topic)) return;
+  box.append(el("label", { class: "check", "data-worker-lessons": true },
+    el("input", { type: "checkbox", value: topic, checked: workerEdit.readsLessons || undefined }),
+    el("span", {}, topic, el("span", { class: "muted small", text: " · its lessons topic" }))));
 }
 
 /// What a factory agent's release sets on worker `w`, read-only, with the way to change it.
@@ -705,8 +726,8 @@ function fillWorkerDialog(w) {
   renderWorkerProviders(w?.providers ?? []);
   renderWorkerFolders(w?.folders ?? []);
   $("#worker-workiq").checked = Boolean(w?.workiq);
-  renderWorkerContext(w?.memory?.context ?? []);
   $("#worker-lessons").value = w?.memory?.lessons ?? "";
+  renderWorkerContext(w?.memory?.context ?? [], w?.memory?.lessons ?? "");
   $("#worker-retention").value = String(w?.memory?.retention_days ?? WORKER_RETENTION);
   $("#worker-start").checked = w ? Boolean(w.start_with_owner) : true;
   $("#worker-start-new").hidden = Boolean(w);
@@ -912,5 +933,6 @@ onDialogReady("#worker-dialog", () => {
     workerEdit = null;
     (workerOpener?.isConnected ? workerOpener : edited || $("#add-worker-btn"))?.focus();
   });
+  $("#worker-lessons").addEventListener("input", () => offerWorkerLessons());
   $("#worker-form").addEventListener("submit", submitWorker);
 });

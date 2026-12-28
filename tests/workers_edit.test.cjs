@@ -111,7 +111,7 @@ async function filledIn() {
   // is said, and the topics the worker has still show.
   page.loadOps = async () => { throw new Error("busy"); };
   await edit(tester);
-  assert.deepEqual(choices("#worker-context"), ["*glossary", "*gone"]);
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "*gone", "tester-lessons"]);
   assert.match(words($("#worker-context")), /Your knowledge couldn't be read/);
   $("#worker-dialog").close();
   let reads = 0;
@@ -134,7 +134,7 @@ async function filledIn() {
   assert.deepEqual(choices("#worker-folders"), ["*site", "docs", "*old"]);
   assert.match(words($("#worker-folders")), /old · you no longer share it/);
   assert.ok($("#worker-workiq").checked);
-  assert.deepEqual(choices("#worker-context"), ["*glossary", "*gone", "architecture"], "private decisions aren't offered");
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "*gone", "architecture", "tester-lessons"], "private decisions aren't offered");
   assert.match(words($("#worker-context")), /gone · not in your knowledge/);
   assert.equal($("#worker-lessons").value, "tester-lessons");
   assert.equal($("#worker-retention").value, "30");
@@ -205,6 +205,42 @@ async function onlyChanges() {
   assert.match(words($("#worker-error")), /not what you changed while it was saving/);
   assert.deepEqual(await save(), [["PATCH", "/api/workers/tester", { role: "two" }]]);
   assert.ok(!$("#worker-dialog").open);
+}
+
+async function lessonsTopic() {
+  // A worker gets its lessons only from a topic it reads, so its lessons topic is a choice too.
+  await edit(tester);
+  assert.match(words($("#worker-context")), /tester-lessons · its lessons topic/);
+  await tick("#worker-context", "tester-lessons", true);
+  answers[PATCH] = tester;
+  assert.deepEqual(await save(), [["PATCH", "/api/workers/tester", { memory: { context: ["glossary", "gone", "tester-lessons"] } }]]);
+
+  // Its choice goes by the name typed and keeps its tick; the other choices keep theirs.
+  const reads = { ...tester, memory: { ...tester.memory, context: ["tester-lessons", "glossary"] } };
+  await edit(reads);
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "architecture", "*tester-lessons"]);
+  assert.deepEqual(await save(), [], "shown in another place, it isn't a change");
+  await edit(reads);
+  await tick("#worker-context", "architecture", true);
+  await type("#worker-lessons", "");
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "*architecture"]);
+  // One that is also a topic of the owner's, or can't be one, is no second choice.
+  for (const name of ["architecture", "owner-decisions", "all", "no spaces"]) {
+    await type("#worker-lessons", name);
+    assert.deepEqual(choices("#worker-context"), ["*glossary", "*architecture"], name);
+  }
+  await type("#worker-lessons", "new-lessons");
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "*architecture", "*new-lessons"]);
+  answers[PATCH] = tester;
+  assert.deepEqual(await save(), [["PATCH", "/api/workers/tester",
+    { memory: { context: ["glossary", "architecture", "new-lessons"], lessons: "new-lessons" } }]]);
+
+  // A worker without one gets the choice, unticked, once it is named.
+  await edit({ ...tester, memory: { context: ["glossary"] } });
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "architecture"]);
+  await type("#worker-lessons", "first-lessons");
+  assert.deepEqual(choices("#worker-context"), ["*glossary", "architecture", "first-lessons"]);
+  $("#worker-dialog").close();
 }
 
 async function refusals() {
@@ -393,7 +429,7 @@ async function newAfterEdit() {
 }
 
 (async () => {
-  for (const cases of [filledIn, onlyChanges, refusals, restart, deployedWorker, newAfterEdit]) await cases();
+  for (const cases of [filledIn, onlyChanges, lessonsTopic, refusals, restart, deployedWorker, newAfterEdit]) await cases();
   console.log("ok: Edit… fills in the worker, sends only what changed, says refusals beside their field and offers a restart");
 })().catch((error) => {
   console.error(error);

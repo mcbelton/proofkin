@@ -313,6 +313,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   - **Edit…** opens the same dialog as "Edit NAME" with **Save**, filled in with what the
     worker has: role, providers, folders, Work IQ, memory (the knowledge topics in every
     task, the lessons topic and the days lessons are kept) and **Starts with this agent**.
+    The lessons topic is also one of the topics to tick: the worker gets its lessons with its
+    tasks only when it is ticked.
     The name can't change. The worker keeps its key, squads and allowlist entries. Taking a
     folder off stops the worker sharing it. When a running worker reads a change only when it
     starts, its row says so and offers to restart it. A refused change (a provider you aren't

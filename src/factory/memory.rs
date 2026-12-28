@@ -23,6 +23,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -797,6 +798,13 @@ pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> 
 pub(crate) struct OwnersTopic {
     name: String,
     text: String,
+}
+
+impl OwnersTopic {
+    /// The file `worker` keeps its copy in.
+    pub(crate) fn path_in(&self, worker: &Profile) -> Result<PathBuf> {
+        worker.knowledge().path(&self.name)
+    }
 }
 
 fn owner_of(worker: &Profile) -> Result<&str> {

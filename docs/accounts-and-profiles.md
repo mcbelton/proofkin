@@ -698,7 +698,10 @@ What a digital worker is, and what it does:
   `null` clears the role or the lessons topic, and puts the retention back to 90 days; an
   empty list clears the others.
   - What creating a worker or `proofkin worker memory` refuses is refused here too. The error
-    starts with the setting's name, and nothing in the request is changed.
+    starts with the setting's name, and nothing in the request is changed. When part of a
+    change can't be saved, what was saved of it is put back.
+  - Changes to one worker take turns: of two `folders` lists sent at once, the worker ends up
+    with one or the other, not both.
   - A folder added is shared as the owner shares it, and one taken off is no longer shared.
     One that stays keeps its settings and MCP servers on the worker. The worker's allowlist
     lets its owner give it tasks in the folders it has now.

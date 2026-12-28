@@ -259,7 +259,8 @@ impl KnowledgeBase {
         &self.dir
     }
 
-    fn path(&self, topic: &str) -> Result<PathBuf> {
+    /// The file `topic` is in.
+    pub(crate) fn path(&self, topic: &str) -> Result<PathBuf> {
         validate_name(topic).with_context(|| format!("invalid topic name {topic:?}"))?;
         Ok(self.dir.join(format!("{topic}.md")))
     }

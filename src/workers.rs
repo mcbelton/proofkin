@@ -31,6 +31,7 @@ use crate::llm::{Access, Provider};
 use crate::profile::{InstanceProcess, Profile, ProfileConfig, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share, ShareStore};
+use crate::store::{FileLock, write_atomic_private};
 use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
 /// Longest role, in characters (it goes into every task's prompt).
@@ -317,10 +318,16 @@ pub struct Edited {
 
 /// Changes `owner`'s digital worker `name` as `edit` says, held to what [`create`] and
 /// [`memory::configure`] hold it to. All of it is checked first: a refusal names the field,
-/// and nothing has changed. A folder that stays keeps its settings and MCP servers, also one
-/// its owner no longer shares. The role, providers, folders and memory of a worker that runs
-/// a factory agent's release come from that release, so they are refused.
+/// and nothing has changed. What is saved is put back when the rest can't be. Edits of a worker
+/// take turns, so the folders of one replace those of the one before. A folder that stays keeps
+/// its settings and MCP servers, also one its owner no longer shares. The role, providers,
+/// folders and memory of a worker that runs a factory agent's release come from that release,
+/// so they are refused.
 pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
+    let found = worker_of(owner, name)?;
+    // Held from the first read to the last save.
+    let _shares = FileLock::acquire(&found.shares_path())?;
+    let _config = FileLock::acquire(&found.config_path())?;
     let mut worker = worker_of(owner, name)?;
     let of_release: Vec<&str> = [
         ("role", edit.role.is_some()),
@@ -378,43 +385,42 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
             }
         }
     }
-    let (added, removed) = match &edit.folders {
+    let folders = match &edit.folders {
         Some(names) => folder_changes(owner, &worker, names).context("folders")?,
-        None => Default::default(),
+        None => None,
     };
 
-    memory::copy_topics(&worker, &topics)?;
-    if !added.is_empty() || !removed.is_empty() {
-        change_folders(owner, &worker, &added, &removed)?;
+    worker.config = now.clone();
+    let mut files = vec![worker.shares_path(), worker.config_path()];
+    for topic in &topics {
+        files.push(topic.path_in(&worker)?);
     }
-    if now != was {
-        worker.update_config(|config| {
-            // Only what was asked for: another change saved meanwhile stays.
-            if edit.role.is_some() {
-                config.role.clone_from(&now.role);
-            }
-            if edit.providers.is_some() {
-                config.providers.clone_from(&now.providers);
-            }
-            if edit.workiq.is_some() {
-                config.workiq_from_owner = now.workiq_from_owner;
-            }
-            if edit.start_with_owner.is_some() {
-                config.start_with_owner = now.start_with_owner;
-            }
-            if let Some(asked) = &edit.memory {
-                if asked.context.is_some() {
-                    config.memory.context.clone_from(&now.memory.context);
-                }
-                if asked.lessons.is_some() {
-                    config.memory.lessons.clone_from(&now.memory.lessons);
-                }
-                if asked.retention_days.is_some() {
-                    config.memory.retention_days = now.memory.retention_days;
-                }
-            }
-        })?;
-    }
+    let before = Before::read(files)?;
+    let save = || {
+        if let Some(folders) = &folders {
+            folders.shares.save(&worker.shares_path())?;
+        }
+        memory::copy_topics(&worker, &topics)?;
+        if now != was {
+            worker.write_config()?;
+        }
+        anyhow::Ok(())
+    };
+    let saved = match &folders {
+        // The allowlist is read before anything is saved, and saved last: the settings history
+        // records its change only once the rest is there.
+        Some(folders) => worker
+            .update_trust(|trust| {
+                folders.grant(trust, &owner.name);
+                save()
+            })
+            .map(|_| ()),
+        None => save(),
+    };
+    saved.map_err(|error| before.put_back(error))?;
+    let (added, removed) = folders
+        .map(|folders| (folders.added, folders.removed))
+        .unwrap_or_default();
     Ok(Edited {
         worker,
         changes: changes(&was, &now, &added, &removed),
@@ -440,13 +446,91 @@ pub fn not_set_by_release(worker: &Profile) -> Result<()> {
     Ok(())
 }
 
-/// The folders to share on `worker`, and the names of those to stop sharing, for it to work
-/// in `names`.
+/// Files as they were before an [`edit`] saved any of them; none for one that wasn't there.
+struct Before(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl Before {
+    fn read(files: Vec<PathBuf>) -> Result<Self> {
+        files
+            .into_iter()
+            .map(|path| match std::fs::read(&path) {
+                Ok(bytes) => Ok((path, Some(bytes))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((path, None)),
+                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            })
+            .collect::<Result<_>>()
+            .map(Self)
+    }
+
+    /// Puts back each file that changed, after `error`: the error to answer with, which also
+    /// names the files that couldn't be put back.
+    fn put_back(&self, error: anyhow::Error) -> anyhow::Error {
+        let mut left = Vec::new();
+        for (path, was) in &self.0 {
+            if std::fs::read(path).ok() == *was {
+                continue;
+            }
+            let done = match was {
+                Some(bytes) => write_atomic_private(path, bytes),
+                None => std::fs::remove_file(path).map_err(Into::into),
+            };
+            if let Err(e) = done {
+                left.push(format!("{} ({e:#})", path.display()));
+            }
+        }
+        if left.is_empty() {
+            return error;
+        }
+        error.context(format!(
+            "part of the change was saved and couldn't be undone, in {}",
+            left.join(", ")
+        ))
+    }
+}
+
+/// What an [`edit`] changes about the folders a worker works in.
+struct FolderChanges {
+    added: Vec<Share>,
+    removed: Vec<String>,
+    /// All it shares then, to save.
+    shares: ShareStore,
+}
+
+impl FolderChanges {
+    /// Has `owner` give the worker tasks in the folders it shares then, with the most access its
+    /// owner had and one of them allows.
+    fn grant(&self, trust: &mut TrustStore, owner: &str) {
+        let most = |folders: &[Share]| {
+            folders
+                .iter()
+                .filter(|folder| folder.name != DATA_SHARE)
+                .map(|folder| folder.max_access)
+                .max()
+                .unwrap_or(Access::ReadOnly)
+        };
+        let Some(entry) = trust.peers.iter_mut().find(|p| p.name == owner) else {
+            return;
+        };
+        entry.shares.retain(|name| !self.removed.contains(name));
+        for folder in &self.added {
+            if !entry.shares.contains(&folder.name) {
+                entry.shares.push(folder.name.clone());
+            }
+        }
+        entry.access = entry
+            .access
+            .max(most(&self.added))
+            .min(most(&self.shares.shares));
+    }
+}
+
+/// What changes for `worker` to work in `names`; none when it does already. The caller holds
+/// the lock of its shares until they are saved.
 fn folder_changes(
     owner: &Profile,
     worker: &Profile,
     names: &[String],
-) -> Result<(Vec<Share>, Vec<String>)> {
+) -> Result<Option<FolderChanges>> {
     let mut shares = worker.shares()?;
     let has: Vec<String> = shares
         .shares
@@ -460,54 +544,24 @@ fn folder_changes(
         .cloned()
         .collect();
     let added = folders_given(owner, &new)?;
-    // Tried on a copy: a folder that is gone is refused before anything changes.
-    for folder in &added {
-        share_as_owner(&mut shares, folder)?;
-    }
-    let removed = has
+    let removed: Vec<String> = has
         .into_iter()
         .filter(|name| !names.contains(name))
         .collect();
-    Ok((added, removed))
-}
-
-/// Shares `added` on `worker` and stops sharing `removed`, and has its owner give it tasks in
-/// the folders it shares now, with the most access its owner had and one of them allows.
-fn change_folders(
-    owner: &Profile,
-    worker: &Profile,
-    added: &[Share],
-    removed: &[String],
-) -> Result<()> {
-    let ((), shares) = worker.update_shares(|shares| {
-        for name in removed {
-            shares.remove(name)?;
-        }
-        added
-            .iter()
-            .try_for_each(|folder| share_as_owner(shares, folder))
-    })?;
-    let most = |folders: &[Share]| {
-        folders
-            .iter()
-            .filter(|folder| folder.name != DATA_SHARE)
-            .map(|folder| folder.max_access)
-            .max()
-            .unwrap_or(Access::ReadOnly)
-    };
-    worker.update_trust(|trust| {
-        if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == owner.name) {
-            entry.shares.retain(|name| !removed.contains(name));
-            for folder in added {
-                if !entry.shares.contains(&folder.name) {
-                    entry.shares.push(folder.name.clone());
-                }
-            }
-            entry.access = entry.access.max(most(added)).min(most(&shares.shares));
-        }
-        Ok(())
-    })?;
-    Ok(())
+    if added.is_empty() && removed.is_empty() {
+        return Ok(None);
+    }
+    for name in &removed {
+        shares.remove(name)?;
+    }
+    for folder in &added {
+        share_as_owner(&mut shares, folder)?;
+    }
+    Ok(Some(FolderChanges {
+        added,
+        removed,
+        shares,
+    }))
 }
 
 /// What changed on a worker from `was` to `now`, in words.

@@ -1500,6 +1500,96 @@ async fn an_edit_refused_for_one_setting_changes_nothing_and_names_it() {
     agent.shutdown().await;
 }
 
+/// Two edits that each replace a worker's folders, asked for at once: the worker ends up with
+/// the folders of the later one, also on its allowlist, not with both lists together.
+#[tokio::test]
+async fn folder_lists_sent_at_once_replace_each_other() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("racing-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("racing-owner", bin.path()).await;
+    let spec = json!({ "name": "racing-helper" });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("racing-helper").unwrap();
+
+    // Both are under way before either can save.
+    let held = proofkin::store::FileLock::acquire(&helper.shares_path()).unwrap();
+    let edit = |folder: &'static str| {
+        let body = json!({ "folders": [folder] });
+        ui.call("PATCH", "/api/workers/racing-helper", body)
+    };
+    let (desk, lab, ()) = tokio::join!(edit("desk"), edit("lab"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    });
+    assert_eq!((desk.0, lab.0), (200, 200), "{desk:?} {lab:?}");
+
+    let last = workers::folders(&helper);
+    assert!(last == ["desk"] || last == ["lab"], "{last:?}");
+    let trust = helper.trust().unwrap();
+    let granted = &trust.get_by_name("racing-owner").unwrap().shares;
+    assert_eq!(granted, &["data".to_owned(), last[0].clone()]);
+    let first = if last == ["desk"] { "lab" } else { "desk" };
+    let audited = edits_in_audit(&ui, "racing-helper", "racing-owner").await;
+    let added = json!([format!("folder {first} added")]);
+    let replaced = json!([
+        format!("folder {} added", last[0]),
+        format!("folder {first} removed")
+    ]);
+    assert_eq!(audited.len(), 2, "{audited:?}");
+    assert!(
+        audited.contains(&added) && audited.contains(&replaced),
+        "{audited:?}"
+    );
+    agent.shutdown().await;
+}
+
+/// An edit that can't be saved whole leaves every file of the worker's profile as it was, and
+/// records nothing: when its allowlist can't be read, and when saving fails once its folders and
+/// one of its topics are saved.
+#[tokio::test]
+async fn an_edit_that_fails_while_it_is_saved_is_undone() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("undoing-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("undoing-owner", bin.path()).await;
+    let spec = json!({ "name": "undoing-helper", "role": "Reviews", "folders": ["desk"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("undoing-helper").unwrap();
+    let knows = helper.knowledge();
+    knows.write("glossary", "An older copy.", "").unwrap();
+    let body = json!({
+        "role": "Release notes", "folders": ["lab"],
+        "memory": { "context": ["glossary", "architecture"] },
+    });
+
+    // The new topic, architecture, can't be recorded there, after glossary was written.
+    let sharing = knows.dir().join(proofkin::knowledge::scope::FILE);
+    for broken in [helper.trust_path(), sharing] {
+        let good = std::fs::read(&broken).unwrap();
+        std::fs::write(&broken, "{").unwrap();
+        let before = saved(&helper);
+        let (status, refused) = ui
+            .call("PATCH", "/api/workers/undoing-helper", body.clone())
+            .await;
+        assert_eq!(status, 400, "{}: {refused}", broken.display());
+        assert!(
+            saved(&helper) == before,
+            "changed though refused: {refused}"
+        );
+        std::fs::write(&broken, good).unwrap();
+    }
+    let audited = edits_in_audit(&ui, "undoing-helper", "undoing-owner").await;
+    assert!(audited.is_empty(), "{audited:?}");
+
+    let (status, edited) = ui.call("PATCH", "/api/workers/undoing-helper", body).await;
+    assert_eq!(status, 200, "nothing else was wrong with it: {edited}");
+    assert_eq!(edited["folders"], json!(["lab"]));
+    agent.shutdown().await;
+}
+
 /// A worker that runs a factory agent's release gets its role, providers, folders and memory
 /// from it, so an edit of any of them is refused and says where to change them; its Work IQ
 /// use and whether it starts with its owner can still change.
