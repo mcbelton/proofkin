@@ -826,14 +826,35 @@ pub async fn kept_account(
 /// `repo-accounts.json` of `profile` (a digital worker's owner's) keeps it: `None` when it was
 /// connected to none, and the profile's GitHub account reaches it.
 pub fn kept_github(profile: &Profile, host: &str, slug: &str) -> Result<Option<Connected>> {
+    Ok(kept_github_accounts(profile)?.into_iter().find(|kept| {
+        kept.repo.host.eq_ignore_ascii_case(host) && kept.repo.slug.eq_ignore_ascii_case(slug)
+    }))
+}
+
+/// Every repository connected to a GitHub account, with that account, as the
+/// `repo-accounts.json` of `profile` (a digital worker's owner's) keeps them.
+pub fn kept_github_accounts(profile: &Profile) -> Result<Vec<Connected>> {
     let owner = profile.account_profile()?;
-    Ok(RepoAccounts::load(&owner.dir)?
-        .accounts
-        .into_iter()
-        .find(|kept| {
-            kept.repo.host.eq_ignore_ascii_case(host) && kept.repo.slug.eq_ignore_ascii_case(slug)
-        })
-        .filter(|kept| kept.account.host() == RepoHost::Github))
+    let mut kept = RepoAccounts::load(&owner.dir)?.accounts;
+    kept.retain(|kept| kept.account.host() == RepoHost::Github);
+    Ok(kept)
+}
+
+/// The token of an account a repository on `host` was connected to, for calls to `host` that
+/// are about no repository: of an account gh (`cli`) signed in if there is one, else a
+/// repository's own token. `None`: no repository there has an account whose token can be read.
+pub(crate) async fn github_token_on(profile: &Profile, host: &str, cli: &Cli) -> Option<String> {
+    let owner = profile.account_profile().ok()?;
+    let mut kept = kept_github_accounts(&owner).ok()?;
+    kept.retain(|kept| kept.repo.host.eq_ignore_ascii_case(host));
+    kept.sort_by_key(|kept| kept.account.keeps_token());
+    let store = OsCredentialStore::new(owner);
+    for Connected { repo, account } in &kept {
+        if let Ok(token) = token(repo, account, &store, cli).await {
+            return Some(token);
+        }
+    }
+    None
 }
 
 /// The GitHub account the linked repository `slug` on `host` is reached with, as git and the

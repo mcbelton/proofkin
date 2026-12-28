@@ -1,0 +1,43 @@
+//! The boss's GitHub client for one of its plan's pull requests: every call it makes to have
+//! peers review or approve one goes to that pull request's own host, with the account that
+//! reaches its repository (#4424).
+
+use crate::profile::Profile;
+use crate::repo_account::{self, Cli};
+use crate::tracker::GhApi;
+
+/// How the boss reaches a pull request's repository.
+pub(super) enum BossHub {
+    /// With the account of a pull request step's own calls: the one the repository was
+    /// connected to, else the profile's, when that is on the repository's host.
+    Account(GhApi),
+    /// With none on its host, or one whose token can't be read (gh signed it out, say): why no
+    /// peer is asked, for the step's card. No other host's account stands in, as the same
+    /// `owner/repo` there is another repository.
+    NoAccount(String),
+}
+
+/// The boss's client for the pull requests of `slug` on `host`, as `profile` is signed in now.
+pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyhow::Result<BossHub> {
+    let profile = profile.reload()?;
+    let on_host = repo_account::github_account_for(&profile, host, slug)?
+        .is_some_and(|(account_host, _)| account_host.eq_ignore_ascii_case(host));
+    if !on_host {
+        return Ok(BossHub::NoAccount(format!(
+            "the boss isn't signed in to GitHub on {host}"
+        )));
+    }
+    let creds = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
+        Ok(creds) => creds,
+        Err(error) => {
+            let why = format!("the boss can't use its GitHub account on {host}: {error:#}");
+            return Ok(BossHub::NoAccount(crate::redact::redact(&why).0));
+        }
+    };
+    anyhow::ensure!(
+        creds.host.eq_ignore_ascii_case(host),
+        "the boss's GitHub account is on {} now, not on {host}",
+        creds.host
+    );
+    Ok(BossHub::Account(GhApi::new(creds)))
+}

@@ -45,7 +45,12 @@ clones the repository with it.
 The repository is then reached with its account, on its own host (issue #2191): a pull request
 step's pushes (git gets the token as an HTTP header for that host only), its pull request and
 review and CI-fix rounds, its clone's updates, the author of the commits made in its folder
-(see [pull request steps](pull-request-steps.md)),
+(see [pull request steps](pull-request-steps.md)), the boss's requests that peers review and
+approve it (issue #4424, on the pull request's own host, never the profile's account on
+another host; only peers whose own profile's GitHub account is on that host are asked, and
+with no account there itself the boss asks none), the checks of
+[peers' accounts](internet-p2p.md#proven-github-accounts) on that host when it isn't github.com
+and the profile's account isn't there,
 and the boss's merges, which stop if the account changes meanwhile. So one profile can work on
 repositories of several accounts and hosts, such as one on github.com with its own GitHub
 account and one on a GHE.com host with another. A digital worker reaches a repository with the
