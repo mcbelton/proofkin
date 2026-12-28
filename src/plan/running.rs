@@ -3147,6 +3147,7 @@ pub(crate) async fn run_plan_reporting(
                             task.fan_in = None;
                             started_from = None;
                             patch_from = Some(step.id.clone());
+                            goes_on = true;
                         }
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
@@ -3162,6 +3163,7 @@ pub(crate) async fn run_plan_reporting(
                         task.kept_work = true;
                         started_from = None;
                         patch_from = Some(step.id.clone());
+                        goes_on = true;
                         again = Some(card);
                     }
                     let route = routes.get(&step.id);

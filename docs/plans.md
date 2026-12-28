@@ -2145,9 +2145,10 @@ members ([#4402](https://github.com/mcbelton/proofkin/issues/4402)). The boss re
 newest 200 [run ledgers](run-ledger.md), counting the placement that passed. If that
 placement went on from the one before it, it counts the time of both, and so on back: a
 step that **Try again now** runs from its kept work, one handed to another member with its
-work, or a pull request taken over. Earlier tries don't count when the step started over,
-as a model step does when a resume runs it again, nor does work reused on resume. It uses
-the time charged to `timeout=`. Where the ledger lacks that clock reading, or the boss
+work, one done again from its work for changes asked for or problems found in it, a branch
+made again from kept work, or a pull request taken over. Earlier tries don't count when the
+step started over, as a model step does when a resume runs it again, nor does work reused on
+resume. It uses the time charged to `timeout=`. Where the ledger lacks that clock reading, or the boss
 restarted during the task, it estimates from model, CI and other task time, excluding
 queue, pause, sleep and post-model check time. That estimate can't separate out merge holds
 or time merging the base branch. Missing or unreadable records are skipped.

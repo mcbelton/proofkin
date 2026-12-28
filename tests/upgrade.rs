@@ -3159,6 +3159,15 @@ async fn a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_
           and is offline"
         ]
     );
+    // The ledger says review's task went on from its earlier work, and ship's started (#4402).
+    let ledger = proofkin::run_ledger::RunLedger::load(&profile.runs_dir(), &second.id).unwrap();
+    let went_on = |id: &str| -> Vec<_> {
+        (ledger.steps[id].executions.iter())
+            .map(|task| (task.member.as_str(), task.continues))
+            .collect()
+    };
+    assert_eq!(went_on("review"), [("other", true)]);
+    assert_eq!(went_on("ship"), [("other", false)]);
     boss.shutdown().await;
 }
 

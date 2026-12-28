@@ -14,7 +14,9 @@
       "claim": "The run ledger records when a placement went on from the kept work or the open pull request of the one before it, and a passing step's measured time counts every placement it went on from, across runs (#4402). A placement that started over counts alone.",
       "tests": [
         "lib::plan::role_times::a_pass_that_went_on_from_earlier_placements_counts_their_time_too",
-        "lib::plan::running::a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout"
+        "lib::plan::running::a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout",
+        "agents::a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_was",
+        "upgrade::a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_while_its_branchs_member_is_offline"
       ]
     },
     {
