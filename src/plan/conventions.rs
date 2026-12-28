@@ -101,7 +101,7 @@ use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::models::policy::Work;
 use crate::profile::{PlanChecks, Profile, validate_name};
-use crate::project::Project;
+use crate::project::{Project, StepRepo};
 use crate::pulls::approvals::path_matches;
 use crate::skills::Skills;
 
@@ -825,6 +825,15 @@ impl Unread {
     }
 }
 
+/// Plan conventions that couldn't be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The repository they are of; none when a list of repositories can't be read.
+    pub repo: Option<StepRepo>,
+    /// Why, naming the repository or the list.
+    pub why: String,
+}
+
 /// The plan conventions of a profile's linked repositories, and what drafting needs to
 /// apply their waits: the plans running here, those of them that haven't started, and the
 /// open pull requests of the repositories whose plans wait on overlapping work.
@@ -832,7 +841,7 @@ impl Unread {
 pub struct Linked {
     pub repos: Vec<RepoConventions>,
     /// The conventions files that couldn't be used, with why.
-    pub left_out: Vec<String>,
+    pub left_out: Vec<LeftOut>,
     /// Where each of [`Self::repos`] was read, when it was read at a commit of its
     /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
     pub read_at: Vec<ReadAt>,
@@ -990,8 +999,10 @@ impl Linked {
         let listed = RepoStore::load(&profile.repos_path());
         let broken = listed.is_err();
         let mut store = listed.unwrap_or_else(|e| {
-            left.left_out
-                .push(format!("the linked repositories: {e:#}"));
+            left.left_out.push(LeftOut {
+                repo: None,
+                why: format!("the linked repositories: {e:#}"),
+            });
             RepoStore::default()
         });
         let Some(project) = project else {
@@ -1005,8 +1016,10 @@ impl Linked {
         let copies = crate::repo_connect::reading_copies(profile)
             .and_then(|path| RepoStore::load(&path))
             .map_err(|e| {
-                left.left_out
-                    .push(format!("Connect a repository's copies: {e:#}"));
+                left.left_out.push(LeftOut {
+                    repo: None,
+                    why: format!("Connect a repository's copies: {e:#}"),
+                });
             });
         for named in missing {
             let copy = copies.as_ref().map(|copies| {
@@ -1032,7 +1045,13 @@ impl Linked {
                             continue;
                         }
                         Err(e) => {
-                            left.left_out.push(format!("{e:#}"));
+                            left.left_out.push(LeftOut {
+                                repo: Some(StepRepo {
+                                    host: Some(copy.host.clone()),
+                                    slug: copy.slug.clone(),
+                                }),
+                                why: format!("{e:#}"),
+                            });
                             "Connect a repository's copy of it can't be read on this machine"
                         }
                     }
@@ -1049,18 +1068,23 @@ impl Linked {
 
     /// These, of `project`'s repositories only, for a plan the model put in it. Those of its
     /// repositories the draft didn't look in, as it was asked for in no project or another, are
-    /// [`Self::unread`] too.
+    /// [`Self::unread`] too. [`Self::left_out`] keeps why a list of repositories couldn't be
+    /// read, as it may have had some of them.
     pub(crate) fn within(&self, project: &Project) -> Self {
         let mut within = self.clone();
         within.in_project = true;
         within.repos.retain(|r| project.links(&r.host, &r.repo));
         within.read_at.retain(|r| project.links(&r.host, &r.repo));
         within.unread.retain(|r| {
-            let repo = crate::project::StepRepo {
+            let repo = StepRepo {
                 host: r.host.clone(),
                 slug: r.repo.clone(),
             };
             project.rank(&repo).is_some()
+        });
+        within.left_out.retain(|left| {
+            let repo = left.repo.as_ref();
+            repo.is_none_or(|repo| project.rank(repo).is_some())
         });
         let missing = self.looked_in.as_ref().map(|repos| project.unlinked(repos));
         for named in missing.unwrap_or_default() {
@@ -1115,8 +1139,13 @@ impl Linked {
             repo: repo.slug.clone(),
             why: format!("its {FILE} can't be used"),
         });
-        self.left_out
-            .push(format!("{} ({}): {FILE}: {error:#}", repo.name, repo.slug));
+        self.left_out.push(LeftOut {
+            repo: Some(StepRepo {
+                host: Some(repo.host.clone()),
+                slug: repo.slug.clone(),
+            }),
+            why: format!("{} ({}): {FILE}: {error:#}", repo.name, repo.slug),
+        });
     }
 
     /// The conventions of the repositories linked in `store`, as each repository's branch has
@@ -1423,7 +1452,7 @@ impl Linked {
             .map(|unread| format!("Checked without the plan conventions of {}", unread.text()));
         let left_out = self.left_out.iter();
         unread
-            .chain(left_out.map(|why| format!("Plan conventions left out: {why}")))
+            .chain(left_out.map(|left| format!("Plan conventions left out: {}", left.why)))
             .map(|message| Problem {
                 step: None,
                 claim: None,
@@ -1580,8 +1609,8 @@ impl Linked {
                 text += &format!("\n{}\n", crate::redact::redact(&c.text).0);
             }
         }
-        for why in &self.left_out {
-            text += &format!("\nLeft out: {why}\n");
+        for left in &self.left_out {
+            text += &format!("\nLeft out: {}\n", left.why);
         }
         text
     }
@@ -3400,9 +3429,15 @@ mod tests {
         assert!(linked.repos.is_empty());
         assert_eq!(
             linked.left_out,
-            [format!(
-                "app (acme/app): {FILE}: checks: takes local, ci or auto, got \"sometimes\""
-            )]
+            [LeftOut {
+                repo: Some(StepRepo {
+                    host: Some("github.com".into()),
+                    slug: "acme/app".into(),
+                }),
+                why: format!(
+                    "app (acme/app): {FILE}: checks: takes local, ci or auto, got \"sometimes\""
+                ),
+            }]
         );
     }
 

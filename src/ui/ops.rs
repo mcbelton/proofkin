@@ -338,8 +338,8 @@ pub(super) async fn apply_plan_conventions(
     // For a plan in a project, these have what was left out too.
     let unread = conventions.unread_notes();
     if unread.is_empty() {
-        for why in &conventions.left_out {
-            notes.push(format!("Plan conventions left out: {why}"));
+        for left in &conventions.left_out {
+            notes.push(format!("Plan conventions left out: {}", left.why));
         }
     }
     notes.extend(unread.into_iter().map(|problem| problem.message));

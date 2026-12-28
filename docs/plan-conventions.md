@@ -237,7 +237,8 @@ own is read from its files, as before, with no commit to name.
 The boss brings each of these clones up to date before it reads them: it fetches the
 repository's branch and moves the clone up to it where that is safe. Before a draft it
 updates the clone of every linked repository; before the plan check, the clone of each
-repository the plan's folders use; and while it runs, every linked clone every 10 minutes.
+repository the plan's folders use, and of each repository of its project; and while it runs,
+every linked clone every 10 minutes.
 Connect a repository's copies of the projects' repositories are updated every 10 minutes too, as
 a [scheduled](plans.md#scheduled-plans) or resumed run reads them as they are, and before a draft
 or a check of a plan in their project. `proofkin schedule add` does so for a plan in a project
@@ -279,9 +280,9 @@ a draft and a plan check use depends on whether the plan is for a
 - **Without a project**, they use the conventions of every repository the profile links, as
   before.
 - **When the model picks the project** of a draft asked for in none, its prompt had every linked
-  repository's conventions, but the draft gets, and its header names, that project's only. The
-  header says which of the project's repositories weren't read. To have the model told only the
-  project's conventions, ask for the draft in that project.
+  repository's conventions, but the draft gets, and its header and warnings name, that
+  project's only. The header says which of the project's repositories weren't read. To have the
+  model told only the project's conventions, ask for the draft in that project.
 - **The header names the ones used.** The draft's `// Drafted with the plan conventions of
   ...` lines name only the repositories whose conventions it read, so with a project they name
   only that project's repositories.

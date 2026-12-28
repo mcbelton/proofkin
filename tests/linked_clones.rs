@@ -463,23 +463,29 @@ async fn a_draft_for_a_project_brings_connects_copy_of_its_repository_up_to_date
 /// Issue #4421: only peers hold acme/app, whose newer commit adds plan conventions. With no web
 /// UI, the check `schedule add` makes of a plan in its project brings Connect's copy up to date
 /// first, and warns where the plan departs from them; that of a plan in no project leaves the
-/// copy as it is.
+/// copy as it is. The copy is brought up to date too when the plan's folder has another name
+/// than it, as no peer is there to say which repository the folder is of.
 #[tokio::test]
 async fn scheduling_a_projects_plan_with_no_web_ui_reads_the_conventions_added_since() {
-    let linked = Linked::held_by_peers();
-    linked.push(
-        &[(".proofkin/plan-conventions.md", "---\nchecks: ci\n---\n")],
-        "Plan conventions",
-    );
-    let old = Linked::head(&linked.clone_path());
-    let new = Linked::head(&linked.seed());
-    for (project, head, warned) in [("", &old, false), ("project: shop\n", &new, true)] {
-        let plan = format!("{project}track: off\nchecks: local\nfix @w1:app Fix the bug");
+    for (project, folder, updated, warned) in [
+        ("", "app", false, false),
+        ("project: shop\n", "app", true, true),
+        ("project: shop\n", "backend", true, false),
+    ] {
+        let linked = Linked::held_by_peers();
+        linked.push(
+            &[(".proofkin/plan-conventions.md", "---\nchecks: ci\n---\n")],
+            "Plan conventions",
+        );
+        let old = Linked::head(&linked.clone_path());
+        let new = Linked::head(&linked.seed());
+        let head = if updated { new } else { old };
+        let plan = format!("{project}track: off\nchecks: local\nfix @w1:{folder} Fix the bug");
         let schedule = Schedule::new("nightly", "daily 02:00", &plan, "test").unwrap();
         let said = ui::check_schedule_plan(&linked.profile, &schedule)
             .await
             .unwrap();
-        assert_eq!(&Linked::head(&linked.clone_path()), head, "{plan}");
+        assert_eq!(Linked::head(&linked.clone_path()), head, "{plan}");
         let departs = |line: &String| line.contains("the plan conventions of app (acme/app)");
         assert_eq!(
             said.warnings.iter().any(departs),

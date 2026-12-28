@@ -3,7 +3,7 @@
     {
       "id": "PROJECT-COPIES-CURRENT-4421",
       "area": "plans",
-      "claim": "The copy Connect a repository keeps of a repository of a project that only peers hold is brought up to date with the linked clones while the boss runs, once however many projects have it, so a scheduled run follows the plan conventions its repository changed after the plan was scheduled. With no web UI, proofkin schedule add brings it up to date before it checks a plan in the project, and leaves it as it is for a plan in no project (issue #4421).",
+      "claim": "The copy Connect a repository keeps of a repository of a project that only peers hold is brought up to date with the linked clones while the boss runs, once however many projects have it, so a scheduled run follows the plan conventions its repository changed after the plan was scheduled. With no web UI, proofkin schedule add brings it up to date before it checks a plan in the project, even one whose folder has another name than the copy, and leaves it as it is for a plan in no project (issue #4421).",
       "tests": [
         "linked_clones::a_scheduled_run_follows_conventions_changed_after_its_plan_was_scheduled",
         "linked_clones::scheduling_a_projects_plan_with_no_web_ui_reads_the_conventions_added_since"

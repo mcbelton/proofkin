@@ -697,8 +697,8 @@ starts no task in them, and you needn't `repo sync`.
 - **Before it drafts a plan** (or **Improve this workflow…** suggests changes to one): the
   clone of every linked repository, as the drafter reads all their plan conventions.
 - **Before it checks a plan or starts a run**: the clone of each linked repository the
-  plan's folders use, whether in the web UI, in the console's `/plan` or for another agent
-  over MCP or A2A.
+  plan's folders use, and of each repository of the plan's project, whether in the web UI, in
+  the console's `/plan` or for another agent over MCP or A2A.
 - **Every 10 minutes** while it runs, with the web UI or in the console: every linked clone,
   and the copies it reads of
   [projects' repositories only peers hold](plan-conventions.md#where-the-drafter-finds-them),

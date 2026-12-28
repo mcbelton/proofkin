@@ -604,7 +604,8 @@ impl Available {
         let tracker = Plan::parse(&text)
             .ok()
             .and_then(|plan| self.plans_tracker(&plan));
-        let applied = self.conventions_for(&text).apply(
+        let conventions = self.conventions_for(&text);
+        let applied = conventions.apply(
             &text,
             &owner_words(request),
             &self.peers,
@@ -612,8 +613,8 @@ impl Available {
             tracker.as_deref(),
         );
         let mut notes = applied.notes;
-        for why in &self.conventions.left_out {
-            notes.push(format!("Plan conventions left out: {why}"));
+        for left in &conventions.left_out {
+            notes.push(format!("Plan conventions left out: {}", left.why));
         }
         let warnings = notes
             .into_iter()
@@ -3063,10 +3064,12 @@ mod tests {
     /// the plan conventions of that project's repositories only: acme/app's `verify:` in shop,
     /// and none in site, of acme/docs. Its first lines name only theirs: a repository the draft
     /// didn't look in as not read, and one it found none in, acme/bare, not at all. A plan in no
-    /// project names none as not read, as before.
+    /// project names none as not read, as before. Its warnings give the error of acme/broken's
+    /// file only in that repository's project and in no project, and always that a list of
+    /// repositories couldn't be read.
     #[tokio::test]
     async fn a_draft_the_model_puts_in_a_project_follows_that_projects_conventions_only() {
-        use crate::plan::conventions::{Conventions, ReadAt, RepoConventions, Unread};
+        use crate::plan::conventions::{Conventions, LeftOut, ReadAt, RepoConventions, Unread};
 
         const APP: &str =
             "// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)\n";
@@ -3123,6 +3126,19 @@ mod tests {
                     repo: "acme/broken".into(),
                     why: "its file can't be used".into(),
                 }],
+                left_out: vec![
+                    LeftOut {
+                        repo: None,
+                        why: "a list".into(),
+                    },
+                    LeftOut {
+                        repo: Some(crate::project::StepRepo {
+                            host: Some("github.com".into()),
+                            slug: "acme/broken".into(),
+                        }),
+                        why: "broken (acme/broken)".into(),
+                    },
+                ],
                 looked_in: Some(looked.to_vec()),
                 ..Linked::default()
             };
@@ -3144,6 +3160,16 @@ mod tests {
                 .take_while(|line| line.starts_with("// Drafted with"))
                 .collect();
             assert_eq!(named, header, "{project}{}", drafted.plan);
+            let left_out: Vec<&str> = drafted
+                .problems
+                .iter()
+                .filter_map(|p| p.message.strip_prefix("Plan conventions left out: "))
+                .collect();
+            let told: &[&str] = match project {
+                "" | "project: broken\n" => &["a list", "broken (acme/broken)"],
+                _ => &["a list"],
+            };
+            assert_eq!(left_out, told, "{project}{:?}", drafted.problems);
         }
     }
 

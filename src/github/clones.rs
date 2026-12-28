@@ -195,8 +195,9 @@ impl Clones {
 
     /// Brings the clones of the linked repositories `plan`'s steps' folders use up to date
     /// (see [`of_plan`]), before the plan check reads their plan conventions and skills or a
-    /// run's start looks its skills up in them, and so the copies [`Self::update_all`] does for
-    /// its project. A clone a task works in is read as it is.
+    /// run's start looks its skills up in them. For a plan in a project, so are the clones and
+    /// copies of all its repositories, as the check reads them whatever its folders are named
+    /// (#4421). A clone a task works in is read as it is.
     pub async fn update_plan(
         &self,
         plan: &Plan,
@@ -205,8 +206,8 @@ impl Clones {
     ) -> Updated {
         let project = crate::project::named_by(&self.profile, plan);
         let repos = self.repos_with_copies(project.as_ref());
-        self.update(of_plan(&repos, plan, peers, squads), true)
-            .await
+        let used = of_plan(&repos, plan, project.as_ref(), peers, squads);
+        self.update(used, true).await
     }
 
     /// Brings every linked repository's clone up to date, and the copies the conventions of any
@@ -366,10 +367,12 @@ async fn kept(repo: &Repo, head: Option<String>, why: String) -> Kept {
 /// The repositories of `repos` whose clones `plan` reads, each once: those its steps'
 /// folders are linked as, whose skills the steps may name, and those the peers its steps run
 /// on share the folders of (see [`crate::project::step_repo`]), whose plan conventions they
-/// follow.
+/// follow; then those of its `project`, which a folder of another name may be of while no peer
+/// says so.
 fn of_plan<'a>(
     repos: &'a [Repo],
     plan: &Plan,
+    project: Option<&Project>,
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Vec<&'a Repo> {
@@ -385,6 +388,13 @@ fn of_plan<'a>(
                     .as_ref()
                     .is_some_and(|shared| shared.slug.eq_ignore_ascii_case(&repo.slug));
             if reads && !used.iter().any(|u| u.path == repo.path) {
+                used.push(repo);
+            }
+        }
+    }
+    if let Some(project) = project {
+        for repo in repos {
+            if project.links(&repo.host, &repo.slug) && !used.iter().any(|u| u.path == repo.path) {
                 used.push(repo);
             }
         }
