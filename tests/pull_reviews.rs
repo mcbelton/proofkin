@@ -19197,15 +19197,25 @@ fn an_accepted_review_retry_says_when_its_threads_were_resolved_before_its_round
             f.state["ci"] = json!("SUCCESS");
             f.state["mergeStateStatus"] = json!("BLOCKED");
             f.save();
-            wait_for("the card to offer a review round", || {
+            // A look that read CI before the change and the threads after it offers a round too,
+            // but the next look changes that offer, so an ask for it would be refused.
+            wait_for("the card to offer a review round once CI passed", || {
                 run.updates.lock().unwrap().iter().any(|p| {
-                    p.retry && p.address_reviews && p.text.contains("you can ask for another round")
+                    p.retry
+                        && p.address_reviews
+                        && p.ci == Some(Ci::Passing)
+                        && p.text.contains("you can ask for another round")
                 })
             })
             .await;
+            // A look that can't read GitHub takes the card's offer back until the next one can,
+            // so a look that began before is held until the boss has sent the ask.
+            let look = api.ask_before_change(&f, "/api/pr/retry").await;
             f.actions.fail_confirms.store(true, Ordering::SeqCst);
-            let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
-            assert_eq!(status, 200, "{body}");
+            look.resume.notify_one();
+            // The ask outlives the look that fails next, and the round it then starts.
+            run.says("waiting for GitHub to report the pull request's state: the fake GitHub")
+                .await;
             run.says("couldn't confirm the head before addressing reviews")
                 .await;
             api.refuses("/api/pr/retry", "hasn't answered the previous request yet")
