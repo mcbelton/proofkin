@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-NEW-TOPIC-4329",
+      "area": "ui",
+      "claim": "New topic, in the Knowledge panel, saves a topic from text written in a Markdown box with a safe preview, from a file of at most 10 MB, or from a link. It says the size the topic will keep, its source note included, as it is typed, or the one the agent answers for a file or a link, and says when it is over the 24,000 characters a step's context= takes. A new topic is shared with Own peers unless another scope or Personal is chosen, which is saved once the topic is.",
+      "tests": [
+        "ui::new_topic_saves_text_a_file_or_a_link_with_its_size_and_sharing"
+      ]
+    }
+  ]
+}

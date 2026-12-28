@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-EDIT-WRITERS-4329",
+      "area": "ui",
+      "claim": "The plan-lessons and owner-decisions topics keep their own editors in place of Edit, and say so. A topic a stand-in source writes says its next refresh replaces an edit, and ops-summary says the next proofkin kb learn does, in the topic's dialog and in Edit.",
+      "tests": [
+        "ui::a_topic_another_feature_writes_keeps_its_own_editor_or_says_what_replaces_an_edit"
+      ]
+    }
+  ]
+}

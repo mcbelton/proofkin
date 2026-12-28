@@ -66,6 +66,8 @@ async function loadOps({ settle = false, refresh = false } = {}) {
   }
   state.knowledge = ops.knowledge;
   renderKnowledge();
+  // The filter's words stay, and are looked for again in what changed.
+  if (kbFilter().words) askKbFilter();
   // What other people's agents shared with their tasks here, waiting for you (#1551).
   await loadReceivedKnowledge();
 }
@@ -106,12 +108,16 @@ function renderMonitors() {
   if (monitors.length && !shown.length) list.append(paneSectionNone());
 }
 
-/** Knowledge's topics (state.knowledge), as its toolbar (ui/pane-sections.js) filters and sorts
- * them, each carrying what the pane's find bar (ui/pane-find.js) reads. */
+/** Knowledge's topics (state.knowledge), the ones that have the filter's words (kbFilter), as
+ * its toolbar (ui/pane-sections.js) filters and sorts them, each carrying what the pane's find
+ * bar (ui/pane-find.js) reads. */
 function renderKnowledge() {
   const topics = state.knowledge ?? [];
   $("#kb-count").textContent = topics.length;
-  const shown = typeof paneSectionShow === "function" ? paneSectionShow("knowledge", topics, renderKnowledge) : topics;
+  const found = kbFiltered(topics);
+  showKbFilter(topics, found);
+  const shown = typeof paneSectionShow === "function"
+    ? paneSectionShow("knowledge", found, renderKnowledge, { count: topics.length }) : found;
   const kb = $("#kb-list");
   kb.replaceChildren(...(topics.length ? shown.map((k, i) => {
     // Imported from Microsoft 365: its labels decide which peers it may go to.
@@ -131,7 +137,9 @@ function renderKnowledge() {
     return typeof paneFindTag === "function" ? paneFindTag(line, paneFindKnowledgeRecord(k)) : line;
   }) :
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
-  if (topics.length && !shown.length) kb.append(paneSectionNone());
+  if (topics.length && !found.length) {
+    kb.append(el("li", { class: "empty muted small" }, "No topic has all the filter's words. Clear the filter to see them all."));
+  } else if (topics.length && !shown.length) kb.append(paneSectionNone());
 }
 
 /** A Knowledge or Skills line's button, opening its topic or skill with `onclick`, and its
@@ -404,6 +412,765 @@ async function submitKbImport(e) {
     button.textContent = "Import topic";
     if (dialog.open && focusLost()) (imported ? $("#kb-import-cancel") : button).focus();
   }
+}
+
+/** How many characters `text` has as the agent counts them: one for an emoji too. */
+function countChars(text) {
+  let chars = 0;
+  for (const _ of text) chars++;
+  return chars;
+}
+
+/** How many characters of a step's context= topic `name` would take with `text`, before it is
+ * saved: as the agent puts it there (knowledge::section), under a heading and in an envelope
+ * whose tags are escaped in the text. What only the agent takes out, secrets and hidden
+ * characters, isn't: once saved, its answer's `context_chars` says the size. */
+function topicContextChars(name, text) {
+  const inside = text.trim()
+    .replace(/<[\s\u200C\u200D]*\/[\s\u200C\u200D]*external_content\b/gi, "<\\/external_content")
+    .replace(/<[\s\u200C\u200D]*external_content\b/gi, "<\\external_content");
+  return countChars(`\n### Knowledge: ${name}\n<external_content source="knowledge:${name}">\n${inside}\n</external_content>\n`);
+}
+
+/** What to say of a topic that takes `contextChars` characters of a step's context= when that is
+ * over the 24,000 there are (knowledge::MAX_CONTEXT_CHARS), or "". */
+function topicTooLong(contextChars) {
+  return contextChars > 24000
+    ? "This is over the 24,000 characters a step's context= takes, with the lines the agent puts around it, so plan steps leave the topic out: shorten it, or split it into topics."
+    : "";
+}
+
+/** A knowledge topic's text box, `id`, with its Markdown preview (ui/md-preview.js) and, as it
+ * changes, the size the topic will keep, with a note when it is over what context= takes. New
+ * topic writes a topic with it, and Edit changes one: `name` gives the topic's name, and `whole`
+ * the whole topic, whose size it is, for the box's text. Returns `node`, to show, `input`, the
+ * text box, whose value a script may set, and `size`, which counts again. */
+function topicEditor(id, name, whole) {
+  const input = el("textarea", { id, rows: "12", spellcheck: "true", "aria-describedby": `${id}-size` });
+  const size = el("p", { class: "muted small", id: `${id}-size` });
+  const long = el("p", { class: "warn-text small", id: `${id}-long`, role: "status" });
+  const node = el("div", { class: "field" }, el("label", { for: id, text: "Text" }), input, size, long);
+  const show = () => {
+    const text = whole(input.value);
+    size.textContent = `Size: ${knowledgeChars(countChars(text))}`;
+    const said = topicTooLong(topicContextChars(name(), text));
+    // Said once as it goes over, not at every key.
+    if (long.textContent !== said) long.textContent = said;
+  };
+  mdPreview.attach(input, { name: "the topic", shown: "topic" }).onValue = show;
+  input.addEventListener("input", show);
+  show();
+  return { node, input, size: show };
+}
+
+/** Disables `form`'s fields, whose values a request sends, so that nothing typed meanwhile is
+ * lost when it succeeds. Returns what enables them again. */
+function holdFields(form) {
+  const held = [...form.querySelectorAll("input, select, textarea")].filter((field) => !field.disabled);
+  for (const field of held) field.disabled = true;
+  return () => {
+    for (const field of held) field.disabled = false;
+  };
+}
+
+/** The whole topic the agent keeps of `text` written in New topic (KnowledgeBase::write): with
+ * the note of where it came from, after front matter of its own. */
+function kbNewWhole(text) {
+  const kept = text.trim();
+  if (!kept) return "";
+  const note = "<!-- source: added in the web UI -->";
+  const front = kbFrontMatter(kept);
+  return front ? `---\n${front.head}\n---\n${note}\n${front.body.trim()}\n` : `${note}\n${kept}\n`;
+}
+
+/** The New topic dialog's state: its text box and sharing fields (made with the dialog), whether
+ * the owner chose a sharing (`shared`), whose sharing it shows (`like`, a topic that exists),
+ * the refusal that shows until its field changes, a name the agent said is `taken`, whether it
+ * is `saving`, what it `kept` from a save that failed once it was closed, and, once the topic is
+ * saved, its `saved` name, answer and sharing. */
+function kbNew() {
+  kbNew.state ??= { shared: false, like: null, refused: null, taken: null, saving: false, kept: false, saved: null };
+  return kbNew.state;
+}
+
+/** Where the new topic's text comes from: "write", "file" or "link". */
+function kbNewSource() {
+  return $("#kb-new-from").querySelector("input:checked")?.value ?? "write";
+}
+
+/** The field that holds the new topic's text, or says where it is. */
+function kbNewSourceField() {
+  return { write: kbNew().editor.input, file: $("#kb-new-file"), link: $("#kb-new-link") }[kbNewSource()];
+}
+
+/** What form field `field` holds now: the file picked, or the text typed. */
+function kbNewValue(field) {
+  return field.getAttribute("type") === "file" ? field.files?.[0] ?? null : field.value.trim();
+}
+
+/** The topic called `name` that a new one would replace, if any. */
+function kbNewExisting(name) {
+  return (state.knowledge ?? []).find((k) => k.name === name) ?? (name && kbNew().taken === name ? { name } : null);
+}
+
+function showKbNewSource() {
+  const source = kbNewSource();
+  $("#kb-new-write").hidden = source !== "write";
+  $("#kb-new-file-part").hidden = source !== "file";
+  $("#kb-new-link-part").hidden = source !== "link";
+}
+
+/** Until the owner chooses, Sharing shows what the topic gets: Own peers for a new one, and for
+ * one that is replaced, the sharing it has, which it keeps. */
+function showKbNewSharing() {
+  const s = kbNew();
+  if (s.shared) return;
+  const existing = kbNewExisting($("#kb-new-name").value.trim());
+  const like = existing?.name ?? null;
+  if (like === s.like) return;
+  s.like = like;
+  s.sharing.fill(existing ? existing.sharing ?? { scope: "private" } : { scope: "own" });
+  s.sharingNote.textContent = existing ? `Topic ${like} exists: this is its sharing now.` : "";
+}
+
+/** What is missing or wrong in the New topic form now (formReady), in its fields' order. */
+function kbNewProblems() {
+  const { refused } = kbNew();
+  const nameField = $("#kb-new-name");
+  const name = nameField.value.trim();
+  const problems = [];
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    problems.push({ field: nameField, text: "Name the topic with letters, digits, '-', '_' and '.' (not starting with '.')." });
+  } else if (sharingDecisions("topic", name)) {
+    problems.push({ field: nameField, text: `${name} is kept for the decisions Proofkin learns from you: choose another name.` });
+  }
+  const field = kbNewSourceField();
+  const value = kbNewValue(field);
+  const wrong = {
+    write: () => (value ? "" : "Write the topic's text."),
+    file: () => (!value ? "Choose the file the text comes from."
+      : value.size > 10 * 1024 * 1024 ? "This file is over 10 MB: choose a smaller one." : ""),
+    link: () => (/^https?:\/\/\S+$/i.test(value) ? "" : "Give the whole address, starting with https:// or http://."),
+  }[kbNewSource()]();
+  if (wrong) problems.push({ field, text: wrong });
+  // What the agent refused stands until its field changes.
+  if (refused && kbNewValue(refused.field) === refused.value && [nameField, field].includes(refused.field)
+    && !problems.some((p) => p.field === refused.field)) {
+    problems[refused.field === nameField ? "unshift" : "push"]({ field: refused.field, text: refused.text });
+  }
+  return problems;
+}
+
+/** Makes the New topic dialog's text box and sharing fields, once, and wires it up. */
+function setUpKbNew() {
+  const s = kbNew();
+  const form = $("#kb-new-form");
+  s.editor = topicEditor("kb-new-text", () => $("#kb-new-name").value.trim(), kbNewWhole);
+  $("#kb-new-write").replaceChildren(s.editor.node);
+  s.sharing = sharingFields("topic", "kb-new-sharing");
+  s.sharingNote = el("p", { class: "muted small", id: "kb-new-sharing-note", role: "status" });
+  s.sharingError = el("p", { class: "form-error", id: "kb-new-sharing-error", role: "alert" });
+  $("#kb-new-sharing").replaceChildren(s.sharingNote, ...s.sharing.nodes, s.sharingError);
+  $("#kb-new-sharing").addEventListener("change", () => {
+    s.shared = true;
+    s.sharingError.textContent = "";
+  });
+  $("#kb-new-from").addEventListener("change", showKbNewSource);
+  $("#kb-new-name").addEventListener("input", () => {
+    showKbNewSharing();
+    s.editor.size();
+  });
+  form.addEventListener("submit", submitKbNew);
+  form.hasUnsavedChanges = () => {
+    if (s.saving) return false;
+    if (s.saved) return Boolean(s.saved.sharingFailed);
+    return s.shared || [$("#kb-new-name"), s.editor.input, $("#kb-new-file"), $("#kb-new-link")].some((f) => Boolean(kbNewValue(f)));
+  };
+  $("#kb-new-cancel").addEventListener("click", () => $("#kb-new-dialog").close());
+  $("#kb-new-dialog").addEventListener("close", () => $("#kb-new-btn").focus());
+}
+
+/** Shows the whole New topic form (`stage` "form"), only its Sharing, for a topic saved without
+ * it ("sharing"), or only what was done ("done"). */
+function showKbNewStage(stage) {
+  $("#kb-new-fields").hidden = stage !== "form";
+  $("#kb-new-sharing").hidden = stage === "done";
+  $("#kb-new-submit").hidden = stage === "done";
+  $("#kb-new-submit").textContent = stage === "sharing" ? "Save sharing" : "Save topic";
+  $("#kb-new-cancel").textContent = stage === "form" ? "Cancel" : "Close";
+  $("#kb-new-dialog").dataset.discard = stage === "sharing" ? "the sharing you picked" : "this topic";
+}
+
+/** Opens New topic: empty, unless it is still saving, or a save failed once it was closed and
+ * kept what was typed. */
+function openKbNew() {
+  prepareDialog("#kb-new-dialog");
+  const s = kbNew();
+  if (!s.saving && !s.kept) {
+    $("#kb-new-form").reset();
+    s.editor.input.value = "";
+    Object.assign(s, { shared: false, like: undefined, refused: null, taken: null, saved: null });
+    drawFormProblems($("#kb-new-form"), []);
+    for (const id of ["#kb-new-result", "#kb-new-error", "#kb-new-sharing-error"]) $(id).textContent = "";
+    showKbNewStage("form");
+    showKbNewSource();
+    showKbNewSharing();
+  }
+  s.kept = false;
+  $("#kb-new-dialog").showModal();
+  $("#kb-new-name").focus();
+}
+
+/** Sends the new topic `name`, from where the form says (`source`), over one that exists when
+ * `replace`: resolves with the agent's answer, its size and sharing with it. */
+function sendKbNew(name, source, value, replace) {
+  const path = `/api/kb/${encodeURIComponent(name)}`;
+  if (source === "write") return api(path, { method: "PUT", body: JSON.stringify({ text: value, replace }) });
+  if (source === "link") return api(`${path}/from`, { method: "POST", body: JSON.stringify({ link: value, replace }) });
+  const body = new FormData();
+  body.append("file", value, value.name);
+  if (replace) body.append("replace", "true");
+  return api(`${path}/from`, { method: "POST", body });
+}
+
+/** The field a refusal of the new topic `name`, its text from `sourceField`, is about, as the
+ * answer's `field` says, with its words; no field when it says none, or no answer came.
+ * `taken`: a topic has the name, and it wasn't asked to replace it. */
+function kbNewRefusal(err, name, sourceField) {
+  const text = asSentence(String(err.message ?? err));
+  const named = err.status ? err.body?.field : null;
+  if (named === "replace") {
+    return { field: $("#kb-new-name"), text: `There is a topic ${name} already. Save again to replace it, or choose another name.`, taken: true };
+  }
+  // A file or a link can't take a Microsoft 365 topic's place: only another name helps.
+  const marked = ["origin", "labels"].includes(named) && sourceField !== kbNew().editor.input;
+  if (named === "topic" || marked) return { field: $("#kb-new-name"), text, taken: false };
+  return { field: named ? sourceField : null, text, taken: false };
+}
+
+/** Gives the topic just saved the sharing chosen (`choice`), if it has another one; what fails
+ * is kept, to try again: the topic is saved all the same. */
+async function saveKbNewSharing(choice) {
+  const { sharing, saved } = kbNew();
+  saved.sharingFailed = "";
+  const body = sharing.changes(saved.sharing ?? {}, choice);
+  if (!Object.keys(body).length) return;
+  try {
+    saved.sharing = await putSharing("topic", saved.name, body);
+  } catch (err) {
+    const now = saved.sharing ? `: it is ${sharingSummary(saved.sharing)} now` : "";
+    saved.sharingFailed = `Topic ${saved.name} was saved, but its sharing wasn't${now}. ${asSentence(err.message)}`;
+  }
+}
+
+/** Shows what New topic saved: the topic's size and sharing as the agent answered them; or, when
+ * only its sharing failed, that, with Sharing to save again. Closed meanwhile, a toast says it. */
+function showKbNewSaved() {
+  const s = kbNew();
+  const { name, chars, contextChars, sharing, sharingFailed } = s.saved;
+  const open = $("#kb-new-dialog").open;
+  if (sharingFailed) {
+    showKbNewStage("sharing");
+    if (open) s.sharingError.textContent = sharingFailed;
+    else toast(`${sharingFailed} Open the topic to change its sharing.`, "error");
+    return;
+  }
+  const long = topicTooLong(contextChars);
+  const does = `${knowledgeChars(chars)}, ${sharingSummary(sharing)}.`;
+  const used = !long && sharing && sharing.scope !== "private";
+  if (!open) {
+    toast(`Saved topic ${name}: ${does}${long ? ` ${long}` : ""}`);
+    return;
+  }
+  showKbNewStage("done");
+  $("#kb-new-result").replaceChildren(el("strong", { text: `Saved ${name}` }), `: ${does}`,
+    ...(used ? [" Plan steps use it with ", el("span", { class: "mono", text: `context=${name}` }), "."] : []),
+    long ? ` ${long}` : "");
+}
+
+/** Saves the new topic, asking first when it replaces one, then its sharing; or, once the topic
+ * is saved, only the sharing that failed. A refusal shows by its field and keeps what was
+ * typed. */
+async function submitKbNew(e) {
+  e.preventDefault();
+  const s = kbNew();
+  const form = $("#kb-new-form");
+  const dialog = $("#kb-new-dialog");
+  const button = $("#kb-new-submit");
+  const error = $("#kb-new-error");
+  if (s.saving || buttonBusy(button) || (s.saved && !s.saved.sharingFailed)) return;
+  error.textContent = "";
+  s.refused = null;
+  // The list may have changed since the name was typed.
+  if (!s.saved) showKbNewSharing();
+  const ready = s.saved || formReady(form, kbNewProblems);
+  s.sharingError.textContent = s.sharing.missing();
+  if (!ready) return;
+  if (s.sharingError.textContent) {
+    s.sharing.firstPick().focus();
+    return;
+  }
+  const choice = s.sharing.chosen();
+  const name = $("#kb-new-name").value.trim();
+  const source = kbNewSource();
+  const field = kbNewSourceField();
+  const value = source === "write" ? field.value : kbNewValue(field);
+  const existing = s.saved ? null : kbNewExisting(name);
+  if (existing) {
+    const has = existing.chars == null ? "" : ` It has ${knowledgeChars(existing.chars)} now, and is ${sharingSummary(existing.sharing)}.`;
+    const ok = await confirmDialog({
+      title: `Replace the topic ${name}?`,
+      body: `A topic ${name} exists already.${has} Its text is lost: this one takes its place, for every plan step that names it.`,
+      confirm: "Replace topic",
+      danger: true,
+      irreversible: true,
+    });
+    if (!ok || !dialog.open) return;
+  }
+  const restore = markBusy(button, "Saving…");
+  const release = holdFields(form);
+  s.saving = true;
+  let refusal = null;
+  try {
+    if (!s.saved) {
+      const res = await sendKbNew(name, source, value, Boolean(existing));
+      s.saved = { name, chars: res.chars, contextChars: res.context_chars, sharing: res.sharing, sharingFailed: "" };
+    }
+    // A topic that is replaced keeps the sharing it has, unless the owner chose another.
+    if (!existing || s.shared) await saveKbNewSharing(choice);
+  } catch (err) {
+    refusal = kbNewRefusal(err, name, field);
+  }
+  restore();
+  release();
+  s.saving = false;
+  if (refusal) {
+    if (refusal.taken) s.taken = name;
+    const { text } = refusal;
+    if (refusal.field) s.refused = { field: refusal.field, value: kbNewValue(refusal.field), text };
+    else error.textContent = text;
+    // Closed while it ran, the toast says it, and what was typed is there to open again.
+    s.kept = !dialog.open;
+    if (s.kept) {
+      toast(`Topic ${name} wasn't saved: ${text}`, "error");
+      drawFormProblems(form, formProblemList(form, kbNewProblems));
+    } else if (refusal.field) formReady(form, kbNewProblems);
+    else if (focusLost()) button.focus();
+    if (!refusal.taken) return;
+  } else {
+    showKbNewSaved();
+    if (dialog.open) (s.saved.sharingFailed ? s.sharing.picked() : $("#kb-new-cancel")).focus();
+  }
+  await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
+}
+
+/** The front matter of a topic's `text`, as the agent reads it (knowledge::front_matter), or null:
+ * `head`, its lines, between what opens it (`open`) and closes it (`close`), and the `body`
+ * after it. Joined in that order, they are the text again. */
+function kbFrontMatter(text) {
+  const open = /^---[\r\n]*/.exec(text)?.[0];
+  const end = open ? text.indexOf("\n---", open.length) : -1;
+  if (end < 0) return null;
+  const close = /^\n---[ \t\r]*\n?/.exec(text.slice(end))[0];
+  return { open, head: text.slice(open.length, end), close, body: text.slice(end + close.length) };
+}
+
+/** A guide's front matter lines `head` with its fields as they are `now` where they aren't as
+ * they were (`was`): a field's line is written in its place, or after the guide's lines before
+ * it, and goes when the field is emptied. Every other line stays as it is. */
+function kbGuideHead(head, was, now) {
+  const order = ["tsg", "monitor", "match", "fix", "verify", "status"];
+  const keyOf = (line) => (line.includes(":") ? line.slice(0, line.indexOf(":")).trim() : "");
+  const end = head.includes("\r") ? "\r" : "";
+  let lines = head.split("\n");
+  for (const key of order.slice(1)) {
+    if (now[key] === was[key]) continue;
+    const keys = lines.map(keyOf);
+    // The agent reads a repeated line's last one.
+    let at = keys.lastIndexOf(key);
+    if (!now[key]) at = -1;
+    else if (at >= 0) lines[at] = `${key}: ${now[key]}${end}`;
+    else {
+      at = 1 + Math.max(...order.slice(0, order.indexOf(key)).map((k) => keys.lastIndexOf(k)));
+      lines.splice(at, 0, `${key}: ${now[key]}${end}`);
+    }
+    lines = lines.filter((line, i) => i === at || keyOf(line) !== key);
+  }
+  return lines.join("\n");
+}
+
+/** What the page says of a topic another feature writes (`res`: what GET /api/kb/{topic}
+ * answered), or null: `text`, and whether it is changed with its `own` editor, not Edit. */
+function topicWriter(res) {
+  if (res.lessons || res.written_by === "plan-lessons") {
+    return { own: true, text: "Planning lessons have their own editor in place of Edit: Add lesson, and each lesson's buttons." };
+  }
+  if (res.decisions || res.written_by === "owner-decisions") {
+    return { own: true, text: "Your decisions have their own editor in place of Edit: Edit decision and Delete decision, beside each one." };
+  }
+  if (res.written_by === "standin-source") {
+    return { own: false, text: "A stand-in source writes this topic: its next refresh replaces what you change here." };
+  }
+  if (res.written_by === "ops-summary") {
+    return { own: false, text: "proofkin kb learn writes this topic: the next one replaces what you change here." };
+  }
+  return null;
+}
+
+/** The sensitivity labels of Microsoft 365 topic `topic` (`res`: what GET /api/kb/{topic}
+ * answered), or null for a topic from elsewhere. */
+function topicM365Labels(topic, res) {
+  if (res.origin && Array.isArray(res.labels)) return res.labels;
+  return (state.knowledge ?? []).find((k) => k.name === topic)?.workiq ?? null;
+}
+
+/** The Edit topic dialog's state: its text box (`editor`, made with the dialog), the `topic` it
+ * edits and what the agent answered of it (`res`, with its version), the front matter kept out
+ * of the box (`front`, kbFrontMatter, or null), whether it is a `guide`, what its fields held as
+ * it opened (`was`), the refusal that shows until its field changes, and whether a request
+ * runs (`busy`). */
+function kbEdit() {
+  kbEdit.state ??= { topic: "", res: {}, front: null, guide: false, was: {}, refused: null, busy: false };
+  return kbEdit.state;
+}
+
+/** A guide's fields in the Edit topic dialog, by their front matter's names. */
+function kbEditFields() {
+  return Object.fromEntries(["monitor", "match", "fix", "verify", "status"].map((key) => [key, $(`#kb-edit-${key}`)]));
+}
+
+/** What the Edit topic dialog's fields hold now. */
+function kbEditValues() {
+  const values = { text: kbEdit().editor.input.value };
+  for (const [key, field] of Object.entries(kbEditFields())) values[key] = field.value.trim();
+  return values;
+}
+
+function kbEditChanged() {
+  const { was } = kbEdit();
+  return Object.entries(kbEditValues()).some(([key, value]) => value !== was[key]);
+}
+
+/** The whole topic as Edit saves it, with `text` in its box: its front matter first, a guide's
+ * fields written in it and a Microsoft 365 topic's mark as it was. */
+function kbEditWhole(text) {
+  const { res, front, guide, was } = kbEdit();
+  // A text box makes every line's end its own: untouched, the text goes back as it came.
+  const kept = text === was.text;
+  if (!front) return kept ? res.text ?? text : text;
+  const head = guide ? kbGuideHead(front.head, was, kbEditValues()) : front.head;
+  const line = kept || front.close.endsWith("\n") ? "" : "\n";
+  return `${front.open}${head}${front.close}${line}${kept ? front.body : text}`;
+}
+
+/** Fills select `field` with `options` ([value, words]) and picks `value`, which stays an
+ * option, as it is, when it isn't one of them any more (`gone` says so). */
+function fillKbEditSelect(field, options, value, gone) {
+  const known = options.some(([v]) => v === value);
+  const all = known ? options : [[value, value ? `${value} (${gone})` : "Pick one"], ...options];
+  field.replaceChildren(...all.map(([v, words]) => el("option", { value: v, text: words })));
+  field.value = value;
+}
+
+/** The checks a guide for `monitor` may name, as the agent allows them: those of the folder its
+ * monitor runs in, or of every folder for any monitor, or one that isn't set up. */
+function kbEditChecks(monitor) {
+  const { res } = kbEdit();
+  if (monitor === (res.tsg?.monitor ?? "")) return res.checks ?? [];
+  const share = (state.ops?.monitors ?? []).find((m) => m.name === monitor)?.share;
+  const folders = (state.ops?.checks ?? []).filter((f) => !share || f.folder === share);
+  return [...new Set(folders.flatMap((f) => Object.keys(f.checks)))].sort();
+}
+
+/** Offers in Fix and Verify the checks the guide's monitor allows, with `fix` and `verify`
+ * picked. */
+function fillKbEditChecks(fix, verify) {
+  const fields = kbEditFields();
+  const checks = kbEditChecks(fields.monitor.value.trim()).map((name) => [name, name]);
+  fillKbEditSelect(fields.fix, checks, fix, "not a check now");
+  fillKbEditSelect(fields.verify, [["", "The monitor's own check"], ...checks], verify, "not a check now");
+}
+
+/** Shows topic `topic` in the Edit topic dialog as the agent answered it (`res`). */
+function fillKbEdit(topic, res) {
+  const s = kbEdit();
+  const labels = topicM365Labels(topic, res);
+  const front = res.tsg || labels ? kbFrontMatter(res.text) : null;
+  const guide = Boolean(res.tsg && front);
+  Object.assign(s, { topic, res, front, guide, refused: null });
+  $("#kb-edit-h").textContent = `Edit topic ${topic}`;
+  const writer = topicWriter(res);
+  $("#kb-edit-writer").hidden = !writer;
+  $("#kb-edit-writer").textContent = writer?.text ?? "";
+  $("#kb-edit-origin").hidden = !labels;
+  $("#kb-edit-origin").replaceChildren(...(labels ? [
+    el("strong", { text: knowledgeOrigin(labels).text }),
+    ". Where it came from and its labels decide which peers it may go to: they can't be changed here, and saving keeps them.",
+  ] : []));
+  $("#kb-edit-guide").hidden = !guide;
+  const { monitor, match, status } = kbEditFields();
+  const tsg = guide ? res.tsg : {};
+  monitor.value = tsg.monitor ?? "";
+  match.value = tsg.match ?? "";
+  fillKbEditChecks(tsg.fix ?? "", tsg.verify ?? "");
+  fillKbEditSelect(status, [["active", "Active"], ["draft", "Draft"]], tsg.status || "active", "not a status");
+  s.editor.input.value = front ? front.body : res.text;
+  s.was = kbEditValues();
+  s.editor.size();
+  drawFormProblems($("#kb-edit-form"), []);
+  $("#kb-edit-error").textContent = guide && res.checks_error
+    ? `The folders' checks can't be read, so Fix and Verify can't offer them: ${res.checks_error}` : "";
+  $("#kb-edit-reload").hidden = true;
+}
+
+/** Puts the focus on the Edit topic dialog's first field, its text from the top. */
+function focusKbEdit() {
+  const { editor, guide } = kbEdit();
+  // Focusing the box puts it back from its preview, for a guide too.
+  editor.input.focus();
+  editor.input.setSelectionRange(0, 0);
+  editor.input.scrollTop = 0;
+  if (guide) $("#kb-edit-monitor").focus();
+}
+
+/** Opens Edit on topic `topic`, which the run dialog shows as `res`. */
+function openKbEdit(topic, res) {
+  prepareDialog("#kb-edit-dialog");
+  fillKbEdit(topic, res);
+  $("#kb-edit-dialog").showModal();
+  focusKbEdit();
+}
+
+/** What is missing or wrong in the Edit topic form now (formReady), in its fields' order. */
+function kbEditProblems() {
+  const { editor, guide, was, refused } = kbEdit();
+  const problems = [];
+  const fix = $("#kb-edit-fix");
+  if (guide && !fix.value) problems.push({ field: fix, text: "Pick the check that fixes it." });
+  if (!editor.input.value.trim() && was.text.trim()) problems.push({ field: editor.input, text: "Write the topic's text." });
+  // What the agent refused stands until its field changes.
+  if (refused && refused.field.value === refused.value && !problems.some((p) => p.field === refused.field)) problems.push(refused);
+  const order = [...Object.values(kbEditFields()), editor.input];
+  return problems.sort((a, b) => order.indexOf(a.field) - order.indexOf(b.field));
+}
+
+/** What a refusal of the edit is about, as the answer's `field` says, with its words: `stale`,
+ * the topic changed since it was opened (one deleted since can't be reloaded); or a field of
+ * the form, none when it says none. */
+function kbEditRefusal(err) {
+  const { guide, editor } = kbEdit();
+  const text = asSentence(String(err.message ?? err));
+  const named = err.status ? err.body?.field : null;
+  if (named === "version") return { stale: /\bchanged since\b/.test(text), field: null, text };
+  if (named === "text") return { field: editor.input, text };
+  const field = kbEditFields()[named] ?? null;
+  // A guide's lines typed in the box itself have no fields of their own.
+  return { field: field && !guide ? editor.input : field, text };
+}
+
+/** Marks the Edit topic dialog busy with `button`'s request, which says `label`: it stays open
+ * until the request ends, so that what was typed is there if it fails. Returns what ends it. */
+function kbEditBusy(button, label) {
+  const s = kbEdit();
+  const dialog = $("#kb-edit-dialog");
+  const restore = markBusy(button, label);
+  const release = holdButtons(["#kb-edit-cancel", "#kb-edit-reload", "#kb-edit-submit"].map((id) => $(id)).filter((b) => b !== button));
+  const releaseFields = holdFields($("#kb-edit-form"));
+  s.busy = true;
+  dialog.askToClose = async () => false;
+  return () => {
+    restore();
+    release();
+    releaseFields();
+    s.busy = false;
+    delete dialog.askToClose;
+  };
+}
+
+/** Saves the topic as edited, with the version it was opened at. A refusal shows by its field,
+ * or, for a topic changed meanwhile, with Reload topic; either keeps what was typed. */
+async function submitKbEdit(e) {
+  e.preventDefault();
+  const s = kbEdit();
+  const form = $("#kb-edit-form");
+  const button = $("#kb-edit-submit");
+  const reload = $("#kb-edit-reload");
+  const error = $("#kb-edit-error");
+  if (s.busy) return;
+  error.textContent = "";
+  s.refused = null;
+  if (!formReady(form, kbEditProblems)) return;
+  const { topic, res } = s;
+  const done = kbEditBusy(button, "Saving…");
+  let saved;
+  try {
+    saved = await api(`/api/kb/${encodeURIComponent(topic)}`, {
+      method: "PUT", body: JSON.stringify({ text: kbEditWhole(s.editor.input.value), version: res.version }),
+    });
+  } catch (err) {
+    done();
+    const { stale, field, text } = kbEditRefusal(err);
+    if (field) {
+      s.refused = { field, value: field.value, text };
+      formReady(form, kbEditProblems);
+      return;
+    }
+    error.textContent = text;
+    if (stale) {
+      reload.hidden = false;
+      reload.focus();
+    } else if (focusLost()) button.focus();
+    return;
+  }
+  done();
+  $("#kb-edit-dialog").close();
+  const long = topicTooLong(saved.context_chars);
+  toast(`Saved topic ${topic}: ${knowledgeChars(saved.chars)}.${long ? ` ${long}` : ""}`);
+  await showTopicAgain(topic);
+  await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
+}
+
+/** Reads the topic again in the Edit topic dialog, asking first when that loses what was typed. */
+async function reloadKbEdit() {
+  const s = kbEdit();
+  const { topic } = s;
+  if (s.busy) return;
+  if (kbEditChanged() && !(await confirmDialog({
+    title: `Reload the topic ${topic}?`,
+    body: "Its text as it is now takes the place of what you typed here, which is lost. To keep some of it, copy it first.",
+    confirm: "Reload topic",
+    cancel: "Keep editing",
+    danger: true,
+    irreversible: true,
+  }))) return;
+  if (s.busy || !$("#kb-edit-dialog").open) return;
+  const done = kbEditBusy($("#kb-edit-reload"), "Reloading…");
+  let res;
+  try {
+    res = await api(`/api/kb/${encodeURIComponent(topic)}`);
+  } catch (err) {
+    done();
+    $("#kb-edit-error").textContent = asSentence(err.message);
+    return;
+  }
+  done();
+  fillKbEdit(topic, res);
+  focusKbEdit();
+  if (shownTopic === topic) showTopic(topic, res);
+}
+
+/** Shows topic `topic`, just saved, again in the run dialog under Edit, as the agent keeps it. */
+async function showTopicAgain(topic) {
+  const dialog = $("#run-dialog");
+  const shows = () => dialog.open && shownTopic === topic;
+  let res;
+  try {
+    res = await api(`/api/kb/${encodeURIComponent(topic)}`);
+  } catch (err) {
+    // What it shows is the text from before.
+    if (shows()) dialog.close();
+    toast(err.message, "error");
+    return;
+  }
+  if (!shows()) return;
+  const back = document.activeElement === $("#run-edit-topic") || focusLost();
+  showTopic(topic, res);
+  if (back) $("#run-edit-topic").focus();
+}
+
+/** Makes the Edit topic dialog's text box, once, and wires the dialog up. */
+function setUpKbEdit() {
+  const s = kbEdit();
+  const form = $("#kb-edit-form");
+  s.editor = topicEditor("kb-edit-text", () => s.topic, (text) => (s.editor ? kbEditWhole(text) : text));
+  $("#kb-edit-write").replaceChildren(s.editor.node);
+  s.was = kbEditValues();
+  $("#kb-edit-monitor").addEventListener("input", () => fillKbEditChecks($("#kb-edit-fix").value, $("#kb-edit-verify").value));
+  for (const type of ["input", "change"]) $("#kb-edit-guide").addEventListener(type, () => s.editor.size());
+  form.addEventListener("submit", submitKbEdit);
+  form.hasUnsavedChanges = kbEditChanged;
+  $("#kb-edit-reload").addEventListener("click", reloadKbEdit);
+  $("#kb-edit-cancel").addEventListener("click", () => $("#kb-edit-dialog").close());
+  $("#kb-edit-dialog").addEventListener("close", () => $("#run-edit-topic")?.focus());
+}
+
+/** The Knowledge list's filter: the `words` typed, the `names` of the topics that have them all
+ * (null while none were asked for, or when asking failed, with its `error`), and `asked`, which
+ * tells the newest search's answer from an older one's. */
+function kbFilter() {
+  kbFilter.state ??= { words: "", names: null, answered: "", error: "", asked: 0, timer: null };
+  return kbFilter.state;
+}
+
+/** The topics of `topics` that the filter shows: all of them without words. */
+function kbFiltered(topics) {
+  const { words, names } = kbFilter();
+  return words && names ? topics.filter((k) => names.has(k.name)) : topics;
+}
+
+/** Says beside the filter how many of `topics` it found (`found`), or why it couldn't. */
+function showKbFilter(topics, found) {
+  const box = $("#kb-filter-box");
+  if (!box) return;
+  const { words, names, answered, error } = kbFilter();
+  box.hidden = !topics.length && !words;
+  const said = !words || !names ? ""
+    : found.length ? `${found.length} of ${nOf(topics.length, "topic")} ${found.length === 1 ? "has" : "have"} all the words "${answered}".`
+      : `No topic has all the words "${answered}".`;
+  // A live line and an alert: written only when they change, so a refresh doesn't repeat them.
+  if ($("#kb-filter-status").textContent !== said) $("#kb-filter-status").textContent = said;
+  if ($("#kb-filter-error").textContent !== error) $("#kb-filter-error").textContent = error;
+  $("#kb-filter-again").hidden = !error;
+}
+
+/** Asks the agent which topics have all the filter's words, in their name or text. Only the
+ * newest search's answer counts: one that comes after a newer search is dropped. */
+async function askKbFilter() {
+  const s = kbFilter();
+  const { words } = s;
+  const asked = ++s.asked;
+  let names = null;
+  let error = "";
+  try {
+    const res = await api(`/api/kb?q=${encodeURIComponent(words)}`);
+    names = new Set(res.knowledge.map((k) => k.name));
+  } catch (err) {
+    error = `The filter didn't work, so every topic shows: ${err.message}`;
+  }
+  if (asked !== s.asked) return;
+  Object.assign(s, { names, error, answered: words });
+  renderKnowledge();
+}
+
+/** Filters as the owner types, once they pause; without words, every topic shows at once. */
+function onKbFilter() {
+  const s = kbFilter();
+  s.words = $("#kb-filter").value.trim();
+  clearTimeout(s.timer);
+  // An answer still on its way is for other words.
+  s.asked++;
+  if (s.words) {
+    s.timer = setTimeout(askKbFilter, 250);
+    return;
+  }
+  Object.assign(s, { names: null, answered: "", error: "" });
+  renderKnowledge();
+}
+
+/** Wires up the Knowledge panel's New topic and its list's filter. */
+function initKbNew() {
+  onDialogReady("#kb-new-dialog", setUpKbNew);
+  $("#kb-new-btn").addEventListener("click", openKbNew);
+  $("#kb-filter").addEventListener("input", onKbFilter);
+  $("#kb-filter-retry").addEventListener("click", async () => {
+    const button = $("#kb-filter-retry");
+    if (buttonBusy(button)) return;
+    const restore = markBusy(button, "Filtering…");
+    await askKbFilter();
+    restore();
+    // Its button is gone once the filter works.
+    if ($("#kb-filter-again").hidden) $("#kb-filter").focus();
+  });
 }
 
 /** The Skills list and Plugins & tools share the agent's listing, checked for terminal edits. */
@@ -834,19 +1601,7 @@ function showOwnerDecisions(report, decisions) {
 
 async function openTopic(topic) {
   try {
-    const res = await api(`/api/kb/${encodeURIComponent(topic)}`);
-    runDialogFor(`Knowledge: ${topic}`);
-    if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
-    else if (res.decisions) showOwnerDecisions($("#run-report"), res.decisions);
-    else $("#run-report").replaceChildren(markdownShown.topic(res.text));
-    shownTopic = topic;
-    showSharing("topic", topic, res);
-    // The owner's decisions are deleted one at a time: the agent refuses deleting them whole.
-    if (!res.decisions) {
-      const remove = $("#run-delete-topic");
-      remove.hidden = false;
-      remove.onclick = () => deleteTopic(topic, res, remove);
-    }
+    showTopic(topic, await api(`/api/kb/${encodeURIComponent(topic)}`));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
@@ -854,11 +1609,37 @@ async function openTopic(topic) {
   }
 }
 
+/** Fills the run dialog with knowledge topic `topic` as GET /api/kb/{topic} answered it (`res`):
+ * its text, or its own editor, its Sharing, and Edit and Delete topic where they apply. */
+function showTopic(topic, res) {
+  runDialogFor(`Knowledge: ${topic}`);
+  const report = $("#run-report");
+  if (res.lessons) showPlanLessons(report, res.lessons);
+  else if (res.decisions) showOwnerDecisions(report, res.decisions);
+  else report.replaceChildren(markdownShown.topic(res.text));
+  const writer = topicWriter(res);
+  if (writer) report.prepend(el("p", { class: writer.own ? "muted small" : "note", id: "run-topic-writer", text: writer.text }));
+  shownTopic = topic;
+  showSharing("topic", topic, res);
+  if (!writer?.own) {
+    const edit = $("#run-edit-topic");
+    edit.setAttribute("aria-label", `Edit topic ${topic}`);
+    edit.onclick = () => openKbEdit(topic, res);
+    edit.hidden = false;
+  }
+  // The owner's decisions are deleted one at a time: the agent refuses deleting them whole.
+  if (!res.decisions) {
+    const remove = $("#run-delete-topic");
+    remove.hidden = false;
+    remove.onclick = () => deleteTopic(topic, res, remove);
+  }
+}
+
 // The knowledge topic the run dialog shows, which its Delete topic deletes (null: none).
 let shownTopic = null;
 
-/** Hides Delete topic, its error, a skill's Edit and the Sharing box: the run dialog shows no
- * knowledge topic (or skill) now. */
+/** Hides Delete topic, its error, a topic's or skill's Edit and the Sharing box: the run dialog
+ * shows no knowledge topic (or skill) now. */
 function hideTopicDelete() {
   shownTopic = null;
   const remove = $("#run-delete-topic");
@@ -867,9 +1648,10 @@ function hideTopicDelete() {
   remove.restoreBusy = null;
   remove.textContent = "Delete topic";
   remove.onclick = null;
-  const edit = $("#run-edit-skill");
-  edit.hidden = true;
-  edit.onclick = null;
+  for (const id of ["#run-edit-skill", "#run-edit-topic"]) {
+    $(id).hidden = true;
+    $(id).onclick = null;
+  }
   $("#run-delete-error").textContent = "";
   hideSharing();
 }

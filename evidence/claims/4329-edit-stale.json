@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-EDIT-STALE-4329",
+      "area": "ui",
+      "claim": "When a topic changed since Edit opened it, the page shows the agent's refusal with Reload topic and keeps what was typed. Reload topic asks first, starting on Keep editing, when it would lose what was typed, and a reload that fails keeps it too.",
+      "tests": [
+        "ui::a_topic_changed_since_edit_opened_offers_a_reload_that_asks_before_losing_the_text"
+      ]
+    }
+  ]
+}

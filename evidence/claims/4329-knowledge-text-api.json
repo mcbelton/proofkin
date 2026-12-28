@@ -1,0 +1,58 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-TEXT-SAVE",
+      "area": "knowledge",
+      "claim": "With the web UI's access token only, PUT /api/kb/{topic} saves the owner's text for a knowledge topic. A new topic is kept with secrets redacted and a note that it was added in the web UI, shared with the owner's own peers only; an existing one is replaced only with replace, and keeps its sharing. With the version GET /api/kb/{topic} gave, it edits the topic, and is refused once the topic changed or was deleted since. The checks are made under the topic's lock: of saves sent at once, one passes. The answer has the topic's size, sharing and new version, as the topic then shows them. owner-decisions, however it is spelled, a name proofkin kb add refuses and an empty text are refused; each refusal names its field and writes nothing.",
+      "tests": [
+        "lib::ui::knowledge::topics_are_listed_and_saved_only_with_the_pages_token",
+        "lib::ui::knowledge::a_new_topic_is_saved_redacted_as_the_owners_own_and_answers_its_version",
+        "lib::ui::knowledge::an_existing_topic_is_replaced_only_when_asked",
+        "lib::ui::knowledge::an_edit_is_refused_once_the_topic_changed_since_it_was_opened",
+        "lib::ui::knowledge::of_saves_sent_at_once_only_one_passes",
+        "lib::ui::knowledge::the_owners_decisions_bad_names_and_empty_texts_are_refused"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-TEXT-MARK",
+      "area": "knowledge",
+      "claim": "GET /api/kb/{topic} gives a Microsoft 365 topic's origin and labels, and PUT refuses, on an edit and on a replace alike, a text that drops or changes either, naming the one it is about and writing nothing; the topic's other words can change.",
+      "tests": [
+        "lib::ui::knowledge::a_microsoft_365_topic_keeps_its_origin_and_labels_on_an_edit_and_a_replace"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-TEXT-GUIDE",
+      "area": "knowledge",
+      "claim": "PUT /api/kb/{topic} refuses a troubleshooting guide whose front matter doesn't read, that has no fix, or whose fix or verify isn't a check of its monitor's folder (of any shared folder while it names no monitor that is set up), saying why and naming the field. GET /api/kb/{topic} gives a guide's monitor, match, fix, verify and status, and the names of the checks it may take.",
+      "tests": [
+        "lib::ui::knowledge::a_guide_is_saved_only_when_it_reads_and_names_known_checks"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-TEXT-LIST",
+      "area": "knowledge",
+      "claim": "GET /api/kb lists the knowledge topics as GET /api/ops does, and with q only those that contain all its words in their name or text, as proofkin kb search finds them. GET /api/kb/{topic} says which feature writes a topic: plan-lessons, owner-decisions, ops-summary or a stand-in topic's source.",
+      "tests": [
+        "lib::ui::knowledge::the_list_is_filtered_to_topics_with_all_the_words",
+        "lib::ui::knowledge::a_topic_another_feature_writes_says_which"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-TEXT-AUDIT",
+      "area": "knowledge",
+      "claim": "Each topic added, edited or replaced in the web UI is a line in the audit log with the topic, that it came from the web UI and its size, never its text.",
+      "tests": [
+        "lib::ui::knowledge::each_save_is_audited_with_its_topic_source_and_size_but_not_its_text"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-LESSON-REFUSAL",
+      "area": "knowledge",
+      "claim": "A lesson sent to a topic other than plan-lessons is refused with words that name New topic on the Knowledge page and proofkin kb add as the ways to add one.",
+      "tests": [
+        "lib::ui::knowledge::a_lesson_for_another_topic_is_refused_naming_new_topic"
+      ]
+    }
+  ]
+}

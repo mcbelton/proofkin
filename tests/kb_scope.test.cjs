@@ -230,6 +230,16 @@ async function run() {
   assert.equal($("#run-sharing-now").textContent, "Shared with any peer. You chose it. You marked it personal.");
   assert.equal(personal.checked, true);
 
+  // Marked personal again with the scope it has picked again, it keeps that scope.
+  personal.checked = false;
+  await fire(personal, "change");
+  await saving();
+  personal.checked = true;
+  await fire(personal, "change");
+  await choose("any");
+  await saving();
+  assert.deepEqual((await raw("GET", "/api/scopes/topics/notes")).body.sharing, { scope: "any", why: "chosen", personal: true });
+
   // A refusal shows inline, in the agent's words, keeping the choice: the topic is gone.
   assert.equal((await raw("DELETE", "/api/kb/notes")).status, 200);
   await choose("own");

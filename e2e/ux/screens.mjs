@@ -1145,6 +1145,27 @@ export const SCREENS = [
     },
   },
   {
+    name: "New topic",
+    root: "#kb-new-dialog",
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await page.locator("#kb-new-btn").click();
+      await expect(page.locator("#kb-new-dialog")).toBeVisible();
+    },
+  },
+  {
+    name: "Edit topic",
+    root: "#kb-edit-dialog",
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      // The topics are read with Health, as its section above them comes into view (#3182).
+      await page.locator("#health-h").scrollIntoViewIfNeeded();
+      await page.locator('#kb-list [data-topic="onboarding"] .run-open').click();
+      await page.locator("#run-edit-topic").click();
+      await expect(page.locator("#kb-edit-dialog")).toBeVisible();
+    },
+  },
+  {
     name: "From an idea",
     root: "#idea-new-dialog",
     open: async (page, { plans }) => {

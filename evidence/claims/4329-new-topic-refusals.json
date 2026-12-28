@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-NEW-TOPIC-REFUSALS-4329",
+      "area": "ui",
+      "claim": "New topic asks before it replaces a topic that exists, starting on Cancel, and the topic keeps its sharing unless another is chosen. A refusal shows as plain text beside the field it names and keeps what was typed, even when the dialog was closed while it saved. When only the sharing fails, the dialog says the topic was saved and its sharing wasn't, and saves only the sharing again.",
+      "tests": [
+        "ui::new_topic_asks_before_replacing_and_shows_each_refusal_by_its_field"
+      ]
+    }
+  ]
+}
