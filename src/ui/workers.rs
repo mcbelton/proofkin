@@ -18,14 +18,15 @@ use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, intern
 use crate::agent::PeerInfo;
 use crate::audit::{AuditLog, WorkerEditRecord};
 use crate::auth::{LoginMethod, ProviderTools};
+use crate::factory::deploy;
 use crate::llm::Provider;
 use crate::plan::SquadStore;
 use crate::profile::{CopilotAuth, Profile};
 use crate::protocol::ControlStatus;
-use crate::shares::{DATA_SHARE, Share};
+use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::skills::Skills;
 use crate::trust::TrustStore;
-use crate::workers::{self, Process, Supervisor, WorkerEdit, WorkerSpec};
+use crate::workers::{self, Process, Supervisor, WorkerEdit, WorkerSkills, WorkerSpec};
 
 fn supervisor(s: &Shared) -> Result<Arc<Supervisor>, ApiError> {
     s.info.workers.clone().ok_or_else(|| {
@@ -65,17 +66,26 @@ fn offers_json(folder: &Share) -> Vec<Value> {
         .collect()
 }
 
-/// `worker` as the API shows it; `skills` are its owner's.
+/// `worker` as the API shows it; `offers` (the owner's folders) and `skills` are its owner's.
 fn worker_json(
     sup: &Supervisor,
     worker: &Profile,
+    offers: &ShareStore,
     skills: &Skills,
     trusted: &TrustStore,
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Value {
     let memory = &worker.config.memory;
-    let skills = workers::skills_of(skills, worker);
+    let pin = deploy::pin_of(worker);
+    // A release keeps its skills as they were built: its owner's own don't change them.
+    let skills = match &pin {
+        Some(pin) => WorkerSkills {
+            has: deploy::skills_of(worker, pin),
+            gone: Vec::new(),
+        },
+        None => workers::skills_of(skills, worker),
+    };
     let squads: Vec<&str> = squads
         .squads
         .iter()
@@ -94,9 +104,12 @@ fn worker_json(
         "folders": workers::folders(worker),
         // In the form creating and editing it take.
         "mcp": workers::servers(worker),
+        // What it has of them that its owner's folders don't offer now: its tasks go without.
+        "mcp_gone": workers::servers_gone(offers, worker),
         // It uses its owner's Work IQ account.
         "workiq": worker.config.workiq_from_owner,
-        // Its owner's skills it follows, and those picked for it that it no longer gets.
+        // Its owner's skills it follows (for a deployed factory agent: its release's), and those
+        // picked for it that it no longer gets.
         "skills": skills.has,
         "skills_gone": skills.gone,
         "memory": {
@@ -108,7 +121,7 @@ fn worker_json(
         "start_with_owner": worker.config.start_with_owner,
         "paused": worker.config.paused,
         // For a deployed factory agent: the release its owner pinned on it.
-        "release": crate::factory::deploy::pin_of(worker).map(|p| json!({ "agent": p.agent, "version": p.version, "state": p.state })),
+        "release": pin.map(|p| json!({ "agent": p.agent, "version": p.version, "state": p.state })),
         "process": sup.process(worker),
         "online": id.is_some_and(|id| peers.iter().any(|p| p.id == id)),
         "data_folder": worker.data_folder().display().to_string(),
@@ -136,8 +149,8 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
         .filter(|p| me.is_configured(*p))
         .map(|p| json!({ "provider": p, "account": account(&me, p) }))
         .collect();
-    let folders: Vec<Value> = me
-        .shares()?
+    let offers = me.shares()?;
+    let folders: Vec<Value> = offers
         .shares
         .iter()
         .filter(|f| f.name != DATA_SHARE)
@@ -158,7 +171,7 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
             let skills = me.skills();
             workers::workers_of(&me)?
                 .iter()
-                .map(|w| worker_json(sup, w, &skills, &trusted, &peers, &squads))
+                .map(|w| worker_json(sup, w, &offers, &skills, &trusted, &peers, &squads))
                 .collect()
         }
         None => Vec::new(),
@@ -319,6 +332,7 @@ pub(super) async fn edit(
     let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
     let skills = me.skills();
+    let offers = me.shares().map_err(internal)?;
     let edited = tokio::task::spawn_blocking(move || {
         let edited = workers::edit(&me, &name, &body)?;
         if !edited.changes.is_empty() {
@@ -357,7 +371,7 @@ pub(super) async fn edit(
     s.send(json!({ "type": "workers" }));
     let squads = s.squads.lock().unwrap().clone();
     let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
-    let mut answer = worker_json(&sup, worker, &skills, &trusted, &peers, &squads);
+    let mut answer = worker_json(&sup, worker, &offers, &skills, &trusted, &peers, &squads);
     if on_start {
         answer["applies_on_start"] = true.into();
     }

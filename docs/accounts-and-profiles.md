@@ -793,6 +793,17 @@ What a digital worker is, and what it does:
   - `mcp` replaces all the servers the worker has. One it got from a terminal that your folder
     doesn't offer, or one your folder stopped offering, stays while `mcp` is left out, and has to
     be left out of the list once you send it. The dialog shows it as *not offered now*.
+  - A server given from your folder stays held to what that folder offers. Each task gets only
+    the tools, and Work IQ's changes, that the folder offers when the task starts, at the
+    stricter access and with the argument rules of both. A task that asks for a server you have
+    paused or removed since, whose plugin you turned off or whose folder you no longer share is
+    refused; offer it again and it works again. How the server is started or reached (its
+    command, address and secrets) stays as it was given until you send `mcp` again. A server you
+    added to the worker from a terminal isn't held to your folder.
+  - `GET /api/workers` lists what a worker's tasks go without in `mcp_gone`:
+    `[{"folder": "desk", "server": "tickets", "all": false, "tools": ["close"], "changes": false}]`,
+    where `all` means nothing of the server is offered now. The worker's row and **Edit…** mark
+    it *not offered now*.
   - For the choices, `GET /api/workers` lists the servers each of the owner's folders offers
     (`folders[].mcp`: `server`, its `tools`, where none means every tool it has, `workiq` and
     `changes`), and whether Work IQ is signed in (`workiq`).
@@ -810,6 +821,8 @@ What a digital worker is, and what it does:
   - When you delete one of its skills, or make it private, its tasks run without it. The worker
     then has it in `skills_gone` instead of `skills`, until an edit sends `skills`. If you add a
     skill by that name again before that, or share it again, the worker follows it again.
+  - A worker that runs a factory agent's release has that release's skills in `skills`, as they
+    were when it was built. What you change, delete or make private since doesn't change them.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its

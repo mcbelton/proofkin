@@ -343,7 +343,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   - **The row's details line** names what the worker has, each part only when set, such as
     "Work IQ · MCP: workiq (desk) · skills: code-review · memory: glossary (+lessons) · models:
     its own · squads: #a, #b", each with a tooltip. A skill you deleted or made private
-    since shows as *(deleted or private)*, and the worker runs without it.
+    since shows as *(deleted or private)*, and the worker runs without it. A server, tool or
+    Work IQ changes your folder has stopped offering show as *not offered now*, such as
+    "MCP: tickets (desk: close not offered now)", and the worker's tasks go without them.
   - **More…** has **Chat with it**, **Give it a task** (**Run task**, set to run on it),
     **Open its log**, **Show its data folder's path** (with **Copy path**), **Open its audit
     log** and **Delete…** (once you type its name; it leaves your allowlist and squads).
@@ -1520,7 +1522,7 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/state` | The page snapshot, including task summaries, peer listings, feed, approvals and run links |
 | `GET /api/skills` | Skills with their sharing scopes and agent definitions |
 | `PATCH /api/workers/{name}` | Changes a digital worker's role, providers, folders, Work IQ use, MCP servers, skills, memory or start with its owner, all that is asked or nothing ([what it takes and refuses](accounts-and-profiles.md)) |
-| `GET /api/workers` | Digital workers, sign-ins (Work IQ's too) and folders with the MCP servers and tools each offers. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders, MCP servers by folder with their tools (never their commands or secrets), skills (and those its owner deleted or made private since), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs |
+| `GET /api/workers` | Digital workers, sign-ins (Work IQ's too) and folders with the MCP servers and tools each offers. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders, MCP servers by folder with their tools (never their commands or secrets) and what of them its owner's folders don't offer now, skills (and those its owner deleted or made private since), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs |
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock or a peer, even while plans run (#3688). The exceptions:

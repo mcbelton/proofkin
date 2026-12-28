@@ -630,7 +630,10 @@ two ways:
 - **New worker** and **Edit…** in the web UI, or the `mcp` field of `POST /api/workers` and
   `PATCH /api/workers/{name}`, give it one that your folder offers as above: only the tools the
   folder offers of it, and otherwise set up as the folder has it. A request for something your
-  folder doesn't offer is refused, naming the field.
+  folder doesn't offer is refused, naming the field. Each of the worker's tasks is held to what
+  your folder offers when it starts: pause or remove the server, or take a tool or Work IQ's
+  changes off it, and the worker's next task goes without. The same goes for a deployed factory
+  agent's servers, from its next deployment on if it was deployed before this check.
 - `proofkin mcp add FOLDER SERVER … --profile NAME`, with the worker's name, adds one to the
   worker's own folder. You define it there as for any folder, so it isn't held to what your
   folder offers.

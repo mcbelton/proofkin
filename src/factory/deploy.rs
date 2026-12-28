@@ -136,6 +136,21 @@ pub fn saved_pin(worker: &Profile) -> Result<Option<Pin>> {
         .context("the factory release it runs can't be read")
 }
 
+/// The skills of the release `pin` puts on `worker`, by the names its blueprint gives them, from
+/// the worker's copy of it (not verified, as [`pin_of`]: for showing them). Empty when the copy
+/// can't be read: then the worker runs no task either.
+pub fn skills_of(worker: &Profile, pin: &Pin) -> Vec<String> {
+    let copy = worker.dir.join(RELEASE_DIR).join(&pin.version);
+    let blueprint = copy
+        .join(release::FILES_DIR)
+        .join(crate::factory::build::BLUEPRINT_FILE);
+    read_json::<Blueprint>(&blueprint)
+        .ok()
+        .flatten()
+        .map(|bp| bp.skills)
+        .unwrap_or_default()
+}
+
 /// The tasks a worker whose audit log is `audit` took today (UTC) as release `label`
 /// (`name@version`): what its budget of tasks a day counts.
 pub fn tasks_today(audit: &Path, label: &str) -> u32 {
@@ -600,7 +615,8 @@ pub fn effective(release: &Budgets, changed: &Budgets) -> Budgets {
 
 /// Pins `release` (of blueprint `bp`) on `worker`, owned by `owner`, in `state`: its copy of
 /// the release, its pin, role, providers, model settings and memory, and its folders at no
-/// more access than the agent asks for, with only the MCP servers and tools it asks for.
+/// more access than the agent asks for, with only the MCP servers and tools it asks for, and
+/// those only while `owner`'s folders offer them.
 fn place(
     owner: &Profile,
     worker: &mut Profile,
@@ -632,11 +648,12 @@ fn place(
             let mut mcp = BTreeMap::new();
             for asked in &bp.capabilities.mcp {
                 if let Some(offer) = theirs.mcp.get(&asked.server) {
-                    let given = if asked.tools.iter().any(|t| t == "*") {
+                    let mut given = if asked.tools.iter().any(|t| t == "*") {
                         offer.clone()
                     } else {
                         offer.with_tools(&asked.tools)
                     };
+                    given.given_from = Some(folder.clone());
                     mcp.insert(asked.server.clone(), given);
                 }
             }

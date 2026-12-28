@@ -1,5 +1,5 @@
 //! The MCP servers a digital worker has in its folders: each is one its owner's folder offers,
-//! with no more of its tools than are offered there.
+//! with no more of its tools than are offered there, when it is given and at each task after.
 
 use std::collections::BTreeMap;
 
@@ -77,6 +77,7 @@ impl WorkerMcp {
             }
         };
         given.changes = self.changes;
+        given.given_from = Some(folder.clone());
         given.validate(server)?;
         Ok(given)
     }
@@ -97,6 +98,49 @@ pub fn servers(worker: &Profile) -> Vec<WorkerMcp> {
         }
     }
     servers
+}
+
+/// What a worker has of an MCP server that its owner's folder doesn't offer now: its tasks go
+/// without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerMcpGone {
+    pub folder: String,
+    pub server: String,
+    /// It gets nothing of the server now. Otherwise just `tools` and `changes` are gone.
+    pub all: bool,
+    pub tools: Vec<String>,
+    pub changes: bool,
+}
+
+/// What `worker` has of the MCP servers given to it from its owner's folders, `offers`, that they
+/// don't offer now. A server set up on the worker itself isn't held to them.
+pub fn servers_gone(offers: &ShareStore, worker: &Profile) -> Vec<WorkerMcpGone> {
+    let folders = worker.shares().map(|s| s.shares).unwrap_or_default();
+    let mut gone = Vec::new();
+    for folder in folders {
+        for (server, has) in folder.mcp {
+            let Some(from) = &has.given_from else {
+                continue;
+            };
+            let offer = offers.get(from).and_then(|f| f.mcp.get(&server));
+            let left = offer.and_then(|offer| has.within(offer));
+            let (tools, changes) = left.as_ref().map_or_else(Default::default, |left| {
+                let lost = has.tools.iter().filter(|tool| !left.allows_tool(tool));
+                (lost.cloned().collect(), has.changes && !left.changes)
+            });
+            let gone_now = WorkerMcpGone {
+                folder: folder.name.clone(),
+                server,
+                all: left.is_none(),
+                tools,
+                changes,
+            };
+            if gone_now.all || gone_now.changes || !gone_now.tools.is_empty() {
+                gone.push(gone_now);
+            }
+        }
+    }
+    gone
 }
 
 /// Gives a worker's `folders` the MCP servers `asked`, of those `owner`'s folders offer now, in

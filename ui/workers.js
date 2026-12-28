@@ -118,11 +118,25 @@ function workerMemoryText(w) {
   ].filter(Boolean).join("; ");
 }
 
-/// Worker `w`'s MCP servers, each with the folders it is set for; "" for one without.
+/// What worker `w` has of `server` in `folder` that its owner's folder doesn't offer now, in words
+/// (`mcp_gone`); "" when that is nothing.
+function workerServerGone(w, folder, server) {
+  const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server);
+  if (!gone) return "";
+  // Without changes, the tools that make them go too.
+  const tools = gone.tools.filter((tool) => !(gone.changes && WORKIQ_CHANGE_TOOLS.includes(tool)));
+  const what = gone.all ? [] : [...tools, ...(gone.changes ? ["changes"] : [])];
+  return `${what.length ? `${what.join(" and ")} ` : ""}not offered now`;
+}
+
+/// Worker `w`'s MCP servers, each with the folders it is set for and what of it those don't offer
+/// now; "" for one without.
 function workerServersText(w) {
   const servers = new Map();
   for (const { folder, server } of w.mcp ?? []) {
-    servers.set(server, [...(servers.get(server) ?? []), folder === "data" ? "its data folder" : folder]);
+    const gone = workerServerGone(w, folder, server);
+    const where = folder === "data" ? "its data folder" : folder;
+    servers.set(server, [...(servers.get(server) ?? []), gone ? `${where}: ${gone}` : where]);
   }
   return [...servers].map(([name, folders]) => `${name} (${folders.join(", ")})`).join(", ");
 }
@@ -150,7 +164,8 @@ function workerHasNode(w) {
   const topics = [context.join(", "), lessons ? "(+lessons)" : ""].filter(Boolean).join(" ");
   const parts = [
     w.workiq ? ["Work IQ", "It can read Microsoft 365 with your Work IQ sign-in"] : null,
-    servers ? [`MCP: ${servers}`, "The MCP servers its tasks may use, and the folders they are set for"] : null,
+    servers ? [`MCP: ${servers}`, `The MCP servers its tasks may use, and the folders they are set for${w.mcp_gone?.length
+      ? ". Its tasks go without what your folders don't offer now" : ""}`] : null,
     skills ? [`skills: ${skills}`, gone.length
       ? `The skills it follows in its tasks. You deleted ${gone.join(", ")} or made ${gone.length === 1 ? "it" : "them"} private, so it no longer follows ${gone.length === 1 ? "it" : "them"}`
       : "The skills it follows in its tasks"] : null,
@@ -700,6 +715,9 @@ function workerServerNode(offer, has) {
   const known = workerOfferTools(offer);
   const own = (has?.tools ?? []).filter((t) => !known.reads.includes(t) && !known.changes.includes(t));
   const reads = [...known.reads, ...own];
+  // A server listed with no tools offers every one it has.
+  const ownGone = !offer.gone && offer.tools.length > 0;
+  const changesGone = !offer.gone && !offer.changes && Boolean(has?.changes);
   const cant = Boolean(offer.workiq) && !workerState.workiq && !has;
   const note = offer.gone ? "not offered now"
     : cant ? "Work IQ, needs your Work IQ sign-in"
@@ -710,7 +728,8 @@ function workerServerNode(offer, has) {
   });
   const chips = (label, tools, onchange) => el("div", { class: "mcp-options", role: "group", "aria-label": label },
     ...tools.map((tool) => el("label", { class: "mcp-chip" },
-      box({ value: tool, "data-mcp-tool": "" }, has?.tools?.includes(tool), onchange), el("span", { text: tool }))));
+      box({ value: tool, "data-mcp-tool": "" }, has?.tools?.includes(tool), onchange),
+      el("span", { text: ownGone && own.includes(tool) ? `${tool} (not offered now)` : tool }))));
   const inputs = (node) => [...node?.querySelectorAll("input") ?? []];
   const anyTicked = (list) => list.some((i) => i.checked);
   const tick = (list, on) => {
@@ -769,7 +788,7 @@ function workerServerNode(offer, has) {
     said,
     readChips,
     changes ? el("label", { class: "check" }, changes, el("span", {}, "It may also make changes in Microsoft 365 ",
-      el("span", { class: "muted small", text: "(each change still needs your sign-off)" }))) : null,
+      el("span", { class: "muted small", text: changesGone ? "(not offered now)" : "(each change still needs your sign-off)" }))) : null,
     changeChips);
 }
 

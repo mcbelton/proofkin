@@ -37,7 +37,7 @@ use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 mod mcp;
 mod skills;
 
-pub use mcp::{WorkerMcp, servers};
+pub use mcp::{WorkerMcp, WorkerMcpGone, servers, servers_gone};
 pub use skills::{WorkerSkills, instructions, skills_of};
 
 /// Longest role, in characters (it goes into every task's prompt).

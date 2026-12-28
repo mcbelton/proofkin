@@ -22,6 +22,7 @@ use crate::evidence::{
 };
 use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
+use crate::mcp::McpServer;
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
 use crate::step_activity::EventKind;
@@ -69,6 +70,38 @@ impl Inner {
             self.name,
             crate::work_guard::WORK_REPOS_STAY
         ))
+    }
+
+    /// `def`, its folder `share`'s MCP server `server`, as a task may use it now: one given to
+    /// this digital worker from its owner's folder with no more than that folder offers at this
+    /// moment, any other as it is. Fails when that folder offers nothing of it.
+    fn offered_now(&self, share: &str, server: &str, def: &McpServer) -> Result<McpServer> {
+        let Some(from) = &def.given_from else {
+            return Ok(def.clone());
+        };
+        let offers = self
+            .offers_profile
+            .as_ref()
+            .context("this agent has no owner to ask")
+            .and_then(|worker| worker.account_profile()?.shares())
+            .with_context(|| {
+                format!(
+                    "{} can't tell whether its owner still offers MCP server '{server}' in \
+                     '{share}'",
+                    self.name
+                )
+            })?;
+        offers
+            .get(from)
+            .and_then(|folder| folder.mcp.get(server))
+            .and_then(|offer| def.within(offer))
+            .with_context(|| {
+                format!(
+                    "MCP server '{server}' in '{share}' on {} isn't offered now by its owner's \
+                     folder '{from}'",
+                    self.name
+                )
+            })
     }
 
     /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
@@ -250,6 +283,7 @@ impl Inner {
                     self.name
                 );
             };
+            let def = &self.offered_now(&share.name, server, def)?;
             // It runs with the owner's credentials: another person's peer must be named.
             if !crate::shares::mcp_usable_by(def, &entry, &trust, &own, &squads) {
                 bail!(
@@ -1805,7 +1839,6 @@ impl Inner {
             && task.provider != Provider::Codex
             && let Some(gateway) = self.chat_workiq_gateway(id)
         {
-            use crate::mcp::McpServer;
             use crate::workiq::audit::{CallContext, Purpose};
             use crate::workiq::gateway::SERVER;
 

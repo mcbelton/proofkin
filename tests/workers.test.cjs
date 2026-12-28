@@ -321,7 +321,10 @@ async function editing() {
   await openEdit(stale);
   assert.deepEqual(servers("app"), [["*playwright", "browser_click", "*browser_snapshot", "*dropped"], ["tickets"],
     ["workiq", "ask", "fetch"], ["*gone", "*x"]]);
-  assert.match(words(server("app", "gone")), /not offered now/);
+  assert.match(words(server("app", "gone")), /gone · not offered now/);
+  const chip = (...at) => words(toolBox(...at).closest("label"));
+  assert.equal(chip("app", "playwright", "dropped"), "dropped (not offered now)");
+  assert.equal(chip("app", "playwright", "browser_snapshot"), "browser_snapshot");
   assert.match(words($("#worker-folders-field")), /data folder has notes too.*takes it off/, "what saving servers does to those isn't a surprise");
   assert.deepEqual(skills(), ["code-review", "release", "triage-notes"].map((s) => (s === "release" ? s : `*${s}`)));
   assert.match(words($("#worker-skills")), /triage-notes \(deleted\)/);
@@ -331,6 +334,15 @@ async function editing() {
   answers[PATCH] = saved(stale);
   assert.deepEqual(await send(), [["PATCH", "/api/workers/full",
     { mcp: [{ ...PLAYWRIGHT, tools: ["browser_snapshot"] }], skills: ["code-review"] }]]);
+
+  // So are changes a folder now offers Work IQ without, and a tool named of a server that offers
+  // every tool it has is offered.
+  await openEdit({ ...full, mcp: [{ folder: "docs", server: "workiq", tools: ["ask", "create_entity"], changes: true },
+    { ...TICKETS, tools: ["close"] }] });
+  assert.ok(changesBox("docs", "workiq").checked);
+  assert.match(words(changesBox("docs", "workiq").closest("label")), /changes in Microsoft 365 \(not offered now\)/);
+  assert.equal(chip("docs", "workiq", "create_entity"), "create_entity (not offered now)");
+  assert.equal(chip("app", "tickets", "close"), "close");
 
   // One made private is still its owner's, but isn't followed: it says that, not that it was deleted.
   await openEdit({ ...bare, skills_gone: ["release"] });
@@ -446,6 +458,16 @@ async function rows() {
   if ($("#worker-dialog").open) $("#worker-dialog").close();
   const everything = await has({ ...full, memory: { context: ["glossary"], lessons: null }, squads: ["qa"] });
   assert.equal(everything.text, "Work IQ · MCP: playwright (app), tickets (app), workiq (docs) · skills: code-review · memory: glossary · squads: #qa");
+  // What its folders have stopped offering is said by the server it is of, folder by folder.
+  const some = { all: false, tools: [], changes: false };
+  const narrowed = await has({ ...bare, mcp: [...full.mcp, { ...TICKETS, folder: "docs" }], mcp_gone: [
+    { ...some, folder: "app", server: "playwright", tools: ["browser_click", "browser_snapshot"] },
+    { ...some, folder: "app", server: "tickets", all: true },
+    { ...some, folder: "docs", server: "workiq", tools: ["create_entity"], changes: true },
+  ] });
+  assert.equal(narrowed.text, "MCP: playwright (app: browser_click and browser_snapshot not offered now), "
+    + "tickets (app: not offered now, docs), workiq (docs: changes not offered now)");
+  assert.match(narrowed.titles[0], /Its tasks go without what your folders don't offer now/);
   assert.equal(await has(bare), null);
   const { skills: _, skills_gone: __, ...older } = bare;
   assert.equal(await has(older), null, "nor from an answer without skills");
