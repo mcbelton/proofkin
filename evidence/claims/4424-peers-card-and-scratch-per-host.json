@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "NO-HOST-ACCOUNT-SHOWN-FOR-UNPROVEN-PEERS-4424",
+      "area": "pull-requests",
+      "claim": "When the boss has no account on a pull request's GitHub host, or gh signed out the one its repository is connected to, the step's card names each peer it would have asked to review and approve and says why it asks none, also a peer whose account the boss couldn't check there. That peer stays unproven and isn't asked.",
+      "tests": [
+        "pull_reviews::without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check",
+        "pull_reviews::when_gh_signed_out_the_connected_account_the_card_says_so"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-SCRATCH-PER-HOST-4424",
+      "area": "pull-requests",
+      "claim": "A peer that reviews a pull request without a checkout does so in a folder of its GitHub host's own, so hosts and repositories whose names run together the same never share one.",
+      "tests": [
+        "lib::pulls::peer_review::each_hosts_reviews_have_their_own_scratch_folder"
+      ]
+    }
+  ]
+}
