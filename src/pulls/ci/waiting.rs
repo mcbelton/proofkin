@@ -152,7 +152,7 @@ pub struct LogWait<'a> {
 
 impl LogWait<'_> {
     /// Says that `check`'s log waits for its `run`, which goes on, with the other failed jobs
-    /// whose run does too (#4364).
+    /// whose run does too (#4364): not one whose run waits for a person to approve a deployment.
     pub(super) async fn for_log(
         &self,
         api: &GhApi,
@@ -171,7 +171,8 @@ impl LogWait<'_> {
                 Some(goes_on) => *goes_on,
                 None => {
                     let status = run_status(api, slug, run).await;
-                    let goes_on = status.is_some_and(|status| status != "completed");
+                    let goes_on = status
+                        .is_some_and(|status| !matches!(status.as_str(), "completed" | "waiting"));
                     *runs.entry(run).or_insert(goes_on)
                 }
             };

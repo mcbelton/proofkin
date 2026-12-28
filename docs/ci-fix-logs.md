@@ -87,7 +87,8 @@ jobs to finish before it re-runs the failed job, each with the workflow's timeou
 CI fix (review rounds 0 of 3, CI fixes 1 of 2): waiting for the run to finish to read the log of the failed job `test` on `d38eed2` (up to the workflow's timeout, 1 h 15 min)
 ```
 
-When several jobs failed, it names those whose run is still going.
+When several jobs failed, it names those whose run is still going, but not one whose run waits
+for a person to approve a deployment.
 
 **With no CI fix left**, the step waits the same way, and its card says
 ``waiting for the run to finish to read the log of the failed job `test` on `d38eed2` `` (issue

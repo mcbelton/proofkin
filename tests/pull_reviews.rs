@@ -13702,16 +13702,19 @@ fn failed_jobs_whose_runs_go_on_are_named_on_a_card_that_waits_for_no_person() {
                         "waiting for the run to finish to read the log of the failed job `test` {on}"
                     );
                     if several {
-                        // The runs of `test` and `build` go on, and that of `lint` completed.
+                        // The runs of `test` and `build` go on, that of `lint` completed, and
+                        // that of `deploy` waits for a person to approve a deployment.
                         f.state["checks"] = json!([
                             actions_check("test", 42, 713, true, Some("FAILURE")),
                             actions_check("build", 43, 801, true, Some("FAILURE")),
                             actions_check("lint", 44, 802, true, Some("FAILURE")),
+                            actions_check("deploy", 45, 803, true, Some("FAILURE")),
                         ]);
-                        f.state["failedJobs"] = json!(["713", "801", "802"]);
+                        f.state["failedJobs"] = json!(["713", "801", "802", "803"]);
                         f.state["runs"] = json!([
                             {"id": 43, "status": "in_progress"},
                             {"id": 44, "status": "completed", "conclusion": "failure"},
+                            {"id": 45, "status": "waiting"},
                         ]);
                         words = format!(
                             "waiting for the runs to finish to read the logs of the failed jobs \
