@@ -84,7 +84,9 @@ async function answer(p, options = {}) {
   const scoped = /^\/api\/scopes\/topics\/([^/]+)$/.exec(url.pathname);
   if (scoped && method === "PUT") {
     const kept = agent.topics.get(scoped[1]);
-    kept.sharing = { ...kept.sharing, ...json, why: "chosen" };
+    // Newly marked personal, it is private unless a scope comes with the mark.
+    const marked = json.personal && !kept.sharing.personal ? { scope: "private" } : {};
+    kept.sharing = { ...kept.sharing, ...marked, ...json, why: "chosen" };
     return reply(200, { sharing: kept.sharing });
   }
   // The rest of the panel's reads: nothing was shared with this agent.
@@ -341,6 +343,18 @@ async function topicCases() {
     ["PUT", "/api/scopes/topics/guide", { scope: "private", personal: true }],
   ]);
   assert.equal(said("#kb-new-result"), "Saved guide: 30 characters, private to you.");
+  await fire($("#kb-new-cancel"), "click");
+
+  // Personal, then Own peers again: the scope goes with the mark, though the topic has it already.
+  await open();
+  await type($("#kb-new-name"), "diary");
+  await type(text(), "Diary");
+  $("#kb-new-sharing-personal").checked = true;
+  await fire($("#kb-new-sharing-personal"), "change");
+  await pick("kb-new-sharing-scope", "own");
+  await saving();
+  assert.deepEqual(agent.sent.at(-1).body, { scope: "own", personal: true });
+  assert.deepEqual([agent.topics.get("diary").sharing.scope, agent.topics.get("diary").sharing.personal], ["own", true]);
   await fire($("#kb-new-cancel"), "click");
 
   // Closed while it saves, the toast says it.

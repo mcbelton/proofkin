@@ -204,7 +204,9 @@ function sharingFields(kind, id) {
     },
     changes(saved, choice = chosen()) {
       const body = {};
-      if (choice.scope !== saved.scope || (choice.scope === "peers"
+      // Marking it personal makes it private unless a scope goes with it, even the one it has.
+      const marks = personal && choice.personal && !saved.personal;
+      if (choice.scope !== saved.scope || (marks && choice.scope !== "private") || (choice.scope === "peers"
         && !(same(choice.peers, saved.peers ?? []) && same(choice.squads, saved.squads ?? [])))) {
         body.scope = choice.scope;
         if (choice.scope === "peers") Object.assign(body, { peers: choice.peers, squads: choice.squads });
