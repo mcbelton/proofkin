@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-FROM-REDACTED-FRONT-MATTER",
+      "area": "knowledge",
+      "claim": "POST /api/kb/{topic}/from refuses a file whose text, once a secret that starts in the file's name and ends in its text is redacted, would become the topic's front matter and make it a troubleshooting guide or Microsoft 365 content, and writes nothing.",
+      "tests": [
+        "lib::ui::knowledge::a_file_whose_redaction_would_make_its_text_front_matter_is_refused"
+      ]
+    }
+  ]
+}

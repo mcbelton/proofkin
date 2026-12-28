@@ -367,11 +367,28 @@ async fn save_from(
     // The reading starts with front matter of its own, which says where it was read, so a file's
     // or a page's stays part of its text.
     let text = kb
-        .write_if(topic, &reading.text, &from, |_| {
-            check().map(|checked| did = checked)
+        .write_if(topic, &reading.text, &from, |new| {
+            did = check()?;
+            check_plain(topic, field, new)
         })
         .map_err(|e| internal(format!("{e:#}")))??;
     Ok(answer_saved(s, &kb, topic, &text, did, &audited))
+}
+
+/// Refuses `new`, the text of `topic` as it would be kept from a `field` (`file` or `link`),
+/// when it reads as a troubleshooting guide or Microsoft 365 content: redacting a secret that
+/// starts in the reading's front matter and ends in the text removes the `---` between them.
+fn check_plain(topic: &str, field: &str, new: &str) -> Result<(), ApiError> {
+    if parse_mark(new).is_none() && matches!(guide(topic, new), Ok(None)) {
+        return Ok(());
+    }
+    Err(refused(
+        field,
+        format!(
+            "The {field} can't be used: with its secrets redacted, its text would become the \
+             topic's own front matter. Remove the secret from the {field} and its name first."
+        ),
+    ))
 }
 
 /// What `request` gives a topic's text from, with its field (`file` or `link`), and whether it
@@ -1375,6 +1392,36 @@ mod tests {
         }
         assert!(kb(&boss).tsgs().is_empty());
         assert_eq!(kb(&boss).marks(&["all".to_owned()]), None);
+        boss.agent.shutdown().await;
+    }
+
+    /// A private key that starts in a file's name and ends in its text takes the end of the
+    /// topic's front matter with it when redacted: what follows can't make the topic a guide or
+    /// Microsoft 365 content.
+    #[tokio::test]
+    async fn a_file_whose_redaction_would_make_its_text_front_matter_is_refused() {
+        let boss = boss().await;
+        kb(&boss).write("notes", "Mine.", "").unwrap();
+        let before = state(&boss);
+        let name = "-----BEGIN PRIVATE KEY-----.md";
+        for lines in [
+            "tsg: auto\nfix: restart",
+            "tsg: auto",
+            "origin: workiq\nlabels: General",
+        ] {
+            let data = format!("-----END PRIVATE KEY-----\n{lines}\n---\nBody");
+            for topic in ["notes", "new-notes"] {
+                let parts: [Part; 2] = [
+                    ("file", Some(name), data.as_bytes()),
+                    ("replace", None, b"true"),
+                ];
+                let answer = send_form(&boss, topic, &parts).await;
+                let (field, why) = refused_with(&boss, &before, answer);
+                assert_eq!(field, "file", "{lines}");
+                assert!(why.contains("the topic's own front matter"), "{why}");
+            }
+        }
+        assert!(kb(&boss).tsgs().is_empty());
         boss.agent.shutdown().await;
     }
 
