@@ -556,12 +556,13 @@ async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<Strin
 pub(super) async fn pause(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
     let plan = s.ideas.pause(&id, "you").map_err(refused)?;
     let mut message =
         format!("Paused {id}: nothing of it starts and you aren't asked until you resume it.");
     if let Some(plan) = plan
-        && let Ok(paused) = pause_plan(&s, plan, None, false, &PauseCaller::idea(&id))
+        && let Ok(paused) = pause_plan(&s, plan, None, false, &caller.idea(&id))
     {
         message = format!("{message} {paused}");
     }
@@ -572,11 +573,12 @@ pub(super) async fn pause(
 pub(super) async fn resume_route(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
     let plan = s.ideas.resume(&id).map_err(refused)?;
     let mut message = format!("Resumed {id}.");
     if let Some(plan) = plan
-        && let Ok(resumed) = pause_plan(&s, plan, None, true, &PauseCaller::idea(&id))
+        && let Ok(resumed) = pause_plan(&s, plan, None, true, &caller.idea(&id))
     {
         message = format!("{message} {resumed}");
     }

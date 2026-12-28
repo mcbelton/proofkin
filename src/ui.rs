@@ -608,7 +608,8 @@ struct PauseView {
     by: String,
     at_ms: u128,
     /// Where a plan's or a step's pause came from, in words ready to show, such as "from the web
-    /// UI, Tasks page" (#4359); none for a merge hold, and for a pause kept without it.
+    /// UI, Tasks page" (#4359); none for a lead session, which `by` names already, for a merge
+    /// hold, and for a pause kept without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<String>,
 }
@@ -627,10 +628,11 @@ impl PauseView {
     /// A plan's or a step's pause, with where it came from.
     fn with_source(pause: &crate::plan::Pause) -> Self {
         Self {
-            from: pause.from.map(|from| {
-                let source = crate::audit::pause_source(from, pause.place.as_ref(), &pause.by);
-                format!("from {source}")
-            }),
+            from: pause
+                .from
+                .map(|from| crate::audit::pause_source(from, pause.place.as_ref(), &pause.by))
+                .filter(|source| *source != pause.by)
+                .map(|source| format!("from {source}")),
             ..Self::from(pause)
         }
     }

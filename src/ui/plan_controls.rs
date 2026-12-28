@@ -22,10 +22,10 @@ impl PauseCaller {
         }
     }
 
-    /// The owner, through Idea `id`, whose pause or resume takes its running plan along.
-    pub(super) fn idea(id: &str) -> Self {
+    /// The same person, through Idea `id`, whose pause or resume takes its running plan along.
+    pub(super) fn idea(self, id: &str) -> Self {
         Self {
-            by: "you".to_owned(),
+            by: self.by,
             from: PlanActionFrom::Idea,
             place: Some(PausePlace::Idea(id.to_owned())),
         }
@@ -47,23 +47,26 @@ struct PausePage {
     page: UiPage,
 }
 
-/// A request is the web UI's only when a signed-in tab sent it, whatever it says: one with the
+/// A signed-in tab's request is the web UI's, whatever it says, and no other is: one with the
 /// agent's own link is the CLI's when it says so, else the API's. Only the web UI's own requests
 /// have a page, and one it can't read is left out: a pause isn't refused for it.
 impl axum::extract::FromRequest<AppState> for PauseCaller {
-    type Rejection = std::convert::Infallible;
+    type Rejection = ApiError;
 
     async fn from_request(
         request: axum::extract::Request,
         s: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        let tab = request.extensions().get::<sessions::Caller>().cloned();
         let said = request.headers().get("x-proofkin-from");
-        let tab = request.extensions().get::<sessions::Caller>().is_some();
-        let from = match said.map(|said| said.to_str().unwrap_or_default()) {
-            Some("cli") => PlanActionFrom::CommandLine,
-            None | Some("web_ui") if tab => PlanActionFrom::WebUi,
-            _ => PlanActionFrom::Api,
+        let from = if tab.is_some() {
+            PlanActionFrom::WebUi
+        } else if said.is_some_and(|said| said == "cli") {
+            PlanActionFrom::CommandLine
+        } else {
+            PlanActionFrom::Api
         };
+        let by = asked_by(s, tab).await?;
         let place = if from == PlanActionFrom::WebUi {
             axum::body::Bytes::from_request(request, s)
                 .await
@@ -73,12 +76,26 @@ impl axum::extract::FromRequest<AppState> for PauseCaller {
         } else {
             None
         };
-        Ok(Self {
-            by: "you".to_owned(),
-            from,
-            place,
-        })
+        Ok(Self { by, from, place })
     }
+}
+
+/// Who sent a request, by the session it signed in with: "you" on this computer or through
+/// the owner's own GitHub account, "peer LOGIN" through another the owner allows, else "a
+/// token", as with the agent's link.
+async fn asked_by(s: &Shared, caller: Option<sessions::Caller>) -> Result<String, ApiError> {
+    if caller.as_ref().is_some_and(|c| c.local) {
+        return Ok("you".to_owned());
+    }
+    let Some(login) = sessions::github_login_of(s, caller).await? else {
+        return Ok("a token".to_owned());
+    };
+    let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+    Ok(if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
+        "you".to_owned()
+    } else {
+        format!("peer {login}")
+    })
 }
 
 /// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
@@ -123,6 +140,7 @@ pub(super) fn pause_plan(
         .cloned()
         .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
     let pauses = &control.pauses;
+    let _turn = pauses.in_turn();
     let report = |held: &str| {
         let record = PlanPauseRecord {
             ts_ms: now_ms() as u64,
@@ -1704,18 +1722,7 @@ impl axum::extract::FromRequestParts<AppState> for WaitCaller {
         s: &AppState,
     ) -> Result<Self, ApiError> {
         let caller = parts.extensions.get::<sessions::Caller>().cloned();
-        let by = if caller.as_ref().is_some_and(|c| c.local) {
-            "you".to_owned()
-        } else if let Some(login) = sessions::github_login_of(s, caller).await? {
-            let own = s.info.profile.reload().map_err(internal)?.github_com_user();
-            if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
-                "you".to_owned()
-            } else {
-                format!("peer {login}")
-            }
-        } else {
-            "a token".to_owned()
-        };
+        let by = asked_by(s, caller).await?;
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         let from = match header("x-proofkin-from") {
             Some("web_ui") => PlanActionFrom::WebUi,
@@ -2172,7 +2179,12 @@ mod tests {
             )
         );
         assert!(pauses.step_paused("ship"));
-        let resumed = pause_plan(&s, 5, Some("ship"), true, &PauseCaller::idea("idea-3"));
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let resumed = pause_plan(&s, 5, Some("ship"), true, &caller.idea("idea-3"));
         assert_eq!(resumed.unwrap(), "Resumed step ship of plan 5.");
         // Audited without the round's words, which its peer wrote (#4359).
         let said: Vec<String> = AuditLog::read_records(&profile.audit_path(), usize::MAX)
@@ -2197,7 +2209,8 @@ mod tests {
     }
 
     /// Issue #4359: a card says where its plan's or step's pause came from, in words, but not
-    /// for a merge hold, and not for a pause kept before that was: one still loads.
+    /// for a lead session, which `by` names already, nor for a merge hold, and not for a pause
+    /// kept before that was: one still loads.
     #[test]
     fn a_card_says_where_a_pause_came_from_and_one_kept_without_it_still_loads() {
         let kept = json!({
@@ -2219,15 +2232,70 @@ mod tests {
             shown,
             json!({
                 "plan": { "by": "you", "at_ms": 1000, "from": "from the web UI, Tasks page" },
-                "step": {
-                    "by": "lead session \"Fix\"", "at_ms": 2000,
-                    "from": "from lead session \"Fix\"",
-                },
+                "step": { "by": "lead session \"Fix\"", "at_ms": 2000 },
                 "merge": { "by": "you", "at_ms": 4000 },
             })
         );
         let shown = serde_json::to_value(StepPauses::of(&paused, "old")).unwrap();
         assert_eq!(shown["step"], json!({ "by": "you", "at_ms": 3000 }));
+    }
+
+    /// Issue #4359: when pauses and resumes of a plan overlap, the audit log and the activity
+    /// have them in the order they were made, and the last says how the plan was left.
+    #[tokio::test]
+    async fn overlapping_pauses_and_resumes_are_recorded_in_the_order_they_were_made() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (s, start) = (&s, &start);
+                threads.spawn(move || {
+                    let caller = PauseCaller {
+                        by: "you".to_owned(),
+                        from: PlanActionFrom::WebUi,
+                        place: None,
+                    };
+                    start.wait();
+                    for _ in 0..40 {
+                        // One that finds the plan already so is refused, and not recorded.
+                        let _ = pause_plan(s, 5, None, n % 2 == 0, &caller);
+                    }
+                });
+            }
+        });
+        let audited: Vec<PlanPauseRecord> =
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect();
+        assert!(!audited.is_empty());
+        for (n, record) in audited.iter().enumerate() {
+            let expected = if n % 2 == 0 {
+                PlanPauseEvent::Pause
+            } else {
+                PlanPauseEvent::Resume
+            };
+            assert_eq!(record.plan_pause, expected, "record {n}");
+        }
+        assert_eq!(audited.len() % 2 == 1, pauses.now().plan.is_some());
+        let said: Vec<String> = s
+            .feed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| text.starts_with("Paused ") || text.starts_with("Resumed "))
+            .map(str::to_owned)
+            .collect();
+        let texts: Vec<String> = audited.iter().map(PlanPauseRecord::text).collect();
+        assert_eq!(said, texts);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
     }
 
     /// A run that goes on after a restart first audits, in order, the changes to its waits the

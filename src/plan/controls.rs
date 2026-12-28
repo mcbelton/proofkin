@@ -427,6 +427,8 @@ type KeepPauses = Arc<dyn Fn(&Paused) + Send + Sync>;
 pub struct RunPauses {
     tx: Arc<tokio::sync::watch::Sender<Paused>>,
     changing: Arc<Mutex<()>>,
+    /// See [`RunPauses::in_turn`].
+    turn: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepPauses>>>,
 }
 
@@ -447,8 +449,15 @@ impl RunPauses {
         Self {
             tx: Arc::new(tokio::sync::watch::Sender::new(paused)),
             changing: Arc::default(),
+            turn: Arc::default(),
             keep: Arc::default(),
         }
+    }
+
+    /// Held by who pauses or resumes until that is audited and said, so the records of a run's
+    /// pauses are in the order they were made.
+    pub(crate) fn in_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap()
     }
 
     /// What is paused now.

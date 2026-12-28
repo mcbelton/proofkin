@@ -254,14 +254,13 @@ impl AuditRecord {
                 (ConversationEvent::Purged, _) | (_, Some(ConversationWhy::Retention)) => By::Boss,
                 _ => By::You,
             },
-            Self::PlanPause(r) if r.from == PlanActionFrom::Lead => By::Lead,
-            Self::PlanPause(_) => By::You,
             Self::PlanPriority(r) if r.by == "you" => By::You,
             Self::PlanPriority(_) => By::Boss,
-            Self::PlanWait(r) => match r.by.as_str() {
+            Self::PlanWait(super::PlanWaitRecord { by, from, .. })
+            | Self::PlanPause(super::PlanPauseRecord { by, from, .. }) => match by.as_str() {
                 "you" => By::You,
                 "a token" => By::Token,
-                _ if r.from == PlanActionFrom::Lead => By::Lead,
+                _ if *from == PlanActionFrom::Lead => By::Lead,
                 _ => By::Peer,
             },
             Self::FixMain(r) => match r.fix_main {
@@ -656,6 +655,33 @@ mod tests {
                 page.records[0].words(),
                 format!("Plan 3497 starts now (by {actor}): it waited for #123 and acme/app#456")
             );
+        }
+    }
+
+    /// #4359: a plan's pause is by who asked, as a change to its waits is: the owner, a lead
+    /// session, another GitHub account or a token.
+    #[test]
+    fn a_plan_pause_is_by_who_asked_for_it() {
+        for (by, from, who) in [
+            ("you", PlanActionFrom::WebUi, By::You),
+            ("you", PlanActionFrom::Idea, By::You),
+            ("lead session \"release\"", PlanActionFrom::Lead, By::Lead),
+            ("peer bob", PlanActionFrom::WebUi, By::Peer),
+            ("peer bob", PlanActionFrom::Idea, By::Peer),
+            ("a token", PlanActionFrom::CommandLine, By::Token),
+        ] {
+            let record = AuditRecord::PlanPause(PlanPauseRecord {
+                ts_ms: 1,
+                plan_pause: PlanPauseEvent::Pause,
+                by: by.into(),
+                from,
+                place: None,
+                plan: 12,
+                run: "run-1".into(),
+                step: None,
+                held: "no step starts until you resume it".into(),
+            });
+            assert_eq!(record.by(), who, "{by}, {from:?}");
         }
     }
 

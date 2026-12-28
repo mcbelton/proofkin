@@ -525,7 +525,8 @@ pub struct PlanPauseRecord {
 
 impl PlanPauseRecord {
     /// The record in words, as the feed and `proofkin audit` say it: "Paused plan 12 (from the
-    /// web UI): no step starts until you resume it."
+    /// web UI): no step starts until you resume it." It names another GitHub account the owner
+    /// lets use the web UI: "(by peer bob, from the web UI)".
     pub fn text(&self) -> String {
         let did = match self.plan_pause {
             PlanPauseEvent::Pause => "Paused",
@@ -536,7 +537,12 @@ impl PlanPauseRecord {
             None => format!("plan {}", self.plan),
         };
         let from = pause_source(self.from, self.place.as_ref(), &self.by);
-        format!("{did} {what} (from {from}): {}.", self.held)
+        let by = if self.by.starts_with("peer ") {
+            format!("by {}, ", self.by)
+        } else {
+            String::new()
+        };
+        format!("{did} {what} ({by}from {from}): {}.", self.held)
     }
 }
 
@@ -2422,7 +2428,8 @@ mod tests {
 
     /// Issue #4359: a pause or resume of a plan or a step is read back as it was written, and
     /// said in words with what it holds and where it came from: the web UI's page, when it
-    /// named one, the CLI, the API, a lead session by its title, or an Idea by its ID.
+    /// named one, the CLI, the API, a lead session by its title, or an Idea by its ID. Another
+    /// GitHub account that asked is named.
     #[test]
     fn a_plan_pause_record_keeps_where_it_came_from_and_says_it_in_words() {
         let dir = tempfile::tempdir().unwrap();
@@ -2468,6 +2475,8 @@ mod tests {
             record(pause, "you", PlanActionFrom::Api, None, None),
             record(pause, lead, PlanActionFrom::Lead, None, Some("ship")),
             record(resume, "you", PlanActionFrom::Idea, idea, None),
+            record(pause, "a token", PlanActionFrom::CommandLine, None, None),
+            record(pause, "peer bob", PlanActionFrom::WebUi, None, None),
         ];
         for record in &records {
             log.record_plan_pause(record);
@@ -2492,6 +2501,8 @@ mod tests {
                 "Paused plan 12 (from the API): what it holds.",
                 "Paused step ship of plan 12 (from lead session \"Fix the build\"): what it holds.",
                 "Resumed plan 12 (from idea-3): what it holds.",
+                "Paused plan 12 (from the CLI): what it holds.",
+                "Paused plan 12 (by peer bob, from the web UI): what it holds.",
             ]
         );
     }

@@ -206,8 +206,11 @@ or a resume of what isn't paused, writes none.
 ```
 
 In the raw line (`proofkin audit --json`, and the export's record) the pause record has
-`plan_pause` (`pause` or `resume`), `by`, `from` (`web_ui`, `command_line`, `api`, `lead` or
-`idea`), `plan`, `run` and `held`. It has `step` only for one step, and `place` only when the
+`plan_pause` (`pause` or `resume`), `by` (`you`, `peer LOGIN` for another GitHub account you let
+use the web UI, a lead session by its title, or `a token` for a request with the agent's own
+link, as the CLI's), `from` (`web_ui`, `command_line`, `api`, `lead` or `idea`), `plan`, `run`
+and `held`. The export's `requester` is you for your own and your lead sessions' pauses, and
+`null` for another account's or a token's. The record has `step` only for one step, and `place` only when the
 web UI named its page (`{"page": "tasks"}` or `{"page": "lead"}`) or for an Idea
 (`{"idea": "idea-3"}`).
 

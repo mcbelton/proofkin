@@ -581,17 +581,21 @@ proofkin plan resume 12 --profile boss               # or --step review
   step starts until you resume it.` A refused one, such as a pause of what is already paused,
   writes neither. The source is the web UI, with its page when it names one (Tasks or Lead),
   the CLI, the API, a lead session by its title, or an Idea by its ID (`from idea-3`) when
-  pausing or resuming the Idea takes its running plan along.
+  pausing or resuming the Idea takes its running plan along. Another GitHub account you
+  [let use the web UI](web-ui.md) is named too: `Paused plan 12 (by peer bob, from the web UI)`.
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
   running here or an unknown step, and 409 when it is already so or the step has ended.
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`), when (`at_ms`) and, in words, where that came from (`from`,
-  such as `from the web UI, Tasks page` or `from the CLI`). A pause kept from before Proofkin
-  recorded that has no `from`.
-- A signed-in browser tab's request is recorded as the web UI's. The tab can name its page in
-  the body, `{"page": "tasks"}` or `{"page": "lead"}`. A request with the agent's own link is
+  such as `from the web UI, Tasks page` or `from the CLI`). A lead session's pause has no
+  `from`, since `by` names the session, and neither has one kept from before Proofkin recorded
+  it. `by` is `you` for a tab signed in on this computer or with your own GitHub account,
+  `peer LOGIN` for another GitHub account you allow, and `a token` for a request with the
+  agent's own link, which the CLI uses too.
+- A signed-in browser tab's request is recorded as the web UI's, whatever header it sends. The
+  tab can name its page in the body, `{"page": "tasks"}` or `{"page": "lead"}`. A request with the agent's own link is
   the CLI's with the header `X-Proofkin-From: cli`, which `proofkin plan pause|resume` sends,
   and any other is the API's; a page it names is ignored.
 

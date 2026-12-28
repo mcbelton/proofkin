@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-use crate::audit::AuditRecord;
+use crate::audit::{AuditRecord, PlanActionFrom};
 use crate::profile::Profile;
 use crate::store::FileLock;
 use crate::trust::{ProvenGithub, TrustStore};
@@ -204,8 +204,10 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         // The peer whose GitHub account this agent checked (#1204): its proof, or its pause.
         AuditRecord::PeerAccount(account) => Asker::Peer(&account.peer, Some(account.peer_id)),
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
-        // The owner, or their lead session or Idea, paused or resumed their own plan (#4359).
-        AuditRecord::PlanPause(_) => Asker::Owner,
+        // The owner, or their lead session, paused or resumed their own plan (#4359).
+        AuditRecord::PlanPause(r) if r.by == "you" || r.from == PlanActionFrom::Lead => {
+            Asker::Owner
+        }
         // The owner's own plan shared it, with the peer the record names.
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
         // The owner's own conversation: they archived or deleted it, or their settings did.
@@ -216,7 +218,7 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::PlanPriority(_) => Asker::Owner,
         AuditRecord::PlanWait(r) if r.by == "you" => Asker::Owner,
         // A GitHub login or a link token isn't an allowlist identity.
-        AuditRecord::PlanWait(_) => Asker::Nobody,
+        AuditRecord::PlanWait(_) | AuditRecord::PlanPause(_) => Asker::Nobody,
         // An action the owner signed off and made from Chat through their other tools.
         AuditRecord::ChatToolAction(_) => Asker::Owner,
         // The owner changed the name their web UI shows a peer by (#1890).
@@ -873,7 +875,7 @@ mod tests {
     use super::*;
     use crate::audit::{
         AuditEntry, AuditLog, LimitsRecord, MergeHoldEvent, MergeHoldRecord, PeerAccountEvent,
-        PeerAccountRecord,
+        PeerAccountRecord, PlanPauseEvent, PlanPauseRecord,
     };
     use crate::llm::{Access, LlmTask, Provider};
     use crate::trust::TrustedPeer;
@@ -936,6 +938,36 @@ mod tests {
             SystemTime::now(),
         );
         log.record(&entry);
+    }
+
+    /// #4359: a plan's pause goes with the owner as its requester only when they, or their lead
+    /// session, asked for it: another GitHub account or a token has none.
+    #[test]
+    fn a_plan_pause_by_another_account_or_a_token_isnt_the_owners() {
+        for (by, from, owners) in [
+            ("you", PlanActionFrom::WebUi, true),
+            ("lead session \"Fix\"", PlanActionFrom::Lead, true),
+            ("peer bob", PlanActionFrom::WebUi, false),
+            ("peer bob", PlanActionFrom::Idea, false),
+            ("a token", PlanActionFrom::CommandLine, false),
+        ] {
+            let record = AuditRecord::PlanPause(PlanPauseRecord {
+                ts_ms: 1,
+                plan_pause: PlanPauseEvent::Pause,
+                by: by.into(),
+                from,
+                place: None,
+                plan: 12,
+                run: "run-1".into(),
+                step: None,
+                held: "no step starts until you resume it".into(),
+            });
+            match asker(&record) {
+                Asker::Owner => assert!(owners, "{by}, {from:?}"),
+                Asker::Nobody => assert!(!owners, "{by}, {from:?}"),
+                Asker::Peer(..) => panic!("{by}: a GitHub login isn't an allowlist identity"),
+            }
+        }
     }
 
     #[tokio::test]

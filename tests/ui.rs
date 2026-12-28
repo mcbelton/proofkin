@@ -8191,7 +8191,7 @@ async fn a_paused_plan_starts_no_new_step_its_running_step_finishes_and_resume_s
     let unknown = boss.call("POST", "/api/plans/999999/pause").await;
     assert_eq!(unknown.status, 404, "{}", unknown.body);
     boss.until("each card says the plan is paused", |steps| {
-        steps.len() == 2 && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+        steps.len() == 2 && steps.iter().all(|t| t["paused"]["plan"]["by"] == "a token")
     })
     .await;
 
@@ -8255,7 +8255,7 @@ async fn a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes()
             status_of(steps, "other") == "done"
         })
         .await;
-    assert_eq!(step_of(&steps, "held")["paused"]["step"]["by"], "you");
+    assert_eq!(step_of(&steps, "held")["paused"]["step"]["by"], "a token");
     assert!(step_of(&steps, "other")["paused"].is_null());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(rig.started("held"), 0, "a held step started");
@@ -9059,8 +9059,8 @@ async fn pauses_survive_a_restart() {
         assert_eq!(paused.status, 200, "{}", paused.body);
     }
     let file = rig.kept().pop().expect("the run is kept while it goes");
-    assert_eq!(file["paused"]["plan"]["by"], "you", "{file}");
-    assert_eq!(file["paused"]["steps"]["third"]["by"], "you", "{file}");
+    assert_eq!(file["paused"]["plan"]["by"], "a token", "{file}");
+    assert_eq!(file["paused"]["steps"]["third"]["by"], "a token", "{file}");
 
     // The boss stops; `first` ends while it is away.
     boss.agent.shutdown().await;
@@ -9085,10 +9085,10 @@ async fn pauses_survive_a_restart() {
         .until("the plan is still paused after the restart", |steps| {
             steps.len() == 3
                 && status_of(steps, "first") == "done"
-                && steps.iter().all(|t| t["paused"]["plan"]["by"] == "you")
+                && steps.iter().all(|t| t["paused"]["plan"]["by"] == "a token")
         })
         .await;
-    assert_eq!(step_of(&steps, "third")["paused"]["step"]["by"], "you");
+    assert_eq!(step_of(&steps, "third")["paused"]["step"]["by"], "a token");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         rig.started("second"),
@@ -9401,8 +9401,10 @@ async fn pauses_recorded(
 /// Issue #4359: each pause and resume of a plan or a step that takes effect writes one audit
 /// line and one activity line, saying where it came from: the web UI, with its page when it
 /// names one it has, the CLI, or the API. A page makes no other client's request look like the
-/// web UI's. A refused one (already so, no such plan, a client that may not) writes neither.
-/// The card, and the pause kept with the run, say where it came from too.
+/// web UI's, and no header makes a tab's look like the CLI's. A tab on this computer is the
+/// owner; the agent's link, which the CLI uses too, is a token. A refused one (already so, no
+/// such plan, a client that may not) writes neither. The card, and the pause kept with the run,
+/// say where it came from too.
 #[tokio::test]
 async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_came_from() {
     let rig = PauseRig::new(&["first"]).await;
@@ -9441,6 +9443,7 @@ async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_
     };
     // Each request, and where its line says it came from; none for a refused one.
     let mut expected: Vec<String> = Vec::new();
+    let mut who: Vec<&str> = Vec::new();
     for (of, action, token, from, body, status, source) in [
         (
             &whole,
@@ -9482,6 +9485,9 @@ async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_
         // Only a signed-in tab is the web UI, whatever another client says.
         (&step, "pause", link, web, lead, 200, "the API"),
         (&step, "resume", link, web, None, 200, "the API"),
+        // And a tab is always the web UI, whatever it says.
+        (&step, "pause", tab, cli, lead, 200, "the web UI, Lead page"),
+        (&step, "resume", tab, cli, None, 200, "the web UI"),
     ] {
         let res = post(format!("{of}/{action}"), token, from, body).await;
         assert_eq!(res.status, status, "{of}/{action}: {}", res.body);
@@ -9496,6 +9502,7 @@ async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_
                 (_, false) => ("Resumed step second of plan", "it can run again"),
             };
             expected.push(format!("{did} {plan} (from {source}): {held}."));
+            who.push(if token == tab { "you" } else { "a token" });
         }
     }
     let gone = post("/api/plans/999999/pause".to_owned(), tab, None, tasks).await;
@@ -9521,10 +9528,13 @@ async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_
         ),
         format!("Resumed step second of plan {plan} (from the CLI): it can run again."),
     ]);
+    who.extend(["a token"; 4]);
     let audited = pauses_recorded(&rig, &boss).await;
     let texts: Vec<String> = audited.iter().map(|record| record.text()).collect();
     assert_eq!(texts, expected);
-    assert!(audited.iter().all(|r| r.by == "you" && r.plan == plan));
+    let by: Vec<&str> = audited.iter().map(|record| record.by.as_str()).collect();
+    assert_eq!(by, who);
+    assert!(audited.iter().all(|r| r.plan == plan));
 
     // Each card, and the run kept for a restart, say where its pause came from.
     let paused = post(format!("{whole}/pause"), tab, None, tasks).await;
@@ -9570,6 +9580,100 @@ async fn each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_
     let shown = String::from_utf8(out.stdout).unwrap();
     for line in &expected {
         assert!(shown.contains(line), "{line} not in {shown}");
+    }
+    boss.agent.shutdown().await;
+}
+
+/// Issue #4359: when another GitHub account the owner allows pauses a plan through a tunnel, the
+/// audit line, its search and the step's card name that account, not the owner, and the tab
+/// can't pass for the CLI. The owner's own account there is still "you".
+#[tokio::test]
+async fn a_plan_paused_by_another_allowed_github_account_names_it_not_the_owner() {
+    use sha2::{Digest, Sha256};
+
+    let rig = PauseRig::new(&["first"]).await;
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    profile.set_github("alice", "github.com").unwrap();
+    profile.add_ui_host(tunnel, false).unwrap();
+    profile
+        .set_ui_github_client_id(Some("Ov23liFakeClient1234"))
+        .unwrap();
+    profile.allow_ui_github_account("bob").unwrap();
+    // Their tabs, signed in with GitHub at the tunnel.
+    let (alice, bob) = ("a".repeat(64), "b".repeat(64));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let now = u64::try_from(now).unwrap();
+    let sessions: Vec<Value> = [("alice", &alice), ("bob", &bob)]
+        .into_iter()
+        .map(|(login, token)| {
+            json!({
+                "sha256": data_encoding::HEXLOWER.encode(&Sha256::digest(token.as_bytes())),
+                "created_ns": now,
+                "last_used_ns": now,
+                "github": { "login": login, "host": tunnel },
+            })
+        })
+        .collect();
+    std::fs::write(
+        profile.dir.join("ui-sessions.json"),
+        Value::Array(sessions).to_string(),
+    )
+    .unwrap();
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan("first @worker first\nsecond after first @worker second")
+        .await;
+    rig.until_started("first", 1).await;
+
+    let post = async |action: &str, token: &str| {
+        let res = request_with(
+            boss.port,
+            "POST",
+            &format!("/api/plans/{plan}/{action}"),
+            tunnel,
+            Some(token),
+            Some(r#"{"page":"tasks"}"#),
+            &[("X-Proofkin-From", "cli")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{action}: {}", res.body);
+    };
+    post("pause", &bob).await;
+    let steps = boss
+        .until("the card says its plan is paused", |steps| {
+            step_of(steps, "second")["paused"]["plan"].is_object()
+        })
+        .await;
+    let card = &step_of(&steps, "second")["paused"]["plan"];
+    assert_eq!(card["by"], "peer bob");
+    assert_eq!(card["from"], "from the web UI, Tasks page");
+    post("resume", &alice).await;
+
+    let audited = pauses_recorded(&rig, &boss).await;
+    let texts: Vec<String> = audited.iter().map(|record| record.text()).collect();
+    let by_bob = format!(
+        "Paused plan {plan} (by peer bob, from the web UI, Tasks page): no step starts until you \
+         resume it."
+    );
+    let by_owner =
+        format!("Resumed plan {plan} (from the web UI, Tasks page): its steps can start again.");
+    assert_eq!(texts, [by_bob.as_str(), by_owner.as_str()]);
+    let by: Vec<&str> = audited.iter().map(|record| record.by.as_str()).collect();
+    assert_eq!(by, ["peer bob", "you"]);
+    for (query, found) in [
+        ("by=peer&q=bob", &by_bob),
+        ("by=peer", &by_bob),
+        ("by=you", &by_owner),
+    ] {
+        let path = format!("/api/audit?kind=plan_pause&{query}");
+        let listed = boss.call("GET", &path).await.json();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{query}: {listed}");
+        assert_eq!(entries[0]["plan_pause_text"], found.as_str(), "{query}");
     }
     boss.agent.shutdown().await;
 }
@@ -9647,6 +9751,10 @@ async fn an_ideas_pause_and_resume_of_its_plan_are_recorded_as_from_that_idea() 
     let audited = pauses_recorded(&rig, &boss).await;
     let texts: Vec<String> = audited.iter().map(|record| record.text()).collect();
     assert_eq!(texts, from_idea);
+    assert!(
+        audited.iter().all(|record| record.by == "a token"),
+        "by who asked the Idea to: {audited:?}"
+    );
 
     // Its plan is paused already: the Idea's pause changes nothing of the plan.
     post(format!("/api/plans/{plan}/pause")).await;
