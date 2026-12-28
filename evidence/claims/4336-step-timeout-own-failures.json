@@ -3,7 +3,7 @@
     {
       "id": "FIX-MAIN-STEP-TIMEOUT-OWN-4336",
       "area": "fix main first",
-      "claim": "Issue #4336: a failed job counts as timed out only when GitHub's annotation on that job says its first failed step timed out, not when another job's step of the same name did (`Install Linux build dependencies` in `test-build` and `fmt-clippy`). The job that sums up a timed-out job is explained by it only when its first failed step is the one that reports the jobs it needs, not its own checkout or download. Either failure makes the issue flaky when the re-run passes.",
+      "claim": "Issue #4336: a failed job counts as timed out only when GitHub's annotation on that job says its failed step timed out, not when another job's step of the same name did (`Install Linux build dependencies` in `test-build` and `fmt-clippy`). The job that sums up a timed-out job is explained by it only when its first failed step is the one that reports the jobs it needs, not its own checkout or download. Either failure makes the issue flaky when the re-run passes.",
       "tests": [
         "fix_main::a_failure_that_only_looks_like_the_timed_out_step_is_flaky",
         "lib::fix_main::timed_out::a_shared_step_name_or_a_sum_that_failed_by_itself_explains_nothing"

@@ -5114,6 +5114,51 @@ fn a_failure_that_only_looks_like_the_timed_out_step_is_flaky() {
     );
 }
 
+/// Issue #4336: `clippy` runs though `fmt` timed out before it in the same job, so its own failure
+/// isn't the timeout's: flaky when the re-run passes. When it timed out too, nothing else failed.
+#[test]
+fn a_step_that_failed_after_a_timed_out_one_in_its_job_is_flaky() {
+    with_fake_gh(
+        "a_step_that_failed_after_a_timed_out_one_in_its_job_is_flaky",
+        async |gh| {
+            let jobs = json!([{
+                "id": 1, "name": "fmt-clippy", "conclusion": "failure",
+                "steps": [
+                    { "name": "fmt", "conclusion": "failure" },
+                    { "name": "clippy", "conclusion": "failure" },
+                ],
+            }]);
+            let fmt = "fmt timed out after 2 minutes";
+            let both = format!("{fmt}\n\nclippy timed out after 50 minutes");
+            for (said, clippy, flaky) in [
+                (fmt, "Process completed with exit code 101.", true),
+                (
+                    &both,
+                    "The action 'clippy' has timed out after 50 minutes.",
+                    false,
+                ),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                step_timeout_issue(gh, said, jobs.clone(), "success");
+                change_state(gh, |state| {
+                    let annotations = state["annotations"]["1"].as_array_mut().unwrap();
+                    annotations.push(json!({ "message": clippy }));
+                });
+
+                let fake = FakeBoss::default();
+                let comments = look_twice(gh, &profile, &fake).await;
+                if flaky {
+                    assert_flaky(gh, &profile, &fake, &comments);
+                } else {
+                    assert_eq!(labels(gh, 7), ["P0"]);
+                    assert_eq!(verdict(&profile), Some(Verdict::GithubFailure));
+                }
+            }
+        },
+    );
+}
+
 /// Issue #4336: a step that runs tests and whose line has no count, as the whole-page tests',
 /// whose output report-failure doesn't read, or a part's whose log was lost, may hide a test that
 /// failed before the time limit: flaky when its re-run passes.

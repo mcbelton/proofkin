@@ -104,8 +104,8 @@ MAIN_REF = "refs/heads/main"
 STEP_TIMEOUT = re.compile(r"The action '(.+)' has timed out after (\d+) minutes?\b")
 # nextest's line for a test that finished: its result, how many finished (recent versions), its
 # binary id and its name. A SLOW or TERMINATING test is still running.
-FINISHED_TEST = re.compile(r"\s*(PASS|LEAK|LEAK-FAIL|FAIL|TIMEOUT|ABORT|SIG[A-Z]+) +\[[^\]]*\] +"
-                           r"(?:\( *(\d+)/(\d+)\) +)?(\S+) +(\S+)")
+FINISHED_TEST = re.compile(r"\s*(PASS|LEAK|LEAK-FAIL|FAIL|FAIL \+ LEAK|XFAIL|TIMEOUT|ABORT|SIG[A-Z]+)"
+                           r" +\[[^\]]*\] +(?:\( *(\d+)/(\d+)\) +)?(\S+) +(\S+)")
 
 
 def cargo():

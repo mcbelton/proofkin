@@ -148,6 +148,9 @@ the boss reads the jobs of the failed attempt from GitHub: each failed job must 
 step the issue names, with GitHub's annotation on that job saying the step timed out, or be the
 job that fails with it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for
 `test-build`) at the step that reports the jobs it needs, not at its own checkout or download.
+That goes for every step that failed in the job: `clippy` runs though `fmt` timed out, so its own
+failure counts as another. Only a later step that lacks the files the timed-out one didn't leave,
+as the upload of a part's results, doesn't.
 When another job failed, or the issue also names failing tests, it is triaged as **Flaky** or
 **Real**, like any other. So is a timed-out step that runs tests when its line says neither how
 far they got nor that none had started, as a test may have failed in it before the time limit:

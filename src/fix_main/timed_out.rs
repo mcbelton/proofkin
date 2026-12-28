@@ -14,7 +14,7 @@ use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::github::{AttemptJob, Github};
+use super::github::{AttemptJob, FailedStep, Github};
 use super::{Cancelled, Taken};
 use crate::llm::thousands;
 
@@ -37,6 +37,15 @@ const SUM_STEPS: [&str; 3] = [
     "Evidence (gates, tests, claims)",
     "The jobs it needs",
     "The shards",
+];
+
+/// The steps that run after another failed and then fail for want of the files it didn't leave,
+/// as this repository's workflows name them. Any other step that runs then, as `clippy` after
+/// `fmt`, fails by itself.
+const FOLLOWING_STEPS: [&str; 3] = [
+    "Keep the part's log with its JUnit file",
+    "Upload the part's results",
+    "Evidence summary",
 ];
 
 /// The step of whole-page.yml that runs tests, and goes on after one fails.
@@ -138,31 +147,23 @@ pub(super) fn words(steps: &[TimedOut]) -> String {
         .join(", and ")
 }
 
-/// Whether the first step that failed in `job` has the name of one of `steps`. Jobs may share a
-/// step's name, so only GitHub's annotation on the job tells that it timed out there
-/// ([`AttemptJob::timed_out`]).
-fn failed_at(job: &AttemptJob, steps: &[TimedOut]) -> bool {
-    job.failed_step
-        .as_deref()
-        .is_some_and(|failed| steps.iter().any(|s| s.step == failed.trim()))
+/// Whether failed step `step` has the name of one of `steps`. Jobs may share a step's name, so
+/// only GitHub's annotation on its job tells that it timed out there ([`FailedStep::timed_out`]).
+fn named(step: &FailedStep, steps: &[TimedOut]) -> bool {
+    steps.iter().any(|s| s.step == step.name)
 }
 
-/// Whether every failed job of `jobs`, those of attempt `attempt`, failed because one of `steps`
-/// timed out: the first step that failed in it is one of them and timed out in that job, or it is
-/// the job that sums up such a job, or one GitHub cancelled at its time limit (`cancelled`), and
-/// fails with it (see [`sums_up`]) at one of [`SUM_STEPS`]. A job whose other step failed, or a
-/// job of its own, really failed.
+/// Whether every failed job of `jobs`, those of attempt `attempt`, failed only because of `steps`
+/// that timed out. Each step that failed in it is one of them and timed out in that job, or is one
+/// of [`SUM_STEPS`] in the job that sums up such a job, or one GitHub cancelled at its time limit
+/// (`cancelled`), and fails with it (see [`sums_up`]), or comes after such a step and fails with it
+/// ([`FOLLOWING_STEPS`]). A job in which any other step failed, or none did, really failed.
 fn explain(jobs: &[AttemptJob], steps: &[TimedOut], cancelled: &[Cancelled], attempt: u32) -> bool {
     let failed: Vec<&AttemptJob> = jobs.iter().filter(|j| j.job.failed()).collect();
-    let timed_out = |job: &AttemptJob| job.timed_out && failed_at(job, steps);
-    let sums = |job: &AttemptJob| {
-        job.failed_step
-            .as_deref()
-            .is_some_and(|failed| SUM_STEPS.contains(&failed.trim()))
-    };
+    let timed_out = |step: &FailedStep| step.timed_out && named(step, steps);
     let mut ended: Vec<&str> = failed
         .iter()
-        .filter(|job| timed_out(job))
+        .filter(|job| job.failed_steps.iter().any(timed_out))
         .map(|job| job.job.name.as_str())
         .collect();
     if ended.is_empty() {
@@ -175,7 +176,14 @@ fn explain(jobs: &[AttemptJob], steps: &[TimedOut], cancelled: &[Cancelled], att
             .map(|c| c.job.as_str()),
     );
     failed.iter().all(|job| {
-        timed_out(job) || (sums(job) && ended.iter().any(|name| sums_up(&job.job.name, name)))
+        let sums = ended.iter().any(|name| sums_up(&job.job.name, name));
+        !job.failed_steps.is_empty()
+            && job.failed_steps.iter().enumerate().all(|(at, step)| {
+                let name = step.name.as_str();
+                timed_out(step)
+                    || (sums && SUM_STEPS.contains(&name))
+                    || (at > 0 && FOLLOWING_STEPS.contains(&name))
+            })
     })
 }
 
@@ -251,8 +259,9 @@ impl Github {
             return Ok(false);
         };
         for job in &mut jobs {
-            if job.job.failed() && failed_at(job, &taken.timed_out) {
-                job.timed_out = self.step_timed_out(repo, job).await?;
+            let at_one = |step: &FailedStep| named(step, &taken.timed_out);
+            if job.job.failed() && job.failed_steps.iter().any(at_one) {
+                self.mark_timed_out(repo, job).await?;
             }
         }
         Ok(explain(&jobs, &taken.timed_out, &taken.cancelled, attempt))
@@ -402,8 +411,39 @@ mod tests {
 
     /// `job`, whose first failed step GitHub's annotation says timed out.
     fn stopped(mut job: AttemptJob) -> AttemptJob {
-        job.timed_out = true;
+        job.failed_steps[0].timed_out = true;
         job
+    }
+
+    /// Issue #4336: a step that runs though an earlier one timed out, as `clippy` after `fmt`,
+    /// and failed is a failure of its own unless it timed out too. One that only lacks the files
+    /// the timed-out step didn't leave isn't, but fails by itself when it is the first to fail.
+    #[test]
+    fn each_failed_step_of_a_job_needs_a_timeout_that_explains_it() {
+        let gates = || {
+            let steps = [("fmt", "failure"), ("clippy", "failure")];
+            stopped(job("fmt-clippy", "failure", &steps))
+        };
+        let both = steps("fmt timed out after 2 minutes\nclippy timed out after 50 minutes");
+        assert!(!explain(&[gates()], &both[..1], &[], 1));
+        assert!(
+            !explain(&[gates()], &both, &[], 1),
+            "clippy didn't time out"
+        );
+        let mut slow = gates();
+        slow.failed_steps[1].timed_out = true;
+        assert!(explain(&[slow], &both, &[], 1));
+
+        let named = steps("Install Linux test dependencies timed out after 6 minutes");
+        let kept = [
+            ("Install Linux test dependencies", "failure"),
+            ("Keep the part's log with its JUnit file", "failure"),
+            ("Upload the part's results", "failure"),
+        ];
+        let part = stopped(job("test (part 1)", "failure", &kept));
+        assert!(explain(std::slice::from_ref(&part), &named, &[], 1));
+        let other = job("test (part 2)", "failure", &kept[2..]);
+        assert!(!explain(&[part, other], &named, &[], 1));
     }
 
     /// Issue #4336: a timed-out step explains its own job's failure and that of the job that

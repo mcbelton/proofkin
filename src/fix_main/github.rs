@@ -150,28 +150,37 @@ impl Job {
     }
 }
 
-/// A job of one attempt of a workflow run, with the first of its steps that failed (see
+/// A job of one attempt of a workflow run, with its steps that failed, in order (see
 /// [`super::timed_out`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AttemptJob {
     pub(super) job: Job,
-    pub(super) failed_step: Option<String>,
+    pub(super) failed_steps: Vec<FailedStep>,
     /// The id of its check run, which has its annotations.
     check_run: u64,
-    /// GitHub's annotation on it says `failed_step` ran past its time limit: false until
-    /// [`Github::step_timed_out`] was asked.
+}
+
+/// A step of an [`AttemptJob`] that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FailedStep {
+    pub(super) name: String,
+    /// GitHub's annotation on the job says it ran past its time limit: false until
+    /// [`Github::mark_timed_out`] read them.
     pub(super) timed_out: bool,
 }
 
 impl AttemptJob {
     pub(super) fn of(v: &Value) -> Option<AttemptJob> {
-        let failed_step = v["steps"]
+        let failed_steps = v["steps"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|step| matches!(step["conclusion"].as_str(), Some("failure" | "timed_out")))
-            .and_then(|step| step["name"].as_str())
-            .map(str::to_owned);
+            .filter(|step| matches!(step["conclusion"].as_str(), Some("failure" | "timed_out")))
+            .map(|step| FailedStep {
+                name: step["name"].as_str().unwrap_or_default().trim().to_owned(),
+                timed_out: false,
+            })
+            .collect();
         let job = Job::of(v)?;
         let check_run = v["check_run_url"]
             .as_str()
@@ -179,9 +188,8 @@ impl AttemptJob {
             .unwrap_or(job.id);
         Some(AttemptJob {
             job,
-            failed_step,
+            failed_steps,
             check_run,
-            timed_out: false,
         })
     }
 }
@@ -465,37 +473,34 @@ impl Github {
         Ok(None)
     }
 
-    /// Whether GitHub's annotations on `job` of `repo` say its first failed step ran past its time
-    /// limit, as `scripts/evidence.py --what-failed` reads them. False when GitHub has none.
-    pub(super) async fn step_timed_out(&self, repo: &str, job: &AttemptJob) -> Result<bool> {
-        let Some(step) = job.failed_step.as_deref() else {
-            return Ok(false);
-        };
-        let start = format!("The action '{}' has timed out after ", step.trim());
+    /// Marks each failed step of `job` of `repo` that GitHub's annotations on the job say ran past
+    /// its time limit, as `scripts/evidence.py --what-failed` reads them. None when GitHub has no
+    /// annotations.
+    pub(super) async fn mark_timed_out(&self, repo: &str, job: &mut AttemptJob) -> Result<()> {
         let run = job.check_run;
         for page in 1..=ANNOTATION_PAGES {
             let endpoint =
                 format!("repos/{repo}/check-runs/{run}/annotations?per_page=100&page={page}");
             let listed = match self.get(&endpoint).await {
                 Ok(listed) => listed,
-                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(false),
+                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(()),
                 Err(e) => return Err(e),
             };
             let rows = listed.as_array().with_context(|| {
                 format!("GitHub didn't list the annotations of check run {run} of {repo}")
             })?;
-            if rows
-                .iter()
-                .filter_map(|row| row["message"].as_str())
-                .any(|message| message.starts_with(&start))
-            {
-                return Ok(true);
+            for step in &mut job.failed_steps {
+                let start = format!("The action '{}' has timed out after ", step.name);
+                step.timed_out |= rows
+                    .iter()
+                    .filter_map(|row| row["message"].as_str())
+                    .any(|message| message.starts_with(&start));
             }
-            if rows.len() < 100 {
+            if rows.len() < 100 || job.failed_steps.iter().all(|step| step.timed_out) {
                 break;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// The failed steps' log of job `job` of `repo`, as a CI-fix round reads it, tried once

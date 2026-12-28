@@ -1327,20 +1327,29 @@ fn a_part_stopped_before_any_test_started_says_so() {
 }
 
 /// Issue #4336: beside the timeout line, the failing tests are listed as before: the evidence
-/// report's, then those only the timed-out part's output names, each once.
+/// report's, then those only the timed-out part's output names, each once. A test that couldn't
+/// start (XFAIL), or that failed and left a process running (FAIL + LEAK), failed too.
 #[test]
 fn failing_tests_are_listed_beside_a_timed_out_part() {
     let jobs = [(11, "failure", PART_1_TIMED_OUT, &[][..])];
     let report = r#"{"failed_tests": [{"id": "agents::a_step_fails", "output": []}]}"#;
-    let files = [("1.log", STOPPED_PART_LOG), ("report.json", report)];
-    let Some((what, _)) = what_failed(Some(&jobs), &files) else {
-        return;
-    };
-    assert_eq!(
-        what,
-        "Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069\n\n\
-         Failing tests:\n\n- `agents::a_step_fails`\n- `lib::plan::waits`\n"
-    );
+    for result in ["FAIL", "XFAIL", "FAIL + LEAK"] {
+        let log = STOPPED_PART_LOG.replace(
+            "        FAIL [   2.104s]",
+            &format!("{result:>12} [   2.104s]"),
+        );
+        assert!(log.contains(&format!("{result} [   2.104s]")), "{log}");
+        let files = [("1.log", log.as_str()), ("report.json", report)];
+        let Some((what, _)) = what_failed(Some(&jobs), &files) else {
+            return;
+        };
+        assert_eq!(
+            what,
+            "Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069\n\n\
+             Failing tests:\n\n- `agents::a_step_fails`\n- `lib::plan::waits`\n",
+            "{result}"
+        );
+    }
 }
 
 /// Issue #4336: an ordinary failure's issue stays as it was: the report's failing tests, or
