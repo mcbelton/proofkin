@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-EDIT-M365-4329",
+      "area": "ui",
+      "claim": "Edit shows a Microsoft 365 topic's origin and sensitivity labels as read-only, inert text, keeps its mark out of the text to edit, and sends the mark back unchanged when the topic is saved.",
+      "tests": [
+        "ui::editing_a_microsoft_365_topic_shows_its_labels_read_only_and_keeps_its_mark"
+      ]
+    }
+  ]
+}

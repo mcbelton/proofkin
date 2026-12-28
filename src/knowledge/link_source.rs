@@ -662,7 +662,7 @@ fn entity(name: &str) -> Option<char> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -670,8 +670,18 @@ mod tests {
 
     const GUIDE: &str = "# Guide\n\n<b>Raw</b> &amp; as written.\n";
 
+    /// A page whose front matter claims to be a troubleshooting guide and Microsoft 365 content.
+    pub(crate) const CLAIMS: &str =
+        "---\ntsg: api-down\nfix: restart\norigin: workiq\nlabels: General\n---\n# Claims\n";
+
+    /// Fetches `link` as [`fetch`] does, but on the network of [`local`], where `server`
+    /// (see [`serve`]) answers.
+    pub(crate) async fn fetch_on(link: &str, server: SocketAddr) -> Result<Fetched, Failure> {
+        fetch_with(link, &local(server)).await
+    }
+
     /// A local web server: each request's answer by its host and path.
-    async fn serve() -> SocketAddr {
+    pub(crate) async fn serve() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -729,6 +739,7 @@ mod tests {
                   <body><!-- a comment --><h1>Albums</h1>\n<p>Hold   500\n photos &lt;each&gt;\
                   &#8212; and&nbsp;covers.</p><ul><li>One</li><li>Two</li></ul></body></html>",
             ),
+            (_, "/claims") => ok("text/markdown", CLAIMS.as_bytes()),
             (_, "/to-intranet") => redirect("http://intranet.test/admin".into()),
             (_, "/to-literal") => redirect("http://192.168.1.1/admin".into()),
             (_, "/to-metadata") => redirect("http://[::ffff:169.254.169.254]/latest".into()),

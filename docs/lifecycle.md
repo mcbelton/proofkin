@@ -1960,6 +1960,16 @@ So reverse-engineered architecture, risks, designs and insights build up across 
 proofkin kb list | show <topic> | add <topic> <file.md> | remove <topic> | search <words> --profile boss
 ```
 
+The web UI's **Knowledge** does the same, and more: **New topic** writes a topic or reads it
+from a file (Markdown, text, PDF or Word, at most 10 MB) or a link (`http` or `https`, no
+private address, fetched once), **Edit** changes a topic's text (refused when the topic
+changed since you opened it), and its filter finds topics that contain all the words, as
+`kb search` does. A file's or page's own front matter stays part of its text. A topic made
+from Microsoft 365 content keeps its origin and labels, a troubleshooting guide must still
+parse and name known checks, and `owner-decisions`, `plan-lessons`, `ops-summary` and a
+stand-in source's topic keep their own ways to change. The API is in [the web UI page](web-ui.md)
+(`PUT /api/kb/{topic}`, `POST /api/kb/{topic}/from`, `GET /api/kb?q=WORDS`).
+
 **Importing from Microsoft 365.** `proofkin kb import workiq <topic> --query "..."` searches
 Work IQ and keeps what it cites as a topic for `context=`:
 

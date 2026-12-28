@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-EDIT-GUIDE-4329",
+      "area": "ui",
+      "claim": "Edit shows a troubleshooting guide's monitor, match, fix, verify and status as fields, with fix and verify picked from the agent's checks: those of the folder its monitor runs in, offered anew when the monitor is changed. Saving writes the fields that changed into the guide's front matter and keeps its other lines. A guide the agent refuses shows why beside the field the refusal names, and keeps what was typed.",
+      "tests": [
+        "ui::editing_a_guide_writes_its_fields_in_the_front_matter_and_shows_a_refusal_by_its_field"
+      ]
+    }
+  ]
+}

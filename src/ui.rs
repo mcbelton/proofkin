@@ -83,6 +83,7 @@ mod inbox_changes;
 mod inbox_pages;
 mod invites;
 mod kept_tasks;
+mod knowledge;
 mod knowledge_shares;
 mod live;
 mod models;
@@ -2776,6 +2777,13 @@ async fn start_inner(
     let message_limit = || DefaultBodyLimit::max(crate::images::MAX_MESSAGE_REQUEST);
     // And its documents (#1840) larger still, in the boxes that take them.
     let attached_limit = || DefaultBodyLimit::max(crate::attachments::MAX_MESSAGE_REQUEST);
+    // For a topic whose name has a `/{id}` route under it, which would take its `/from`.
+    let topic_from = |topic: &'static str| {
+        let save = move |state: State<AppState>, request: Request| {
+            knowledge::save_topic_from(state, Path(topic.to_owned()), request)
+        };
+        post(save).layer(attached_limit())
+    };
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/feed", get(feed::list))
@@ -3089,10 +3097,23 @@ async fn start_inner(
             "/api/playbooks/{name}",
             post(render_playbook).delete(delete_playbook),
         )
+        .route("/api/kb", get(knowledge::list_topics))
         .route("/api/kb/import/workiq", post(import_workiq))
         .route(
             "/api/kb/{topic}",
-            get(kb_topic).delete(delete_topic).post(retro::add_lesson),
+            get(kb_topic)
+                .put(knowledge::save_topic)
+                .delete(delete_topic)
+                .post(retro::add_lesson),
+        )
+        .route(
+            "/api/kb/{topic}/from",
+            post(knowledge::save_topic_from).layer(attached_limit()),
+        )
+        .route("/api/kb/plan-lessons/from", topic_from(crate::retro::TOPIC))
+        .route(
+            "/api/kb/owner-decisions/from",
+            topic_from(crate::knowledge::decisions::TOPIC),
         )
         .route(
             "/api/kb/plan-lessons/{id}",

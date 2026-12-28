@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-FROM-FILE",
+      "area": "knowledge",
+      "claim": "With the web UI's access token only, POST /api/kb/{topic}/from with a multipart form keeps the text of its file, a Word document's as Markdown, as a knowledge topic with secrets redacted and the file's name as its source, shared with the owner's own peers only, and answers its size, sharing and version. A file over 10 MB, of an unsupported kind, not of the kind it is named as or without text is refused in words about the file, as is a form that is cut short or doesn't give one file, and nothing is written.",
+      "tests": [
+        "lib::ui::knowledge::topics_are_listed_and_saved_only_with_the_pages_token",
+        "lib::ui::knowledge::a_word_files_text_is_kept_as_a_topic_of_the_owners_own",
+        "lib::ui::knowledge::a_file_over_the_limit_or_of_an_unsupported_kind_is_refused",
+        "lib::ui::knowledge::a_form_without_one_whole_file_is_refused",
+        "lib::ui::knowledge::a_forms_file_keeps_its_bytes_and_its_name"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-LINK",
+      "area": "knowledge",
+      "claim": "POST /api/kb/{topic}/from with a link keeps a web page's readable text, or a GitHub file's own text, as a knowledge topic with the link, secrets redacted, as its source. A link to a private, loopback or link-local address, one that redirects to a private address, another scheme and a link that can't be read as text are refused by the rules a stand-in's links have, in words about the link, and leave the topic as it was.",
+      "tests": [
+        "lib::ui::knowledge::a_links_text_is_kept_as_a_topic_with_the_link_as_its_source",
+        "lib::ui::knowledge::a_link_the_link_rules_refuse_is_refused_and_leaves_the_topic"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-FRONT-MATTER",
+      "area": "knowledge",
+      "claim": "Front matter in a file or on a page that claims to be a troubleshooting guide or Microsoft 365 content stays part of the text of the topic made from it: the topic is neither.",
+      "tests": [
+        "lib::ui::knowledge::front_matter_of_a_file_or_a_page_never_becomes_the_topics"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-REPLACE",
+      "area": "knowledge",
+      "claim": "A topic made from a file or a link is refused, before the link is fetched, for owner-decisions, a name proofkin kb add refuses and an existing topic it wasn't asked to replace, and in place of a topic from Microsoft 365 even when asked, each refusal naming its field and writing nothing. A replace that was asked for keeps the topic's sharing.",
+      "tests": [
+        "lib::ui::knowledge::a_file_or_a_link_replaces_only_a_topic_it_may"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-AUDIT",
+      "area": "knowledge",
+      "claim": "Each topic added or replaced from a file or a link is a line in the audit log with the topic, that it came from the web UI, the file's name or the link with secrets redacted, and its size, never its text.",
+      "tests": [
+        "lib::ui::knowledge::a_save_from_a_file_or_a_link_is_audited_with_where_it_came_from"
+      ]
+    }
+  ]
+}

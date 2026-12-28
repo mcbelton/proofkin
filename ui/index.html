@@ -782,6 +782,7 @@
         <div class="card-head panel-head">
           <h2 id="kb-h">Knowledge</h2>
           <span class="head-actions">
+            <button type="button" class="btn small" id="kb-new-btn" data-icon="add">New topic</button>
             <button type="button" class="btn small" id="kb-import-btn" data-icon="download">Import from Microsoft 365</button>
             <span class="count" id="kb-count"></span>
           </span>
@@ -794,6 +795,16 @@
           <p class="form-error" id="kb-received-error" role="alert"></p>
           <ul class="kb-received-list" id="kb-received-list"></ul>
         </section>
+        <div class="pane-find" id="kb-filter-box" hidden>
+          <label for="kb-filter">Filter topics</label>
+          <input id="kb-filter" type="search" maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="kb-filter-hint">
+          <p class="muted small" id="kb-filter-hint">Shows only the topics whose name or text has all the words.</p>
+          <p class="muted small" id="kb-filter-status" role="status"></p>
+          <p class="form-error" id="kb-filter-error" role="alert"></p>
+          <div class="form-actions" id="kb-filter-again" hidden>
+            <button type="button" class="btn small" id="kb-filter-retry" data-icon="refresh">Retry filter</button>
+          </div>
+        </div>
         <div class="task-filter-host" id="knowledge-filter-host" hidden></div>
         <ul class="kb-list" id="kb-list"></ul>
         <details class="skills-box" id="skills-box">
@@ -3510,6 +3521,7 @@
           <button type="button" class="btn small" id="run-download" hidden
                   title="Save its run.json: anyone can check its signatures with proofkin runs verify --file" data-icon="download">Download</button>
           <button type="button" class="btn small" id="run-edit-skill" hidden data-icon="edit">Edit</button>
+          <button type="button" class="btn small" id="run-edit-topic" hidden data-icon="edit">Edit</button>
           <button type="button" class="btn small danger" id="run-delete-topic" hidden data-icon="trash">Delete topic</button>
           <button type="button" class="btn small" id="run-close" data-icon="close">Close</button>
         </span>
@@ -3978,6 +3990,104 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="checks-run-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="checks-run-submit" data-icon="run">Run checks</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="kb-new-dialog" class="wide" aria-labelledby="kb-new-h" data-discard="this topic">
+  <template>
+    <form method="dialog" id="kb-new-form" novalidate>
+      <h2 id="kb-new-h">New topic</h2>
+      <div class="kb-new-fields" id="kb-new-fields">
+        <p class="muted small">Keeps text as a knowledge topic, which plan steps use with <span class="mono">context=</span>. The agent takes out secrets it finds, and notes where the text came from.</p>
+        <div class="field">
+          <label for="kb-new-name">Name</label>
+          <input id="kb-new-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="e.g. release-process…" aria-describedby="kb-new-name-hint">
+          <p class="muted small" id="kb-new-name-hint">Letters, digits, '-', '_' and '.'. If a topic has this name already, you are asked before it is replaced.</p>
+        </div>
+        <fieldset class="field">
+          <legend>Where its text comes from</legend>
+          <div class="kb-import-sources" id="kb-new-from">
+            <label class="check"><input type="radio" name="kb-new-from" value="write" checked><span>Write</span></label>
+            <label class="check"><input type="radio" name="kb-new-from" value="file"><span>A file</span></label>
+            <label class="check"><input type="radio" name="kb-new-from" value="link"><span>A link</span></label>
+          </div>
+        </fieldset>
+        <div id="kb-new-write"></div>
+        <div class="field" id="kb-new-file-part" hidden>
+          <label for="kb-new-file">File</label>
+          <input id="kb-new-file" type="file" accept=".md,.markdown,.txt,.pdf,.docx" aria-describedby="kb-new-file-hint">
+          <p class="muted small" id="kb-new-file-hint">Markdown, text, PDF or Word (.docx), at most 10 MB. The topic keeps its text only.</p>
+        </div>
+        <div class="field" id="kb-new-link-part" hidden>
+          <label for="kb-new-link">Link</label>
+          <input id="kb-new-link" type="text" inputmode="url" maxlength="2000" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="https://…" aria-describedby="kb-new-link-hint">
+          <p class="muted small" id="kb-new-link-hint">A web page or a file on GitHub. The agent fetches it once, as you save: later changes to the page don't reach the topic.</p>
+        </div>
+      </div>
+      <div class="sharing" id="kb-new-sharing"></div>
+      <div class="dialog-footer">
+        <div class="kb-import-outcome">
+          <p class="small" id="kb-new-result" role="status"></p>
+          <p class="form-error" id="kb-new-error" role="alert"></p>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="kb-new-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="kb-new-submit" data-icon="save">Save topic</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="kb-edit-dialog" class="wide" aria-labelledby="kb-edit-h" data-discard="your changes to this topic">
+  <template>
+    <form method="dialog" id="kb-edit-form" novalidate>
+      <h2 id="kb-edit-h">Edit topic</h2>
+      <p class="note" id="kb-edit-writer" hidden></p>
+      <p class="small" id="kb-edit-origin" hidden></p>
+      <fieldset class="field" id="kb-edit-guide" aria-describedby="kb-edit-guide-hint" hidden>
+        <legend>Troubleshooting guide</legend>
+        <p class="muted small" id="kb-edit-guide-hint">When a monitor fails, an active guide that fits runs its fix. These are lines at the topic's top: saving writes them there, and keeps the others.</p>
+        <div class="form-row">
+          <div class="field">
+            <label for="kb-edit-monitor">Monitor</label>
+            <input id="kb-edit-monitor" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="kb-edit-monitor-hint">
+            <p class="muted small" id="kb-edit-monitor-hint">The monitor it is for. Empty: any.</p>
+          </div>
+          <div class="field">
+            <label for="kb-edit-match">Match</label>
+            <input id="kb-edit-match" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="kb-edit-match-hint">
+            <p class="muted small" id="kb-edit-match-hint">Words the failure's output has. Empty: any failure.</p>
+          </div>
+          <div class="field">
+            <label for="kb-edit-fix">Fix</label>
+            <select id="kb-edit-fix" aria-describedby="kb-edit-fix-hint"></select>
+            <p class="muted small" id="kb-edit-fix-hint">The check that fixes it.</p>
+          </div>
+          <div class="field">
+            <label for="kb-edit-verify">Verify</label>
+            <select id="kb-edit-verify" aria-describedby="kb-edit-verify-hint"></select>
+            <p class="muted small" id="kb-edit-verify-hint">The check that confirms the fix.</p>
+          </div>
+          <div class="field">
+            <label for="kb-edit-status">Status</label>
+            <select id="kb-edit-status" aria-describedby="kb-edit-status-hint"></select>
+            <p class="muted small" id="kb-edit-status-hint">A draft waits for your review and never runs.</p>
+          </div>
+        </div>
+      </fieldset>
+      <div id="kb-edit-write"></div>
+      <div class="dialog-footer">
+        <div class="kb-import-outcome kb-edit-outcome">
+          <p class="form-error" id="kb-edit-error" role="alert"></p>
+          <button type="button" class="btn small" id="kb-edit-reload" hidden data-icon="refresh">Reload topic</button>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="kb-edit-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="kb-edit-submit" data-icon="save">Save topic</button>
+        </div>
       </div>
     </form>
   </template>

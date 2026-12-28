@@ -1255,6 +1255,8 @@ function init() {
   });
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
   initTaskClear();
+  initKbNew();
+  onDialogReady("#kb-edit-dialog", setUpKbEdit);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   onDialogReady("#monitor-dialog", () => {
     $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
@@ -1329,7 +1331,7 @@ function init() {
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#backlog-dialog", "#backlog-settings-dialog", "#backlog-item-dialog",
-    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
+    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-new-dialog", "#kb-edit-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",

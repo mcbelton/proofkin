@@ -987,7 +987,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   365 grant covers its labels: its line in the list shows them (*Microsoft 365 · General*),
   and says so when hovered. The page says *no label information* where the label is
   `unknown`: such a topic is **Private** until you give it a sharing scope, and no peer's
-  grant includes `unknown`. Open a topic and choose **Delete topic** to do
+  grant includes `unknown`. Open a topic and choose **Edit** to change its text, with a
+  preview and the size it will have (`PUT /api/kb/{topic}` with the whole `text` and the
+  `version` it was read at). If the topic changed since you opened it, nothing is
+  overwritten: **Reload topic** reads it again, and asks first if you typed something. A
+  Microsoft 365 topic shows its origin and labels, which an edit keeps. A troubleshooting
+  guide shows its monitor, match, fix, verify and status as fields, with the fix and verify
+  picked from the checks of the folder its monitor runs in (of every folder for any monitor),
+  and saving writes them in its front matter.
+  `plan-lessons` and `owner-decisions` have their own editors instead. A topic that a
+  stand-in source refreshes, and `ops-summary`, say that the next refresh or
+  `proofkin kb learn` replaces your edit. Choose **Delete topic** to do
   what `proofkin kb remove <topic>` does (`DELETE /api/kb/{topic}`, with the page's access
   token). The confirmation names the topic and its size, and the
   [stand-in](stand-in.md#stand-in) topics that answer from it: one with no other knowledge and no MCP
@@ -1017,6 +1027,46 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   before it replaces one of yours), and the lesson this agent's memory held back from the
   task if you check it; **Keep nothing** drops it all. Until then this agent keeps none of it.
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
+  - **New topic**, beside **Import from Microsoft 365**, does what `proofkin kb add` does, and
+    more. **Name** is checked as `kb add` checks it; a name that exists asks before it
+    replaces that topic, as an import's **Replace** does. The text comes from **Write**
+    (Markdown, with a preview),
+    **A file** (Markdown, text, PDF or Word, at most 10 MB, read as a
+    [stand-in](stand-in.md#a-topics-sources) file source is) or **A link** (a web page or a
+    GitHub file, fetched once under the stand-in's link rules: `http` or `https` only, never
+    a private, loopback or link-local address, at most 5 redirects, 2 MB and 30 seconds,
+    text only). Of a longer file or page it keeps the first 64,000 characters, and the topic
+    ends with a line saying so. A file's or page's own front matter stays part of its text: it
+    never becomes the topic's, so it can't mark the topic as a troubleshooting guide or as
+    Microsoft 365 content; and neither replaces a topic from Microsoft 365, whose origin and
+    labels it would remove. **Sharing** is **Own peers** unless you pick another scope or
+    **Personal**; a topic that is replaced keeps the sharing it has.
+    The dialog shows the size the topic will keep as you write it (a file's or a link's once
+    it is saved), and says when it is over the 24,000 characters a step's `context=` takes, so
+    `context=` leaves it out. Secrets are redacted
+    as `kb add` redacts them, and the topic keeps where its text came from: *added in the
+    web UI*, the file's name or the link.
+  - Topics another feature writes say so, and point to their own way to change them:
+    `plan-lessons` and `owner-decisions` have their editors (above); a stand-in source's
+    topic (`<topic>-source-N`) is replaced by its next refresh, so change it under the
+    stand-in topic's **Its sources**; `ops-summary` is replaced by the next `proofkin kb learn`
+    (the agent also refreshes it every hour).
+  - The **filter** above the list finds topics that contain all the words you type, as
+    `proofkin kb search` does.
+  - The API, with the page's access token as `DELETE /api/kb/{topic}` has:
+    `PUT /api/kb/{topic}` with `{"text": ..., "version": ...}` edits a topic, refused once it
+    changed since `GET /api/kb/{topic}` gave that `version`; without `version` it adds a
+    topic, or replaces one with `"replace": true`. `POST /api/kb/{topic}/from` does so with
+    the text of a file (a multipart form with `file` and, to replace a topic, `replace`:
+    `true`) or of a link (`{"link": ..., "replace": ...}`). Both answer with the topic's size,
+    sharing and new `version`. A refusal says why and names the `field`: `owner-decisions` or
+    a name `kb add` refuses (`topic`), a topic that exists without `replace`, a stale
+    `version`, a `file` or `link` the stand-in rules refuse, a text that drops or changes a
+    Microsoft 365 topic's `origin` or `labels`, and a troubleshooting guide that doesn't read
+    (`text`) or whose `fix` or `verify` isn't a check of its monitor's folder.
+    `GET /api/kb?q=WORDS` lists the topics that contain all the words. Each change is an
+    audit line: the topic, that it came from the web UI (and from which file or link) and its
+    size, never its text.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
   a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. A running
   schedule's card shows the start time and **Show in Tasks**, which opens that
@@ -1263,9 +1313,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   boxes have the Markdown shortcuts (Cmd on a Mac): **Ctrl+B** and **Ctrl+I** wrap the
   selection in `**` and `*` (again to unwrap), **Ctrl+K** makes it a link with its address
   selected to type over, and pasting a web address over selected text makes the text a
-  link to it. Undo takes each back. Knowledge topics have no text box in the web UI (write
-  them with `proofkin kb add` or import them from Microsoft 365); **Knowledge** shows them
-  with the same renderer.
+  link to it. Undo takes each back. A knowledge topic's text box, in **New topic** and
+  **Edit**, has the same preview and shortcuts, and **Knowledge** shows topics with the same
+  renderer.
 - **Light, dark or System** theme (follows the OS live; the choice is remembered). Keyboard
   accessible, screen-reader labelled, WCAG AA contrast in both themes, works on phone-sized
   windows, honours reduced motion. From 1180 px wide down the page scrolls instead of

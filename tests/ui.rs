@@ -30545,6 +30545,97 @@ async fn importing_from_microsoft_365_says_where_it_cut_and_keeps_more_or_fewer_
     agent.shutdown().await;
 }
 
+/// The Knowledge panel's New topic dialog and its list's filter (#4329), on the page's own
+/// scripts and a fake agent (tests/kb_new.test.cjs `part`, run in node).
+fn kb_new_cases(part: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kb_new.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the New topic tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// New topic saves what is written, a file or a link, says the size the topic keeps and when
+/// it is over what context= takes, previews its text as safe Markdown, and gives it the
+/// sharing chosen: Own peers unless another is, Private when marked personal.
+#[test]
+fn new_topic_saves_text_a_file_or_a_link_with_its_size_and_sharing() {
+    kb_new_cases("topic");
+}
+
+/// New topic asks, on Cancel, before it replaces a topic, which keeps its sharing; shows a
+/// refusal beside its field, keeping what was typed, even closed while it saves; and says when
+/// the topic was saved but its sharing wasn't, saving only the sharing again.
+#[test]
+fn new_topic_asks_before_replacing_and_shows_each_refusal_by_its_field() {
+    kb_new_cases("refusals");
+}
+
+/// The Knowledge list's filter asks the agent once the owner pauses, keeps its words while the
+/// list refreshes, drops an answer that comes after a newer search, says when nothing matches,
+/// and shows every topic, saying why, when it fails.
+#[test]
+fn the_knowledge_filter_keeps_its_words_and_drops_late_answers() {
+    kb_new_cases("filter");
+}
+
+/// Edit in a knowledge topic's dialog (#4329), on the page's own scripts and a fake agent
+/// (tests/kb_edit.test.cjs `part`, run in node).
+fn kb_edit_cases(part: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kb_edit.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Edit topic tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Edit opens the topic's text in New topic's editor, with its preview, size and long note,
+/// asks before it discards a change, keeps what was typed when a save fails, sends the version
+/// it read, and shows the topic again as saved, the focus back on Edit.
+#[test]
+fn edit_topic_saves_the_text_with_the_version_it_read_and_keeps_it_when_a_save_fails() {
+    kb_edit_cases("text");
+}
+
+/// A topic that changed since it was opened isn't overwritten: the refusal shows with Reload
+/// topic, which asks, on Cancel, before what was typed is lost, and keeps it when it fails.
+#[test]
+fn a_topic_changed_since_edit_opened_offers_a_reload_that_asks_before_losing_the_text() {
+    kb_edit_cases("stale");
+}
+
+/// Edit shows a Microsoft 365 topic's origin and labels as inert text, read-only, and sends
+/// its mark back unchanged.
+#[test]
+fn editing_a_microsoft_365_topic_shows_its_labels_read_only_and_keeps_its_mark() {
+    kb_edit_cases("m365");
+}
+
+/// Edit shows a troubleshooting guide's fields, its fix and verify picked from the agent's
+/// checks, writes them in its front matter, keeping its other lines, and shows a refused guide
+/// beside the field it names.
+#[test]
+fn editing_a_guide_writes_its_fields_in_the_front_matter_and_shows_a_refusal_by_its_field() {
+    kb_edit_cases("guide");
+}
+
+/// Planning lessons and the owner's decisions keep their own editors in place of Edit and say
+/// so; a stand-in source's topic and ops-summary say what replaces an edit.
+#[test]
+fn a_topic_another_feature_writes_keeps_its_own_editor_or_says_what_replaces_an_edit() {
+    kb_edit_cases("writers");
+}
+
 /// The Import from Microsoft 365 dialog (tests/kb_import.test.cjs, on the page's own scripts
 /// against a web UI whose Work IQ finds a long result and a short one): it refuses sizes out
 /// of bounds inline, on the field; keeping 1,000 characters says where it cut, and the

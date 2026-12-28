@@ -365,10 +365,38 @@ impl KnowledgeBase {
     /// [`Self::write`] for any topic: the owner's decisions are written whole only as a digital
     /// worker's memory copies them (see [`decisions::copy`]).
     fn write_topic(&self, topic: &str, text: &str, source: &str) -> Result<()> {
+        self.write_checked(topic, text, source, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map(|_| ())
+    }
+
+    /// [`Self::write`] once `check` lets it: under the topic's lock, given the text as it would
+    /// be kept, so nothing changes the topic between the check and the write. Returns the text
+    /// kept, or why `check` refused it, having written nothing.
+    pub(crate) fn write_if<E>(
+        &self,
+        topic: &str,
+        text: &str,
+        source: &str,
+        check: impl FnOnce(&str) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<String, E>> {
+        check_writable(topic)?;
+        self.write_checked(topic, text, source, check)
+    }
+
+    /// [`Self::write_if`] for any topic (see [`Self::write_topic`]).
+    fn write_checked<E>(
+        &self,
+        topic: &str,
+        text: &str,
+        source: &str,
+        check: impl FnOnce(&str) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<String, E>> {
         let path = self.path(topic)?;
         let _lock = crate::store::FileLock::acquire(&path)?;
         let (text, _) = crate::redact::redact(text);
-        let text = if source.is_empty() {
+        let mut text = if source.is_empty() {
             text
         } else {
             let note = format!("<!-- source: {} -->", source.replace("--", "-"));
@@ -378,8 +406,13 @@ impl KnowledgeBase {
                 None => format!("{note}\n{}", text.trim()),
             }
         };
+        text.push('\n');
+        if let Err(refused) = check(&text) {
+            return Ok(Err(refused));
+        }
         self.made(&path, topic)?;
-        crate::store::write_atomic(&path, (text + "\n").as_bytes())
+        crate::store::write_atomic(&path, text.as_bytes())?;
+        Ok(Ok(text))
     }
 
     /// Change a topic under the same lock as write/remove. `None` for the new text
