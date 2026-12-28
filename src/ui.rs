@@ -161,7 +161,7 @@ use ops::{
 };
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
-    add_wait_route, audit_waits_left, change_merge_freeze_setting, hold_pull_request,
+    add_wait_route, audit_changes_left, change_merge_freeze_setting, hold_pull_request,
     hold_step_route, mark_kept_overlaps, merge_anyway_pull_request, merge_as_owner_route,
     merge_freeze_setting, merge_pull_request, move_peer_steps_route, move_plan_steps_route,
     move_step_route, moved_target, not_overlap_route, pause_plan, pause_plan_route,

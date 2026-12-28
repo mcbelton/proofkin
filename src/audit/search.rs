@@ -159,6 +159,17 @@ impl From<PlanActionFrom> for Source {
     }
 }
 
+/// Who `by` is, as a plan's pause or a change to its waits names them, asked from `from`: none
+/// for a pause kept from before that was recorded (#4359).
+fn paused_by(by: &str, from: Option<PlanActionFrom>) -> By {
+    match by {
+        "you" => By::You,
+        "a token" => By::Token,
+        _ if from == Some(PlanActionFrom::Lead) || by.starts_with("lead session ") => By::Lead,
+        _ => By::Peer,
+    }
+}
+
 impl AuditRecord {
     /// When it happened, in Unix milliseconds.
     pub fn ts_ms(&self) -> u64 {
@@ -241,6 +252,10 @@ impl AuditRecord {
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::BranchRemoved(_) => By::Boss,
+            // A step's pause, carried over by a resume of its run (#2454).
+            Self::MergeHold(r) if r.merge_hold == super::MergeHoldEvent::StepHold => {
+                paused_by(&r.by, r.from)
+            }
             Self::MergeHold(r) => match r.from {
                 Some(PlanActionFrom::Lead) => By::Lead,
                 // The plan's own merge=hold.
@@ -257,12 +272,9 @@ impl AuditRecord {
             Self::PlanPriority(r) if r.by == "you" => By::You,
             Self::PlanPriority(_) => By::Boss,
             Self::PlanWait(super::PlanWaitRecord { by, from, .. })
-            | Self::PlanPause(super::PlanPauseRecord { by, from, .. }) => match by.as_str() {
-                "you" => By::You,
-                "a token" => By::Token,
-                _ if *from == PlanActionFrom::Lead => By::Lead,
-                _ => By::Peer,
-            },
+            | Self::PlanPause(super::PlanPauseRecord { by, from, .. }) => {
+                paused_by(by, Some(*from))
+            }
             Self::FixMain(r) => match r.fix_main {
                 FixMainEvent::RevertApproved
                 | FixMainEvent::RevertDeclined
@@ -680,6 +692,28 @@ mod tests {
                 run: "run-1".into(),
                 step: None,
                 held: "no step starts until you resume it".into(),
+            });
+            assert_eq!(record.by(), who, "{by}, {from:?}");
+        }
+        // Carried over by a resume of its run, a step's pause is still its caller's, also one
+        // kept from before where it came from was.
+        let (web, lead) = (Some(PlanActionFrom::WebUi), Some(PlanActionFrom::Lead));
+        for (by, from, who) in [
+            ("you", web, By::You),
+            ("you", None, By::You),
+            ("lead session \"release\"", lead, By::Lead),
+            ("lead session \"release\"", None, By::Lead),
+            ("peer bob", web, By::Peer),
+            ("a token", Some(PlanActionFrom::Api), By::Token),
+        ] {
+            let record = AuditRecord::MergeHold(MergeHoldRecord {
+                merge_hold: MergeHoldEvent::StepHold,
+                pull: None,
+                carried: Some(HoldCarried {
+                    run: "run-0".into(),
+                    plan: Some(11),
+                }),
+                ..hold(1, by, from, "build", 0)
             });
             assert_eq!(record.by(), who, "{by}, {from:?}");
         }

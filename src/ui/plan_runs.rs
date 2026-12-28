@@ -2163,7 +2163,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
             continue;
         };
         // First, as a run that can't go on isn't kept any longer.
-        audit_waits_left(shared, &mut progress, &dir);
+        audit_changes_left(shared, &mut progress, &dir);
         mark_kept_overlaps(shared, &mut progress, &dir);
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());

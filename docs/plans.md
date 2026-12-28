@@ -562,7 +562,8 @@ proofkin plan resume 12 --profile boss               # or --step review
   their dependencies allow. A paused step's card says the same about its own pause.
 - **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
   the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
-  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
+  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. A step that
+  makes Microsoft 365 changes (`@workiq apply=`) finishes those it is making. **Pause
   step** on a running pull request step pauses its rounds, as for a paused plan. A round
   in progress stops at once: its peer drops it, with its model and checks and what it
   changed and hadn't committed, and its card says which round it stopped. While a round
@@ -583,6 +584,8 @@ proofkin plan resume 12 --profile boss               # or --step review
   the CLI, the API, a lead session by its title, or an Idea by its ID (`from idea-3`) when
   pausing or resuming the Idea takes its running plan along. Another GitHub account you
   [let use the web UI](web-ui.md) is named too: `Paused plan 12 (by peer bob, from the web UI)`.
+  Each is kept with the run (`paused.unaudited_pauses`) until it is in the audit log: if the
+  agent stops in between, its next start writes both lines.
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
@@ -594,10 +597,12 @@ proofkin plan resume 12 --profile boss               # or --step review
   it. `by` is `you` for a tab signed in on this computer or with your own GitHub account,
   `peer LOGIN` for another GitHub account you allow, and `a token` for a request with the
   agent's own link, which the CLI uses too.
-- A signed-in browser tab's request is recorded as the web UI's, whatever header it sends. The
-  tab can name its page in the body, `{"page": "tasks"}` or `{"page": "lead"}`. A request with the agent's own link is
-  the CLI's with the header `X-Proofkin-From: cli`, which `proofkin plan pause|resume` sends,
-  and any other is the API's; a page it names is ignored.
+- A request with a session, as a signed-in browser tab has, is recorded as the web UI's,
+  whatever header it sends. It can name its page in the body, `{"page": "tasks"}` or
+  `{"page": "lead"}`. A request with the agent's own link is the CLI's with the header
+  `X-Proofkin-From: cli`, which `proofkin plan pause|resume` sends, and any other is the API's;
+  a page it names is ignored. The source is what the request says, not proof of it: a script
+  with the agent's link can get a session, or send that header, too.
 
 <a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
 

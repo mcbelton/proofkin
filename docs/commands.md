@@ -195,7 +195,9 @@ Each [pause or resume of a plan or of one of its steps](plans.md#plan-pause) wri
 `audit.jsonl` and says the same in the activity (#4359), as a merge hold does. The line records
 the plan and its run, the step if the pause or resume was of one step, what it held or
 released, who did it and where the request came from: the web UI (with its page, Tasks or
-Lead, when it says), the CLI, the API, a lead session or an Idea. `proofkin audit` and the audit
+Lead, when it says), the CLI, the API, a lead session or an Idea. The web UI, its page, the CLI
+and the API are as the request reports them, not proof that a browser or the CLI sent it: a
+script with the agent's link can get a session too. `proofkin audit` and the audit
 export show these lines as they show merge holds. A pause refused because it is already paused,
 or a resume of what isn't paused, writes none.
 

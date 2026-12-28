@@ -47,9 +47,11 @@ struct PausePage {
     page: UiPage,
 }
 
-/// A signed-in tab's request is the web UI's, whatever it says, and no other is: one with the
-/// agent's own link is the CLI's when it says so, else the API's. Only the web UI's own requests
-/// have a page, and one it can't read is left out: a pause isn't refused for it.
+/// A request with a session is recorded as the web UI's, whatever it says, and no other is: one
+/// with the agent's own link is the CLI's when it says so, else the API's. That is where the
+/// request says it is from, not proof of it: a script with the link can make a session too, and
+/// name a page. Only requests with a session have a page, and one it can't read is left out: a
+/// pause isn't refused for it.
 impl axum::extract::FromRequest<AppState> for PauseCaller {
     type Rejection = ApiError;
 
@@ -141,42 +143,46 @@ pub(super) fn pause_plan(
         .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
     let pauses = &control.pauses;
     let _turn = pauses.in_turn();
-    let report = |held: &str| {
-        let record = PlanPauseRecord {
-            ts_ms: now_ms() as u64,
-            plan_pause: if resume {
-                PlanPauseEvent::Resume
-            } else {
-                PlanPauseEvent::Pause
-            },
-            by: caller.by.clone(),
-            from: caller.from,
-            place: caller.place.clone(),
-            plan,
-            run: control.run.clone(),
-            step: step.map(str::to_owned),
-            held: held.to_owned(),
-        };
-        AuditLog::new(shared.info.profile.audit_path()).record_plan_pause(&record);
-        shared.send(json!({ "type": "audit" }));
-        shared.system("info", record.text());
+    // Kept with the change until it is audited, so a restart in between still audits it.
+    let record = |held: &str| PlanPauseRecord {
+        ts_ms: now_ms() as u64,
+        plan_pause: if resume {
+            PlanPauseEvent::Resume
+        } else {
+            PlanPauseEvent::Pause
+        },
+        by: caller.by.clone(),
+        from: caller.from,
+        place: caller.place.clone(),
+        plan,
+        run: control.run.clone(),
+        step: step.map(str::to_owned),
+        held: held.to_owned(),
+    };
+    let report = |record: &PlanPauseRecord| {
+        publish_pause(shared, record);
+        pauses.pause_audited(record);
     };
     let Some(step) = step else {
         return if resume {
-            if pauses.resume_plan() {
-                report("its steps can start again");
+            let record = record("its steps can start again");
+            if pauses.resume_plan_as(Some(&record)) {
+                report(&record);
                 Ok(format!("Resumed plan {plan}."))
             } else {
                 Err(conflict(format!("plan {plan} isn't paused")))
             }
-        } else if pauses.pause_plan_as(caller.pause()) {
-            report("no step starts until you resume it");
-            Ok(format!(
-                "Paused plan {plan}: no step starts until you resume it; steps already \
-                 running finish."
-            ))
         } else {
-            Err(conflict(format!("plan {plan} is already paused")))
+            let record = record("no step starts until you resume it");
+            if pauses.pause_plan_as(caller.pause(), Some(&record)) {
+                report(&record);
+                Ok(format!(
+                    "Paused plan {plan}: no step starts until you resume it; steps already \
+                     running finish."
+                ))
+            } else {
+                Err(conflict(format!("plan {plan} is already paused")))
+            }
         };
     };
     let task = *control
@@ -197,12 +203,13 @@ pub(super) fn pause_plan(
             )
         });
     if resume {
-        return if pauses.resume_step(step) {
-            report(if pull_step {
-                "its review, conflict and CI rounds and its merge can go on"
-            } else {
-                "it can run again"
-            });
+        let record = record(if pull_step {
+            "its review, conflict and CI rounds and its merge can go on"
+        } else {
+            "it can run again"
+        });
+        return if pauses.resume_step_as(step, Some(&record)) {
+            report(&record);
             Ok(format!("Resumed step {step} of plan {plan}."))
         } else {
             Err(conflict(format!("step {step} isn't paused")))
@@ -211,18 +218,28 @@ pub(super) fn pause_plan(
     if ended {
         return Err(conflict(format!("step {step} has already ended")));
     }
-    if !pauses.pause_step_as(step, caller.pause()) {
-        return Err(conflict(format!("step {step} is already paused")));
-    }
+    // Pausing doesn't stop Microsoft 365 changes being made: none is made twice.
+    let applies_changes = control
+        .plan
+        .steps
+        .iter()
+        .any(|s| s.id == step && s.applies_changes().is_some());
     // The round's own words come from its peer: they stay out of the log.
-    report(match (&round, pull_step) {
+    let record = record(match (&round, pull_step) {
         (Some(_), _) => {
             "its peer stops the round in progress; no review, conflict or CI round and no merge \
              until you resume it"
         }
         (None, true) => "no review, conflict or CI round and no merge until you resume it",
+        (None, false) if applies_changes => {
+            "it doesn't start until you resume it; Microsoft 365 changes already being made finish"
+        }
         (None, false) => "it doesn't run until you resume it",
     });
+    if !pauses.pause_step_as(step, caller.pause(), Some(&record)) {
+        return Err(conflict(format!("step {step} is already paused")));
+    }
+    report(&record);
     // Its peer stops a round in progress, and drops what it hasn't committed (#1309).
     Ok(match (round, pull_step) {
         (Some(round), _) => format!(
@@ -233,6 +250,10 @@ pub(super) fn pause_plan(
         (None, true) => format!(
             "Paused step {step} of plan {plan}: no review, conflict or CI round and no merge \
              until you resume it."
+        ),
+        (None, false) if applies_changes => format!(
+            "Paused step {step} of plan {plan}: it doesn't start until you resume it; Microsoft \
+             365 changes already being made finish."
         ),
         (None, false) => format!("Paused step {step} of plan {plan} until you resume it."),
     })
@@ -1764,22 +1785,37 @@ fn publish_wait(s: &Shared, record: &PlanWaitRecord) {
     s.system("info", record.describe());
 }
 
-/// Audits the changes to the waits of a run kept for a restart that the agent stopped before
-/// auditing, skipping any it had written but not noted as audited.
-pub(super) fn audit_waits_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
-    let left = std::mem::take(&mut progress.paused.unaudited_waits);
-    if left.is_empty() {
+fn publish_pause(s: &Shared, record: &PlanPauseRecord) {
+    AuditLog::new(s.info.profile.audit_path()).record_plan_pause(record);
+    s.send(json!({ "type": "audit" }));
+    s.system("info", record.text());
+}
+
+/// Audits the changes to the waits, and the pauses and resumes, of a run kept for a restart that
+/// the agent stopped before auditing, skipping any it had written but not noted as audited.
+pub(super) fn audit_changes_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
+    let waits = std::mem::take(&mut progress.paused.unaudited_waits);
+    let pauses = std::mem::take(&mut progress.paused.unaudited_pauses);
+    if waits.is_empty() && pauses.is_empty() {
         return;
     }
     let audited = AuditLog::read_records(&s.info.profile.audit_path(), usize::MAX)
         .inspect_err(|e| s.system("warn", format!("Could not read the audit log: {e}")))
         .unwrap_or_default();
-    for record in &left {
+    for record in &waits {
         let written = audited
             .iter()
             .any(|kept| matches!(kept, AuditRecord::PlanWait(kept) if kept == record));
         if !written {
             publish_wait(s, record);
+        }
+    }
+    for record in &pauses {
+        let written = audited
+            .iter()
+            .any(|kept| matches!(kept, AuditRecord::PlanPause(kept) if kept == record));
+        if !written {
+            publish_pause(s, record);
         }
     }
     progress.save(dir);
@@ -2294,6 +2330,160 @@ mod tests {
             .collect();
         let texts: Vec<String> = audited.iter().map(PlanPauseRecord::text).collect();
         assert_eq!(said, texts);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: each pause and resume is kept in one write with its record, which stays until
+    /// it is audited. A run that goes on after a restart first audits those left, in order, with
+    /// who asked and from where, but not one it had written already.
+    #[tokio::test]
+    async fn pauses_around_a_restart_are_kept_and_audited_once_in_order() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let audited = || -> Vec<PlanPauseRecord> {
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect()
+        };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let kept = writes.clone();
+        pauses.set_keep(move |paused| kept.lock().unwrap().push(paused.clone()));
+        let caller = PauseCaller {
+            by: "peer bob".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: Some(PausePlace::Page(UiPage::Tasks)),
+        };
+        for step in [None, Some("ship")] {
+            for resume in [false, true] {
+                pause_plan(&s, 5, step, resume, &caller).unwrap();
+            }
+        }
+        let log = audited();
+        assert_eq!(log.len(), 4);
+        let mut expected = vec![(false, vec![])];
+        for (n, record) in log.iter().enumerate() {
+            let paused = n % 2 == 0;
+            expected.extend([(paused, vec![record.clone()]), (paused, vec![])]);
+        }
+        let writes: Vec<_> = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let paused = p.plan.is_some() || !p.steps.is_empty();
+                (paused, p.unaudited_pauses.clone())
+            })
+            .collect();
+        assert_eq!(writes, expected);
+
+        let paused = PlanPauseRecord {
+            plan: 4,
+            run: "run-4".to_owned(),
+            ..log[0].clone()
+        };
+        let resumed = PlanPauseRecord {
+            plan: 4,
+            run: "run-4".to_owned(),
+            from: PlanActionFrom::Idea,
+            place: Some(PausePlace::Idea("idea-3".to_owned())),
+            ..log[1].clone()
+        };
+        // It stopped once the first was written, before noting so.
+        AuditLog::new(profile.audit_path()).record_plan_pause(&paused);
+        let mut check = task(6, "waiting", Some(4));
+        check.step = Some("check".to_owned());
+        s.tasks.lock().unwrap().push(check);
+        let dir = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "run-4".to_owned(),
+            text: "check @worker Report the health of the service".to_owned(),
+            started: crate::runs::unix_now(),
+            plan: 4,
+            steps: HashMap::from([("check".to_owned(), 6)]),
+            paused: crate::plan::Paused {
+                unaudited_pauses: vec![paused.clone(), resumed.clone()],
+                ..Default::default()
+            },
+            ..PlanProgress::default()
+        }
+        .keep(&dir)
+        .unwrap();
+
+        assert_eq!(resume_plans(&s).tasks, 1);
+        assert_eq!(audited()[4..], [paused, resumed]);
+        let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
+        let kept: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+        assert!(kept.paused.unaudited_pauses.is_empty());
+
+        assert_eq!(cancel_running(&s, 6, "boss", None).await, Ok(true));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: a pause of a step that makes Microsoft 365 changes, which goes on with those
+    /// it is making, doesn't say that it stops.
+    #[tokio::test]
+    async fn a_pause_of_a_step_that_applies_changes_says_those_being_made_finish() {
+        let (_root, profile, agent, server, _pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let plan = Plan::parse(
+            "draft @worker:app mcp=workiq Draft the replies\n\
+             ok after draft approve @me Send these replies?\n\
+             send after ok @workiq apply=draft",
+        )
+        .unwrap();
+        {
+            let mut plans = s.plans.lock().unwrap();
+            let control = plans.get_mut(&5).unwrap();
+            control.plan = Arc::new(plan);
+            control.steps = ["draft", "ok", "send"]
+                .map(str::to_owned)
+                .into_iter()
+                .zip(80..)
+                .collect();
+        }
+        for (id, step) in [(80, "draft"), (82, "send")] {
+            let mut card = task(id, "running", Some(5));
+            card.step = Some(step.to_owned());
+            s.tasks.lock().unwrap().push(card);
+        }
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let pause = |step| pause_plan(&s, 5, Some(step), false, &caller).unwrap();
+        assert_eq!(
+            pause("send"),
+            "Paused step send of plan 5: it doesn't start until you resume it; Microsoft 365 \
+             changes already being made finish."
+        );
+        assert_eq!(
+            pause("draft"),
+            "Paused step draft of plan 5 until you resume it."
+        );
+        let held: Vec<String> = AuditLog::read_records(&profile.audit_path(), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanPause(record) => Some(record.held),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "it doesn't start until you resume it; Microsoft 365 changes already being made \
+                 finish",
+                "it doesn't run until you resume it",
+            ]
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
