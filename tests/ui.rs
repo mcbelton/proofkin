@@ -8870,20 +8870,28 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         .call("POST", &path, Some(json!({ "to": "@worker" })))
         .await;
     assert_eq!(again.status, 200, "{}", again.body);
-    // Its peer is told to stop it, and isn't sent the step again while it hasn't answered.
+    // Its peer is told to stop it, and isn't sent the step again while it hasn't answered,
+    // also if the step is paused meanwhile and goes on.
     let mut stopped = false;
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let line = worker.reader.next_line().await.unwrap().expect("boss left");
-            match serde_json::from_str(&line) {
-                Ok(Message::TaskCancel { task_id }) => stopped |= task_id == old,
-                Ok(Message::TaskRequest { .. }) => panic!("sent again before it stopped"),
-                _ => {}
-            }
+    for asked in [None, Some("pause"), Some("resume")] {
+        if let Some(asked) = asked {
+            let path = format!("/api/plans/{plan}/steps/build/{asked}");
+            let answered = boss.call("POST", &path, None).await;
+            assert_eq!(answered.status, 200, "{}", answered.body);
         }
-    })
-    .await;
-    assert!(stopped, "the boss told its peer to stop it");
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let line = worker.reader.next_line().await.unwrap().expect("boss left");
+                match serde_json::from_str(&line) {
+                    Ok(Message::TaskCancel { task_id }) => stopped |= task_id == old,
+                    Ok(Message::TaskRequest { .. }) => panic!("sent again before it stopped"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(stopped, "the boss told its peer to stop it");
+    }
 
     // The old attempt had finished as the stop reached it: the step starts again all the same.
     worker.send(answer(old, "the old attempt's result")).await;

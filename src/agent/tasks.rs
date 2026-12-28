@@ -433,11 +433,13 @@ impl Inner {
         let mut stop = None;
         let mut machine_stop = None;
         let mut stopping = false;
+        let mut requested = false;
         // Dropping the work stops the provider run, team run, or pull request wait,
         // and stops checks and leftover processes before removing its worktree.
         let result = tokio::select! {
             biased;
             cause = cancel => {
+                requested = matches!(cause, Ok(TaskStop::Requested));
                 let reason = match cause {
                     Ok(TaskStop::Requested) => format!("cancelled by {from}"),
                     Ok(TaskStop::RequesterGone) => {
@@ -496,6 +498,20 @@ impl Inner {
                 result
             }
         };
+        // Its requester may send the step here again once this answers: its model's session must
+        // have stopped by then (#4360).
+        if requested {
+            let reporter = self
+                .served
+                .lock()
+                .unwrap()
+                .running
+                .get(&(*id, task_id))
+                .map(|served| served.reporter.clone());
+            if let Some(reporter) = reporter {
+                reporter.stopped().await;
+            }
+        }
         // Its work went with the stop: a round in progress its requester asked for hands on
         // what it changed and hadn't committed (#1600).
         let moved = stop
@@ -3655,6 +3671,103 @@ mod tests {
         let served = served.unwrap();
         assert!(served.ok, "{:?}", served.stopped);
         assert_eq!(served.evidence.attempts, 1);
+    }
+
+    /// A model whose session needs a while to stop once its run is dropped.
+    struct StopsLate {
+        started: tokio::sync::Notify,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct StopLate(ActivityReporter, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for StopLate {
+        fn drop(&mut self) {
+            let stopped = self.1.clone();
+            self.0.stopping(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for StopsLate {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            unreachable!("a step's runs report their activity")
+        }
+
+        async fn execute_with_activity(
+            &self,
+            _: &LlmTask,
+            _: &TaskContext,
+            activity: Option<&ActivityReporter>,
+        ) -> Result<Ran> {
+            let _session = StopLate(activity.unwrap().clone(), self.stopped.clone());
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// #4360: a step its requester cancels answers only once its model's session stopped, as
+    /// its requester may then send it here again.
+    #[tokio::test]
+    async fn a_cancelled_step_answers_only_once_its_models_session_stopped() {
+        let repo = crate::worktree::tests::repo().await;
+        let (data, worktrees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let model = Arc::new(StopsLate {
+            started: tokio::sync::Notify::new(),
+            stopped: Arc::default(),
+        });
+        let (agent, boss, _sent) =
+            worker_of(model.clone(), repo.path(), data.path(), worktrees.path()).await;
+        let slot = agent.try_work_in_progress().unwrap();
+        let served = crate::agent::ServedTask {
+            cancel: None,
+            plan_step: true,
+            repair: false,
+            label: None,
+            awaiting_replay: None,
+            named: None,
+            branch: None,
+            sessions: Default::default(),
+            work: crate::agent::peer_upgrade::WorkSlot::new(slot),
+            checks_tool: None,
+            opening_warning: None,
+            conflicts: None,
+            log: None,
+            reporter: Default::default(),
+        };
+        let inner = &agent.inner;
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .insert((boss, 7), served);
+        let (cancel, cancelled) = oneshot::channel();
+        let serving = async {
+            let task = step("change a.txt", 1);
+            let served = inner
+                .serve_task(&boss, "boss", 7, task, None, cancelled)
+                .await;
+            let stopped = model.stopped.load(std::sync::atomic::Ordering::SeqCst);
+            (served.0, stopped)
+        };
+        let asked = async {
+            model.started.notified().await;
+            assert!(cancel.send(TaskStop::Requested).is_ok());
+        };
+        let ((served, stopped), ()) = tokio::join!(serving, asked);
+        assert!(stopped, "it answered while its session was still stopping");
+        let error = served.err().unwrap().to_string();
+        assert!(error.contains("cancelled by boss"), "{error}");
+        inner.served.lock().unwrap().running.clear();
+        agent.shutdown().await;
     }
 
     /// #4360: a sleep while the runtime runs a step's checks counts too, and is reported at

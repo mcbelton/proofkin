@@ -460,7 +460,8 @@ report after api,tests @helper Write a one-paragraph status report
     one starts, its card saying why (*no activity for 25 min: the model session stopped
     answering; attempt 2 of 3 starts*). On its last attempt the step fails with that reason. A
     Copilot CLI that doesn't answer when told to stop the session is replaced for the next
-    attempt. Claude and Codex report no events, so this limit doesn't apply to them.
+    attempt. So is one that answers nothing for a minute before the model started, which ends
+    that attempt. Claude and Codex report no events, so this limit doesn't apply to them.
   - **Silence counts only while the model could be silent.** The time the machine sleeps
     doesn't count. Nor does a tool call in flight: for one with a timeout of its own, such as
     `run_check`, silence counts from that timeout plus 20 minutes, not counting its wait for a
@@ -478,7 +479,9 @@ report after api,tests @helper Write a one-paragraph status report
     peer, leaving out the time the peer's machine slept, whatever the step did then: its model
     or its checks ran, or its pull request waited. A restart of the boss, which sends the
     running step again to its peer, doesn't start it over, and nor does starting over after a
-    failed probe. A move does, and so does **Restart attempt**.
+    failed probe. A move does, and so does **Restart attempt**. If the peer restarted along
+    with the boss and came back without the task, as when they share a machine that was off,
+    the task starts from the beginning there, with its whole timeout.
   - **Restart attempt** on a running step's card, shown after 10 minutes without activity
     (counted as above), [starts the step again on the same peer](#plan-restart-running),
     dropping what its attempt hadn't committed. Use it, or **Move to…**, before the 25 minutes
@@ -1104,6 +1107,7 @@ with the request above, naming that peer (`{"to": "@w1"}`), now:
   committed. The step starts over there, in the same folder, only once its peer says that
   attempt stopped, or came back from a lost connection without it. If the peer is away, the
   step waits for it as a running step does; moving it to another peer meanwhile ends that wait.
+  Its timeout and a pause don't, as the old attempt may still run there.
 - What the old attempt still answers changes nothing, even a result that was on its way: the
   step ends with its new attempt. A pull request step whose pull request merged meanwhile is
   done, though; otherwise its peer takes its open pull request over again.

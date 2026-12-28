@@ -551,7 +551,9 @@ pub(super) async fn within<T>(
 /// the time the plan or the step is paused, nor the time its pull request is ready while
 /// `pauses` hold its merge (#2607, see [`StepClock`]); a step it cancels says how long it ran
 /// and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its work
-/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed. A
+/// step that waits for its peer to stop it, to start again there, goes on until its peer
+/// answers: neither its timeout nor a pause ends that wait (#4360).
 pub(super) async fn within_pauses<T>(
     clock: StepClock,
     pauses: RunPauses,
@@ -566,6 +568,7 @@ pub(super) async fn within_pauses<T>(
                 .wait_for(|p| p.steps.contains_key(&id))
                 .await
                 .is_err()
+            || !clock.may_be_cut_short()
         {
             std::future::pending::<()>().await;
         }

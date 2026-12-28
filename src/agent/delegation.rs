@@ -1139,21 +1139,22 @@ impl Agent {
         }
         let handle = peers.get(&peer);
         let rejoining = plan_step && handle.is_none();
-        self.inner.pending.lock().unwrap().insert(
-            task_id,
-            PendingTask {
-                peer,
-                work: Some(work),
-                reply,
-                request: Some(request.clone()),
-                resend,
-                progress: Some(progress_tx),
-                rejoining,
-                queued: false,
-                outages: Default::default(),
-                pull: Default::default(),
-            },
-        );
+        let pending = PendingTask {
+            peer,
+            work: Some(work),
+            reply,
+            request: Some(request.clone()),
+            resend,
+            progress: Some(progress_tx),
+            rejoining,
+            queued: false,
+            outages: Default::default(),
+            pull: Default::default(),
+        };
+        if let Some(handle) = handle {
+            pending.tell_if_anew(&handle.name, task_id, handle.held.as_deref());
+        }
+        self.inner.pending.lock().unwrap().insert(task_id, pending);
         if let Some(handle) = handle {
             let _ = handle.tx.send(request);
         }

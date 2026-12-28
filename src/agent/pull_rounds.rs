@@ -5224,6 +5224,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             );
                             continue;
                         }
+                        // As a timeout does, it leaves its work to the round's next try (#4360).
+                        Err(error) if used == attempts && error.is::<crate::llm::ModelSilent>() => {
+                            let files = left_count(wt, counts_files).await;
+                            let why = "the model session stopped answering";
+                            let stop = kept_for_next_try(here.as_deref(), why, files);
+                            return Err(MachineStop(stop).into());
+                        }
                         Err(error) if used < attempts => {
                             retry.failures.push(MODEL_UNFINISHED.to_owned());
                             let changes = if activity.is_some() {
@@ -9189,7 +9196,7 @@ mod tests {
 
     /// #4360: a round's run whose model falls silent ends after 25 minutes, and its next run
     /// goes on from its edits, with the reason on the card. On the last run, the round stops
-    /// with that reason.
+    /// for the machine, as when its model times out, and its next try applies those edits.
     #[tokio::test]
     async fn a_round_whose_model_falls_silent_goes_on_in_its_next_run_and_says_why() {
         const WHY: &str = "no activity for 25 min: the model session stopped answering";
@@ -9227,13 +9234,26 @@ mod tests {
                     assert_eq!(silent_runs, 1);
                     let fixed = fx.file_in(&fixed.tree, "a.txt");
                     assert_eq!(fixed, "one\nrun 1\nfinished\n");
+                    drop(wt);
                 }
                 Err(error) => {
-                    assert_eq!(silent_runs, 2);
-                    assert_eq!(format!("{error:#}"), WHY);
+                    assert_eq!(silent_runs, 2, "{error:#}");
+                    assert!(error.is::<MachineStop>(), "{error:#}");
+                    // The worktree goes as the try ends, handing on what it left.
+                    drop(wt);
+                    assert_eq!(
+                        TimingOut::waiting_card(&mut retry, &error),
+                        "the last try stopped for the machine: the model session stopped \
+                         answering; the next try goes on from its 3 changed files"
+                    );
+                    let (wt, carried) = fx.worktree().await;
+                    let carried = carried.expect("the next try goes on with those edits");
+                    let fixed = fx.run(&wt, &mut retry, Some(carried)).await.unwrap();
+                    let fixed = fx.file_in(&fixed.tree, "a.txt");
+                    assert_eq!(fixed, "one\nrun 1\nrun 2\nfinished\n");
+                    drop(wt);
                 }
             }
-            drop(wt);
             fx.agent.shutdown().await;
         }
     }

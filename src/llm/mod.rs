@@ -1167,6 +1167,7 @@ impl Executor for SdkExecutor {
                             &ctx.mcp,
                             ctx.review_files,
                             ctx.timing.as_ref(),
+                            activity,
                         )
                         .await
                 }

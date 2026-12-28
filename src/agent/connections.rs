@@ -743,7 +743,9 @@ impl Inner {
     /// it can still take it; else the step fails, so its plan moves it. The feed says which,
     /// and why when `peer` came back on a newer release: it restarted onto an upgrade (#3219).
     /// A sending lost with its connection before `peer` said anything of the step doesn't
-    /// count as that once (see `Outages::reached`).
+    /// count as that once (see `Outages::reached`). One taken up again after this agent
+    /// restarted that `peer` came back without too starts anew there, and so does its timeout
+    /// (#4360).
     /// The grace of one that goes on is whole again once `peer` stays back that long (see
     /// [`Self::renew_grace`]).
     ///
@@ -838,6 +840,9 @@ impl Inner {
                         failing.insert(*task_id, why);
                         return true;
                     }
+                }
+                if pending.rejoining {
+                    pending.tell_if_anew(&handle.name, *task_id, held);
                 }
                 // Only a plan step is lost (see `Self::unregister`): it goes on with its peer.
                 if lost {
@@ -2033,6 +2038,7 @@ async fn run_connection(
         check_holds: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
+        held: tasks.clone(),
         tx: tx.clone(),
         written,
         close: close.clone(),
@@ -3067,6 +3073,7 @@ pub(super) mod tests {
                 check_holds: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,
+                held: None,
                 tx,
                 // No writer: a wait for what it sent ends at once.
                 written: mpsc::unbounded_channel().0,
@@ -3784,6 +3791,42 @@ pub(super) mod tests {
         allowed.store(true, Ordering::SeqCst);
         let _rejoined = rejoin(902);
         assert_eq!(messages(&mut sent), [(true, 902)]);
+    }
+
+    /// Issue #4360: a plan step the boss takes up again after it restarted is known to start
+    /// anew when its peer came back without it, whether the peer connects before or after that.
+    /// One its peer still holds isn't, nor one of an older peer that doesn't say what it holds.
+    #[tokio::test]
+    async fn a_rejoined_step_its_peer_came_back_without_is_known_to_start_anew() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let anew = "sent again to peer, which came back without it";
+        for connected in [true, false] {
+            for (held, says) in [
+                (Some(vec![]), Some(anew)),
+                (Some(vec![7]), None),
+                (None, None),
+            ] {
+                let peer = SecretKey::generate().public();
+                let connect = || {
+                    let sent = connected_peer(&boss, peer, 1);
+                    let mut peers = boss.inner.peers.lock().unwrap();
+                    peers.get_mut(&peer).unwrap().held.clone_from(&held);
+                    drop(peers);
+                    boss.inner
+                        .send_pending_again(peer, 1, held.as_deref(), |_| true);
+                    sent
+                };
+                let before = connected.then(connect);
+                let (task, origin) = step_task("work", None);
+                let mut step = boss.rejoin_task(peer, 7, task, origin);
+                let mut sent = before.unwrap_or_else(connect);
+                assert_eq!(requested(&mut sent), [7]);
+                let told = step.progress.try_recv().ok();
+                let told = told.map(|said| (said.starts_anew, said.phase, said.text));
+                let says = says.map(|says| (true, Phase::Queued, says.to_owned()));
+                assert_eq!(told, says, "connected first: {connected}, held: {held:?}");
+            }
+        }
     }
 
     /// Issue #2260: back from a lost connection, a member says in its hello which of the boss's

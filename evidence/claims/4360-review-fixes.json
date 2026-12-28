@@ -1,0 +1,65 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SILENCE-4360-3",
+      "area": "agents",
+      "claim": "A step whose model sends no event at all still reports its silence every two minutes, so its card can offer Restart attempt well before the silence limit ends the attempt; a run whose provider reports no events reports none (issue #4360).",
+      "tests": [
+        "lib::llm::activity::a_model_silent_from_its_start_reports_its_silence_before_its_attempt_ends"
+      ]
+    },
+    {
+      "id": "STEP-STOP-CONFIRMED-4360",
+      "area": "agents",
+      "claim": "A step its requester cancels answers only once its model's session stopped, for at most 45 seconds of awake time. A Claude or Codex run has stopped once the bridge answers its cancellation; a bridge that doesn't within 30 seconds is replaced for new runs (issue #4360).",
+      "tests": [
+        "lib::agent::tasks::a_cancelled_step_answers_only_once_its_models_session_stopped",
+        "lib::llm::bridge::a_dropped_run_is_waited_for_until_the_bridge_says_it_stopped"
+      ]
+    },
+    {
+      "id": "STEP-RESTART-WAIT-4360",
+      "area": "plans",
+      "claim": "While a step waits for its peer to stop it, to start again there, neither its timeout nor a pause ends that wait, so its peer isn't sent the step again before it answered (issue #4360).",
+      "tests": [
+        "lib::plan::step_clock::neither_a_timeout_nor_a_pause_ends_the_wait_to_start_again_on_the_same_peer",
+        "lib::plan::controls::a_restarted_steps_old_attempt_ends_it_only_once_its_pull_request_is_merged",
+        "ui::a_late_result_of_the_attempt_a_restart_stopped_changes_nothing"
+      ]
+    },
+    {
+      "id": "STEP-SLEEP-OVERLAP-4360",
+      "area": "plans",
+      "claim": "The time a peer slept is taken from the latest time since its last activity when its connection wasn't lost, so a pause during the sleep isn't left out twice, and a sleep of the boss's own machine at the same time is left out of the step's timeout only once (issue #4360).",
+      "tests": [
+        "lib::plan::step_clock::a_peers_sleep_without_a_lost_connection_is_taken_from_the_latest_time",
+        "lib::plan::step_clock::a_sleep_of_the_boss_and_the_peer_together_is_left_out_once"
+      ]
+    },
+    {
+      "id": "STEP-RESTART-BOTH-4360",
+      "area": "plans",
+      "claim": "A running step the boss takes up again after its restart, whose peer says as it connects that it no longer has it, as after a restart of its own, starts from the beginning there with its whole timeout: neither the time both were gone nor what it ran before counts (issue #4360).",
+      "tests": [
+        "lib::plan::step_clock::a_step_its_peer_came_back_without_after_both_restarted_has_its_whole_timeout",
+        "lib::agent::connections::a_rejoined_step_its_peer_came_back_without_is_known_to_start_anew"
+      ]
+    },
+    {
+      "id": "PULL-ROUND-SILENT-LAST-4360",
+      "area": "agents",
+      "claim": "A CI fix whose model falls silent on its last attempt stops for the machine, as one whose model times out does, and its next try goes on from its uncommitted edits (issue #4360).",
+      "tests": [
+        "lib::agent::pull_rounds::a_round_whose_model_falls_silent_goes_on_in_its_next_run_and_says_why"
+      ]
+    },
+    {
+      "id": "MODEL-CLI-FROZEN-START-4360",
+      "area": "agents",
+      "claim": "A Copilot CLI that answers neither a run's request for the models or a session within 30 seconds nor a ping within 30 more ends the run's attempt and is replaced for new runs; one that answers pings may take longer to start the session (issue #4360).",
+      "tests": [
+        "lib::llm::copilot::a_cli_frozen_before_its_run_has_a_session_ends_the_run_and_a_slow_one_goes_on"
+      ]
+    }
+  ]
+}

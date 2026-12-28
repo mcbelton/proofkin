@@ -1656,8 +1656,16 @@ pub(crate) async fn run_plan_reporting(
                         pull: original.is_some_and(|step| step.pr),
                         again: again.then_some(moves_on),
                     };
+                    // Only its peer's answer ends the wait to start again (#4360).
+                    let clock = clocks.get(&id).filter(|_| again);
+                    if let Some(clock) = clock {
+                        clock.starts_again(true);
+                    }
                     let stopped =
                         !taken && stops.remove(&id).is_some_and(|to| to.send(stop).is_ok());
+                    if let Some(clock) = clock {
+                        clock.starts_again(stopped);
+                    }
                     if stopped && again {
                         starting_again.insert(id.clone(), Some(elsewhere));
                     }

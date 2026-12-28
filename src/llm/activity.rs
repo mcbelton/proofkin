@@ -3,6 +3,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,10 +21,11 @@ const HEARTBEAT: Duration = Duration::from_secs(120);
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(25 * 60);
 /// How long past a tool call's own timeout its end may take to arrive before silence counts.
 pub(crate) const TOOL_MARGIN: Duration = Duration::from_secs(20 * 60);
-/// How long a silent session gets to stop, in awake time: longer than a backend waits for its
+/// How long a dropped run's session gets to stop, in awake time: longer than a backend waits for its
 /// answer, so the next attempt knows whether its process is frozen.
 const STOP_WAIT: Duration = Duration::from_secs(45);
-/// How long a session gets to answer a probe after its machine slept, in awake time.
+/// How long a session gets to answer a probe after its machine slept, or a CLI before its run
+/// has a session, in awake time.
 pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(30);
 /// The most characters of a model message a note keeps.
 const NOTE_CHARS: usize = 140;
@@ -52,6 +54,8 @@ pub(crate) enum ModelSilent {
     Limit,
     /// It didn't answer a probe after the machine slept.
     Asleep,
+    /// Its Copilot CLI stopped answering before the run had a session.
+    NoSession,
 }
 
 impl std::fmt::Display for ModelSilent {
@@ -64,6 +68,9 @@ impl std::fmt::Display for ModelSilent {
             ),
             Self::Asleep => {
                 formatter.write_str("the machine slept and the model session didn't answer")
+            }
+            Self::NoSession => {
+                formatter.write_str("the Copilot CLI stopped answering before the model started")
             }
         }
     }
@@ -379,9 +386,27 @@ impl ActivityReporter {
         });
     }
 
-    /// `stop` ends the session of a run that was dropped: [`Self::during_limited`] waits for it.
+    /// `stop` ends the session of a run that was dropped: [`Self::stopped`] waits for it.
     pub(crate) fn stopping(&self, stop: JoinHandle<()>) {
         self.stops.lock().unwrap().push(stop);
+    }
+
+    /// Waits until the sessions of the runs that were dropped stopped, for [`STOP_WAIT`] at
+    /// most. A wait that is dropped leaves the rest to the next one.
+    pub(crate) async fn stopped(&self) {
+        let stopped = std::future::poll_fn(|cx| {
+            let mut stops = self.stops.lock().unwrap();
+            stops.retain_mut(|stop| Pin::new(stop).poll(cx).is_pending());
+            if stops.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        if crate::awake::timeout(STOP_WAIT, stopped).await.is_none() {
+            self.stops.lock().unwrap().clear();
+            eprintln!("  a model session didn't confirm that it stopped");
+        }
     }
 
     pub(crate) fn handoff(&self) -> (Vec<ActivityCheck>, Vec<String>) {
@@ -404,12 +429,16 @@ impl ActivityReporter {
     pub(crate) fn summary(&self) -> Activity {
         let state = self.state.borrow();
         let mut summary = state.summary.clone();
-        summary.idle_secs = state.last_event.map_or(0, |at| at.elapsed().as_secs());
         let now = Instant::now();
         let awake = state.silence.as_ref().map_or(Duration::ZERO, |silence| {
             crate::awake::counted(TICK, now.saturating_duration_since(silence.tick))
         });
         summary.silent_secs = state.silent(awake, now).map(|silent| silent.as_secs());
+        // Before its first event, a model has been idle for as long as it was silent.
+        summary.idle_secs = match state.last_event {
+            Some(at) => at.elapsed().as_secs(),
+            None => summary.silent_secs.unwrap_or(0),
+        };
         summary.slept_secs = Some(self.slept.borrow().as_secs()).filter(|&secs| secs > 0);
         summary
     }
@@ -419,7 +448,8 @@ impl ActivityReporter {
         self.state.borrow().summary.clone()
     }
 
-    /// Follows the run without holding up its result or reporting after it ends.
+    /// Follows the run without holding up its result or reporting after it ends. It reports from
+    /// the model's first event on or, in a limited run still without one, its silence so far.
     pub(crate) async fn during<T>(
         &self,
         run: impl Future<Output = T>,
@@ -430,10 +460,14 @@ impl ActivityReporter {
         let follow = async {
             // The time asleep that was sent. It doesn't wait for an event, nor for the interval.
             let mut told = Duration::ZERO;
+            let mut silent = false;
             loop {
-                let events = changes.borrow_and_update().last_event.is_some();
+                let (events, limited) = {
+                    let state = changes.borrow_and_update();
+                    (state.last_event.is_some(), state.silence.is_some())
+                };
                 let slept = *sleeps.borrow_and_update();
-                if events || slept != told {
+                if events || silent || slept != told {
                     told = slept;
                     send(self.summary());
                 }
@@ -441,17 +475,26 @@ impl ActivityReporter {
                 let more = async {
                     if events {
                         sleep_until(sent + REPORT_INTERVAL).await;
+                    }
+                    if events || limited {
                         if let Ok(changed) = timeout_at(sent + HEARTBEAT, changes.changed()).await {
                             changed.expect("reporter is still here");
+                            false
+                        } else {
+                            self.summary().silent_secs.is_some()
                         }
                     } else {
                         changes.changed().await.expect("reporter is still here");
+                        false
                     }
                 };
-                tokio::select! {
-                    slept = sleeps.changed() => slept.expect("reporter is still here"),
-                    () = more => {}
-                }
+                silent = tokio::select! {
+                    slept = sleeps.changed() => {
+                        slept.expect("reporter is still here");
+                        false
+                    }
+                    silent = more => silent,
+                };
             }
         };
         tokio::select! {
@@ -499,15 +542,7 @@ impl ActivityReporter {
             Ok(ran) => return ran,
             Err(why) => why,
         };
-        let stops = std::mem::take(&mut *self.stops.lock().unwrap());
-        let stopped = async {
-            for stop in stops {
-                let _ = stop.await;
-            }
-        };
-        if crate::awake::timeout(STOP_WAIT, stopped).await.is_none() {
-            eprintln!("  a silent model session didn't confirm that it stopped");
-        }
+        self.stopped().await;
         Err(why.into())
     }
 
@@ -661,6 +696,36 @@ mod tests {
         for (at, idle, silent) in run.sent {
             assert_eq!((idle, silent), (at, Some(at)));
         }
+    }
+
+    /// #4360: a model that freezes before its first event has its silence reported too, well
+    /// before its attempt ends. A run whose provider reports no events says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_model_silent_from_its_start_reports_its_silence_before_its_attempt_ends() {
+        let activity = ActivityReporter::default();
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        let frozen = std::future::pending::<Result<()>>();
+        let send = |summary: Activity| {
+            let at = start.elapsed().as_secs();
+            sent.push((at, summary.idle_secs, summary.silent_secs));
+        };
+        let error = activity.during_limited(frozen, send).await.unwrap_err();
+        assert!(error.is::<ModelSilent>(), "{error:#}");
+        assert_eq!(start.elapsed(), 25 * MINUTE);
+        let every: Vec<_> = (1..=12)
+            .map(|n| n * HEARTBEAT.as_secs())
+            .map(|at| (at, at, Some(at)))
+            .collect();
+        assert_eq!(sent, every);
+
+        let eventless = ActivityReporter::default().without_events();
+        let run = async {
+            tokio::time::sleep(HOUR).await;
+            Ok(())
+        };
+        let said = |summary| panic!("{summary:?}");
+        eventless.during_limited(run, said).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

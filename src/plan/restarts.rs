@@ -135,7 +135,8 @@ impl KeptClocks {
 }
 
 /// The timeout clock of step `step`'s work `sent` before this agent restarted, taken up again
-/// now. A task goes on with the clock its run kept (#4360); one of a run saved by an earlier
+/// now. A task goes on with the clock its run kept (#4360), unless its peer came back without
+/// it (see [`StepClock::again`]); one of a run saved by an earlier
 /// release, which kept none, gets a new clock with timeout `limit` that starts when its peer
 /// says it runs there (#1629). Other work, such as a sign-off, counts from now.
 pub(super) fn clock_again(

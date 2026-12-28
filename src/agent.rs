@@ -943,6 +943,9 @@ struct PeerHandle {
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
+    /// This agent's tasks it held as it connected, as its hello says (#2260); none from older
+    /// peers.
+    held: Option<Vec<u64>>,
     tx: mpsc::UnboundedSender<Message>,
     /// Waits its connection's writer ends once all that was queued in `tx` before the wait
     /// has been written and flushed; it drops them unanswered once the connection closes
@@ -1106,6 +1109,19 @@ impl PendingTask {
     fn is_repair(&self) -> bool {
         matches!(&self.request, Some(Message::TaskRequest { task, origin, .. })
             if is_repair(task, origin.as_ref()))
+    }
+
+    /// For a plan step taken up again after this agent restarted: tells its delegation if its
+    /// peer `name`, which holds `held` of this agent's tasks (none: it doesn't say), came back
+    /// without it, as after a restart of its own, and so starts it anew (#4360).
+    fn tell_if_anew(&self, name: &str, task_id: u64, held: Option<&[u64]>) {
+        if self.is_plan_step() && held.is_some_and(|held| !held.contains(&task_id)) {
+            let text = format!("sent again to {name}, which came back without it");
+            self.tell(Progress {
+                starts_anew: true,
+                ..Progress::new(Phase::Queued, text)
+            });
+        }
     }
 
     /// Tells its delegation `progress`, as its peer would.

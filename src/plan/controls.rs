@@ -11,8 +11,8 @@ use super::checking::unable;
 use super::pull_requests::pr_branch_sources;
 use super::routing::Work;
 use super::{
-    Overlap, Plan, SquadStore, Step, StepState, Target, WORKIQ_TARGET, Wait, WaitOn, merge_queue,
-    waits,
+    Overlap, Plan, SquadStore, Step, StepState, Target, TimedOut, WORKIQ_TARGET, Wait, WaitOn,
+    merge_queue, waits,
 };
 use crate::agent::{Agent, Delivered, PeerInfo};
 use crate::profile::validate_name;
@@ -1463,7 +1463,8 @@ pub(super) async fn unless_stopped(
 
 /// How the task of a step its owner started again on the same peer ended (#4360), for `why`:
 /// moved, whatever its old attempt answered meanwhile, so a late result changes nothing. A
-/// pull request step (`pull`) that finished is done, though: its pull request is merged.
+/// pull request step (`pull`) that finished is done, though: its pull request is merged. One
+/// its timeout or a pause ended here just before wasn't stopped by its peer, and ends so.
 pub(super) fn ended_to_start_again(
     result: Result<Delivered>,
     pull: bool,
@@ -1471,7 +1472,11 @@ pub(super) fn ended_to_start_again(
 ) -> Result<Delivered> {
     match result {
         Ok(done) if pull && done.ok => Ok(done),
-        Err(error) if error.is::<StepMoved>() => Err(error),
+        Err(error)
+            if error.is::<StepMoved>() || error.is::<TimedOut>() || error.is::<StepStopped>() =>
+        {
+            Err(error)
+        }
         _ => Err(StepMoved {
             why: why.to_owned(),
             round: None,
@@ -1589,6 +1594,7 @@ pub(super) fn keep_handover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::step_clock::StepClock;
     use crate::plan::testing::checked_peers;
 
     #[test]
@@ -2222,9 +2228,10 @@ mod tests {
         }
     }
 
-    /// Issue #4360: whatever the old attempt of a step started again answers, done, failed or
-    /// timed out, the step is moved, and starts again. Only a pull request step that finished
-    /// is done: its pull request is merged.
+    /// Issue #4360: whatever the old attempt of a step started again answers, done or failed,
+    /// the step is moved, and starts again. Only a pull request step that finished is done: its
+    /// pull request is merged. One its timeout or a pause ended here first ends so: its peer
+    /// didn't say that it stopped.
     #[test]
     fn a_restarted_steps_old_attempt_ends_it_only_once_its_pull_request_is_merged() {
         let why = "by you: it says nothing";
@@ -2247,6 +2254,11 @@ mod tests {
         }
         let merged = ended_to_start_again(Ok(answered(true)), true, why);
         assert_eq!(merged.unwrap(), answered(true));
+        let timed_out = StepClock::running(Some(60)).timed_out(60);
+        let error = ended_to_start_again(Err(timed_out.into()), false, why).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&timed_out));
+        let error = ended_to_start_again(Err(StepStopped.into()), false, why).unwrap_err();
+        assert!(error.is::<StepStopped>(), "{error:#}");
     }
 
     /// Issue #1600: moved while it runs, a pull request step's work is told to stop it handing

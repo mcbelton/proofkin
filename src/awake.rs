@@ -41,6 +41,7 @@ fn wall() -> SystemTime {
 /// `Instant` may go on through a sleep (standby on Windows) or stop (a suspended Linux), so
 /// either may show it: the wall clock went on without the monotonic one, or both went on far
 /// longer than a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Clocks {
     wall: SystemTime,
     monotonic: Instant,

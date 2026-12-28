@@ -3,6 +3,7 @@
 //! model would, naming each image the message attached (#1401).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use copilot_sdk::Client;
@@ -34,6 +35,16 @@ pub(crate) struct FakeCli {
     pub(crate) live: Live,
     /// The methods called, in order.
     calls: Arc<Mutex<Vec<String>>>,
+    hangs: Hangs,
+}
+
+/// When the fake CLI doesn't answer.
+#[derive(Clone, Default)]
+struct Hangs {
+    /// It answers nothing more.
+    frozen: Arc<AtomicBool>,
+    /// It answers a request for a session only after the next ping.
+    slow: Arc<AtomicBool>,
 }
 
 impl FakeCli {
@@ -63,14 +74,15 @@ impl FakeCli {
         let sent = Sent::default();
         let live = Live::default();
         let calls = Arc::<Mutex<Vec<String>>>::default();
+        let hangs = Hangs::default();
         tokio::spawn(fake_copilot_cli(
-            cli_read,
-            cli_write,
+            (cli_read, cli_write),
             cwd,
             notes,
             sent.clone(),
             home.clone().map(|home| (home, live.clone())),
             calls.clone(),
+            hangs.clone(),
         ));
         let backend = CopilotBackend {
             client,
@@ -85,7 +97,18 @@ impl FakeCli {
             sent,
             live,
             calls,
+            hangs,
         }
+    }
+
+    /// Freezes it from now on, as a message with [`FREEZES`] does.
+    pub(crate) fn freeze(&self) {
+        self.hangs.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Has it answer a request for a session only after the next ping.
+    pub(crate) fn create_after_a_ping(&self) {
+        self.hangs.slow.store(true, Ordering::SeqCst);
     }
 
     /// An executor that runs Copilot, and no other provider, with this backend; and what each
@@ -167,18 +190,18 @@ async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
 /// writes `notes.md` in `cwd` first; with `live`, it records in it whether the message's
 /// session was marked as running in that Copilot home. Anything else it doesn't know. It keeps
 /// each method called in `calls`, and leaves a message with [`FALLS_SILENT`] unanswered, and
-/// all after one with [`FREEZES`].
+/// all after one with [`FREEZES`] or as `hangs` says.
 async fn fake_copilot_cli(
-    mut read: tokio::io::DuplexStream,
-    mut write: tokio::io::DuplexStream,
+    (mut read, mut write): (tokio::io::DuplexStream, tokio::io::DuplexStream),
     cwd: PathBuf,
     notes: bool,
     sent: Sent,
     live: Option<(PathBuf, Live)>,
     calls: Arc<Mutex<Vec<String>>>,
+    hangs: Hangs,
 ) {
     let mut created: Option<String> = None;
-    let mut frozen = false;
+    let mut creating: Option<Value> = None;
     while let Some(frame) = read_frame(&mut read).await {
         let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
             continue;
@@ -186,12 +209,14 @@ async fn fake_copilot_cli(
         calls.lock().unwrap().push(method.to_owned());
         if method == "session.sendAndWait" {
             let message = frame.to_string();
-            frozen |= message.contains(FREEZES);
+            if message.contains(FREEZES) {
+                hangs.frozen.store(true, Ordering::SeqCst);
+            }
             if message.contains(FALLS_SILENT) {
                 continue;
             }
         }
-        if frozen {
+        if hangs.frozen.load(Ordering::SeqCst) {
             continue;
         }
         let reply = match method {
@@ -239,6 +264,15 @@ async fn fake_copilot_cli(
         let mut response = json!({"jsonrpc": "2.0", "id": id});
         let fields = reply.as_object().unwrap().clone();
         response.as_object_mut().unwrap().extend(fields);
+        if method == "session.create" && hangs.slow.load(Ordering::SeqCst) {
+            creating = Some(response);
+            continue;
+        }
         write_frame(&mut write, &response).await;
+        if method == "ping"
+            && let Some(session) = creating.take()
+        {
+            write_frame(&mut write, &session).await;
+        }
     }
 }

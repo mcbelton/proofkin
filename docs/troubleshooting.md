@@ -1321,7 +1321,8 @@ of awake time. The round keeps what that run changed rather than starting over (
   try changed and hadn't committed when the model timed out after 60 minutes; its model goes
   on from them`, and its model goes on from them, told so. The round's report on the pull
   request says *It went on with the work its last try kept when the model timed out after 60
-  minutes.* The same holds when the model's task reaches the agent's own time limit.
+  minutes.* The same holds when the model's task reaches the agent's own time limit, and when
+  its model session [stopped answering](#a-running-step-with-no-activity).
 - **It starts over** when the run changed nothing (`…, having changed nothing; the next try
   starts over`), for a conflict update on its last attempt (`…; the next try starts over`),
   when the changes don't apply (`couldn't apply what its last try changed and hadn't committed
@@ -1348,14 +1349,18 @@ plan 4477 runs on it*) ([more](plans.md#plan-silent-model)).
   tries, once per attempt. A second freeze in the same attempt uses one.
 - A Copilot model silent for 25 minutes ends its attempt and the next starts, the card saying
   `no activity for 25 min: the model session stopped answering; attempt 2 of 3 starts`. It
-  counts as a try, and on the last one the step fails with that reason. A tool call in flight
+  counts as a try, and on the last one the step fails with that reason; a pull request's round
+  waits for its [next try](#when-a-rounds-model-times-out) instead. A tool call in flight
   isn't silence: with a timeout of its own (`run_check`), silence counts from that timeout
   plus 20 minutes, and a call with none, such as a long build or test command, is never cut
   short for it. Only the step's `timeout=` ends it. Claude and Codex report no events, so only
   the probe and the `timeout=` end theirs.
+- A Copilot CLI that answers nothing for a minute before the model started ends the attempt
+  too, which counts as a try, and the next one gets a new CLI.
 - The step's timeout counts from its task's first start on its peer, without the time the
   peer's machine slept. A restart of the boss or a start over after a failed probe doesn't
-  reset it; a restart or a move you ask for does.
+  reset it; a restart or a move you ask for does, and so does a restart of the boss whose peer
+  restarted too and lost the task.
 
 **What to do:**
 

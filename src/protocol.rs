@@ -1915,6 +1915,10 @@ pub struct Progress {
     /// disconnects without confirming cancellation.
     #[serde(skip)]
     pub queued_request: Option<crate::pulls::RoundRequest>,
+    /// Set locally by the boss for a step it took up again after it restarted: its peer came
+    /// back without it, so starts it from the beginning, and its timeout does too (#4360).
+    #[serde(skip)]
+    pub starts_anew: bool,
     /// For a pull request step: the round its owner asked for that waits for its first slot
     /// (#3962). Every progress says so while it waits. Older agents don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
