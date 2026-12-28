@@ -797,7 +797,10 @@ What a digital worker is, and what it does:
     the tools, and Work IQ's changes, that the folder offers when the task starts, at the
     stricter access and with the argument rules of both. A task that asks for a server you have
     paused or removed since, whose plugin you turned off or whose folder you no longer share is
-    refused; offer it again and it works again. How the server is started or reached (its
+    refused; offer it again and it works again. So is a task from
+    [another person's peer](security-model.md#other-peoples-peers-use-a-server-as-you) that your
+    folder's offer no longer names, by your allowlist and squads, even if the worker's copy of
+    the offer still does. How the server is started or reached (its
     command, address and secrets) stays as it was given until you send `mcp` again. A server you
     added to the worker from a terminal isn't held to your folder.
   - `GET /api/workers` lists what a worker's tasks go without in `mcp_gone`:

@@ -26,6 +26,7 @@ use crate::mcp::McpServer;
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
 use crate::step_activity::EventKind;
+use crate::trust::TrustedPeer;
 use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 /// What a step's progress says while its last attempt goes on past its model's time limit
@@ -72,36 +73,84 @@ impl Inner {
         ))
     }
 
-    /// `def`, its folder `share`'s MCP server `server`, as a task may use it now: one given to
-    /// this digital worker from its owner's folder with no more than that folder offers at this
-    /// moment, any other as it is. Fails when that folder offers nothing of it.
-    fn offered_now(&self, share: &str, server: &str, def: &McpServer) -> Result<McpServer> {
+    /// `def`, its folder `share`'s MCP server `server`, as a task from `peer` may use it now: one
+    /// given to this digital worker from its owner's folder with no more than that folder offers
+    /// at this moment, any other as it is. Fails when that folder offers nothing of it, or
+    /// doesn't let `peer` use it (see [`Self::owner_lets_use`]); `ours`: this agent counts `peer`
+    /// as its owner's own.
+    fn offered_now(
+        &self,
+        share: &str,
+        server: &str,
+        def: &McpServer,
+        peer: &TrustedPeer,
+        ours: bool,
+    ) -> Result<McpServer> {
         let Some(from) = &def.given_from else {
             return Ok(def.clone());
         };
-        let offers = self
+        let cant_tell = || {
+            format!(
+                "{} can't tell whether its owner still offers MCP server '{server}' in '{share}'",
+                self.name
+            )
+        };
+        let owner = self
             .offers_profile
             .as_ref()
             .context("this agent has no owner to ask")
-            .and_then(|worker| worker.account_profile()?.shares())
-            .with_context(|| {
-                format!(
-                    "{} can't tell whether its owner still offers MCP server '{server}' in \
-                     '{share}'",
-                    self.name
-                )
-            })?;
-        offers
-            .get(from)
-            .and_then(|folder| folder.mcp.get(server))
-            .and_then(|offer| def.within(offer))
+            .and_then(crate::profile::Profile::account_profile)
+            .with_context(cant_tell)?;
+        let offers = owner.shares().with_context(cant_tell)?;
+        let offer = offers.get(from).and_then(|folder| folder.mcp.get(server));
+        let (offer, left) = offer
+            .and_then(|offer| Some((offer, def.within(offer)?)))
             .with_context(|| {
                 format!(
                     "MCP server '{server}' in '{share}' on {} isn't offered now by its owner's \
                      folder '{from}'",
                     self.name
                 )
-            })
+            })?;
+        if !self
+            .owner_lets_use(&owner, offer, peer, ours)
+            .with_context(cant_tell)?
+        {
+            bail!(
+                "MCP server '{server}' in '{share}' on {} runs with its owner's accounts, and its \
+                 owner's folder '{from}' doesn't name {} now among the peers that may use it: they \
+                 can with `proofkin mcp peers {from} {server} {} --add --profile {}`",
+                self.name,
+                peer.name,
+                peer.name,
+                owner.name
+            );
+        }
+        Ok(left)
+    }
+
+    /// Whether `offer`, which this digital worker's `owner` makes in their folder, lets `peer`
+    /// use it now. The owner's agent may. Any other peer goes by the owner's allowlist and
+    /// squads, and one that isn't on that allowlist only as the owner's own here (`ours`).
+    fn owner_lets_use(
+        &self,
+        owner: &crate::profile::Profile,
+        offer: &McpServer,
+        peer: &TrustedPeer,
+        ours: bool,
+    ) -> Result<bool> {
+        if self.owner_id == Some(peer.id) {
+            return Ok(true);
+        }
+        let trust = owner.trust()?;
+        let Some(known) = trust.get(&peer.id) else {
+            return Ok(ours);
+        };
+        let squads = crate::plan::SquadStore::load(&owner.squads_path())?;
+        let own = crate::trust::Own::now(owner);
+        Ok(crate::shares::mcp_usable_by(
+            offer, known, &trust, &own, &squads,
+        ))
     }
 
     /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
@@ -283,7 +332,8 @@ impl Inner {
                     self.name
                 );
             };
-            let def = &self.offered_now(&share.name, server, def)?;
+            let ours = trust.owns(&own, &entry_id);
+            let def = &self.offered_now(&share.name, server, def, &entry, ours)?;
             // It runs with the owner's credentials: another person's peer must be named.
             if !crate::shares::mcp_usable_by(def, &entry, &trust, &own, &squads) {
                 bail!(

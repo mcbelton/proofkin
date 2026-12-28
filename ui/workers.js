@@ -537,8 +537,10 @@ async function openWorkerAudit(w) {
 }
 
 // ---------- new worker, and editing one ----------
-// The worker being edited, as it was when its dialog opened (`start`), and what the agent refused
-// of it (`refused`: the field, what it said and why); null while the dialog makes a new one.
+// The worker being edited, as it was when its dialog opened (`start`), its MCP servers as the
+// dialog showed them then (`given`: its folders' offers can change while it is open), and what the
+// agent refused of it (`refused`: the field, what it said and why); null while the dialog makes a
+// new one.
 let workerEdit = null;
 // What the agent refused of the new worker the dialog makes, as `workerEdit.refused`.
 const workerNew = { refused: null };
@@ -714,7 +716,10 @@ function renderWorkerServers(box, picked, given) {
 function workerServerNode(offer, has) {
   const known = workerOfferTools(offer);
   const own = (has?.tools ?? []).filter((t) => !known.reads.includes(t) && !known.changes.includes(t));
-  const reads = [...known.reads, ...own];
+  // Only Work IQ's server has changes, also one that isn't offered now.
+  const kept = workerOfferTools({ workiq: offer.workiq || has?.changes, tools: own });
+  const reads = [...known.reads, ...kept.reads];
+  const changing = [...known.changes, ...kept.changes];
   // A server listed with no tools offers every one it has.
   const ownGone = !offer.gone && offer.tools.length > 0;
   const changesGone = !offer.gone && !offer.changes && Boolean(has?.changes);
@@ -758,8 +763,8 @@ function workerServerNode(offer, has) {
     }
     bringSignIn();
   }) : null;
-  const changeChips = changes && known.changes.length ? el("div", { "data-worker-changes": "", hidden: !has?.changes },
-    chips(`Tools of ${offer.server} that make changes`, known.changes, () => {
+  const changeChips = changes && changing.length ? el("div", { "data-worker-changes": "", hidden: !has?.changes },
+    chips(`Tools of ${offer.server} that make changes`, changing, () => {
       if (!anyTicked(changeInputs)) setChanges(false);
       server.checked = anyTicked(readInputs) || changes.checked;
     })) : null;
@@ -976,7 +981,7 @@ async function openWorkerDialog(e, name = null) {
     return;
   }
   workerOpener = opener;
-  workerEdit = w ? { start: w, refused: null } : null;
+  workerEdit = w ? { start: w, given: workerGiven(w), refused: null } : null;
   prepareDialog("#worker-dialog");
   fillWorkerDialog(w, choices);
   $("#worker-dialog").showModal();
@@ -1035,7 +1040,7 @@ function workerChanges() {
     const folders = workerFolderPicks();
     if (!same(folders, start.folders)) changes.folders = folders;
     // The servers of a folder taken off go with it: they are no change of their own.
-    const had = workerGiven(start).filter(({ folder }) => folders.includes(folder));
+    const had = workerEdit.given.filter(({ folder }) => folders.includes(folder));
     const mcp = workerServerPicks();
     const keys = (servers) => servers.map((s) => JSON.stringify([s.folder, s.server, [...s.tools ?? []].sort(), s.changes]));
     if (!same(keys(mcp), keys(had))) changes.mcp = mcp;

@@ -343,6 +343,21 @@ async function editing() {
   assert.match(words(changesBox("docs", "workiq").closest("label")), /changes in Microsoft 365 \(not offered now\)/);
   assert.equal(chip("docs", "workiq", "create_entity"), "create_entity (not offered now)");
   assert.equal(chip("app", "tickets", "close"), "close");
+  // They go with that choice, so that what is left is for reading.
+  await press(changesBox("docs", "workiq"), false);
+  assert.deepEqual(servers("docs"), [["*workiq", "*ask", "fetch"]]);
+  answers[PATCH] = saved(full);
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { mcp: [{ ...TICKETS, tools: ["close"] },
+    { folder: "docs", server: "workiq", tools: ["ask"], changes: false }] }]]);
+
+  // An offer that narrows while the dialog is open isn't a change of the servers.
+  await openEdit(full);
+  answers["GET /api/workers"].folders = FOLDERS.map((f) => (f.name === "docs"
+    ? { ...f, mcp: [{ ...f.mcp[0], tools: ["ask"] }] } : f));
+  await page.loadWorkers();
+  $("#worker-role").value = "Reviews";
+  answers[PATCH] = saved(full);
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { role: "Reviews" }]]);
 
   // One made private is still its owner's, but isn't followed: it says that, not that it was deleted.
   await openEdit({ ...bare, skills_gone: ["release"] });

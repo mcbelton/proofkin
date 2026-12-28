@@ -2345,6 +2345,201 @@ async fn a_workers_next_task_gets_only_what_its_owners_folder_still_offers() {
     agent.shutdown().await;
 }
 
+/// A worker given all of Work IQ's tools, none of them listed, goes without those its owner's
+/// folder stops offering, and `mcp_gone` names them. One given every tool of a server whose tools
+/// only the server knows has none to name.
+#[tokio::test]
+async fn a_worker_given_every_work_iq_tool_is_told_which_of_them_are_gone() {
+    use proofkin::workiq::changes::TOOLS;
+    use proofkin::workiq::gateway::DEFAULT_TOOLS;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("every-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("every-owner", bin.path()).await;
+    let spec = json!({
+        "name": "every-helper", "folders": ["desk"], "workiq": true,
+        "mcp": [
+            { "folder": "desk", "server": "wiki" },
+            { "folder": "desk", "server": "workiq", "changes": true },
+        ],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(
+        servers_of("every-helper", "desk")["workiq"].tools,
+        Vec::<String>::new()
+    );
+    let worker = edited(&ui, "every-helper", json!({})).await;
+    assert_eq!(worker["mcp_gone"], json!([]));
+
+    offer(
+        &owner,
+        "desk",
+        json!({
+            "wiki": { "command": "wiki-server", "tools": ["search"] },
+            "workiq": { "workiq": true, "changes": true, "tools": ["ask"] },
+        }),
+    );
+    let lost: Vec<&str> = DEFAULT_TOOLS
+        .into_iter()
+        .chain(TOOLS)
+        .filter(|tool| *tool != "ask")
+        .collect();
+    let worker = edited(&ui, "every-helper", json!({})).await;
+    assert_eq!(
+        worker["mcp_gone"],
+        json!([{
+            "folder": "desk", "server": "workiq", "all": false, "tools": lost, "changes": false,
+        }])
+    );
+    agent.shutdown().await;
+}
+
+/// Another person's peer uses a server a worker was given only while the owner's folder lets it
+/// too: by its name, by a squad of the owner's it is in, or as the owner's own on their allowlist.
+/// The names the worker's copy of the offer keeps don't do. A peer that only the worker knows, as
+/// its owner's own, isn't held to those names.
+#[tokio::test]
+async fn a_peer_its_owner_no_longer_names_cant_use_a_workers_server() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("naming-owner", folders.path());
+    let naming = |peers: Value| {
+        let tickets = json!({
+            "command": "ticket-server", "access": "read-only", "peers": peers,
+        });
+        offer(&owner, "desk", json!({ "tickets": tickets }));
+    };
+    naming(json!(["bob-laptop"]));
+    let (agent, _, ui) = owner_with_stand_ins("naming-owner", bin.path()).await;
+    let spec = json!({
+        "name": "naming-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets" }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("naming-helper").unwrap();
+    let copy = || servers_of("naming-helper", "desk")["tickets"].peers.clone();
+    assert_eq!(copy(), ["bob-laptop"]);
+
+    let (bob_key, tablet_key) = (SecretKey::generate(), SecretKey::generate());
+    let bob_id = bob_key.public();
+    helper
+        .update_trust(|trust| {
+            let boss = trust.peers.iter().find(|p| p.own).unwrap().clone();
+            for (name, key, own) in [
+                ("bob-laptop", &bob_key, false),
+                ("my-tablet", &tablet_key, true),
+            ] {
+                let mut peer = boss.clone();
+                peer.name = name.into();
+                peer.id = key.public();
+                peer.addrs.clear();
+                peer.own = own;
+                trust.allow(peer);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut bob_there = helper.trust().unwrap().get(&bob_id).unwrap().clone();
+    bob_there.can_delegate = false;
+    owner
+        .update_trust(|trust| {
+            trust.allow(bob_there);
+            Ok(())
+        })
+        .unwrap();
+
+    let model = Arc::new(Given::default());
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let mut config = local("naming-helper", helper.identity().unwrap());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(model.clone());
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper.clone());
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut knows = helper
+        .trust()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.own)
+        .unwrap()
+        .clone();
+    knows.name = "naming-helper".into();
+    knows.id = worker.id();
+    knows.addrs.clear();
+    let mut peers = Vec::new();
+    for (name, key) in [("bob-laptop", bob_key), ("my-tablet", tablet_key)] {
+        let mut config = local(name, key);
+        config.trust.allow(knows.clone());
+        let (peer, _) = Agent::bind(config).await.unwrap();
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+        peers.push(peer);
+    }
+    let (bob, tablet) = (&peers[0], &peers[1]);
+    // Why a task of `peer` that asks for the server is refused, if it is.
+    let refusal = async |peer: &Agent| {
+        let mut task = LlmTask::new(Provider::Copilot, "Close ticket 7.").in_share("desk");
+        task.mcp = vec!["tickets".to_owned()];
+        let done = peer.delegate_verified(worker.id(), task).await.unwrap();
+        assert_eq!(done.ok, !done.refused, "{done:?}");
+        (!done.ok).then_some(done.output)
+    };
+    let not_named = "folder 'desk' doesn't name bob-laptop now";
+
+    assert_eq!(refusal(bob).await, None);
+    naming(json!([]));
+    let why = refusal(bob).await.expect("no longer named");
+    assert!(why.contains(not_named), "{why}");
+    assert_eq!(copy(), ["bob-laptop"], "the worker's copy still names it");
+    assert_eq!(refusal(tablet).await, None, "its owner's own");
+
+    let squad = |members: &[&str]| {
+        let mut squads = SquadStore::default();
+        let members = members.iter().map(|&m| m.to_owned()).collect();
+        squads.set("reviewers", members).unwrap();
+        squads.save(&owner.squads_path()).unwrap();
+    };
+    naming(json!(["#reviewers"]));
+    squad(&["bob-laptop"]);
+    assert_eq!(refusal(bob).await, None, "in a squad it names");
+    squad(&["carol-pc"]);
+    let why = refusal(bob).await.expect("no longer in the squad");
+    assert!(why.contains(not_named), "{why}");
+
+    let mark = |own: bool| {
+        owner
+            .update_trust(|trust| {
+                trust.set_own(&bob_id, own);
+                Ok(())
+            })
+            .unwrap();
+    };
+    mark(true);
+    assert_eq!(refusal(bob).await, None, "now its owner's own");
+    mark(false);
+    assert!(refusal(bob).await.is_some());
+    for peer in peers {
+        peer.shutdown().await;
+    }
+    worker.shutdown().await;
+    agent.shutdown().await;
+}
+
 /// A server, a tool or changes that a worker can't have are refused when it is created and when
 /// it is edited, naming the field: no worker is made, and one there keeps every file as it was.
 /// So is Work IQ's server for a worker that wouldn't use its owner's Work IQ sign-in, whichever

@@ -125,8 +125,10 @@ pub fn servers_gone(offers: &ShareStore, worker: &Profile) -> Vec<WorkerMcpGone>
             let offer = offers.get(from).and_then(|f| f.mcp.get(&server));
             let left = offer.and_then(|offer| has.within(offer));
             let (tools, changes) = left.as_ref().map_or_else(Default::default, |left| {
-                let lost = has.tools.iter().filter(|tool| !left.allows_tool(tool));
-                (lost.cloned().collect(), has.changes && !left.changes)
+                // Work IQ's are known also when none are listed; none known means every tool.
+                let (mut lost, kept) = (has.known_tools(), left.known_tools());
+                lost.retain(|tool| !kept.is_empty() && !kept.contains(tool));
+                (lost, has.changes && !left.changes)
             });
             let gone_now = WorkerMcpGone {
                 folder: folder.name.clone(),
