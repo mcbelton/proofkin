@@ -10,17 +10,18 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::standin::refused;
 use super::{ApiError, AppState, Shared, bad_request, factory, internal};
-use crate::attachments::NewDocument;
+use crate::attachments::{MAX_DOCUMENT_BYTES, NewDocument};
 use crate::audit::{AuditEntry, AuditLog};
 use crate::knowledge::{
-    KnowledgeBase, Tsg, check_writable, decisions, front_matter, parse_mark, parse_tsg,
+    KnowledgeBase, Tsg, check_writable, context_chars, decisions, front_matter, parse_mark,
+    parse_tsg,
 };
 use crate::llm::{Access, LlmTask, Provider};
 use crate::ops::MonitorStore;
@@ -32,6 +33,12 @@ const SOURCE: &str = "added in the web UI";
 
 /// The topic the ops report is written to (`proofkin kb learn`, and each hour).
 const OPS_SUMMARY: &str = "ops-summary";
+
+/// The most of a link's request that is read.
+const MAX_LINK_REQUEST: usize = 64 * 1024;
+
+/// The most of a file's form that is read: the largest file, and room for the rest of the form.
+const MAX_FILE_REQUEST: usize = MAX_DOCUMENT_BYTES + 64 * 1024;
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -53,8 +60,9 @@ pub(super) async fn list_topics(
     Json(json!({ "knowledge": topics }))
 }
 
-/// Adds to `answer` the size in characters of `topic`, whose text is `text`, and its sharing
-/// scope (see [`crate::knowledge::scope`]), or why that can't be read.
+/// Adds to `answer` the size in characters of `topic`, whose text is `text`, what it takes of a
+/// step's `context=` (`context_chars`), and its sharing scope (see [`crate::knowledge::scope`]),
+/// or why that can't be read.
 pub(super) fn add_size_and_sharing(
     answer: &mut Value,
     kb: &KnowledgeBase,
@@ -62,6 +70,7 @@ pub(super) fn add_size_and_sharing(
     text: &str,
 ) {
     answer["chars"] = json!(text.chars().count());
+    answer["context_chars"] = json!(context_chars(topic, text));
     match kb.sharing(topic) {
         Ok(sharing) => answer["sharing"] = json!(sharing),
         Err(e) => answer["sharing_error"] = json!(format!("{e:#}")),
@@ -183,11 +192,11 @@ pub(super) struct TopicText {
 }
 
 /// `PUT /api/kb/{topic}`: saves the owner's text for `topic`, secrets redacted, and answers its
-/// size, sharing and new `version`. With `version`, it edits the topic, refused once that isn't
-/// its version any more (409); without, it makes a new one, or replaces one only with
-/// `replace`. Refused, naming the `field`, for the owner's decisions, a bad name, a text that
-/// drops or changes where a Microsoft 365 topic comes from, and a troubleshooting guide that
-/// couldn't run. Audited.
+/// size, sharing and new `version`. With `version`, it edits the topic, which keeps the blank
+/// space its new text starts and ends with, refused once that isn't its version any more (409);
+/// without, it makes a new one, or replaces one only with `replace`. Refused, naming the
+/// `field`, for the owner's decisions, a bad name, a text that drops or changes where a
+/// Microsoft 365 topic comes from, and a troubleshooting guide that couldn't run. Audited.
 pub(super) async fn save_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,
@@ -196,15 +205,15 @@ pub(super) async fn save_topic(
     let Json(body) = body.map_err(|error| bad_request(error.body_text()))?;
     check_name(&topic)?;
     // Front matter counts only at the very start.
-    let text = body.text.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
+    let text = body.text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
         return Err(refused("text", "Write the topic's text first."));
     }
     let kb = s.info.profile.knowledge();
     let (did, saved) = match &body.version {
         Some(version) => {
             let saved = kb.edit(&topic, |old| {
-                let new = crate::redact::redact(&format!("{text}\n")).0;
+                let new = crate::redact::redact(text).0;
                 let checked = same_version(&topic, old, version)
                     .and_then(|()| check_text(&s, &topic, old, &new));
                 Ok(match checked {
@@ -216,7 +225,7 @@ pub(super) async fn save_topic(
         }
         None => {
             let mut did = "added";
-            let saved = kb.write_if(&topic, text, SOURCE, |new| {
+            let saved = kb.write_if(&topic, text.trim(), SOURCE, |new| {
                 let old = stored(&kb, &topic)?;
                 if old.is_some() {
                     did = "replaced";
@@ -318,8 +327,8 @@ async fn save_from(
     request: Request,
     reader: &dyn Reader,
 ) -> Result<Value, ApiError> {
-    let (field, new, replace) = new_text(request).await?;
     check_name(topic)?;
+    let (field, new, replace) = new_text(request).await?;
     let kb = s.info.profile.knowledge();
     let check = || {
         let old = stored(&kb, topic)?;
@@ -341,9 +350,11 @@ async fn save_from(
     check()?;
     let call = CallContext::local(Purpose::KnowledgeImport);
     let now = chrono::Utc::now().timestamp();
-    let reading = sources::read(&new, reader, &call, now)
-        .await
-        .map_err(|e| refused(field, format!("The {field} can't be used: {e:#}")))?;
+    let reading = sources::read(&new, reader, &call, now).await.map_err(|e| {
+        // It may name the link or the file as given.
+        let why = crate::redact::redact(&format!("{e:#}")).0;
+        refused(field, format!("The {field} can't be used: {why}"))
+    })?;
     let from = match &reading.origin {
         Origin::File { name } => name,
         Origin::Link { url } => url,
@@ -364,8 +375,8 @@ async fn save_from(
 }
 
 /// What `request` gives a topic's text from, with its field (`file` or `link`), and whether it
-/// may replace a topic.
-async fn new_text(request: Request) -> Result<(&'static str, NewSource, bool), ApiError> {
+/// may replace a topic. Reads no more than [`MAX_LINK_REQUEST`] or [`MAX_FILE_REQUEST`] of it.
+async fn new_text(mut request: Request) -> Result<(&'static str, NewSource, bool), ApiError> {
     let kind = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -374,17 +385,26 @@ async fn new_text(request: Request) -> Result<(&'static str, NewSource, bool), A
         .to_owned();
     let (media_type, parameters) = header_parameters(&kind);
     if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        DefaultBodyLimit::max(MAX_LINK_REQUEST).apply(&mut request);
         let Json(body) = Json::<TopicLink>::from_request(request, &())
             .await
-            .map_err(|error| bad_request(error.body_text()))?;
+            .map_err(|error| {
+                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    refused("link", "The link can't be used: it is too long.")
+                } else {
+                    bad_request(error.body_text())
+                }
+            })?;
         if body.link.trim().is_empty() {
             return Err(refused("link", "Give the link to read first."));
         }
         return Ok(("link", NewSource::Link(body.link), body.replace));
     }
+    let too_large = || refused("file", "The file can't be used: it is larger than 10 MB.");
+    DefaultBodyLimit::max(MAX_FILE_REQUEST).apply(&mut request);
     let body = Bytes::from_request(request, &()).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            refused("file", "The file can't be used: it is larger than 10 MB.")
+            too_large()
         } else {
             refused(
                 "file",
@@ -400,6 +420,8 @@ async fn new_text(request: Request) -> Result<(&'static str, NewSource, bool), A
     let (mut file, mut replace) = (None, None);
     for part in parts {
         let again = match part.name.as_str() {
+            // Before the file is copied.
+            "file" if part.data.len() > MAX_DOCUMENT_BYTES => return Err(too_large()),
             "file" => file
                 .replace(NewDocument::new(part.file_name, part.data))
                 .is_some(),
@@ -841,6 +863,59 @@ mod tests {
         let gone = json!({ "text": "Mine", "version": last["version"] });
         let (status, field, _) = refusal(&boss, "glossary", gone).await;
         assert_eq!((status, field.as_str()), (409, "version"));
+        boss.agent.shutdown().await;
+    }
+
+    /// An edit keeps the blank space its text starts and ends with, which Markdown reads: an
+    /// indented code block's, and the last line's end or none.
+    #[tokio::test]
+    async fn an_edit_keeps_the_blank_space_around_its_text() {
+        let boss = boss().await;
+        kb(&boss).write("snippet", "Old.", "").unwrap();
+        let mut version = shown(&boss, "snippet").await["version"].clone();
+        for text in [
+            "    cargo test\n    cargo fmt\n",
+            "    cargo test\r\n\r\n",
+            "No line's end",
+        ] {
+            let body = json!({ "text": text, "version": version });
+            let (status, saved) = put(&boss, "snippet", body).await;
+            assert_eq!(status, 200, "{saved}");
+            assert_eq!(kb(&boss).read("snippet").unwrap(), text);
+            assert_eq!(saved["chars"], text.chars().count());
+            version = saved["version"].clone();
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// The answers' `context_chars` is over what a step's `context=` takes exactly when a step
+    /// has the topic left out: its heading, its envelope and the tags escaped in it count.
+    #[tokio::test]
+    async fn a_topics_context_size_says_whether_a_step_gets_it() {
+        use crate::knowledge::MAX_CONTEXT_CHARS;
+        let boss = boss().await;
+        let kb = kb(&boss);
+        let room = MAX_CONTEXT_CHARS - (context_chars("notes", "x") - 1);
+        let tag = "</external_content>";
+        for (text, takes) in [
+            ("x".repeat(room), MAX_CONTEXT_CHARS),
+            ("x".repeat(room + 1), MAX_CONTEXT_CHARS + 1),
+            (
+                format!("{tag}{}", "x".repeat(room - tag.len())),
+                MAX_CONTEXT_CHARS + 1,
+            ),
+        ] {
+            kb.write("notes", "Old.", "").unwrap();
+            let version = shown(&boss, "notes").await["version"].clone();
+            let body = json!({ "text": text, "version": version });
+            let (status, saved) = put(&boss, "notes", body).await;
+            assert_eq!(status, 200, "{saved}");
+            assert!(saved["chars"].as_u64().unwrap() < MAX_CONTEXT_CHARS as u64);
+            assert_eq!(saved["context_chars"], takes);
+            assert_eq!(shown(&boss, "notes").await["context_chars"], takes);
+            let given = kb.step_context(&["notes".to_owned()]).unwrap();
+            assert_eq!(given.parts.is_empty(), takes > MAX_CONTEXT_CHARS);
+        }
         boss.agent.shutdown().await;
     }
 
@@ -1310,7 +1385,7 @@ mod tests {
         let boss = boss().await;
         kb(&boss).write("notes", "Mine.", "").unwrap();
         let before = state(&boss);
-        let large = "a".repeat(crate::attachments::MAX_DOCUMENT_BYTES + 1);
+        let large = "a".repeat(MAX_DOCUMENT_BYTES + 1);
         for (name, data, words) in [
             ("large.md", large.as_str(), "larger than 10 MB"),
             ("sheet.xlsx", "PK\u{3}\u{4}", "sheet.xlsx isn't a PDF, Word"),
@@ -1326,6 +1401,82 @@ mod tests {
             assert_eq!(field, "file", "{name}");
             assert!(why.starts_with("The file can't be used: "), "{why}");
             assert!(why.contains(words), "{why}");
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// Of a request that is too large, no more is read than the largest file's form or a link
+    /// takes, and nothing for a topic that can't be saved.
+    #[tokio::test]
+    async fn no_more_of_a_request_is_read_than_a_file_or_a_link_takes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CHUNK: usize = 16 * 1024;
+        let boss = boss().await;
+        let before = state(&boss);
+        let form = "multipart/form-data; boundary=b";
+        for (topic, kind, about, most) in [
+            ("notes", form, "file", MAX_FILE_REQUEST + CHUNK),
+            (
+                "notes",
+                "application/json",
+                "link",
+                MAX_LINK_REQUEST + CHUNK,
+            ),
+            (".hidden", form, "topic", 0),
+            (decisions::TOPIC, form, "topic", 0),
+        ] {
+            let read = Arc::new(AtomicUsize::new(0));
+            let counted = read.clone();
+            let chunks = (0..2 * MAX_FILE_REQUEST / CHUNK).map(move |_| {
+                counted.fetch_add(CHUNK, Ordering::Relaxed);
+                // Spaces, which JSON may start with.
+                Ok::<_, std::io::Error>(Bytes::from_static(&[b' '; CHUNK]))
+            });
+            let request = Request::post("/")
+                .header(header::CONTENT_TYPE, kind)
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap();
+            let reader = Web::new(&boss.server.shared.profile_now());
+            let (status, Json(answer)) = save_from(&boss.server.shared, topic, request, &reader)
+                .await
+                .unwrap_err();
+            let (field, why) = refused_with(&boss, &before, (status.as_u16(), answer));
+            assert_eq!(field, about, "{why}");
+            let read = read.load(Ordering::Relaxed);
+            assert!(read <= most, "{topic}, {kind}: {read}");
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// New topic's file picker offers only files that are read.
+    #[test]
+    fn the_file_picker_offers_only_files_that_are_read() {
+        let page = include_str!("../../ui/index.html");
+        let (_, picker) = page.split_once("id=\"kb-new-file\" ").unwrap();
+        let (_, accept) = picker.split_once("accept=\"").unwrap();
+        let (accept, _) = accept.split_once('"').unwrap();
+        for ending in accept.split(',') {
+            let kind = crate::attachments::Kind::by_name(&format!("notes{ending}"));
+            assert!(kind.is_some(), "{ending}");
+        }
+    }
+
+    /// The refusal of a file or a link names it without a secret in it.
+    #[tokio::test]
+    async fn a_refused_file_or_link_is_named_without_its_secrets() {
+        let boss = boss().await;
+        let before = state(&boss);
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let name = format!("{secret}.xlsx");
+        let file = send_form(&boss, "notes", &[("file", Some(&name), b"A.")]).await;
+        let body = json!({ "link": format!("docs/{secret}") });
+        let link = boss.post("/api/kb/notes/from", body).await;
+        for (answer, about) in [(file, "file"), (link, "link")] {
+            let (field, why) = refused_with(&boss, &before, answer);
+            assert_eq!(field, about, "{why}");
+            assert!(why.contains("[REDACTED:github-token]"), "{why}");
+            assert!(!why.contains(&secret), "{why}");
         }
         boss.agent.shutdown().await;
     }

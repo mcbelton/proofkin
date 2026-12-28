@@ -414,30 +414,46 @@ async function submitKbImport(e) {
   }
 }
 
-/** What to say of a topic of `chars` characters when it is over the 24,000 a step's context=
- * takes (knowledge::CONTEXT_LIMIT), or "". */
-function topicTooLong(chars) {
-  return chars > 24000
-    ? "This is over the 24,000 characters a step's context= takes, so plan steps leave the topic out: shorten it, or split it into topics."
+/** How many characters `text` has as the agent counts them: one for an emoji too. */
+function countChars(text) {
+  let chars = 0;
+  for (const _ of text) chars++;
+  return chars;
+}
+
+/** How many characters of a step's context= topic `name` would take with `text`, before it is
+ * saved: as the agent puts it there (knowledge::section), under a heading and in an envelope
+ * whose tags are escaped in the text. What only the agent takes out, secrets and hidden
+ * characters, isn't: once saved, its answer's `context_chars` says the size. */
+function topicContextChars(name, text) {
+  const inside = text.trim()
+    .replace(/<[\s\u200C\u200D]*\/[\s\u200C\u200D]*external_content\b/gi, "<\\/external_content")
+    .replace(/<[\s\u200C\u200D]*external_content\b/gi, "<\\external_content");
+  return countChars(`\n### Knowledge: ${name}\n<external_content source="knowledge:${name}">\n${inside}\n</external_content>\n`);
+}
+
+/** What to say of a topic that takes `contextChars` characters of a step's context= when that is
+ * over the 24,000 there are (knowledge::MAX_CONTEXT_CHARS), or "". */
+function topicTooLong(contextChars) {
+  return contextChars > 24000
+    ? "This is over the 24,000 characters a step's context= takes, with the lines the agent puts around it, so plan steps leave the topic out: shorten it, or split it into topics."
     : "";
 }
 
 /** A knowledge topic's text box, `id`, with its Markdown preview (ui/md-preview.js) and, as it
  * changes, the size the topic will keep, with a note when it is over what context= takes. New
- * topic writes a topic with it, and Edit changes one: `whole` gives the whole topic, whose size
- * it is, for the box's text. Returns `node`, to show, `input`, the text box, whose value a
- * script may set, and `size`, which counts again. */
-function topicEditor(id, whole = (text) => text) {
+ * topic writes a topic with it, and Edit changes one: `name` gives the topic's name, and `whole`
+ * the whole topic, whose size it is, for the box's text. Returns `node`, to show, `input`, the
+ * text box, whose value a script may set, and `size`, which counts again. */
+function topicEditor(id, name, whole) {
   const input = el("textarea", { id, rows: "12", spellcheck: "true", "aria-describedby": `${id}-size` });
   const size = el("p", { class: "muted small", id: `${id}-size` });
   const long = el("p", { class: "warn-text small", id: `${id}-long`, role: "status" });
   const node = el("div", { class: "field" }, el("label", { for: id, text: "Text" }), input, size, long);
   const show = () => {
-    // Characters as the agent counts them: one for an emoji too.
-    let chars = 0;
-    for (const _ of whole(input.value)) chars++;
-    size.textContent = `Size: ${knowledgeChars(chars)}`;
-    const said = topicTooLong(chars);
+    const text = whole(input.value);
+    size.textContent = `Size: ${knowledgeChars(countChars(text))}`;
+    const said = topicTooLong(topicContextChars(name(), text));
     // Said once as it goes over, not at every key.
     if (long.textContent !== said) long.textContent = said;
   };
@@ -549,7 +565,7 @@ function kbNewProblems() {
 function setUpKbNew() {
   const s = kbNew();
   const form = $("#kb-new-form");
-  s.editor = topicEditor("kb-new-text", kbNewWhole);
+  s.editor = topicEditor("kb-new-text", () => $("#kb-new-name").value.trim(), kbNewWhole);
   $("#kb-new-write").replaceChildren(s.editor.node);
   s.sharing = sharingFields("topic", "kb-new-sharing");
   s.sharingNote = el("p", { class: "muted small", id: "kb-new-sharing-note", role: "status" });
@@ -560,7 +576,10 @@ function setUpKbNew() {
     s.sharingError.textContent = "";
   });
   $("#kb-new-from").addEventListener("change", showKbNewSource);
-  $("#kb-new-name").addEventListener("input", showKbNewSharing);
+  $("#kb-new-name").addEventListener("input", () => {
+    showKbNewSharing();
+    s.editor.size();
+  });
   form.addEventListener("submit", submitKbNew);
   form.hasUnsavedChanges = () => {
     if (s.saving) return false;
@@ -648,7 +667,7 @@ async function saveKbNewSharing(choice) {
  * only its sharing failed, that, with Sharing to save again. Closed meanwhile, a toast says it. */
 function showKbNewSaved() {
   const s = kbNew();
-  const { name, chars, sharing, sharingFailed } = s.saved;
+  const { name, chars, contextChars, sharing, sharingFailed } = s.saved;
   const open = $("#kb-new-dialog").open;
   if (sharingFailed) {
     showKbNewStage("sharing");
@@ -656,7 +675,7 @@ function showKbNewSaved() {
     else toast(`${sharingFailed} Open the topic to change its sharing.`, "error");
     return;
   }
-  const long = topicTooLong(chars);
+  const long = topicTooLong(contextChars);
   const does = `${knowledgeChars(chars)}, ${sharingSummary(sharing)}.`;
   const used = !long && sharing && sharing.scope !== "private";
   if (!open) {
@@ -715,7 +734,7 @@ async function submitKbNew(e) {
   try {
     if (!s.saved) {
       const res = await sendKbNew(name, source, value, Boolean(existing));
-      s.saved = { name, chars: res.chars, sharing: res.sharing, sharingFailed: "" };
+      s.saved = { name, chars: res.chars, contextChars: res.context_chars, sharing: res.sharing, sharingFailed: "" };
     }
     // A topic that is replaced keeps the sharing it has, unless the owner chose another.
     if (!existing || s.shared) await saveKbNewSharing(choice);
@@ -1005,7 +1024,7 @@ async function submitKbEdit(e) {
   }
   done();
   $("#kb-edit-dialog").close();
-  const long = topicTooLong(saved.chars);
+  const long = topicTooLong(saved.context_chars);
   toast(`Saved topic ${topic}: ${knowledgeChars(saved.chars)}.${long ? ` ${long}` : ""}`);
   await showTopicAgain(topic);
   await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
@@ -1063,7 +1082,7 @@ async function showTopicAgain(topic) {
 function setUpKbEdit() {
   const s = kbEdit();
   const form = $("#kb-edit-form");
-  s.editor = topicEditor("kb-edit-text", (text) => (s.editor ? kbEditWhole(text) : text));
+  s.editor = topicEditor("kb-edit-text", () => s.topic, (text) => (s.editor ? kbEditWhole(text) : text));
   $("#kb-edit-write").replaceChildren(s.editor.node);
   s.was = kbEditValues();
   $("#kb-edit-monitor").addEventListener("input", () => fillKbEditChecks($("#kb-edit-fix").value, $("#kb-edit-verify").value));

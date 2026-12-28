@@ -79,7 +79,10 @@ async function answer(p, options = {}) {
       return reply(409, { error: `'${topic}' changed since you opened it: reload it`, field: "version" });
     }
     Object.assign(kept, { text: request.body.text, version: `${kept.version}+` });
-    return reply(200, { topic, chars: [...kept.text].length, sharing: own, version: kept.version });
+    // With the heading and the envelope the agent puts around it in a step's prompt.
+    const around = `\n### Knowledge: ${topic}\n<external_content source="knowledge:${topic}">\n\n</external_content>\n`;
+    const chars = [...kept.text].length;
+    return reply(200, { topic, chars, context_chars: chars + around.length, sharing: own, version: kept.version });
   }
   return reply(200, { topic, text: kept.text, version: kept.version, sharing: own, ...guideOf(kept.text), ...kept.more });
 }
@@ -247,7 +250,7 @@ async function textCases() {
   assert.ok(!preview.hidden && field("text").hidden, "Ctrl+Shift+P previews");
   assert.equal(preview.querySelector("strong").textContent, "Ship");
   assert.equal(preview.querySelector("img"), null);
-  await type(field("text"), "x".repeat(24001));
+  await type(field("text"), "x".repeat(23999));
   assert.ok(said("#kb-edit-text-long").startsWith("This is over the 24,000 characters a step's context= takes"));
 
   // Empty, it isn't sent.
@@ -288,6 +291,12 @@ async function textCases() {
   await type(field("text"), "Newer");
   await saving();
   assert.deepEqual(puts().at(-1), { text: "Newer", version: "v1+" }, "the next edit sends the new version");
+
+  // Too long with what the agent puts around it, the toast says so.
+  await pressEdit();
+  await type(field("text"), "x".repeat(23999));
+  await saving();
+  assert.ok(toasts.at(-1).startsWith("Saved topic notes: 23,999 characters. This is over the 24,000"), toasts.at(-1));
 
   // Saved but not read again: the old text doesn't stay on show.
   await pressEdit();

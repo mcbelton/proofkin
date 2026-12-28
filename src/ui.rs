@@ -2782,7 +2782,7 @@ async fn start_inner(
         let save = move |state: State<AppState>, request: Request| {
             knowledge::save_topic_from(state, Path(topic.to_owned()), request)
         };
-        post(save).layer(attached_limit())
+        post(save)
     };
     let api = Router::new()
         .route("/api/state", get(state))
@@ -3106,10 +3106,7 @@ async fn start_inner(
                 .delete(delete_topic)
                 .post(retro::add_lesson),
         )
-        .route(
-            "/api/kb/{topic}/from",
-            post(knowledge::save_topic_from).layer(attached_limit()),
-        )
+        .route("/api/kb/{topic}/from", post(knowledge::save_topic_from))
         .route("/api/kb/plan-lessons/from", topic_from(crate::retro::TOPIC))
         .route(
             "/api/kb/owner-decisions/from",

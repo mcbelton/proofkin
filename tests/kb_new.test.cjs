@@ -24,6 +24,12 @@ const agent = {
   next: new Map(),
 };
 const reply = (status, body) => ({ ok: status < 400, status, statusText: "", headers: { get: () => null }, json: async () => body });
+/// How many characters of a step's context= a topic takes, as the agent answers it: its heading
+/// and envelope with its text, whose own closing tags it escapes.
+const contextChars = (name, text) => [
+  `\n### Knowledge: ${name}\n<external_content source="knowledge:${name}">\n`,
+  text.trim().replaceAll("</external_content", "<\\/external_content"), "\n</external_content>\n",
+].reduce((chars, part) => chars + [...part].length, 0);
 const listed = (names) => names.map((name) => {
   const { text, sharing } = agent.topics.get(name);
   return { name, chars: [...text].length, modified_unix: 1, sharing };
@@ -42,7 +48,7 @@ function save(name, text, replace) {
   }
   const sharing = had?.sharing ?? { scope: "own", why: "default" };
   agent.topics.set(name, { text, sharing });
-  return reply(200, { topic: name, chars: [...text].length, sharing, version: "v1" });
+  return reply(200, { topic: name, chars: [...text].length, context_chars: contextChars(name, text), sharing, version: "v1" });
 }
 
 async function answer(p, options = {}) {
@@ -252,9 +258,20 @@ async function topicCases() {
   assert.equal(document.activeElement, text());
 
   // Over what context= takes, it says so once as it goes over, and no more once it is under.
-  await type(text(), "x".repeat(24000 - NOTE.length - 1));
+  // What the agent puts around the topic counts, with its name and the tags it escapes.
+  const room = 24000 - contextChars("release", NOTE + "x") + 1;
+  await type(text(), "x".repeat(room));
   assert.equal(said("#kb-new-text-long"), "");
-  await type(text(), "x".repeat(24000 - NOTE.length));
+  await type($("#kb-new-name"), "releases");
+  assert.ok(said("#kb-new-text-long"), "a longer name takes more");
+  await type($("#kb-new-name"), "release");
+  assert.equal(said("#kb-new-text-long"), "");
+  const tag = "</external_content>";
+  await type(text(), tag + "x".repeat(room - tag.length));
+  assert.ok(said("#kb-new-text-long"), "and so does an escaped tag");
+  await type(text(), "x".repeat(room));
+  assert.equal(said("#kb-new-text-long"), "");
+  await type(text(), "x".repeat(room + 1));
   assert.ok(said("#kb-new-text-long").startsWith("This is over the 24,000 characters a step's context= takes"));
   assert.equal($("#kb-new-text-long").getAttribute("role"), "status");
   await type(text(), "Ship it on Friday");
@@ -294,6 +311,16 @@ async function topicCases() {
   assert.deepEqual([file.body.fileName, file.body.get("replace")], ["handbook.pdf", null]);
   assert.ok(said("#kb-new-result").startsWith("Saved handbook: 30,000 characters, shared with your own peers. This is over the 24,000"));
   assert.ok(!said("#kb-new-result").includes("context=handbook"), "no plan step gets it at this size");
+  await fire($("#kb-new-cancel"), "click");
+
+  // Under 24,000 characters itself, but not with what the agent puts around it.
+  await open();
+  await type($("#kb-new-name"), "nearly");
+  await pick("kb-new-from", "file");
+  await choose({ name: "nearly.md", size: 23999, text: "y".repeat(23999) });
+  await saving();
+  assert.ok(said("#kb-new-result").startsWith("Saved nearly: 23,999 characters, shared with your own peers. This is over the 24,000"));
+  assert.ok(!said("#kb-new-result").includes("context=nearly"), "no plan step gets it either");
   await fire($("#kb-new-cancel"), "click");
 
   // A link, personal: private once the topic is saved, through the panel's sharing route.

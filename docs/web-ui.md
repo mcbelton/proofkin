@@ -1042,7 +1042,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     labels it would remove. **Sharing** is **Own peers** unless you pick another scope or
     **Personal**; a topic that is replaced keeps the sharing it has.
     The dialog shows the size the topic will keep as you write it (a file's or a link's once
-    it is saved), and says when it is over the 24,000 characters a step's `context=` takes, so
+    it is saved), and says when the topic, with the heading and the envelope a step's prompt
+    puts around it, is over the 24,000 characters a step's `context=` takes, so
     `context=` leaves it out. Secrets are redacted
     as `kb add` redacts them, and the topic keeps where its text came from: *added in the
     web UI*, the file's name or the link.
@@ -1055,11 +1056,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     `proofkin kb search` does.
   - The API, with the page's access token as `DELETE /api/kb/{topic}` has:
     `PUT /api/kb/{topic}` with `{"text": ..., "version": ...}` edits a topic, refused once it
-    changed since `GET /api/kb/{topic}` gave that `version`; without `version` it adds a
+    changed since `GET /api/kb/{topic}` gave that `version`, and keeps the blank space the
+    text starts and ends with; without `version` it adds a
     topic, or replaces one with `"replace": true`. `POST /api/kb/{topic}/from` does so with
     the text of a file (a multipart form with `file` and, to replace a topic, `replace`:
     `true`) or of a link (`{"link": ..., "replace": ...}`). Both answer with the topic's size,
-    sharing and new `version`. A refusal says why and names the `field`: `owner-decisions` or
+    what it takes of a step's `context=` (`context_chars`), sharing and new `version`. A refusal says why and names the `field`: `owner-decisions` or
     a name `kb add` refuses (`topic`), a topic that exists without `replace`, a stale
     `version`, a `file` or `link` the stand-in rules refuse, a text that drops or changes a
     Microsoft 365 topic's `origin` or `labels`, and a troubleshooting guide that doesn't read

@@ -554,10 +554,7 @@ impl KnowledgeBase {
         let mut text = String::new();
         for name in &names {
             let body = self.read(name)?;
-            let section = format!(
-                "\n### Knowledge: {name}\n{}\n",
-                crate::boundary::wrap(&format!("knowledge:{name}"), body.trim())
-            );
+            let section = section(name, &body);
             if text.chars().count() + section.chars().count() > MAX_CONTEXT_CHARS {
                 text += &format!("\n[... knowledge from '{name}' on left out: too long]\n");
                 break;
@@ -607,10 +604,7 @@ impl KnowledgeBase {
                 }
                 continue;
             }
-            let section = format!(
-                "\n### Knowledge: {name}\n{}\n",
-                crate::boundary::wrap(&format!("knowledge:{name}"), content)
-            );
+            let section = section(name, content);
             if found.text.chars().count() + section.chars().count() > MAX_CONTEXT_CHARS {
                 found.text += &match part.scope {
                     Scope::Any => {
@@ -630,6 +624,20 @@ impl KnowledgeBase {
         }
         Ok(found)
     }
+}
+
+/// Topic `name`, whose text is `text`, as a prompt has it: under a heading, in its envelope.
+fn section(name: &str, text: &str) -> String {
+    format!(
+        "\n### Knowledge: {name}\n{}\n",
+        crate::boundary::wrap(&format!("knowledge:{name}"), text.trim())
+    )
+}
+
+/// How many of a prompt's [`MAX_CONTEXT_CHARS`] topic `name`, whose text is `text`, takes: over
+/// them, a step's `context=` leaves the topic out.
+pub(crate) fn context_chars(name: &str, text: &str) -> usize {
+    section(name, text).chars().count()
 }
 
 /// What the owner set for topic `name`, as `store` keeps it. The owner's decisions (see
