@@ -321,16 +321,19 @@ impl Ask {
     }
 
     /// The project whose repositories' plan conventions the draft follows: `project`, as
-    /// [`Self::project`] found it, else the one the plan to change names. None for every
-    /// linked repository's.
+    /// [`Self::project`] found it, else the one the plan to change names, unless the note asks
+    /// to drop it. None for every linked repository's.
     pub(crate) fn planned_in(
         &self,
         profile: &Profile,
         project: Option<&Project>,
     ) -> Option<Project> {
-        project
-            .cloned()
-            .or_else(|| crate::project::named_by(profile, &Plan::parse_lines(self.plan()).0))
+        project.cloned().or_else(|| {
+            let mut plan = Plan::parse_lines(self.plan()).0;
+            let asked = kept_parts::asked_for(self.note(), &questions::answered(&self.answers));
+            plan.project = kept_parts::kept_project(&plan, &asked);
+            crate::project::named_by(profile, &plan)
+        })
     }
 
     /// The request this asks for, with the issue or work item read by [`read_issue`] and the
@@ -1707,7 +1710,7 @@ fn subject_of(text: &str) -> Option<String> {
 
 /// Plan `plan` drafted in `project`: with its `project:` line first if the model left it
 /// out.
-fn in_project(plan: String, project: Option<&Project>) -> String {
+fn in_project(plan: String, project: Option<&str>) -> String {
     match project {
         Some(project)
             if !plan.is_empty()
@@ -1715,7 +1718,7 @@ fn in_project(plan: String, project: Option<&Project>) -> String {
                     .lines()
                     .any(|line| line.trim_start().starts_with("project:")) =>
         {
-            format!("project: {}\n{plan}", project.name)
+            format!("project: {project}\n{plan}")
         }
         _ => plan,
     }
@@ -1769,10 +1772,7 @@ fn header(
     }
     let unread = conventions.unread.iter();
     for unread in unread.filter(|_| conventions.in_project) {
-        header += &format!(
-            "\n{UNREAD_HEADER}{}, which weren't read: {}",
-            unread.repo, unread.why
-        );
+        header += &format!("\n{UNREAD_HEADER}{}", unread.text());
     }
     header
 }
@@ -1853,16 +1853,22 @@ pub(crate) async fn write(
             &redacted(&note),
         );
     }
+    // A plan written again stays in its project, unless the owner asks to drop it (#4421).
+    let project = match (&request.project, &request.change) {
+        (Some(project), _) => Some(project.name.clone()),
+        (None, Some(change)) => kept_parts::kept_project(
+            &Plan::parse_lines(&change.plan).0,
+            &kept_parts::asked_for(&change.note, &request.answers),
+        ),
+        (None, None) => None,
+    };
     // Whether the prompt that asks again after each answer names the plan's gaps: they go back
     // once.
     let named: Mutex<Vec<bool>> = Mutex::new(Vec::new());
     let read = |output: &str| {
         let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
         let (output, asked) = questions::split(output);
-        let plan = in_project(
-            without_header(&written_plan(&output)),
-            request.project.as_ref(),
-        );
+        let plan = in_project(without_header(&written_plan(&output)), project.as_deref());
         let plan = available.with_conventions(plan, request).0;
         let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // Its review steps get a second attempt before it is checked (#2490).
@@ -5343,6 +5349,43 @@ mod tests {
                 .collect();
             assert_eq!(warned(note).iter().collect::<Vec<_>>(), left, "{note}");
         }
+    }
+
+    /// Issue #4421: a redraft that lost its plan's `project:` line warns of it, unless the note
+    /// asks for that, in words that name the project or its line and nothing else.
+    #[test]
+    fn a_redraft_without_its_project_warns_unless_the_note_drops_it() {
+        let parsed = |text: &str| Plan::parse_lines(text).0;
+        let previous = parsed("project: site\nfix @alice:app Fix the parser");
+        let revised = parsed("fix @alice:app Fix the parser");
+        let warned = |note: &str| -> Vec<String> {
+            let problems = dropped_parts(&previous, &revised, note);
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        for note in [
+            "Say it shorter",
+            "Drop the project docs",
+            "Drop project shop",
+            "Don't take it out of the project",
+            "Drop step docs but keep the project",
+        ] {
+            assert_eq!(
+                warned(note),
+                ["The redraft dropped `project: site`."],
+                "{note}"
+            );
+        }
+        for note in [
+            "Drop the project",
+            "Remove the `project:` line",
+            "Drop step docs and the Project line",
+            "Drop step docs and `project: site`.",
+            "Take it out of project site",
+            "Please move it out of the site project",
+        ] {
+            assert!(warned(note).is_empty(), "{note}");
+        }
+        assert!(dropped_parts(&revised, &previous, "").is_empty());
     }
 
     #[test]

@@ -700,6 +700,8 @@ starts no task in them, and you needn't `repo sync`.
   plan's folders use, whether in the web UI, in the console's `/plan` or for another agent
   over MCP or A2A.
 - **Every 10 minutes** while it runs, with the web UI or in the console: every linked clone,
+  and the copies it reads of
+  [projects' repositories only peers hold](plan-conventions.md#where-the-drafter-finds-them),
   so they don't fall behind while all the steps run on peers.
 
 Like a task's, each update reuses a fetch from the last minute, so a plan checked as you

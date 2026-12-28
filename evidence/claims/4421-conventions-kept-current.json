@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-COPIES-CURRENT-4421",
+      "area": "plans",
+      "claim": "The copy Connect a repository keeps of a repository of a project that only peers hold is brought up to date with the linked clones while the boss runs, once however many projects have it, so a scheduled run follows the plan conventions its repository changed after the plan was scheduled. With no web UI, proofkin schedule add brings it up to date before it checks a plan in the project, and leaves it as it is for a plan in no project (issue #4421).",
+      "tests": [
+        "linked_clones::a_scheduled_run_follows_conventions_changed_after_its_plan_was_scheduled",
+        "linked_clones::scheduling_a_projects_plan_with_no_web_ui_reads_the_conventions_added_since"
+      ]
+    },
+    {
+      "id": "PROJECT-CHECK-UNREAD-4421",
+      "area": "plans",
+      "claim": "The plan check warns of each repository of the plan's project whose plan conventions weren't read and why, with the error of a file that can't be used, and says nothing of them for a plan in no project or of a repository that has none. The shared docs a repository doesn't have are read from its own clone when the project has another of its name on another host (issue #4421).",
+      "tests": [
+        "plan_draft::the_check_of_a_plan_names_its_projects_repositories_whose_conventions_werent_read",
+        "lib::plan::conventions::the_missing_shared_docs_of_a_repository_are_read_on_its_own_host"
+      ]
+    },
+    {
+      "id": "REDRAFT-KEEPS-PROJECT-4421",
+      "area": "plans",
+      "claim": "A redraft of a plan in a project keeps its project: line when the model leaves it out. When the note asks to drop the project, the redraft is in none and follows every linked repository's plan conventions. A redraft that lost the line without being asked to is warned of (issue #4421).",
+      "tests": [
+        "plan_draft::a_draft_for_a_project_without_conventions_has_none_of_the_other_linked_repositories",
+        "plan_draft::a_redraft_told_to_drop_its_project_is_drafted_in_none",
+        "lib::plan_draft::a_redraft_without_its_project_warns_unless_the_note_drops_it"
+      ]
+    }
+  ]
+}

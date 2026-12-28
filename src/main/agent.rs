@@ -1171,6 +1171,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         &|folder| profile.config.plan_checks_in(folder),
                         None,
                     ));
+                    problems.extend(conventions.unread_notes());
                     problems.extend(clones.problems());
                     for p in &problems {
                         println!(

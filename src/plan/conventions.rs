@@ -817,6 +817,14 @@ pub struct Unread {
     pub why: String,
 }
 
+impl Unread {
+    /// The end of what a draft's first lines and the plan check say of it, after "without the
+    /// plan conventions of".
+    pub(crate) fn text(&self) -> String {
+        format!("{}, which weren't read: {}", self.repo, self.why)
+    }
+}
+
 /// The plan conventions of a profile's linked repositories, and what drafting needs to
 /// apply their waits: the plans running here, those of them that haven't started, and the
 /// open pull requests of the repositories whose plans wait on overlapping work.
@@ -828,8 +836,8 @@ pub struct Linked {
     /// Where each of [`Self::repos`] was read, when it was read at a commit of its
     /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
     pub read_at: Vec<ReadAt>,
-    /// The repositories whose conventions weren't read ([`Self::for_draft`]). A draft in a
-    /// project names them ([`Self::in_project`]).
+    /// The repositories whose conventions weren't read. A draft in a project and the check of
+    /// its plan name them ([`Self::in_project`]).
     pub unread: Vec<Unread>,
     /// Whether these are of a project's repositories only.
     pub(crate) in_project: bool,
@@ -938,11 +946,14 @@ pub const APPLY_ALL: &str = "Apply the conventions";
 impl Linked {
     /// The conventions of `profile`'s linked repositories (see [`Self::load`]): with a
     /// `project`, of its repositories only (see [`Self::repos_of`]), else of all of them. When
-    /// the list of them can't be read, none, with why.
+    /// the list of them can't be read, none, with why. [`Self::unread`] names each repository
+    /// whose conventions weren't read.
     pub fn of(profile: &Profile, project: Option<&Project>) -> Self {
         let (store, left) = Self::repos_of(profile, project);
         let mut linked = Self::load(&store);
         linked.left_out.extend(left.left_out);
+        linked.unread.extend(left.unread);
+        linked.in_project = project.is_some();
         linked
     }
 
@@ -1077,13 +1088,35 @@ impl Linked {
                     conventions,
                     missing_docs: Vec::new(),
                 }),
-                Ok(None) => {}
-                Err(e) => linked
-                    .left_out
-                    .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug)),
+                Ok(None) => linked.note_gone(repo),
+                Err(e) => linked.note_unusable(repo, &e),
             }
         }
         linked
+    }
+
+    /// Counts `repo`, where no conventions were found, as [`Self::unread`] when its clone is
+    /// gone: else it has none.
+    fn note_gone(&mut self, repo: &crate::github::Repo) {
+        if !repo.path.is_dir() {
+            self.unread.push(Unread {
+                host: Some(repo.host.clone()),
+                repo: repo.slug.clone(),
+                why: "its linked clone is gone".to_owned(),
+            });
+        }
+    }
+
+    /// Counts `repo`, whose conventions can't be used because of `error`, as [`Self::unread`],
+    /// with why in full in [`Self::left_out`].
+    fn note_unusable(&mut self, repo: &crate::github::Repo, error: &anyhow::Error) {
+        self.unread.push(Unread {
+            host: Some(repo.host.clone()),
+            repo: repo.slug.clone(),
+            why: format!("its {FILE} can't be used"),
+        });
+        self.left_out
+            .push(format!("{} ({}): {FILE}: {error:#}", repo.name, repo.slug));
     }
 
     /// The conventions of the repositories linked in `store`, as each repository's branch has
@@ -1145,22 +1178,8 @@ impl Linked {
                         missing_docs: missing,
                     });
                 }
-                Ok(None) if repo.path.is_dir() => {}
-                Ok(None) => linked.unread.push(Unread {
-                    host: Some(repo.host.clone()),
-                    repo: repo.slug.clone(),
-                    why: "its linked clone is gone".to_owned(),
-                }),
-                Err(e) => {
-                    linked.unread.push(Unread {
-                        host: Some(repo.host.clone()),
-                        repo: repo.slug.clone(),
-                        why: format!("its {FILE} can't be used"),
-                    });
-                    linked
-                        .left_out
-                        .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug));
-                }
+                Ok(None) => linked.note_gone(repo),
+                Err(e) => linked.note_unusable(repo, &e),
             }
         }
         linked
@@ -1172,11 +1191,9 @@ impl Linked {
     /// whose clone has no such branch keeps none.
     pub async fn read_missing_docs(&mut self, store: &RepoStore) {
         for linked in &mut self.repos {
-            let Some(repo) = store
-                .repos
-                .iter()
-                .find(|r| r.name == linked.folder && r.slug == linked.repo)
-            else {
+            let Some(repo) = store.repos.iter().find(|r| {
+                r.name == linked.folder && r.host == linked.host && r.slug == linked.repo
+            }) else {
                 continue;
             };
             if let Some((_, commit)) = branch_head(repo).await {
@@ -1391,6 +1408,33 @@ impl Linked {
             });
         }
         notes
+    }
+
+    /// The plan check's warnings for a plan in a project (#4421): one for each of its
+    /// repositories whose conventions weren't read, as a draft's first lines name it, then why
+    /// in full where [`Self::left_out`] says. None for a plan in no project.
+    pub fn unread_notes(&self) -> Vec<Problem> {
+        if !self.in_project {
+            return Vec::new();
+        }
+        let unread = self
+            .unread
+            .iter()
+            .map(|unread| format!("Checked without the plan conventions of {}", unread.text()));
+        let left_out = self.left_out.iter();
+        unread
+            .chain(left_out.map(|why| format!("Plan conventions left out: {why}")))
+            .map(|message| Problem {
+                step: None,
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                message,
+                fixes: Vec::new(),
+                details: Vec::new(),
+            })
+            .collect()
     }
 
     /// What the drafting model is told of them; empty when no linked repository has any.
@@ -4887,19 +4931,8 @@ mod tests {
         assert!(twice.contains("wait: off is given twice"), "{twice}");
     }
 
-    /// Issue #2487: acme/app's plan conventions have no `shared:` line, so its shared docs are
-    /// README.md and CHANGELOG.md, but its branch has no CHANGELOG.md. The plan check reads
-    /// that from the branch and warns, without refusing the plan, of a step that adds an entry
-    /// to CHANGELOG.md there. A step told to create it, or to add it, and one that runs after
-    /// such a step, aren't warned; nor is a step in a folder without conventions, nor one that
-    /// changes README.md.
-    #[tokio::test]
-    async fn the_plan_check_warns_of_a_step_changing_a_shared_doc_its_branch_doesnt_have() {
-        let dir = tempfile::tempdir().unwrap();
-        let clone = dir.path().join("app");
-        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
-        std::fs::write(clone.join(FILE), "Each step changes one area.\n").unwrap();
-        std::fs::write(clone.join("README.md"), "# App\n").unwrap();
+    /// Makes `folder` a repository whose main has a commit of its files.
+    async fn commit_on_main(folder: &Path) {
         let config = [
             "-c",
             "user.name=Test",
@@ -4918,8 +4951,64 @@ mod tests {
             &["add", "-A"],
             &["commit", "-q", "-m", "App"],
         ] {
-            git(&clone, &[&config[..], args].concat()).await.unwrap();
+            git(folder, &[&config[..], args].concat()).await.unwrap();
         }
+    }
+
+    /// Issue #4421: a project can have acme/app on two hosts, one linked and one read from
+    /// Connect's copy, both as folder app. The shared docs each doesn't have are read from its
+    /// own branch: only corp.ghe.com's has no CHANGELOG.md.
+    #[tokio::test]
+    async fn the_missing_shared_docs_of_a_repository_are_read_on_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RepoStore::default();
+        for (host, docs) in [
+            ("github.com", &["README.md", "CHANGELOG.md"][..]),
+            ("corp.ghe.com", &["README.md"]),
+        ] {
+            let clone = dir.path().join(host);
+            std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+            std::fs::write(clone.join(FILE), "Each step changes one area.\n").unwrap();
+            for doc in docs {
+                std::fs::write(clone.join(doc), "# App\n").unwrap();
+            }
+            commit_on_main(&clone).await;
+            store.repos.push(crate::github::Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: host.into(),
+                path: clone,
+                branch: "main".into(),
+            });
+        }
+        let mut linked = Linked::load(&store);
+        linked.read_missing_docs(&store).await;
+        let missing: Vec<_> = (linked.repos.iter())
+            .map(|r| (r.host.as_str(), r.missing_docs.join(",")))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                ("github.com", String::new()),
+                ("corp.ghe.com", "CHANGELOG.md".to_owned())
+            ]
+        );
+    }
+
+    /// Issue #2487: acme/app's plan conventions have no `shared:` line, so its shared docs are
+    /// README.md and CHANGELOG.md, but its branch has no CHANGELOG.md. The plan check reads
+    /// that from the branch and warns, without refusing the plan, of a step that adds an entry
+    /// to CHANGELOG.md there. A step told to create it, or to add it, and one that runs after
+    /// such a step, aren't warned; nor is a step in a folder without conventions, nor one that
+    /// changes README.md.
+    #[tokio::test]
+    async fn the_plan_check_warns_of_a_step_changing_a_shared_doc_its_branch_doesnt_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        std::fs::write(clone.join(FILE), "Each step changes one area.\n").unwrap();
+        std::fs::write(clone.join("README.md"), "# App\n").unwrap();
+        commit_on_main(&clone).await;
         let store = RepoStore {
             repos: vec![crate::github::Repo {
                 name: "app".into(),

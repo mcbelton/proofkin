@@ -238,8 +238,10 @@ The boss brings each of these clones up to date before it reads them: it fetches
 repository's branch and moves the clone up to it where that is safe. Before a draft it
 updates the clone of every linked repository; before the plan check, the clone of each
 repository the plan's folders use; and while it runs, every linked clone every 10 minutes.
-Connect a repository's copies of a project's repositories are updated only before a draft or a
-check of a plan in that project.
+Connect a repository's copies of the projects' repositories are updated every 10 minutes too, as
+a [scheduled](plans.md#scheduled-plans) or resumed run reads them as they are, and before a draft
+or a check of a plan in their project. `proofkin schedule add` does so for a plan in a project
+even when no web UI runs.
 An update reuses a fetch from the last minute, so a plan checked as you type doesn't fetch
 each time. A clone on Azure Repos is updated with the account its repository was connected
 with, as a task's is.
@@ -288,7 +290,13 @@ When only peers hold a project's repository, with no clone of it on the boss ([C
 repository](connect-repository.md) with peers only), its conventions are read from the copy
 Connect reads, at its commit, and the header line names that commit. When that copy can't be
 read, the draft says the conventions of that repository weren't read, in its header, rather
-than leaving it out as it does for a repository that has none.
+than leaving it out as it does for a repository that has none. The plan check warns of each such
+repository of the plan's project in the same words, in the web UI, the console's `/plan` and
+`proofkin schedule add`, and gives the error of a file that can't be used:
+
+```text
+Checked without the plan conventions of acme/web, which weren't read: no clone of it is linked here, and Connect a repository has no copy of it
+```
 
 ## How the drafter applies them
 

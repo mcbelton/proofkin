@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex, Weak};
 use proofkin::audit::AuditLog;
 use proofkin::github::clones::{Clones, Updated};
 use proofkin::github::{Repo, RepoStore};
+use proofkin::plan::conventions::Linked as Conventions;
 use proofkin::plan::{Plan, SquadStore};
 use proofkin::profile::GithubAuth;
 use proofkin::project::{Project, ProjectStore};
+use proofkin::schedule::Schedule;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{Access, Agent, AgentConfig, Network, Profile, SecretKey, TrustedPeer};
 use serde_json::{Value, json};
@@ -117,6 +119,21 @@ impl Linked {
             }],
         }
         .save(&linked.profile.repos_path())
+        .unwrap();
+        linked
+    }
+
+    /// As [`Self::new`], but only peers hold acme/app, of project shop: the clone is the copy
+    /// Connect a repository reads.
+    fn held_by_peers() -> Self {
+        let linked = Self::new();
+        let reading = linked.profile.dir.join("repo-connect/reading");
+        std::fs::create_dir_all(&reading).unwrap();
+        std::fs::rename(linked.profile.repos_path(), reading.join("repos.json")).unwrap();
+        ProjectStore::update(&linked.profile.projects_path(), |store| {
+            store.set(Project::new("shop", &["acme/app".to_owned()], &[], None)?);
+            Ok(())
+        })
         .unwrap();
         linked
     }
@@ -441,4 +458,75 @@ async fn a_draft_for_a_project_brings_connects_copy_of_its_repository_up_to_date
         let updated = clones.update_plan(&plan, &[], &SquadStore::default()).await;
         assert_eq!(updated.current, current, "{project}");
     }
+}
+
+/// Issue #4421: only peers hold acme/app, whose newer commit adds plan conventions. With no web
+/// UI, the check `schedule add` makes of a plan in its project brings Connect's copy up to date
+/// first, and warns where the plan departs from them; that of a plan in no project leaves the
+/// copy as it is.
+#[tokio::test]
+async fn scheduling_a_projects_plan_with_no_web_ui_reads_the_conventions_added_since() {
+    let linked = Linked::held_by_peers();
+    linked.push(
+        &[(".proofkin/plan-conventions.md", "---\nchecks: ci\n---\n")],
+        "Plan conventions",
+    );
+    let old = Linked::head(&linked.clone_path());
+    let new = Linked::head(&linked.seed());
+    for (project, head, warned) in [("", &old, false), ("project: shop\n", &new, true)] {
+        let plan = format!("{project}track: off\nchecks: local\nfix @w1:app Fix the bug");
+        let schedule = Schedule::new("nightly", "daily 02:00", &plan, "test").unwrap();
+        let said = ui::check_schedule_plan(&linked.profile, &schedule)
+            .await
+            .unwrap();
+        assert_eq!(&Linked::head(&linked.clone_path()), head, "{plan}");
+        let departs = |line: &String| line.contains("the plan conventions of app (acme/app)");
+        assert_eq!(
+            said.warnings.iter().any(departs),
+            warned,
+            "{plan}: {:?}",
+            said.warnings
+        );
+    }
+}
+
+/// Issue #4421: only peers hold acme/app, whose plan conventions change after a plan in its
+/// project was scheduled. A scheduled run brings no clone up to date itself, so the boss's
+/// regular update does Connect's copy too, once for the two projects it is of: the run then
+/// forces the check, and gives its pull request the label, that the repository asks for now.
+#[tokio::test]
+async fn a_scheduled_run_follows_conventions_changed_after_its_plan_was_scheduled() {
+    let linked = Linked::held_by_peers();
+    ProjectStore::update(&linked.profile.projects_path(), |store| {
+        store.set(Project::new("both", &["acme/app".to_owned()], &[], None)?);
+        Ok(())
+    })
+    .unwrap();
+    let text = "project: shop\ntrack: off\nfix @w1:app verify=e2e Fix the bug\n\
+                ship after fix pr @w1:app";
+    let schedule = Schedule::new("nightly", "daily 02:00", text, "test").unwrap();
+    linked.push(
+        &[(
+            ".proofkin/plan-conventions.md",
+            "---\nforce: e2e\npr_labels: windows-ci\n---\n",
+        )],
+        "Plan conventions",
+    );
+    let plan = Plan::parse(&schedule.plan).unwrap();
+    let rules = || {
+        let conventions = Conventions::of_plan(&linked.profile, &plan);
+        let squads = SquadStore::default();
+        (
+            conventions.forced(&plan.steps[0], &[], &squads),
+            conventions.pr_labels(&plan.steps[1], &[], &squads),
+        )
+    };
+    assert_eq!(rules(), (Vec::new(), Vec::new()), "the copy is behind");
+
+    let updated = Clones::of(&linked.profile).update_idle().await;
+    assert_eq!(updated.current, [linked.clone_path()], "{updated:?}");
+    assert_eq!(
+        rules(),
+        (vec!["e2e".to_owned()], vec!["windows-ci".to_owned()])
+    );
 }

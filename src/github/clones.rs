@@ -6,7 +6,8 @@
 //! moves only when a task starts in it, so a boss whose steps all run on peers would read a
 //! copy days old. So the boss brings the clones those read up to date before it drafts a
 //! plan ([`Clones::update_all`]), checks one or starts a run ([`Clones::update_plan`]), and
-//! every [`EVERY`] while it runs ([`keep_current`]): with
+//! every [`EVERY`] while it runs ([`keep_current`]), as it does the copies it reads the
+//! conventions of its projects' other repositories from ([`Linked::repos_of`]): with
 //! [`super::GithubCredentials::update_clone`] and the account of the repository's host,
 //! fetching at most [`MAX_AGE`] after the last fetch, as a task does before it starts. That
 //! never moves a clone with local changes the update would overwrite, another branch checked
@@ -25,14 +26,15 @@ use crate::azure_repos::AzureRepos;
 use crate::plan::conventions::Linked;
 use crate::plan::{Plan, Problem, SquadStore};
 use crate::profile::Profile;
-use crate::project::Project;
+use crate::project::{Project, ProjectStore};
 use crate::repo_account::{Cli, RepoHost};
 
 /// How long after a clone's last fetch the boss fetches again before it reads the clone: as
 /// a task does before it starts.
 pub const MAX_AGE: Duration = super::FETCH_AGE;
 
-/// How often the boss brings its linked clones up to date while it runs.
+/// How often the boss brings its linked clones, and its projects' copies, up to date while it
+/// runs.
 pub const EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// The plan check's code for its warning about a clone read as it is.
@@ -207,10 +209,13 @@ impl Clones {
             .await
     }
 
-    /// Brings every linked repository's clone up to date but those a task works in now,
-    /// which are left for the next time.
+    /// Brings every linked repository's clone up to date, and the copies the conventions of any
+    /// project's other repositories are read from, as a scheduled or resumed run in a project
+    /// reads them with no update of its own (#4421): but those a task works in now, which are
+    /// left for the next time.
     pub async fn update_idle(&self) -> Updated {
-        let repos = self.repos();
+        let projects = ProjectStore::load(&self.profile.projects_path()).unwrap_or_default();
+        let repos = self.repos_with_copies(&projects.projects);
         self.update(repos.iter().collect(), false).await
     }
 
@@ -222,12 +227,12 @@ impl Clones {
             .unwrap_or_default()
     }
 
-    /// [`Self::repos`], then the copies the conventions of `project`'s other repositories are
-    /// read from (see [`Linked::repos_of`]).
-    fn repos_with_copies(&self, project: Option<&Project>) -> Vec<Repo> {
+    /// [`Self::repos`], then the copies the conventions of `projects`' other repositories are
+    /// read from (see [`Linked::repos_of`]), each once.
+    fn repos_with_copies<'a>(&self, projects: impl IntoIterator<Item = &'a Project>) -> Vec<Repo> {
         let mut repos = self.repos();
-        if project.is_some() {
-            for repo in Linked::repos_of(&self.profile, project).0.repos {
+        for project in projects {
+            for repo in Linked::repos_of(&self.profile, Some(project)).0.repos {
                 if !repos.iter().any(|r| r.path == repo.path) {
                     repos.push(repo);
                 }
@@ -313,10 +318,10 @@ impl Clones {
     }
 }
 
-/// Brings `agent`'s linked clones up to date every [`EVERY`] while it runs, with the
-/// profile `profile` gives each time (none stops it), but never one its tasks work in, which
-/// waits for the next time ([`Clones::update_idle`]): so what the boss reads of them doesn't
-/// fall behind while all the steps run on peers. `tell` hears what each update did.
+/// Brings `agent`'s linked clones, and its projects' copies, up to date every [`EVERY`] while it
+/// runs, with the profile `profile` gives each time (none stops it), but never one its tasks
+/// work in, which waits for the next time ([`Clones::update_idle`]): so what the boss reads of
+/// them doesn't fall behind while all the steps run on peers. `tell` hears what each update did.
 pub fn keep_current(
     agent: &Agent,
     profile: impl Fn() -> Option<Profile> + Send + 'static,

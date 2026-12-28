@@ -335,9 +335,14 @@ pub(super) async fn apply_plan_conventions(
     let conventions = crate::plan::conventions::Linked::of_plan(&profile, &plan);
     let applied = conventions.apply_all(&text, "", &peers, &squads, tracker_repo.as_deref());
     let mut notes = applied.notes;
-    for why in &conventions.left_out {
-        notes.push(format!("Plan conventions left out: {why}"));
+    // For a plan in a project, these have what was left out too.
+    let unread = conventions.unread_notes();
+    if unread.is_empty() {
+        for why in &conventions.left_out {
+            notes.push(format!("Plan conventions left out: {why}"));
+        }
     }
+    notes.extend(unread.into_iter().map(|problem| problem.message));
     // A plan they change nothing in comes back as it was sent.
     let text = if applied.text == text {
         body.text
@@ -425,6 +430,13 @@ impl<'a> PlanCheck<'a> {
         // read below, as the repositories have them now (#1576).
         let clones = match shared {
             Some(s) => plan_clones(s, profile, plan, peers, squads).await,
+            // With no web UI, only for a plan in a project, whose repositories' copies may be
+            // long out of date (#4421).
+            None if plan.project.is_some() => {
+                crate::github::clones::Clones::of(profile)
+                    .update_plan(plan, peers, squads)
+                    .await
+            }
             None => Default::default(),
         };
         let skills = profile.skills();
@@ -491,6 +503,8 @@ impl<'a> PlanCheck<'a> {
             &|folder| profile.config.plan_checks_in(folder),
             tracker_repo.as_deref(),
         ));
+        // Its project's repositories whose conventions weren't read (#4421).
+        problems.extend(conventions.unread_notes());
         // Its steps that change a shared doc their repository's branch doesn't have (#2487).
         let project = crate::project::named_by(profile, plan);
         let (store, _) = crate::plan::conventions::Linked::repos_of(profile, project.as_ref());

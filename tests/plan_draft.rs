@@ -478,7 +478,7 @@ const APP_APPLIED: &str =
 /// Issue #4421: the profile links repositories with plan conventions, and the draft is for a
 /// project of another, which has none. Neither the prompt, the draft's first lines nor its
 /// steps have anything of theirs, though the step's folder has the name of one of them. Nor
-/// when only the plan to change names the project.
+/// when only the plan to change names the project, whose line the draft keeps.
 #[test]
 fn a_draft_for_a_project_without_conventions_has_none_of_the_other_linked_repositories() {
     let home = tempfile::tempdir().unwrap();
@@ -500,7 +500,34 @@ fn a_draft_for_a_project_without_conventions_has_none_of_the_other_linked_reposi
     );
     assert_eq!(
         changed.stdout,
-        format!("{GHOST_FIRST}fix @ghost:app Fix the bug\n"),
+        format!("{GHOST_FIRST}project: site\nfix @ghost:app Fix the bug\n"),
+        "{}",
+        changed.stderr
+    );
+}
+
+/// Issue #4421: a note that asks to drop the plan's project gets a plan in no project, drafted
+/// with every linked repository's plan conventions, and no warning that the line went.
+#[test]
+fn a_redraft_told_to_drop_its_project_is_drafted_in_none() {
+    let home = tempfile::tempdir().unwrap();
+    let [app, web] = linked_with_projects(home.path());
+    let file = home.path().join("site.plan");
+    std::fs::write(&file, "project: site\nfix @ghost:app Fix the bug\n").unwrap();
+    let file = file.to_str().unwrap();
+    let note = "Drop the project line";
+    let changed = draft(home.path(), &[GHOST_GOAL, "--from", file, "--note", note]);
+    assert_eq!(
+        changed.stdout,
+        format!(
+            "{GHOST_FIRST}{app}{web}// told CONVENTIONS-OF-APP\n// told CONVENTIONS-OF-WEB\n\
+             {APP_APPLIED}checks: ci\nfix @ghost:app verify=fmt Fix the bug\n"
+        ),
+        "{}",
+        changed.stderr
+    );
+    assert!(
+        !changed.stderr.contains("The redraft dropped"),
         "{}",
         changed.stderr
     );
@@ -761,6 +788,49 @@ fn the_check_of_a_plan_uses_the_conventions_of_its_projects_repositories_only() 
     assert!(warned(""), "a plan in no project");
     assert!(warned("project: shop\n"), "a plan in acme/app's project");
     assert!(!warned("project: site\n"), "a plan in another's project");
+}
+
+/// Issue #4421: the plan check warns of each repository of the plan's project whose plan
+/// conventions weren't read, and why, as a draft's first lines do: with no copy of it, and with
+/// a copy whose conventions can't be used, whose error it gives too. It says nothing of them for
+/// a plan in no project, nor of a repository that was read and has none.
+#[test]
+fn the_check_of_a_plan_names_its_projects_repositories_whose_conventions_werent_read() {
+    const UNREAD: &str =
+        "Warning: Checked without the plan conventions of acme/far, which weren't read: ";
+    let home = tempfile::tempdir().unwrap();
+    with_far_project(home.path(), "github.com");
+    let check = |project: &str| {
+        let plan = format!("{project}track: off\nfix @ghost:app Fix the bug\n");
+        checked(home.path(), &plan)
+    };
+    let said = check("project: far\n");
+    let no_copy = format!(
+        "{UNREAD}no clone of it is linked here, and Connect a repository has no copy of it\n"
+    );
+    assert_eq!(said.matches(&no_copy).count(), 1, "{said}");
+    for project in ["", "project: site\n"] {
+        let said = check(project);
+        assert!(!said.contains("weren't read"), "{project}{said}");
+    }
+
+    far_copy(
+        home.path(),
+        "github.com",
+        Some("---\nchecks: sometimes\n---\n"),
+    );
+    let copy = home
+        .path()
+        .join("profiles/planner/repo-connect/reading/repos/app");
+    git(&copy, &["reset", "-q", "--hard", "origin/main"]);
+    let said = check("project: far\n");
+    let unusable = format!("{UNREAD}its .proofkin/plan-conventions.md can't be used\n");
+    assert_eq!(said.matches(&unusable).count(), 1, "{said}");
+    let why = "Warning: Plan conventions left out: app (acme/far): \
+               .proofkin/plan-conventions.md: checks:";
+    assert_eq!(said.matches(why).count(), 1, "{said}");
+    let said = check("");
+    assert!(!said.contains("Plan conventions left out"), "{said}");
 }
 
 /// Issue #4421: the plan check of a project whose repository only peers hold reads the shared
