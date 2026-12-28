@@ -1273,16 +1273,57 @@ fn a_part_stopped_at_its_time_limit_is_reported_as_a_timeout_with_the_test_it_go
     let (what, _) = what_failed(Some(&jobs), &[("1.log", without_counters)]).unwrap();
     assert_eq!(what, format!("{LINE}, at test 2 of 3\n"));
 
-    let not_started = "   Compiling proofkin v0.1.0\n";
-    for files in [&[][..], &[("1.log", not_started)]] {
-        let (what, _) = what_failed(Some(&jobs), files).unwrap();
-        assert_eq!(what, format!("{LINE}\n"), "{files:?}");
-    }
+    let (what, _) = what_failed(Some(&jobs), &[]).unwrap();
+    assert_eq!(what, format!("{LINE}\n"));
 
     let went_on = [("Tests (part 1 of 5)", "success")];
     let jobs = [(11, "failure", PART_1_TIMED_OUT, &went_on[..])];
     let (what, _) = what_failed(Some(&jobs), &[("1.log", &passed)]).unwrap();
     assert_eq!(what, "");
+}
+
+/// Issue #4336: a part whose output shows that GitHub stopped it before any test started says so,
+/// which tells it from one whose output was lost: stopped as it built the tests, before it wrote
+/// anything, or as it listed them to split them by time. Output that shows a finished test but
+/// not how many tests run doesn't.
+#[test]
+fn a_part_stopped_before_any_test_started_says_so() {
+    let args = [
+        "--no-gates",
+        "--partition",
+        "time:1/5",
+        "--times",
+        "times.json",
+    ];
+    // Without list.json the run ends as it lists the tests, and leaves the log it had then.
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("times.json", SAVED_TIMES),
+    ];
+    let Some((_, repo)) = gate_in(&files, &args, Some(true)) else {
+        return;
+    };
+    let listing = std::fs::read_to_string(repo.path().join("target/evidence/logs/test.log"))
+        .expect("a log from before the tests are listed");
+
+    let jobs = [(11, "failure", PART_1_TIMED_OUT, &[][..])];
+    let unstarted = ", before any test started";
+    for (log, end) in [
+        ("   Compiling proofkin v0.1.0\n", unstarted),
+        ("", unstarted),
+        (&listing, unstarted),
+        (
+            "        PASS [   0.018s] proofkin agent::tests::starts\n",
+            "",
+        ),
+    ] {
+        let (what, _) = what_failed(Some(&jobs), &[("1.log", log)]).unwrap();
+        assert_eq!(
+            what,
+            format!("Tests (part 1 of 5) timed out after 50 minutes{end}\n"),
+            "{log:?}"
+        );
+    }
 }
 
 /// Issue #4336: beside the timeout line, the failing tests are listed as before: the evidence

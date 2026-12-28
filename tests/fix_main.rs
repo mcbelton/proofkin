@@ -4942,6 +4942,52 @@ fn a_timed_out_step_that_runs_no_tests_needs_no_count() {
     );
 }
 
+/// Issue #4336: a part of the tests that timed out before any test started, as its line says, has
+/// no count but hides no failed test: when GitHub's jobs and annotations show no other failure, a
+/// pass gets no `flaky` label and no plan, also when the workflow's close job closes the issue
+/// before the boss does.
+#[test]
+fn a_test_part_that_timed_out_before_any_test_started_gets_no_label_and_no_plan() {
+    with_fake_gh(
+        "a_test_part_that_timed_out_before_any_test_started_gets_no_label_and_no_plan",
+        async |gh| {
+            let line = "Tests (part 1 of 5) timed out after 50 minutes, before any test started";
+            for closed_first in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                step_timeout_issue(gh, line, timed_out_jobs("success"), "success");
+
+                let fake = FakeBoss::default();
+                fix_main::look(&profile, &fake).await.unwrap();
+                if closed_first {
+                    change_state(gh, |state| state["issues"][0]["state"] = json!("closed"));
+                }
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert_eq!(reruns(gh), 1);
+                let said = comments(gh, 7);
+                if closed_first {
+                    assert_eq!(said.len(), 1, "{said:?}");
+                } else {
+                    assert!(
+                        said[1].contains(
+                            "The step `Tests (part 1 of 5)` timed out after 50 minutes, before \
+                             any test started, and no test failed"
+                        ),
+                        "{}",
+                        said[1]
+                    );
+                    assert_eq!(verdict(&profile), Some(Verdict::GithubFailure));
+                }
+                assert_eq!(issue_state(gh, 7), "closed");
+                assert_eq!(labels(gh, 7), ["P0"]);
+                assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+                assert_eq!(holding(&profile, "acme/app", &[]), None);
+            }
+        },
+    );
+}
+
 /// Issue #4336: the re-run times out again: a real break, whose urgent plan names the step and
 /// how far its tests got, as the issue names no failing test. It holds merges.
 #[test]

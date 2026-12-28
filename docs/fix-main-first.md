@@ -138,8 +138,8 @@ other: it is triaged as **Flaky** or **Real**, as before.
 
 A step that timed out is treated the same way (#4336). Its job ends *failed*, not cancelled, but
 the issue names it: *Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069*,
-with the count left out when it isn't known. The boss re-runs the run's failed jobs once. If the
-re-run passes, the issue is GitHub's or a slow runner's failure, closed as above with no `flaky`
+or *…, before any test started* when the part's log shows that, with neither when it isn't
+known. The boss re-runs the run's failed jobs once. If the re-run passes, the issue is GitHub's or a slow runner's failure, closed as above with no `flaky`
 label and no plan, also when the workflow closes the issue before the boss does. If it fails
 again, the issue is **Real**, and the plan's goal names the step.
 
@@ -149,10 +149,10 @@ step the issue names, with GitHub's annotation on that job saying the step timed
 job that fails with it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for
 `test-build`) at the step that reports the jobs it needs, not at its own checkout or download.
 When another job failed, or the issue also names failing tests, it is triaged as **Flaky** or
-**Real**, like any other. So is a timed-out step that runs tests when its line has no count, as
-a test may have failed in it before the time limit: the whole-page tests, whose output
-report-failure doesn't read, or a part of the Linux or Windows tests whose log was lost or shows
-no test started.
+**Real**, like any other. So is a timed-out step that runs tests when its line says neither how
+far they got nor that none had started, as a test may have failed in it before the time limit:
+the whole-page tests, whose output report-failure doesn't read, or a part of the Linux or Windows
+tests whose log was lost.
 
 **Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing

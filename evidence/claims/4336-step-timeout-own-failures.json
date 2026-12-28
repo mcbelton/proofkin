@@ -12,7 +12,7 @@
     {
       "id": "FIX-MAIN-STEP-TIMEOUT-UNREAD-4336",
       "area": "fix main first",
-      "claim": "Issue #4336: a timed-out step that runs tests (a part of the Linux or Windows tests, or whole-page.yml's whole-page tests) and whose line has no ', at test DONE of TOTAL' may hide a test that failed before the time limit, as its output wasn't read: when its re-run passes the issue is flaky, labeled so, with a plan at priority high, not closed as GitHub's or a slow runner's failure.",
+      "claim": "Issue #4336: a timed-out step that runs tests (a part of the Linux or Windows tests, or whole-page.yml's whole-page tests) and whose line has neither ', at test DONE of TOTAL' nor ', before any test started' may hide a test that failed before the time limit, as its output wasn't read: when its re-run passes the issue is flaky, labeled so, with a plan at priority high, not closed as GitHub's or a slow runner's failure.",
       "tests": [
         "fix_main::a_timed_out_test_step_whose_output_was_not_read_is_flaky",
         "lib::fix_main::timed_out::every_step_with_a_time_limit_in_the_workflows_is_read_from_its_line"

@@ -1084,8 +1084,9 @@ Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069
 ```
 
 The count is for a part of the Linux or Windows tests, from the log the part uploads after a
-timeout too; for another step, or a part whose tests hadn't started, the line ends after the
-minutes. Tests known to have failed are listed below it, with those the stopped part's log names.
+timeout too. When that log shows that no test had started, the line ends with `, before any test
+started` instead; for another step, or a part whose log was lost, it ends after the minutes. Tests
+known to have failed are listed below it, with those the stopped part's log names.
 `scripts/evidence.py --what-failed` writes these lines from GitHub's annotation on the job
 ("The action '…' has timed out after 50 minutes"). If it can't read the annotations, the run's
 log has a warning and the issue lists only the failing tests.

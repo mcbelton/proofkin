@@ -64,8 +64,9 @@ at the step's time limit, which GitHub's annotation on the job tells:
 
     Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069
 
-The count comes from the part's nextest output, --part-log, once for each part in order; without
-it the line ends after "minutes". Then the failing tests: --report's (report.json), and those a
+The count comes from the part's nextest output, --part-log, once for each part in order. When that
+output shows that no test had started, the line ends with ", before any test started" instead;
+without the output it ends after "minutes". Then the failing tests: --report's (report.json), and those a
 timed-out part's output names, as such a part leaves no JUnit file. It prints nothing when it
 knows of neither. It reads GitHub as scripts/ci_cancelled.py does, which must be beside it; when
 it can't, it warns and still prints the failing tests.
@@ -535,6 +536,9 @@ def time_partition(part, parts, times_file, env):
         print(f"   no recorded test times in {times_file or '(no --times)'}: splitting the tests by name "
               f"(count:{part}/{parts})", flush=True)
         return by_name
+    # Listing builds the tests: a part stopped meanwhile leaves this log, not none, for --what-failed.
+    with open(os.path.join(LOGS, "test.log"), "w", encoding="utf-8") as log:
+        log.write("Listing the tests to split them by time: none has started.\n")
     tests = list_tests(env)
     if tests is None:
         return None
@@ -561,13 +565,16 @@ def time_partition(part, parts, times_file, env):
 
 def part_progress(output):
     """How far a part's nextest `output` got: (tests finished, tests to run, [failed test ids]),
-    with None for both counts when it doesn't say how many tests it runs. Once nextest is told
-    to stop, the tests it ends count neither as finished nor as failed."""
+    with None for the tests to run when it doesn't say how many, and then for those finished too
+    when it shows any. Once nextest is told to stop, the tests it ends count neither as finished
+    nor as failed."""
     total, done, finished, failed = None, 0, set(), []
     for line in output.splitlines():
         if total is None:
             starting = re.match(r"\s*Starting (\d+) tests? across ", line)
             total = int(starting.group(1)) if starting else None
+            if FINISHED_TEST.fullmatch(line.rstrip()):
+                done = None
             continue
         if re.match(r"\s*Cancell?ing due to ", line):
             break
@@ -577,10 +584,10 @@ def part_progress(output):
             continue
         result, count, _, binary, name = test.groups()
         finished.add((binary, name))
-        done = max(done, int(count) if count else len(finished))
+        done = max(done or 0, int(count) if count else len(finished))
         if result not in ("PASS", "LEAK"):
             failed.append(f"{binary_target(binary)}::{short_name(name)}")
-    return (done if total else None), total, list(dict.fromkeys(failed))
+    return done, total, list(dict.fromkeys(failed))
 
 
 def timed_out_steps():
@@ -626,7 +633,9 @@ def what_failed(report, part_logs):
             except OSError:
                 done, total, failed = None, None, []
             if total:
-                line += f", at test {done:,} of {total:,}"
+                line += f", at test {done or 0:,} of {total:,}"
+            elif done == 0:
+                line += ", before any test started"
             failing += failed
         lines.append(line)
     sections = ["\n\n".join(lines)] if lines else []

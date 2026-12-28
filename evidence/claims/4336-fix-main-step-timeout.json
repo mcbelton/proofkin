@@ -3,7 +3,7 @@
     {
       "id": "FIX-MAIN-STEP-TIMEOUT-4336",
       "area": "fix main first",
-      "claim": "Issue #4336: a P0 issue whose text has the line '<step> timed out after N minutes', with ', at test DONE of TOTAL' for a step that runs tests, lists no failing test, and whose run has no other failure, is re-run once. Every step with a time limit in ci.yml, windows.yml, ux.yml and whole-page.yml is read from its line, also one whose name has an apostrophe or is its action's. If the re-run passes, the boss closes the issue as GitHub's or a slow runner's failure, with no flaky label, no plan and no merge hold; if the workflow's close job closes the issue first, the boss labels nothing and drafts no plan either.",
+      "claim": "Issue #4336: a P0 issue whose text has the line '<step> timed out after N minutes', with ', at test DONE of TOTAL' or ', before any test started' for a step that runs tests, lists no failing test, and whose run has no other failure, is re-run once. Every step with a time limit in ci.yml, windows.yml, ux.yml and whole-page.yml is read from its line, also one whose name has an apostrophe or is its action's. If the re-run passes, the boss closes the issue as GitHub's or a slow runner's failure, with no flaky label, no plan and no merge hold; if the workflow's close job closes the issue first, the boss labels nothing and drafts no plan either.",
       "tests": [
         "fix_main::a_step_that_timed_out_is_rerun_once_and_its_pass_closes_the_issue",
         "fix_main::a_timed_out_step_whose_issue_the_close_job_closes_first_gets_no_label_and_no_plan",

@@ -4,9 +4,9 @@
 //! 2,069". Fix main first then does as for a job GitHub cancelled at its time limit (#3120): it
 //! re-runs the run's failed jobs once, and a pass closes the issue as GitHub's or a slow
 //! runner's failure. That holds only while nothing else failed: the text names no failing test,
-//! a step that runs tests has its count, which shows that its output was read for failed ones
-//! ([`TimedOut::may_hide_a_failure`]), and the text says no other job failed or GitHub's list of
-//! the attempt's jobs shows it ([`explain`]).
+//! the line of a step that runs tests says how far they got or that none had started, which shows
+//! that its output was read for failed ones ([`TimedOut::may_hide_a_failure`]), and the text says
+//! no other job failed or GitHub's list of the attempt's jobs shows it ([`explain`]).
 
 use std::sync::LazyLock;
 
@@ -49,7 +49,7 @@ const WHOLE_PAGE_TESTS: &str = "Whole-page tests at 00:30 and 12:00 UTC";
 static LINE: LazyLock<Regex> = LazyLock::new(|| {
     let number = r"[1-9][0-9]{0,2}(?:,[0-9]{3})*";
     Regex::new(&format!(
-        r"^(?<step>[A-Za-z0-9][A-Za-z0-9 _./(),:+'@-]{{0,99}}) timed out after (?<minutes>{number}) minutes?(?:, at test (?<done>0|{number}) of (?<total>{number}))?$"
+        r"^(?<step>[A-Za-z0-9][A-Za-z0-9 _./(),:+'@-]{{0,99}}) timed out after (?<minutes>{number}) minutes?(?:, at test (?<done>0|{number}) of (?<total>{number})|(?<unstarted>, before any test started))?$"
     ))
     .expect("a valid regex")
 });
@@ -63,6 +63,9 @@ pub struct TimedOut {
     /// The test it was at, of how many: none when its line doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<(u64, u64)>,
+    /// Its line says that it ended before any test started, so none failed in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstarted: bool,
 }
 
 impl TimedOut {
@@ -85,14 +88,17 @@ impl TimedOut {
             step: found["step"].to_owned(),
             minutes: number("minutes")?,
             at,
+            unstarted: found.name("unstarted").is_some(),
         })
     }
 
     /// Whether a test may have failed in it that the issue doesn't list: it runs tests, as this
-    /// repository's workflows name such steps, and its line has no count. report-failure writes
-    /// the count only once it read the step's output, whose failed tests it lists.
+    /// repository's workflows name such steps, and its line says neither how far they got nor that
+    /// none had started. report-failure writes either only once it read the step's output, whose
+    /// failed tests it lists.
     fn may_hide_a_failure(&self) -> bool {
         self.at.is_none()
+            && !self.unstarted
             && (self.step.starts_with("Tests (part ") || self.step == WHOLE_PAGE_TESTS)
     }
 
@@ -101,6 +107,10 @@ impl TimedOut {
         let at = self
             .at
             .map(|(done, total)| format!(", at test {} of {}", thousands(done), thousands(total)))
+            .or_else(|| {
+                self.unstarted
+                    .then(|| ", before any test started".to_owned())
+            })
             .unwrap_or_default();
         format!(
             "step `{}` timed out after {} minute{}{at}",
@@ -256,14 +266,16 @@ mod tests {
     use super::*;
 
     /// Issue #4336: a step that timed out is read only from a line that is exactly its name, its
-    /// limit and, when known, the test it was at, with thousands separators; it is said back in
-    /// the same words. Prose, a line with more in it and a malformed count name none.
+    /// limit and, when known, the test it was at, with thousands separators, or that none had
+    /// started; it is said back in the same words. Prose, a line with more in it and a malformed
+    /// count name none.
     #[test]
     fn only_a_line_of_its_own_names_a_step_that_timed_out() {
         let line = "Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069";
         let body = format!(
             "Windows CI failed: [run](https://github.com/acme/app/actions/runs/100).\r\n\r\n\
-             {line}\r\nEvidence (gates, tests, claims) timed out after 1 minute\r\n"
+             {line}\r\nEvidence (gates, tests, claims) timed out after 1 minute\r\n\
+             Tests (part 2 of 5) timed out after 50 minutes, before any test started\r\n"
         );
         let found = steps(&body);
         assert_eq!(
@@ -273,18 +285,27 @@ mod tests {
                     step: "Tests (part 1 of 5)".into(),
                     minutes: 50,
                     at: Some((1_694, 2_069)),
+                    unstarted: false,
                 },
                 TimedOut {
                     step: "Evidence (gates, tests, claims)".into(),
                     minutes: 1,
                     at: None,
+                    unstarted: false,
+                },
+                TimedOut {
+                    step: "Tests (part 2 of 5)".into(),
+                    minutes: 50,
+                    at: None,
+                    unstarted: true,
                 },
             ]
         );
         assert_eq!(
             words(&found),
             "step `Tests (part 1 of 5)` timed out after 50 minutes, at test 1,694 of 2,069, and \
-             step `Evidence (gates, tests, claims)` timed out after 1 minute"
+             step `Evidence (gates, tests, claims)` timed out after 1 minute, and \
+             step `Tests (part 2 of 5)` timed out after 50 minutes, before any test started"
         );
         for other in [
             "Tests timed out",
@@ -294,6 +315,7 @@ mod tests {
             "Tests timed out after 50 minutes, at test 16,94 of 2,069",
             "Tests timed out after 50 minutes, at test 2,070 of 2,069",
             "Tests timed out after 50 minutes, at test 99,999,999,999,999,999,999 of 2,069",
+            "Tests timed out after 50 minutes, at test 1 of 2, before any test started",
             "Tests timed out after 0 minutes",
             "- Tests timed out after 50 minutes",
             "> Tests timed out after 50 minutes",
@@ -337,6 +359,7 @@ mod tests {
                         step: name.clone(),
                         minutes: minutes.parse().unwrap(),
                         at: None,
+                        unstarted: false,
                     };
                     let line = format!("{name} timed out after {minutes} minutes");
                     assert_eq!(steps(&line), [expected], "{file}");
