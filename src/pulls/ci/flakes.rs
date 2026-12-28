@@ -196,7 +196,8 @@ pub(crate) enum FlakeRerun {
     Reran(Vec<(String, CiRerun)>),
     /// GitHub re-runs them only once their run completes.
     Waiting(String),
-    /// The run of some goes on, and GitHub gives no log of them until it completes (#4364).
+    /// The run of some goes on, and GitHub gives no log of them until it completes, or it
+    /// didn't say which step they failed in (#4364).
     ForLog(String),
     /// Their run doesn't complete without a person.
     Person(String),
@@ -248,7 +249,8 @@ pub(crate) struct FlakeReruns {
     /// The unfinished runs its other logs wait for, each with until when and its workflow's
     /// timeout.
     going: BTreeMap<NonZeroU64, (Instant, Duration)>,
-    /// The looks that found no log of a head no CI fix is left for, though no run goes on.
+    /// The looks at a head no CI fix is left for that found no log, though no run goes on, or
+    /// couldn't read a failed job's steps.
     looks: u32,
     /// The stalled head's job log can explain its failure even without another fix round.
     pub(crate) ci_rustc: Option<String>,
@@ -271,6 +273,13 @@ impl FlakeReruns {
         self.judged = checks.to_vec();
         self.pending = None;
         self.logs.clear();
+    }
+
+    /// GitHub re-runs `jobs`: a later wait for their runs gets the workflow's whole timeout.
+    pub(crate) fn reran(&mut self, jobs: &[(String, CiRerun)]) {
+        for (run, _) in jobs.iter().filter_map(|(_, rerun)| rerun.job) {
+            self.going.remove(&run);
+        }
     }
 
     /// A CI fix of `checks` ended: if it couldn't tell whether they are flakes, no later look
@@ -407,7 +416,8 @@ impl FlakeReruns {
     /// The free re-run of `checks` on `head`, which no CI fix is left for: of known flakes, and
     /// of failures of GitHub's or in a job's setup (#4364). It needs no model, so it tries the
     /// jobs' own logs once a look: while the run of one it can't read goes on, then for
-    /// [`LOG_TRIES`] looks at most.
+    /// [`LOG_TRIES`] looks at most. Checks of which one was `reran` before get no other re-run,
+    /// but their logs still wait for a run that goes on.
     pub(crate) async fn rerun_unasked(
         &mut self,
         repo: &Repo,
@@ -415,7 +425,11 @@ impl FlakeReruns {
         closes: &[String],
         head: &str,
         checks: &[FailedCheck],
+        reran: bool,
     ) -> Result<FlakeRerun> {
+        if reran {
+            self.pending = None;
+        }
         if !self.waits_for(checks) {
             self.logs
                 .retain(|(read, _)| checks.iter().any(|check| check.same_attempt(read)));
@@ -439,6 +453,10 @@ impl FlakeReruns {
             if let Some(what) = self.run_wait(&api, slug, head, &unread).await {
                 return Ok(FlakeRerun::ForLog(what));
             }
+            if reran {
+                self.judge(checks);
+                return Ok(FlakeRerun::No);
+            }
             for check in unread {
                 // The run may have completed since the first try.
                 let mut log = check.own_log(repo, creds).await;
@@ -457,11 +475,24 @@ impl FlakeReruns {
                 }
                 self.logs.push((check.clone(), log));
             }
+            let mut unsaid = Vec::new();
             for (check, log) in &mut self.logs {
                 if log.github_failure.is_none()
                     && let Some((_, job)) = check.job
                 {
-                    log.github_failure = setup_step::read(&api, slug, &job.to_string()).await;
+                    match setup_step::read(&api, slug, &job.to_string()).await {
+                        Ok(why) => log.github_failure = why,
+                        Err(_) => unsaid.push(check.name.clone()),
+                    }
+                }
+            }
+            if !unsaid.is_empty() {
+                self.looks += 1;
+                if self.looks < LOG_TRIES {
+                    return Ok(FlakeRerun::ForLog(format!(
+                        "GitHub to say in which step {} failed",
+                        crate::worktree::conflicts_named(&unsaid)
+                    )));
                 }
             }
             let mut jobs = Vec::new();

@@ -194,6 +194,12 @@ const record = (call) => appendShared(log, JSON.stringify(call));
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);
+// A failed job's run other than 42, as `state.runs` lists it.
+const otherRun = (id) => {
+  const run = (state.runs ?? []).find((r) => r.id === Number(id));
+  assert.ok(run, `no run ${id}`);
+  return run;
+};
 // A person re-runs the check while the worker waits for the original job's log.
 if (state.externalRerun && prior.filter((call) => call.op === state.externalRerun.after).length
     >= state.externalRerun.count) {
@@ -353,7 +359,12 @@ if (args[0] === "run") {
   if (args[1] === "view" && args.includes("--json")) {
     const fields = args.at(-1);
     assert.ok(["status,attempt", "status,attempt,jobs"].includes(fields));
-    assert.deepEqual(args, ["run", "view", "42", ...repo, "--json", fields]);
+    assert.deepEqual(args, ["run", "view", args[2], ...repo, "--json", fields]);
+    if (args[2] !== "42") {
+      const { status, run_attempt: attempt } = otherRun(args[2]);
+      console.log(JSON.stringify({ status, attempt, jobs: [] }));
+      process.exit(0);
+    }
     const n = prior.filter((call) => call.op === "RunStatus").length;
     const status = state.runStatuses?.[n] ?? "completed";
     const jobs = fields.includes("jobs") ? (state.checks ?? []).flatMap((check) => {
@@ -642,13 +653,19 @@ if (ownLogEndpoint) {
   process.exit(0);
 }
 // The failed job's steps, which the step's agent reads when its log doesn't name GitHub (#4364):
-// `jobSteps` gives them by job, else none.
+// `jobSteps` gives them by job, else none, after `jobStepsFailures` errors.
 const jobEndpoint = !boss && args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+$/.test(arg));
 if (jobEndpoint) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   assert.equal(process.env.GH_TOKEN, "fake-token");
   const id = Number(jobEndpoint.split("/").at(-1));
+  const failed = prior.filter((call) => call.op === "JobStepsFailed").length;
+  if (failed < (state.jobStepsFailures ?? 0)) {
+    record({ op: "JobStepsFailed", variables: { job: id } });
+    fs.writeSync(2, "gh: Server Error (HTTP 500)");
+    process.exit(1);
+  }
   record({ op: "JobSteps", variables: { job: id } });
   console.log(JSON.stringify({ id, status: "completed", conclusion: "failure",
     steps: state.jobSteps?.[id] ?? [] }));
@@ -807,7 +824,8 @@ if (runsMatch) {
     process.exit(0);
   }
   if (runsMatch[2] && runsMatch[3] !== "cancel") {
-    assert.equal(runsMatch[2], "42");
+    const id = Number(runsMatch[2]);
+    if (id !== 42) otherRun(id);
     assert.equal(head(), state.checkHead);
     if (runsMatch[3]) {
       assert.equal(method, "POST");
@@ -818,7 +836,7 @@ if (runsMatch) {
         fs.writeSync(2, "gh: This workflow is already running (HTTP 403)");
         process.exit(1);
       }
-      record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
+      record({ op: "RerunFailedJobs", variables: { id, head: head() } });
       console.log("{}");
     } else {
       // The step's agent also reads it for its workflow's timeout while it goes on (#2968).

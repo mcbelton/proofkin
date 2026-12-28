@@ -2322,15 +2322,12 @@ impl Inner {
                             .iter()
                             .any(|check| rounds.ci_rerun(&head, &check.name).is_some());
                         let flakes = rounds.flakes.entry(head.clone()).or_default();
-                        if reran {
-                            flakes.judge(&queued);
-                        }
                         let mut rerun = FlakeRerun::No;
                         if !flakes.judged(&queued) {
                             let work = async {
                                 let (repo, creds) = self.ci_repository(pulls, id, share).await?;
                                 flakes
-                                    .rerun_unasked(&repo, &creds, closes, &head, &queued)
+                                    .rerun_unasked(&repo, &creds, closes, &head, &queued, reran)
                                     .await
                             };
                             let looked = unless_paused(&mut paused, work).await;
@@ -3906,6 +3903,9 @@ impl Inner {
         let status = format!("Re-ran CI: {}", names.join(", "));
         for (name, rerun) in &jobs {
             rounds.record_ci_rerun(head, name, rerun.clone());
+        }
+        if let Some(flakes) = rounds.flakes.get_mut(head) {
+            flakes.reran(&jobs);
         }
         statuses.set(head, CommitStatus::Success, &status).await;
         if let Some(saved) = saved {

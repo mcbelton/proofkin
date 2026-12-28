@@ -96,8 +96,12 @@ one has to do anything. Once it can read the logs, it re-runs the failed jobs on
 failed for GitHub's reasons, in their setup, or in known flaky tests. A job whose log only says
 that such a job of its run failed, as `test-windows` does of its parts, is re-run with it. For a
 failure of the code, it compares with main, then asks a person. If one job's log can be read and
-another's can't, it waits for both before it decides. A run that waits for a person to approve a
+another's can't, it waits for both before it decides. A re-run that fails too gets the same wait
+for its log, but no second re-run. A run that waits for a person to approve a
 deployment, or that outlasts its timeout, still needs a person.
+
+If GitHub fails to say which step a job failed in, the step asks again, up to 5 times, before it
+takes the failure as the code's, whether or not a CI fix is left.
 
 ## The checks failing once it has its slot
 

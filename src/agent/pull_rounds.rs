@@ -2273,7 +2273,7 @@ impl Inner {
                     .filter(|(failed, log)| {
                         log.github_failure.is_none() && failed.follows(log, &causes)
                     })
-                    .map(|(failed, _)| failed.reran_after())
+                    .map(|(failed, _)| failed)
                     .collect();
                 if let Some((first, why)) = github.first()
                     && github.len() + following.len() == failures.len()
@@ -2282,7 +2282,13 @@ impl Inner {
                         Rerun::Started => {
                             let mut jobs =
                                 vec![first.reran(format!("for GitHub's reasons ({why})"))];
-                            jobs.extend(following);
+                            // GitHub re-runs only that run's; another run's get their own look.
+                            jobs.extend(
+                                following
+                                    .iter()
+                                    .filter(|failed| failed.same_run(first))
+                                    .map(|failed| failed.reran_after()),
+                            );
                             return Ok(CiWork::Reran(jobs));
                         }
                         Rerun::Waiting(_) => return Ok(waiting_to_rerun(&first.name)),

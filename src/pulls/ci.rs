@@ -1633,17 +1633,17 @@ impl FailedCheck {
                             && waiting::passed_since(&view.jobs, &self.name_hash, job_id.get())
                     })
         };
-        // The setup step the job failed in, read at most once, and only for a round on a first
-        // attempt whose log doesn't already name GitHub.
+        // The setup step the job failed in, read until GitHub answers once, and only for a
+        // round on a first attempt whose log doesn't already name GitHub.
         let steps = tokio::sync::OnceCell::new();
-        let failed_setup = async |rerun: bool| -> Option<String> {
+        let failed_setup = async |rerun: bool| -> Result<Option<String>> {
             if rerun || report.is_none() {
-                return None;
+                return Ok(None);
             }
             steps
-                .get_or_init(|| setup_step::read(&api, &repo.slug, &job))
+                .get_or_try_init(|| setup_step::read(&api, &repo.slug, &job))
                 .await
-                .clone()
+                .cloned()
         };
         // The job's own log, read while its run went on, and when the round stops waiting for
         // the run, with the workflow's timeout.
@@ -1656,9 +1656,9 @@ impl FailedCheck {
         // Whether the failed job is a re-run, by the run's attempt on the first look: someone
         // may re-run the run while the round waits, which leaves this job's attempt as it was.
         let mut is_rerun: Option<bool> = None;
-        // The tries in a row for the failed steps' log, or for the run's status, which count
-        // toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and starts them
-        // again, so GitHub's refusals now and then over a long wait don't end it.
+        // The tries in a row for the failed steps' log, the job's steps or the run's status,
+        // which count toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and
+        // starts them again, so GitHub's refusals now and then over a long wait don't end it.
         let mut tries = 0;
         let mut attempt = 0;
         while tries < LOG_TRIES {
@@ -1712,7 +1712,13 @@ impl FailedCheck {
                 };
                 let past = tokio::time::Instant::now() >= deadline;
                 let named = match &own {
-                    Some(log) if github_failure(log).is_none() => failed_setup(rerun).await,
+                    Some(log) if github_failure(log).is_none() => match failed_setup(rerun).await {
+                        Err(_) if tries + 1 < LOG_TRIES => {
+                            tries += 1;
+                            continue;
+                        }
+                        read => read.ok().flatten(),
+                    },
                     _ => annotation.clone(),
                 };
                 let note = match waiting::while_running(
@@ -1785,21 +1791,14 @@ impl FailedCheck {
                     {
                         return Ok(Some(CiLog::from_annotation(why)));
                     }
-                    if let Some(why) = failed_setup(rerun).await {
+                    if let Ok(Some(why)) = failed_setup(rerun).await {
                         return Ok(Some(CiLog::from_setup_step(why)));
                     }
                 }
                 continue;
             }
-            let mut read = CiLog::read(
-                &String::from_utf8_lossy(&out.stdout),
-                "the failed job's log",
-                attempt,
-            )
-            .of_attempt(rerun);
-            if read.github_failure.is_none() {
-                read.github_failure = failed_setup(rerun).await;
-            }
+            let log = String::from_utf8_lossy(&out.stdout);
+            let mut read = CiLog::read(&log, "the failed job's log", attempt).of_attempt(rerun);
             // --log-failed omits successful setup steps. Keep the model's excerpt limited
             // to the failure, but look for the version in the job's own log too.
             if read.rustc.is_none() && report.is_some() && repo.path.join("Cargo.toml").is_file() {
@@ -1810,6 +1809,17 @@ impl FailedCheck {
                 }
                 read.rustc = own.as_deref().and_then(crate::toolchain::ci_rustc);
             }
+            if read.github_failure.is_none() {
+                match failed_setup(rerun).await {
+                    Ok(why) => read.github_failure = why,
+                    Err(_) if tries < LOG_TRIES => {
+                        // In case no later try gives a log.
+                        own.get_or_insert_with(|| log.into_owned());
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         // The last log request can itself outlast a re-run. There is no next poll then.
@@ -1819,7 +1829,8 @@ impl FailedCheck {
         if completed && let Some(log) = own {
             let mut read = CiLog::read(&log, "the failed job's own log", attempt);
             if read.github_failure.is_none() {
-                read.github_failure = failed_setup(is_rerun == Some(true)).await;
+                let setup = failed_setup(is_rerun == Some(true)).await;
+                read.github_failure = setup.ok().flatten();
             }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
@@ -1955,6 +1966,12 @@ impl FailedCheck {
         only_blames(log.failure_log()).is_some_and(|names| names.iter().all(caused))
     }
 
+    /// Whether both are jobs of one GitHub Actions run, whose failed jobs GitHub re-runs together.
+    pub(crate) fn same_run(&self, other: &Self) -> bool {
+        let run = |check: &Self| check.job.map(|(run, _)| run);
+        run(self).is_some() && run(self) == run(other)
+    }
+
     /// This check's re-run with that of the jobs it only [`Self::follows`].
     pub(crate) fn reran_after(&self) -> (String, CiRerun) {
         self.reran("only because a job it needs did".to_owned())
@@ -1976,7 +1993,7 @@ impl FailedCheck {
             return Some(CiLog::from_annotation(why));
         }
         let (_, job) = self.job?;
-        let why = setup_step::read(api, slug, &job.to_string()).await?;
+        let why = setup_step::read(api, slug, &job.to_string()).await.ok()??;
         Some(CiLog::from_setup_step(why))
     }
 

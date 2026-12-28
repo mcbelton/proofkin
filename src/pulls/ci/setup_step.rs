@@ -7,6 +7,7 @@
 //! `Run owner/action@ref`; a step named otherwise could be anything, so it counts as a build
 //! or a test.
 
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::github::{Repeat, retry_transient};
@@ -35,13 +36,14 @@ const WORK_WORDS: &[&str] = &[
 ];
 
 /// The setup step failed job `job` of `slug` failed in, as the reason of a re-run gives it.
-/// None when it failed in another step, or when GitHub doesn't say.
-pub(super) async fn read(api: &GhApi, slug: &str, job: &str) -> Option<String> {
+/// None when it failed in another step, or when GitHub lists no steps; an error when they
+/// couldn't be read, which says nothing of the failure.
+pub(super) async fn read(api: &GhApi, slug: &str, job: &str) -> Result<Option<String>> {
     let endpoint = format!("repos/{slug}/actions/jobs/{job}");
-    let found = retry_transient(Repeat::Safe, || api.rest("GET", &endpoint, None))
-        .await
-        .ok()?;
-    failed_setup(found["steps"].as_array()?)
+    let found = retry_transient(Repeat::Safe, || api.rest("GET", &endpoint, None)).await?;
+    Ok(found["steps"]
+        .as_array()
+        .and_then(|steps| failed_setup(steps)))
 }
 
 fn failed_setup(steps: &[Value]) -> Option<String> {
