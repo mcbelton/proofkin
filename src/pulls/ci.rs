@@ -34,6 +34,7 @@ mod evidence;
 pub(crate) mod excerpt;
 mod flakes;
 pub(crate) mod rust;
+mod setup_step;
 mod waiting;
 
 pub(crate) use artifacts::{named_zip, zip_text};
@@ -41,6 +42,7 @@ pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 pub(crate) use flakes::same_attempts;
 pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
+pub use waiting::LogWait;
 
 const CHECKS: &str = "(
     $owner: String!, $name: String!, $number: Int!, $after: String
@@ -815,6 +817,9 @@ const GITHUB_FAILURES: &[&str] = &[
     "failed to download",
     "unable to download",
     "could not download",
+    // taiki-e/install-action's words for a runner whose bash didn't start (#4364).
+    "bash startup failure",
+    "resolved by re-running",
 ];
 
 /// Why a failed job's `log` shows it failed for GitHub's reasons rather than its code's: the
@@ -908,7 +913,8 @@ pub struct CiLog {
     pub(crate) holds: String,
     /// Says which source was read, e.g. "read the failed job's log on the 2nd try".
     pub(crate) source: String,
-    /// The first marked error in the full log, or a check annotation if there was no log.
+    /// The first marked error in the full log, a check annotation if there was no log, or the
+    /// setup step the job failed in ([`setup_step`]).
     pub(crate) github_failure: Option<String>,
     /// The whole log, redacted as `text` is, which the round saves for its model to search
     /// ([`save_logs`]); none when the job's log wasn't available.
@@ -1013,6 +1019,14 @@ impl CiLog {
             artifacts: artifacts::Artifacts::default(),
             kept: None,
             claims: None,
+        }
+    }
+
+    fn from_setup_step(why: String) -> Self {
+        Self {
+            holds: "The job's first failed step (no job log)".to_owned(),
+            source: "read the failed job's steps".to_owned(),
+            ..Self::from_annotation(why)
         }
     }
 
@@ -1591,19 +1605,22 @@ impl FailedCheck {
     /// again on a refused or empty answer ([`LOG_TRIES`] times over 10 minutes), else the job's
     /// own log read before (#1096). None if a later attempt passed while we waited (#3674).
     ///
+    /// A round also takes as GitHub's a job that failed in a setup action, whatever its log says
+    /// ([`setup_step`], #4364), but not its re-run: that failure is the code's.
+    ///
     /// A re-run that ran past its time limit again is read as a failure of the code. Without a
     /// log or a failed test to show for it, the round gets its check run's annotation.
     pub(crate) async fn log(
         &self,
         repo: &Repo,
         creds: &GithubCredentials,
-        report: Option<&(dyn for<'n> Fn(&'n str) + Sync)>,
+        report: Option<&LogWait<'_>>,
     ) -> Result<Option<CiLog>> {
-        let Some((run, job_id)) = self.job else {
+        let Some((run_id, job_id)) = self.job else {
             return self.kept_log(repo, creds).await.map(Some);
         };
         let target = format!("{}/{}", repo.host, repo.slug);
-        let (run, job) = (run.to_string(), job_id.to_string());
+        let (run, job) = (run_id.to_string(), job_id.to_string());
         let wait = log_retry_wait();
         let api = GhApi::new(creds.clone());
         let passed = async || {
@@ -1616,6 +1633,18 @@ impl FailedCheck {
                             && waiting::passed_since(&view.jobs, &self.name_hash, job_id.get())
                     })
         };
+        // The setup step the job failed in, read until GitHub answers once, and only for a
+        // round on a first attempt whose log doesn't already name GitHub.
+        let steps = tokio::sync::OnceCell::new();
+        let failed_setup = async |rerun: bool| -> Result<Option<String>> {
+            if rerun || report.is_none() {
+                return Ok(None);
+            }
+            steps
+                .get_or_try_init(|| setup_step::read(&api, &repo.slug, &job))
+                .await
+                .cloned()
+        };
         // The job's own log, read while its run went on, and when the round stops waiting for
         // the run, with the workflow's timeout.
         let mut own: Option<String> = None;
@@ -1627,9 +1656,9 @@ impl FailedCheck {
         // Whether the failed job is a re-run, by the run's attempt on the first look: someone
         // may re-run the run while the round waits, which leaves this job's attempt as it was.
         let mut is_rerun: Option<bool> = None;
-        // The tries in a row for the failed steps' log, or for the run's status, which count
-        // toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and starts them
-        // again, so GitHub's refusals now and then over a long wait don't end it.
+        // The tries in a row for the failed steps' log, the job's steps or the run's status,
+        // which count toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and
+        // starts them again, so GitHub's refusals now and then over a long wait don't end it.
         let mut tries = 0;
         let mut attempt = 0;
         while tries < LOG_TRIES {
@@ -1682,11 +1711,21 @@ impl FailedCheck {
                     }
                 };
                 let past = tokio::time::Instant::now() >= deadline;
-                match waiting::while_running(
+                let named = match &own {
+                    Some(log) if github_failure(log).is_none() => match failed_setup(rerun).await {
+                        Err(_) if tries + 1 < LOG_TRIES => {
+                            tries += 1;
+                            continue;
+                        }
+                        read => read.ok().flatten(),
+                    },
+                    _ => annotation.clone(),
+                };
+                let note = match waiting::while_running(
                     &self.name,
                     &view.status,
                     own.as_deref(),
-                    annotation.as_deref(),
+                    named.as_deref(),
                     rerun,
                     past,
                     timeout,
@@ -1697,13 +1736,11 @@ impl FailedCheck {
                             CiLog::read(log, "the failed job's own log", attempt).of_attempt(rerun);
                         return Ok(Some(self.with_claims(read, creds, &target, &run).await));
                     }
-                    waiting::WhileRunning::Wait(note) => {
-                        tries = 0;
-                        if note != said {
-                            report(&note);
-                            said = note;
-                        }
-                        continue;
+                    waiting::WhileRunning::Wait(note) => note,
+                    waiting::WhileRunning::WaitForLog => {
+                        report
+                            .for_log(&api, &repo.slug, self, run_id, timeout)
+                            .await
                     }
                     waiting::WhileRunning::GiveUp { why, github } => {
                         if github {
@@ -1715,7 +1752,13 @@ impl FailedCheck {
                         gave_up = Some(why);
                         break;
                     }
+                };
+                tries = 0;
+                if note != said {
+                    (report.report)(&note);
+                    said = note;
                 }
+                continue;
             }
             if let Some(why) = annotation {
                 return Ok(Some(CiLog::from_annotation(why)));
@@ -1741,20 +1784,21 @@ impl FailedCheck {
                     && own.is_none()
                     && (missing_log(&out)
                         || own_job_log(creds, &repo.slug, &job).await == JobLog::Missing)
-                    && let Some(why) = self
+                {
+                    if let Some(why) = self
                         .github_annotation(&api, &repo.slug, github_reason)
                         .await
-                {
-                    return Ok(Some(CiLog::from_annotation(why)));
+                    {
+                        return Ok(Some(CiLog::from_annotation(why)));
+                    }
+                    if let Ok(Some(why)) = failed_setup(rerun).await {
+                        return Ok(Some(CiLog::from_setup_step(why)));
+                    }
                 }
                 continue;
             }
-            let mut read = CiLog::read(
-                &String::from_utf8_lossy(&out.stdout),
-                "the failed job's log",
-                attempt,
-            )
-            .of_attempt(rerun);
+            let log = String::from_utf8_lossy(&out.stdout);
+            let mut read = CiLog::read(&log, "the failed job's log", attempt).of_attempt(rerun);
             // --log-failed omits successful setup steps. Keep the model's excerpt limited
             // to the failure, but look for the version in the job's own log too.
             if read.rustc.is_none() && report.is_some() && repo.path.join("Cargo.toml").is_file() {
@@ -1765,6 +1809,17 @@ impl FailedCheck {
                 }
                 read.rustc = own.as_deref().and_then(crate::toolchain::ci_rustc);
             }
+            if read.github_failure.is_none() {
+                match failed_setup(rerun).await {
+                    Ok(why) => read.github_failure = why,
+                    Err(_) if tries < LOG_TRIES => {
+                        // In case no later try gives a log.
+                        own.get_or_insert_with(|| log.into_owned());
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         // The last log request can itself outlast a re-run. There is no next poll then.
@@ -1772,7 +1827,11 @@ impl FailedCheck {
             return Ok(None);
         }
         if completed && let Some(log) = own {
-            let read = CiLog::read(&log, "the failed job's own log", attempt);
+            let mut read = CiLog::read(&log, "the failed job's own log", attempt);
+            if read.github_failure.is_none() {
+                let setup = failed_setup(is_rerun == Some(true)).await;
+                read.github_failure = setup.ok().flatten();
+            }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         if let Some(text) = self.evidence_report(creds, &target, &run).await {
@@ -1889,13 +1948,55 @@ impl FailedCheck {
         (self.name.clone(), rerun)
     }
 
-    /// The failed job's own log, tried once: a head no CI fix is left for doesn't wait for it.
+    /// Whether this check, as its `log` says, failed only because jobs of its run did that are
+    /// among `causes`: the re-run of their failed jobs runs it again too (#4364).
+    pub(crate) fn follows(&self, log: &CiLog, causes: &[&FailedCheck]) -> bool {
+        let Some((run, _)) = self.job else {
+            return false;
+        };
+        let (caller, _) = called_through(&self.name);
+        let caused = |name: &String| {
+            causes.iter().any(|cause| {
+                let (through, job) = called_through(&cause.name);
+                cause.job.is_some_and(|(of, _)| of == run)
+                    && through == caller
+                    && runs_gate(job, name)
+            })
+        };
+        only_blames(log.failure_log()).is_some_and(|names| names.iter().all(caused))
+    }
+
+    /// Whether both are jobs of one GitHub Actions run, whose failed jobs GitHub re-runs together.
+    pub(crate) fn same_run(&self, other: &Self) -> bool {
+        let run = |check: &Self| check.job.map(|(run, _)| run);
+        run(self).is_some() && run(self) == run(other)
+    }
+
+    /// This check's re-run with that of the jobs it only [`Self::follows`].
+    pub(crate) fn reran_after(&self) -> (String, CiRerun) {
+        self.reran("only because a job it needs did".to_owned())
+    }
+
+    /// The failed job's own log, tried once a look ([`flakes::FlakeReruns::rerun_unasked`]).
     async fn own_log(&self, repo: &Repo, creds: &GithubCredentials) -> Option<CiLog> {
         let (_, job) = self.job?;
         let JobLog::Read(log) = own_job_log(creds, &repo.slug, &job.to_string()).await else {
             return None;
         };
         Some(CiLog::read(&log, "the failed job's own log", 1))
+    }
+
+    /// The failure of GitHub's that this job's annotation or failed setup step shows, when its
+    /// run completed and GitHub gives no log of it; an error when its steps couldn't be read.
+    async fn github_log(&self, api: &GhApi, slug: &str) -> Result<Option<CiLog>> {
+        if let Some(why) = self.github_annotation(api, slug, github_reason).await {
+            return Ok(Some(CiLog::from_annotation(why)));
+        }
+        let Some((_, job)) = self.job else {
+            return Ok(None);
+        };
+        let why = setup_step::read(api, slug, &job.to_string()).await?;
+        Ok(why.map(CiLog::from_setup_step))
     }
 
     /// GitHub can only re-run failed jobs once their workflow has finished. Check the
@@ -2344,6 +2445,31 @@ fn runs_gate(job: &str, name: &str) -> bool {
     };
     let (job, name) = (words(job), words(name));
     !name.is_empty() && job.windows(name.len()).any(|part| part == name)
+}
+
+/// The jobs a job's `log` blames for its failure, if it names no failure of its own. Evidence's
+/// missing results of a part, its tests gate and its unproven claims follow from theirs, as do
+/// the jobs that were skipped or gave no result.
+fn only_blames(log: &str) -> Option<BTreeSet<String>> {
+    let mut blamed = BTreeSet::new();
+    for line in log.lines() {
+        let text = excerpt::own_text(line);
+        if let Some((name, result)) = other_job(&text) {
+            if !matches!(result, "skipped" | "no result") {
+                blamed.insert(name.to_owned());
+            }
+            continue;
+        }
+        let error = ["error:", "error[", "Error:", "##[error]", "Diff in "]
+            .iter()
+            .any(|start| text.starts_with(start))
+            && !text.contains("Process completed with exit code");
+        let separate = separate_failure(&text) && !text.starts_with("NO TEST RESULTS ");
+        if error || separate || failed_test(&text).is_some() || tap_failure(&text) {
+            return None;
+        }
+    }
+    (!blamed.is_empty()).then_some(blamed)
 }
 
 /// The whole diagnostics in `log`, sorted, since cargo's targets finish in any order. Leaves out
@@ -3562,6 +3688,54 @@ mod tests {
     }
 
     #[test]
+    fn a_check_follows_only_failed_jobs_of_its_run_it_blames_for_all_that_failed() {
+        let check = |name: &str, run: u64, job: u64| {
+            let mut check = FailedCheck::named(name);
+            check.job = Some((run.try_into().unwrap(), job.try_into().unwrap()));
+            check
+        };
+        let claims = check("windows / test-windows", 1, 9);
+        let part = check("windows / test-windows (part 1)", 1, 2);
+        let exit = "##[error]Process completed with exit code 1.";
+        let follows = |more: &str, cause: &FailedCheck| {
+            let log = [
+                "  unproven               PR-OWN  The claim",
+                "  NO TEST RESULTS        target/windows-tests/junit.xml: no such file",
+                "  GATE FAILED            tests (see target/evidence/logs/tests.log)",
+                exit,
+                "##[error]a part of the tests (test-windows-part) ended: failure",
+                more,
+                exit,
+            ]
+            .join("\n");
+            claims.follows(&CiLog::read(&log, "the failed job's log", 1), &[cause])
+        };
+        assert!(follows("", &part));
+        let skipped = "  GATE FAILED            clippy (it ran elsewhere: skipped)";
+        assert!(follows(skipped, &part));
+        for own in [
+            "  TEST FAILED            agents::own",
+            "  ORPHAN TEST            agents::own (add it to a claim)",
+            "  GATE FAILED            clippy (it ran elsewhere: failure)",
+            "  GATE FAILED            clippy (see target/evidence/logs/clippy.log)",
+            "##[error]fmt-clippy ended: failure",
+            "error[E0308]: mismatched types",
+            "##[error]The claims file is not valid JSON",
+        ] {
+            assert!(!follows(own, &part), "{own}");
+        }
+        for other in [
+            check("windows / test-windows (part 1)", 3, 2),
+            check("test-windows (part 1)", 1, 2),
+            check("windows / fmt-clippy", 1, 2),
+        ] {
+            assert!(!follows("", &other), "{}", other.name);
+        }
+        let blames_none = CiLog::read(exit, "the failed job's log", 1);
+        assert!(!claims.follows(&blames_none, &[&part]));
+    }
+
+    #[test]
     fn main_matches_whole_test_paths_and_never_hides_another_failed_check() {
         let open = BTreeMap::from([(
             MainSource::Issue(7),
@@ -3817,6 +3991,18 @@ mod tests {
             (
                 line("##[error]Failed to download action `actions/checkout@v4`."),
                 "Failed to download action 'actions/checkout@v4'.",
+            ),
+            (
+                line(
+                    "##[error]install-action: installation failed due to bash startup failure \
+                     (actions/partner-runner-images#169); this maybe resolved by re-running job",
+                ),
+                "install-action: installation failed due to bash startup failure \
+                 (actions/partner-runner-images#169);…",
+            ),
+            (
+                line("##[error]this maybe resolved by re-running job"),
+                "this maybe resolved by re-running job",
             ),
         ] {
             assert_eq!(github_failure(&log).as_deref(), Some(why), "{log}");

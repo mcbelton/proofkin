@@ -126,6 +126,11 @@ impl StepClock {
         self.limit
     }
 
+    pub(super) fn counted_ms(&self) -> Option<u64> {
+        self.limit?;
+        Some(self.state.lock().unwrap().ran.as_millis() as u64)
+    }
+
     /// Whether the step's time counts now: its task runs, or it merges its base branch in once
     /// the time it merged is as long as its timeout (#1943); but not while its pull request is
     /// ready and its merge held (#2607).
@@ -1142,6 +1147,7 @@ mod tests {
         let merged = done.await.unwrap().unwrap();
         assert!(merged.ok && merged.output == "merged pull request #5");
         assert!(clock.runs());
+        assert_eq!(clock.counted_ms().unwrap() / 60_000, 21);
         assert_eq!(
             clock.used().unwrap().text,
             "ran 21 min of its 1 h, not counting 4 h 40 min with its merge held"

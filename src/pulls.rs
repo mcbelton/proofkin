@@ -49,7 +49,7 @@ pub(crate) mod reruns;
 pub mod retry;
 pub(crate) mod reviews;
 pub(crate) mod round_model;
-pub use ci::{CiLog, FailedCheck};
+pub use ci::{CiLog, FailedCheck, LogWait};
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;
 
@@ -1923,17 +1923,17 @@ pub trait PullRequests: Send + Sync {
     }
 
     /// The log a CI-fix round reads of failed check `check` of folder `share`'s repository:
-    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]), `report`ing what it
-    /// waits for while the job's run goes on; on Azure Repos, the failed tasks of its Azure
-    /// Pipelines build. None if a later attempt passed while waiting for the log.
+    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]), saying as `wait` does
+    /// what it waits for while the job's run goes on; on Azure Repos, the failed tasks of its
+    /// Azure Pipelines build. None if a later attempt passed while waiting for the log.
     async fn ci_log(
         &self,
         share: &str,
         check: &FailedCheck,
-        report: &(dyn for<'n> Fn(&'n str) + Sync),
+        wait: &LogWait<'_>,
     ) -> Result<Option<CiLog>> {
         let (repo, creds) = self.merge_repository(share).await?;
-        check.log(&repo, &creds, Some(report)).await
+        check.log(&repo, &creds, Some(wait)).await
     }
 
     /// Cancels the queued and running `pull_request` workflow runs on the pull request's
@@ -2885,13 +2885,13 @@ impl PullRequests for ProfilePulls {
         &self,
         share: &str,
         check: &FailedCheck,
-        report: &(dyn for<'n> Fn(&'n str) + Sync),
+        wait: &LogWait<'_>,
     ) -> Result<Option<CiLog>> {
         if let Some(azure) = self.azure(share).await? {
             return azure.build_log(check).await.map(Some);
         }
         let (repo, creds) = self.linked(share).await?;
-        check.log(&repo, &creds, Some(report)).await
+        check.log(&repo, &creds, Some(wait)).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {

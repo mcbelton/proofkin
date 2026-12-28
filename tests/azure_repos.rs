@@ -28,8 +28,8 @@ use proofkin::plan::{
 use proofkin::profile::{CopilotAuth, PlanMerge};
 use proofkin::pulls::merge_rules::MergeRules;
 use proofkin::pulls::{
-    Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
-    ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
+    Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, LogWait, MergedPullRequest,
+    Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
 };
 use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
 use proofkin::tracker;
@@ -188,9 +188,9 @@ impl PullRequests for FastPulls {
         &self,
         share: &str,
         check: &FailedCheck,
-        report: &(dyn for<'n> Fn(&'n str) + Sync),
+        wait: &LogWait<'_>,
     ) -> Result<Option<CiLog>> {
-        self.0.ci_log(share, check, report).await
+        self.0.ci_log(share, check, wait).await
     }
 
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
