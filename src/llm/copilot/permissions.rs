@@ -12,6 +12,7 @@ use copilot_sdk::types::{
 };
 use regex::Regex;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -206,6 +207,9 @@ pub(super) struct AccessPolicy {
     pub(super) mcp: BTreeMap<String, McpServer>,
     /// The model's temp folder, which its shell commands get ([`TaskHooks`]).
     pub(super) temp: Option<PathBuf>,
+    /// Its run was dropped: a session that wakes up later may do nothing more, as another may
+    /// work in the workspace by then (#4360).
+    pub(super) closed: AtomicBool,
 }
 
 impl AccessPolicy {
@@ -607,6 +611,9 @@ impl PermissionHandler for AccessPolicy {
         _rid: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
+        if self.closed.load(Ordering::SeqCst) {
+            return PermissionResult::reject(Some("denied by proofkin: the run ended".into()));
+        }
         if self.question_only
             && (data.kind != Some(PermissionRequestKind::Mcp) || self.mcp.is_empty())
         {
@@ -896,8 +903,28 @@ mod tests {
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
             temp: Some(temp.to_path_buf()),
+            closed: AtomicBool::new(false),
         };
         (hooks, policy)
+    }
+
+    /// #4360: a frozen session whose run was dropped may wake up while the next attempt works
+    /// in its folder: whatever it asks for then is refused.
+    #[tokio::test]
+    async fn a_session_whose_run_was_dropped_may_do_nothing_more() {
+        let (dir, ws) = workspace();
+        let (_, policy) = shell_session(&ws, &temp_folder(dir.path()));
+        let ask = || async {
+            let read = json!({ "kind": "read", "path": file(&ws, "src/main.rs") });
+            let data = serde_json::from_value(read).unwrap();
+            let answer = policy.handle("session".into(), "1".into(), data).await;
+            format!("{answer:?}")
+        };
+        let allowed = format!("{:?}", PermissionResult::approve_once());
+        assert_eq!(ask().await, allowed);
+        policy.closed.store(true, Ordering::SeqCst);
+        let refused = ask().await;
+        assert!(refused.contains("the run ended"), "{refused}");
     }
 
     /// The permission request the Copilot CLI sends for the model's `command` in the shell

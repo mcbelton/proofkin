@@ -23,20 +23,24 @@ impl Leftovers {
         }
     }
 
-    fn add(&self, mut found: WorkspaceProcesses) {
-        let mut report = self.report.lock().unwrap();
-        if let Some(report) = report.as_mut() {
-            report.count += found.count;
-            report.programs.append(&mut found.programs);
-            report.programs.sort_unstable();
-            report.programs.dedup();
-        } else {
-            *report = Some(found);
-        }
+    fn add(&self, found: WorkspaceProcesses) {
+        merge(&mut self.report.lock().unwrap(), found);
     }
 
     pub(super) fn into_report(self) -> Option<WorkspaceProcesses> {
         self.report.into_inner().unwrap()
+    }
+}
+
+/// Adds the processes `found` to those of `report`.
+fn merge(report: &mut Option<WorkspaceProcesses>, mut found: WorkspaceProcesses) {
+    if let Some(report) = report {
+        report.count += found.count;
+        report.programs.append(&mut found.programs);
+        report.programs.sort_unstable();
+        report.programs.dedup();
+    } else {
+        *report = Some(found);
     }
 }
 
@@ -106,6 +110,8 @@ struct FolderTasks {
     root: PathBuf,
     count: usize,
     start: Option<Arc<TaskStart>>,
+    /// What [`Workspaces::end_session`] stopped, for the last task's report.
+    stopped: Option<WorkspaceProcesses>,
 }
 
 impl FolderTasks {
@@ -122,22 +128,32 @@ impl FolderTasks {
     }
 }
 
+/// The tasks that use a worktree: one, and its pull request's.
+#[derive(Default)]
+struct WorktreeTasks {
+    count: usize,
+    start: Option<Arc<TaskStart>>,
+    /// What [`Workspaces::end_session`] stopped, for the next task's report that ends.
+    stopped: Option<WorkspaceProcesses>,
+}
+
 #[derive(Default)]
 struct ActiveWorkspaces {
     folders: Vec<FolderTasks>,
-    worktrees: HashMap<PathBuf, usize>,
+    worktrees: HashMap<PathBuf, WorktreeTasks>,
 }
 
 pub(super) struct Workspaces {
     active: Mutex<ActiveWorkspaces>,
-    bridge_pid: Option<u32>,
+    /// The provider bridge now: a frozen one is replaced (#4360).
+    bridge_pid: Box<dyn Fn() -> Option<u32> + Send + Sync>,
 }
 
 impl Workspaces {
-    pub(super) fn new(bridge_pid: Option<u32>) -> Self {
+    pub(super) fn new(bridge_pid: impl Fn() -> Option<u32> + Send + Sync + 'static) -> Self {
         Self {
             active: Mutex::default(),
-            bridge_pid,
+            bridge_pid: Box::new(bridge_pid),
         }
     }
 
@@ -145,7 +161,11 @@ impl Workspaces {
         let path = path.canonicalize().ok();
         if let Some(path) = &path {
             let mut active = self.active.lock().unwrap();
-            *active.worktrees.entry(path.clone()).or_default() += 1;
+            let tasks = active.worktrees.entry(path.clone()).or_default();
+            tasks.count += 1;
+            if tasks.start.is_none() {
+                tasks.start.clone_from(&report.start);
+            }
         }
         Workspace {
             workspaces: self,
@@ -171,11 +191,15 @@ impl Workspaces {
                     root: path.clone(),
                     count: 1,
                     start: report.start.clone(),
+                    stopped: None,
                 };
                 // A new outer folder can join several previously separate groups.
-                active.folders.retain(|other| {
+                active.folders.retain_mut(|other| {
                     if other.root.starts_with(path) {
                         group.add(other.count, &other.start);
+                        if let Some(stopped) = other.stopped.take() {
+                            merge(&mut group.stopped, stopped);
+                        }
                         false
                     } else {
                         true
@@ -189,6 +213,56 @@ impl Workspaces {
             path,
             scope: Scope::Folder,
             report,
+        }
+    }
+
+    /// Stops what the task's model session left running in `path`, once it stopped answering
+    /// and before the task's next attempt works there (#4360). In a folder other tasks work in
+    /// too, whose processes can't be told from its own, everything stays until they end.
+    pub(super) fn end_session(&self, path: &Path) {
+        let Ok(path) = path.canonicalize() else {
+            return;
+        };
+        let start = {
+            let active = self.active.lock().unwrap();
+            active.worktrees.get(&path).map(|tasks| tasks.start.clone())
+        };
+        if let Some(start) = start {
+            let found = start.and_then(|start| {
+                stop_leftovers(&path, Scope::Worktree, &start, (self.bridge_pid)(), &[])
+            });
+            let mut active = self.active.lock().unwrap();
+            if let (Some(tasks), Some(found)) = (active.worktrees.get_mut(&path), found) {
+                merge(&mut tasks.stopped, found);
+            }
+            return;
+        }
+        let mut active = self.active.lock().unwrap();
+        let ActiveWorkspaces { folders, worktrees } = &mut *active;
+        let Some(group) = folders
+            .iter_mut()
+            .find(|group| path.starts_with(&group.root))
+        else {
+            return;
+        };
+        if group.count > 1 {
+            eprintln!(
+                "left a silent model session's processes in {}: other tasks work there too",
+                path.display()
+            );
+            return;
+        }
+        let worktrees: Vec<_> = worktrees.keys().map(PathBuf::as_path).collect();
+        if let Some(found) = group.start.as_ref().and_then(|start| {
+            stop_leftovers(
+                &group.root,
+                Scope::Folder,
+                start,
+                (self.bridge_pid)(),
+                &worktrees,
+            )
+        }) {
+            merge(&mut group.stopped, found);
         }
     }
 
@@ -227,7 +301,7 @@ impl Workspace<'_> {
                 path,
                 self.scope,
                 start,
-                self.workspaces.bridge_pid,
+                (self.workspaces.bridge_pid)(),
                 worktrees,
             )
         {
@@ -243,9 +317,12 @@ impl Drop for Workspace<'_> {
             // Leave this worktree registered until its own sweep has finished.
             self.clean(path, self.report.start.as_deref(), &[]);
             let mut active = self.workspaces.active.lock().unwrap();
-            let count = active.worktrees.get_mut(path).expect("registered worktree");
-            *count -= 1;
-            if *count == 0 {
+            let tasks = active.worktrees.get_mut(path).expect("registered worktree");
+            if let Some(stopped) = tasks.stopped.take() {
+                self.report.add(stopped);
+            }
+            tasks.count -= 1;
+            if tasks.count == 0 {
                 active.worktrees.remove(path);
             }
             return;
@@ -259,7 +336,10 @@ impl Drop for Workspace<'_> {
         let group = &mut active.folders[index];
         group.count -= 1;
         if group.count == 0 {
-            let group = active.folders.swap_remove(index);
+            let mut group = active.folders.swap_remove(index);
+            if let Some(stopped) = group.stopped.take() {
+                self.report.add(stopped);
+            }
             let worktrees: Vec<_> = active.worktrees.keys().map(PathBuf::as_path).collect();
             // Hold the lock through cleanup so a new overlapping workspace can't start.
             self.clean(&group.root, group.start.as_deref(), &worktrees);
@@ -423,9 +503,68 @@ fn stop_leftovers(
 mod tests {
     use std::process::Stdio;
 
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
     use super::*;
+
+    /// #4360: what a silent session left running goes before the task's next attempt, while
+    /// the task goes on, and the task's report counts it. In a folder another task works in
+    /// too, it stays: it may be the other's.
+    #[tokio::test]
+    async fn a_silent_sessions_processes_stop_before_the_tasks_next_attempt() {
+        for worktree in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            // A provider that runs a session's command once told to, and ends with it.
+            let mut provider = if cfg!(windows) {
+                let mut command = Command::new("cmd.exe");
+                command.args(["/d", "/c", "set", "/p", "go=", "&", "powershell.exe"]);
+                command.args(["-NoProfile", "-Command", "echo up; Start-Sleep 120"]);
+                command
+            } else {
+                let mut command = Command::new("sh");
+                command.args(["-c", "read go; sh -c 'echo up; exec sleep 120'; true"]);
+                command
+            };
+            let mut provider = provider
+                .current_dir(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = provider.id();
+            let workspaces = Workspaces::new(move || pid);
+            let report = Leftovers::new();
+            let task = if worktree {
+                workspaces.worktree(path, &report)
+            } else {
+                workspaces.folder(path, &report)
+            };
+            let mut stdin = provider.stdin.take().unwrap();
+            stdin.write_all(b"go\n").await.unwrap();
+            let mut lines = BufReader::new(provider.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("up"));
+            if !worktree {
+                let other = Leftovers::new();
+                let other_task = workspaces.folder(path, &other);
+                workspaces.end_session(path);
+                let limit = std::time::Duration::from_millis(500);
+                let ended = tokio::time::timeout(limit, provider.wait()).await;
+                assert!(ended.is_err(), "it may be the other task's");
+                drop(other_task);
+            }
+            workspaces.end_session(path);
+            let limit = std::time::Duration::from_secs(20);
+            let ended = tokio::time::timeout(limit, provider.wait()).await;
+            assert!(ended.is_ok(), "worktree {worktree}: it was left running");
+            drop(task);
+            let report = report.into_report().unwrap();
+            assert!(report.count > 0, "worktree {worktree}");
+        }
+    }
 
     #[tokio::test]
     async fn a_worktree_cleanup_leaves_processes_that_predate_the_task() {
@@ -450,7 +589,7 @@ mod tests {
             .spawn()
             .unwrap();
         let report = Leftovers::new();
-        let workspaces = Workspaces::new(None);
+        let workspaces = Workspaces::new(|| None);
         drop(workspaces.worktree(directory.path(), &report));
         assert!(previous.try_wait().unwrap().is_none());
         assert_eq!(report.into_report().unwrap().count, 0);

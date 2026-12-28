@@ -5,7 +5,8 @@
 //! its step again, however slow the restart. A step its peer stopped all the same, because the
 //! peer is older or its wait ran out, comes back "no longer waits for it": soon after the
 //! restart that is a machine reason, not the step's own failure, and its run sends it again as
-//! new work. Each one's card and the feed say what became of it.
+//! new work. Each one's card and the feed say what became of it. A step that goes on at its peer
+//! goes on with the timeout clock its run kept (#4360).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use anyhow::Result;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use super::step_clock::{KeptClock, StepClock};
 use super::{RunContext, SentStep, SentWork};
 use crate::agent::{Agent, Delivered};
 
@@ -79,6 +81,77 @@ pub struct RestartNotes(pub Arc<RestartFn>);
 impl std::fmt::Debug for RestartNotes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RestartNotes")
+    }
+}
+
+/// Told the timeout clocks of a run's steps, by step (see [`ClockJournal`]).
+pub type ClocksFn = dyn Fn(&BTreeMap<String, KeptClock>) + Send + Sync;
+
+/// Where a run tells the timeout clocks of the tasks it waits for as they go on, so that they
+/// go on after this agent restarts (#4360, see [`RunContext::clocks`]).
+#[derive(Clone)]
+pub struct ClockJournal(pub Arc<ClocksFn>);
+
+impl std::fmt::Debug for ClockJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClockJournal")
+    }
+}
+
+/// The timeout clocks a run has kept for a restart of this agent (#4360).
+#[derive(Debug, Default)]
+pub(super) struct KeptClocks(BTreeMap<String, KeptClock>);
+
+impl KeptClocks {
+    /// Keeps the `clocks` of the run's tasks (`task_ids`) when any has news since it was last
+    /// kept.
+    pub(super) fn keep(
+        &mut self,
+        ctx: &RunContext,
+        clocks: &HashMap<String, StepClock>,
+        task_ids: &HashMap<String, u64>,
+    ) {
+        let Some(journal) = &ctx.clocks else {
+            return;
+        };
+        let now_ms = crate::check_history::now_ms();
+        let now: BTreeMap<String, KeptClock> = clocks
+            .iter()
+            .filter_map(|(step, clock)| {
+                let kept = clock.kept(*task_ids.get(step)?, ctx.pauses.holds(step), now_ms)?;
+                Some((step.clone(), kept))
+            })
+            .collect();
+        let news = now.iter().any(|(step, clock)| {
+            self.0
+                .get(step)
+                .is_none_or(|before| clock.news_since(before))
+        });
+        if news {
+            (journal.0)(&now);
+            self.0 = now;
+        }
+    }
+}
+
+/// The timeout clock of step `step`'s work `sent` before this agent restarted, taken up again
+/// now. A task goes on with the clock its run kept (#4360); one of a run saved by an earlier
+/// release, which kept none, gets a new clock with timeout `limit` that starts when its peer
+/// says it runs there (#1629). Other work, such as a sign-off, counts from now.
+pub(super) fn clock_again(
+    ctx: &RunContext,
+    step: &str,
+    sent: &SentStep,
+    limit: Option<u64>,
+) -> StepClock {
+    if !matches!(sent.work, SentWork::Task { .. }) {
+        return StepClock::running(limit);
+    }
+    match ctx.resume.clocks.get(step) {
+        Some(kept) if kept.task_id == sent.task_id => {
+            StepClock::again(kept, crate::check_history::now_ms())
+        }
+        _ => StepClock::at_member(limit),
     }
 }
 

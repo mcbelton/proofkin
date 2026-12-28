@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use super::activity::PROBE_LIMIT;
 use super::images::{ImageFiles, prompt_note};
 use super::{Access, LlmTask, Provider, Ran, Usage};
 use crate::mcp::{ArgRule, McpServer};
@@ -123,6 +124,8 @@ pub struct Bridge {
     child: Child,
     /// What the bridge can do, once asked (see [`Bridge::features`]).
     features: tokio::sync::OnceCell<Vec<String>>,
+    /// It answered no probe after the machine slept (#4360): new runs need another one.
+    frozen: AtomicBool,
 }
 
 impl Bridge {
@@ -216,7 +219,27 @@ impl Bridge {
             cancels,
             child,
             features: tokio::sync::OnceCell::new(),
+            frozen: AtomicBool::new(false),
         })
+    }
+
+    /// Whether it stopped answering, so that no new run can go on it.
+    pub(super) fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
+    }
+
+    /// Whether it still answers, asked what it can do: that runs no model, and any reply
+    /// answers, an older bridge's error too. The bridge drives every session itself, so its
+    /// answer stands for theirs. No reply marks it frozen.
+    pub(super) async fn answers(&self) -> bool {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = serde_json::json!({ "id": id, "features": true });
+        let asked = crate::awake::timeout(PROBE_LIMIT, self.send(id, &request)).await;
+        let answered = matches!(asked, Some(Ok(_)));
+        if !answered {
+            self.frozen.store(true, Ordering::SeqCst);
+        }
+        answered
     }
 
     /// The process ID of the bridge child, if still available.
@@ -510,6 +533,36 @@ mod tests {
                 (".proofkin/.env".to_owned(), WriteRule::Credentials),
             ]
         );
+    }
+
+    /// #4360: after a sleep the bridge is asked what it can do, which runs no model. One from
+    /// before that question answers too, and one that says nothing in time is frozen.
+    #[tokio::test]
+    async fn a_bridge_answers_a_probe_with_any_reply_and_is_frozen_without_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = root.join("tests/fixtures/fake_bridge.mjs");
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+        assert!(bridge.answers().await);
+        assert!(!bridge.is_frozen());
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("frozen.mjs");
+        std::fs::write(&script, "process.stdin.resume();\n").unwrap();
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        // On Windows, reading the bridge's output keeps a paused clock from going on by itself.
+        let clock = async {
+            loop {
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            answered = bridge.answers() => assert!(!answered),
+            () = clock => {}
+        }
+        assert!(start.elapsed() >= PROBE_LIMIT);
+        assert!(bridge.is_frozen());
     }
 
     /// #3975: a review round needs the edits its policy denied, so Claude doesn't run for one

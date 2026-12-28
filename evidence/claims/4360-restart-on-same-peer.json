@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RESTART-SAME-PEER-4360",
+      "area": "plans",
+      "claim": "The boss's owner can start a running step again on the peer it already runs on, with the move of a running step the web UI asks for, now (issue #4360). That peer is told to stop the attempt there, its model included, and is sent the step again only once it answered that it stopped, so two attempts never share its folder; a peer that comes back from a lost connection without the attempt, or a move to another peer, ends that wait. What the old attempt answers late changes nothing: the step ends with its new attempt's result, except a pull request step whose pull request merged meanwhile, which is done. Its card says who moved it, from where and why, as for any move. A step that isn't running, a move there once the attempt ends and a move of all a plan's steps are refused for it, saying why, and a step moved to another peer runs there as before.",
+      "tests": [
+        "ui::a_running_step_starts_again_on_its_own_peer_once_its_silent_attempt_stopped",
+        "ui::a_late_result_of_the_attempt_a_restart_stopped_changes_nothing",
+        "ui::a_step_starting_again_on_a_peer_that_never_answers_still_moves_to_another",
+        "lib::plan::controls::a_step_starting_again_that_moves_elsewhere_no_longer_waits_for_its_peer",
+        "ui::a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_and_why",
+        "lib::agent::connections::a_step_starting_again_waits_for_its_peer_to_stop_it_unless_it_came_back_without_it",
+        "lib::plan::controls::a_step_to_start_again_where_it_runs_is_taken_once_in_place_of_a_later_move",
+        "lib::plan::controls::a_restarted_steps_old_attempt_ends_it_only_once_its_pull_request_is_merged",
+        "lib::ui::plan_controls::moving_and_pausing_a_running_pull_request_step_through_the_api"
+      ]
+    }
+  ]
+}

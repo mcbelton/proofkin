@@ -870,6 +870,15 @@ pub(super) enum MoveWhen {
     AttemptEnd,
 }
 
+/// How [`move_step_of`] moves a running step: `when`, and whether moving it now to the peer it
+/// runs on starts it again there (`again`, #4360), as its owner's own Move to… does. A lead
+/// session's move and one of several steps at once leave such a step alone.
+#[derive(Clone, Copy)]
+struct MoveHow {
+    when: MoveWhen,
+    again: bool,
+}
+
 /// What running plan step task `t` is in the middle of (#1600): the attempt its model is on,
 /// or a pull request step's round in progress, as its peer said; none for a pull request step
 /// that waits between rounds.
@@ -1072,7 +1081,9 @@ fn move_target(shared: &Shared, to: &str) -> Result<crate::plan::Target, ApiErro
 /// on there with what it changed and hadn't committed (#1600), and a conflict round's work
 /// dropped. One whose run says that pull request can't be taken over elsewhere doesn't move (a
 /// 409, #1519). Moved once its attempt or round ends, it goes on on its peer until then; a step
-/// on its last attempt, which ends it, only moves now (a 409).
+/// on its last attempt, which ends it, only moves now (a 409). Moved now to the peer it runs
+/// on, it starts again there (#4360): its attempt stops first, as for any move, and what that
+/// attempt still answers changes nothing.
 fn move_plan_step(
     shared: &Shared,
     plan: u64,
@@ -1087,7 +1098,8 @@ fn move_plan_step(
         by: "you".to_owned(),
         why: move_why(why)?,
     };
-    move_step_of(shared, plan, &control, step, &to, ask, when).map(|done| done.message)
+    let how = MoveHow { when, again: true };
+    move_step_of(shared, plan, &control, step, &to, ask, how).map(|done| done.message)
 }
 
 /// Why a lead session can't move step `step` of plan `plan` (#1814), if it can't: the plan
@@ -1144,7 +1156,11 @@ pub(super) fn move_unstarted_step(
         by: by.to_owned(),
         why: move_why(why)?,
     };
-    move_step_of(shared, plan, &control, step, to, ask, MoveWhen::Now).map(|done| done.message)
+    let how = MoveHow {
+        when: MoveWhen::Now,
+        again: false,
+    };
+    move_step_of(shared, plan, &control, step, to, ask, how).map(|done| done.message)
 }
 
 /// Running plan `plan`'s control, or a 404 for a plan that isn't running here.
@@ -1169,7 +1185,7 @@ fn move_why(why: Option<&str>) -> Result<Option<String>, ApiError> {
 }
 
 /// Moves step `step` of running plan `plan` (its `control`) to `to` for `ask` (who moves it,
-/// its owner or a lead session, and why), `when` they say (see [`move_plan_step`]): what to
+/// its owner or a lead session, and why), as `how` says (see [`move_plan_step`]): what to
 /// tell its owner, or why it doesn't move.
 fn move_step_of(
     shared: &Shared,
@@ -1178,8 +1194,9 @@ fn move_step_of(
     step: &str,
     to: &crate::plan::Target,
     ask: crate::plan::MoveAsk,
-    when: MoveWhen,
+    how: MoveHow,
 ) -> Result<StepMoveDone, ApiError> {
+    let when = how.when;
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
     let task = *control
@@ -1216,10 +1233,20 @@ fn move_step_of(
              move (none is made again)"
         )));
     }
-    if let (Some(peer), crate::plan::Target::Peer(name)) = (&started, to)
-        && peer == name
-    {
-        return Err(conflict(format!("step {step} already runs on {peer}")));
+    let runs_there = matches!(
+        (&started, to),
+        (Some(peer), crate::plan::Target::Peer(name)) if peer == name
+    );
+    let again = runs_there && how.again && when == MoveWhen::Now;
+    if let (Some(peer), true, false) = (&started, runs_there, again) {
+        let only_now = if how.again {
+            ": it can start again there only now, not once its attempt ends"
+        } else {
+            ""
+        };
+        return Err(conflict(format!(
+            "step {step} already runs on {peer}{only_now}"
+        )));
     }
     // Its last attempt ends it, so it can't wait for that attempt to end (#1600).
     if let (Some(_), MoveWhen::AttemptEnd, Some(now)) = (&started, when, &now)
@@ -1250,6 +1277,27 @@ fn move_step_of(
             bad_request(refused)
         } else {
             conflict(refused)
+        });
+    }
+    // Started again on the peer it runs on (#4360): a step that isn't running goes on below, and
+    // is refused as already going there.
+    if let (Some(peer), true) = (&started, again) {
+        control.moves.start_again_for(step, to.clone(), ask);
+        let goes_on = match pull.filter(|_| defined.pr) {
+            Some(pull) => format!(
+                "{peer} stops it now, and pull request #{} is taken over there again: a review \
+                 or CI-fix round in progress goes on with what it changed and hadn't committed, \
+                 its checks running again, and a conflict round's work is dropped.",
+                pull.number
+            ),
+            None => format!(
+                "{peer} stops the attempt running there now (its model and checks), and then it \
+                 starts over there."
+            ),
+        };
+        return Ok(StepMoveDone {
+            message: format!("Starting step {step} of plan {plan} again on {peer}: {goes_on}"),
+            stops_on: started,
         });
     }
     let goes = control.moves.now().get(step).cloned();
@@ -1349,7 +1397,11 @@ fn move_steps(
             by: "you".to_owned(),
             why: why.clone(),
         };
-        match move_step_of(shared, *plan, control, step, to, ask, MoveWhen::Now) {
+        let how = MoveHow {
+            when: MoveWhen::Now,
+            again: false,
+        };
+        match move_step_of(shared, *plan, control, step, to, ask, how) {
             Ok(done) => {
                 said.push(match &done.stops_on {
                     Some(peer) => format!("{} (stops on {peer} first)", label(*plan, step)),
@@ -1996,7 +2048,8 @@ mod tests {
         );
         assert_eq!(
             move_to("build", "@worker", None).await,
-            (409, json!("step build already runs on worker"))
+            (400, json!("worker is not connected")),
+            "started again on its own peer (#4360), it is refused as any move"
         );
         let long = "x".repeat(301);
         assert_eq!(

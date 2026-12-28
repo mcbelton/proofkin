@@ -2390,8 +2390,18 @@ pub struct Activity {
     pub checks: Vec<ActivityCheck>,
     /// Seconds since the worker saw the last event, not a time on the worker's clock.
     pub idle_secs: u64,
+    /// How long the attempt's model was silent as its limit counts it (#4360): from the last
+    /// event or, with a tool call in flight, from a while past the call's own timeout. None
+    /// while no silence counts, and from an older worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How long the worker's machine was asleep since the attempt's first start, in whole
+    /// seconds (#4360): the sum of its sleeps, kept when the attempt starts over after one, and
+    /// left out of the step's timeout. None when it didn't sleep, and from an older worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slept_secs: Option<u64>,
 }
 
 impl Activity {
@@ -2488,6 +2498,37 @@ pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Message)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4360: the silence goes beside `idle_secs`, is left out while none counts, and is none
+    /// from a worker on an earlier release.
+    #[test]
+    fn an_activitys_silence_is_sent_only_while_it_counts_and_older_workers_leave_it_out() {
+        let older = r#"{"tool_calls":2,"edits":0,"files":[],"idle_secs":7}"#;
+        let mut activity: Activity = serde_json::from_str(older).unwrap();
+        assert_eq!((activity.idle_secs, activity.silent_secs), (7, None));
+        assert_eq!(serde_json::to_string(&activity).unwrap(), older);
+        activity.silent_secs = Some(3);
+        let sent = serde_json::to_value(&activity).unwrap();
+        assert_eq!(
+            (&sent["idle_secs"], &sent["silent_secs"]),
+            (&7.into(), &3.into())
+        );
+        assert_eq!(serde_json::from_value::<Activity>(sent).unwrap(), activity);
+    }
+
+    /// #4360: the time asleep goes as whole seconds, is left out when the machine didn't sleep,
+    /// and is none from a worker on an earlier release.
+    #[test]
+    fn an_activitys_time_asleep_is_whole_seconds_and_left_out_without_a_sleep() {
+        let older = r#"{"tool_calls":2,"edits":0,"files":[],"idle_secs":7}"#;
+        let mut activity: Activity = serde_json::from_str(older).unwrap();
+        assert_eq!(activity.slept_secs, None);
+        assert_eq!(serde_json::to_string(&activity).unwrap(), older);
+        activity.slept_secs = Some(28_800);
+        let sent = serde_json::to_value(&activity).unwrap();
+        assert_eq!(sent["slept_secs"], 28_800);
+        assert_eq!(serde_json::from_value::<Activity>(sent).unwrap(), activity);
+    }
 
     /// Issue #1107: without a range, a boss may only lower the load from the owner's values
     /// (fewer tasks, a shorter queue, a lower ceiling, higher floors); the owner's ranges let

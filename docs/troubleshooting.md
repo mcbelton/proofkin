@@ -106,6 +106,8 @@ name or number that changes.
 | `the model ran out of time` | The model's run hit its time limit (for Copilot, an hour of awake time) before it finished. Its next attempt goes on from its work. On the step's last attempt, a run that changed files goes on once more from where it stopped, its progress saying `going on past the 1 h limit (once)`, and the step's checks then decide as usual. A second time-out fails the step, and so does a time-out that changed nothing. | If it happens on every attempt, split the step, give it more `attempts=`, or resume it on a faster peer (`--on STEP=@peer:folder`). |
 | `the model stopped before it finished` | The model's run ended early (its provider failed or stopped). | As above. If the last attempt stops, the step fails at once, with `the model's run stopped: ...` (a refused model fails the same way), and the boss resumes it as a machine stop. |
 | `attempt 1 of 3: the model is working` | The first of the step's model attempts (`attempts=`, at most 5). | Wait. |
+| `the machine slept and the model session didn't answer; attempt 1 of 3 goes on in a new session` | The worker's machine slept or hibernated, and the model's session was frozen once it woke. The attempt starts over from the work it left, without using a try. A second freeze in the same attempt uses one: the card then ends with `attempt 2 of 3 starts` ([more](evidence-driven-development.md#model-session-stops-answering)). | Wait. If it happens often, keep the machine awake while it works. |
+| `no activity for 25 min: the model session stopped answering; attempt 2 of 3 starts` | The Copilot session of the attempt before sent nothing for 25 minutes of awake time, so it was stopped. This attempt goes on from its work. | Wait. If it happens on every attempt, resume the step on another peer (`--on STEP=@peer:folder`). |
 | `attempt 2 of 3: the model is working, told what failed (fmt)` | An earlier attempt's checks failed; this one has their output. | Wait. If the last attempt fails too, read the check output in the evidence run. |
 | `attempt 2 of 3: the model is working, going on from where its last run stopped` | The earlier attempt's model run stopped; this one goes on from the work it left. | Wait. |
 | `attempt 3 of 3: the model is working, going on past the 1 h limit (once)` | The last attempt's model run reached the provider's time limit after changing files, so it goes on once more from where it stopped. The step's checks then decide as usual; a second time-out fails the step. | Wait. If the step fails, split it or give it more `attempts=`. |
@@ -1332,6 +1334,38 @@ of awake time. The round keeps what that run changed rather than starting over (
 If a round keeps timing out, split what its review threads or its failed check ask for into a
 follow-up issue, or move the step to a faster peer.
 
+## A running step with no activity
+
+A step can say `attempt 1 of 3: the model is working` for hours when its model session froze,
+as after its machine hibernated: the card shows no new tool calls or notes, and its peer's
+upgrade and the plan's later steps wait for it (*waiting to upgrade to v0.56.42: step fix of
+plan 4477 runs on it*) ([more](plans.md#plan-silent-model)).
+
+**What Proofkin does by itself:**
+
+- A peer that slept probes its running model sessions, of any provider, when it wakes. One that
+  doesn't answer within 30 seconds starts over from the work it left, using none of the step's
+  tries, once per attempt. A second freeze in the same attempt uses one.
+- A Copilot model silent for 25 minutes ends its attempt and the next starts, the card saying
+  `no activity for 25 min: the model session stopped answering; attempt 2 of 3 starts`. It
+  counts as a try, and on the last one the step fails with that reason. A tool call in flight
+  isn't silence: with a timeout of its own (`run_check`), silence counts from that timeout
+  plus 20 minutes, and a call with none, such as a long build or test command, is never cut
+  short for it. Only the step's `timeout=` ends it. Claude and Codex report no events, so only
+  the probe and the `timeout=` end theirs.
+- The step's timeout counts from its task's first start on its peer, without the time the
+  peer's machine slept. A restart of the boss or a start over after a failed probe doesn't
+  reset it; a restart or a move you ask for does.
+
+**What to do:**
+
+- Wait, if the step is inside a long build or test command: it has no activity but works.
+- **Restart attempt** on the step's card appears after 10 minutes without activity. It runs
+  the attempt again on the same peer from the start, dropping what it hadn't committed. Use
+  it when the peer is fine and only the model session froze.
+- **Move to…** when the peer itself is the problem, such as a machine that stays unreachable
+  or slow ([more](#moving-a-step-to-another-peer)).
+
 ## A peer's GitHub warning
 
 A serving agent asks GitHub about each of its shared folders' linked repositories with its
@@ -1856,6 +1890,10 @@ peer (its card says why), the pull request's head moved, or the new peer's round
 kind, such as a CI fix of another check. It also starts over when nothing is handed on: the
 stopped peer didn't answer within a minute or isn't connected (the boss moves the step
 anyway), the changes are over 4 MB, or either peer runs an older release.
+
+To start a running step again on the peer it already runs on, such as when its model says
+nothing for long, press **Restart attempt** on its card, or name that peer in
+`proofkin plan move` ([more](plans.md#plan-restart-running)).
 
 To move many steps at once, **Move to…** on a plan's card, or **Move its steps to…** on a
 peer's card (under **Details**), moves them all, the running ones now

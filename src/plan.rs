@@ -167,7 +167,9 @@ pub(crate) use pull_requests::{applies, pr_ask, pr_branch_sources, pr_sources};
 pub use release_bump::ReleaseBump;
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
-pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
+pub use restarts::{
+    ClockJournal, ClocksFn, RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart,
+};
 pub use retry_now::{NotEligible, Retries, RunRetries};
 pub use review_fixes::FIX_ROUNDS;
 pub(crate) use review_fixes::{changes_nothing, findings, reports_only};
@@ -180,7 +182,7 @@ pub(crate) use running::pr_task_issues;
 pub(crate) use running::run_plan_reporting;
 pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
-pub use step_clock::TimedOut;
+pub use step_clock::{KeptClock, TimedOut};
 pub use waits::{Overlap, Wait, WaitOn};
 
 #[cfg(doc)]
@@ -1906,6 +1908,9 @@ pub struct RunContext {
     /// Told each step's work as it is sent, so the run can go on after a restart (see
     /// [`SentStep`]); with one, that work is also left running when the agent stops.
     pub journal: Option<Journal>,
+    /// Told the timeout clocks of the tasks it waits for as they go on, so that they go on
+    /// after a restart (#4360).
+    pub clocks: Option<ClockJournal>,
     /// Told what became of each step the run waited for at a peer when this agent restarted
     /// (#1991): sent again, or why not.
     pub restarts: Option<RestartNotes>,
@@ -2103,6 +2108,9 @@ pub enum SentWork {
 pub struct Resume {
     pub finished: BTreeMap<String, StepState>,
     pub sent: BTreeMap<String, SentStep>,
+    /// The timeout clocks of the tasks in `sent`, as last kept (#4360); none for a run kept by
+    /// an earlier release.
+    pub clocks: BTreeMap<String, KeptClock>,
     /// The boss resumed the run by itself: its pull request steps wait longer for the member
     /// holding their branch (#4013, see [`holder_waits`]).
     pub automatic: bool,

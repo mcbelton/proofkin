@@ -4,12 +4,16 @@
 // ones folded behind a control that counts them and those left out over the 200-line cap; an
 // older attempt folds to its summary. Drawn again as the log grows, the dialog keeps the folds
 // you opened and the one you were on, with no live region; closed, the focus goes back to the
-// button, found again on its redrawn card. app.js's taskNode and the dialog run on the small
-// fake page of tests/fake-page.cjs. tests/ui.rs runs this with node.
+// button, found again on its redrawn card. A silent step's Restart attempt (#4360) keeps the
+// focus through live updates, sends one request, and hands the focus to its card as it goes.
+// A step whose activity only says how long its machine slept shows no count of tool calls.
+// app.js's taskNode and the dialog run on the small fake page of tests/fake-page.cjs.
+// tests/ui.rs runs this with node.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { loadApp, statement } = require("./app-loader.cjs");
 
@@ -17,8 +21,10 @@ const index = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "u
 
 const sandbox = Object.assign(loadApp({},
   statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("let activityShown"),
-  statement("const ACTIVITY_OPEN_LINES"), statement("const ACTIVITY_MAX_LINES")), {
-  document, Node, HTMLElement: Element,
+  statement("const ACTIVITY_OPEN_LINES"), statement("const ACTIVITY_MAX_LINES"),
+  statement("const pauseRequests ="), statement("const mergeReleases ="), statement("const MOVE_WAITING_PHASES ="),
+  statement("const RESTART_ATTEMPT_SILENT_SECS ="), statement("const openRounds =")), {
+  document, Node, HTMLElement: Element, CSS: { escape: (s) => s },
   toast: () => {},
   state: { tasks: [], runs: [], mergeFreeze: null },
   openResults: new Map(), stepRetryRequests: new Set(), stepRetryErrors: new Map(),
@@ -69,6 +75,17 @@ assert.ok(ended.querySelector("button[data-activity]"));
 // Before it logged anything, nothing shows.
 assert.equal(sandbox.taskNode(step({ status: "running", card: {} })).querySelector(".step-log"), null);
 assert.equal(sandbox.taskNode(step({ status: "running", card: undefined })).querySelector(".step-log"), null);
+
+// A step that only waited while its machine slept (#4360) has no model's work to count: its card
+// doesn't say "0 tool calls". One whose model works says what it did, asleep or not.
+const activityLine = (activity) => sandbox.taskNode(step({
+  status: "running", card: {},
+  progress: { phase: "running", text: "waiting for its checks", activity: { files: [], edits: 0, idle_secs: 0, ...activity } },
+})).querySelector(".task-activity")?.textContent;
+assert.equal(activityLine({ tool_calls: 0, slept_secs: 3600 }), undefined);
+assert.equal(activityLine({ tool_calls: 0 }), "0 tool calls · active 0\u00a0s ago");
+assert.equal(activityLine({ tool_calls: 2, slept_secs: 3600 }), "2 tool calls · active 0\u00a0s ago");
+assert.equal(activityLine({ tool_calls: 0, slept_secs: 3600, idle_secs: 900 }), "0 tool calls · no activity for 15\u00a0min");
 
 const upgrade = "waits for w1 to upgrade to v0.40.0 (1 step still runs there)";
 const pinned = sandbox.taskNode(step({ status: "waiting", title: "Build", card: {},
@@ -274,8 +291,89 @@ async function dialogCases() {
   await fire($("#activity-close"), "click");
 }
 
-dialogCases().then(() => {
-  console.log("ok: a step's card shows its latest events, and Activity… shows its whole log by round and attempt");
+// ---------- Restart attempt (#4360) ----------
+/** A silent step's Restart attempt through live updates, in the list Tasks draws. */
+async function restartCases() {
+  document.body.replaceChildren(sandbox.el("h2", { id: "tasks-h", tabindex: "-1" }), sandbox.el("ol", { id: "task-list" }));
+  const list = $("#task-list");
+  const silent = (silent_secs, more = {}) => step({
+    status: "running", card: {}, progress: { phase: "running", text: "attempt 1", activity: { tool_calls: 1, idle_secs: silent_secs, silent_secs } }, ...more,
+  });
+  // As a live update draws them: through app.js's own drawTaskList, a plan's card only its steps'.
+  for (const file of ["plan-family.js", "task-clear.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8"), sandbox, { filename: file });
+  }
+  sandbox.renderTaskClearHead = sandbox.renderTaskClearBar = () => {};
+  sandbox.planNode = (id, steps) => sandbox.el("li", { id: `plan-${id}` }, sandbox.el("ol", {}, steps.map((t) => sandbox.taskNode(t, true))));
+  const draw = (...tasks) => {
+    if (tasks.length) sandbox.state.tasks = tasks;
+    sandbox.taskCards().epoch += 1;
+    sandbox.drawTaskList();
+  };
+  sandbox.renderTasks = () => draw();
+  const restart = () => list.querySelector('[data-move^="restart:"]');
+  const card = () => document.getElementById("task-7");
+  const posts = [];
+  let answer;
+  sandbox.api = (url, options) => {
+    posts.push([url, JSON.parse(options.body)]);
+    return new Promise((resolve, reject) => { answer = { resolve, reject }; });
+  };
+  const asked = [];
+  sandbox.confirmDialog = async (ask) => asked.push(ask) > 0;
+
+  // Drawn again by an update, it keeps the focus; its step active again, its card has it.
+  draw(silent(700));
+  const first = restart();
+  first.focus();
+  draw(silent(705));
+  assert.notEqual(restart(), first, "drawn again");
+  assert.equal(document.activeElement, restart());
+  draw(silent(2));
+  assert.equal(restart(), null);
+  assert.equal(document.activeElement, card());
+  // The same once it ended; focus elsewhere stays where it is.
+  draw(silent(700));
+  restart().focus();
+  draw(silent(700, { status: "done", finished_ms: 9 }));
+  assert.equal(document.activeElement, card());
+  draw(silent(700));
+  $("#tasks-h").focus();
+  draw(silent(2));
+  assert.equal(document.activeElement, $("#tasks-h"));
+
+  // Asked for, it is busy and keeps the focus through an update; pressed again, it sends nothing.
+  draw(silent(700));
+  restart().focus();
+  const sending = fire(restart(), "click");
+  await new Promise((resolve) => setImmediate(resolve));
+  draw(silent(710));
+  assert.equal(document.activeElement, restart());
+  assert.equal(restart().textContent, "Restarting…");
+  assert.equal(restart().getAttribute("aria-label"), "Restarting…: step build");
+  assert.equal(restart().getAttribute("aria-disabled"), "true");
+  await fire(restart(), "click");
+  assert.equal(asked.length, 1);
+  // Refused, it can be pressed again, with the focus, beside the reason.
+  answer.reject(new Error("w1 isn't connected"));
+  await sending;
+  assert.equal(document.activeElement, restart());
+  assert.equal(restart().getAttribute("aria-disabled"), null);
+  assert.equal(card().querySelector(".form-error").textContent, "w1 isn't connected");
+  assert.equal(asked[0].focusFallback(), restart(), "the redrawn button, once the question closes");
+  // Accepted, it goes, and an update that still tells of the stopped attempt doesn't bring it back.
+  const again = fire(restart(), "click");
+  await new Promise((resolve) => setImmediate(resolve));
+  answer.resolve({ message: "Restarting step build" });
+  await again;
+  draw(silent(720));
+  assert.equal(restart(), null);
+  assert.equal(document.activeElement, card());
+  assert.deepEqual(posts, Array(2).fill(["/api/plans/3/steps/build/move", { to: "@w1", when: "now" }]));
+}
+
+dialogCases().then(restartCases).then(() => {
+  console.log("ok: a step's card shows its latest events, Activity… shows its whole log by round and attempt, and Restart attempt keeps the focus");
 }, (err) => {
   console.error(err);
   process.exit(1);

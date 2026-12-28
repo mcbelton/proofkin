@@ -566,6 +566,91 @@ impl Drop for TaskRuns {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(self.0.with_extension("checks.json"));
+        let _ = std::fs::remove_file(phase_file(&self.0));
+    }
+}
+
+/// The file beside a task's `runs` that says what the call being served does now.
+fn phase_file(runs: &Path) -> PathBuf {
+    runs.with_extension("phase")
+}
+
+/// Where `server`, which counts its task's runs ([`TaskRuns::count_in`]), says what its call
+/// does now ([`phase`]).
+pub(crate) fn phases_of(server: &McpServer) -> Option<PathBuf> {
+    let at = server.args.iter().rposition(|arg| arg == RUNS_FILE_ARG)?;
+    server
+        .args
+        .get(at + 1)
+        .map(|runs| phase_file(Path::new(runs)))
+}
+
+/// What a call of the tool does now: it waits for a check slot, which its timeout leaves out,
+/// or runs. Each time that changes, its `number` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallPhase {
+    pub(crate) number: u64,
+    pub(crate) waiting: bool,
+}
+
+/// The phase in `file`, or none while no call says one.
+pub(crate) fn phase(file: &Path) -> Option<CallPhase> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let (number, state) = text.split_once(' ')?;
+    Some(CallPhase {
+        number: number.parse().ok()?,
+        waiting: match state {
+            "wait" => true,
+            "run" => false,
+            _ => return None,
+        },
+    })
+}
+
+/// Keeps a call's phase in its file, which goes when the call ends or is dropped.
+struct Phases {
+    file: Option<PathBuf>,
+    now: CallPhase,
+}
+
+impl Phases {
+    fn new(runs: Option<&Path>) -> Self {
+        Self {
+            file: runs.map(phase_file),
+            now: CallPhase {
+                number: 0,
+                waiting: false,
+            },
+        }
+    }
+
+    fn note(&mut self, state: &CheckProgress) {
+        let waiting = match state {
+            CheckProgress::Waiting(_) | CheckProgress::Held(_) => true,
+            CheckProgress::Starting => false,
+            CheckProgress::CargoLock(_) => return,
+        };
+        // A wait is reported again and again; each start is a run of its own.
+        if waiting && self.now.waiting {
+            return;
+        }
+        self.now = CallPhase {
+            number: self.now.number + 1,
+            waiting,
+        };
+        let Some(file) = &self.file else { return };
+        let state = if waiting { "wait" } else { "run" };
+        if let Err(error) = std::fs::write(file, format!("{} {state}", self.now.number)) {
+            eprintln!("could not note the check's phase: {error}");
+        }
+    }
+}
+
+impl Drop for Phases {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
@@ -1598,6 +1683,8 @@ impl Checks {
     /// These checks, their runs counted in the task's file `path` ([`TaskRuns`]) with the runs
     /// of the task's earlier model runs.
     pub fn counting_in(mut self, path: PathBuf) -> Self {
+        // A server that was killed in a call left its phase there.
+        let _ = std::fs::remove_file(phase_file(&path));
         self.runs_file = Some(path);
         self
     }
@@ -1943,7 +2030,9 @@ impl Checks {
         let timeout = self.timeout;
         let mut started = false;
         let runs_file = self.runs_file.as_deref();
+        let mut phases = Phases::new(runs_file);
         let mut count = |state: CheckProgress| {
+            phases.note(&state);
             if matches!(state, CheckProgress::Starting) && !std::mem::replace(&mut started, true) {
                 self.runs += 1;
                 if let Some(path) = runs_file
@@ -4891,5 +4980,54 @@ pub(crate) mod tests {
         assert!(path.is_file());
         drop(runs);
         assert!(!path.exists());
+    }
+
+    /// #4360: while a call waits for a check slot, and once it runs, its server says so in the
+    /// file the worker reads, so that the wait isn't taken for a silent model. The file goes
+    /// with the call.
+    #[tokio::test]
+    async fn a_call_says_whether_it_waits_for_a_check_slot_or_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = TaskRuns::in_folder(&dir.path().join("task-checks")).unwrap();
+        let program = Path::new("/opt/proofkin");
+        let test = [("test".to_owned(), "echo all good".to_owned())];
+        let mut started = server(program, dir.path(), &test, None, &Offers::default()).unwrap();
+        assert_eq!(phases_of(&started), None);
+        runs.count_in(&mut started).unwrap();
+        let file = phases_of(&started).unwrap();
+        // A server that was killed in a call left its phase.
+        std::fs::write(&file, "7 wait").unwrap();
+        let mut server = checks(dir.path()).counting_in(runs.0.clone());
+        assert_eq!(phase(&file), None);
+
+        let slots = || CheckSlots {
+            home: dir.path().join("home"),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        server.slots = Ok(slots());
+        let print = if cfg!(windows) { "type" } else { "cat" };
+        server
+            .checks
+            .insert("phase".into(), format!("{print} \"{}\"", file.display()));
+        let held = slots().acquire(|_| panic!("the slot is free")).await;
+        let held = held.unwrap();
+        let waits = async {
+            while phase(&file).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let seen = phase(&file);
+            drop(held);
+            seen
+        };
+        let (ran, seen) = tokio::join!(call(&mut server, "phase"), waits);
+        let waiting = CallPhase {
+            number: 1,
+            waiting: true,
+        };
+        assert_eq!(seen, Some(waiting));
+        assert!(text_of(&ran).ends_with("2 run"), "{ran}");
+        assert_eq!(phase(&file), None);
     }
 }

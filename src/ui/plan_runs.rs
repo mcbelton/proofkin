@@ -1672,6 +1672,14 @@ async fn run_plan_here(
             kept.save(&dir);
         }))
     };
+    let clocks = {
+        let (progress, dir) = (progress.clone(), dir.clone());
+        crate::plan::ClockJournal(Arc::new(move |now| {
+            let mut kept = progress.lock().unwrap();
+            kept.clocks(now);
+            kept.save(&dir);
+        }))
+    };
     // What became of each step it waited for at a peer when this agent restarted (#1991): on
     // its card and in the feed.
     let restarts = restarted.then(|| {
@@ -1705,6 +1713,7 @@ async fn run_plan_here(
         work_log,
         resume,
         journal: Some(journal),
+        clocks: Some(clocks),
         cancellation,
         pauses: pauses.clone(),
         moves: moves.clone(),

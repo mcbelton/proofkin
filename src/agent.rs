@@ -997,6 +997,9 @@ struct PullSeen {
     /// Its requester stopped it to hand it on with its round in progress (#1600), as a peer
     /// waiting to upgrade hands its rounds on (#2898): it holds that peer's upgrade off no more.
     handed: bool,
+    /// Its requester waits, however long, for its peer to say it stopped, to start it again
+    /// there (#4360, see [`Delegation::stopping`]).
+    stops_first: bool,
     /// Only a live plan delegation can record an owner's decision. Serialize concurrent
     /// Mark handled requests for it, not the worker's normal progress or the whole plan.
     decisions: Option<Arc<tokio::sync::Mutex<crate::plan::RunPauses>>>,
@@ -1211,6 +1214,9 @@ struct ServedTask {
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,
+    /// What the machine's sleeps count in while it runs (#4360): its current attempt's, or one
+    /// of its own while no attempt runs.
+    reporter: crate::llm::ActivityReporter,
 }
 
 impl ServedTask {
@@ -1731,9 +1737,10 @@ impl Agent {
                     }
                 }
             }),
-            workspaces: workspace::Workspaces::new(
-                config.executor.as_deref().and_then(Executor::bridge_pid),
-            ),
+            workspaces: {
+                let executor = config.executor.clone();
+                workspace::Workspaces::new(move || executor.as_ref()?.bridge_pid())
+            },
             serve_checks: config.serve_checks || config.executor.is_some() || config.team.is_some(),
             executor: config.executor,
             audit: config.audit,

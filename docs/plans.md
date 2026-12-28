@@ -429,7 +429,13 @@ report after api,tests @helper Write a one-paragraph status report
   while its checks run ([check time and timeouts](check-time.md)). Nor does the time a
   pull request step's pull request is ready while its merge is held (**Hold merge**,
   `merge=hold`, or **Hold all merges**): it counts as waited, so a hold longer than its
-  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). Once
+  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). If this
+  agent restarts while the step runs, the step goes on at its peer with the clock it had, the
+  time this agent was gone counted as what the step did when it went; a step that is moved or
+  sent anew starts a new one. The time the peer says its machine slept is left out too, once,
+  and a step whose peer was away isn't cancelled until the peer, back, has said how long it
+  slept, or worked two and a half minutes more without saying so. A peer on an older release
+  doesn't say it slept, so that time counts. Once
   its task runs, its card says how much of its timeout it has used (*Timeout: ran 52 min of
   its 1 h, not
   counting 25 min merging its base branch; checks 14 min, counted apart*), and while its
@@ -446,6 +452,37 @@ report after api,tests @helper Write a one-paragraph status report
   It compares code, docs, review, join and ship steps separately, using the last 40 passing
   steps per role across all members. With fewer than 10 passes it gives no warning. This
   applies to both handwritten and drafted plans, including steps assigned to a squad.
+<a id="plan-silent-model"></a>
+- **A running step's model is watched for silence** (#4360), so a model session that froze,
+  after its machine hibernated say, doesn't hold the step, its peer's upgrade and the steps
+  after it until the timeout:
+  - **25 minutes without an event ends a Copilot attempt**, and it counts as a try: the next
+    one starts, its card saying why (*no activity for 25 min: the model session stopped
+    answering; attempt 2 of 3 starts*). On its last attempt the step fails with that reason. A
+    Copilot CLI that doesn't answer when told to stop the session is replaced for the next
+    attempt. Claude and Codex report no events, so this limit doesn't apply to them.
+  - **Silence counts only while the model could be silent.** The time the machine sleeps
+    doesn't count. Nor does a tool call in flight: for one with a timeout of its own, such as
+    `run_check`, silence counts from that timeout plus 20 minutes, not counting its wait for a
+    check slot, so a call inside its timeout isn't cut short. A tool call with no timeout of
+    its own, such as a long build or test command, is never cut short for silence: only the
+    step's `timeout=` bounds it.
+  - **A peer that slept probes its running sessions**, of any provider. Once its machine wakes
+    from sleep or hibernation, the peer asks each running model session for a sign of life,
+    without a prompt. One that answers within 30 seconds goes on. One that doesn't is stopped,
+    and its attempt starts over from the work it left, once per attempt without using a try
+    (*the machine slept and the model session didn't answer; attempt 1 of 3 goes on in a new
+    session*). A second freeze in the same attempt, found by a probe or by the 25 minutes of
+    silence, uses one.
+  - **One timeout clock.** The `timeout=` counts from the first start of the step's task on its
+    peer, leaving out the time the peer's machine slept, whatever the step did then: its model
+    or its checks ran, or its pull request waited. A restart of the boss, which sends the
+    running step again to its peer, doesn't start it over, and nor does starting over after a
+    failed probe. A move does, and so does **Restart attempt**.
+  - **Restart attempt** on a running step's card, shown after 10 minutes without activity
+    (counted as above), [starts the step again on the same peer](#plan-restart-running),
+    dropping what its attempt hadn't committed. Use it, or **Move to…**, before the 25 minutes
+    pass.
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
   Steps without dependencies run at once. A step that needs the work of several of them
@@ -979,7 +1016,8 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   `{"to": "@peer"}` or `{"to": "#squad"}`, with `"why"` for a reason if you give one (at
   most 300 characters). It answers `{"message": …}`, 404 for a plan not running here or an
   unknown step, 400 for a place that can't run it or a reason too long, and 409 for a step
-  that ended, can't move, already goes there or already runs on that peer.
+  that ended, can't move, already goes there (a step that isn't running, to its own peer) or
+  already runs on that peer and wasn't asked to [start again there](#plan-restart-running) now.
 
 <a id="plan-move-running"></a>
 
@@ -1040,6 +1078,14 @@ below:
   now** and says why, and a move asked for once their attempt ends is refused (409).
   Between a pull request step's rounds nothing is dropped, and the dialog only offers **Move
   now**.
+- **A silent attempt can start over where it is** (#4360). Once a running step has had no
+  activity for 10 minutes, its card offers **Restart attempt** beside **Move to…**. It asks
+  first, then moves the step to the peer it already runs on, now: that peer stops the
+  attempt, dropping what it hasn't committed, and the step starts over there. A pull request
+  step's review or CI-fix round goes on from its uncommitted changes, as above. The button
+  goes once the step is active again or ends. A long tool call doesn't count as silence by
+  itself, and a peer on a release that doesn't report the silence (`silent_secs` in the
+  step's activity) never shows the button.
 - `GET /api/plans/{id}/steps/{step}/move` says how far a running step got, for the Move
   dialog to say what moving it now drops: its `peer`, the `attempt` and `attempts` its
   model is on (of the round, for a pull request step), a pull request step's `round` in
@@ -1047,6 +1093,27 @@ below:
   runs, all of it in words (`progress`), `when` it may move (`now`, and `attempt_end`
   while a round runs or an attempt another may follow) and `moving_to`, where a move asked
   for once it ends takes it. A step that hasn't started answers `"running": false`.
+
+<a id="plan-restart-running"></a>
+
+**A running step can start again on the peer it runs on** (#4360), such as when its model says
+nothing for long. Ask for it with **Restart attempt** on its card, with `proofkin plan move`, or
+with the request above, naming that peer (`{"to": "@w1"}`), now:
+
+- Its peer stops the attempt running there, its model and checks, dropping what it hasn't
+  committed. The step starts over there, in the same folder, only once its peer says that
+  attempt stopped, or came back from a lost connection without it. If the peer is away, the
+  step waits for it as a running step does; moving it to another peer meanwhile ends that wait.
+- What the old attempt still answers changes nothing, even a result that was on its way: the
+  step ends with its new attempt. A pull request step whose pull request merged meanwhile is
+  done, though; otherwise its peer takes its open pull request over again.
+- It is a move you asked for, not the boss sending the step again: its timeout starts anew,
+  its card says *moved by you from w1* with your reason, and a step that can't move, such as
+  one that makes Microsoft 365 changes or a `pin=own` step, can't start again this way either.
+- A step that isn't running is refused: it already goes to that peer, or has ended. So is a
+  move there once its attempt ends. Moving all a plan's or a peer's steps to that peer leaves
+  the ones running there alone. If the boss restarts before the peer answers, the step goes on
+  with the attempt it had: ask again.
 
 <a id="plan-move-all"></a>
 

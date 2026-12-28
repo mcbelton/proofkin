@@ -8376,7 +8376,7 @@ async fn the_web_ui_moves_a_step_that_hasnt_started_and_refuses_one_that_cant_mo
 /// Issue #1309: Move to… on a running step's card (`POST /api/plans/{id}/steps/{step}/move`)
 /// stops it on its peer, whose model stops, and runs it on the peer chosen. Its card says who
 /// moved it, from where and why while it runs there and once it is done, and so does the run
-/// record. It refuses the peer it runs on.
+/// record.
 #[tokio::test]
 async fn a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_and_why() {
     use proofkin::plan::StepState;
@@ -8392,9 +8392,6 @@ async fn a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_a
     })
     .await;
     let path = format!("/api/plans/{plan}/steps/build/move");
-    let runs_on = boss.send("POST", &path, json!({ "to": "@worker" })).await;
-    assert_eq!(runs_on.status, 409, "{}", runs_on.body);
-    assert_eq!(runs_on.json()["error"], "step build already runs on worker");
 
     let why = "worker is overloaded";
     let moved = boss
@@ -8682,6 +8679,294 @@ impl PauseRig {
         .await
         .unwrap_or_else(|_| panic!("worker didn't stop {prompts:?}"));
     }
+}
+
+/// Holds each model run until its gate lets one through, as [`HeldRuns`] does, noting in one
+/// list what each does in turn. One stopped takes a while to: a step started again before its
+/// old attempt stopped would be noted first (#4360).
+struct SlowToStop {
+    gate: Semaphore,
+    did: Mutex<Vec<String>>,
+}
+
+/// Notes that the model run of its prompt stopped, a while after it is dropped.
+struct StopsSlowly<'a>(&'a SlowToStop, Option<String>);
+
+impl Drop for StopsSlowly<'_> {
+    fn drop(&mut self) {
+        if let Some(prompt) = self.1.take() {
+            std::thread::sleep(Duration::from_millis(500));
+            self.0.did.lock().unwrap().push(format!("{prompt} stopped"));
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for SlowToStop {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let prompt = task.prompt.lines().last().unwrap_or_default().to_owned();
+        self.did.lock().unwrap().push(format!("{prompt} started"));
+        let mut stops = StopsSlowly(self, Some(prompt.clone()));
+        self.gate.acquire().await.unwrap().forget();
+        stops.1 = None;
+        self.did.lock().unwrap().push(format!("{prompt} ended"));
+        Ok(Ran::new(format!("echo: {prompt}"), None))
+    }
+}
+
+/// Issue #4360: a running step moved now to the peer it runs on starts again there. Its silent
+/// model stops first, in a folder both attempts share, and only then does the new attempt
+/// start, which ends the step. Its card says who moved it, from where and why, as for any
+/// move. Moved there once its attempt ends, or with its plan's other steps, it runs on, and a
+/// step that isn't running is refused, saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_step_starts_again_on_its_own_peer_once_its_silent_attempt_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let model = Arc::new(SlowToStop {
+        gate: Semaphore::new(0),
+        did: Mutex::default(),
+    });
+    let did = || model.did.lock().unwrap().clone();
+    let (worker, _worker_events) = gate_worker(&profile, "worker", model.clone(), "exit 0").await;
+    // Not with connect_resume_worker: with several threads, the dial of its `allow`, which has
+    // no address, can come before its `connect`, which is then skipped.
+    let (page, server) = signoff_page(profile.clone(), Some(&worker)).await;
+    let text = "retro: off\nbuild @worker:app verify=gate attempts=2 build it\n\
+                later after build @worker:app later";
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    until_step(&page, "build", "its model runs on worker", |build| {
+        build["progress"]["phase"] == "running"
+    })
+    .await;
+    wait_until("its model started", || did() == ["build it started"]).await;
+
+    // Refused, each saying why: the step runs on.
+    let step_path = |step: &str| format!("/api/plans/{plan}/steps/{step}/move");
+    let to_worker = json!({ "to": "@worker" });
+    let refused = page
+        .call("POST", &step_path("later"), Some(to_worker.clone()))
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "step later already goes to @worker"
+    );
+    let ask = json!({ "to": "@worker", "when": "attempt_end" });
+    let refused = page.call("POST", &step_path("build"), Some(ask)).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "step build already runs on worker: it can start again there only now, not once its \
+         attempt ends"
+    );
+    let path = format!("/api/plans/{plan}/move");
+    let all = page.call("POST", &path, Some(to_worker.clone())).await;
+    assert!(
+        all.body.contains("step build already runs on worker"),
+        "{}",
+        all.body
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(did(), ["build it started"], "its attempt goes on");
+
+    let why = "it says nothing";
+    let ask = json!({ "to": "@worker", "why": why });
+    let again = page.call("POST", &step_path("build"), Some(ask)).await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(
+        again.json()["message"],
+        format!(
+            "Starting step build of plan {plan} again on worker: worker stops the attempt \
+             running there now (its model and checks), and then it starts over there."
+        )
+    );
+    wait_until("a new attempt started on worker", || did().len() == 3).await;
+    assert_eq!(
+        did(),
+        ["build it started", "build it stopped", "build it started"]
+    );
+
+    // The new attempt ends the step, and the plan goes on.
+    model.gate.add_permits(2);
+    let ended = |step: &Value| step["status"] == "done";
+    let build = until_step(&page, "build", "the new attempt ended it", ended).await;
+    assert_eq!(build["target"], "worker:app");
+    let said = format!("moved by you from worker: {why}");
+    assert!(
+        build["note"].as_str().unwrap_or_default().contains(&said),
+        "{build:#}"
+    );
+    until_step(&page, "later", "the next step ran", ended).await;
+    assert_eq!(
+        did()[3..],
+        ["build it ended", "later started", "later ended"]
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+/// Issue #4360: a step started again on its peer isn't sent there before that peer says its
+/// old attempt stopped, and what the old attempt answers changes nothing: neither a result
+/// that crossed the stop, nor one that comes while the new attempt runs. The step ends with
+/// the new attempt's.
+#[tokio::test]
+async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
+    use proofkin::Message;
+    use proofkin::protocol::{Phase, Progress};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let mut worker = ReleasePeer::connect(&boss, "worker", Some(env!("CARGO_PKG_VERSION"))).await;
+    let answer = |task_id: u64, output: &str| Message::TaskResult {
+        task_id,
+        ok: true,
+        output: output.into(),
+        evidence: None,
+        patch: None,
+        refused: false,
+        stopped: None,
+        model: None,
+        usage: None,
+        round: None,
+        model_refused: None,
+        quota: None,
+        timing: None,
+    };
+    let says = |task_id: u64, text: &str| Message::TaskProgress {
+        task_id,
+        progress: Progress::new(Phase::Running, text),
+    };
+    let text = "retro: off\nbuild @worker:app Build it";
+    let started = boss
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    let (old, _) = worker.task().await;
+    worker.send(says(old, "the old attempt works")).await;
+    let says_text = |step: &Value, said: &str| {
+        step["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(said))
+    };
+    until_step(&boss, "build", "its first attempt runs", |build| {
+        says_text(build, "the old attempt works")
+    })
+    .await;
+
+    let path = format!("/api/plans/{plan}/steps/build/move");
+    let again = boss
+        .call("POST", &path, Some(json!({ "to": "@worker" })))
+        .await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    // Its peer is told to stop it, and isn't sent the step again while it hasn't answered.
+    let mut stopped = false;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let line = worker.reader.next_line().await.unwrap().expect("boss left");
+            match serde_json::from_str(&line) {
+                Ok(Message::TaskCancel { task_id }) => stopped |= task_id == old,
+                Ok(Message::TaskRequest { .. }) => panic!("sent again before it stopped"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(stopped, "the boss told its peer to stop it");
+
+    // The old attempt had finished as the stop reached it: the step starts again all the same.
+    worker.send(answer(old, "the old attempt's result")).await;
+    let (new, _) = worker.task().await;
+    assert_ne!(new, old);
+    // It answers once more while the new attempt runs, whose word after it shows it was heard.
+    worker.send(answer(old, "the old attempt's result")).await;
+    worker.send(says(new, "the new attempt works")).await;
+    let build = until_step(&boss, "build", "its new attempt runs", |build| {
+        says_text(build, "the new attempt works")
+    })
+    .await;
+    assert_eq!(build["status"], "running", "{build:#}");
+    worker.send(answer(new, "the new attempt's result")).await;
+    let build = until_step(&boss, "build", "it is done", |build| {
+        build["status"] == "done"
+    })
+    .await;
+    let detail = task_detail(boss.port, &boss.token, &build["id"]).await;
+    let output = detail["output"].as_str().unwrap();
+    assert!(output.starts_with("the new attempt's result"), "{output}");
+    assert!(!output.contains("old attempt"), "{output}");
+    boss.agent.shutdown().await;
+}
+
+/// Issue #4360: a step to start again on a peer that never says it stopped still moves to
+/// another peer at once when its owner says so.
+#[tokio::test]
+async fn a_step_starting_again_on_a_peer_that_never_answers_still_moves_to_another() {
+    use proofkin::Message;
+    use proofkin::protocol::{Phase, Progress};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let release = Some(env!("CARGO_PKG_VERSION"));
+    let mut silent = ReleasePeer::connect(&boss, "silent", release).await;
+    let mut other = ReleasePeer::connect(&boss, "other", release).await;
+    let text = "retro: off\nbuild @silent:app Build it";
+    let started = boss
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    let (old, _) = silent.task().await;
+    silent
+        .send(Message::TaskProgress {
+            task_id: old,
+            progress: Progress::new(Phase::Running, "it works"),
+        })
+        .await;
+    until_step(&boss, "build", "it runs on silent", |build| {
+        build["progress"]["phase"] == "running"
+    })
+    .await;
+
+    let path = format!("/api/plans/{plan}/steps/build/move");
+    let again = boss
+        .call("POST", &path, Some(json!({ "to": "@silent" })))
+        .await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let line = silent.reader.next_line().await.unwrap().expect("boss left");
+            if let Ok(Message::TaskCancel { task_id }) = serde_json::from_str(&line)
+                && task_id == old
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the boss told its peer to stop it");
+
+    let moved = boss
+        .call("POST", &path, Some(json!({ "to": "@other" })))
+        .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let (new, _) = tokio::time::timeout(Duration::from_secs(30), other.task())
+        .await
+        .expect("it runs on the other peer");
+    assert_ne!(new, old);
+    boss.agent.shutdown().await;
 }
 
 /// The own one-line prompts of the tasks in `prompts`, without the context from earlier

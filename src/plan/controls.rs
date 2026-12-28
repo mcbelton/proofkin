@@ -1059,6 +1059,9 @@ pub struct RunMoves {
     /// The moves asked for once a running step's attempt or round ends, by step (#1600).
     /// Not kept with the run: after a restart, the step stays where it runs.
     after: Arc<Mutex<HashMap<String, MoveAfter>>>,
+    /// The running steps to start again on the peer they run on (#4360), until the runner takes
+    /// them. Not kept with the run: after a restart, the step goes on where it runs.
+    again: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for RunMoves {
@@ -1082,6 +1085,7 @@ impl RunMoves {
             asks: Arc::default(),
             pull_refusals: Arc::default(),
             after: Arc::default(),
+            again: Arc::default(),
         }
     }
 
@@ -1101,6 +1105,28 @@ impl RunMoves {
             };
         }
         moved
+    }
+
+    /// Starts running step `id` again on `to`, the peer it runs on, for `ask` (#4360): its
+    /// attempt there stops first, and its card and run record say who moved it, from where and
+    /// why, as for a move. It takes the place of a move asked for once its attempt ends.
+    pub fn start_again_for(&self, id: &str, to: Target, ask: MoveAsk) {
+        let _changing = self.changing.lock().unwrap();
+        self.asks.lock().unwrap().insert(id.to_owned(), ask);
+        self.after.lock().unwrap().remove(id);
+        self.tx.send_modify(|moves| {
+            moves.insert(id.to_owned(), to);
+            self.again.lock().unwrap().insert(id.to_owned());
+        });
+        self.keep_now();
+    }
+
+    /// Where each moved step goes now, and the steps to start again where they run (#4360),
+    /// once: the runner takes them as it applies them.
+    pub(super) fn take(&self) -> (Moves, BTreeSet<String>) {
+        let moves = self.tx.borrow();
+        let again = std::mem::take(&mut *self.again.lock().unwrap());
+        (moves.clone(), again)
     }
 
     /// Moves running step `id` once the attempt or round `after` names ends (#1600): it goes
@@ -1183,13 +1209,18 @@ impl RunMoves {
             true
         });
         if changed {
-            let now = self.now();
-            let keep = self.keep.lock().unwrap().clone();
-            if let Some(keep) = keep {
-                keep(&now);
-            }
+            self.keep_now();
         }
         changed
+    }
+
+    /// Has the moves saved as they are now.
+    fn keep_now(&self) {
+        let now = self.now();
+        let keep = self.keep.lock().unwrap().clone();
+        if let Some(keep) = keep {
+            keep(&now);
+        }
     }
 }
 
@@ -1378,44 +1409,90 @@ pub(super) fn stops_to_move(step: &Step) -> bool {
     (step.runs_model() && step.applies_changes().is_none()) || step.pr
 }
 
+/// What stops a running step on its peer to move it (#1309): who moved it, from where and why
+/// (`why`). It moves only once its peer answered that it stopped if it is a pull request step
+/// (`pull`), whose peer hands on its round (#1600), or starts again on the same peer (`again`,
+/// #4360), so its attempts never run in its folder at once. `again` fires if its owner moves it
+/// to another peer meanwhile, such as when its peer is away and can't answer.
+#[derive(Debug)]
+pub(super) struct Stop {
+    pub why: String,
+    pub pull: bool,
+    pub again: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
 /// `work`, unless its owner moves the step first (#1309): then [`StepMoved`], and dropping
-/// `work` tells its peer to stop. A pull request step's `work` is told to stop it with
-/// `hand_over` instead (see [`crate::agent::Delegation::handing_over`]), and waited for: its
-/// peer's answer hands on a review or CI-fix round in progress (#1600). One that finished
-/// meanwhile is done.
+/// `work` tells its peer to stop. Where the [`Stop`] waits, `work` is told to stop it with
+/// `hand_over` instead, which says whether it starts again there (see
+/// [`crate::agent::Delegation::stopping`]), and waited for: a pull request step's peer
+/// hands on a review or CI-fix round in progress with its answer (#1600). One that finished
+/// meanwhile is done (see [`ended_to_start_again`] for one that starts again). One to start
+/// again that moves to another peer after all goes on as if it had been moved there first.
 pub(super) async fn unless_stopped(
     mut work: Work,
-    stop: tokio::sync::oneshot::Receiver<String>,
-    hand_over: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: tokio::sync::oneshot::Receiver<Stop>,
+    hand_over: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
 ) -> Result<Delivered> {
-    let why = tokio::select! {
+    let Stop { why, pull, again } = tokio::select! {
         result = &mut work => return result,
-        Ok(why) = stop => why,
+        Ok(stop) = stop => stop,
     };
-    let round = match hand_over.map(|hand_over| hand_over.send(())) {
-        Some(Ok(())) => match work.await {
-            Ok(done) if done.ok => return Ok(done),
-            Ok(stopped) => stopped.round,
-            Err(_) => None,
-        },
+    let mut answer = None;
+    if let Some(hand_over) = hand_over.filter(|_| pull || again.is_some())
+        && hand_over.send(again.is_some()).is_ok()
+    {
+        if let Some(elsewhere) = again {
+            tokio::select! {
+                result = &mut work => answer = Some(result),
+                Ok(()) = elsewhere => {
+                    let _ = hand_over.send(false);
+                }
+            }
+        }
+        if answer.is_none() && pull {
+            answer = Some(work.await);
+        }
+    }
+    let round = match answer {
+        Some(Ok(done)) if done.ok => return Ok(done),
+        Some(Ok(stopped)) => stopped.round,
         _ => None,
     };
     Err(StepMoved { why, round }.into())
 }
 
-/// For pull request step `step` (#1600): the stop [`unless_stopped`] sends its delegation when
-/// its owner moves it, and where its delegation hears it (see
-/// [`crate::agent::Delegation::handing_over`]); none for another step.
+/// How the task of a step its owner started again on the same peer ended (#4360), for `why`:
+/// moved, whatever its old attempt answered meanwhile, so a late result changes nothing. A
+/// pull request step (`pull`) that finished is done, though: its pull request is merged.
+pub(super) fn ended_to_start_again(
+    result: Result<Delivered>,
+    pull: bool,
+    why: &str,
+) -> Result<Delivered> {
+    match result {
+        Ok(done) if pull && done.ok => Ok(done),
+        Err(error) if error.is::<StepMoved>() => Err(error),
+        _ => Err(StepMoved {
+            why: why.to_owned(),
+            round: None,
+        }
+        .into()),
+    }
+}
+
+/// For step `step`, if it stops on its peer to move: the stop [`unless_stopped`] sends its
+/// delegation when it waits for its peer's answer, and where its delegation hears it (see
+/// [`crate::agent::Delegation::stopping`], #1600, #4360); none for another step.
 pub(super) fn hand_over_channel(
     step: &Step,
 ) -> (
-    Option<tokio::sync::oneshot::Sender<()>>,
-    Option<tokio::sync::oneshot::Receiver<()>>,
+    Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    Option<tokio::sync::mpsc::UnboundedReceiver<bool>>,
 ) {
-    if !step.pr {
+    if !stops_to_move(step) {
         return (None, None);
     }
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::mpsc::unbounded_channel();
     (Some(stop), Some(stopped))
 }
 
@@ -2113,10 +2190,70 @@ mod tests {
         assert_eq!(moves.after_of("lint"), None);
     }
 
+    /// Issue #4360: a step to start again where it runs is asked for once: its run takes that
+    /// with where it goes, and doesn't start it again on its next look. It takes the place of
+    /// a move asked for once its attempt ends, and can be asked for again.
+    #[test]
+    fn a_step_to_start_again_where_it_runs_is_taken_once_in_place_of_a_later_move() {
+        let moves = RunMoves::default();
+        let w1 = Target::Peer("w1".into());
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: Some("it says nothing".into()),
+        };
+        moves.move_after(
+            "build",
+            MoveAfter {
+                to: Target::Peer("w2".into()),
+                ask: ask.clone(),
+                from: "w1".into(),
+                attempt: Some(1),
+                what: "attempt 1 of 2".into(),
+            },
+        );
+        let goes = Moves::from([("build".to_owned(), w1.clone())]);
+        for _ in 0..2 {
+            moves.start_again_for("build", w1.clone(), ask.clone());
+            assert_eq!(moves.after_of("build"), None);
+            let again = BTreeSet::from(["build".to_owned()]);
+            assert_eq!(moves.take(), (goes.clone(), again));
+            assert_eq!(moves.take(), (goes.clone(), BTreeSet::new()));
+            assert_eq!(moves.take_ask("build"), Some(ask.clone()));
+        }
+    }
+
+    /// Issue #4360: whatever the old attempt of a step started again answers, done, failed or
+    /// timed out, the step is moved, and starts again. Only a pull request step that finished
+    /// is done: its pull request is merged.
+    #[test]
+    fn a_restarted_steps_old_attempt_ends_it_only_once_its_pull_request_is_merged() {
+        let why = "by you: it says nothing";
+        let answered = |ok| Delivered {
+            ok,
+            output: "late".into(),
+            ..Delivered::default()
+        };
+        let results = [
+            (Ok(answered(true)), false),
+            (Ok(answered(false)), false),
+            (Err(anyhow!("timed out after 60 s")), false),
+            (Ok(answered(false)), true),
+        ];
+        for (result, pull) in results {
+            let said = format!("{result:?}, pull request step: {pull}");
+            let error = ended_to_start_again(result, pull, why).expect_err(&said);
+            let moved = error.downcast_ref::<StepMoved>().expect(&said);
+            assert_eq!(moved.why, why, "{said}");
+        }
+        let merged = ended_to_start_again(Ok(answered(true)), true, why);
+        assert_eq!(merged.unwrap(), answered(true));
+    }
+
     /// Issue #1600: moved while it runs, a pull request step's work is told to stop it handing
     /// on its round in progress, and its peer's answer is waited for: the review or CI-fix
     /// round that answer hands on goes with the move, for the peer it moves to. One that
-    /// finished meanwhile is done.
+    /// finished meanwhile is done. The same goes for one that starts again on its peer, which
+    /// its work is told: it waits for that answer with no limit (#4360).
     #[tokio::test]
     async fn a_moved_pull_request_step_waits_for_its_peer_to_hand_on_its_round() {
         let round = crate::pulls::MovedRound {
@@ -2131,19 +2268,22 @@ mod tests {
             provider: None,
             continued: 0,
         };
+        let why = "by you: w1 is overloaded";
         // Its peer answers only once told to stop.
-        let peer = |answer: Delivered| {
-            let (hand_over, told) = tokio::sync::oneshot::channel::<()>();
+        let moved = |answer: Delivered, again: bool| async move {
+            let (hand_over, mut told) = tokio::sync::mpsc::unbounded_channel();
             let work: Work = Box::pin(async move {
-                told.await.map_err(|_| anyhow!("never told to stop"))?;
+                let said = told.recv().await;
+                let said = said.ok_or_else(|| anyhow!("never told to stop"))?;
+                assert_eq!(said, again, "whether it starts again there");
                 Ok(answer)
             });
-            (hand_over, work)
-        };
-        let why = "by you: w1 is overloaded";
-        let moved = |(hand_over, work)| async move {
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            stop.send(why.to_owned()).unwrap();
+            let why = why.to_owned();
+            let (_elsewhere, stays) = tokio::sync::oneshot::channel();
+            let again = again.then_some(stays);
+            let pull = true;
+            stop.send(Stop { why, pull, again }).unwrap();
             unless_stopped(work, stopped, Some(hand_over)).await
         };
 
@@ -2151,16 +2291,48 @@ mod tests {
             round: Some(Box::new(round.clone())),
             ..Delivered::default()
         };
-        let error = moved(peer(stopped)).await.unwrap_err();
-        let step_moved = error.downcast_ref::<StepMoved>().expect("moved");
-        assert_eq!(step_moved.why, why);
-        assert_eq!(step_moved.round.as_deref(), Some(&round));
-
         let done = Delivered {
             ok: true,
             output: "Pull request #7 was merged".into(),
             ..Delivered::default()
         };
-        assert_eq!(moved(peer(done.clone())).await.unwrap(), done);
+        for again in [false, true] {
+            let error = moved(stopped.clone(), again).await.unwrap_err();
+            let step_moved = error.downcast_ref::<StepMoved>().expect("moved");
+            assert_eq!(step_moved.why, why);
+            assert_eq!(step_moved.round.as_deref(), Some(&round));
+            assert_eq!(moved(done.clone(), again).await.unwrap(), done);
+        }
+    }
+
+    /// Issue #4360: a step waiting for its peer to stop it, to start again there, moves to
+    /// another peer without that answer once its owner says so: its peer may be away. A pull
+    /// request step's work is told so, and answers as for any move.
+    #[tokio::test]
+    async fn a_step_starting_again_that_moves_elsewhere_no_longer_waits_for_its_peer() {
+        for pull in [false, true] {
+            let (hand_over, mut told) = tokio::sync::mpsc::unbounded_channel();
+            // Its peer never answers the stop to start it again.
+            let work: Work = Box::pin(async move {
+                while told.recv().await != Some(false) {}
+                if !pull {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Delivered::default())
+            });
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let (elsewhere, moves) = tokio::sync::oneshot::channel();
+            let why = "by you: it says nothing".to_owned();
+            let again = Some(moves);
+            stop.send(Stop { why, pull, again }).unwrap();
+            let mut moved = Box::pin(unless_stopped(work, stopped, Some(hand_over)));
+            assert!(futures_util::poll!(&mut moved).is_pending());
+            elsewhere.send(()).unwrap();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(5), moved)
+                .await
+                .expect("it no longer waits")
+                .unwrap_err();
+            assert!(error.is::<StepMoved>(), "{error:#}");
+        }
     }
 }

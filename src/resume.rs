@@ -1595,6 +1595,7 @@ impl Resumed {
         Resume {
             finished: self.finished.clone(),
             sent: BTreeMap::new(),
+            clocks: BTreeMap::new(),
             automatic: false,
             avoid: BTreeMap::new(),
             escalated: BTreeMap::new(),

@@ -779,9 +779,10 @@ impl Inner {
             .and_then(|d| d.current().ok())
             .and_then(|p| p.budgets.timeout_secs.map(|s| (p.label(), s)));
         match limit {
-            Some((label, secs)) => tokio::time::timeout(Duration::from_secs(secs), work)
+            // In awake time: waking never ends a task for the time its machine slept.
+            Some((label, secs)) => crate::awake::timeout(Duration::from_secs(secs), work)
                 .await
-                .unwrap_or_else(|_| {
+                .unwrap_or_else(|| {
                     let detail = format!(
                         "stopped after {} minutes: {label}'s budget allows no longer a task",
                         secs.div_ceil(60)
@@ -2020,6 +2021,8 @@ Your task:
         let mut failed_before = Vec::<String>::new();
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
+        // Why the last attempt ended, when its model stopped answering (#4360).
+        let mut silent_before = None::<String>;
         let mut stopped = None;
         // The model that did the work, its effort and its context window: the latest
         // attempt's, as its provider says. What the attempts used, added up.
@@ -2047,17 +2050,24 @@ Your task:
         let mut current = asked.clone();
         // A fan-in's attempt moved to the plan's code model: its answer's details are its own.
         let mut new_route = false;
+        // The current attempt's reporter: another run of the attempt keeps its time asleep.
+        let mut reporter: Option<ActivityReporter> = None;
         while used < attempts || resolving_update || fallback_progress.is_some() || going_past {
             let resolving = std::mem::take(&mut resolving_update);
             let switching = fallback_progress.take();
             let past = std::mem::take(&mut going_past);
-            if !resolving && switching.is_none() && !past {
+            let silent = silent_before.take();
+            let goes_on = resolving || switching.is_some() || past;
+            if !goes_on {
                 used += 1;
             }
             // Its first attempt's work is the kept work as it was: no model runs (#2176).
-            let kept = kept_as_is && used == 1 && !resolving && switching.is_none() && !past;
+            let kept = kept_as_is && used == 1 && !goes_on;
             let text = match (switching, attempts, used) {
                 _ if kept => "committing its kept work as it was, without the model".to_owned(),
+                (None, n, k) if let Some(why) = &silent => {
+                    format!("{why}; attempt {k} of {n} starts")
+                }
                 (Some(text), _, _) => text,
                 _ if resolving => {
                     "the model is resolving conflicts from the repository update".to_owned()
@@ -2076,7 +2086,7 @@ Your task:
                     failed_before.join(", ")
                 ),
             };
-            let progress = Progress {
+            let mut progress = Progress {
                 attempt: Some(used),
                 attempts: Some(attempts),
                 // Its timeout leaves out the time it resolves conflicts (#1943).
@@ -2094,72 +2104,121 @@ Your task:
                 log.push(EventKind::Tool, Some(false), note);
             }
             self.send_progress(id, task_id, progress.clone());
-            let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)
-                .then(|| ActivityReporter::logging(log.clone()));
+            let copilot = prompt.provider == Provider::Copilot;
+            let earlier = reporter.take().filter(|_| goes_on);
+            reporter = (!task.question_only && !kept).then(|| {
+                let next = match &earlier {
+                    Some(earlier) => earlier.going_on(log.clone()),
+                    None => ActivityReporter::logging(log.clone()),
+                };
+                if copilot { next } else { next.without_events() }
+            });
+            self.report_sleeps_to(id, task_id, reporter.clone());
+            // Only Copilot reports what its model does.
+            let activity = reporter.clone().filter(|_| copilot);
             let ran = if kept {
                 Ok(crate::llm::Ran::new(
                     crate::evidence::KEPT_WORK_COMMITTED,
                     None,
                 ))
             } else {
-                let timing = timings.recorder(used);
-                if let Some(tools) = &tools {
-                    timing.count_tools(tools.clone());
-                }
-                ctx.timing = Some(timing.clone());
-                let model_started = std::time::Instant::now();
-                let run = async {
-                    if let Some(activity) = &activity {
-                        activity
-                            .during(
-                                executor.execute_with_activity(&prompt, &ctx, Some(activity)),
-                                |activity| {
-                                    self.send_progress(
-                                        id,
-                                        task_id,
-                                        Progress {
-                                            activity: Some(activity),
-                                            ..progress.clone()
-                                        },
-                                    );
-                                },
-                            )
-                            .await
-                    } else if let Some(tools) = &tools {
-                        // In words too: an older requester reads only the text.
-                        let send = |summary: crate::tool_progress::ToolSummary| {
-                            let progress = Progress {
-                                text: summary.describe(),
-                                tools: Some(summary),
-                                ..progress.clone()
-                            };
-                            self.send_progress(id, task_id, progress);
-                        };
-                        tools.during(executor.execute(&prompt, &ctx), send).await
-                    } else {
-                        executor.execute(&prompt, &ctx).await
+                loop {
+                    let timing = timings.recorder(used);
+                    if let Some(tools) = &tools {
+                        timing.count_tools(tools.clone());
                     }
-                };
-                // The machine's load while the model runs, sampled as it runs.
-                let machine = self.machine.as_ref();
-                let ran = crate::llm::timing::sampling_load(
-                    &timing,
-                    || machine.map(crate::check_slots::Machine::load_now),
-                    run,
-                )
-                .await;
-                timings.ran(used, model_started, std::time::Instant::now());
-                ctx.timing = None;
-                ran
+                    ctx.timing = Some(timing.clone());
+                    let model_started = std::time::Instant::now();
+                    let run = async {
+                        if let Some(reporter) = &reporter {
+                            reporter
+                                .during_limited(
+                                    executor.execute_with_activity(&prompt, &ctx, Some(reporter)),
+                                    |activity| {
+                                        self.send_progress(
+                                            id,
+                                            task_id,
+                                            Progress {
+                                                activity: Some(activity),
+                                                ..progress.clone()
+                                            },
+                                        );
+                                    },
+                                )
+                                .await
+                        } else if let Some(tools) = &tools {
+                            // In words too: an older requester reads only the text.
+                            let send = |summary: crate::tool_progress::ToolSummary| {
+                                let progress = Progress {
+                                    text: summary.describe(),
+                                    tools: Some(summary),
+                                    ..progress.clone()
+                                };
+                                self.send_progress(id, task_id, progress);
+                            };
+                            tools.during(executor.execute(&prompt, &ctx), send).await
+                        } else {
+                            executor.execute(&prompt, &ctx).await
+                        }
+                    };
+                    // The machine's load while the model runs, sampled as it runs.
+                    let machine = self.machine.as_ref();
+                    let ran = crate::llm::timing::sampling_load(
+                        &timing,
+                        || machine.map(crate::check_slots::Machine::load_now),
+                        run,
+                    )
+                    .await;
+                    timings.ran(used, model_started, std::time::Instant::now());
+                    ctx.timing = None;
+                    // A session that didn't answer after a sleep: the attempt starts over on what
+                    // it left, without using a try (#4360).
+                    let (Err(error), Some(reporter)) = (&ran, &reporter) else {
+                        break ran;
+                    };
+                    if !reporter.starts_over(error) {
+                        break ran;
+                    }
+                    self.workspaces.end_session(&ctx.workspace);
+                    let why = format!("{error:#}");
+                    prompt.prompt = self
+                        .resume_after_stop(
+                            task_id,
+                            &prompt.prompt,
+                            &why,
+                            worktree.as_ref(),
+                            activity.as_ref(),
+                        )
+                        .await;
+                    progress.text = started_over(&why, (used, attempts));
+                    self.send_progress(
+                        id,
+                        task_id,
+                        Progress {
+                            activity: Some(reporter.summary()),
+                            ..progress.clone()
+                        },
+                    );
+                }
             };
+            // A session that stopped answering: what it left running goes before anything else
+            // works in its folder.
+            let silent = ran
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::llm::ModelSilent>());
+            if silent {
+                self.workspaces.end_session(&ctx.workspace);
+            }
             let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
                 Err(error) if task.question_only => return Err(error),
                 // A provider failure goes on on the next route its release passed on. With
                 // none it can run on, and no switch yet, it is handled as before: retried.
+                // A silent model's attempt is a try, so it is always retried.
                 Err(error)
                     if routes.len() >= 2
+                        && !silent
                         && AttemptEnd::stopped(&error) != AttemptEnd::ModelTimedOut
                         && (tried.len() > 1
                             || next_fallback(
@@ -2252,6 +2311,7 @@ Your task:
                         used + 1
                     ));
                     stopped_before = true;
+                    silent_before = silent.then(|| why.clone());
                     prompt.prompt = self
                         .resume_after_stop(
                             task_id,
@@ -2297,7 +2357,11 @@ Your task:
                             .await;
                         continue;
                     }
-                    stopped = Some(format!("the model's run stopped: {e:#}"));
+                    stopped = Some(if silent {
+                        format!("{e:#}")
+                    } else {
+                        format!("the model's run stopped: {e:#}")
+                    });
                     reports.push(format!("{e:#}"));
                     results.clear();
                     break;
@@ -2981,6 +3045,15 @@ Your task:
     }
 }
 
+/// What a step's progress says once attempt `used` of `attempts` started over for `why`: it is
+/// no new try.
+pub(super) fn started_over(why: &str, (used, attempts): (u32, u32)) -> String {
+    match attempts {
+        1 => format!("{why}; the model goes on in a new session"),
+        n => format!("{why}; attempt {used} of {n} goes on in a new session"),
+    }
+}
+
 pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
     for note in notes {
         output.truncate(output.trim_end().len());
@@ -3237,6 +3310,473 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ran;
+    use crate::protocol::Message;
+
+    const WHY: &str = "no activity for 25 min: the model session stopped answering";
+
+    /// A model whose first `silent` runs each change a file and then send no more events. It
+    /// keeps each run's prompt and what the file held when it started.
+    struct FallsSilent {
+        silent: usize,
+        fell: tokio::sync::Notify,
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+        /// Held by the session that runs.
+        folder: tokio::sync::Mutex<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for FallsSilent {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            unreachable!("a step's runs report their activity")
+        }
+
+        async fn execute_with_activity(
+            &self,
+            task: &LlmTask,
+            ctx: &TaskContext,
+            activity: Option<&ActivityReporter>,
+        ) -> Result<Ran> {
+            let _alone = self
+                .folder
+                .try_lock()
+                .expect("no other session is in the folder");
+            let file = ctx.workspace.join("a.txt");
+            let held = std::fs::read_to_string(&file)?;
+            let run = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((task.prompt.clone(), held.clone()));
+                seen.len()
+            };
+            std::fs::write(&file, format!("{held}run {run}\n"))?;
+            activity.unwrap().record(None, |summary| summary.edits += 1);
+            if run <= self.silent {
+                self.fell.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(Ran::new("done", None))
+        }
+    }
+
+    /// A peer that runs `model` for a boss in its folder `app`, which is `repo`: the boss, and
+    /// what the peer sends it.
+    async fn worker_of(
+        model: Arc<dyn Executor>,
+        repo: &Path,
+        data: &Path,
+        worktrees: &Path,
+    ) -> (
+        Agent,
+        EndpointId,
+        tokio::sync::mpsc::UnboundedReceiver<Message>,
+    ) {
+        let boss = iroh::SecretKey::generate().public();
+        let mut config = crate::agent::tests::local_peer("worker");
+        config.executor = Some(model);
+        config.worktrees_dir = worktrees.to_owned();
+        config.shares = crate::shares::ShareStore::with_data(data.to_owned());
+        config
+            .shares
+            .add_with("app", repo, Access::Full, BTreeMap::new(), true)
+            .unwrap();
+        let mut entry = crate::agent::tests::grant("boss", boss, "app");
+        entry.access = Access::Full;
+        config.trust.allow(entry);
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        let sent = crate::agent::connections::tests::connected_peer(&agent, boss, 1);
+        (agent, boss, sent)
+    }
+
+    fn step(prompt: &str, attempts: u32) -> LlmTask {
+        let mut task = LlmTask::new(Provider::Copilot, prompt);
+        task.share = Some("app".to_owned());
+        task.attempts = Some(attempts);
+        task
+    }
+
+    /// Serves a step of three attempts whose first `silent` fall silent: how it went, its
+    /// progress, and what each of its runs got.
+    async fn serve_a_silent_step(silent: usize) -> (Served, Vec<Progress>, Vec<(String, String)>) {
+        let repo = crate::worktree::tests::repo().await;
+        let (data, worktrees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let model = Arc::new(FallsSilent {
+            silent,
+            fell: tokio::sync::Notify::new(),
+            seen: std::sync::Mutex::default(),
+            folder: tokio::sync::Mutex::new(()),
+        });
+        let (agent, boss, mut sent) =
+            worker_of(model.clone(), repo.path(), data.path(), worktrees.path()).await;
+        let task = step("change a.txt", 3);
+        let (_cancel, cancelled) = oneshot::channel();
+        let serving = agent
+            .inner
+            .serve_task(&boss, "boss", 7, task, None, cancelled);
+        let clock = async {
+            for _ in 0..silent {
+                model.fell.notified().await;
+                crate::llm::tests::pass_the_silence_limit().await;
+            }
+        };
+        let ((served, ..), ()) = tokio::join!(serving, clock);
+        let progress = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::TaskProgress { progress, .. } => Some(progress),
+                _ => None,
+            })
+            .collect();
+        agent.shutdown().await;
+        let seen = model.seen.lock().unwrap().clone();
+        (served.unwrap(), progress, seen)
+    }
+
+    /// #4360: a step's attempt ends once its model was silent for 25 minutes, its session
+    /// gone, and the next starts from its work with the reason on the card. Meanwhile the
+    /// step's progress says how long the model has been silent.
+    #[tokio::test]
+    async fn a_step_whose_model_falls_silent_goes_on_in_its_next_attempt_and_says_why() {
+        let (served, progress, seen) = serve_a_silent_step(1).await;
+        assert!(served.ok, "{:?}", served.stopped);
+        assert_eq!(served.stopped, None);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(
+            seen[1].1, "one\nrun 1\n",
+            "the first attempt's work was kept"
+        );
+        assert!(seen[1].0.contains(WHY), "{}", seen[1].0);
+        let card = format!("{WHY}; attempt 2 of 3 starts");
+        assert!(
+            progress.iter().any(|sent| sent.text == card),
+            "{progress:?}"
+        );
+        let longest = progress
+            .iter()
+            .filter_map(|sent| sent.activity.as_ref()?.silent_secs)
+            .max();
+        assert!(longest.is_some_and(|secs| secs > 20 * 60), "{longest:?}");
+    }
+
+    /// #4360: with no attempt left, a step whose model fell silent fails with the same reason
+    /// and promises no other.
+    #[tokio::test]
+    async fn a_step_whose_model_falls_silent_on_its_last_attempt_fails_with_the_reason() {
+        let (served, progress, seen) = serve_a_silent_step(3).await;
+        assert!(!served.ok);
+        assert_eq!(served.stopped.as_deref(), Some(WHY));
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let mut cards: Vec<_> = progress
+            .iter()
+            .map(|sent| sent.text.as_str())
+            .filter(|text| text.contains(WHY))
+            .collect();
+        cards.dedup();
+        assert_eq!(
+            cards,
+            [2, 3].map(|next| format!("{WHY}; attempt {next} of 3 starts"))
+        );
+    }
+
+    /// A model that waits on a build in each run. Of a step that "freezes", the first `freezes`
+    /// sessions answer no probe and never end. Every other session answers.
+    struct Freezes {
+        freezes: usize,
+        /// A permit for each session that came to rest.
+        rests: tokio::sync::Semaphore,
+        /// Closed once the sessions that answer may finish.
+        build: tokio::sync::Semaphore,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Freezes {
+        fn new(freezes: usize) -> Arc<Self> {
+            Arc::new(Self {
+                freezes,
+                rests: tokio::sync::Semaphore::new(0),
+                build: tokio::sync::Semaphore::new(0),
+                prompts: std::sync::Mutex::default(),
+            })
+        }
+
+        async fn at_rest(&self, sessions: u32) {
+            self.rests.acquire_many(sessions).await.unwrap().forget();
+        }
+
+        /// The prompts of the runs of the step that `kind`.
+        fn prompts_of(&self, kind: &str) -> Vec<String> {
+            let prompts = self.prompts.lock().unwrap();
+            let of_kind = prompts.iter().filter(|prompt| prompt.contains(kind));
+            of_kind.cloned().collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for Freezes {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            unreachable!("a step's runs report their activity")
+        }
+
+        async fn execute_with_activity(
+            &self,
+            task: &LlmTask,
+            _: &TaskContext,
+            activity: Option<&ActivityReporter>,
+        ) -> Result<Ran> {
+            self.prompts.lock().unwrap().push(task.prompt.clone());
+            let run = self.prompts_of("this step freezes").len();
+            let frozen = task.prompt.contains("this step freezes") && run <= self.freezes;
+            let activity = activity.unwrap();
+            let _probed = activity.probed_by(move || async move { !frozen });
+            if frozen {
+                self.rests.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            activity.call_started("build", crate::llm::CallTimeout::Unlimited);
+            self.rests.add_permits(1);
+            let _closed = self.build.acquire().await;
+            Ok(Ran::new("done", None))
+        }
+    }
+
+    /// #4360: of two steps running as the machine sleeps, the one whose session answers goes
+    /// on, and the other starts its attempt over without using a try, its card saying why. A
+    /// second freeze in that attempt uses one, found by a probe or by the silence limit.
+    #[tokio::test]
+    async fn after_a_sleep_only_the_step_whose_session_froze_starts_over_and_once_without_a_try() {
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+        const ASLEEP: &str = "the machine slept and the model session didn't answer";
+        for sleeps_again in [true, false] {
+            let repo = crate::worktree::tests::repo().await;
+            let (data, worktrees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let model = Freezes::new(2);
+            let (agent, boss, mut sent) =
+                worker_of(model.clone(), repo.path(), data.path(), worktrees.path()).await;
+            let (_cancel, cancelled) = oneshot::channel();
+            let task = step("this step answers", 3);
+            let answers = agent
+                .inner
+                .serve_task(&boss, "boss", 7, task, None, cancelled);
+            let (_cancel, cancelled) = oneshot::channel();
+            let task = step("this step freezes", 3);
+            let freezes = agent
+                .inner
+                .serve_task(&boss, "boss", 8, task, None, cancelled);
+            let clock = async {
+                model.at_rest(2).await;
+                crate::llm::tests::sleep_through(7 * HOUR).await;
+                model.at_rest(1).await;
+                if sleeps_again {
+                    crate::llm::tests::sleep_through(2 * HOUR).await;
+                } else {
+                    crate::llm::tests::pass_the_silence_limit().await;
+                }
+                model.at_rest(1).await;
+                model.build.close();
+            };
+            let ((answers, ..), (freezes, ..), ()) = tokio::join!(answers, freezes, clock);
+            let mut progress: BTreeMap<u64, Vec<Progress>> = BTreeMap::new();
+            while let Ok(message) = sent.try_recv() {
+                if let Message::TaskProgress {
+                    task_id,
+                    progress: sent,
+                } = message
+                {
+                    progress.entry(task_id).or_default().push(sent);
+                }
+            }
+            agent.shutdown().await;
+
+            let (answers, freezes) = (answers.unwrap(), freezes.unwrap());
+            assert!(answers.ok && freezes.ok, "{:?}", freezes.stopped);
+            assert_eq!(answers.evidence.attempts, 1);
+            assert_eq!(freezes.evidence.attempts, 2);
+            assert_eq!(model.prompts_of("this step answers").len(), 1);
+            let prompts = model.prompts_of("this step freezes");
+            assert_eq!(prompts.len(), 3);
+            assert!(prompts[1].contains(ASLEEP), "{}", prompts[1]);
+
+            let cards = |id: u64| {
+                let mut cards: Vec<_> = progress[&id]
+                    .iter()
+                    .map(|sent| sent.text.as_str())
+                    .filter(|text| text.contains("new session") || text.contains("starts"))
+                    .collect();
+                cards.dedup();
+                cards
+            };
+            let second = if sleeps_again { ASLEEP } else { WHY };
+            assert_eq!(cards(7), Vec::<&str>::new());
+            assert_eq!(
+                cards(8),
+                [
+                    format!("{ASLEEP}; attempt 1 of 3 goes on in a new session"),
+                    format!("{second}; attempt 2 of 3 starts"),
+                ]
+            );
+            let over = progress[&8]
+                .iter()
+                .find(|sent| sent.text.contains("new session"))
+                .unwrap();
+            assert_eq!(over.attempt, Some(1));
+            let slept = over.activity.as_ref().unwrap().slept_secs.unwrap();
+            let off = Duration::from_secs(slept).abs_diff(7 * HOUR);
+            assert!(off <= 2 * crate::awake::TICK, "{slept}");
+        }
+    }
+
+    /// #4360: a freeze in a sleep doesn't fail a step that has a single attempt.
+    #[tokio::test]
+    async fn a_step_with_one_attempt_goes_on_after_its_session_froze_in_a_sleep() {
+        let repo = crate::worktree::tests::repo().await;
+        let (data, worktrees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let model = Freezes::new(1);
+        let (agent, boss, _sent) =
+            worker_of(model.clone(), repo.path(), data.path(), worktrees.path()).await;
+        let (_cancel, cancelled) = oneshot::channel();
+        let task = step("this step freezes", 1);
+        let serving = agent
+            .inner
+            .serve_task(&boss, "boss", 7, task, None, cancelled);
+        let clock = async {
+            model.at_rest(1).await;
+            crate::llm::tests::sleep_through(Duration::from_secs(60 * 60)).await;
+            model.at_rest(1).await;
+            model.build.close();
+        };
+        let ((served, ..), ()) = tokio::join!(serving, clock);
+        agent.shutdown().await;
+        let served = served.unwrap();
+        assert!(served.ok, "{:?}", served.stopped);
+        assert_eq!(served.evidence.attempts, 1);
+    }
+
+    /// #4360: a sleep while the runtime runs a step's checks counts too, and is reported at
+    /// once on the step's card.
+    #[tokio::test]
+    async fn a_sleep_during_a_steps_checks_adds_to_its_time_asleep() {
+        let (agent, _events) = Agent::bind(crate::agent::tests::local_peer("worker"))
+            .await
+            .unwrap();
+        let boss = iroh::SecretKey::generate().public();
+        let mut sent = crate::agent::connections::tests::connected_peer(&agent, boss, 1);
+        let reporter = ActivityReporter::default();
+        reporter.add_sleep(Duration::from_secs(100));
+        let slot = agent.try_work_in_progress().unwrap();
+        let served = crate::agent::ServedTask {
+            cancel: None,
+            plan_step: true,
+            repair: false,
+            label: None,
+            awaiting_replay: None,
+            named: None,
+            branch: None,
+            sessions: Default::default(),
+            work: crate::agent::peer_upgrade::WorkSlot::new(slot),
+            checks_tool: None,
+            opening_warning: None,
+            conflicts: None,
+            log: None,
+            reporter: Default::default(),
+        };
+        let inner = &agent.inner;
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .insert((boss, 7), served);
+        inner.report_sleeps_to(&boss, 7, Some(reporter));
+        let checking = Progress::new(Phase::Checking, "running check test");
+        inner.send_progress(&boss, 7, checking);
+        tokio::select! {
+            never = inner.count_sleeps(&boss, 7) => match never {},
+            () = async {
+                tokio::task::yield_now().await;
+                crate::llm::tests::sleep_through(Duration::from_secs(1000)).await;
+            } => {}
+        }
+        let last = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::TaskProgress { progress, .. } => Some(progress),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(last.text, "running check test");
+        let slept = last.activity.unwrap().slept_secs.unwrap();
+        assert!((1085..=1100).contains(&slept), "{slept}");
+        inner.served.lock().unwrap().running.clear();
+        agent.shutdown().await;
+    }
+
+    /// #4360: a pull request step runs no model and no check while it waits between its
+    /// rounds, and says a sleep then too, in a total of its own: not again what its last
+    /// round's attempt slept.
+    #[tokio::test]
+    async fn a_sleep_between_a_pull_request_steps_rounds_is_reported_too() {
+        let (agent, _events) = Agent::bind(crate::agent::tests::local_peer("worker"))
+            .await
+            .unwrap();
+        let boss = iroh::SecretKey::generate().public();
+        let mut sent = crate::agent::connections::tests::connected_peer(&agent, boss, 1);
+        let round = ActivityReporter::default();
+        round.add_sleep(Duration::from_secs(5000));
+        let slot = agent.try_work_in_progress().unwrap();
+        let served = crate::agent::ServedTask {
+            cancel: None,
+            plan_step: true,
+            repair: false,
+            label: None,
+            awaiting_replay: None,
+            named: None,
+            branch: None,
+            sessions: Default::default(),
+            work: crate::agent::peer_upgrade::WorkSlot::new(slot),
+            checks_tool: None,
+            opening_warning: None,
+            conflicts: None,
+            log: None,
+            reporter: round,
+        };
+        let inner = &agent.inner;
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .insert((boss, 7), served);
+        inner.report_sleeps_to(&boss, 7, None);
+        let waiting = "waiting for the pull request's checks";
+        inner.send_progress(&boss, 7, Progress::new(Phase::Running, waiting));
+        tokio::select! {
+            never = inner.count_sleeps(&boss, 7) => match never {},
+            () = async {
+                tokio::task::yield_now().await;
+                crate::llm::tests::sleep_through(Duration::from_secs(1000)).await;
+            } => {}
+        }
+        let slept: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::TaskProgress { progress, .. } => Some(progress),
+                _ => None,
+            })
+            .filter_map(|said| Some((said.text, said.activity?.slept_secs?)))
+            .collect();
+        let [(text, secs)] = &slept[..] else {
+            panic!("{slept:?}");
+        };
+        assert_eq!(text, waiting);
+        assert!((985..=1000).contains(secs), "{secs}");
+        inner.served.lock().unwrap().running.clear();
+        agent.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_step_reuses_fmt_and_clippy_only_on_the_tree_the_tool_checked() {

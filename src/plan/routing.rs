@@ -430,8 +430,10 @@ pub(super) async fn unless_moved(
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
 /// agent stops again, and a task doesn't keep this agent from restarting while it waits. A
-/// pull request step's (`pull`: the run's pauses, and the stop that hands on a round in
-/// progress) goes as [`pausing_rounds`] says. Its task's peer tells `clock` when the task runs
+/// step that stops on its peer to move has a `stop`: a pull request step's comes with the run's
+/// pauses and hands on a round in progress, as [`pausing_rounds`] says; another's waits for its
+/// peer to stop it before it starts again there (#4360). Its task's peer tells `clock` when the
+/// task runs
 /// there (see [`StepClock::at_member`]), and the run's `ledger` what it does. `resend` tells
 /// whether it may still be sent to that peer (see [`super::own_peer::send_check`]).
 #[allow(clippy::too_many_arguments)]
@@ -445,7 +447,10 @@ pub(super) fn rejoin(
     step: &str,
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
-    pull: Option<(&RunPauses, tokio::sync::oneshot::Receiver<()>)>,
+    stop: Option<(
+        Option<&RunPauses>,
+        tokio::sync::mpsc::UnboundedReceiver<bool>,
+    )>,
     clock: &StepClock,
 ) -> (String, Work) {
     let peer = sent
@@ -465,10 +470,11 @@ pub(super) fn rejoin(
             // Its attempts' activity logs are kept as they come, with its peer (#2783).
             let report = ledger.activity().keeping(step, &sent.peer, report);
             let report = clock.clone().reporting(report);
-            match pull {
-                Some((pauses, hand_over)) => {
+            match stop {
+                Some((Some(pauses), hand_over)) => {
                     pausing_rounds(delegation, pauses, step, report, hand_over)
                 }
+                Some((None, stop)) => Box::pin(delegation.stopping(stop).finish(report)),
                 None => Box::pin(delegation.finish(report)),
             }
         }
@@ -567,18 +573,17 @@ pub(super) async fn within_pauses<T>(
     let timed = async {
         match clock.limit() {
             None => work.await,
-            Some(secs) => crate::awake::timeout_tallied(
-                std::time::Duration::from_secs(secs),
-                || {
+            Some(secs) => {
+                let paused = || {
                     // Each look, before the tick is tallied, sees the step's hold as it is.
                     clock.hold(pauses.merge_hold(&id).is_some());
                     pauses.holds(&id) || !clock.runs()
-                },
-                |awake, counted| clock.tally(awake, counted),
-                work,
-            )
-            .await
-            .unwrap_or_else(|| Err(clock.timed_out(secs).into())),
+                };
+                tokio::select! {
+                    result = work => result,
+                    () = clock.run_out(secs, paused) => Err(clock.timed_out(secs).into()),
+                }
+            }
         }
     };
     tokio::select! {
@@ -590,17 +595,17 @@ pub(super) async fn within_pauses<T>(
 /// A pull request step's delegated work, whose peer makes no round and doesn't merge while
 /// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]), and is told
 /// to stop it, handing on a round in progress, once `hand_over` fires (see
-/// [`crate::agent::Delegation::handing_over`]).
+/// [`crate::agent::Delegation::stopping`]).
 pub(super) fn pausing_rounds(
     delegation: crate::agent::Delegation,
     pauses: &RunPauses,
     step: &str,
     progress: impl FnMut(Progress) + Send + 'static,
-    hand_over: tokio::sync::oneshot::Receiver<()>,
+    hand_over: tokio::sync::mpsc::UnboundedReceiver<bool>,
 ) -> Work {
     let (held, forward) = pauses.hold_flag(step);
     delegation.record_review_decisions(pauses);
-    let delegation = delegation.pause_with(held).handing_over(hand_over);
+    let delegation = delegation.pause_with(held).stopping(hand_over);
     Box::pin(async move {
         tokio::select! {
             result = delegation.finish(progress) => result,

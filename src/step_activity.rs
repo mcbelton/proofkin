@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +268,21 @@ impl AttemptLog {
     /// Logs an event of `kind` that happened now (see [`RoundLog::push`]).
     pub fn push(&self, kind: EventKind, ok: Option<bool>, text: &str) {
         self.0.lock().unwrap().push(kind, ok, text);
+    }
+
+    /// Logs that the machine slept, for `total` since the attempt's first start (#4360).
+    /// Sleeps with nothing logged between them share a line, so a machine that dozes on and
+    /// off doesn't push the older lines out.
+    pub(crate) fn slept(&self, total: Duration) {
+        const SLEPT: &str = "the machine slept, for";
+        let total = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+        let mut log = self.0.lock().unwrap();
+        log.lines.pop_if(|last| last.text.starts_with(SLEPT));
+        log.push(
+            EventKind::Other,
+            None,
+            &format!("{SLEPT} {} so far", crate::check_history::span(total)),
+        );
     }
 
     /// The log as it is now.

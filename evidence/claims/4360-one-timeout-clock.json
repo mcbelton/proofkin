@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STEP-TIMEOUT-4360",
+      "area": "plans",
+      "claim": "A step has one timeout clock for the task its peer runs, also across restarts of the boss (issue #4360). A step the boss takes up again at the same peer goes on with the clock its run kept, so it ends at its original limit and its card counts from its first start, after one restart or two in a row; the time the boss was gone counts as what the step did when it was last kept, so a wait, a pause or checks still don't count. A task sent anew has a clock of its own, and a run an earlier release saved, without clocks, still loads and resumes. The time the peer says its machine slept in the attempt (slept_secs, a total) is left out of the timeout and the card's time once, however often it is said, also after a restart or when the total starts anew in a round tried again, and not where the step's time didn't count anyway. An attempt started over after a failed probe keeps its clock. A step whose peer was away isn't ended at its limit until the peer's activity says how long it slept; a peer that says it didn't, or says no activity within two and a half minutes of being back, has its step ended.",
+      "tests": [
+        "lib::plan::step_clock::a_step_keeps_its_clock_and_its_limit_across_one_boss_restart_and_two_in_a_row",
+        "lib::plan::step_clock::a_restart_counts_the_time_the_boss_was_gone_as_what_the_step_did",
+        "lib::plan::step_clock::the_time_a_peer_slept_is_left_out_once_also_after_a_boss_restart",
+        "lib::plan::step_clock::a_sleep_is_left_out_also_when_its_peers_total_starts_anew",
+        "lib::plan::step_clock::a_peers_sleep_while_its_step_was_paused_isnt_left_out_twice",
+        "lib::plan::step_clock::an_attempt_started_over_after_a_failed_probe_keeps_its_clock",
+        "lib::plan::step_clock::a_step_isnt_ended_for_a_sleep_longer_than_the_time_it_had_left",
+        "lib::ui::a_running_runs_checkpoint_keeps_its_tasks_timeout_clocks",
+        "agents::a_step_taken_up_again_after_a_restart_goes_on_with_its_kept_timeout_clock"
+      ]
+    }
+  ]
+}

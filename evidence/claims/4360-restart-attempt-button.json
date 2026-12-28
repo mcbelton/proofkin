@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "restart-attempt-button",
+      "area": "plans",
+      "claim": "A running plan step's card offers Restart attempt (#4360) once its activity's silent_secs reaches 10 minutes, and not below that, on a step that isn't running, or by a long idle_secs without silent_secs. After asking, it sends the Move request with \"now\" and the step's own peer; it sends nothing if the step ended, moved or is active again by then. A refusal shows beside it in the server's words. While it is asked for, live updates keep it busy with the focus and a second press sends nothing; when it goes, its card has the focus. Once accepted, the silence of the stopped attempt doesn't offer it again.",
+      "tests": [
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

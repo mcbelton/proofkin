@@ -19,6 +19,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use activity::ActivityReporter;
+#[cfg(test)]
+pub(crate) use activity::CallTimeout;
+pub(crate) use activity::ModelSilent;
 pub use bridge::Bridge;
 pub use copilot::CopilotBackend;
 
@@ -851,16 +854,83 @@ pub struct SdkExecutor {
     /// The profile's models per provider: the default and the ones tasks may ask for
     /// (changed while it runs: see [`Executor::set_models`]).
     models: std::sync::RwLock<crate::models::Models>,
-    copilot: Option<CopilotBackend>,
-    bridge: Option<Bridge>,
+    copilot: Option<Shared<CopilotBackend>>,
+    bridge: Option<Shared<Bridge>>,
     accounts: Vec<(Provider, String)>,
+    /// What starts another provider process; none in a test's executor.
+    config: Option<ExecutorConfig>,
+}
+
+/// How often another provider process is tried, and how long apart: the network may take a
+/// while to return after a sleep.
+const REPLACE_TRIES: u32 = 6;
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A provider's process, which all runs share. One that stopped answering, after a sleep of the
+/// machine or not, is replaced for the runs after it (#4360); it ends with its last run.
+struct Shared<T> {
+    current: std::sync::RwLock<Arc<T>>,
+    replacing: tokio::sync::Mutex<()>,
+}
+
+impl<T> Shared<T> {
+    fn new(process: T) -> Self {
+        Self {
+            current: std::sync::RwLock::new(Arc::new(process)),
+            replacing: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn get(&self) -> Arc<T> {
+        self.current.read().unwrap().clone()
+    }
+
+    /// The process for a new run: another one, from `start`, once this one is `frozen`.
+    async fn working<Start>(
+        &self,
+        frozen: impl Fn(&T) -> bool,
+        start: impl Fn() -> Start,
+    ) -> Result<Arc<T>>
+    where
+        Start: Future<Output = Result<T>>,
+    {
+        let current = self.get();
+        if !frozen(&current) {
+            return Ok(current);
+        }
+        let _replacing = self.replacing.lock().await;
+        let current = self.get();
+        if !frozen(&current) {
+            return Ok(current);
+        }
+        let mut tries = 1;
+        let next = loop {
+            match start().await {
+                Ok(next) => break Arc::new(next),
+                Err(error) if tries == REPLACE_TRIES => {
+                    return Err(error.context("replacing the model process that stopped answering"));
+                }
+                Err(_) => tries += 1,
+            }
+            tokio::time::sleep(REPLACE_WAIT).await;
+        };
+        *self.current.write().unwrap() = next.clone();
+        Ok(next)
+    }
+}
+
+/// The providers of `providers` that run through the Node bridge.
+fn bridged(providers: &[Provider]) -> Vec<Provider> {
+    (providers.iter().copied())
+        .filter(|p| matches!(p, Provider::Claude | Provider::Codex))
+        .collect()
 }
 
 impl SdkExecutor {
     /// Starts this agent's own provider instances and verifies each is signed in;
     /// fails (with the `auth login` command to run) instead of using another account.
     pub async fn start(config: ExecutorConfig) -> Result<Arc<Self>> {
-        let mut providers = config.providers;
+        let mut providers = config.providers.clone();
         providers.sort();
         providers.dedup();
         let profile = &config.profile;
@@ -870,15 +940,11 @@ impl SdkExecutor {
         let copilot = if providers.contains(&Provider::Copilot) {
             let backend = CopilotBackend::start(profile.copilot_credentials()?).await?;
             accounts.push((Provider::Copilot, backend.account().await?));
-            Some(backend)
+            Some(Shared::new(backend))
         } else {
             None
         };
-        let bridged: Vec<Provider> = providers
-            .iter()
-            .copied()
-            .filter(|p| matches!(p, Provider::Claude | Provider::Codex))
-            .collect();
+        let bridged = bridged(&providers);
         let bridge = if bridged.is_empty() {
             None
         } else {
@@ -888,10 +954,10 @@ impl SdkExecutor {
                     tools.check(&profile.account_profile()?, provider).await?,
                 ));
             }
-            Some(Bridge::spawn_node(
+            Some(Shared::new(Bridge::spawn_node(
                 &config.bridge_script,
                 profile.bridge_env(&bridged)?,
-            )?)
+            )?))
         };
         Ok(Arc::new(Self {
             providers,
@@ -900,7 +966,39 @@ impl SdkExecutor {
             copilot,
             bridge,
             accounts,
+            config: Some(config),
         }))
+    }
+
+    /// Its Copilot CLI for a new run. Another one must be signed in to the same account.
+    async fn working_copilot(&self) -> Result<Arc<CopilotBackend>> {
+        let copilot = self.copilot.as_ref().context("Copilot isn't enabled")?;
+        let start = || async {
+            let config = (self.config.as_ref()).context("no profile to start it with")?;
+            let backend = CopilotBackend::start(config.profile.copilot_credentials()?).await?;
+            let account = (Provider::Copilot, backend.account().await?);
+            if !self.accounts.contains(&account) {
+                let account = account.1;
+                bail!("Copilot is signed in as {account} now; restart the agent to use it");
+            }
+            eprintln!("  copilot: started another CLI, as the last one stopped answering");
+            Ok(backend)
+        };
+        // Starting one is rare and its future large.
+        Box::pin(copilot.working(CopilotBackend::is_frozen, start)).await
+    }
+
+    /// Its Node bridge for a new run.
+    async fn working_bridge(&self) -> Result<Arc<Bridge>> {
+        let bridge = self.bridge.as_ref().context("no bridge is enabled")?;
+        let start = || async {
+            let config = (self.config.as_ref()).context("no profile to start it with")?;
+            let env = config.profile.bridge_env(&bridged(&self.providers))?;
+            let bridge = Bridge::spawn_node(&config.bridge_script, env)?;
+            eprintln!("  bridge: started another one, as the last one stopped answering");
+            Ok(bridge)
+        };
+        bridge.working(Bridge::is_frozen, start).await
     }
 
     /// Account each enabled provider is signed in as.
@@ -911,7 +1009,7 @@ impl SdkExecutor {
     /// The models this agent's Copilot account may use (none without Copilot).
     pub async fn copilot_models(&self) -> Result<Vec<crate::models::Offered>> {
         match &self.copilot {
-            Some(copilot) => copilot.list_models().await,
+            Some(_) => self.working_copilot().await?.list_models().await,
             None => Ok(Vec::new()),
         }
     }
@@ -920,7 +1018,7 @@ impl SdkExecutor {
     /// (the Node bridge stops when the executor is dropped).
     pub async fn stop(&self) {
         if let Some(copilot) = &self.copilot {
-            copilot.stop().await;
+            copilot.get().stop().await;
         }
     }
 
@@ -932,9 +1030,10 @@ impl SdkExecutor {
             providers: vec![Provider::Copilot],
             role: None,
             models: std::sync::RwLock::new(crate::models::Models::new()),
-            copilot: Some(copilot),
+            copilot: Some(Shared::new(copilot)),
             bridge: None,
             accounts: Vec::new(),
+            config: None,
         })
     }
 }
@@ -946,7 +1045,7 @@ impl Executor for SdkExecutor {
     }
 
     fn bridge_pid(&self) -> Option<u32> {
-        self.bridge.as_ref().and_then(Bridge::pid)
+        self.bridge.as_ref()?.get().pid()
     }
 
     fn set_models(&self, models: crate::models::Models) {
@@ -999,9 +1098,8 @@ impl Executor for SdkExecutor {
         // Images go only with a task a model runs, and only to a model that takes them (the
         // bridge checks it gives them to Claude and Codex).
         images::check_task(&task)?;
-        if !task.images.is_empty()
-            && let (Provider::Copilot, Some(copilot)) = (task.provider, &self.copilot)
-        {
+        if !task.images.is_empty() && task.provider == Provider::Copilot {
+            let copilot = self.working_copilot().await?;
             copilot.takes_images(task.model.as_deref()).await?;
         }
         if task.exact_effort
@@ -1038,9 +1136,8 @@ impl Executor for SdkExecutor {
         let run = async {
             let ran = match task.provider {
                 Provider::Copilot => {
-                    self.copilot
-                        .as_ref()
-                        .expect("enabled")
+                    self.working_copilot()
+                        .await?
                         .run(
                             task,
                             ctx.access,
@@ -1054,9 +1151,15 @@ impl Executor for SdkExecutor {
                         .await
                 }
                 Provider::Claude | Provider::Codex => {
-                    self.bridge
-                        .as_ref()
-                        .expect("enabled")
+                    let bridge = self.working_bridge().await?;
+                    let _probed = activity.map(|activity| {
+                        let bridge = bridge.clone();
+                        activity.probed_by(move || {
+                            let bridge = bridge.clone();
+                            async move { bridge.answers().await }
+                        })
+                    });
+                    bridge
                         .run_task(
                             task,
                             &ctx.workspace,
@@ -1095,8 +1198,50 @@ pub fn with_role(role: Option<&str>, task: &LlmTask) -> LlmTask {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Moves the clock past the silence that ends a run, once its model has fallen silent.
+    pub(crate) async fn pass_the_silence_limit() {
+        tokio::time::pause();
+        tokio::time::sleep(activity::SILENCE_LIMIT + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+    }
+
+    /// Has the machine sleep for `time`, and stay awake until its sessions were probed.
+    pub(crate) async fn sleep_through(time: std::time::Duration) {
+        tokio::time::pause();
+        crate::awake::fake::sleep(time);
+        tokio::time::sleep(crate::awake::TICK + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+    }
+
+    /// #4360: once a provider's process stopped answering, the runs after it share one other,
+    /// tried again while the network isn't back, and the runs on it keep it.
+    #[tokio::test(start_paused = true)]
+    async fn a_frozen_provider_process_is_replaced_once_for_the_runs_after_it() {
+        use std::cell::Cell;
+        let shared = Shared::new(Cell::new(false));
+        let started = Cell::new(0);
+        let start = || async {
+            started.set(started.get() + 1);
+            if started.get() == 1 {
+                bail!("the network isn't back");
+            }
+            Ok(Cell::new(false))
+        };
+        let first = shared.working(Cell::get, start).await.unwrap();
+        assert_eq!(started.get(), 0);
+        first.set(true);
+        let (one, other) = tokio::join!(
+            shared.working(Cell::get, start),
+            shared.working(Cell::get, start)
+        );
+        let (one, other) = (one.unwrap(), other.unwrap());
+        assert_eq!(started.get(), 2);
+        assert!(Arc::ptr_eq(&one, &other) && !Arc::ptr_eq(&one, &first));
+        assert!(Arc::ptr_eq(&one, &shared.get()));
+    }
 
     #[test]
     fn titles_end_at_a_sentence_or_a_word_never_mid_word() {
