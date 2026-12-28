@@ -263,7 +263,11 @@ impl GithubLookup {
             let signs_in = profile
                 .github_host()
                 .is_some_and(|own| own.eq_ignore_ascii_case(&asked));
-            let own = signs_in.then(|| profile.github().ok()).flatten();
+            // A digital worker's owner is read again here, and may have switched hosts since.
+            let own = signs_in
+                .then(|| profile.github().ok())
+                .flatten()
+                .filter(|credentials| credentials.host.eq_ignore_ascii_case(&asked));
             Some((profile, own))
         })
         .await
