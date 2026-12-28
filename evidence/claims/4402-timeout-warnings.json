@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-TIMEOUT-WARNINGS-1",
+      "area": "plans",
+      "claim": "The plan check warns without refusing a step when its explicit timeout or model default is below the measured p90 for its role in its folder (#4402). It uses passing steps across members for pinned and squad steps alike, needs at least ten passes, and skips steps with no role or no limit.",
+      "tests": [
+        "lib::plan::checking::the_plan_check_warns_only_below_the_measured_p90_including_the_model_default",
+        "lib::plan::checking::a_squad_timeout_warning_needs_ten_passes_for_that_role_in_that_folder"
+      ]
+    }
+  ]
+}

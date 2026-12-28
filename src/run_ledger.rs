@@ -694,6 +694,9 @@ pub struct Execution {
     /// Taken up again after the boss restarted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resumed_after_restart: bool,
+    /// Awake time charged to this placement's step timeout, when it had one (#4402).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counted_ms: Option<u64>,
     pub split: Split,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<Attempt>,
@@ -1415,6 +1418,19 @@ impl Ledger {
             ledger.with(|book| book.progress(&id, &progress));
             report(progress);
         }
+    }
+
+    /// Keep the timeout clock's own reading: the split can't distinguish a held merge
+    /// from other CI time, or a base merge from other task work.
+    pub(crate) fn counted(&self, id: &str, ms: u64) {
+        self.with(|book| {
+            if let Some(at) = book.live.get(id).and_then(|live| live.execution)
+                && let Some(step) = book.ledger.steps.get_mut(id)
+                && let Some(task) = step.executions.get_mut(at)
+            {
+                task.counted_ms = Some(ms);
+            }
+        });
     }
 
     /// Step `id`'s task on `member` ended with `result`, as `end` says, for `reason`.

@@ -9,8 +9,11 @@ use serde::Serialize;
 use super::finished_runs::base_patch;
 use super::holder_waits::{Holder, Presence, holder_of};
 use super::network::network_instruction;
-use super::parsing::{TODO_CLAIM, TODO_TASK, is_option, with_agent, without_code_spans};
+use super::parsing::{
+    TODO_CLAIM, TODO_TASK, is_option, timeout_text, with_agent, without_code_spans,
+};
 use super::pull_requests::{PullRequestRoutes, reviewer_problems};
+use super::role_times::{self, History};
 use super::{
     ANY_SQUAD, ClaimDef, Plan, Recipients, SquadStore, Step, StepState, Target, ancestors,
 };
@@ -901,6 +904,32 @@ fn m365_problems(
         .collect()
 }
 
+/// Compare the actual limit with the measured p90, not the five-minute boundary a draft
+/// would use. Only model steps have a provider default, never a pull request step.
+fn timeout_warning(step: &Step, history: &History) -> Option<String> {
+    let folder = step.share.as_deref()?;
+    let role = role_times::role(step)?;
+    let timeout = step
+        .timeout
+        .or_else(|| super::fan_in::default_timeout(step))?;
+    let times = history.get(folder)?.get(&role)?;
+    let p90 = times.p90_ms.div_ceil(1000);
+    if timeout >= p90 {
+        return None;
+    }
+    let role = role.name();
+    let limit = timeout_text(timeout);
+    let limit = match step.timeout {
+        Some(_) => format!("timeout={limit}"),
+        None => format!("default timeout of {limit}"),
+    };
+    Some(format!(
+        "{limit} is below {} for {role} steps in {folder} (p90 of the last {} passing steps)",
+        timeout_text(p90),
+        times.count
+    ))
+}
+
 /// Checks `plan` against what is known now (connected peers, their folders, checks
 /// and access, squads, knowledge and skills) so problems show before anything runs.
 pub fn preflight(
@@ -1134,6 +1163,14 @@ fn preflight_when(
     let unknown_peer = |name: &str| scheduling && recipients.trust.get_by_name(name).is_none();
     let offline =
         |name: &str| format!("{name} isn't connected now: each run waits up to an hour for it.");
+    let history = recipients.runs_dir.as_ref().map(|dir| {
+        let wanted = marked.steps.iter().filter_map(|step| {
+            step.timeout
+                .or_else(|| super::fan_in::default_timeout(step))?;
+            Some((step.share.as_deref()?, role_times::role(step)?))
+        });
+        role_times::measure(dir, wanted)
+    });
     for own in &marked.steps {
         if own.availability.is_some()
             && let Target::Peer(name) = &own.target
@@ -1159,6 +1196,11 @@ fn preflight_when(
                 _ => {}
             }
             continue;
+        }
+        if let Some(history) = &history
+            && let Some(message) = timeout_warning(own, history)
+        {
+            report(Some(own), false, message);
         }
         let step = &match with_agent(own, plan, skills) {
             Ok(step) => step,
@@ -4669,6 +4711,119 @@ ship after build pr #any:app",
             "it asks to change a path no task may change: {path} {why}. If it only reads or \
              mentions the path, name it after \"Read first:\", \"Follow\" or \"see\""
         )
+    }
+
+    fn save_review(runs: &std::path::Path, n: u64) {
+        use crate::run_ledger::{
+            Execution, RunLedger, Split, StepEnd, StepLedger, TaskEnd, VERSION,
+        };
+
+        let id = format!("run-{n}");
+        let plan = Plan::parse("audit @other:app Review the patch").unwrap();
+        let record = serde_json::json!({ "id": id, "steps": [{ "step": plan.steps[0] }] });
+        let ms = (64 + n) * 60_000;
+        let step = StepLedger {
+            ended: Some(StepEnd::Done),
+            executions: vec![Execution {
+                run: id.clone(),
+                member: "other".into(),
+                end: Some(TaskEnd::Finished),
+                split: Split {
+                    wall_ms: ms,
+                    model_ms: ms,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ledger = RunLedger {
+            version: VERSION,
+            run: id.clone(),
+            steps: BTreeMap::from([("audit".into(), step)]),
+            ..Default::default()
+        };
+        std::fs::create_dir(runs.join(&id)).unwrap();
+        std::fs::write(runs.join(&id).join("run.json"), record.to_string()).unwrap();
+        std::fs::write(
+            RunLedger::path(runs, &id),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn check_timeouts(runs: &std::path::Path, text: &str) -> Vec<String> {
+        let kb = KnowledgeBase::new(runs.join("kb"));
+        let skills = Skills::new(runs.join("skills"));
+        let mut peer = any_peer(
+            "w",
+            vec![Provider::Copilot, Provider::Claude],
+            &["app", "web"],
+        );
+        peer.shares[0].team = true;
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w".into()]).unwrap();
+        let recipients = Recipients {
+            runs_dir: Some(runs.to_owned()),
+            ..Default::default()
+        };
+        let plan = Plan::parse(text).unwrap();
+        preflight(&plan, &[peer], &squads, &kb, &skills, &recipients)
+            .into_iter()
+            .map(|p| {
+                assert!(!p.error && !p.info, "{p:?}");
+                format!("{}: {}", p.step.unwrap(), p.message)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_plan_check_warns_only_below_the_measured_p90_including_the_model_default() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 1..=10 {
+            save_review(dir.path(), n);
+        }
+        // The ninth of 65..=74 minutes is 73, not the 75 a drafter would round it up to.
+        let text = "audit @w:app timeout=45m Review it\n\
+                    review-equal @w:app timeout=73m Inspect it\n\
+                    review-above @w:app timeout=74m Inspect it\n\
+                    review-default @w:app Inspect it\n\
+                    review-unlimited @w:app using claude Inspect it\n\
+                    review-team team @w:app timeout=1m Inspect it";
+        assert_eq!(
+            check_timeouts(dir.path(), text),
+            [
+                "audit: timeout=45m is below 73m for review steps in app \
+                 (p90 of the last 10 passing steps)",
+                "review-default: default timeout of 1h is below 73m for review steps in app \
+                 (p90 of the last 10 passing steps)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_squad_timeout_warning_needs_ten_passes_for_that_role_in_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "review #dev:app timeout=1m Inspect it\n\
+                    review-web #dev:web timeout=1m Inspect it\n\
+                    patch #dev:app timeout=1m Fix it";
+        assert!(check_timeouts(dir.path(), text).is_empty());
+        for n in 1..=9 {
+            save_review(dir.path(), n);
+        }
+        save_review(dir.path(), 11);
+        std::fs::write(
+            crate::run_ledger::RunLedger::path(dir.path(), "run-11"),
+            "{",
+        )
+        .unwrap();
+        assert!(check_timeouts(dir.path(), text).is_empty());
+        save_review(dir.path(), 10);
+        assert_eq!(
+            check_timeouts(dir.path(), text),
+            ["review: timeout=1m is below 73m for review steps in app \
+              (p90 of the last 10 passing steps)"]
+        );
     }
 
     /// #2490: the plan check notes each review step with checks and one attempt (by its name or

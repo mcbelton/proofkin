@@ -648,11 +648,11 @@ pub(super) fn joins(step: &Step) -> bool {
     step.apply.len() > 1 && step.runs_model()
 }
 
-/// The timeout the runtime gives model step `step` when it sets no `timeout=`, in seconds: the
-/// longest one Copilot run, an attempt, may take. None for the other providers, whose runs
-/// have no limit of their own.
+/// For conventions checks, count the limit of one Copilot attempt when a model step sets
+/// no `timeout=`. Other providers and pull request steps have no such default.
 pub(super) fn default_timeout(step: &Step) -> Option<u64> {
-    (step.provider == Provider::Copilot).then_some(crate::llm::copilot::TASK_TIMEOUT.as_secs())
+    (step.runs_model() && step.provider == Provider::Copilot)
+        .then_some(crate::llm::copilot::TASK_TIMEOUT.as_secs())
 }
 
 /// The attempts `step`'s task makes: those its `attempts=` names, else a fan-in's

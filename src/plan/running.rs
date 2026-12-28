@@ -4171,6 +4171,9 @@ pub(crate) async fn run_plan_reporting(
                 };
                 let approve = plan.steps.iter().any(|step| step.id == id && step.approve);
                 let (end, reason) = ledger_end(agent, &peer, &result, taken, approve);
+                if let Some(ms) = clocks.get(&id).and_then(StepClock::counted_ms) {
+                    ctx.ledger.counted(&id, ms);
+                }
                 ctx.ledger.task_ended(&id, &peer, &result, end, reason);
                 machine_waits.remove(&id);
                 line.ended(&id);
@@ -6164,7 +6167,7 @@ mod tests {
         )
         .await;
         let dir = tempfile::tempdir().unwrap();
-        let text = "build @w1:app PROMPT-decaf: change the thing";
+        let text = "build @w1:app timeout=30m PROMPT-decaf: change the thing";
         let plan = Plan::parse(text).unwrap();
         let ctx = RunContext {
             run_id: Some("run-1".into()),
@@ -6202,6 +6205,7 @@ mod tests {
             ("w1", Some(crate::run_ledger::TaskEnd::Finished))
         );
         assert!(execution.task.is_some());
+        assert!(execution.counted_ms.is_some());
         assert_eq!(
             (execution.model.as_deref(), execution.effort.as_deref()),
             (Some("claude-opus-5.5"), Some("high"))

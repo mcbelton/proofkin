@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-ROLE-TIMES-1",
+      "area": "plans",
+      "claim": "The drafter sees each available folder's median, p90 and count for roles with at least ten passing steps, restricted to the requested project (#4402). Drafts get at least the p90 rounded up to five minutes or the higher convention minimum, up to seven days. The model is asked to allow more for large steps. Without history it gets no measured times section and uses its own estimate subject to convention minimums.",
+      "tests": [
+        "lib::plan_draft::the_prompt_gives_role_times_only_for_available_folders_and_ten_or_more_passes",
+        "lib::plan_draft::the_prompt_omits_measured_step_times_without_history",
+        "lib::plan_draft::a_drafted_fan_in_step_gets_the_conventions_timeout"
+      ]
+    }
+  ]
+}

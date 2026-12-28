@@ -114,6 +114,7 @@ mod restarts;
 pub mod retry_now;
 mod review_fixes;
 mod rework;
+pub mod role_times;
 mod round_moves;
 mod routing;
 mod running;
