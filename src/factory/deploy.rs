@@ -499,6 +499,8 @@ pub fn deploy(
                     folders: Vec::new(),
                     start_with_owner,
                     workiq: !bp.capabilities.workiq.is_empty(),
+                    mcp: Vec::new(),
+                    skills: Vec::new(),
                 },
             )
             .map_err(|e| conflict(format!("{e:#}")))?;
@@ -630,16 +632,12 @@ fn place(
             let mut mcp = BTreeMap::new();
             for asked in &bp.capabilities.mcp {
                 if let Some(offer) = theirs.mcp.get(&asked.server) {
-                    let mut offer = offer.clone();
-                    if !asked.tools.iter().any(|t| t == "*") {
-                        offer.tools = asked
-                            .tools
-                            .iter()
-                            .filter(|t| offer.allows_tool(t))
-                            .cloned()
-                            .collect();
-                    }
-                    mcp.insert(asked.server.clone(), offer);
+                    let given = if asked.tools.iter().any(|t| t == "*") {
+                        offer.clone()
+                    } else {
+                        offer.with_tools(&asked.tools)
+                    };
+                    mcp.insert(asked.server.clone(), given);
                 }
             }
             mine.shares.push(Share {

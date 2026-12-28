@@ -561,10 +561,14 @@ impl McpServer {
         Ok(())
     }
 
-    /// Whether it is offered to a task at `access`: not paused, its plugin (if any)
-    /// on, and enough access.
+    /// Whether tasks are offered it now: not paused, and its plugin (if any) on.
+    pub fn live(&self) -> bool {
+        !self.paused && !self.plugin_off
+    }
+
+    /// Whether it is offered to a task at `access`: [`McpServer::live`], and enough access.
     pub fn offered(&self, access: Access) -> bool {
-        !self.paused && !self.plugin_off && self.allows(access)
+        self.live() && self.allows(access)
     }
 
     /// Whether `other` starts or reaches the same server (command, arguments,
@@ -602,6 +606,32 @@ impl McpServer {
     /// Whether a task may call tool `tool` of the server.
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.tools.is_empty() || self.tools.iter().any(|t| t == tool)
+    }
+
+    /// It with just those of `tools` it offers. When it offers none of them, none are listed,
+    /// which means all of its tools: a caller that can't rule that out checks first.
+    pub fn with_tools(&self, tools: &[String]) -> Self {
+        Self {
+            tools: tools
+                .iter()
+                .filter(|tool| self.allows_tool(tool))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The tools it offers, by name: none when it offers every tool it has and only the server
+    /// knows them. Work IQ's are known.
+    pub fn known_tools(&self) -> Vec<String> {
+        use crate::workiq::changes::TOOLS;
+        use crate::workiq::gateway::DEFAULT_TOOLS;
+        if !self.workiq || !self.tools.is_empty() {
+            return self.tools.clone();
+        }
+        let changing: &[&str] = if self.changes { &TOOLS } else { &[] };
+        let known = DEFAULT_TOOLS.iter().chain(changing);
+        known.map(|tool| (*tool).to_owned()).collect()
     }
 
     fn validate_rules(&self, name: &str) -> Result<()> {

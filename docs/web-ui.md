@@ -302,35 +302,57 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   sign-ins (sign in to Copilot right there with a GitHub CLI account), in the folders you
   pick; choose **Online**, **Pause** or **Offline** (when idle or now) with the same menu
   as peers, choose whether they start with this agent,
-  change their role, providers, folders, Work IQ use and memory with **Edit…**,
+  change their role, providers, folders, MCP servers, Work IQ use, skills and memory with **Edit…**,
   set their **Models…** (your settings, or their own), read why one stopped on its own
   and when it starts again.
   - **New worker** asks for a name, **Role** (what it's for, as in the Agent factory), the
     providers and the folders. Each folder is one line: its name, its most access and its
-    path shortened (`~\…` under your home), with the full path in a tooltip. The intro says
-    what the dialog doesn't set: tools, skills and custom agents come from **Agent factory ›
-    Deploy**.
+    path shortened (`~\…` under your home), with the full path in a tooltip. It also gives a
+    worker, none by default:
+    - **Uses your Work IQ sign-in (reads Microsoft 365)**, shown when you're signed in to
+      Work IQ, else with the hint to sign in. Ticking a folder's Work IQ server (below) also
+      ticks it.
+    - **MCP servers** under each folder you tick: the servers that folder offers, each with
+      its tools. Tick the servers, and the tools, the worker gets; it never gets more than
+      the folder offers. Work IQ's server is offered for reading, and **It may also
+      make changes in Microsoft 365** is a separate choice, shown where the folder offers it,
+      that says each change still needs your sign-off.
+    - **Skills it follows:** pick from your skills, as the factory's Configure tab does. The
+      worker follows your skill by name, so it gets your changes to it.
+    - **Run a factory agent:** lists your agents with an active release and goes to that
+      agent's Deploy (folders, canary, start), which makes a new worker
+      ([what each gives](accounts-and-profiles.md#digital-workers)); an agent with no
+      release says why.
   - **Edit…** opens the same dialog as "Edit NAME" with **Save**, filled in with what the
-    worker has: role, providers, folders, Work IQ, memory (the knowledge topics in every
-    task, the lessons topic and the days lessons are kept) and **Starts with this agent**.
+    worker has: role, providers, folders, Work IQ, MCP servers, skills, memory (the knowledge
+    topics in every task, the lessons topic and the days lessons are kept) and **Starts with
+    this agent**. **Edit…** keeps what you leave unchanged and clears what you untick.
     The lessons topic is also one of the topics to tick: the worker gets its lessons with its
     tasks only when it is ticked.
     The name can't change. The worker keeps its key, squads and allowlist entries. Taking a
     folder off stops the worker sharing it. When a running worker reads a change only when it
     starts, its row says so and offers to restart it. A refused change (a provider you aren't
     signed in to, a folder you don't share, a role too long, Work IQ without your sign-in, a
-    topic you don't have) shows beside its field and keeps what you typed. For a worker that
-    runs a factory agent's release, the role, providers, models, folders and memory are
-    read-only, with "Set by release X of factory agent Y: change them there" and **Open
-    agent**, and its row has no **Models…**. The feed and the worker's audit log record each
-    change. (API: `PATCH /api/workers/{name}`, see
+    folder that doesn't offer an MCP server or tool, a skill you don't have, a topic you
+    don't have) shows beside its field, in the server's words, and keeps what you typed. For a
+    worker that runs a factory agent's release, the role, providers, models, folders, MCP
+    servers, skills and memory are read-only, with "Set by release X of factory agent Y: change
+    them there" and **Open agent**, and its row has no **Models…**. The feed and the worker's
+    audit log record each change. (API: `PATCH /api/workers/{name}`, see
     [digital workers](accounts-and-profiles.md#digital-workers).)
   - **The row's details line** names what the worker has, each part only when set, such as
-    "Work IQ · MCP: workiq (desk) · memory: glossary (+lessons) · models: its own · squads:
-    #a, #b", each with a tooltip.
+    "Work IQ · MCP: workiq (desk) · skills: code-review · memory: glossary (+lessons) · models:
+    its own · squads: #a, #b", each with a tooltip. A skill you deleted or made private
+    since shows as *(deleted or private)*, and the worker runs without it.
   - **More…** has **Chat with it**, **Give it a task** (**Run task**, set to run on it),
     **Open its log**, **Show its data folder's path** (with **Copy path**), **Open its audit
     log** and **Delete…** (once you type its name; it leaves your allowlist and squads).
+  - **The API** (`POST /api/workers` and `PATCH /api/workers/{name}`) takes `workiq`
+    (`true` or `false`), `mcp` (a list of `{"folder", "server", "tools", "changes"}`)
+    and `skills` (a list of names). On edit, a field left out is kept and an empty list
+    clears it. A refusal names the field: a folder that doesn't offer the server or tool,
+    Work IQ not signed in, no such skill, or a folder's Work IQ server without `workiq`,
+    which names both.
 - **Your ticket** with a copy button, plus this agent's profile, network, providers, accounts,
   **Work from peers** with **Pause** and **Resume** for this agent,
   its [models](accounts-and-profiles.md#models) with **Models…** to choose the ones peers may pick,
@@ -1497,8 +1519,8 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/start` | Get started's steps, as last worked out |
 | `GET /api/state` | The page snapshot, including task summaries, peer listings, feed, approvals and run links |
 | `GET /api/skills` | Skills with their sharing scopes and agent definitions |
-| `PATCH /api/workers/{name}` | Changes a digital worker's role, providers, folders, Work IQ use, memory or start with its owner, all that is asked or nothing ([what it takes and refuses](accounts-and-profiles.md)) |
-| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders, MCP servers by folder (names only), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs |
+| `PATCH /api/workers/{name}` | Changes a digital worker's role, providers, folders, Work IQ use, MCP servers, skills, memory or start with its owner, all that is asked or nothing ([what it takes and refuses](accounts-and-profiles.md)) |
+| `GET /api/workers` | Digital workers, sign-ins (Work IQ's too) and folders with the MCP servers and tools each offers. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders, MCP servers by folder with their tools (never their commands or secrets), skills (and those its owner deleted or made private since), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs |
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock or a peer, even while plans run (#3688). The exceptions:

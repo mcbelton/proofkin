@@ -4,7 +4,6 @@
 //! their owner's sign-ins, so this profile can also sign in to Copilot here, with
 //! an account of the GitHub CLI.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -23,7 +22,8 @@ use crate::llm::Provider;
 use crate::plan::SquadStore;
 use crate::profile::{CopilotAuth, Profile};
 use crate::protocol::ControlStatus;
-use crate::shares::DATA_SHARE;
+use crate::shares::{DATA_SHARE, Share};
+use crate::skills::Skills;
 use crate::trust::TrustStore;
 use crate::workers::{self, Process, Supervisor, WorkerEdit, WorkerSpec};
 
@@ -46,25 +46,36 @@ fn account(profile: &Profile, provider: Provider) -> String {
     }
 }
 
-/// The names of the MCP servers in each folder `worker` shares (its data folder too), for the
-/// folders with any. Only names: a server's command, address and secrets stay in the profile.
-fn mcp_json(worker: &Profile) -> BTreeMap<String, Vec<String>> {
-    let shares = worker.shares().map(|s| s.shares).unwrap_or_default();
-    shares
-        .into_iter()
-        .filter(|f| !f.mcp.is_empty())
-        .map(|f| (f.name, f.mcp.into_keys().collect()))
+/// The MCP servers `folder` offers now, as the factory's Configure tab lists them: each with its
+/// tools (none: every tool it has), and whether it is Work IQ's and offers changes. A server's
+/// command, address and secrets stay in the profile.
+fn offers_json(folder: &Share) -> Vec<Value> {
+    folder
+        .mcp
+        .iter()
+        .filter(|(_, offer)| offer.live())
+        .map(|(server, offer)| {
+            json!({
+                "server": server,
+                "tools": offer.known_tools(),
+                "workiq": offer.workiq,
+                "changes": offer.changes,
+            })
+        })
         .collect()
 }
 
+/// `worker` as the API shows it; `skills` are its owner's.
 fn worker_json(
     sup: &Supervisor,
     worker: &Profile,
+    skills: &Skills,
     trusted: &TrustStore,
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Value {
     let memory = &worker.config.memory;
+    let skills = workers::skills_of(skills, worker);
     let squads: Vec<&str> = squads
         .squads
         .iter()
@@ -81,9 +92,13 @@ fn worker_json(
         // Its own model settings (for the providers it sets nothing for: its owner's).
         "models": worker.config.models,
         "folders": workers::folders(worker),
-        "mcp": mcp_json(worker),
+        // In the form creating and editing it take.
+        "mcp": workers::servers(worker),
         // It uses its owner's Work IQ account.
         "workiq": worker.config.workiq_from_owner,
+        // Its owner's skills it follows, and those picked for it that it no longer gets.
+        "skills": skills.has,
+        "skills_gone": skills.gone,
         "memory": {
             "context": memory.context,
             "lessons": memory.lessons,
@@ -126,16 +141,24 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
         .shares
         .iter()
         .filter(|f| f.name != DATA_SHARE)
-        .map(|f| json!({ "name": f.name, "path": f.path.display().to_string(), "max_access": f.max_access }))
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "path": f.path.display().to_string(),
+                "max_access": f.max_access,
+                "mcp": offers_json(f),
+            })
+        })
         .collect();
     let can_own = me.config.owner.is_none() && s.info.workers.is_some();
     let list = match &s.info.workers {
         Some(sup) => {
             let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
             let squads = s.squads.lock().unwrap().clone();
+            let skills = me.skills();
             workers::workers_of(&me)?
                 .iter()
-                .map(|w| worker_json(sup, w, &trusted, &peers, &squads))
+                .map(|w| worker_json(sup, w, &skills, &trusted, &peers, &squads))
                 .collect()
         }
         None => Vec::new(),
@@ -146,6 +169,7 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
         "can_own": can_own,
         "signed_in": signed_in,
         "gh_accounts": [],
+        "workiq": me.workiq_account().is_ok(),
         "folders": folders,
         "workers": list,
     }))
@@ -170,7 +194,7 @@ pub(super) async fn list(
         None => json!({
             "profile": s.info.profile.name, "owner": s.info.profile.config.owner,
             "can_own": s.info.profile.config.owner.is_none() && s.info.workers.is_some(),
-            "signed_in": [], "gh_accounts": [], "folders": [], "workers": [],
+            "signed_in": [], "gh_accounts": [], "workiq": false, "folders": [], "workers": [],
         }),
     };
     kept.stamp(&mut answer);
@@ -294,6 +318,7 @@ pub(super) async fn edit(
 ) -> Result<Json<Value>, ApiError> {
     let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
+    let skills = me.skills();
     let edited = tokio::task::spawn_blocking(move || {
         let edited = workers::edit(&me, &name, &body)?;
         if !edited.changes.is_empty() {
@@ -332,7 +357,7 @@ pub(super) async fn edit(
     s.send(json!({ "type": "workers" }));
     let squads = s.squads.lock().unwrap().clone();
     let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
-    let mut answer = worker_json(&sup, worker, &trusted, &peers, &squads);
+    let mut answer = worker_json(&sup, worker, &skills, &trusted, &peers, &squads);
     if on_start {
         answer["applies_on_start"] = true.into();
     }

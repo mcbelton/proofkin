@@ -624,6 +624,17 @@ the values it needs (secrets in hidden fields; they are never shown again), its 
 or remove offered servers. It warns when a server needs more access than its folder ever
 gives, and shows a refused offer in the agent's words.
 
+**Giving a digital worker a server.** A worker has no server unless you give it one, in one of
+two ways:
+
+- **New worker** and **Edit…** in the web UI, or the `mcp` field of `POST /api/workers` and
+  `PATCH /api/workers/{name}`, give it one that your folder offers as above: only the tools the
+  folder offers of it, and otherwise set up as the folder has it. A request for something your
+  folder doesn't offer is refused, naming the field.
+- `proofkin mcp add FOLDER SERVER … --profile NAME`, with the worker's name, adds one to the
+  worker's own folder. You define it there as for any folder, so it isn't held to what your
+  folder offers.
+
 A plan step asks for servers by name with `mcp=` (or ticks them under **MCP** when
 running a task in the web UI):
 
@@ -865,7 +876,13 @@ The same server can wake a member's Dev Box when work waits for it:
 
 A digital worker's (or your own agent's) folder can offer **Work IQ** to tasks,
 so the model searches Microsoft 365 while it works instead of only at the start of the step
-(`workiq=`). The server is called `workiq` and has nothing to start:
+(`workiq=`). The server is called `workiq` and has nothing to start. The web UI's
+**New worker** and **Edit…** (and the API's `mcp` field on `POST /api/workers` and `PATCH
+/api/workers/{name}`) give a worker the one your folder offers, with no more than it offers.
+There it needs **Uses your Work IQ sign-in** (`workiq`: asking for the server without it is
+refused, naming both), and it reads unless you choose changes, each of which still needs your
+sign-off (below). From a terminal, you add one to the worker's own folder, whatever yours
+offers; its tasks can use it only once the worker uses your Work IQ sign-in:
 
 ```powershell
 proofkin mcp add app workiq --workiq --profile my-worker              # every read tool

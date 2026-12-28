@@ -848,6 +848,8 @@ pub struct SdkExecutor {
     providers: Vec<Provider>,
     /// The profile's role, given to the model with every task.
     role: Option<String>,
+    /// The profile, whose skills are read for each task if it is a digital worker's.
+    profile: Option<Profile>,
     /// The profile's models per provider: the default and the ones tasks may ask for
     /// (changed while it runs: see [`Executor::set_models`]).
     models: std::sync::RwLock<crate::models::Models>,
@@ -896,6 +898,7 @@ impl SdkExecutor {
         Ok(Arc::new(Self {
             providers,
             role: profile.config.role.clone(),
+            profile: Some(profile.clone()),
             models: std::sync::RwLock::new(profile.models()),
             copilot,
             bridge,
@@ -931,6 +934,7 @@ impl SdkExecutor {
         Arc::new(Self {
             providers: vec![Provider::Copilot],
             role: None,
+            profile: None,
             models: std::sync::RwLock::new(crate::models::Models::new()),
             copilot: Some(copilot),
             bridge: None,
@@ -986,7 +990,11 @@ impl Executor for SdkExecutor {
         let mut task = if task.question_only || ctx.review_files {
             task.clone()
         } else {
-            with_role(self.role.as_deref(), task)
+            let skills = match &self.profile {
+                Some(profile) => crate::workers::instructions(profile)?,
+                None => None,
+            };
+            with_skills(skills.as_deref(), with_role(self.role.as_deref(), task))
         };
         // The model it asked for, if this agent's owner allows it; else the default. The
         // same for the reasoning effort. A context window the owner doesn't allow runs on
@@ -1090,6 +1098,17 @@ pub fn with_role(role: Option<&str>, task: &LlmTask) -> LlmTask {
             "You are working as: {role}. Act in that role.\n\nTask:\n{}",
             task.prompt
         );
+    }
+    task
+}
+
+/// `task` with `skills`, the text of the skills the agent follows in every task, put in front of
+/// the prompt.
+fn with_skills(skills: Option<&str>, mut task: LlmTask) -> LlmTask {
+    if let Some(skills) = skills {
+        let instructions = crate::repo_skill::INSTRUCTIONS;
+        let prompt = format!("{instructions}{skills}\n---\n{}", task.prompt);
+        task.prompt = crate::boundary::guard(&prompt);
     }
     task
 }

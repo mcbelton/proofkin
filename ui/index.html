@@ -3323,7 +3323,7 @@
   <template>
     <form method="dialog" id="worker-form" novalidate>
       <h2 id="worker-h">New digital worker</h2>
-      <p class="muted small" id="worker-intro">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan. This doesn't set tools, skills or custom agents: for those, deploy an agent to it in Agent factory › Deploy.</p>
+      <p class="muted small" id="worker-intro">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan. It has only the MCP servers and skills you tick. To run an agent of the Agent factory instead, use its Deploy, below.</p>
       <label class="field">
         <span>Name</span>
         <input id="worker-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. tester…" aria-describedby="worker-name-hint">
@@ -3343,15 +3343,22 @@
       <fieldset class="field" id="worker-folders-field" tabindex="-1">
         <legend>Folders it works in</legend>
         <div id="worker-folders" class="share-checks"></div>
+        <p class="muted small" id="worker-data-servers" hidden></p>
         <span class="muted small">It shares them as you do, so your plans can run steps on it there. It always has its own data folder.</span>
       </fieldset>
-      <div class="field" id="worker-workiq-field" hidden>
-        <label class="check">
+      <div class="field" id="worker-workiq-field">
+        <label class="check" id="worker-workiq-choice">
           <input id="worker-workiq" type="checkbox" aria-describedby="worker-workiq-hint">
-          <span>Uses your Work IQ sign-in</span>
+          <span>Uses your Work IQ sign-in <span class="muted small">(reads Microsoft 365)</span></span>
         </label>
-        <span class="muted small" id="worker-workiq-hint">It can read Microsoft 365 to answer your questions in Chat. It can't make changes there.</span>
+        <span class="muted small" id="worker-workiq-hint">It can read Microsoft 365 to answer your questions in Chat, without changing anything there. A folder's Work IQ server needs this too.</span>
+        <p class="muted small" id="worker-workiq-signin" hidden></p>
       </div>
+      <fieldset class="field" id="worker-skills-field" tabindex="-1" aria-describedby="worker-skills-hint">
+        <legend>Skills it follows</legend>
+        <div id="worker-skills" class="mcp-options"></div>
+        <span class="muted small" id="worker-skills-hint">Their instructions go with each of its tasks. It follows only the ones you tick.</span>
+      </fieldset>
       <fieldset class="field worker-memory" id="worker-memory-field" hidden>
         <legend>Memory</legend>
         <fieldset class="field" id="worker-context-field" tabindex="-1" aria-describedby="worker-context-hint">
@@ -3375,6 +3382,11 @@
         <span id="worker-start-new">Start it now, and whenever this agent starts <span class="muted small">(it stops when this agent stops)</span></span>
         <span id="worker-start-edit" hidden>Starts with this agent <span class="muted small">(and stops when this agent stops)</span></span>
       </label>
+      <section class="field" id="worker-agents-field" aria-labelledby="worker-agents-h">
+        <h3 id="worker-agents-h">Run a factory agent</h3>
+        <span class="muted small" id="worker-agents-hint"></span>
+        <ul id="worker-agents" class="worker-agents"></ul>
+      </section>
       <p class="form-error" id="worker-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="worker-cancel">Cancel</button>
