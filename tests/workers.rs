@@ -1635,6 +1635,61 @@ async fn an_edit_that_fails_while_it_is_saved_is_undone() {
     agent.shutdown().await;
 }
 
+/// A topic of the worker's changed by someone else while an edit is being saved, after the edit
+/// copied it and before the edit fails, keeps that change once the edit is undone. An edit that
+/// names a topic twice doesn't wait for itself.
+#[tokio::test]
+async fn an_edit_that_is_undone_keeps_a_topic_changed_meanwhile() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("meanwhile-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("meanwhile-owner", bin.path()).await;
+    let spec = json!({ "name": "meanwhile-helper" });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("meanwhile-helper").unwrap();
+    let knows = helper.knowledge();
+    knows.write("glossary", "An older copy.", "").unwrap();
+
+    // The edit copies glossary, then waits to record the new topic, architecture, and can't.
+    let sharing = knows.dir().join(proofkin::knowledge::scope::FILE);
+    let good = std::fs::read(&sharing).unwrap();
+    let held = proofkin::store::FileLock::acquire(&sharing).unwrap();
+    std::fs::write(&sharing, "{").unwrap();
+    // On threads of their own: the request may keep this one until it is answered.
+    let meanwhile = std::thread::spawn({
+        let knows = knows.clone();
+        move || {
+            let copied = (0..400).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                knows
+                    .read("glossary")
+                    .is_ok_and(|text| text.contains("A widget is a part."))
+            });
+            let writer = std::thread::spawn(move || knows.write("glossary", "Newer words.", ""));
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+            writer.join().unwrap().unwrap();
+            copied
+        }
+    });
+    let body = json!({ "memory": { "context": ["glossary", "architecture"] } });
+    let (status, refused) = ui
+        .call("PATCH", "/api/workers/meanwhile-helper", body)
+        .await;
+    assert!(meanwhile.join().unwrap(), "glossary was copied first");
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(knows.read("glossary").unwrap(), "Newer words.\n");
+
+    std::fs::write(&sharing, good).unwrap();
+    let body = json!({ "memory": { "context": ["glossary", "glossary"] } });
+    let (status, edited) = ui
+        .call("PATCH", "/api/workers/meanwhile-helper", body)
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    agent.shutdown().await;
+}
+
 /// A worker that runs a factory agent's release gets its role, providers, folders and memory
 /// from it, so an edit of any of them is refused and says where to change them; its Work IQ
 /// use and whether it starts with its owner can still change.

@@ -38,6 +38,7 @@ use crate::knowledge::{
     parse_mark, union_labels, with_mark,
 };
 use crate::profile::{Profile, name_ok};
+use crate::store::FileLock;
 
 /// How long lessons are kept when the settings say nothing.
 pub const DEFAULT_RETENTION_DAYS: u32 = 90;
@@ -788,7 +789,11 @@ pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> 
     check_lessons(owner, settings.lessons.as_deref())?;
     check_retention(settings.retention_days)?;
     let topics = check_context(worker, &settings.context, settings.lessons.as_deref())?;
-    copy_topics(worker, &topics)?;
+    {
+        // Let go before the settings are locked: an edit of the worker locks those first.
+        let _topics = lock_topics(worker, &topics)?;
+        copy_topics(worker, &topics)?;
+    }
     worker.config.memory = settings;
     worker.save()?;
     Ok(topics.into_iter().map(|topic| topic.name).collect())
@@ -882,7 +887,15 @@ pub(crate) fn check_context(
         .collect()
 }
 
-/// Copies `topics` (see [`check_context`]) into `worker`'s knowledge.
+/// Locks `worker`'s copies of `topics` for [`copy_topics`], until the locks are dropped.
+pub(crate) fn lock_topics(worker: &Profile, topics: &[OwnersTopic]) -> Result<Vec<FileLock>> {
+    worker
+        .knowledge()
+        .lock(topics.iter().map(|topic| topic.name.as_str()))
+}
+
+/// Copies `topics` (see [`check_context`]) into `worker`'s knowledge. The caller holds their
+/// locks (see [`lock_topics`]).
 pub(crate) fn copy_topics(worker: &Profile, topics: &[OwnersTopic]) -> Result<()> {
     let source = format!("copied from {}'s knowledge", owner_of(worker)?);
     let mine = worker.knowledge();
@@ -891,7 +904,7 @@ pub(crate) fn copy_topics(worker: &Profile, topics: &[OwnersTopic]) -> Result<()
             // Shared by the owner, as [`check_context`] saw: nothing else writes the topic whole.
             decisions::copy(&mine, text, &source)?;
         } else {
-            mine.write(name, text, &source)?;
+            mine.write_held(name, text, &source)?;
         }
     }
     Ok(())

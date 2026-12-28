@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-EDIT-TOPICS-HELD-4325",
+      "area": "digital workers",
+      "claim": "PATCH /api/workers/{name} holds the topics it copies into a digital worker's knowledge until the edit is saved or undone (issue #4325): a topic that someone else changes while an edit is being saved keeps that change when the edit then fails and is undone. An edit that names a topic twice is saved.",
+      "tests": [
+        "workers::an_edit_that_is_undone_keeps_a_topic_changed_meanwhile"
+      ]
+    }
+  ]
+}

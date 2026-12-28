@@ -360,11 +360,41 @@ impl KnowledgeBase {
     /// [`check_writable`]).
     pub fn write(&self, topic: &str, text: &str, source: &str) -> Result<()> {
         check_writable(topic)?;
+        let _lock = self.lock([topic])?;
         self.write_topic(topic, text, source)
     }
 
-    /// [`Self::write`] for any topic: the owner's decisions are written whole only as a digital
-    /// worker's memory copies them (see [`decisions::copy`]).
+    /// Locks `topics`, so nobody else changes them until the locks are dropped. A topic named
+    /// twice is locked once, and the order is always the same, so two callers never wait for
+    /// each other.
+    pub(crate) fn lock<'a>(
+        &self,
+        topics: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<crate::store::FileLock>> {
+        let mut files = std::collections::BTreeMap::new();
+        for topic in topics {
+            // Where file names ignore case, another spelling is the same lock.
+            let key = if cfg!(any(windows, target_os = "macos")) {
+                topic.to_ascii_lowercase()
+            } else {
+                topic.to_owned()
+            };
+            files.insert(key, self.path(topic)?);
+        }
+        files
+            .values()
+            .map(|path| crate::store::FileLock::acquire(path))
+            .collect()
+    }
+
+    /// [`Self::write`] for a caller that holds the topic's lock (see [`Self::lock`]).
+    pub(crate) fn write_held(&self, topic: &str, text: &str, source: &str) -> Result<()> {
+        check_writable(topic)?;
+        self.write_topic(topic, text, source)
+    }
+
+    /// [`Self::write_held`] for any topic: the owner's decisions are written whole only as a
+    /// digital worker's memory copies them (see [`decisions::copy`]).
     fn write_topic(&self, topic: &str, text: &str, source: &str) -> Result<()> {
         self.write_checked(topic, text, source, |_| {
             Ok::<(), std::convert::Infallible>(())
@@ -383,10 +413,11 @@ impl KnowledgeBase {
         check: impl FnOnce(&str) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<String, E>> {
         check_writable(topic)?;
+        let _lock = self.lock([topic])?;
         self.write_checked(topic, text, source, check)
     }
 
-    /// [`Self::write_if`] for any topic (see [`Self::write_topic`]).
+    /// [`Self::write_if`] for any topic (see [`Self::write_topic`]), called under its lock.
     fn write_checked<E>(
         &self,
         topic: &str,
@@ -395,7 +426,6 @@ impl KnowledgeBase {
         check: impl FnOnce(&str) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<String, E>> {
         let path = self.path(topic)?;
-        let _lock = crate::store::FileLock::acquire(&path)?;
         let (text, _) = crate::redact::redact(text);
         let mut text = if source.is_empty() {
             text

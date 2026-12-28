@@ -395,6 +395,9 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
     for topic in &topics {
         files.push(topic.path_in(&worker)?);
     }
+    // Held until the edit is saved or put back, so that putting it back undoes nobody else's
+    // change of a topic.
+    let _topics = memory::lock_topics(&worker, &topics)?;
     let before = Before::read(files)?;
     let save = || {
         if let Some(folders) = &folders {
