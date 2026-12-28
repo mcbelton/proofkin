@@ -3119,9 +3119,10 @@ async function workersCases() {
   // Its availability menu isn't what these cases look at.
   sandbox.availabilityMenu = () => document.createElement("span");
   await S.loadWorkers();
-  const remove = $("#worker-list").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Delete digital worker helper");
-  remove.focus();
-  const deleting = writes(() => fire(remove, "click"));
+  // Delete is in its More… menu; that button has the focus and is busy meanwhile.
+  const remove = $("#worker-more-helper");
+  const choose = () => fire($("#worker-more-helper-menu").querySelectorAll("[role=menuitem]").find((i) => words(i).startsWith("Delete…")), "click");
+  const deleting = writes(choose);
   await tick();
   assert.ok($("#confirm-dialog").open);
   assert.equal(words($("#confirm-h")), "Delete digital worker helper?");
@@ -3142,7 +3143,7 @@ async function workersCases() {
       aria: remove.getAttribute("aria-disabled"), disabled: Boolean(remove.disabled), focused: document.activeElement === remove,
       text: words(remove), name: remove.getAttribute("aria-label"),
     };
-    fire(remove, "click");
+    choose();
     return { squads: ["qa"] };
   });
   confirmWith(true);
@@ -3151,11 +3152,12 @@ async function workersCases() {
   assert.ok(!$("#confirm-dialog").open, "a click while busy asks nothing");
   assert.equal(requests.filter((r) => r.method === "DELETE").length, 1, "and deletes nothing");
   assert.equal(remove.getAttribute("aria-disabled"), null);
-  assert.equal(remove.getAttribute("aria-label"), "Delete digital worker helper");
+  assert.equal(remove.getAttribute("aria-label"), "More… helper");
+  assert.equal(words(remove), "More…");
   assert.equal(toasts.at(-1).text, "Deleted helper; it left #qa");
 
   // Cancel deletes nothing.
-  const asked = writes(() => fire(remove, "click"));
+  const asked = writes(choose);
   await tick();
   confirmWith(false);
   assert.deepEqual(await asked, []);

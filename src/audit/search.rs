@@ -44,6 +44,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("inbox_delete", Kind::InboxDelete),
     ("inbox_done", Kind::InboxDone),
     ("branch_removed", Kind::BranchRemoved),
+    ("worker_edit", Kind::WorkerEdit),
 ];
 
 /// What an entry is about (see [`KINDS`]).
@@ -75,6 +76,7 @@ pub enum Kind {
     InboxDelete,
     InboxDone,
     BranchRemoved,
+    WorkerEdit,
 }
 
 impl Kind {
@@ -180,6 +182,7 @@ impl AuditRecord {
             Self::InboxDelete(r) => r.ts_ms,
             Self::InboxDone(r) => r.ts_ms,
             Self::BranchRemoved(r) => r.ts_ms,
+            Self::WorkerEdit(r) => r.ts_ms,
         }
     }
 
@@ -212,6 +215,7 @@ impl AuditRecord {
             Self::InboxDelete(_) => Kind::InboxDelete,
             Self::InboxDone(_) => Kind::InboxDone,
             Self::BranchRemoved(_) => Kind::BranchRemoved,
+            Self::WorkerEdit(_) => Kind::WorkerEdit,
         }
     }
 
@@ -225,7 +229,7 @@ impl AuditRecord {
             Self::PeerReview(_) | Self::PeerApproval(_) | Self::PeerAccount(_) => By::Peer,
             Self::Limits(r) if r.requester.is_some() => By::Peer,
             Self::Pause(_) | Self::Limits(_) | Self::PeerName(_) => By::You,
-            Self::InboxDelete(_) | Self::InboxDone(_) => By::You,
+            Self::InboxDelete(_) | Self::InboxDone(_) | Self::WorkerEdit(_) => By::You,
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::BranchRemoved(_) => By::Boss,
@@ -277,7 +281,7 @@ impl AuditRecord {
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => {
                 Some(Source::WebUi)
             }
-            Self::PeerName(_) => Some(Source::WebUi),
+            Self::PeerName(_) | Self::WorkerEdit(_) => Some(Source::WebUi),
             Self::InboxDelete(r) => Some(r.from.into()),
             Self::InboxDone(r) => Some(r.from.into()),
             Self::Conversation(_) | Self::PlanPriority(_) | Self::InboxAct(_) => {
@@ -342,6 +346,7 @@ impl AuditRecord {
             Self::InboxDelete(r) => r.describe(),
             Self::InboxDone(r) => r.describe(),
             Self::BranchRemoved(r) => r.describe(),
+            Self::WorkerEdit(r) => r.describe(),
         }
     }
 

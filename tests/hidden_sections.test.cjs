@@ -83,6 +83,7 @@ mount(index, "aside", 'class="sidebar pane" id="peers-pane"');
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mountSettings(index);
 mount(index, "dialog", 'id="worker-dialog"');
+mount(index, "dialog", 'id="worker-view-dialog"');
 assert.ok($("#settings").hidden, "Settings is closed as the page opens");
 for (const file of ["models.js", "menu.js", "plan-family.js", "task-clear.js", "pane-filter.js", "pane-find.js", "task-groups.js", "layout.js", "workers.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });

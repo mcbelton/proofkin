@@ -606,6 +606,25 @@ pub enum AuditRecord {
     InboxDelete(Box<InboxDeleteRecord>),
     InboxDone(Box<InboxDoneRecord>),
     BranchRemoved(Box<BranchRemovedRecord>),
+    WorkerEdit(Box<WorkerEditRecord>),
+}
+
+/// That this digital worker's owner changed how it is set up, from their web UI (#4325, see
+/// [`crate::workers::edit`]): in the worker's own log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerEditRecord {
+    pub ts_ms: u64,
+    /// What changed, in words, such as "folder desk added".
+    pub worker_edit: Vec<String>,
+    /// Who changed it: the owner's profile name.
+    pub by: String,
+}
+
+impl WorkerEditRecord {
+    /// In words: "Changed by alice: role set to "Reviews"; folder desk added".
+    pub fn describe(&self) -> String {
+        format!("Changed by {}: {}", self.by, self.worker_edit.join("; "))
+    }
 }
 
 /// That this agent's housekeeping deleted a local task branch (#4182, see
@@ -1891,6 +1910,14 @@ impl AuditLog {
 
     /// Notes a task branch housekeeping deleted, and why (see [`BranchRemovedRecord`]).
     pub fn record_branch_removed(&self, mut record: BranchRemovedRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes what a digital worker's owner changed about it (see [`WorkerEditRecord`]).
+    pub fn record_worker_edit(&self, mut record: WorkerEditRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

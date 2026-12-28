@@ -23,6 +23,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -37,6 +38,7 @@ use crate::knowledge::{
     parse_mark, union_labels, with_mark,
 };
 use crate::profile::{Profile, name_ok};
+use crate::store::FileLock;
 
 /// How long lessons are kept when the settings say nothing.
 pub const DEFAULT_RETENTION_DAYS: u32 = 90;
@@ -783,37 +785,84 @@ pub fn prune_lessons(text: &str, now: DateTime<Utc>, retention_days: u32) -> (St
 /// refused while they are private (see [`decisions`]), and as its lessons topic. Returns the
 /// topics copied. It takes effect when the worker next starts.
 pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> {
-    let owner = worker.config.owner.clone().ok_or_else(|| {
+    let owner = owner_of(worker)?;
+    check_lessons(owner, settings.lessons.as_deref())?;
+    check_retention(settings.retention_days)?;
+    let topics = check_context(worker, &settings.context, settings.lessons.as_deref())?;
+    {
+        // Let go before the settings are locked: an edit of the worker locks those first.
+        let _topics = lock_topics(worker, &topics)?;
+        copy_topics(worker, &topics)?;
+    }
+    worker.config.memory = settings;
+    worker.save()?;
+    Ok(topics.into_iter().map(|topic| topic.name).collect())
+}
+
+/// A topic of its owner's knowledge for a worker's memory, checked and read.
+pub(crate) struct OwnersTopic {
+    name: String,
+    text: String,
+}
+
+impl OwnersTopic {
+    /// The file `worker` keeps its copy in.
+    pub(crate) fn path_in(&self, worker: &Profile) -> Result<PathBuf> {
+        worker.knowledge().path(&self.name)
+    }
+}
+
+fn owner_of(worker: &Profile) -> Result<&str> {
+    worker.config.owner.as_deref().ok_or_else(|| {
         anyhow!(
             "'{}' isn't a digital worker: only workers get a memory from their owner",
             worker.name
         )
-    })?;
-    if let Some(topic) = &settings.lessons
+    })
+}
+
+/// Refuses a topic that a worker of `owner` can't keep its lessons in.
+pub(crate) fn check_lessons(owner: &str, lessons: Option<&str>) -> Result<()> {
+    if let Some(topic) = lessons
         && !name_ok(topic)
     {
         bail!("{topic:?} can't name a knowledge topic");
     }
-    if settings.lessons.as_deref() == Some(decisions::TOPIC) {
+    if lessons == Some(decisions::TOPIC) {
         bail!(
             "{} holds {owner}'s decisions: name another topic for the worker's lessons",
             decisions::TOPIC
         );
     }
-    if let Some(days) = settings.retention_days
+    Ok(())
+}
+
+/// Refuses to keep a worker's lessons for longer, or shorter, than it can.
+pub(crate) fn check_retention(days: Option<u32>) -> Result<()> {
+    if let Some(days) = days
         && (days == 0 || days > MAX_RETENTION_DAYS)
     {
         bail!("lessons are kept 1 to {MAX_RETENTION_DAYS} days");
     }
-    if settings.context.iter().any(|t| t == "all") {
+    Ok(())
+}
+
+/// The topics to copy from its owner's knowledge for `worker` to read `context`, all but its
+/// lessons topic: refused when its owner lacks one or keeps it from its workers.
+pub(crate) fn check_context(
+    worker: &Profile,
+    context: &[String],
+    lessons: Option<&str>,
+) -> Result<Vec<OwnersTopic>> {
+    let owner = owner_of(worker)?;
+    if context.iter().any(|t| t == "all") {
         bail!(
             "name the topics it reads: a worker's memory doesn't take all of its owner's knowledge"
         );
     }
-    let topics: Vec<String> = settings
-        .context
+    let topics: Vec<String> = context
         .iter()
-        .filter(|t| settings.lessons.as_ref() != Some(*t))
+        .filter(|t| lessons != Some(t.as_str()))
         .cloned()
         .collect();
     let owners = worker.account_profile()?.knowledge();
@@ -829,20 +878,36 @@ pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> 
             decisions::TOPIC
         );
     }
+    topics
+        .into_iter()
+        .map(|name| {
+            let text = owners.read(&name)?;
+            Ok(OwnersTopic { name, text })
+        })
+        .collect()
+}
+
+/// Locks `worker`'s copies of `topics` for [`copy_topics`], until the locks are dropped.
+pub(crate) fn lock_topics(worker: &Profile, topics: &[OwnersTopic]) -> Result<Vec<FileLock>> {
+    worker
+        .knowledge()
+        .lock(topics.iter().map(|topic| topic.name.as_str()))
+}
+
+/// Copies `topics` (see [`check_context`]) into `worker`'s knowledge. The caller holds their
+/// locks (see [`lock_topics`]).
+pub(crate) fn copy_topics(worker: &Profile, topics: &[OwnersTopic]) -> Result<()> {
+    let source = format!("copied from {}'s knowledge", owner_of(worker)?);
     let mine = worker.knowledge();
-    for topic in &topics {
-        let text = owners.read(topic)?;
-        let source = format!("copied from {owner}'s knowledge");
-        if topic == decisions::TOPIC {
-            // Shared by the owner, as checked above: nothing else writes the topic whole.
-            decisions::copy(&mine, &text, &source)?;
+    for OwnersTopic { name, text } in topics {
+        if name == decisions::TOPIC {
+            // Shared by the owner, as [`check_context`] saw: nothing else writes the topic whole.
+            decisions::copy(&mine, text, &source)?;
         } else {
-            mine.write(topic, &text, &source)?;
+            mine.write_held(name, text, &source)?;
         }
     }
-    worker.config.memory = settings;
-    worker.save()?;
-    Ok(topics)
+    Ok(())
 }
 
 #[cfg(test)]

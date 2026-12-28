@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-ROWS-4328",
+      "area": "digital workers",
+      "claim": "In the web UI's Digital workers list (issue #4328), a worker's row says what it has: Work IQ, its MCP servers with their folders, its memory's topics and lessons, models of its own and its squads. What it doesn't have is left out, with no line for a worker that has none of them, and the line follows an edit. Its More… menu, which works with the keyboard, starts a new conversation it answers, sets Run task to run on it, and shows its log, its audit log (with Load older) and its data folder's path, to copy: the page can't open the folder. While the worker is offline, Chat with it and Give it a task are disabled and say why. Delete… is in that menu, asks for the worker's name to be typed, and is busy while it deletes. In the New worker and Edit dialogs each folder is one line with its path shortened; the whole path is its tooltip, its checkbox's description, and shown while the keyboard is on that checkbox.",
+      "tests": [
+        "ui::a_digital_workers_row_says_what_it_has_and_its_more_menu_acts_on_it",
+        "ui::deleting_a_digital_worker_asks_for_its_name_and_is_busy_while_it_deletes"
+      ]
+    }
+  ]
+}

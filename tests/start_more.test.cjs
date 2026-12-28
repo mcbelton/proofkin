@@ -46,6 +46,7 @@ mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page" id="settings"');
 mount(index, "section", 'class="start-page" id="start"');
 mount(index, "dialog", 'id="worker-dialog"', { ready: false });
+mount(index, "dialog", 'id="worker-view-dialog"', { ready: false });
 for (const file of ["tunnel.js", "workers.js", "settings.js", "start.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }

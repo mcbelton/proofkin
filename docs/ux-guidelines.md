@@ -264,7 +264,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     less a card makes the owner work out, the less they click through.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
-  the item, not hidden in menus. A peer's title line is its name and what it is doing (its
+  the item, not hidden in menus, except a digital worker's less used ones (its **More…**,
+  #4328). A peer's title line is its name and what it is doing (its
   load badge); meta lines are muted, never link-colored, and a long description shows two
   lines with **More**.
   - **Cards or a compact list.** A list of work (Tasks) can offer both: cards for reading, a
@@ -302,7 +303,9 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   names the setting, not its value; the menu checks the current choice, disables the ones
   that don't apply, and opens above the page (it never clips in a scrolling panel). Arrow
   keys, Home and End move; Escape closes and focus goes back to the button. A list doesn't
-  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions.
+  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions, with one
+  exception: a digital worker's **More…** (#4328), which holds what its row has no room for.
+  An action there that doesn't apply is disabled and says why.
 - **Activity feed:** messages are bubbles; notices are left-aligned rows: a mark of their
   kind (warnings and errors tinted too), their words, then their time. A long notice shows
   its start, cut at a word, with **Show more**. Notices link only the GitHub issues and pull

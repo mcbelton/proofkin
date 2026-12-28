@@ -731,7 +731,7 @@ function renderFactoryOverview() {
   const deployed = agent?.deployments ?? [];
   const active = agent?.releases?.find((r) => r.version === agent.active_version);
   const facts = el("dl", { class: "facts" },
-    el("dt", { text: "Purpose" }), el("dd", { text: bp.purpose ?? "" }),
+    el("dt", { text: "Role" }), el("dd", { text: bp.purpose ?? "" }),
     el("dt", { text: "Asks for" }), el("dd", { text: `${ACCESS_SHORT[caps.access] ?? caps.access} access · skills ${list(bp.skills)} · MCP servers ${list(mcp)} · checks ${list(caps.checks)}${caps.delegate ? " · hands work to others" : ""}` }),
     el("dt", { text: "Runs on" }), el("dd", { text: list((bp.model?.providers ?? []).map(providerLabel)) }),
     el("dt", { text: "Last evaluation" }), el("dd", { id: "factory-overview-evaluation" }),
@@ -1345,7 +1345,7 @@ function renderFactoryConfigure() {
     section("What it is",
       el("div", { class: "factory-grid" },
         factoryField("fcfg-title", "Title", text({ maxlength: "80", value: bp.title ?? "" }), "For example: Financial analyst."),
-        factoryField("fcfg-purpose", "Purpose", text({ maxlength: "200", value: bp.purpose ?? "" }),
+        factoryField("fcfg-purpose", "Role", text({ maxlength: "200", value: bp.purpose ?? "" }),
           "One sentence, for example: Reads quarterly reports and flags risks. A request outside it gets an OUT_OF_SCOPE answer."))),
     section("What it must do",
       el("p", { class: "muted small", text: "Each requirement is one thing its answers must do and its eval suite must prove. For example: Quotes each figure with the page it came from." }),

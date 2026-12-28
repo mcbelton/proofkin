@@ -103,7 +103,8 @@ model**, **which models tasks may ask for** (one or more, or any the account off
 only from those. In the web UI, **Models…** on the This agent card does it: the models the
 account offers, by vendor, with their cost multiplier and the reasoning levels each
 supports, to tick (Claude and Codex don't list theirs: name them), and the levels to tick.
-Each digital worker has its own **Models…** in the Digital workers list. Or from the CLI
+Each digital worker has its own **Models…** in the Digital workers list, except one that runs a
+factory agent's release, which sets them. Or from the CLI
 (context windows only from the CLI: **Models…** keeps them as they are):
 
 ```powershell
@@ -593,7 +594,55 @@ does. **Offline when idle** lets accepted work finish before stopping the proces
 waiting to start again) or resumes it if paused. A digital worker always grants its
 owner control. One explicitly taken offline stays stopped even if it is set to **Starts
 with this agent**, or was waiting to start again; choose **Online** to start it again.
-**Delete** removes the worker and its identity.
+
+Under what it runs and where it works, a worker's row says what else it has: Work IQ, its MCP
+servers and the folders they are set for, its memory's topics (*+lessons* when it keeps
+lessons), models of its own, and its squads, for example "Work IQ · MCP: workiq (desk) ·
+memory: glossary (+lessons) · models: its own · squads: #a, #b". What it doesn't have is left
+out. Point at a part to read more. Its **More…** menu has:
+
+- **Chat with it**: a new conversation in Chat that it answers;
+- **Give it a task**: **Run task**, set to run on it;
+- **Open its log** and **Open its audit log**: they show in the page, the latest entries of
+  the audit log first, with **Load older**;
+- **Show its data folder's path**: where the folder is, with **Copy path**. The page can't
+  open a folder on the agent's computer;
+- **Delete…**: removes the worker and its identity, once you type its name.
+
+**Chat with it** and **Give it a task** need the worker online; otherwise the menu says why.
+
+**Edit…** opens the New digital worker dialog, titled "Edit NAME", filled in with what the
+worker has now. **Save** changes any of:
+
+- its **Role** (what it's for, which the Agent factory calls its role too);
+- the **providers** it runs on (only your signed-in ones, as when you make a worker);
+- the **folders** it works in, each shared as you share it. Taking a folder off stops the
+  worker sharing it;
+- **Work IQ** on your sign-in;
+- its **memory**: the knowledge topics put in every task, the lessons topic and the days
+  lessons are kept (as `proofkin worker memory` sets them, below);
+- **Starts with this agent**.
+
+The name can't change, because it is the worker's peer name. Editing doesn't make a new
+worker: it keeps its key, so the peers that allowlisted it, its squads and the plans that
+name it still reach it, and its audit log stays. A change is checked as creating one is: a
+provider you aren't signed in to, a folder you don't share, a role over the length limit,
+Work IQ without your Work IQ sign-in, or a knowledge topic you don't have is refused. The
+dialog says why beside the field and keeps what you entered, and nothing is changed. When a
+running worker reads a change only when it starts, its row says so and offers **Restart when
+idle** and **Restart now…**, which take it offline and then online again; keep the page open
+until it is back. The feed and the worker's audit log say what changed, and the audit log who
+changed it.
+
+A worker that runs a [factory agent](agent-factory.md)'s release keeps what its deployment
+sets: its role, providers, models, folders and memory. The dialog shows them read-only,
+with "Set by release X of factory agent Y: change them there", and **Open agent** to go to
+the agent. Its row has no **Models…**, and the web UI's API refuses to change any of them, so
+the worker doesn't drift from the pinned, evaluated release. Its **Work IQ** and **Starts with
+this agent** still change here. The dialog edits only what this section lists, not a worker's
+MCP servers, skills or agents.
+
+What a digital worker is, and what it does:
 
 - The worker is its own peer: its own key, allowlist, [shared folders](security-model.md#shared-folders),
   hourly limits and [audit log](commands.md#audit-log). Peers allowlist it like any agent, and alice
@@ -613,7 +662,10 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
 - **Run by its owner:** a worker that starts with its owner (`--start-with-owner`, or
   started from the web UI) runs as a background agent of the owner's agent, with the
   providers it was created with, and dials it. Its output is in `agent.log` in its
-  profile folder. The owner's agent keeps it supervised
+  profile folder. The owner's web UI server answers the end of that log (at most 256 KiB, in
+  whole lines) at `GET /api/workers/{name}/log`, and a page of the worker's audit log, with
+  the search and paging of `GET /api/audit`, at `GET /api/workers/{name}/audit`, for its
+  own workers only. The owner's agent keeps it supervised
   ([#855](https://github.com/mcbelton/proofkin/issues/855)):
   - **It stops with its owner.** It reads its input, which the owner's agent holds, from
     the moment it starts, and stops cleanly when that input closes: when the owner's
@@ -639,6 +691,29 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
     the worker's profile folder when it started (`agent.pid`); one started by an older
     Proofkin didn't, so the feed asks you to stop it yourself (`/quit` or Ctrl+C) and
     start it from **Digital workers**.
+- **Changing** a worker ([#4325](https://github.com/mcbelton/proofkin/issues/4325)):
+  `PATCH /api/workers/{name}` on the owner's web UI server takes any of `role`, `providers`,
+  `folders` (all it works in, besides its data folder), `workiq`, `memory` (`context`,
+  `lessons`, `retention_days`) and `start_with_owner`. A setting left out stays as it is.
+  `null` clears the role or the lessons topic, and puts the retention back to 90 days; an
+  empty list clears the others.
+  - What creating a worker or `proofkin worker memory` refuses is refused here too. The error
+    starts with the setting's name, and nothing in the request is changed. When part of a
+    change can't be saved, what was saved of it is put back.
+  - Changes to one worker take turns: of two `folders` lists sent at once, the worker ends up
+    with one or the other, not both.
+  - A folder added is shared as the owner shares it, and one taken off is no longer shared.
+    One that stays keeps its settings and MCP servers on the worker. The worker's allowlist
+    lets its owner give it tasks in the folders it has now.
+  - The role, providers, folders and memory of a worker that runs a factory agent's release
+    come from that release: change them there. So do its models, which
+    `PUT /api/workers/{name}/models` refuses to change. Its Work IQ use and its start with its
+    owner can change here.
+  - The answer is the worker as `GET /api/workers` shows it. It has `applies_on_start: true`
+    when the worker is running and reads some of the change only when it next starts: its
+    role, providers, memory or a folder added.
+  - The feed, and the worker's audit log (kind `worker_edit`), say what changed. The audit
+    log also says who changed it.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its
@@ -672,7 +747,9 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
   copy here aren't held to their [sharing scopes](knowledge-sharing.md), which govern
   what plan steps send, but [your decisions](owner-decisions.md) are refused while they
   are private, and as the `--lessons` topic. With no options it shows the memory; `--off`
-  clears it. It takes effect when the worker next starts.
+  clears it. It takes effect when the worker next starts. The web UI's **Edit…** sets the
+  same three things (the topics, the lessons topic and the days lessons are kept) and
+  offers to restart the worker.
 
 **Stand-in** (designed, not built yet): a personal AI assistant that answers for you in
 Microsoft Teams while you're away, from knowledge topics you choose, always labeled as an AI

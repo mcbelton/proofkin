@@ -2132,8 +2132,14 @@ impl Profile {
         }
     }
 
-    fn write_config(&self) -> Result<()> {
-        let file = self.dir.join("profile.json");
+    /// The file of the settings, whose lock their changes hold.
+    pub(crate) fn config_path(&self) -> PathBuf {
+        self.dir.join("profile.json")
+    }
+
+    /// Saves the settings as they are here, for a caller that holds their lock.
+    pub(crate) fn write_config(&self) -> Result<()> {
+        let file = self.config_path();
         let text = serde_json::to_string_pretty(&self.config)? + "\n";
         crate::store::write_atomic_private(&file, text.as_bytes())
     }

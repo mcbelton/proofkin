@@ -234,7 +234,8 @@ pub fn change(
 /// Copies the owner's decisions, their topic's text `text`, whole into `kb`, a digital worker's
 /// knowledge, noting where they came from (`source`): as the owner set the worker's memory to
 /// take them, once they gave the topic a scope other than private (see
-/// [`crate::factory::memory::configure`]). Nothing else writes the topic whole.
+/// [`crate::factory::memory::configure`]). Nothing else writes the topic whole. The caller holds
+/// the topic's lock (see [`KnowledgeBase::lock`]).
 pub(crate) fn copy(kb: &KnowledgeBase, text: &str, source: &str) -> Result<()> {
     kb.write_topic(TOPIC, text, source)
 }

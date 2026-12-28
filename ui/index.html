@@ -3323,30 +3323,57 @@
   <template>
     <form method="dialog" id="worker-form" novalidate>
       <h2 id="worker-h">New digital worker</h2>
-      <p class="muted small">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan.</p>
+      <p class="muted small" id="worker-intro">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan. This doesn't set tools, skills or custom agents: for those, deploy an agent to it in Agent factory › Deploy.</p>
       <label class="field">
         <span>Name</span>
         <input id="worker-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. tester…" aria-describedby="worker-name-hint">
         <span class="muted small" id="worker-name-hint">Its peer name: letters, digits, '-', '_' and '.'</span>
       </label>
-      <label class="field">
-        <span>Role <span class="muted">(optional)</span></span>
+      <div id="worker-release" class="worker-release" hidden></div>
+      <div class="field" id="worker-role-field">
+        <label for="worker-role">Role <span class="muted">(optional)</span></label>
         <input id="worker-role" type="text" maxlength="200" autocomplete="off" placeholder="e.g. test engineer for the parser…" aria-describedby="worker-role-hint">
         <span class="muted small" id="worker-role-hint">Peers see it, and the model gets it with every task.</span>
-      </label>
-      <fieldset class="field">
+      </div>
+      <fieldset class="field" id="worker-providers-field" tabindex="-1">
         <legend>Runs on your sign-ins</legend>
         <div id="worker-providers" class="share-checks"></div>
         <div id="worker-signin"></div>
       </fieldset>
-      <fieldset class="field">
+      <fieldset class="field" id="worker-folders-field" tabindex="-1">
         <legend>Folders it works in</legend>
         <div id="worker-folders" class="share-checks"></div>
         <span class="muted small">It shares them as you do, so your plans can run steps on it there. It always has its own data folder.</span>
       </fieldset>
+      <div class="field" id="worker-workiq-field" hidden>
+        <label class="check">
+          <input id="worker-workiq" type="checkbox" aria-describedby="worker-workiq-hint">
+          <span>Uses your Work IQ sign-in</span>
+        </label>
+        <span class="muted small" id="worker-workiq-hint">It can read Microsoft 365 to answer your questions in Chat. It can't make changes there.</span>
+      </div>
+      <fieldset class="field worker-memory" id="worker-memory-field" hidden>
+        <legend>Memory</legend>
+        <fieldset class="field" id="worker-context-field" tabindex="-1" aria-describedby="worker-context-hint">
+          <legend>Topics it reads</legend>
+          <div id="worker-context" class="share-checks worker-topics"></div>
+          <span class="muted small" id="worker-context-hint">Topics it gets with every task: those of your knowledge, and its lessons topic. It uses its lessons only if you tick that one.</span>
+        </fieldset>
+        <div class="field">
+          <label for="worker-lessons">Lessons topic <span class="muted">(optional)</span></label>
+          <input id="worker-lessons" type="text" maxlength="64" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="e.g. tester-lessons…" aria-describedby="worker-lessons-hint">
+          <span class="muted small" id="worker-lessons-hint">Its own topic for what it learns from tasks whose checks pass: letters, digits, '-', '_' and '.'. Leave it empty to keep no lessons.</span>
+        </div>
+        <div class="field narrow">
+          <label for="worker-retention">Days it keeps a lesson</label>
+          <input id="worker-retention" type="number" min="1" max="3650" step="1" inputmode="numeric" aria-describedby="worker-retention-hint">
+          <span class="muted small" id="worker-retention-hint">1 to 3650. Older lessons are removed.</span>
+        </div>
+      </fieldset>
       <label class="check">
         <input id="worker-start" type="checkbox" checked>
-        <span>Start it now, and whenever this agent starts <span class="muted small">(it stops when this agent stops)</span></span>
+        <span id="worker-start-new">Start it now, and whenever this agent starts <span class="muted small">(it stops when this agent stops)</span></span>
+        <span id="worker-start-edit" hidden>Starts with this agent <span class="muted small">(and stops when this agent stops)</span></span>
       </label>
       <p class="form-error" id="worker-error" role="alert"></p>
       <div class="dialog-actions">
@@ -3354,6 +3381,22 @@
         <button type="submit" class="btn primary" id="worker-submit" data-icon="add">Create worker</button>
       </div>
     </form>
+  </template>
+  </dialog>
+
+  <dialog id="worker-view-dialog" class="wide" aria-labelledby="worker-view-h" aria-describedby="worker-view-desc">
+  <template>
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="worker-view-h" tabindex="-1">Digital worker</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="worker-view-close" data-icon="close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="worker-view-desc" role="status"></p>
+      <p class="form-error" id="worker-view-error" role="alert"></p>
+      <div class="worker-view" id="worker-view-body" role="region" aria-labelledby="worker-view-h" tabindex="0" hidden></div>
+    </div>
   </template>
   </dialog>
 

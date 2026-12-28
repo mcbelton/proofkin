@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -97,6 +98,9 @@ fn shared_home() -> &'static Path {
         unsafe {
             std::env::set_var("PROOFKIN_HOME", home.path());
             std::env::set_var("PROOFKIN_SECRET_STORE", "file");
+            // Set where Proofkin's service runs these tests: an agent they start by hand
+            // would take itself for a service, and not read its input.
+            std::env::remove_var(proofkin::service::SERVICE_ENV);
         }
         home
     })
@@ -890,6 +894,1021 @@ async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why(
     let (status, deleted) = ui.call("DELETE", "/api/workers/stuck", Value::Null).await;
     assert_eq!(status, 200, "{deleted}");
     assert!(!stuck.dir.exists());
+    agent.shutdown().await;
+}
+
+/// `GET /api/workers` gives what each worker is set up with, for its row and Edit dialog: all
+/// of it for a worker with everything set, and empty values, not missing ones, for one with
+/// nothing. An MCP server is only named: its command and secrets stay in the profile.
+#[tokio::test]
+async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and_squads() {
+    shared_home();
+    let bin = tempfile::tempdir().unwrap();
+    let desk = tempfile::tempdir().unwrap();
+    let mut owner = Profile::open("details-owner").unwrap();
+    owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    owner.save().unwrap();
+    let share = json!({ "name": "desk", "path": desk.path(), "max_access": Access::ReadOnly });
+    owner
+        .update_shares(|mine| {
+            mine.shares.push(serde_json::from_value(share)?);
+            Ok(())
+        })
+        .unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("details-owner", bin.path()).await;
+    for spec in [
+        json!({
+            "name": "details-full", "role": "Work IQ research", "providers": ["codex"],
+            "folders": ["desk"], "start_with_owner": false,
+        }),
+        json!({ "name": "details-bare" }),
+    ] {
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+    }
+    for (squad, members) in [
+        ("research", json!(["details-full"])),
+        ("everyone", json!(["details-bare", "details-full"])),
+        ("others", json!(["details-bare"])),
+    ] {
+        let body = json!({ "name": squad, "members": members });
+        let (status, saved) = ui.call("POST", "/api/squads", body).await;
+        assert_eq!(status, 200, "{saved}");
+    }
+
+    let mut full = Profile::open("details-full").unwrap();
+    full.config.workiq_from_owner = true;
+    full.config.models =
+        serde_json::from_value(json!({ "codex": { "default": "a-model" } })).unwrap();
+    full.config.memory.context = vec!["glossary".into(), "architecture".into()];
+    full.config.memory.lessons = Some("details-lessons".into());
+    full.config.memory.retention_days = Some(30);
+    full.save().unwrap();
+    let servers = json!({
+        "workiq": { "workiq": true },
+        "tickets": { "command": "ticket-server", "env": { "TICKETS_KEY": "hush-hush" } },
+    });
+    full.update_shares(|mine| {
+        let desk = mine.shares.iter_mut().find(|s| s.name == "desk").unwrap();
+        desk.mcp = serde_json::from_value(servers)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let shown = ui
+        .until("details-full", "its settings", |w| {
+            w["workiq"] == true
+                && w["mcp"] != json!({})
+                && w["squads"]
+                    .as_array()
+                    .is_some_and(|squads| squads.len() == 2)
+        })
+        .await;
+    assert_eq!(shown["role"], "Work IQ research");
+    assert_eq!(shown["providers"], json!(["codex"]));
+    assert_eq!(
+        shown["models"],
+        json!({ "codex": { "default": "a-model" } })
+    );
+    assert_eq!(shown["folders"], json!(["desk"]));
+    assert_eq!(shown["mcp"], json!({ "desk": ["tickets", "workiq"] }));
+    assert_eq!(
+        shown["memory"],
+        json!({
+            "context": ["glossary", "architecture"],
+            "lessons": "details-lessons",
+            "retention_days": 30,
+        })
+    );
+    let mut squads: Vec<&str> = shown["squads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|squad| squad.as_str().unwrap())
+        .collect();
+    squads.sort_unstable();
+    assert_eq!(squads, ["everyone", "research"]);
+    assert_eq!(shown["release"], Value::Null);
+    assert_eq!(
+        shown["data_folder"],
+        full.data_folder().display().to_string()
+    );
+    let text = shown.to_string();
+    assert!(
+        !text.contains("hush-hush") && !text.contains("ticket-server"),
+        "{text}"
+    );
+
+    for squad in ["everyone", "others"] {
+        let path = format!("/api/squads/{squad}");
+        let (status, removed) = ui.call("DELETE", &path, Value::Null).await;
+        assert_eq!(status, 200, "{removed}");
+    }
+    let bare = ui
+        .until("details-bare", "out of its squads", |w| {
+            w["squads"] == json!([])
+        })
+        .await;
+    assert_eq!(bare["role"], Value::Null);
+    assert_eq!(bare["providers"], json!([]));
+    assert_eq!(bare["models"], json!({}));
+    assert_eq!(bare["folders"], json!([]));
+    assert_eq!(bare["mcp"], json!({}));
+    assert_eq!(bare["workiq"], false);
+    assert_eq!(
+        bare["memory"],
+        json!({ "context": [], "lessons": null, "retention_days": null })
+    );
+    assert_eq!(bare["release"], Value::Null);
+    agent.shutdown().await;
+}
+
+/// A worker that runs a factory agent's release names that agent and release.
+#[tokio::test]
+async fn the_workers_list_names_the_factory_agent_and_release_a_deployed_worker_runs() {
+    use proofkin::factory::deploy::{PIN_FILE, Pin, RELEASE_DIR};
+    use proofkin::factory::store::DeployState;
+
+    let bin = tempfile::tempdir().unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("release-owner", bin.path()).await;
+    let (status, created) = ui
+        .call("POST", "/api/workers", json!({ "name": "release-helper" }))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let release = Profile::open("release-helper")
+        .unwrap()
+        .dir
+        .join(RELEASE_DIR);
+    std::fs::create_dir_all(&release).unwrap();
+    let pin = Pin {
+        agent: "fin-analyst".into(),
+        version: "1.2.0".into(),
+        manifest_sha256: "ab".repeat(32),
+        state: DeployState::Running,
+        budgets: Default::default(),
+    };
+    std::fs::write(release.join(PIN_FILE), serde_json::to_vec(&pin).unwrap()).unwrap();
+    let shown = ui
+        .until("release-helper", "its release", |w| !w["release"].is_null())
+        .await;
+    assert_eq!(
+        shown["release"],
+        json!({ "agent": "fin-analyst", "version": "1.2.0", "state": DeployState::Running })
+    );
+    agent.shutdown().await;
+}
+
+/// The More… menu's log and audit log are the named worker's, stopped or not, and only a
+/// worker of this profile has them: not this profile, another owner's worker, or a path.
+#[tokio::test]
+async fn a_workers_log_and_audit_log_are_read_by_name_for_this_profiles_workers_only() {
+    use proofkin::audit::{AuditLog, LimitsRecord};
+
+    let bin = tempfile::tempdir().unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("records-owner", bin.path()).await;
+    let (status, created) = ui
+        .call("POST", "/api/workers", json!({ "name": "records-helper" }))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("records-helper").unwrap();
+    let log = helper.dir.join("agent.log");
+    let read = |path: &str| {
+        let path = format!("/api/workers/records-helper/{path}");
+        let ui = &ui;
+        async move { ui.call("GET", &path, Value::Null).await }
+    };
+
+    let file = log.display().to_string();
+    let never_started = json!({ "name": "records-helper", "file": file, "text": "", "cut": false });
+    assert_eq!(read("log").await, (200, never_started));
+    let empty = json!({ "enabled": true, "entries": [], "next": null });
+    assert_eq!(read("audit").await, (200, empty));
+
+    std::fs::write(&log, "ready\nserving\n").unwrap();
+    let (_, short) = read("log").await;
+    assert_eq!(short["text"], "ready\nserving\n");
+    assert_eq!(short["cut"], false);
+    let lines: String = (0..40_000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&log, &lines).unwrap();
+    let (_, long) = read("log").await;
+    let text = long["text"].as_str().unwrap();
+    assert_eq!(long["cut"], true);
+    assert!(text.len() <= 256 * 1024 && text.len() > 255 * 1024);
+    assert!(text.starts_with("line ") && lines.ends_with(&format!("\n{text}")));
+
+    let audit = AuditLog::new(helper.audit_path());
+    for by in ["first", "second"] {
+        audit.record_limits(LimitsRecord {
+            ts_ms: 1,
+            limits_by: by.into(),
+            requester: None,
+            limits: Default::default(),
+            ranges: Default::default(),
+            reset: true,
+        });
+    }
+    let (status, newest) = read("audit?limit=1").await;
+    assert_eq!(status, 200, "{newest}");
+    assert_eq!(newest["entries"].as_array().unwrap().len(), 1, "{newest}");
+    assert_eq!(newest["entries"][0]["limits_by"], "second");
+    assert!(newest["entries"][0]["limits_text"].is_string(), "{newest}");
+    let (_, older) = read(&format!("audit?limit=1&before={}", newest["next"])).await;
+    assert_eq!(older["entries"][0]["limits_by"], "first", "{older}");
+    let (status, refused) = read("audit?before=soon").await;
+    assert_eq!(status, 400, "{refused}");
+    let (_, own) = ui.call("GET", "/api/audit", Value::Null).await;
+    assert_eq!(own["entries"], json!([]), "the owner's own log is apart");
+
+    let mut theirs = Profile::open("records-theirs").unwrap();
+    theirs.config.owner = Some("someone-else".into());
+    theirs.save().unwrap();
+    std::fs::write(theirs.dir.join("agent.log"), "not yours").unwrap();
+    for name in [
+        "records-owner",
+        "records-theirs",
+        "records-nobody",
+        "..",
+        "..%2Frecords-helper",
+        "..%5Crecords-helper",
+        "records-helper%2Frelease",
+    ] {
+        for what in ["log", "audit"] {
+            let path = format!("/api/workers/{name}/{what}");
+            let (status, refused) = ui.call("GET", &path, Value::Null).await;
+            assert_eq!(status, 400, "{path}: {refused}");
+            assert!(refused["error"].is_string(), "{path}: {refused}");
+        }
+    }
+    agent.shutdown().await;
+}
+
+/// Owner `name` for the edit tests, signed in to Codex and Work IQ. It shares the folders of
+/// `folders` in read-only `desk`, writable `lab` and `gone`, which isn't there, and knows
+/// topics `glossary` and `architecture`.
+fn editing_owner(name: &str, folders: &Path) {
+    shared_home();
+    let mut owner = Profile::open(name).unwrap();
+    owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    owner.config.workiq = Some(proofkin::profile::WorkIqAccount {
+        connection: proofkin::profile::WorkIqConnection::Cli {
+            account: Some("ada@contoso.example".into()),
+            program: None,
+        },
+        upn: "ada@contoso.example".into(),
+        display_name: "ada@contoso.example".into(),
+        tenant_id: "unknown".into(),
+        added: 0,
+    });
+    owner.save().unwrap();
+    owner
+        .update_shares(|mine| {
+            for (folder, access) in [
+                ("desk", Access::ReadOnly),
+                ("lab", Access::WorkspaceWrite),
+                ("gone", Access::ReadOnly),
+            ] {
+                let path = folders.join(folder);
+                if folder != "gone" {
+                    std::fs::create_dir_all(&path)?;
+                }
+                let share = json!({ "name": folder, "path": path, "max_access": access });
+                mine.shares.push(serde_json::from_value(share)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let knows = owner.knowledge();
+    knows.write("glossary", "A widget is a part.", "").unwrap();
+    knows.write("architecture", "One crate.", "").unwrap();
+}
+
+/// What worker `name`'s audit log says its owner changed, oldest first, once every record is
+/// checked to name `by` and to read in words.
+async fn edits_in_audit(ui: &Ui, name: &str, by: &str) -> Vec<Value> {
+    let path = format!("/api/workers/{name}/audit?kind=worker_edit");
+    let (status, page) = ui.call("GET", &path, Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let mut edits: Vec<Value> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["by"], by, "{entry}");
+            let text = entry["worker_edit_text"].as_str().unwrap();
+            assert!(text.starts_with(&format!("Changed by {by}: ")), "{entry}");
+            entry["worker_edit"].clone()
+        })
+        .collect();
+    edits.reverse();
+    edits
+}
+
+/// The feed's lines about changes to worker `name`, oldest first.
+async fn edits_in_feed(ui: &Ui, name: &str) -> Vec<String> {
+    let (_, state) = ui.call("GET", "/api/state", Value::Null).await;
+    let about = format!("Changed digital worker {name}: ");
+    state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line["text"].as_str())
+        .filter(|text| text.starts_with(&about))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Everything saved in `worker`'s profile folder, by path, but its lock files.
+fn saved(worker: &Profile) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![worker.dir.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if !path.to_string_lossy().ends_with(".lock") {
+                files.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// `PATCH /api/workers/{name}` changes each setting of the Edit dialog on its own: the answer
+/// is the worker with that one changed and the rest as they were, and the feed and the
+/// worker's audit log say what changed and who did it. Asking for what already is, or for
+/// nothing, changes and records nothing.
+#[tokio::test]
+async fn editing_a_worker_changes_each_setting_alone_and_records_it() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("edit-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("edit-owner", bin.path()).await;
+    let spec = json!({ "name": "edit-helper", "role": "Reviews", "folders": ["desk"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let mut expected = ui.until("edit-helper", "listed", |_| true).await;
+
+    let mut recorded = Vec::new();
+    // What is asked, where it shows in the worker, what it is then, and the words for it.
+    for (body, at, now, words) in [
+        (
+            json!({ "role": "  Release   notes " }),
+            "/role",
+            json!("Release notes"),
+            r#"role set to "Release notes""#,
+        ),
+        (
+            json!({ "role": null }),
+            "/role",
+            Value::Null,
+            "role cleared",
+        ),
+        (
+            json!({ "providers": ["codex", "codex"] }),
+            "/providers",
+            json!(["codex"]),
+            "providers set to codex",
+        ),
+        (
+            json!({ "providers": [] }),
+            "/providers",
+            json!([]),
+            "providers set to none",
+        ),
+        (
+            json!({ "folders": ["desk", "lab"] }),
+            "/folders",
+            json!(["desk", "lab"]),
+            "folder lab added",
+        ),
+        (
+            json!({ "folders": ["lab"] }),
+            "/folders",
+            json!(["lab"]),
+            "folder desk removed",
+        ),
+        (
+            json!({ "workiq": true }),
+            "/workiq",
+            json!(true),
+            "Work IQ turned on",
+        ),
+        (
+            json!({ "workiq": false }),
+            "/workiq",
+            json!(false),
+            "Work IQ turned off",
+        ),
+        (
+            json!({ "memory": { "context": ["glossary", "architecture"] } }),
+            "/memory/context",
+            json!(["glossary", "architecture"]),
+            "memory topics set to glossary, architecture",
+        ),
+        (
+            json!({ "memory": { "lessons": "edit-lessons" } }),
+            "/memory/lessons",
+            json!("edit-lessons"),
+            "lessons topic set to edit-lessons",
+        ),
+        (
+            json!({ "memory": { "retention_days": 30 } }),
+            "/memory/retention_days",
+            json!(30),
+            "lessons kept 30 days",
+        ),
+        (
+            json!({ "memory": { "context": [] } }),
+            "/memory/context",
+            json!([]),
+            "memory topics set to none",
+        ),
+        (
+            json!({ "memory": { "lessons": null } }),
+            "/memory/lessons",
+            Value::Null,
+            "lessons topic set to none",
+        ),
+        (
+            json!({ "memory": { "retention_days": null } }),
+            "/memory/retention_days",
+            Value::Null,
+            "lessons kept as long as by default",
+        ),
+        (
+            json!({ "start_with_owner": true }),
+            "/start_with_owner",
+            json!(true),
+            "starts with its owner's agent",
+        ),
+        (
+            json!({ "start_with_owner": false }),
+            "/start_with_owner",
+            json!(false),
+            "no longer starts with its owner's agent",
+        ),
+    ] {
+        *expected.pointer_mut(at).unwrap() = now;
+        for _ in 0..2 {
+            let (status, edited) = ui
+                .call("PATCH", "/api/workers/edit-helper", body.clone())
+                .await;
+            assert_eq!(status, 200, "{body}: {edited}");
+            assert_eq!(edited, expected, "{body}");
+        }
+        recorded.push(words);
+    }
+    let (status, same) = ui
+        .call("PATCH", "/api/workers/edit-helper", json!({}))
+        .await;
+    assert_eq!((status, &same), (200, &expected), "all of it was saved");
+
+    let helper = Profile::open("edit-helper").unwrap();
+    let topic = helper.knowledge().read("glossary").unwrap();
+    assert!(topic.trim().ends_with("A widget is a part."), "{topic}");
+    let audited = edits_in_audit(&ui, "edit-helper", "edit-owner").await;
+    let each: Vec<Value> = recorded.iter().map(|words| json!([words])).collect();
+    assert_eq!(audited, each);
+    let fed = edits_in_feed(&ui, "edit-helper").await;
+    let lines: Vec<String> = recorded
+        .iter()
+        .map(|words| format!("Changed digital worker edit-helper: {words}"))
+        .collect();
+    assert_eq!(fed, lines);
+    agent.shutdown().await;
+}
+
+/// An edit with one thing the worker can't have is refused whole, naming the field: every
+/// file of the worker's profile stays as it was, though the rest of the edit was fine, and
+/// nothing is recorded.
+#[tokio::test]
+async fn an_edit_refused_for_one_setting_changes_nothing_and_names_it() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("refusing-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("refusing-owner", bin.path()).await;
+    let spec = json!({
+        "name": "refusing-helper", "role": "Reviews", "providers": ["codex"],
+        "folders": ["desk"],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("refusing-helper").unwrap();
+    let before = saved(&helper);
+
+    let good = json!({
+        "role": "Release notes", "providers": [], "folders": ["lab"], "workiq": false,
+        "memory": { "context": ["glossary"], "lessons": "refusing-lessons", "retention_days": 7 },
+        "start_with_owner": true,
+    });
+    let with = |at: &str, bad: Value| {
+        let mut body = good.clone();
+        *body.pointer_mut(at).unwrap() = bad;
+        body
+    };
+    for (body, field, why) in [
+        (
+            with("/role", json!("r".repeat(201))),
+            "role: ",
+            "at most 200 characters",
+        ),
+        (
+            with("/providers", json!(["codex", "claude"])),
+            "providers: ",
+            "isn't signed in to claude",
+        ),
+        (
+            with("/folders", json!(["desk", "attic"])),
+            "folders: ",
+            "you share no folder 'attic'",
+        ),
+        (
+            with("/folders", json!(["lab", "data"])),
+            "folders: ",
+            "its own data folder",
+        ),
+        (
+            with("/folders", json!(["lab", "gone"])),
+            "folders: ",
+            "is not an existing folder",
+        ),
+        (
+            with("/memory/context", json!(["glossary", "rumors"])),
+            "memory.context: ",
+            "rumors",
+        ),
+        (
+            with("/memory/context", json!(["all"])),
+            "memory.context: ",
+            "name the topics it reads",
+        ),
+        (
+            with("/memory/lessons", json!("../elsewhere")),
+            "memory.lessons: ",
+            "can't name a knowledge topic",
+        ),
+        (
+            with("/memory/retention_days", json!(0)),
+            "memory.retention_days: ",
+            "lessons are kept 1 to",
+        ),
+    ] {
+        let (status, refused) = ui.call("PATCH", "/api/workers/refusing-helper", body).await;
+        assert_eq!(status, 400, "{field}{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.starts_with(field) && error.contains(why), "{error}");
+        assert!(saved(&helper) == before, "changed though refused: {error}");
+    }
+
+    let mut owner = Profile::open("refusing-owner").unwrap();
+    owner.config.workiq = None;
+    owner.save().unwrap();
+    let (status, refused) = ui
+        .call(
+            "PATCH",
+            "/api/workers/refusing-helper",
+            with("/workiq", json!(true)),
+        )
+        .await;
+    assert_eq!(status, 400, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("workiq: ") && error.contains("isn't signed in to Work IQ"),
+        "{error}"
+    );
+    assert!(saved(&helper) == before, "changed though refused: {error}");
+
+    let audited = edits_in_audit(&ui, "refusing-helper", "refusing-owner").await;
+    assert!(audited.is_empty(), "{audited:?}");
+    let fed = edits_in_feed(&ui, "refusing-helper").await;
+    assert!(fed.is_empty(), "{fed:?}");
+    for path in [
+        "/api/workers/refusing-owner",
+        "/api/workers/refusing-nobody",
+    ] {
+        let (status, refused) = ui.call("PATCH", path, good.clone()).await;
+        assert_eq!(status, 400, "{path}: {refused}");
+    }
+
+    let (status, edited) = ui
+        .call("PATCH", "/api/workers/refusing-helper", good.clone())
+        .await;
+    assert_eq!(status, 200, "the rest of each edit was fine: {edited}");
+    let audited = edits_in_audit(&ui, "refusing-helper", "refusing-owner").await;
+    assert_eq!(audited.len(), 1, "one edit is one record: {audited:?}");
+    agent.shutdown().await;
+}
+
+/// Two edits that each replace a worker's folders, asked for at once: the worker ends up with
+/// the folders of the later one, also on its allowlist, not with both lists together.
+#[tokio::test]
+async fn folder_lists_sent_at_once_replace_each_other() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("racing-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("racing-owner", bin.path()).await;
+    let spec = json!({ "name": "racing-helper" });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("racing-helper").unwrap();
+
+    // Both are under way before either can save.
+    let held = proofkin::store::FileLock::acquire(&helper.shares_path()).unwrap();
+    let edit = |folder: &'static str| {
+        let body = json!({ "folders": [folder] });
+        ui.call("PATCH", "/api/workers/racing-helper", body)
+    };
+    let (desk, lab, ()) = tokio::join!(edit("desk"), edit("lab"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    });
+    assert_eq!((desk.0, lab.0), (200, 200), "{desk:?} {lab:?}");
+
+    let last = workers::folders(&helper);
+    assert!(last == ["desk"] || last == ["lab"], "{last:?}");
+    let trust = helper.trust().unwrap();
+    let granted = &trust.get_by_name("racing-owner").unwrap().shares;
+    assert_eq!(granted, &["data".to_owned(), last[0].clone()]);
+    let first = if last == ["desk"] { "lab" } else { "desk" };
+    let audited = edits_in_audit(&ui, "racing-helper", "racing-owner").await;
+    let added = json!([format!("folder {first} added")]);
+    let replaced = json!([
+        format!("folder {} added", last[0]),
+        format!("folder {first} removed")
+    ]);
+    assert_eq!(audited.len(), 2, "{audited:?}");
+    assert!(
+        audited.contains(&added) && audited.contains(&replaced),
+        "{audited:?}"
+    );
+    agent.shutdown().await;
+}
+
+/// A worker's models set while edits of it are saved: each keeps what the others saved.
+#[tokio::test]
+async fn models_set_during_an_edit_keep_what_the_edit_saved() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("models-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("models-owner", bin.path()).await;
+    let spec = json!({ "name": "models-helper", "role": "Reviews", "providers": ["codex"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let config = Profile::open("models-helper")
+        .unwrap()
+        .dir
+        .join("profile.json");
+
+    let held = proofkin::store::FileLock::acquire(&config).unwrap();
+    // On a thread of its own: a request that waits for the lock can't keep it from letting go.
+    let holder = std::thread::spawn(move || {
+        // Both requests wait for the lock by now; its holder saves an edit of its own first.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        saved["role"] = json!("Release notes");
+        std::fs::write(&config, serde_json::to_vec(&saved).unwrap()).unwrap();
+        drop(held);
+    });
+    let models = json!({ "provider": "codex", "allowed": ["one-model"] });
+    let (set, edited) = tokio::join!(
+        ui.call("PUT", "/api/workers/models-helper/models", models),
+        ui.call(
+            "PATCH",
+            "/api/workers/models-helper",
+            json!({ "start_with_owner": true })
+        ),
+    );
+    holder.join().unwrap();
+    assert_eq!((set.0, edited.0), (200, 200), "{set:?} {edited:?}");
+
+    let helper = Profile::open("models-helper").unwrap();
+    assert_eq!(helper.config.role.as_deref(), Some("Release notes"));
+    assert!(helper.config.start_with_owner);
+    let codex = &helper.config.models[&proofkin::llm::Provider::Codex];
+    assert_eq!(codex.allowed, ["one-model"]);
+    agent.shutdown().await;
+}
+
+/// An edit that can't be saved whole leaves every file of the worker's profile as it was, and
+/// records nothing: when its allowlist can't be read, and when saving fails once its folders and
+/// one of its topics are saved.
+#[tokio::test]
+async fn an_edit_that_fails_while_it_is_saved_is_undone() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("undoing-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("undoing-owner", bin.path()).await;
+    let spec = json!({ "name": "undoing-helper", "role": "Reviews", "folders": ["desk"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("undoing-helper").unwrap();
+    let knows = helper.knowledge();
+    knows.write("glossary", "An older copy.", "").unwrap();
+    let body = json!({
+        "role": "Release notes", "folders": ["lab"],
+        "memory": { "context": ["glossary", "architecture"] },
+    });
+
+    // The new topic, architecture, can't be recorded there, after glossary was written.
+    let sharing = knows.dir().join(proofkin::knowledge::scope::FILE);
+    for broken in [helper.trust_path(), sharing] {
+        let good = std::fs::read(&broken).unwrap();
+        std::fs::write(&broken, "{").unwrap();
+        let before = saved(&helper);
+        let (status, refused) = ui
+            .call("PATCH", "/api/workers/undoing-helper", body.clone())
+            .await;
+        assert_eq!(status, 400, "{}: {refused}", broken.display());
+        assert!(
+            saved(&helper) == before,
+            "changed though refused: {refused}"
+        );
+        std::fs::write(&broken, good).unwrap();
+    }
+    let audited = edits_in_audit(&ui, "undoing-helper", "undoing-owner").await;
+    assert!(audited.is_empty(), "{audited:?}");
+
+    let (status, edited) = ui.call("PATCH", "/api/workers/undoing-helper", body).await;
+    assert_eq!(status, 200, "nothing else was wrong with it: {edited}");
+    assert_eq!(edited["folders"], json!(["lab"]));
+    agent.shutdown().await;
+}
+
+/// A topic of the worker's changed by someone else while an edit is being saved, after the edit
+/// copied it and before the edit fails, keeps that change once the edit is undone. An edit that
+/// names a topic twice doesn't wait for itself.
+#[tokio::test]
+async fn an_edit_that_is_undone_keeps_a_topic_changed_meanwhile() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("meanwhile-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("meanwhile-owner", bin.path()).await;
+    let spec = json!({ "name": "meanwhile-helper" });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("meanwhile-helper").unwrap();
+    let knows = helper.knowledge();
+    knows.write("glossary", "An older copy.", "").unwrap();
+
+    // The edit copies glossary, then waits to record the new topic, architecture, and can't.
+    let sharing = knows.dir().join(proofkin::knowledge::scope::FILE);
+    let good = std::fs::read(&sharing).unwrap();
+    let held = proofkin::store::FileLock::acquire(&sharing).unwrap();
+    std::fs::write(&sharing, "{").unwrap();
+    // On threads of their own: the request may keep this one until it is answered.
+    let meanwhile = std::thread::spawn({
+        let knows = knows.clone();
+        move || {
+            let copied = (0..400).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                knows
+                    .read("glossary")
+                    .is_ok_and(|text| text.contains("A widget is a part."))
+            });
+            let writer = std::thread::spawn(move || knows.write("glossary", "Newer words.", ""));
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+            writer.join().unwrap().unwrap();
+            copied
+        }
+    });
+    let body = json!({ "memory": { "context": ["glossary", "architecture"] } });
+    let (status, refused) = ui
+        .call("PATCH", "/api/workers/meanwhile-helper", body)
+        .await;
+    assert!(meanwhile.join().unwrap(), "glossary was copied first");
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(knows.read("glossary").unwrap(), "Newer words.\n");
+
+    std::fs::write(&sharing, good).unwrap();
+    let body = json!({ "memory": { "context": ["glossary", "glossary"] } });
+    let (status, edited) = ui
+        .call("PATCH", "/api/workers/meanwhile-helper", body)
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    agent.shutdown().await;
+}
+
+/// A worker that runs a factory agent's release gets its role, providers, folders and memory
+/// from it, so an edit of any of them is refused and says where to change them; its Work IQ
+/// use and whether it starts with its owner can still change.
+#[tokio::test]
+async fn a_deployed_workers_edit_is_refused_for_what_its_release_sets() {
+    use proofkin::factory::deploy::{PIN_FILE, Pin, RELEASE_DIR};
+    use proofkin::factory::store::DeployState;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("deployed-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("deployed-owner", bin.path()).await;
+    let (status, created) = ui
+        .call(
+            "POST",
+            "/api/workers",
+            json!({ "name": "deployed-helper", "providers": ["codex"] }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("deployed-helper").unwrap();
+    let release = helper.dir.join(RELEASE_DIR);
+    std::fs::create_dir_all(&release).unwrap();
+    let pin = Pin {
+        agent: "fin-analyst".into(),
+        version: "1.2.0".into(),
+        manifest_sha256: "ab".repeat(32),
+        state: DeployState::Running,
+        budgets: Default::default(),
+    };
+    std::fs::write(release.join(PIN_FILE), serde_json::to_vec(&pin).unwrap()).unwrap();
+
+    let before = saved(&helper);
+    for (body, fields) in [
+        (json!({ "role": "Mine" }), "role"),
+        (json!({ "providers": [] }), "providers"),
+        (json!({ "folders": ["desk"] }), "folders"),
+        (json!({ "memory": { "context": ["glossary"] } }), "memory"),
+        (
+            json!({ "role": null, "folders": [], "workiq": true, "start_with_owner": true }),
+            "role, folders",
+        ),
+    ] {
+        let (status, refused) = ui.call("PATCH", "/api/workers/deployed-helper", body).await;
+        assert_eq!(status, 400, "{refused}");
+        let why = "Set by release 1.2.0 of factory agent fin-analyst: change them there";
+        assert_eq!(refused["error"], format!("{fields}: {why}"));
+        assert!(saved(&helper) == before, "changed though refused: {fields}");
+    }
+    // Its models have a route of their own, also to use its owner's again.
+    let provider = helper.config.providers[0];
+    let models = "/api/workers/deployed-helper/models";
+    for body in [
+        json!({ "provider": provider, "allowed": ["another-model"] }),
+        json!({ "provider": provider, "inherit": true }),
+    ] {
+        let (status, refused) = ui.call("PUT", models, body).await;
+        assert_eq!(status, 400, "{refused}");
+        let why = "models: Set by release 1.2.0 of factory agent fin-analyst: change them there";
+        assert_eq!(refused["error"], why);
+        assert!(
+            saved(&helper) == before,
+            "its models changed though refused"
+        );
+    }
+
+    let (status, edited) = ui
+        .call(
+            "PATCH",
+            "/api/workers/deployed-helper",
+            json!({ "workiq": true, "start_with_owner": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["workiq"], true);
+    assert_eq!(edited["start_with_owner"], true);
+
+    // A release that can't be read still sets them.
+    std::fs::write(release.join(PIN_FILE), "{").unwrap();
+    let before = saved(&helper);
+    let role = json!({ "role": "Mine" });
+    let inherit = json!({ "provider": provider, "inherit": true });
+    for (method, path, body, field) in [
+        ("PATCH", "/api/workers/deployed-helper", role, "role"),
+        ("PUT", models, inherit, "models"),
+    ] {
+        let (status, refused) = ui.call(method, path, body).await;
+        assert_eq!(status, 400, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        let why = format!("{field}: the factory release it runs can't be read");
+        assert!(error.starts_with(&why), "{error}");
+        assert!(saved(&helper) == before, "changed though refused: {field}");
+    }
+    agent.shutdown().await;
+}
+
+/// The answer says `applies_on_start` only when the worker runs and reads what changed when it
+/// starts: not for its Work IQ use, a folder taken off or its start with its owner, which hold
+/// at once, nor for a worker that is stopped.
+#[tokio::test]
+async fn an_edit_says_when_a_running_worker_reads_it_only_at_its_next_start() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("running-owner", folders.path());
+    let (agent, supervisor, ui) = owner_with_stand_ins("running-owner", bin.path()).await;
+    create_and_start(&ui, "running-helper").await;
+    let edit = |body: Value| {
+        let ui = &ui;
+        async move {
+            let (status, edited) = ui
+                .call("PATCH", "/api/workers/running-helper", body.clone())
+                .await;
+            assert_eq!(status, 200, "{body}: {edited}");
+            edited
+        }
+    };
+    for (body, on_start) in [
+        (json!({ "role": "Reviews" }), true),
+        (json!({ "role": "Reviews" }), false),
+        (json!({ "providers": ["codex"] }), true),
+        (json!({ "folders": ["desk"] }), true),
+        (json!({ "folders": [] }), false),
+        (json!({ "memory": { "context": ["glossary"] } }), true),
+        (json!({ "workiq": true }), false),
+        (json!({ "start_with_owner": true }), false),
+        (json!({ "start_with_owner": false, "role": null }), true),
+    ] {
+        let edited = edit(body.clone()).await;
+        assert_eq!(edited["process"]["state"], "running", "{edited}");
+        let says = if on_start { json!(true) } else { Value::Null };
+        assert_eq!(edited["applies_on_start"], says, "{body}");
+    }
+    let fed = edits_in_feed(&ui, "running-helper").await;
+    let later = " (some of it applies when it next starts)";
+    let marked = fed.iter().filter(|line| line.ends_with(later)).count();
+    assert_eq!((fed.len(), marked), (8, 5), "{fed:?}");
+
+    assert!(supervisor.stop("running-helper").await);
+    let edited = edit(json!({ "role": "Reviews" })).await;
+    assert_eq!(edited["applies_on_start"], Value::Null, "{edited}");
+    agent.shutdown().await;
+}
+
+/// A worker whose role, folders and memory change stays the same worker: its key, squads,
+/// place on its owner's allowlist and its own allowlist stay. A folder that stays keeps its
+/// settings and MCP servers, and its owner may give it tasks in exactly the folders it has.
+#[tokio::test]
+async fn an_edited_worker_keeps_its_key_squads_allowlists_and_folder_settings() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("keeping-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("keeping-owner", bin.path()).await;
+    let spec = json!({ "name": "keeping-helper", "folders": ["desk"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let squad = json!({ "name": "keepers", "members": ["keeping-helper"] });
+    let (status, squad) = ui.call("POST", "/api/squads", squad).await;
+    assert_eq!(status, 200, "{squad}");
+
+    let helper = Profile::open("keeping-helper").unwrap();
+    helper
+        .update_shares(|mine| {
+            let desk = mine.shares.iter_mut().find(|s| s.name == "desk").unwrap();
+            desk.mcp = serde_json::from_value(json!({ "tickets": { "command": "tickets" } }))?;
+            desk.task_limit = std::num::NonZeroU32::new(3);
+            Ok(())
+        })
+        .unwrap();
+    helper
+        .update_trust(|trust| {
+            let boss = trust.peers.iter_mut().find(|p| p.own).unwrap();
+            boss.tasks_per_hour = 7;
+            let mut friend = boss.clone();
+            friend.name = "keeping-friend".into();
+            friend.id = SecretKey::generate().public();
+            friend.own = false;
+            trust.allow(friend);
+            Ok(())
+        })
+        .unwrap();
+    let as_json = |peer: &TrustedPeer| serde_json::to_value(peer).unwrap();
+    let desk = || {
+        let shares = Profile::open("keeping-helper").unwrap().shares().unwrap();
+        serde_json::to_value(shares.get("desk").unwrap()).unwrap()
+    };
+    let allowed = |name: &str| {
+        let trust = Profile::open("keeping-helper").unwrap().trust().unwrap();
+        trust.get_by_name(name).unwrap().clone()
+    };
+    let on_owners = || as_json(agent.trusted().get_by_name("keeping-helper").unwrap());
+    let key = helper.identity().unwrap().public();
+    let (desk_was, on_owners_was) = (desk(), on_owners());
+    let (boss, friend) = (allowed("keeping-owner"), allowed("keeping-friend"));
+
+    for (folders, granted, access) in [
+        (
+            json!(["lab", "desk"]),
+            vec!["data", "desk", "lab"],
+            Access::WorkspaceWrite,
+        ),
+        (json!(["desk"]), vec!["data", "desk"], Access::ReadOnly),
+    ] {
+        let body = json!({
+            "role": format!("Works in {} folders", granted.len()), "folders": folders,
+            "memory": { "context": ["glossary"], "retention_days": granted.len() },
+        });
+        let (status, edited) = ui.call("PATCH", "/api/workers/keeping-helper", body).await;
+        assert_eq!(status, 200, "{edited}");
+        assert_eq!(edited["squads"], json!(["keepers"]));
+        let now = Profile::open("keeping-helper").unwrap();
+        assert_eq!(now.identity().unwrap().public(), key);
+        assert_eq!(desk(), desk_was);
+        let mut expected = boss.clone();
+        expected.shares = granted.into_iter().map(str::to_owned).collect();
+        expected.access = access;
+        assert_eq!(as_json(&allowed("keeping-owner")), as_json(&expected));
+        assert_eq!(as_json(&allowed("keeping-friend")), as_json(&friend));
+        assert_eq!(on_owners(), on_owners_was);
+    }
     agent.shutdown().await;
 }
 

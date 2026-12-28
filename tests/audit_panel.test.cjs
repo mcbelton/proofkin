@@ -147,6 +147,11 @@ async function check() {
   entries = [{ ts_ms: 13, branch_removed: "p2p/boss/1-2", folder: "app", why: "…", branch_removed_text: removed }];
   await page.loadAudit();
   assert.deepEqual(items()[0].children.map((n) => n.textContent), [removed, "at 13"]);
+  // A digital worker's settings its owner changed (#4325): what changed, in the agent's words.
+  const edited = "Changed by boss: role cleared; folder desk added";
+  entries = [{ ts_ms: 14, worker_edit: ["role cleared", "folder desk added"], worker_edit_text: edited }];
+  await page.loadAudit();
+  assert.deepEqual(items()[0].children.map((n) => n.textContent), [edited, "at 14"]);
   console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, chat conversations and chat actions in words, and carried holds with the run they came from");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

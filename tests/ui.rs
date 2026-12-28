@@ -22144,7 +22144,8 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 /// for entries from before merges were flagged; a chat conversation's line says what became
 /// of it in the agent's words, not as a peer's task, and a change made from an answer's card
 /// in Chat says what was made, not as a conversation's line; a hold a resumed run carried over
-/// names the plan's run it came from, and a step hold says so (#2454)
+/// names the plan's run it came from, and a step hold says so (#2454); and what a digital
+/// worker's owner changed about it says what changed (#4325)
 /// (tests/audit_panel.test.cjs, run in node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
@@ -27158,6 +27159,43 @@ fn the_page_builds_each_dialog_once_on_first_use() {
         .arg(cases)
         .output()
         .expect("node must be installed to run the web UI's dialog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #4325: a digital worker's Edit… opens the New digital worker dialog filled in with what
+/// it has, sends only what changed, says a refusal beside the field it names, offers a restart
+/// for what applies when the worker next starts, never sends what a factory agent's release
+/// sets, and leaves nothing behind for New worker.
+#[test]
+fn a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workers_edit.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the web UI's worker tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #4328: a digital worker's row says what it has and leaves out what it doesn't, also once
+/// it is edited; its More… menu chats with it, gives it a task, shows its log, data folder and
+/// audit log, and deletes it once its name is typed; and the worker dialog shows each folder on
+/// one line, its path shortened and the whole one for the pointer, the keyboard and a screen
+/// reader.
+#[test]
+fn a_digital_workers_row_says_what_it_has_and_its_more_menu_acts_on_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workers_rows.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the web UI's worker tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

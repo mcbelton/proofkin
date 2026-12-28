@@ -1607,6 +1607,28 @@ textarea { resize: vertical; }
 .worker-signin { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-2); }
 .worker-signin-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .worker-signin-row select { min-width: 0; max-width: 100%; }
+.worker-restart { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; font-size: 12.5px; }
+.worker-release { display: grid; justify-items: start; gap: 8px; }
+.worker-release > p { margin: 0; }
+.worker-memory { display: flex; flex-direction: column; gap: 12px; }
+.worker-topics { max-height: 180px; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.who .worker-has { display: block; overflow-wrap: anywhere; }
+/* A folder of the worker dialog: its whole path is read with the checkbox, and shows under the
+   line while the keyboard is on it. Positioned, so the hidden text stays in the dialog's scroll. */
+.worker-folder { position: relative; }
+.worker-folder .check > span { min-width: 0; overflow-wrap: anywhere; }
+.worker-folder-whole { display: block; margin-left: 24px; }
+.worker-folder:not(:has(input:focus-visible)) > .worker-folder-whole {
+  position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+#worker-view-desc { margin: 0; overflow-wrap: anywhere; }
+#worker-view-error:empty { display: none; }
+.worker-view { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px; }
+.worker-view:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.worker-view pre { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.worker-view > .btn { margin-top: 8px; }
+.worker-view-path { margin: 0; overflow-wrap: anywhere; }
+#worker-name[readonly] { background: var(--surface-2); color: var(--muted); }
 .squad-members { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .squad-members li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
 .squad-members .avatar { margin-right: 2px; }
