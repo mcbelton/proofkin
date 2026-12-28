@@ -631,12 +631,13 @@ const availabilityPending = new Set();
 const availabilityErrors = new Map();
 
 /** A peer's or digital worker's availability, as a setting: each choice says what it does to
- * the work running there. Its status (busy, paused, going offline) is the chip beside its name. */
-function availabilityMenu({ name, key, route, availability, paused, offline, disabled, render, refresh }) {
+ * the work running there. Its status (busy, paused, going offline) is the chip beside its name.
+ * `restarting`: it goes offline only to come back, so any choice is sent, also the current one. */
+function availabilityMenu({ name, key, route, availability, paused, offline, disabled, restarting, render, refresh }) {
   const pending = availabilityPending.has(key);
   const draining = availability?.waiting_for_idle != null;
   const current = offline ? "off" : draining ? "offline" : paused ? "paused" : "online";
-  const choose = (choice) => () => choice === current ? undefined
+  const choose = (choice) => () => choice === current && !restarting ? undefined
     : setAvailability({ name, key, route, availability, render, refresh }, choice);
   return el("div", { class: "availability-control" },
     menuButton({

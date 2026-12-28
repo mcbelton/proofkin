@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-EDIT-MODELS-TURNS-4325",
+      "area": "digital workers",
+      "claim": "PUT /api/workers/{name}/models and PATCH /api/workers/{name} take turns on a digital worker's settings: models set while an edit is being saved keep the role and the other settings that edit saved, and the edit keeps the models (issue #4325).",
+      "tests": [
+        "workers::models_set_during_an_edit_keep_what_the_edit_saved"
+      ]
+    },
+    {
+      "id": "WORKER-EDIT-RESTART-OFFLINE-4325",
+      "area": "digital workers",
+      "claim": "In the web UI, a digital worker that restarts when idle to read an edit stays offline once its owner chooses Offline when idle, also when that already shows as its current availability because it waits for its work to end (issue #4325).",
+      "tests": [
+        "ui::a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field"
+      ]
+    }
+  ]
+}

@@ -19,6 +19,7 @@ use crate::agent::{OfferListStatus, OfferListing};
 use crate::llm::{CopilotBackend, Executor, Provider};
 use crate::models::{ModelChoice, Offered, Offers};
 use crate::profile::Profile;
+use crate::store::FileLock;
 
 const PROVIDERS: [Provider; 3] = [Provider::Copilot, Provider::Claude, Provider::Codex];
 pub(super) const LISTS_MODELS: &[Provider] = &[Provider::Copilot];
@@ -219,35 +220,52 @@ pub(super) async fn put_worker(
     Path(name): Path<String>,
     Json(body): Json<ChoiceBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let (me, mut worker) = worker_of(&s, &name)?;
-    crate::workers::not_set_by_release(&worker)
+    let (me, found) = worker_of(&s, &name)?;
+    let (worker, said) = tokio::task::spawn_blocking(move || {
+        // Held from the read to the save, so what an edit of the worker saves meanwhile stays.
+        let _config = FileLock::acquire(&found.config_path()).map_err(internal)?;
+        let mut worker = crate::workers::worker_of(&me, &name).map_err(refused)?;
+        let said = set_worker_choice(&me, &mut worker, &body)?;
+        worker.write_config().map_err(internal)?;
+        Ok::<_, ApiError>((worker, said))
+    })
+    .await
+    .map_err(internal)??;
+    s.system("info", said);
+    s.send(json!({ "type": "workers" }));
+    Ok(Json(json!({ "models": worker.config.models })))
+}
+
+/// Sets what `body` asks for in `worker`'s settings, unsaved, and says what changed.
+fn set_worker_choice(
+    me: &Profile,
+    worker: &mut Profile,
+    body: &ChoiceBody,
+) -> Result<String, ApiError> {
+    crate::workers::not_set_by_release(worker)
         .context("models")
         .map_err(refused)?;
+    let name = &worker.name;
     if !worker.config.providers.contains(&body.provider) {
         return Err(bad_request(format!(
             "{name} doesn't run {}",
             label(body.provider)
         )));
     }
-    let said = if body.inherit {
+    if body.inherit {
         worker.config.models.remove(&body.provider);
-        format!(
+        return Ok(format!(
             "{name} uses {}'s {} models again",
             me.name,
             label(body.provider)
-        )
-    } else {
-        crate::models::set_choice(&mut worker.config.models, body.provider, &body.choice)
-            .map_err(refused)?;
-        let now = crate::models::choice(&worker.config.models, body.provider);
-        format!(
-            "{name}'s {} models changed: {}",
-            label(body.provider),
-            crate::models::describe(&now)
-        )
-    };
-    worker.save().map_err(internal)?;
-    s.system("info", said);
-    s.send(json!({ "type": "workers" }));
-    Ok(Json(json!({ "models": worker.config.models })))
+        ));
+    }
+    crate::models::set_choice(&mut worker.config.models, body.provider, &body.choice)
+        .map_err(refused)?;
+    let now = crate::models::choice(&worker.config.models, body.provider);
+    Ok(format!(
+        "{name}'s {} models changed: {}",
+        label(body.provider),
+        crate::models::describe(&now)
+    ))
 }

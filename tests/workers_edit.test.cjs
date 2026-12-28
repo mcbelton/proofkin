@@ -344,15 +344,25 @@ async function restart() {
   await settle();
   assert.deepEqual(requests.map((r) => r[2]), [{ state: "offline", now: true }, { state: "online", now: false }]);
 
-  // Taken offline from its menu while it restarts, it stays offline.
-  await saveMemory();
-  answers[control] = "applied";
-  await fire(button(".worker-restart", "Restart when idle"), "click");
-  requests.length = 0;
-  answers["GET /api/workers"] = list({ ...tester, process: { state: "stopped", at_ms: 9 } });
-  await fire($("#worker-list").querySelectorAll("[role=menuitem], [role=menuitemradio]").find((i) => /^Offline when idle/.test(words(i))), "click");
-  await settle();
-  assert.deepEqual(requests.map((r) => r[2]), [{ state: "offline", now: false }]);
+  // Taken offline from its menu while it restarts, it stays offline: also once it says that it
+  // waits for its work to end, which makes Offline when idle its current choice.
+  for (const [availability, checked] of [[{}, "false"], [{ waiting_for_idle: 1 }, "true"]]) {
+    online.availability = {};
+    await saveMemory();
+    answers[control] = () => {
+      online.availability = availability;
+      return "applied";
+    };
+    await fire(button(".worker-restart", "Restart when idle"), "click");
+    requests.length = 0;
+    answers["GET /api/workers"] = list({ ...tester, process: { state: "stopped", at_ms: 9 } });
+    const offline = $("#worker-list").querySelectorAll("[role=menuitem], [role=menuitemradio]").find((i) => /^✓?\s*Offline when idle/.test(words(i)));
+    assert.equal(offline.getAttribute("aria-checked"), checked);
+    await fire(offline, "click");
+    await settle();
+    assert.deepEqual(requests.map((r) => r[2]), [{ state: "offline", now: false }]);
+  }
+  online.availability = {};
 
   // Restarted some other way, it reads the change: the offer goes.
   await saveMemory();

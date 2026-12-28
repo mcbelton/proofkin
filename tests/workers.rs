@@ -1545,6 +1545,51 @@ async fn folder_lists_sent_at_once_replace_each_other() {
     agent.shutdown().await;
 }
 
+/// A worker's models set while edits of it are saved: each keeps what the others saved.
+#[tokio::test]
+async fn models_set_during_an_edit_keep_what_the_edit_saved() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("models-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("models-owner", bin.path()).await;
+    let spec = json!({ "name": "models-helper", "role": "Reviews", "providers": ["codex"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let config = Profile::open("models-helper")
+        .unwrap()
+        .dir
+        .join("profile.json");
+
+    let held = proofkin::store::FileLock::acquire(&config).unwrap();
+    // On a thread of its own: a request that waits for the lock can't keep it from letting go.
+    let holder = std::thread::spawn(move || {
+        // Both requests wait for the lock by now; its holder saves an edit of its own first.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        saved["role"] = json!("Release notes");
+        std::fs::write(&config, serde_json::to_vec(&saved).unwrap()).unwrap();
+        drop(held);
+    });
+    let models = json!({ "provider": "codex", "allowed": ["one-model"] });
+    let (set, edited) = tokio::join!(
+        ui.call("PUT", "/api/workers/models-helper/models", models),
+        ui.call(
+            "PATCH",
+            "/api/workers/models-helper",
+            json!({ "start_with_owner": true })
+        ),
+    );
+    holder.join().unwrap();
+    assert_eq!((set.0, edited.0), (200, 200), "{set:?} {edited:?}");
+
+    let helper = Profile::open("models-helper").unwrap();
+    assert_eq!(helper.config.role.as_deref(), Some("Release notes"));
+    assert!(helper.config.start_with_owner);
+    let codex = &helper.config.models[&proofkin::llm::Provider::Codex];
+    assert_eq!(codex.allowed, ["one-model"]);
+    agent.shutdown().await;
+}
+
 /// An edit that can't be saved whole leaves every file of the worker's profile as it was, and
 /// records nothing: when its allowlist can't be read, and when saving fails once its folders and
 /// one of its topics are saved.

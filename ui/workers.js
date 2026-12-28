@@ -208,6 +208,7 @@ function workerNode(w) {
           ...control, paused: peer?.load?.paused ?? w.paused,
           offline: (!running && !restarting) || peer?.availability?.standby,
           disabled: running && !peer,
+          restarting: workerState.restarts?.get(w.name)?.restarting,
           refresh: () => {
             // What the owner chooses here replaces a restart under way.
             const restart = workerState.restarts?.get(w.name);
