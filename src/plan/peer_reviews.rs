@@ -10,6 +10,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 use tokio::task::JoinSet;
 
+use super::boss_hub::{BossHub, boss_hub};
 use super::{Plan, RunContext, SquadStore, Step, StepState, ancestors};
 use crate::agent::Agent;
 use crate::profile::Profile;
@@ -157,7 +158,8 @@ struct Chosen {
 /// What the boss found before asking: the request, who to ask, and who it would have asked but
 /// doesn't, with why (#2311).
 pub(super) struct Prepared {
-    ask: ReviewAsk,
+    /// None when the boss has no account on the pull request's host: it asks no one (#4424).
+    ask: Option<ReviewAsk>,
     reviewers: Vec<Chosen>,
     skipped: Vec<(String, String)>,
 }
@@ -433,6 +435,9 @@ fn ask_all(
     let Some(prepared) = &reviews.prepared else {
         return;
     };
+    let Some(request) = &prepared.ask else {
+        return;
+    };
     reviews.track.asking(prepared.reviewers.len());
     for chosen in &prepared.reviewers {
         let line = PeerReviewLine {
@@ -448,7 +453,7 @@ fn ask_all(
         };
         reviews.lines.retain(|l| l.peer != chosen.name);
         reviews.lines.push(line);
-        let mut ask = prepared.ask.clone();
+        let mut ask = request.clone();
         ask.round = round;
         ask.deadline_ms = now_ms() + REVIEW_WAIT.as_millis() as u64;
         let (agent, profile, chosen) = (agent.clone(), profile.clone(), chosen.clone());
@@ -456,10 +461,21 @@ fn ask_all(
         jobs.spawn(async move {
             if round > 0 {
                 // The round pushed: the review is of its new head.
-                ask.head = pull_head(&profile, &ask.repo, ask.number)
-                    .await
-                    .ok()
-                    .map(|(head, _)| head);
+                ask.head = match boss_hub(&profile, &ask.host, &ask.repo).await {
+                    Ok(BossHub::Account(hub)) => pull_head(&hub, &ask.repo, ask.number)
+                        .await
+                        .ok()
+                        .map(|(head, _)| head),
+                    Ok(BossHub::NoAccount(why)) => {
+                        return Job::Answered {
+                            step,
+                            reviewer: chosen.name,
+                            round,
+                            answer: Err(why),
+                        };
+                    }
+                    Err(_) => None,
+                };
             }
             let answer = agent
                 .request_review(chosen.id, ask, REVIEW_WAIT + Duration::from_secs(60))
@@ -475,14 +491,9 @@ fn ask_all(
     }
 }
 
-fn boss_hub(profile: &Profile) -> anyhow::Result<GhApi> {
-    Ok(GhApi::new(profile.reload()?.github()?))
-}
-
 /// Pull request `number`'s head commit and base branch, as the boss reads them.
-async fn pull_head(profile: &Profile, slug: &str, number: u64) -> anyhow::Result<(String, String)> {
-    let hub = boss_hub(profile)?;
-    let pull = Hub::get(&hub, &format!("repos/{slug}/pulls/{number}")).await?;
+async fn pull_head(hub: &GhApi, slug: &str, number: u64) -> anyhow::Result<(String, String)> {
+    let pull = Hub::get(hub, &format!("repos/{slug}/pulls/{number}")).await?;
     let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
     let base = pull["base"]["ref"].as_str().unwrap_or_default().to_owned();
     anyhow::ensure!(
@@ -529,8 +540,22 @@ impl PrepareJob {
             })
             .collect();
         let named = named_reviewers(self.names.as_deref(), &self.squads, &candidates);
-        let hub = boss_hub(&self.profile)?;
-        let (head, base) = pull_head(&self.profile, &self.slug, self.pull.number).await?;
+        let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
+            BossHub::Account(hub) => hub,
+            // The card names each it would have asked, and why it asks none.
+            BossHub::NoAccount(why) => {
+                let (_, skipped) =
+                    reviewers_around(named.as_deref(), &candidates, &[], &self.workers, |_| {
+                        Some(why.clone())
+                    });
+                return Ok((!skipped.is_empty()).then_some(Prepared {
+                    ask: None,
+                    reviewers: Vec::new(),
+                    skipped,
+                }));
+            }
+        };
+        let (head, base) = pull_head(&hub, &self.slug, self.pull.number).await?;
         let (paths, owners) =
             approvals::changed_paths_and_owners(&hub, &self.slug, self.pull.number, &base)
                 .await
@@ -570,7 +595,7 @@ impl PrepareJob {
             }
         }
         Ok(Some(Prepared {
-            ask: ReviewAsk {
+            ask: Some(ReviewAsk {
                 url: self.pull.url.clone(),
                 host: self.host,
                 repo: self.slug,
@@ -582,7 +607,7 @@ impl PrepareJob {
                 evidence: self.evidence,
                 deadline_ms: 0,
                 round: 0,
-            },
+            }),
             reviewers,
             skipped,
         }))

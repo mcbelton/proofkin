@@ -12,6 +12,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 use tokio::task::JoinSet;
 
+use super::boss_hub::{BossHub, boss_hub};
 use super::{Plan, RunContext, Step, StepState, ancestors, pr_sources};
 use crate::agent::Agent;
 use crate::evidence::EvidenceKind;
@@ -26,7 +27,6 @@ use crate::pulls::peer_approve::{
 };
 use crate::pulls::peer_review::now_ms;
 use crate::pulls::retry::PullRef;
-use crate::tracker::GhApi;
 
 /// How long the boss waits before it looks again at a head whose checks haven't passed, or
 /// that no peer could approve.
@@ -36,19 +36,23 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Whether `approvers` asks a peer that approves with `mode`.
+fn asks_mode(approvers: Approvers, mode: ApproveMode) -> bool {
+    match approvers {
+        Approvers::Auto => mode != ApproveMode::Off,
+        Approvers::Ask => mode == ApproveMode::Ask,
+        Approvers::People | Approvers::Nobody => false,
+    }
+}
+
 /// When a pull request step asks people for the approvals it lacks: never with
 /// `approvers=none`, after the peers when a connected peer approves (`modes`) as `approvers`
 /// asks, else right away.
 pub(super) fn people_ask(approvers: Option<Approvers>, modes: &[ApproveMode]) -> PeopleAsk {
     let approvers = approvers.unwrap_or_default();
-    let offered = |mode: &ApproveMode| match approvers {
-        Approvers::Auto => *mode != ApproveMode::Off,
-        Approvers::Ask => *mode == ApproveMode::Ask,
-        Approvers::People | Approvers::Nobody => false,
-    };
     match approvers {
         Approvers::Nobody => PeopleAsk::Never,
-        _ if modes.iter().any(offered) => PeopleAsk::AfterPeers,
+        _ if modes.iter().any(|mode| asks_mode(approvers, *mode)) => PeopleAsk::AfterPeers,
         _ => PeopleAsk::Now,
     }
 }
@@ -233,7 +237,8 @@ pub(super) struct Asking {
 /// What choosing found on a head: the peer to ask, or why none is asked yet, and the peers it
 /// leaves out, with why (#2311).
 pub(super) struct Chosen {
-    head: String,
+    /// None when the boss has no account on the pull request's host to read it with (#4424).
+    head: Option<String>,
     asking: Option<Asking>,
     why: Option<String>,
     skipped: Vec<(ApproverCandidate, String)>,
@@ -418,15 +423,14 @@ impl PeerApprovals {
                         why,
                         skipped,
                     }) => {
-                        if followed.track.at_head(&head) {
+                        if head.is_some_and(|head| followed.track.at_head(&head)) {
                             followed.lines.clear();
                         }
-                        // The card names each peer left out, and why (#2311).
+                        // The card names each peer left out now, and why (#2311).
+                        followed
+                            .lines
+                            .retain(|line| line.state != PeerApprovalState::Skipped);
                         for (candidate, why) in skipped {
-                            followed.lines.retain(|line| {
-                                line.peer != candidate.name
-                                    || line.state != PeerApprovalState::Skipped
-                            });
                             followed.lines.push(PeerApprovalLine {
                                 what: "approvals".into(),
                                 peer: candidate.name,
@@ -454,6 +458,7 @@ impl PeerApprovals {
                                     comment_only: asking.candidate.comment_only,
                                 });
                                 let (agent, step) = (agent.clone(), step.clone());
+                                let head = asking.ask.head.clone();
                                 self.jobs.spawn(async move {
                                     let answer = agent
                                         .request_pull_approval(
@@ -576,10 +581,6 @@ impl PeerApprovals {
     }
 }
 
-fn boss_hub(profile: &Profile) -> anyhow::Result<GhApi> {
-    Ok(GhApi::new(profile.reload()?.github()?))
-}
-
 /// Chooses whom a step's pull request asks next, on its current head.
 struct ChooseJob {
     agent: Agent,
@@ -597,9 +598,45 @@ struct ChooseJob {
 }
 
 impl ChooseJob {
+    /// The connected peers that review the pull request's repository for the boss.
+    fn offering(&self) -> Vec<(EndpointId, ApproverCandidate)> {
+        self.agent
+            .review_peers()
+            .into_iter()
+            .filter_map(|(id, name, infos)| {
+                let info = infos
+                    .into_iter()
+                    .find(|i| i.covers(&self.host, &self.slug))?;
+                let candidate = ApproverCandidate {
+                    name,
+                    login: info.login.clone(),
+                    mode: info.approve_mode(),
+                    comment_only: info.comment_only,
+                };
+                Some((id, candidate))
+            })
+            .collect()
+    }
+
     /// The head, the peer to ask if any, and why none is asked yet.
     async fn run(self) -> anyhow::Result<Chosen> {
-        let hub = boss_hub(&self.profile)?;
+        let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
+            BossHub::Account(hub) => hub,
+            // The card names each peer that approves there, and why it asks none.
+            BossHub::NoAccount(why) => {
+                return Ok(Chosen {
+                    head: None,
+                    asking: None,
+                    why: None,
+                    skipped: self
+                        .offering()
+                        .into_iter()
+                        .filter(|(_, candidate)| asks_mode(self.approvers, candidate.mode))
+                        .map(|(_, candidate)| (candidate, why.clone()))
+                        .collect(),
+                });
+            }
+        };
         let number = self.pull.number;
         let pull = Hub::get(&hub, &format!("repos/{}/pulls/{number}", self.slug)).await?;
         let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
@@ -643,28 +680,11 @@ impl ChooseJob {
             }
         }
         let needs = needs_of(&self.approvals, &approved, &members);
-        let offering: Vec<(EndpointId, ApproverCandidate)> = self
-            .agent
-            .review_peers()
-            .into_iter()
-            .filter_map(|(id, name, infos)| {
-                let info = infos
-                    .into_iter()
-                    .find(|i| i.covers(&self.host, &self.slug))?;
-                let candidate = ApproverCandidate {
-                    name,
-                    login: info.login.clone(),
-                    mode: info.approve_mode(),
-                    comment_only: info.comment_only,
-                };
-                Some((id, candidate))
-            })
-            .collect();
         // A work repository's pull request goes to no peer whose machine isn't company-managed
         // (#2311): those are left out, each with why.
         let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
         let trust = self.agent.trusted();
-        let (offering, skipped) = approvers_around(offering, |id| {
+        let (offering, skipped) = approvers_around(self.offering(), |id| {
             super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
         });
         let candidates: Vec<ApproverCandidate> = offering.iter().map(|(_, c)| c.clone()).collect();
@@ -692,7 +712,7 @@ impl ChooseJob {
             Choice::Ask { need, candidate } => (need, candidate),
             Choice::NotGreen(why) => {
                 return Ok(Chosen {
-                    head,
+                    head: Some(head),
                     asking: None,
                     why: Some(why),
                     skipped,
@@ -700,7 +720,7 @@ impl ChooseJob {
             }
             Choice::Nobody => {
                 return Ok(Chosen {
-                    head,
+                    head: Some(head),
                     asking: None,
                     why: None,
                     skipped,
@@ -739,7 +759,7 @@ impl ChooseJob {
             deadline_ms: now_ms() + APPROVE_WAIT.as_millis() as u64,
         };
         Ok(Chosen {
-            head,
+            head: Some(head),
             asking: Some(Asking {
                 id,
                 need,

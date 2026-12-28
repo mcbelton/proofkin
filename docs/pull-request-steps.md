@@ -393,6 +393,19 @@ ship after ok pr @alice:shop
   commit, changed paths and their owners, the plan's evidence summary and a deadline) and
   has GitHub request that peer's GitHub account's review.
 
+  For all of this, and for approvals (below), the boss uses the pull request's own GitHub
+  host, with the account its repository is connected to there, or else the profile's GitHub
+  account if it is on that host ([Repository accounts](repository-accounts.md#after-it-is-connected)).
+  A boss signed in to github.com still asks peers about a pull request on a GHE.com host by
+  their logins there, and sends github.com nothing about it, so a repository with the same
+  `owner/repo` on another host is never read or written. A peer reviews and approves only on
+  the host of its profile's GitHub account (`proofkin github login`), so one whose account is
+  on another host isn't asked, and the card doesn't name it. Without an account for that host
+  the boss asks no peer, and the step's card says so for each it would have asked, e.g.
+  `the boss isn't signed in to GitHub on corp.ghe.com`: connect the repository with an
+  account there. The boss then asks for approvals the next time it looks, within minutes, but
+  for reviews only when the step runs again.
+
   The peer checks that it reviews that repository for that boss, fetches the exact head,
   and reviews it with its engine. The diff and every text in the request are untrusted
   content in its prompt. It posts one review with its own account: a comment on the line
@@ -409,7 +422,11 @@ ship after ok pr @alice:shop
   `ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer`,
   `ui::the_peers_card_badges_peers_that_review_pull_requests`,
   `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state` and
-  `ui::the_audit_log_shows_each_review_done_for_a_peer`.
+  `ui::the_audit_log_shows_each_review_done_for_a_peer`. The pull request's host and account,
+  for reviews and approvals:
+  `pull_reviews::a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account`,
+  `pull_reviews::a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone` and
+  `pull_reviews::without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why`.
 - **Peers that approve.** Where a repository requires approving reviews (a count, code
   owners per path, an approval of the last push), a teammate's agent can approve for you,
   with its own GitHub account, on rules its owner sets. It is off by default and comes on
@@ -471,6 +488,11 @@ ship after ok pr @alice:shop
   3. code owners whose peers ask their owners;
   4. people, as above, once peers had 15 minutes on that head.
 
+  The boss reads the pull request, its changed paths and code owners, and requests the
+  approvers on the pull request's own host, with the account connected to its repository,
+  as for reviews (above). Only peers whose profile's GitHub account is on that host are asked.
+  With no account for that host, the boss asks no peer, and the step's card says why.
+
   It never asks the author or the last pusher, and leaves out the agents whose work it is
   while another can approve. After a decline, or no answer within 15 minutes, it asks the
   next. When new commits make approvals stale, it asks again once the new head is green.
@@ -515,6 +537,7 @@ ship after ok pr @alice:shop
   Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
   `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
   `lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead`,
+  `lib::agent::peer_approvals::the_hourly_limit_counts_each_hosts_repository_on_its_own`,
   `lib::plan::parsing::approvers_say_who_a_pull_request_step_asks_to_approve`,
   `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
   `ui::the_pull_request_card_says_who_approves_what_and_the_state`,

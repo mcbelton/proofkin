@@ -364,7 +364,8 @@ pub enum PeerReviewState {
     Refused,
     Failed,
     /// The boss didn't ask it, as its `error` says: it offers reviews of a work repository, and
-    /// its machine isn't company-managed (#2311).
+    /// its machine isn't company-managed (#2311), or the boss has no account on the pull
+    /// request's host (#4424).
     Skipped,
 }
 
@@ -1133,7 +1134,8 @@ impl ProfileReviewer {
             }
         }
         let scratch = profile.worktrees_dir().join("reviews").join(format!(
-            "{}-{}",
+            "{}-{}-{}",
+            creds.host.replace(':', "-"),
             ask.repo.replace('/', "-"),
             ask.number
         ));

@@ -16,7 +16,8 @@ pub enum PeerApprovalState {
     TimedOut,
     Failed,
     /// The boss doesn't ask it, as its `reason` says: it approves a work repository, and its
-    /// machine isn't company-managed (#2311).
+    /// machine isn't company-managed (#2311), or the boss has no account on the pull request's
+    /// host (#4424).
     Skipped,
 }
 

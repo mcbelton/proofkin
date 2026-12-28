@@ -81,6 +81,7 @@ use crate::workiq::notice::Notifier;
 mod absences;
 pub mod agent_picks;
 mod away;
+mod boss_hub;
 mod checking;
 mod controls;
 pub mod conventions;

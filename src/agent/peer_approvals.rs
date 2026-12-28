@@ -96,15 +96,25 @@ impl Inner {
             .is_some_and(|(_, policy, _)| policy.mode == mode)
     }
 
-    /// Its approvals for `requester` in `repo` in the last hour (with comment-only, its
-    /// comments).
-    fn recent_approvals(&self, requester: &str, repo: &str) -> usize {
+    /// Its approvals for `requester` in `host`'s `slug` in the last hour (with comment-only,
+    /// its comments).
+    fn recent_approvals(&self, requester: &str, host: &str, slug: &str) -> usize {
         let since = hour_ago();
+        let repo = format!("{host}/{slug}");
         let mut at = self.approved_at.lock().unwrap();
         at.retain(|(_, _, ms)| *ms >= since);
         at.iter()
-            .filter(|(r, s, _)| same(r, requester) && same(s, repo))
+            .filter(|(r, s, _)| same(r, requester) && same(s, &repo))
             .count()
+    }
+
+    /// Counts an approval for `requester` in `host`'s `slug` toward the hourly limit.
+    fn count_approval(&self, requester: &str, host: &str, slug: &str) {
+        self.approved_at.lock().unwrap().push((
+            requester.to_owned(),
+            format!("{host}/{slug}"),
+            now_ms(),
+        ));
     }
 
     /// Answers `peer`'s request to approve `ask`'s pull request: the answer to send back.
@@ -183,7 +193,7 @@ impl Inner {
             requester: &name,
             requester_id: &requester_id,
             login: &login,
-            recent: self.recent_approvals(&name, &ask.repo),
+            recent: self.recent_approvals(&name, &ask.host, &ask.repo),
         };
         let _ = self.events.send(Event::PeerReview {
             warn: false,
@@ -212,11 +222,7 @@ impl Inner {
             ApproveMode::Off => refused("this agent doesn't approve pull requests"),
         };
         if answer.outcome == ApproveOutcome::Approved || answer.commented {
-            self.approved_at.lock().unwrap().push((
-                name.to_ascii_lowercase(),
-                ask.repo.to_ascii_lowercase(),
-                now_ms(),
-            ));
+            self.count_approval(&name, &ask.host, &ask.repo);
         }
         answer
     }
@@ -668,6 +674,19 @@ mod tests {
         assert_eq!(answer.condition, Some(1));
         let reason = answer.reason.unwrap_or_default();
         assert!(reason.contains("doesn't approve acme/app"), "{reason}");
+    }
+
+    /// The hourly limit counts a repository's approvals on its own host: one of the same
+    /// `owner/repo` on another host is another repository (#4424).
+    #[tokio::test]
+    async fn the_hourly_limit_counts_each_hosts_repository_on_its_own() {
+        let (ada, _events) = Agent::bind(peer("ada", SecretKey::generate()))
+            .await
+            .unwrap();
+        ada.inner.count_approval("boss", "corp.ghe.com", "acme/app");
+        let recent = |host: &str| ada.inner.recent_approvals("Boss", host, "Acme/App");
+        assert_eq!(recent("corp.ghe.com"), 1);
+        assert_eq!(recent("github.com"), 0);
     }
 
     /// While its profile or enterprise forbids automatic approvals (#1209), an owner's `auto`
