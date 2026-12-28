@@ -114,6 +114,7 @@ mod restarts;
 pub mod retry_now;
 mod review_fixes;
 mod rework;
+pub mod role_times;
 mod round_moves;
 mod routing;
 mod running;
@@ -129,7 +130,7 @@ pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
     WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, preflight_for, preflight_resumed,
-    work_folders, work_repo, work_repos,
+    preflight_untimed, work_folders, work_repo, work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{

@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-ROLE-TIMEOUTS-NO-LIMIT-1",
+      "area": "plans",
+      "claim": "A convention minimum or a measured p90 never adds a timeout that shortens a step (#4402): one with no `timeout=` gets one only where its default limit is shorter, so Claude, Codex and pull request steps stay without a limit.",
+      "tests": [
+        "lib::plan::conventions::a_minimum_adds_a_timeout_only_where_the_default_is_shorter"
+      ]
+    },
+    {
+      "id": "PLAN-ROLE-TIMES-CONTINUED-1",
+      "area": "plans",
+      "claim": "The run ledger records when a placement went on from the kept work or the open pull request of the one before it, and a passing step's measured time counts every placement it went on from, across runs (#4402). A placement that started over counts alone.",
+      "tests": [
+        "lib::plan::role_times::a_pass_that_went_on_from_earlier_placements_counts_their_time_too",
+        "lib::plan::running::a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout",
+        "agents::a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_was",
+        "upgrade::a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_while_its_branchs_member_is_offline"
+      ]
+    },
+    {
+      "id": "PLAN-ROLE-TIMES-BOUNDED-1",
+      "area": "plans",
+      "claim": "Measuring step times reads at most the newest 200 run ledgers, each once until its files change (#4402). The checks of the places a failed step could go read none.",
+      "tests": [
+        "lib::plan::role_times::a_role_with_few_passes_reads_only_the_newest_ledgers_and_each_once",
+        "lib::ui::runs::timing::the_checks_of_a_failed_steps_places_measure_no_step_times"
+      ]
+    }
+  ]
+}
