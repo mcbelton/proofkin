@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4149-1",
+      "area": "pull-requests",
+      "claim": "A CI-fix round's fact is offered to the lessons model only when GitHub says every check it names passed in its first run on the fix's commit, or on a merge commit CI ran for that commit: the merge of the base its push put on the fix, or the commit the pull request merged as when that merges the fix. It is dropped when a check's first run failed on any of them, also when a re-run on the same commit passed (GitHub is asked for every attempt, on every page), when a check passed only on a later commit, when one is missing, unfinished, skipped, cancelled or neutral there, when its first run or its name can't be told, and when the fact has no commit, as an old one that still loads. When GitHub can't be read, the CI-fix round is left out, the pull request's review rounds and checks fixed within a step are still offered, and the run's notices say why; with no other round, nothing is gathered. Review rounds and checks fixed within a step are offered as before, without asking GitHub for checks (issue #4149).",
+      "tests": [
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_first_passed_on_the_fix_commit_is_offered",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_first_passed_on_the_merge_commit_ci_ran_for_it_is_offered",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_failed_again_on_the_fix_or_its_merge_commit_is_not_offered",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_passed_only_when_run_again_on_the_same_commit_is_not_offered",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_passed_only_on_a_later_commit_is_not_offered",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_has_no_finished_result_there_is_not_offered",
+        "lib::repo_lessons::proven::review_rounds_and_checks_fixed_within_a_step_are_offered_without_asking_for_checks",
+        "lib::repo_lessons::proven::a_ci_fix_naming_several_checks_is_offered_only_when_each_first_passed",
+        "lib::repo_lessons::proven::a_failed_read_of_a_ci_fixs_checks_leaves_out_only_the_ci_fix_and_says_why",
+        "lib::repo_lessons::proven::an_old_ci_fix_fact_without_its_commit_loads_and_is_not_offered"
+      ]
+    }
+  ]
+}

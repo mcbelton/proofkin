@@ -16,9 +16,11 @@
 //! an empty folder as the run retrospective's ([`crate::retro`]), gets the facts of its rounds
 //! and of the checks fixed in the steps whose work it carries, with the repository's
 //! development skill as that commit has it: the skill named `dev` or ending in `-dev`, else the
-//! repository's only one. Every fact is redacted first; an error line is then cut to
-//! [`MAX_LINE`] characters, and all the facts to [`MAX_FACTS_CHARS`]. Review thread text
-//! reaches the model only in the external-content envelope ([`crate::boundary`]).
+//! repository's only one. A CI-fix round counts only if GitHub says each check it fixed passed
+//! in its first run on the fix commit, or on the merge commit CI ran for it (#4149, see
+//! [`proven`]). Every fact is redacted first; an error line is then cut to [`MAX_LINE`]
+//! characters, and all the facts to [`MAX_FACTS_CHARS`]. Review thread text reaches the model
+//! only in the external-content envelope ([`crate::boundary`]).
 //!
 //! The model proposes at most [`MAX_LESSONS`] lessons that would have prevented a failure,
 //! each citing its evidence: the pull request, the round and the round's commit. It changes
@@ -73,6 +75,7 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 mod compaction;
 mod merge;
 mod proposals;
+mod proven;
 pub mod release_auto;
 pub(crate) mod release_flow;
 mod repair;
@@ -116,6 +119,8 @@ const MAX_COMMENTS: usize = 3;
 const MAX_COMMENT: usize = 600;
 /// The longest check, test, file or step name a fact keeps.
 const MAX_NAME: usize = 200;
+/// The most checks a CI-fix round's fact tells apart, each by its exact name's digest.
+const MAX_CHECKS: usize = 50;
 /// The most facts the boss keeps of one step during a run.
 const MAX_STEP_FACTS: usize = 20;
 /// The most lessons kept for a repository, and the pull requests remembered as gathered.
@@ -169,6 +174,12 @@ pub struct Observed {
     /// The check that failed: CI's job, or the step's check.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
+    /// For a CI-fix round: the SHA-256 digest of each fixed check's exact name, as GitHub gives
+    /// it. `check` only shows the names: redacted, cut and joined with ", ", they can be another
+    /// check's too. Empty from an older worker, or past [`MAX_CHECKS`]: the round then never
+    /// counts as a fix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
     /// The test that failed, when its output names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
@@ -178,6 +189,10 @@ pub struct Observed {
     /// A round's fix commit (a step's own commit is in its signed record).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+    /// For a CI-fix round: the merge of the pull request's base its push published on `commit`,
+    /// if it merged one (#2804). Empty from an older worker too.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge: String,
     /// The files the fix changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -230,9 +245,11 @@ impl Observed {
         Self {
             kind: Kind::CiFix,
             check: name(check),
+            checks: Vec::new(),
             test: failing_test(log),
             error: error_line(log),
             commit: commit.to_owned(),
+            merge: String::new(),
             files: listed(files),
             threads: Vec::new(),
             attempts: None,
@@ -245,13 +262,32 @@ impl Observed {
         Self {
             kind: Kind::Review,
             check: String::new(),
+            checks: Vec::new(),
             test: None,
             error: String::new(),
             commit: commit.to_owned(),
+            merge: String::new(),
             files: listed(files),
             threads: threads.into_iter().take(MAX_THREADS).collect(),
             attempts: None,
             trusted: false,
+        }
+    }
+
+    /// A CI-fix round's fact, with the digests of the exact names of the `checks` it fixed.
+    pub(crate) fn of_checks(self, checks: &[String]) -> Self {
+        Self {
+            checks: check_digests(checks),
+            ..self
+        }
+    }
+
+    /// A CI-fix round's fact once it pushed: the `merge` of the base its push published on its
+    /// commit, if it merged one.
+    pub(crate) fn published(self, merge: Option<&str>) -> Self {
+        Self {
+            merge: merge.unwrap_or_default().to_owned(),
+            ..self
         }
     }
 
@@ -275,20 +311,21 @@ impl Observed {
     }
 
     /// The fact as the boss keeps it, whoever sent it: its text redacted and cut again, and
-    /// its commit only if it is a commit's full id.
+    /// its commits only if they are commits' full ids.
     fn cleaned(self) -> Self {
+        let commit = |id: String| Some(id).filter(|id| full_commit(id)).unwrap_or_default();
         Self {
             kind: self.kind,
             check: name(&self.check),
+            checks: check_digests(&self.checks),
             test: self
                 .test
                 .as_deref()
                 .map(name)
                 .filter(|test| !test.is_empty()),
             error: line(&self.error),
-            commit: Some(self.commit)
-                .filter(|commit| full_commit(commit))
-                .unwrap_or_default(),
+            commit: commit(self.commit),
+            merge: commit(self.merge),
             files: listed(&self.files),
             threads: self
                 .threads
@@ -319,6 +356,16 @@ fn line(text: &str) -> String {
 
 fn name(text: &str) -> String {
     clean(text, MAX_NAME)
+}
+
+/// The digests of a CI-fix round's `checks` as its fact keeps them. None past [`MAX_CHECKS`] or
+/// when one isn't a digest, never only some: every one of them has to have passed.
+fn check_digests(checks: &[String]) -> Vec<String> {
+    let digest = |id: &String| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if checks.len() > MAX_CHECKS || !checks.iter().all(digest) {
+        return Vec::new();
+    }
+    checks.to_vec()
 }
 
 /// A review comment as a fact keeps it: redacted first, as [`clean`] does, then cut to
@@ -535,9 +582,11 @@ impl FixedChecks {
             facts.push(Observed {
                 kind: Kind::CheckFixed,
                 check: name(&result.name),
+                checks: Vec::new(),
                 test: before.test,
                 error: before.error,
                 commit: String::new(),
+                merge: String::new(),
                 files: listed(&files),
                 threads: Vec::new(),
                 attempts: Some((before.attempt, attempt)),
@@ -735,6 +784,8 @@ fn linked<'a>(repos: &'a RepoStore, pull: &MergedPull) -> Option<&'a Repo> {
 pub(crate) trait Github: Send + Sync {
     /// GitHub's GraphQL API.
     fn api(&self) -> &dyn Api;
+    /// Reads REST `endpoint`: GitHub's JSON answer, null when it has none.
+    async fn read(&self, endpoint: &str) -> Result<Value>;
     /// Fetches `repo`'s branch into its clone: the commit it is at.
     async fn fetch(&self, repo: &Repo) -> Result<String>;
     /// Pushes `commit` to `repo` as new branch `branch`, which overwrites nothing.
@@ -807,6 +858,10 @@ impl Account {
 impl Github for Account {
     fn api(&self) -> &dyn Api {
         &self.api
+    }
+
+    async fn read(&self, endpoint: &str) -> Result<Value> {
+        self.api.rest("GET", endpoint, None).await
     }
 
     async fn fetch(&self, repo: &Repo) -> Result<String> {
@@ -1234,7 +1289,9 @@ struct Judged {
 /// One gathering (see the module's docs): what it kept and refused. None when there was nothing
 /// to gather: lessons are off for the repository, GitHub says the pull request didn't merge,
 /// it was gathered before, the repository keeps no development skill at the commit it merged
-/// as, or the profile has no model signed in.
+/// as, the profile has no model signed in, or its only facts are CI fixes GitHub's checks don't
+/// prove ([`proven`]). When GitHub can't be read about those, the other rounds are gathered and
+/// the warning says so; an error when there are none.
 async fn gather(
     executor: Option<&dyn Executor>,
     github: &dyn Github,
@@ -1260,6 +1317,13 @@ async fn gather(
     let Ok(provider) = crate::plan_draft::provider_for(profile, None) else {
         return Ok(None);
     };
+    let (pull, unread) = &proven::proven(github, repo, pull, &merged).await;
+    if pull.rounds.is_empty() {
+        return match unread {
+            Some(why) => Err(anyhow!("couldn't check its CI fixes on GitHub: {why}")),
+            None => Ok(None),
+        };
+    }
     let (prompt, used) = prompt(pull, &skill);
     let started = SystemTime::now();
     let answered = ask(executor, profile, provider, &prompt).await;
@@ -1283,8 +1347,12 @@ async fn gather(
         if store.gathered.contains(&number) {
             return Judged::default();
         }
-        let judged = judge(&proposals, pull, &used, &skill, store, run, now);
+        let mut judged = judge(&proposals, pull, &used, &skill, store, run, now);
         store.keep(number, &judged.kept);
+        if let Some(why) = unread {
+            judged.warning +=
+                &format!(". Left out CI fixes whose checks couldn't be read from GitHub: {why}");
+        }
         judged
     })?;
     audit(profile, run, repo, pull, &used, &asked(model), Ok(&judged));
@@ -2281,6 +2349,13 @@ mod tests {
         /// What happens, once, while it reads a pull request's readiness: what its owner does
         /// while the boss follows it.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Each commit's check runs, every attempt in the order they started, and its statuses.
+        check_runs: Mutex<BTreeMap<String, Vec<Value>>>,
+        statuses: Mutex<BTreeMap<String, Vec<Value>>>,
+        /// Each pull request's commits, with their parents.
+        commits: Mutex<BTreeMap<u64, Vec<Value>>>,
+        /// It fails a REST read whose endpoint holds this.
+        refuses_reads: Mutex<Option<&'static str>>,
     }
 
     /// A pull request [`FakeGithub`] opened, with the commit its branch was pushed at.
@@ -2366,6 +2441,65 @@ mod tests {
             *self.refuses_updates.lock().unwrap() = true;
         }
 
+        /// GitHub Actions job `name` ran on `commit` in check suite `suite`, after the commit's
+        /// other runs, and ended as `conclusion`: empty while it is queued.
+        pub(super) fn ran(&self, commit: &str, name: &str, suite: u64, conclusion: &str) {
+            let mut runs = self.check_runs.lock().unwrap();
+            let runs = runs.entry(commit.to_owned()).or_default();
+            let (status, conclusion) = match conclusion {
+                "" => ("queued", Value::Null),
+                conclusion => ("completed", json!(conclusion)),
+            };
+            let id = 100 + runs.len();
+            let job = format!("https://github.com/acme/app/actions/runs/{suite}/job/{id}");
+            runs.push(json!({
+                "id": id, "name": name, "status": status, "conclusion": conclusion,
+                "check_suite": { "id": suite }, "app": { "slug": "github-actions" },
+                "details_url": job
+            }));
+        }
+
+        /// App `app` ran check `name` on `commit` in one check run, which it updated in place to
+        /// each of `conclusions` in turn: GitHub keeps only the last.
+        pub(super) fn updated(&self, commit: &str, app: &str, name: &str, conclusions: &[&str]) {
+            self.ran(commit, name, 1, conclusions[0]);
+            let mut runs = self.check_runs.lock().unwrap();
+            let run = runs.get_mut(commit).unwrap().last_mut().unwrap();
+            run["app"]["slug"] = json!(app);
+            run["details_url"] = json!("https://ci.example.com/builds/7");
+            for conclusion in conclusions {
+                run["conclusion"] = json!(conclusion);
+            }
+        }
+
+        /// Commit status `context` of `commit` became `state`.
+        pub(super) fn status(&self, commit: &str, context: &str, state: &str) {
+            let mut statuses = self.statuses.lock().unwrap();
+            let statuses = statuses.entry(commit.to_owned()).or_default();
+            let id = 100 + statuses.len();
+            statuses.push(json!({ "id": id, "context": context, "state": state }));
+        }
+
+        /// Pull request `number` has `commits`, each with its parents: a short id stands for
+        /// the full one that repeats it.
+        pub(super) fn commits(&self, number: u64, commits: &[(&str, &[&str])]) {
+            let full = |id: &str| json!({ "sha": id.repeat(40 / id.len()) });
+            let commits = commits
+                .iter()
+                .map(|(id, parents)| {
+                    let mut commit = full(id);
+                    commit["parents"] = parents.iter().map(|parent| full(parent)).collect();
+                    commit
+                })
+                .collect();
+            self.commits.lock().unwrap().insert(number, commits);
+        }
+
+        /// It fails every REST read whose endpoint holds `part` from now on.
+        pub(super) fn refuse_reads(&self, part: &'static str) {
+            *self.refuses_reads.lock().unwrap() = Some(part);
+        }
+
         /// `act` happens as it next reads a pull request's readiness.
         pub(super) fn meanwhile(&self, act: impl FnOnce() + Send + 'static) {
             *self.meanwhile.lock().unwrap() = Some(Box::new(act));
@@ -2426,6 +2560,53 @@ mod tests {
     impl Github for FakeGithub {
         fn api(&self) -> &dyn Api {
             self
+        }
+
+        /// Its lists come newest first and in pages, and its check runs without the earlier
+        /// attempts unless asked for all, as GitHub's do.
+        async fn read(&self, endpoint: &str) -> Result<Value> {
+            self.calls.lock().unwrap().push(format!("read {endpoint}"));
+            if let Some(part) = *self.refuses_reads.lock().unwrap() {
+                anyhow::ensure!(!endpoint.contains(part), "GET {endpoint}: Bad gateway");
+            }
+            let (path, query) = endpoint.split_once('?').unwrap();
+            let asked = |name: &str| {
+                let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+                pairs.find(|(key, _)| *key == name).map(|(_, value)| value)
+            };
+            let parts: Vec<&str> = path.split('/').collect();
+            let ["repos", "acme", "app", of, id, list] = parts.as_slice() else {
+                anyhow::bail!("GET {endpoint}: Not Found");
+            };
+            let rows = match (*of, *list) {
+                ("commits", "check-runs") => self.check_runs.lock().unwrap().get(*id).cloned(),
+                ("commits", "statuses") => self.statuses.lock().unwrap().get(*id).cloned(),
+                ("pulls", "commits") => {
+                    let number = id.parse().unwrap();
+                    self.commits.lock().unwrap().get(&number).cloned()
+                }
+                _ => anyhow::bail!("GET {endpoint}: Not Found"),
+            };
+            let mut rows = rows.unwrap_or_default();
+            rows.reverse();
+            if *list == "check-runs" && asked("filter") != Some("all") {
+                let mut seen = BTreeSet::new();
+                rows.retain(|run| {
+                    seen.insert((run["name"].to_string(), run["check_suite"].to_string()))
+                });
+            }
+            let total = rows.len();
+            let size: usize = asked("per_page").unwrap_or("30").parse().unwrap();
+            let page: usize = asked("page").unwrap_or("1").parse().unwrap();
+            let rows: Vec<Value> = rows
+                .into_iter()
+                .skip((page - 1) * size)
+                .take(size)
+                .collect();
+            Ok(match *list {
+                "check-runs" => json!({ "total_count": total, "check_runs": rows }),
+                _ => json!(rows),
+            })
         }
 
         async fn fetch(&self, _repo: &Repo) -> Result<String> {
@@ -2725,6 +2906,12 @@ mod tests {
         );
     }
 
+    /// [`Observed::ci_fix`] of the one check `check`, with its exact name's digest, as a round
+    /// records it.
+    pub(super) fn ci_fixed(check: &str, log: &str, commit: &str, files: &[String]) -> Observed {
+        Observed::ci_fix(check, log, commit, files).of_checks(&[sha256_hex(check.as_bytes())])
+    }
+
     pub(super) fn answer(lessons: Value) -> String {
         format!("```json\n{}\n```", json!({ "lessons": lessons }))
     }
@@ -2741,7 +2928,7 @@ mod tests {
     }
 
     /// The facts the model got in `prompt`.
-    fn facts_in(prompt: &str) -> Value {
+    pub(super) fn facts_in(prompt: &str) -> Value {
         let start = "<external_content source=\"development facts of pull request 12\">\n";
         let facts = prompt.split_once(start).unwrap().1;
         serde_json::from_str(facts.split_once("\n</external_content>").unwrap().0).unwrap()
@@ -2779,10 +2966,15 @@ mod tests {
     }
 
     impl Gathering {
+        /// Gathers from pull request #12, which is `state`: the checks its CI-fix rounds name
+        /// passed on the fix commit.
         async fn gather(&self, model: &Scripted, state: &str, run: &RunRecord) -> Vec<String> {
             let notices = Mutex::new(Vec::new());
             let pulls = merged_pulls(&self.plan, run, &self.trace);
             let github = github(state, &self.merged);
+            for check in ["test", "build", "deploy"] {
+                github.ran(&self.fix, check, 1, "success");
+            }
             gather_each(
                 Some(model),
                 &github,
@@ -2810,7 +3002,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let run = merged_run(&g.plan, &"b".repeat(40));
         let text = "Sum totals in integer cents: floats round, and tests::totals_add_up compares \
@@ -2866,7 +3058,7 @@ mod tests {
                 &g.trace,
                 "ship",
                 Some(12),
-                Observed::ci_fix("test", LOG, &g.fix, &fixed),
+                ci_fixed("test", LOG, &g.fix, &fixed),
             );
             let run = merged_run(&g.plan, &"b".repeat(40));
             assert!(g.gather(&Scripted::new(&[]), state, &run).await.is_empty());
@@ -2972,7 +3164,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let thread = Thread::new("src/report.rs:40", ["The fixture is stale."]);
         let review = Observed::review(vec![thread], &g.fix, &fixed).trusted(false);
@@ -3004,7 +3196,7 @@ mod tests {
         );
         // As a CI-fix round records its job's log...
         let log = format!("deploy\tRun deploy\t2026-12-06T22:49:12.1Z {long}");
-        let recorded = Observed::ci_fix("deploy", &log, &g.fix, &[]);
+        let recorded = ci_fixed("deploy", &log, &g.fix, &[]);
         assert!(!recorded.error.contains(&token));
         assert_eq!(recorded.error.chars().count(), MAX_LINE);
         told(&g.trace, "ship", Some(12), recorded);
@@ -3012,9 +3204,11 @@ mod tests {
         let raw = Observed {
             kind: Kind::CheckFixed,
             check: "test".into(),
+            checks: Vec::new(),
             test: None,
             error: long.clone(),
             commit: String::new(),
+            merge: String::new(),
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),
@@ -3084,7 +3278,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("build", &log, &g.fix, &[]),
+            ci_fixed("build", &log, &g.fix, &[]),
         );
         let review = "c2".repeat(20);
         let said = "THREAD-TEXT: name the totals helper after what it sums";
@@ -3147,7 +3341,7 @@ mod tests {
             &g.trace,
             "ship",
             Some(12),
-            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+            ci_fixed("test", LOG, &g.fix, &fixed),
         );
         let run = merged_run(&g.plan, &"b".repeat(40));
         let cites = json!([{ "pull_request": 12, "round": "ci-1", "commit": &g.fix[..7] }]);
@@ -3328,9 +3522,11 @@ mod tests {
         let fixed = Observed {
             kind: Kind::CheckFixed,
             check: "test".into(),
+            checks: Vec::new(),
             test: None,
             error: "error: totals differ".into(),
             commit: String::new(),
+            merge: String::new(),
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),

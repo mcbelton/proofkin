@@ -177,7 +177,7 @@ pub(super) enum CiRound {
 /// What a CI-fix round's work ended with, before its report.
 enum CiWork {
     /// The pushed fix, the round's summary and its development fact for the boss (#1550).
-    Fixed(String, String, Option<crate::repo_lessons::Observed>),
+    Fixed(String, String, Option<Box<crate::repo_lessons::Observed>>),
     Reran(Vec<(String, CiRerun)>),
     Waiting(String),
     Person(String),
@@ -2177,6 +2177,10 @@ impl Inner {
                 }
             };
             let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
+            let name_hashes: Vec<String> = failing
+                .iter()
+                .map(|failed| failed.name_hash.clone())
+                .collect();
             // The round's work, kept for its next try and handed on when its step moves, is
             // that of these checks.
             let checks = names.join(", ");
@@ -2479,7 +2483,8 @@ impl Inner {
                         let logs = retry.main.for_fix(&logs);
                         let logs = retry.flakes.for_fix(&logs);
                         let fact =
-                            crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths);
+                            crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths)
+                                .of_checks(&name_hashes);
                         if !changed {
                             retry.ci_instructions = CiInstructions::Checked { failures, caused };
                         }
@@ -2655,7 +2660,9 @@ impl Inner {
             {
                 summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
             }
-            Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, kept.fact.clone()))
+            let merge = kept.late.as_ref().and_then(|late| late.commit.as_deref());
+            let fact = kept.fact.clone().map(|fact| fact.published(merge));
+            Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, fact.map(Box::new)))
         }
         .await;
         let result = match result {
@@ -2691,7 +2698,9 @@ impl Inner {
                 self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
                 return CiRound::Dropped;
             }
-            Ok(CiWork::Fixed(commit, summary, fact)) => Ok((commit, summary, fact)),
+            Ok(CiWork::Fixed(commit, summary, fact)) => {
+                Ok((commit, summary, fact.map(|fact| *fact)))
+            }
             Err(error) => Err(error),
         };
         // A try the machine or GitHub's connection stopped waits for a later one, which goes on

@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4149-2",
+      "area": "pull-requests",
+      "claim": "A CI-fix round's fact names each check it fixed by its exact name's digest and the merge of the base its push published on the fix, and only those prove it. A later merge into the fix doesn't, nor does a check whose name is those of the fixed checks joined; an older worker's fact, which only joins the names, never counts. A pass counts only when GitHub shows it was the first run's: a check run that isn't a GitHub Actions job's, which its app can update in place, doesn't, nor does a commit status that another run may have started before (issue #4149).",
+      "tests": [
+        "pull_updates::a_ci_fix_merges_the_base_it_moved_to_right_before_its_push",
+        "lib::repo_lessons::proven::a_later_merge_into_the_fix_doesnt_prove_a_ci_fix_that_published_another_or_none",
+        "lib::repo_lessons::proven::a_check_named_as_a_ci_fixs_checks_joined_doesnt_stand_in_for_them",
+        "lib::repo_lessons::proven::a_ci_fix_whose_check_run_can_have_been_updated_in_place_is_not_offered",
+        "lib::repo_lessons::proven::a_ci_fix_is_offered_only_when_its_commit_status_shows_the_first_run_passed"
+      ]
+    }
+  ]
+}
