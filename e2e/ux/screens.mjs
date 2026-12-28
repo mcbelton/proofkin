@@ -1158,6 +1158,8 @@ export const SCREENS = [
     root: "#kb-edit-dialog",
     open: async (page, { plans }) => {
       await openTasks(page, plans);
+      // The topics are read with Health, as its section above them comes into view (#3182).
+      await page.locator("#health-h").scrollIntoViewIfNeeded();
       await page.locator('#kb-list [data-topic="onboarding"] .run-open').click();
       await page.locator("#run-edit-topic").click();
       await expect(page.locator("#kb-edit-dialog")).toBeVisible();
