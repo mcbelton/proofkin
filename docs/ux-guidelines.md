@@ -1302,6 +1302,8 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Remove monitor | Unrecoverable | Its open incidents are closed |
 | Delete lesson, decision or topic | Unrecoverable | Deleted |
 | Replace topics with shared ones | Unrecoverable | The old text is lost |
+| Replace a topic from New topic | Unrecoverable | The old text is lost |
+| Reload a topic being edited | Unrecoverable | What was typed is lost |
 | Add CI (opens a pull request) | Merge-leading | The pull request can merge |
 | Stop sharing a repository | Unrecoverable | No restore path |
 | Create repository | Unrecoverable | It is published |

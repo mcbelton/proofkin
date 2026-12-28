@@ -3008,6 +3008,17 @@ div.team-sub { display: flex; flex-direction: column; gap: 4px; margin-top: 4px;
 .kb-import-sources { display: flex; flex-direction: column; gap: 6px; }
 .kb-import-sources .check { font-weight: 400; }
 .kb-import-outcome p { margin: 0; }
+/* New topic: its fields, which its result replaces, spaced as the dialog's own. */
+.kb-new-fields { display: flex; flex-direction: column; gap: 12px; }
+#kb-new-from .check { align-items: center; min-height: 24px; }
+#kb-new-from .check input { margin-top: 0; }
+.kb-new-fields p, #kb-new-sharing p { margin: 0; }
+#kb-new-sharing .form-error:empty { display: none; }
+/* Edit topic: a guide's fields side by side, and Reload topic beside why the edit was refused. */
+#kb-edit-guide p, #kb-edit-write p, #kb-edit-origin { margin: 0; }
+#kb-edit-guide .form-row > .field { min-width: 0; }
+#kb-edit-guide select { min-width: 0; max-width: 100%; }
+.kb-edit-outcome { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 /* The error and buttons stay in view while a long dialog scrolls (e.g. on a phone). */
 dialog form > .dialog-footer {
   position: sticky; bottom: 0; z-index: 1; display: flex; flex-direction: column; gap: 12px;

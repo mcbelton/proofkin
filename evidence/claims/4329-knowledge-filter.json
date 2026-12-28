@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-FILTER-4329",
+      "area": "ui",
+      "claim": "The filter above the Knowledge list shows only the topics whose name or text has all its words, as the agent finds them. It keeps its words and the focus while the list refreshes, drops an answer that comes after a newer search, and says when nothing matches. When the search fails, every topic shows with the reason and a Retry button.",
+      "tests": [
+        "ui::the_knowledge_filter_keeps_its_words_and_drops_late_answers"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-KB-EDIT-TOPIC-4329",
+      "area": "ui",
+      "claim": "Edit, beside Delete topic, opens a knowledge topic's text in New topic's editor, with its preview, its size and the note past the 24,000 characters a step's context= takes. It saves the text with the version it read and shows the topic again as saved, with the focus back on Edit. It asks before it discards a change, and a save that fails keeps what was typed.",
+      "tests": [
+        "ui::edit_topic_saves_the_text_with_the_version_it_read_and_keeps_it_when_a_save_fails"
+      ]
+    }
+  ]
+}

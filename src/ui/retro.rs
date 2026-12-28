@@ -108,7 +108,8 @@ pub(super) async fn add_lesson(
 ) -> Result<Json<Value>, ApiError> {
     if topic != retro::TOPIC {
         return Err(bad_request(format!(
-            "Only {} takes lessons one at a time; add other topics with proofkin kb add.",
+            "Only {} takes lessons one at a time; add other topics with New topic on the \
+             Knowledge page, or with proofkin kb add.",
             retro::TOPIC
         )));
     }

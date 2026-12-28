@@ -1267,7 +1267,8 @@ async function openNewLink(e) {
  * minutes for requests known to do slow work before they answer: a model drafts, checks or
  * answers; the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, or waits up to 10 s
  * for its peers to reconnect and checks a plan, as resuming a run or saving a schedule does; or
- * the request uploads images. Checks tried once take as long as the checks, so they keep no limit. A request in
+ * the request uploads images, or gives a knowledge topic a file's or a link's text. Checks tried
+ * once take as long as the checks, so they keep no limit. A request in
  * doubt is in the slow list: it then waits as long as it always did. Answering a request for
  * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
  * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
@@ -1287,7 +1288,7 @@ function requestLimit(path) {
     /^\/api\/(develop\/)?approvals\//,
     /^\/api\/(repos|new-repo|repo-connect|repo-accounts|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
     /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues|resume)$/, /^\/api\/start\/(repos|folder)$/,
-    /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
+    /^\/api\/kb\/[^/]+\/from$/, /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
   ];
   return slow.some((re) => re.test(route)) ? 10 * 60 * 1000 : 15000;
 }
@@ -1388,9 +1389,13 @@ async function api(path, options = {}) {
   // its own copy of the answer.
   const load = read && !answered && Object.keys(sent).every((key) => key === "cache") ? currentLoad() : null;
   if (load) return loadCopy(await loadRead(load, path, () => api(path, { ...sent, answered: {} })));
+  // A form with a file (FormData) names its own type, with the boundary the browser gives it.
+  const form = typeof FormData === "function" && sent.body instanceof FormData;
   const res = await limitedFetch(path, {
     ...sent,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(sent.headers || {}) },
+    headers: {
+      ...(form ? {} : { "Content-Type": "application/json" }), Authorization: `Bearer ${token}`, ...(sent.headers || {}),
+    },
   }, read ? 0 : requestLimit(path));
   if (answered) {
     answered.status = res.status;

@@ -532,7 +532,8 @@ pub(super) async fn import_workiq(
 /// A knowledge base topic: its text, its size in characters, its sharing scope (see
 /// [`crate::knowledge::scope`]; why not, if that can't be read) and the stand-in topics that
 /// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons, and
-/// owner-decisions its decisions, each with its id (see [`super::decisions`]).
+/// owner-decisions its decisions, each with its id (see [`super::decisions`]). What an editor of
+/// the topic needs comes with it too (see [`super::knowledge::add_editing`]).
 pub(super) async fn kb_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,
@@ -548,11 +549,8 @@ pub(super) async fn kb_topic(
     if topic == crate::knowledge::decisions::TOPIC {
         result["decisions"] = super::decisions::listed(&text);
     }
-    result["chars"] = json!(text.chars().count());
-    match kb.sharing(&topic) {
-        Ok(sharing) => result["sharing"] = json!(sharing),
-        Err(e) => result["sharing_error"] = json!(format!("{e:#}")),
-    }
+    super::knowledge::add_size_and_sharing(&mut result, &kb, &topic, &text);
+    super::knowledge::add_editing(&mut result, &s, &topic, &text);
     add_standin_users(&mut result, &s.info.profile, &topic);
     Ok(Json(result))
 }

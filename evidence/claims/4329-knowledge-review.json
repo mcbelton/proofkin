@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-TEXT-WHOLE",
+      "area": "knowledge",
+      "claim": "An edit of a knowledge topic, PUT /api/kb/{topic} with its version, keeps the blank space the text starts and ends with, such as an indented code block's.",
+      "tests": [
+        "lib::ui::knowledge::an_edit_keeps_the_blank_space_around_its_text"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-TEXT-CONTEXT-SIZE",
+      "area": "knowledge",
+      "claim": "GET /api/kb/{topic} and the answer to a save give context_chars, the characters the topic takes of a step's context= with its heading, its envelope and the tags escaped in it: over 24,000 exactly when a step's context= leaves the topic out.",
+      "tests": [
+        "lib::ui::knowledge::a_topics_context_size_says_whether_a_step_gets_it"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-REFUSAL-REDACTED",
+      "area": "knowledge",
+      "claim": "When POST /api/kb/{topic}/from refuses a file or a link that can't be read, a secret in the file's name or the link is redacted in the refusal.",
+      "tests": [
+        "lib::ui::knowledge::a_refused_file_or_link_is_named_without_its_secrets"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-FROM-REQUEST-LIMIT",
+      "area": "knowledge",
+      "claim": "POST /api/kb/{topic}/from reads no more of a request than the largest file's form (10 MB and 64 KiB) or, for a link, 64 KiB, and none of it for a topic name it refuses.",
+      "tests": [
+        "lib::ui::knowledge::no_more_of_a_request_is_read_than_a_file_or_a_link_takes"
+      ]
+    },
+    {
+      "id": "UI-KB-NEW-FILE-KINDS-4329",
+      "area": "ui",
+      "claim": "New topic's file picker offers only the kinds of file a topic can be read from.",
+      "tests": [
+        "lib::ui::knowledge::the_file_picker_offers_only_files_that_are_read"
+      ]
+    }
+  ]
+}
