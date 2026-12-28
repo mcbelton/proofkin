@@ -42,6 +42,7 @@
 //! repositories or permissions the owner didn't ask for, and the plan's description says that it
 //! came from the Inbox.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,6 +59,7 @@ use crate::github::clones::{Clones, Updated};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, Ran, SdkExecutor, TaskContext};
 use crate::plan::conventions::Linked;
+use crate::plan::role_times::{self, History, Role};
 use crate::plan::waits::Running;
 use crate::plan::{
     ANY_SQUAD, FORMAT, NamedIssue, NamedWorkItem, Plan, Problem, Recipients, SquadStore, preflight,
@@ -623,6 +625,73 @@ impl Available {
             .missing_docs(&plan, &asked, &self.peers, &self.squads)
     }
 
+    /// Measures the step times of the folders a plan can use: one row per shared folder, even
+    /// when several peers offer it (#4402). It reads run ledgers, so async code runs it on a
+    /// blocking thread.
+    fn measuring(&self, project: Option<&Project>) -> impl FnOnce() -> History + Send + use<> {
+        let runs_dir = self.profile.as_ref().map(Profile::runs_dir);
+        let folders: BTreeSet<String> = self
+            .peers
+            .iter()
+            .filter(|peer| crate::profile::name_ok(&peer.name))
+            .flat_map(|peer| &peer.shares)
+            .filter(|share| crate::profile::name_ok(&share.name))
+            .filter_map(|share| {
+                if let Some(project) = project {
+                    let (host, slug) = share.repo_parts()?;
+                    project.rank(&crate::project::StepRepo {
+                        host: Some(host.to_owned()),
+                        slug: slug.to_owned(),
+                    })?;
+                }
+                Some(share.name.clone())
+            })
+            .collect();
+        move || {
+            let Some(runs_dir) = runs_dir else {
+                return History::new();
+            };
+            let wanted = folders
+                .iter()
+                .flat_map(|folder| Role::ALL.map(|role| (folder.as_str(), role)));
+            role_times::measure(&runs_dir, wanted)
+        }
+    }
+
+    fn times_text(history: &History) -> String {
+        let mut rows = Vec::new();
+        for (folder, measured) in history {
+            let mut roles = Vec::new();
+            for (role, times) in measured {
+                let name = role.name();
+                roles.push(format!(
+                    "{name}: median {}m, p90 {}m ({} steps) -> {}m",
+                    times.median_ms.div_ceil(60_000),
+                    times.p90_ms.div_ceil(60_000),
+                    times.count,
+                    role_times::round_up_secs(times.p90_ms) / 60,
+                ));
+            }
+            if !roles.is_empty() {
+                rows.push(format!("- {folder}: {}", roles.join("; ")));
+            }
+        }
+        if rows.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\n## Measured step times\n\n\
+             Set `timeout=` to at least the p90 for the step's role in its folder, rounded up \
+             to the next 5 minutes (shown after ->). Give a step you call large more time. \
+             For a join, take the higher of this and the fan-in minimum including extra branches. \
+             Ship means `pr`; a join applies two or more steps. For other model steps, \
+             review means a review task (start its text with Review), docs means a step \
+             named docs or docs-..., and code covers the rest. Never exceed `timeout=7d`. \
+             Recent passing steps, in whole minutes rounded up:\n\n{}",
+            wrap("step times", &rows.join("\n"))
+        )
+    }
+
     /// Each connected peer's capacity for the drafting prompt (see
     /// [`crate::capacity::prompt_text`]), with its checks' typical times from the profile's
     /// evidence runs.
@@ -1133,6 +1202,11 @@ fn deps_hint(what: &str) -> String {
 /// The prompt that asks the model for the plan `request` asks for, knowing what
 /// `available` holds.
 pub fn prompt(request: &Request, available: &Available) -> String {
+    let history = available.measuring(request.project.as_ref())();
+    prompt_with_times(request, available, &history)
+}
+
+fn prompt_with_times(request: &Request, available: &Available, history: &History) -> String {
     let mut text = String::from(
         "You write plans for Proofkin, which runs them: each step is a task for an agent's \
          model, a sign-off, a team step or a pull request, on the peers and folders listed \
@@ -1262,7 +1336,9 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     }
     text += "## How a plan is written\n\n";
     text += FORMAT;
-    text += "\n\n";
+    text += "\n\nIf no times are listed for a role in a folder, use your own `timeout=` \
+             estimate. Always honor a higher minimum for that role in the folder's plan \
+             conventions, with or without measured times.\n\n";
     text += concat!(
         "When the goal or issue describes features that build on each other in one folder, ",
         "write one plan with a separate `pr` step for each feature. Make the next work step ",
@@ -1323,6 +1399,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         text += "\n\n## Plan conventions\n\n";
         text += &conventions;
     }
+    text += &Available::times_text(history);
     text += "\n\n## Capacity\n\n";
     text += crate::capacity::RULES;
     text += " Each connected peer now:\n\n";
@@ -1721,7 +1798,11 @@ pub(crate) async fn write(
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Drafted> {
     let provider = model.provider;
-    let mut base = prompt(request, available);
+    let measuring = available.measuring(request.project.as_ref());
+    let history = tokio::task::spawn_blocking(measuring)
+        .await
+        .context("measuring the folders' step times")?;
+    let mut base = prompt_with_times(request, available, &history);
     if let Some(change) = &request.change {
         // The prompt has the model change only what the note asks, so the answers are part of it.
         let note = match change.note.trim() {
@@ -1748,6 +1829,7 @@ pub(crate) async fn write(
             request.project.as_ref(),
         );
         let plan = available.with_conventions(plan, request).0;
+        let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // Its review steps get a second attempt before it is checked (#2490).
         let plan = tidy::review_attempts(&plan);
         if plan.is_empty() {
@@ -2280,6 +2362,133 @@ mod tests {
             !prompt.contains("KNOWLEDGE-TEXT-NEVER-SENT"),
             "topic names only"
         );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_gives_role_times_only_for_available_folders_and_ten_or_more_passes() {
+        use crate::plan::conventions::{Conventions, RepoConventions};
+        use crate::run_ledger::{RunLedger, VERSION};
+        use serde_json::json;
+
+        let mut f = fixture();
+        let profile = Profile::open_in(f.dir.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        f.available.profile = Some(profile);
+        f.available.recipients.runs_dir = Some(runs.clone());
+        f.available.peers[0].shares[0].repo = Some("acme/app".into());
+        let mut bob = f.available.peers[0].clone();
+        bob.name = "bob".into();
+        bob.id = iroh::SecretKey::generate().public();
+        bob.shares.push(ShareInfo {
+            name: "web".into(),
+            repo: Some("other.example/acme/app".into()),
+            ..Default::default()
+        });
+        f.available.peers.push(bob);
+
+        let mut steps = Vec::new();
+        let mut ledger = json!({"version": VERSION, "run": "sample", "steps": {}});
+        for (folder, role, passes, base) in [
+            ("app", "fix", 11, 10),
+            ("app", "review", 10, 40),
+            ("app", "docs", 9, 20),
+            ("web", "join", 10, 56),
+            ("unshared", "fix", 10, 80),
+        ] {
+            for n in 1..=passes {
+                let id = format!("{role}-{folder}-{n}");
+                let line = if role == "join" {
+                    format!(
+                        "a @bob:web Work\nb @bob:web Work\n\
+                         {id} after a,b @bob:web apply=a,b Combine the work"
+                    )
+                } else {
+                    format!("{id} @bob:{folder} Do the work")
+                };
+                let step = Plan::parse(&line).unwrap().steps.pop().unwrap();
+                steps.push(json!({"step": step}));
+                ledger["steps"][&id] = json!({
+                    "ended": "done",
+                    "executions": [{
+                        "run": "sample", "end": "finished",
+                        "split": {"model_ms": (base + n) * 60_000}
+                    }]
+                });
+            }
+        }
+        std::fs::create_dir_all(runs.join("sample")).unwrap();
+        let record = json!({"id": "sample", "steps": steps});
+        std::fs::write(runs.join("sample").join("run.json"), record.to_string()).unwrap();
+        std::fs::write(RunLedger::path(&runs, "sample"), ledger.to_string()).unwrap();
+        std::fs::create_dir(runs.join("damaged")).unwrap();
+        std::fs::write(runs.join("damaged").join("run.json"), record.to_string()).unwrap();
+        std::fs::write(RunLedger::path(&runs, "damaged"), "{").unwrap();
+
+        let ask = goal("Fix the parser");
+        let asked = prompt(&ask, &f.available);
+        let app = "- app: code: median 16m, p90 20m (11 steps) -> 20m; \
+                   review: median 46m, p90 49m (10 steps) -> 50m";
+        let web = "- web: join: median 62m, p90 65m (10 steps) -> 65m";
+        assert!(asked.contains(&wrap("step times", &format!("{app}\n{web}"))));
+        assert!(asked.contains("at least the p90 for the step's role in its folder"));
+        assert!(asked.contains("rounded up to the next 5 minutes"));
+        assert!(asked.contains("Give a step you call large more time"));
+        assert!(
+            asked.contains("the higher of this and the fan-in minimum including extra branches")
+        );
+
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix @alice:app timeout=10m Fix the parser\n\
+                       audit after fix @alice:app Review the parser\n\
+                       docs after audit @alice:app timeout=12m Document it\n\
+                       ok after docs approve @me claims=C-1 Are empty lines kept?";
+        let draft = async |available: &Available| {
+            let model = Scripted::new(&[fenced(written)]);
+            let out = write(&model, default_model(), &ask, available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(out.errors(), 0, "{:?}", out.problems);
+            let plan = Plan::parse(&out.plan).unwrap();
+            plan.steps.iter().map(|s| s.timeout).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            draft(&f.available).await,
+            [Some(20 * 60), None, Some(12 * 60), None]
+        );
+        f.available.conventions.repos.push(RepoConventions {
+            folder: "app".into(),
+            repo: "acme/app".into(),
+            host: "github.com".into(),
+            conventions: Conventions::parse(
+                "---\ncode_timeout: 1h\nreview_timeout: 20m\ndocs_timeout: 30m\n---\n",
+            )
+            .unwrap(),
+            missing_docs: Vec::new(),
+        });
+        assert_eq!(
+            draft(&f.available).await,
+            [Some(3600), None, Some(30 * 60), None]
+        );
+
+        let project = Project::new("shop", &["github.com/acme/app".into()], &[], None).unwrap();
+        let asked = prompt(
+            &Request {
+                project: Some(project),
+                ..ask
+            },
+            &f.available,
+        );
+        assert!(asked.contains(&wrap("step times", app)));
+    }
+
+    #[test]
+    fn the_prompt_omits_measured_step_times_without_history() {
+        let mut f = fixture();
+        f.available.profile = Some(Profile::open_in(f.dir.path(), "boss").unwrap());
+        let asked = prompt(&goal("Fix the parser"), &f.available);
+        assert!(!asked.contains("## Measured step times"));
+        assert!(!asked.contains("source=\"step times\""));
+        assert!(asked.contains("use your own `timeout=` estimate"));
     }
 
     #[test]
@@ -4725,6 +4934,8 @@ mod tests {
         let ask = goal("Add CSV export of the orders, and document it");
         let asked = prompt(&ask, &f.available);
         for said in [
+            "Always honor a higher minimum for that role in the folder's plan conventions, \
+             with or without measured times.",
             "Give it at least `timeout=45m`, plus 5 minutes for each branch past three it joins \
              (`timeout=50m` for four). Where its folder's plan conventions give another time \
              than 45m (`fan_in_timeout:`), start from theirs.",

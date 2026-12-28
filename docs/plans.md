@@ -441,6 +441,11 @@ report after api,tests @helper Write a one-paragraph status report
   the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
   from its start. To give a step its timeout cancelled more time, resume it with a new
   timeout ([resuming a run](#run-resume)).
+- The plan check warns, but still lets you run the plan, if a step's `timeout=` or its
+  model's default timeout is below the 90th percentile (p90) for its role in that folder.
+  It compares code, docs, review, join and ship steps separately, using the last 40 passing
+  steps per role across all members. With fewer than 10 passes it gives no warning. This
+  applies to both handwritten and drafted plans, including steps assigned to a squad.
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
   Steps without dependencies run at once. A step that needs the work of several of them
@@ -2133,6 +2138,30 @@ say where it waited, or spent premium requests it needn't have, and what a plan 
 conventions could do about it. A plan changes `.proofkin/plan-conventions.md` only through a
 step that names it, and its pull request waits for you to merge
 ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan)).
+
+For each available folder, the drafter sees the median, 90th percentile (p90) and count
+of the last 40 passing steps in each [role](plan-conventions.md#timeouts-by-role) across
+members ([#4402](https://github.com/mcbelton/proofkin/issues/4402)). The boss reads the
+newest 200 [run ledgers](run-ledger.md), counting the placement that passed. If that
+placement went on from the one before it, it counts the time of both, and so on back: a
+step that **Try again now** runs from its kept work, one handed to another member with its
+work, one done again from its work for changes asked for or problems found in it, a branch
+made again from kept work, or a pull request taken over. Earlier tries don't count when the
+step started over, as a model step does when a resume runs it again, nor does work reused on
+resume. It uses the time charged to `timeout=`. Where the ledger lacks that clock reading, or the boss
+restarted during the task, it estimates from model, CI and other task time, excluding
+queue, pause, sleep and post-model check time. That estimate can't separate out merge holds
+or time merging the base branch. Missing or unreadable records are skipped.
+
+The draft gets at least the p90 rounded up to a multiple of 5 minutes and any higher
+convention minimum, up to `7d`. A step without a `timeout=` gets one only when its default is
+shorter ([Timeouts by role](plan-conventions.md#timeouts-by-role)). The model is asked to
+allow more for a large step.
+With fewer than 10 passes for that role in that folder, it uses its own estimate subject
+to the convention minimum. The plan check compares against the **unrounded** p90:
+at 73 minutes a `timeout=73m` gets no p90 warning, though a draft gets at least `75m`.
+When the boss [automatically resumes](#what-the-boss-does-by-itself) a step that timed
+out after making progress, it still doubles the timeout, up to `7d`.
 
 With `wait: overlapping`, a drafted plan waits for the plans running here that have started
 and the open pull requests that change the same files. An overlap only in the repository's

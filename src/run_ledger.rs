@@ -694,6 +694,13 @@ pub struct Execution {
     /// Taken up again after the boss restarted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resumed_after_restart: bool,
+    /// It went on from the kept work, or the open pull request, of the placement before it,
+    /// rather than start over (#4402).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub continues: bool,
+    /// Awake time charged to this placement's step timeout, when it had one (#4402).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counted_ms: Option<u64>,
     pub split: Split,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<Attempt>,
@@ -1402,7 +1409,13 @@ impl Ledger {
     /// Step `id` is placed on `member`, as task `task` when it is one (a task taken up again
     /// after this agent restarted goes on as it was).
     pub(crate) fn placed(&self, id: &str, member: &str, task: Option<u64>) {
-        self.with(|book| book.placed(id, member, task));
+        self.with(|book| book.placed(id, member, task, false));
+    }
+
+    /// [`Self::placed`], where it goes on from the kept work, or the open pull request, of the
+    /// step's placement before it.
+    pub(crate) fn placed_to_go_on(&self, id: &str, member: &str, task: Option<u64>) {
+        self.with(|book| book.placed(id, member, task, true));
     }
 
     /// `report`, telling the ledger first what step `id`'s member reports of its task.
@@ -1415,6 +1428,19 @@ impl Ledger {
             ledger.with(|book| book.progress(&id, &progress));
             report(progress);
         }
+    }
+
+    /// Keep the timeout clock's own reading: the split can't distinguish a held merge
+    /// from other CI time, or a base merge from other task work.
+    pub(crate) fn counted(&self, id: &str, ms: u64) {
+        self.with(|book| {
+            if let Some(at) = book.live.get(id).and_then(|live| live.execution)
+                && let Some(step) = book.ledger.steps.get_mut(id)
+                && let Some(task) = step.executions.get_mut(at)
+            {
+                task.counted_ms = Some(ms);
+            }
+        });
     }
 
     /// Step `id`'s task on `member` ended with `result`, as `end` says, for `reason`.
@@ -1562,7 +1588,7 @@ impl Book {
         self.changed(now, before != after && !(running(before) && running(after)));
     }
 
-    fn placed(&mut self, id: &str, member: &str, task: Option<u64>) {
+    fn placed(&mut self, id: &str, member: &str, task: Option<u64>, continues: bool) {
         let now = self.now();
         let run = self.ledger.run.clone();
         let (Some(live), Some(step)) = (self.live.get(id), self.ledger.steps.get(id)) else {
@@ -1597,6 +1623,7 @@ impl Book {
                     model,
                     effort,
                     placed_unix_ms: now,
+                    continues,
                     ..Execution::default()
                 });
                 Some(step.executions.len() - 1)

@@ -11048,6 +11048,11 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
         })
     };
     let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runs = tempfile::tempdir().unwrap();
+    let ctx = RunContext {
+        ledger: proofkin::run_ledger::Ledger::open(runs.path(), "run-1", None),
+        ..RunContext::default()
+    };
     let states = {
         let said = said.clone();
         timeout(
@@ -11056,7 +11061,7 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
                 &boss,
                 &SquadStore::default(),
                 &plan,
-                &RunContext::default(),
+                &ctx,
                 move |id, state| {
                     if let StepState::Running {
                         progress: Some(p), ..
@@ -11070,6 +11075,13 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
         .await
         .unwrap()
     };
+    // The ledger says impl's second task went on from the first's work (#4402).
+    let ledger = proofkin::run_ledger::RunLedger::load(runs.path(), "run-1").unwrap();
+    let tasks: Vec<_> = (ledger.steps["impl"].executions.iter())
+        .map(|task| (task.end, task.continues))
+        .collect();
+    let finished = Some(proofkin::run_ledger::TaskEnd::Finished);
+    assert_eq!(tasks, [(finished, false), (finished, true)]);
     let seen = timeout(wait(), answers).await.unwrap().unwrap();
     assert!(seen[0].changes && !seen[1].changes, "{seen:?}");
     assert!(
