@@ -457,11 +457,18 @@ impl FlakeReruns {
                 self.judge(checks);
                 return Ok(FlakeRerun::No);
             }
+            let mut unsaid = Vec::new();
             for check in unread {
                 // The run may have completed since the first try.
                 let mut log = check.own_log(repo, creds).await;
                 if log.is_none() {
-                    log = check.github_log(&api, slug).await;
+                    log = match check.github_log(&api, slug).await {
+                        Ok(log) => log,
+                        Err(_) => {
+                            unsaid.push(check.name.clone());
+                            continue;
+                        }
+                    };
                 }
                 let Some(log) = log else {
                     self.looks += 1;
@@ -475,7 +482,7 @@ impl FlakeReruns {
                 }
                 self.logs.push((check.clone(), log));
             }
-            let mut unsaid = Vec::new();
+            let no_log = !unsaid.is_empty();
             for (check, log) in &mut self.logs {
                 if log.github_failure.is_none()
                     && let Some((_, job)) = check.job
@@ -493,6 +500,10 @@ impl FlakeReruns {
                         "GitHub to say in which step {} failed",
                         crate::worktree::conflicts_named(&unsaid)
                     )));
+                }
+                if no_log {
+                    self.judge(checks);
+                    return Ok(FlakeRerun::No);
                 }
             }
             let mut jobs = Vec::new();
@@ -513,6 +524,9 @@ impl FlakeReruns {
                 }
             }
             if !others.is_empty() {
+                // It gives only the re-runs of its first check's run: put those of the run that
+                // GitHub re-runs now, that of `checks[0]`, first.
+                others.sort_by_key(|(check, _)| !check.same_run(&checks[0]));
                 let flakes = self.known.check(repo, creds, closes, &others).await?;
                 if flakes.is_empty() {
                     self.judge(checks);

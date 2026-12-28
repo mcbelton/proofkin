@@ -1987,14 +1987,16 @@ impl FailedCheck {
     }
 
     /// The failure of GitHub's that this job's annotation or failed setup step shows, when its
-    /// run completed and GitHub gives no log of it.
-    async fn github_log(&self, api: &GhApi, slug: &str) -> Option<CiLog> {
+    /// run completed and GitHub gives no log of it; an error when its steps couldn't be read.
+    async fn github_log(&self, api: &GhApi, slug: &str) -> Result<Option<CiLog>> {
         if let Some(why) = self.github_annotation(api, slug, github_reason).await {
-            return Some(CiLog::from_annotation(why));
+            return Ok(Some(CiLog::from_annotation(why)));
         }
-        let (_, job) = self.job?;
-        let why = setup_step::read(api, slug, &job.to_string()).await.ok()??;
-        Some(CiLog::from_setup_step(why))
+        let Some((_, job)) = self.job else {
+            return Ok(None);
+        };
+        let why = setup_step::read(api, slug, &job.to_string()).await?;
+        Ok(why.map(CiLog::from_setup_step))
     }
 
     /// GitHub can only re-run failed jobs once their workflow has finished. Check the

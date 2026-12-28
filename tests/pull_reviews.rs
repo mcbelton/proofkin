@@ -16630,8 +16630,13 @@ fn a_failed_setup_whose_steps_github_first_fails_to_give_is_still_rerun_without_
         "a_failed_setup_whose_steps_github_first_fails_to_give_is_still_rerun_without_a_ci_fix",
         async |gh| {
             let going = json!(["in_progress", "in_progress", "completed"]);
-            for (spent, statuses) in [(true, json!([])), (false, json!([])), (false, going)] {
-                let case = format!("spent: {spent}, {statuses}");
+            for (spent, statuses, has_log) in [
+                (true, json!([]), true),
+                (true, json!([]), false),
+                (false, json!([]), true),
+                (false, going, true),
+            ] {
+                let case = format!("spent: {spent}, {statuses}, log: {has_log}");
                 let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
                 let profile = f.queue_profile(PlanMergeQueue::Off);
                 if spent {
@@ -16640,7 +16645,11 @@ fn a_failed_setup_whose_steps_github_first_fails_to_give_is_still_rerun_without_
                 f.fail_ci_here();
                 f.state["runStatuses"] = statuses;
                 f.state["jobLog"] = job_log_with(&f, &[EXIT_1]);
-                f.state["ownJobLogs"] = json!(vec![EXIT_1; 200]);
+                if has_log {
+                    f.state["ownJobLogs"] = json!(vec![EXIT_1; 200]);
+                } else {
+                    f.state["jobLog404"] = json!(true);
+                }
                 f.state["jobSteps"] = json!({"713": failed_in_last(&["Set up job", INSTALL_STEP])});
                 f.state["jobStepsFailures"] = json!(1);
                 f.state["rerun"] = json!({
@@ -16689,21 +16698,26 @@ fn a_failed_job_whose_steps_github_never_gives_counts_as_a_failure_of_the_code()
     with_fake_gh(
         "a_failed_job_whose_steps_github_never_gives_counts_as_a_failure_of_the_code",
         async |gh| {
-            for (spent, status) in [
-                (true, "completed"),
-                (false, "completed"),
-                (false, "in_progress"),
+            for (spent, status, has_log) in [
+                (true, "completed", true),
+                (true, "completed", false),
+                (false, "completed", true),
+                (false, "in_progress", true),
             ] {
-                let case = format!("spent: {spent}, {status}");
+                let case = format!("spent: {spent}, {status}, log: {has_log}");
                 let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
                 if spent {
                     spent_ci_fixes(&mut f);
                 }
                 f.fail_ci_here();
                 f.state["runStatuses"] = json!(vec![status; 2000]);
-                let log = job_log_with(&f, &[EXIT_1]);
-                f.state["ownJobLogs"] = json!(vec![log.clone(); 200]);
-                f.state["jobLog"] = log;
+                if has_log {
+                    let log = job_log_with(&f, &[EXIT_1]);
+                    f.state["ownJobLogs"] = json!(vec![log.clone(); 200]);
+                    f.state["jobLog"] = log;
+                } else {
+                    f.state["jobLog404"] = json!(true);
+                }
                 f.state["jobStepsFailures"] = json!(1000);
                 f.save();
                 let run = f.start();
@@ -16798,6 +16812,87 @@ fn a_job_that_fails_only_as_another_failed_in_setup_is_rerun_with_it_and_then_me
                 }
                 f.shutdown().await;
             }
+        },
+    );
+}
+
+/// Until GitHub reports their re-runs, the old failures of all of them start no CI fix.
+#[test]
+fn each_of_several_setup_failures_rerun_after_a_job_that_follows_them_counts_as_rerun() {
+    with_fake_gh(
+        "each_of_several_setup_failures_rerun_after_a_job_that_follows_them_counts_as_rerun",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            a_part_fails_in_setup_and_the_claims_after_it(&mut f);
+            let part = format!("{CLAIMS_JOB} (part 2)");
+            let checks = f.state["checks"].as_array_mut().unwrap();
+            checks.push(actions_check(&part, 42, 717, true, Some("FAILURE")));
+            f.state["failedJobs"] = json!(["713", "714", "717"]);
+            f.state["checkLogs"]["717"] = json!(EXIT_1);
+            f.state["jobSteps"]["717"] = f.state["jobSteps"]["713"].clone();
+            f.state["rerun"] = json!({"checks": f.state["checks"]});
+            f.save();
+            let run = f.start();
+            let (_, card) = f.says_after(0, &format!("re-ran `{CLAIMS_JOB}`")).await;
+            for part in ["part 1", "part 2"] {
+                let said =
+                    format!("re-ran `{CLAIMS_JOB} ({part})`: it failed for GitHub's reasons");
+                assert!(card.text.contains(&said), "{said}: {card:?}");
+            }
+            f.wait_polls(3).await;
+            f.finish(run, false).await;
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The other run's known flake is listed before that of the run GitHub re-runs first.
+#[test]
+fn a_known_flake_rerun_with_a_failed_setup_counts_as_rerun_whatever_run_is_listed_between() {
+    with_fake_gh(
+        "a_known_flake_rerun_with_a_failed_setup_counts_as_rerun_whatever_run_is_listed_between",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_named("setup");
+            f.state["checks"] = json!([
+                actions_check("setup", 42, 713, true, Some("FAILURE")),
+                actions_check("nightly", 43, 801, true, Some("FAILURE")),
+                actions_check("test", 42, 717, true, Some("FAILURE")),
+            ]);
+            f.state["runs"] = json!([
+                {"id": 43, "status": "completed", "conclusion": "failure", "run_attempt": 1},
+            ]);
+            f.state["failedJobs"] = json!(["713", "801", "717"]);
+            f.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+            let mut logs = vec!["TEST FAILED agents::reconnects"; 40];
+            logs[0] = EXIT_1;
+            f.state["ownJobLogs"] = json!(logs);
+            f.state["jobSteps"] = json!({"713": failed_in_last(&["Set up job", INSTALL_STEP])});
+            f.state["rerun"] = json!({"checks": f.state["checks"]});
+            f.save();
+            let run = f.start();
+            let (seen, first) = f.says_after(0, "re-ran `setup`").await;
+            let said = "re-ran `test`: it failed only on a known flake: `agents::reconnects`";
+            assert!(first.text.contains(said), "{first:?}");
+            assert!(!first.text.contains("nightly"), "{first:?}");
+            f.says_after(seen, "re-ran `nightly`").await;
+            f.wait_polls(2).await;
+            let progress = f.finish(run, false).await;
+            let reran = [42, 43].map(|id| json!({"id": id, "head": f.signed}));
+            assert_eq!(f.calls("RerunFailedJobs"), reran);
+            assert!(
+                progress.iter().all(|p| !p.text.contains("a person")),
+                "{progress:?}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
         },
     );
 }

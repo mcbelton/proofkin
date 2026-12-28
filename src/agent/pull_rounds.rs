@@ -2280,9 +2280,14 @@ impl Inner {
                 {
                     match first.rerun(&repo, &creds).await? {
                         Rerun::Started => {
-                            let mut jobs =
-                                vec![first.reran(format!("for GitHub's reasons ({why})"))];
                             // GitHub re-runs only that run's; another run's get their own look.
+                            let mut jobs: Vec<_> = github
+                                .iter()
+                                .filter(|(failed, _)| failed.same_run(first))
+                                .map(|(failed, why)| {
+                                    failed.reran(format!("for GitHub's reasons ({why})"))
+                                })
+                                .collect();
                             jobs.extend(
                                 following
                                     .iter()
