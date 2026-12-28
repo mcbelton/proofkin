@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "WINDOWS-FIVE-PARTS-4336-1",
+      "area": "evidence",
+      "claim": "Split by time in five parts, as windows.yml splits the Windows tests, every test is in exactly one part, a test without a recorded time too, and the parts' recorded times are within 5% of each other on uneven times: one test of 4 minutes, a few over a minute and most under 2 s (issue #4336).",
+      "tests": [
+        "evidence::five_parts_have_every_test_once_new_ones_too_and_even_times_for_uneven_tests"
+      ]
+    },
+    {
+      "id": "WINDOWS-FIVE-PARTS-4336-2",
+      "area": "evidence",
+      "claim": "Each part of windows.yml's tests records how long its Tests step took, though it failed or timed out, with that step's timeout, and test-windows passes every part's record to scripts/evidence.py (`--part-time`, once for each, with the run's `--ref`). The run's summary, on pull requests too, the report and the saved test times then have each part's time, `not recorded` for a part that left none. On main only, a line names the slowest part, its time and its timeout when it took over 80% of the timeout, not at 80% or below. The two copies of the timeout in windows.yml agree (issue #4336).",
+      "tests": [
+        "evidence::each_parts_time_is_in_the_summary_and_main_says_when_the_slowest_passed_80_percent",
+        "build_profiles::each_windows_part_records_its_time_with_the_timeout_its_tests_step_has",
+        "build_profiles::test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_times"
+      ]
+    }
+  ]
+}

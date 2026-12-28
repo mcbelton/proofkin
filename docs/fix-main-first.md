@@ -7,10 +7,11 @@ when main fails again, and close it once main passes. A job GitHub cancelled on 
 ran past its time limit counts as a failure there: its line in the issue says it was
 `cancelled after running past its time limit` in the run's attempt it names, followed by
 `GitHub kept its log: yes` or `no`, and the line `No other job failed.` when none did
-(#3120). With **Fix main first** on (the default
-for a boss, see [The setting](#the-setting)), the boss takes these issues as urgent work: it
-tells a flaky test from a real break, and drafts and starts the plan that fixes it, ahead of
-feature work.
+(#3120). A step GitHub stopped at its own time limit gets a line the same way, as
+[When CI fails on main](troubleshooting.md#when-ci-fails-on-main) shows (#4336). With **Fix main
+first** on (the default for a boss, see [The setting](#the-setting)), the boss takes these issues
+as urgent work: it tells a flaky test from a real break, and drafts and starts the plan that
+fixes it, ahead of feature work.
 
 ## What it watches
 
@@ -135,6 +136,19 @@ An issue that names failing tests as well as such a job, or lacks `No other job 
 when the image build or the UX check failed too, which list no tests), is a failure like any
 other: it is triaged as **Flaky** or **Real**, as before.
 
+A step that timed out is treated the same way (#4336). Its job ends *failed*, not cancelled, but
+the issue names it: *Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069*,
+with the count left out when it isn't known. The boss re-runs the run's failed jobs once. If the
+re-run passes, the issue is GitHub's or a slow runner's failure, closed as above with no `flaky`
+label and no plan, also when the workflow closes the issue before the boss does. If it fails
+again, the issue is **Real**, and the plan's goal names the step.
+
+That holds only while nothing else failed. The issue doesn't say `No other job failed.` here, so
+the boss reads the jobs of the failed attempt from GitHub: each failed job must have failed at a
+step the issue names, or be the job that fails with it (`test` or `test-windows` for one of its
+parts or `fmt-clippy`, `test` for `test-build`). When another job failed, or the issue also names
+failing tests, it is triaged as **Flaky** or **Real**, like any other.
+
 **Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing
 tests* list), the failing commit, the last commit main passed on (that of the newest run of the
@@ -160,6 +174,11 @@ or `fmt-clippy`, failed is the run a failure of its own.
 The boss re-runs such a job once, as in step 3. Since no job failed, a re-run that passes is
 not **Flaky** as above: the issue gets no `flaky` label and no plan, and just closes. The boss
 drafts a plan, as for **Real**, only if the re-run fails too.
+
+A step that times out in a job, as a Windows test part does at its 50-minute step timeout, is
+reported by name instead (see **GitHub's failure** above). The Windows tests run in 5 parts to
+keep each well inside its timeout, and a main run's summary says so when its slowest part took
+over 80% of its timeout.
 
 **Recovered**: before the boss calls a failure real, and again right before it drafts the plan,
 it reads the completed runs of the same workflow on main. Newer means on a commit that comes

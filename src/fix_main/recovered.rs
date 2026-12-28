@@ -215,8 +215,8 @@ impl Intake<'_> {
         })
     }
 
-    /// Closes issue `number` of `repo`, recovered or GitHub's failure (closed already is as
-    /// good), and keeps it closed.
+    /// Closes issue `number` of `repo`, recovered or GitHub's (or a slow runner's) failure
+    /// (closed already is as good), and keeps it closed.
     pub(super) async fn close_recovered(&mut self, repo: &str, number: u64) -> Result<()> {
         self.gh.close_issue(repo, number).await?;
         self.change(repo, number, |t| t.open = false)

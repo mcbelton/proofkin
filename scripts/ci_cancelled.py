@@ -73,19 +73,25 @@ def check_run_id(job):
     return tail if tail.isdigit() else str(job["id"])
 
 
-def ran_past_time_limit(repo, job):
+def annotations(repo, job):
+    """The annotations on the job's check run, read a page at a time."""
     page = 1
     while True:
-        annotations = read(
+        batch = read(
             f"repos/{repo}/check-runs/{check_run_id(job)}/annotations",
             "per_page=100",
             f"page={page}",
         )
-        if any(TIME_LIMIT in (each.get("message") or "").lower() for each in annotations):
-            return True
-        if len(annotations) < 100:
-            return False
+        yield from batch
+        if len(batch) < 100:
+            return
         page += 1
+
+
+def ran_past_time_limit(repo, job):
+    return any(
+        TIME_LIMIT in (each.get("message") or "").lower() for each in annotations(repo, job)
+    )
 
 
 def log_kept(repo, job):

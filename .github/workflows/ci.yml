@@ -693,7 +693,8 @@ jobs:
     uses: ./.github/workflows/windows.yml
     # What windows.yml's jobs ask for: issues: write for its failure report on main, and
     # actions: read for wait-for-test-windows, which lists the run's jobs; checks: read and
-    # contents: read for the report's scripts/ci_cancelled.py, which reads their annotations.
+    # contents: read for the report's scripts/ci_cancelled.py and scripts/evidence.py, which
+    # read their annotations.
     permissions:
       actions: read
       checks: read
@@ -712,7 +713,8 @@ jobs:
       always() && (failure() || contains(needs.*.result, 'cancelled'))
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
-    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py and
+    # scripts/evidence.py --what-failed.
     permissions:
       actions: read
       checks: read
@@ -723,7 +725,9 @@ jobs:
       - uses: actions/checkout@v7
         if: always()
         with:
-          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout: |
+            scripts/ci_cancelled.py
+            scripts/evidence.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Download the evidence report if available
@@ -772,9 +776,13 @@ jobs:
           if [[ -n "$cancelled" ]]; then
             body+=$'\n\n'"$cancelled"
           fi
-          failing=$(jq -r '.failed_tests[]? | "- `\(.id)`"' ci-evidence/report.json 2>/dev/null || true)
-          if [[ -n "$failing" ]]; then
-            body+=$'\n\nFailing tests:\n\n'"$failing"
+          # The steps GitHub stopped at their time limit, and the failing tests (#4336).
+          logs=ci-evidence/logs
+          what=$(python3 scripts/evidence.py --what-failed --report ci-evidence/report.json \
+            --part-log "$logs/test-1.log" --part-log "$logs/test-2.log" --part-log "$logs/test-3.log") \
+            || what='Could not read what failed. See the run for details.'
+          if [[ -n "$what" ]]; then
+            body+=$'\n\n'"$what"
           fi
           issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "\"$title\" in:title" --json number,title |

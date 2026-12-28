@@ -14,6 +14,9 @@ use crate::tracker::GhApi;
 /// The most pages of an issue's comments read, 100 a page.
 const COMMENT_PAGES: u32 = 10;
 
+/// The most pages of an attempt's jobs read, 100 a page.
+const JOB_PAGES: u32 = 10;
+
 /// The completed push runs of a workflow read at a time, and the most pages of them: GitHub
 /// lists at most 1,000 runs of a filtered search.
 const PUSH_RUNS_PER_PAGE: usize = 20;
@@ -140,6 +143,30 @@ impl Job {
             id: v["id"].as_u64()?,
             name: v["name"].as_str().unwrap_or_default().to_owned(),
             conclusion: v["conclusion"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// A job of one attempt of a workflow run, with the first of its steps that failed (see
+/// [`super::timed_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AttemptJob {
+    pub(super) job: Job,
+    pub(super) failed_step: Option<String>,
+}
+
+impl AttemptJob {
+    pub(super) fn of(v: &Value) -> Option<AttemptJob> {
+        let failed_step = v["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|step| matches!(step["conclusion"].as_str(), Some("failure" | "timed_out")))
+            .and_then(|step| step["name"].as_str())
+            .map(str::to_owned);
+        Some(AttemptJob {
+            job: Job::of(v)?,
+            failed_step,
         })
     }
 }
@@ -392,6 +419,35 @@ impl Github {
             .collect();
         let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
         Ok((jobs, total))
+    }
+
+    /// The jobs of attempt `attempt` of run `id` of `repo`, all of them: none when GitHub has no
+    /// such list, or one of more than [`JOB_PAGES`] pages.
+    pub(super) async fn attempt_jobs(
+        &self,
+        repo: &str,
+        id: u64,
+        attempt: u32,
+    ) -> Result<Option<Vec<AttemptJob>>> {
+        let mut jobs = Vec::new();
+        for page in 1..=JOB_PAGES {
+            let endpoint = format!(
+                "repos/{repo}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=100&page={page}"
+            );
+            let listed = match self.get(&endpoint).await {
+                Ok(listed) => listed,
+                Err(e) if format!("{e:#}").contains("(HTTP 404)") => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let rows = listed["jobs"].as_array().with_context(|| {
+                format!("GitHub didn't list the jobs of attempt {attempt} of run {id} of {repo}")
+            })?;
+            jobs.extend(rows.iter().filter_map(AttemptJob::of));
+            if rows.len() < 100 {
+                return Ok(Some(jobs));
+            }
+        }
+        Ok(None)
     }
 
     /// The failed steps' log of job `job` of `repo`, as a CI-fix round reads it, tried once

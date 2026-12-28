@@ -55,6 +55,8 @@ pub(crate) struct Evidence {
     /// What the failing jobs are of when they aren't of run `run`'s: "pull request
     /// acme/app#12".
     pub(super) of: Option<String>,
+    /// The steps the issue says timed out, in words (see [`super::timed_out`]).
+    pub(super) timed_out: Option<String>,
     /// The failing jobs of its latest attempt.
     pub(super) jobs: Vec<JobLog>,
     /// The UX check's failing screens and their errors, from its `ux-summary` or `ux-report`
@@ -282,6 +284,13 @@ impl Evidence {
             };
             writeln!(head, "Failing jobs of {of}: {}.", names.join(", "))
                 .expect("writing to a String");
+        }
+        if let Some(steps) = &self.timed_out {
+            writeln!(
+                head,
+                "The issue says {steps}: look for what hung or slowed down there."
+            )
+            .expect("writing to a String");
         }
         let mut end = String::new();
         if let Some(ux) = &self.ux {

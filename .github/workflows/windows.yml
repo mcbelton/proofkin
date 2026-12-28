@@ -4,7 +4,7 @@ name: windows
 # queue's batch branches (proofkin/queue/**), nightly, by hand and when a pull request gets the
 # `windows` label.
 #
-# The tests run in three parts at once, each in a job of its own, and fmt and clippy once, in
+# The tests run in five parts at once, each in a job of its own, and fmt and clippy once, in
 # another; then test-windows checks the claims on every part's results (#2059). It has the name
 # of the one job that ran them all before, so a check named test-windows still stands for all
 # of the Windows tests. The parts split the tests by the times main's last run recorded (#2883):
@@ -135,12 +135,12 @@ jobs:
           path: test-times/windows.json
           if-no-files-found: error
 
-  # The tests in three parts at once, each in a job of its own, split by main's latest test
+  # The tests in five parts at once, each in a job of its own, split by main's latest test
   # times: the longest test first, each to the part with the least time so far, and a test
-  # without a time counts the median (scripts/evidence.py --partition time:K/3). Without times,
-  # as until main's first run records them, by name: nextest's count:K/3. Three, not two: on
-  # 12-16 the halves took 27.9 and 20.8 minutes, so even balanced, each half would take about
-  # 24, over the 22 minutes #2883 aims for.
+  # without a time counts the median (scripts/evidence.py --partition time:K/5). Without times,
+  # as until main's first run records them, by name: nextest's count:K/5. Five, not three: the
+  # three parts of one run took 28.8 to 48.2 minutes of their 50, too near the timeout for a
+  # slow runner (#4336).
   test-windows-part:
     name: test-windows (part ${{ matrix.part }})
     needs: test-windows-times
@@ -156,7 +156,7 @@ jobs:
       # Every part runs to the end, so test-windows has every test's result.
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4, 5]
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
@@ -201,15 +201,28 @@ jobs:
         with:
           name: windows-test-times-from-main
           path: test-times
+      - name: When the tests start
+        run: echo "TESTS_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       # The part's tests, as evidence.py runs them all: nextest's evidence profile, as many at
       # once as before. test-windows matches the claims on every part's results.
-      - name: Tests (part ${{ matrix.part }} of 3)
+      - name: Tests (part ${{ matrix.part }} of 5)
         timeout-minutes: 50
-        run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/3 --times test-times/windows.json
+        run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/5 --times test-times/windows.json
+      # How long the step above took, though it failed or timed out, for test-windows's summary
+      # (#4336). TIMEOUT_MINUTES is that step's timeout-minutes: tests/build_profiles.rs checks
+      # that the two agree.
+      - name: The part's time
+        if: always() && env.TESTS_STARTED != ''
+        env:
+          TIMEOUT_MINUTES: 50
+        run: |
+          mkdir -p target/evidence
+          printf '{"seconds": %d, "timeout_minutes": %d}\n' \
+            "$(($(date +%s) - TESTS_STARTED))" "$TIMEOUT_MINUTES" | tee target/evidence/part-time.json
       - name: Show test failures
         if: failure() || cancelled()
         run: tail -n 120 target/evidence/logs/test.log || true
-      # nextest's JUnit file, which test-windows reads, and the part's log.
+      # nextest's JUnit file and the part's time, which test-windows reads, and the part's log.
       - name: Upload the part's results
         if: always()
         uses: actions/upload-artifact@v7
@@ -217,6 +230,7 @@ jobs:
           name: windows-tests-${{ matrix.part }}
           path: |
             target/nextest/evidence/junit.xml
+            target/evidence/part-time.json
             target/evidence/logs/test.log
 
   # On a pull request or a push to a merge-queue batch branch, a check of the run that runs
@@ -324,13 +338,14 @@ jobs:
       - name: The parts' logs
         run: |
           mkdir -p target/evidence/logs
-          for part in 1 2 3; do
+          for part in 1 2 3 4 5; do
             log="target/windows-tests/windows-tests-$part/evidence/logs/test.log"
             if [ -f "$log" ]; then cp "$log" "target/evidence/logs/test-$part.log"; fi
           done
       # fmt and clippy's results as its gates, and the claims matched on every part's tests: it
       # fails naming each test that failed in any part, and each part that left no results.
-      # With every part's results read, it saves each test's time (--save-times).
+      # With every part's results read, it saves each test's time (--save-times). The summary has
+      # each part's time, and on main says when the slowest took over 80% of its timeout (#4336).
       - name: Evidence (gates, tests, claims)
         env:
           FMT: ${{ needs.fmt-clippy.outputs.fmt }}
@@ -340,6 +355,14 @@ jobs:
             --test-output target/windows-tests/windows-tests-1/nextest/evidence/junit.xml \
             --test-output target/windows-tests/windows-tests-2/nextest/evidence/junit.xml \
             --test-output target/windows-tests/windows-tests-3/nextest/evidence/junit.xml \
+            --test-output target/windows-tests/windows-tests-4/nextest/evidence/junit.xml \
+            --test-output target/windows-tests/windows-tests-5/nextest/evidence/junit.xml \
+            --part-time target/windows-tests/windows-tests-1/evidence/part-time.json \
+            --part-time target/windows-tests/windows-tests-2/evidence/part-time.json \
+            --part-time target/windows-tests/windows-tests-3/evidence/part-time.json \
+            --part-time target/windows-tests/windows-tests-4/evidence/part-time.json \
+            --part-time target/windows-tests/windows-tests-5/evidence/part-time.json \
+            --ref "$GITHUB_REF" \
             --save-times target/test-times/windows.json
       # The tests' times, though some failed: save-test-times keeps them from main.
       - name: Upload the tests' times
@@ -431,7 +454,8 @@ jobs:
       always() && (failure() || contains(needs.*.result, 'cancelled'))
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
-    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py and
+    # scripts/evidence.py --what-failed.
     permissions:
       actions: read
       checks: read
@@ -442,7 +466,9 @@ jobs:
       - uses: actions/checkout@v7
         if: always()
         with:
-          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout: |
+            scripts/ci_cancelled.py
+            scripts/evidence.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Download Windows evidence if available
@@ -476,22 +502,26 @@ jobs:
           title='Windows CI is failing on main'
           body="$RUNNER_TEMP/windows-ci-failure.md"
           report=windows-evidence/report.json
+          # The steps GitHub stopped at their time limit, and the failing tests (#4336).
+          logs=windows-evidence/logs
+          what=$(python3 scripts/evidence.py --what-failed --report "$report" \
+            --part-log "$logs/test-1.log" --part-log "$logs/test-2.log" --part-log "$logs/test-3.log" \
+            --part-log "$logs/test-4.log" --part-log "$logs/test-5.log") \
+            || what='Could not read what failed. See the run for details.'
           {
             printf '[Windows CI run](%s/%s/actions/runs/%s)\n\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             if [[ -n "$cancelled" ]]; then
               printf '%s\n\n' "$cancelled"
             fi
-            if [[ -f "$report" ]]; then
-              jq -r '
-                if (.failed_tests | length) > 0 then
-                  "Failing tests:", "", (.failed_tests[] | "- `\(.id)`")
-                else
-                  "The evidence report lists no failing tests. See the run for details."
-                end
-              ' "$report" || echo 'Could not read the evidence report. See the run for details.'
-            else
+            if [[ -n "$what" ]]; then
+              printf '%s\n' "$what"
+            elif [[ ! -f "$report" ]]; then
               echo 'No evidence report was available. See the run for details.'
+            elif jq -e 'has("failed_tests")' "$report" > /dev/null; then
+              echo 'The evidence report lists no failing tests. See the run for details.'
+            else
+              echo 'Could not read the evidence report. See the run for details.'
             fi
           } > "$body"
           issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \

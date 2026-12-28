@@ -4755,6 +4755,300 @@ fn an_issue_whose_other_job_failed_besides_a_job_cancelled_past_its_time_limit_i
     );
 }
 
+/// The line report-failure writes for a step that timed out (#4336), with its test count.
+const STEP_LINE: &str = "Tests (part 1 of 5) timed out after 50 minutes, at test 1,694 of 2,069";
+
+/// The jobs of run 100's attempt 1 whose `Tests (part 1 of 5)` step timed out: its job failed,
+/// and so did the job that sums up the parts; `image` ended as `image`.
+fn timed_out_jobs(image: &str) -> Value {
+    json!([
+        {
+            "id": 1, "name": "windows / test-windows (part 1)", "conclusion": "failure",
+            "steps": [
+                { "name": "Set up job", "conclusion": "success" },
+                { "name": "Tests (part 1 of 5)", "conclusion": "failure" },
+                { "name": "Show test failures", "conclusion": "success" },
+            ],
+        },
+        { "id": 2, "name": "windows / test-windows (part 2)", "conclusion": "success" },
+        {
+            "id": 3, "name": "windows / test-windows", "conclusion": "failure",
+            "steps": [{ "name": "The jobs it needs", "conclusion": "failure" }],
+        },
+        {
+            "id": 4, "name": "image", "conclusion": image,
+            "steps": [{ "name": "Build the image", "conclusion": image }],
+        },
+    ])
+}
+
+/// Issue #7 as report-failure opens it about run 100 when a step of it timed out (#4336): its
+/// job failed, so the text doesn't say that no other job failed. `said` follows the jobs'
+/// results in the text, `jobs` are those of the failed attempt, and `rerun` is how the re-run
+/// ends.
+fn step_timeout_issue(gh: &Path, said: &str, jobs: Value, rerun: &str) {
+    let mut issue = ci_issue();
+    issue["body"] = json!(format!(
+        "CI failed: [ci run](https://github.com/acme/app/actions/runs/100) on commit \
+         [badbadb](https://github.com/acme/app/commit/{BAD}). Its jobs: `test-windows` \
+         failure.\n\n{said}\n"
+    ));
+    seed(gh, json!([issue]), json!({ "conclusion": rerun }));
+    change_state(gh, |state| {
+        state["attempt_jobs"] = json!({ "100": { "1": jobs } });
+    });
+}
+
+/// Looks twice as a new boss: it takes issue #7 and re-runs run 100's failed jobs once, then
+/// finds how that ended. The issue's comments: the take's, then the verdict's.
+async fn look_twice(gh: &Path, profile: &Profile, fake: &FakeBoss) -> Vec<String> {
+    for _ in 0..2 {
+        let looked = fix_main::look(profile, fake).await.unwrap();
+        assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+    }
+    assert_eq!(reruns(gh), 1);
+    comments(gh, 7)
+}
+
+fn verdict(profile: &Profile) -> Option<Verdict> {
+    State::load(profile).unwrap().repos["acme/app"].issues[&7].verdict
+}
+
+/// Issue #7 is flaky, as any failure whose re-run passed: labeled so, with a plan at priority
+/// high.
+fn assert_flaky(gh: &Path, profile: &Profile, fake: &FakeBoss, said: &[String]) {
+    assert!(said[1].starts_with(PASSED), "{said:?}");
+    assert_eq!(labels(gh, 7), ["flaky"]);
+    assert_eq!(fake.drafts().len(), 1, "{:?}", fake.drafts());
+    let plan = Plan::parse(&fake.started()[0]).unwrap();
+    assert_eq!(plan.priority, Some(Priority::High));
+    assert_eq!(verdict(profile), Some(Verdict::Flaky));
+}
+
+/// Issue #4336: a step of run 100 timed out, so its job, and the one that sums up its parts,
+/// failed. The boss re-runs them once; they pass, so it closes the issue as GitHub's or a slow
+/// runner's failure, with no `flaky` label and no plan.
+#[test]
+fn a_step_that_timed_out_is_rerun_once_and_its_pass_closes_the_issue() {
+    with_fake_gh(
+        "a_step_that_timed_out_is_rerun_once_and_its_pass_closes_the_issue",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            step_timeout_issue(gh, STEP_LINE, timed_out_jobs("success"), "success");
+
+            let fake = FakeBoss::default();
+            let said = look_twice(gh, &profile, &fake).await;
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert!(
+                said[0].contains(
+                    "someone else re-ran them: step `Tests (part 1 of 5)` timed out after 50 \
+                     minutes, at test 1,694 of 2,069, and no test failed. Passed, it closes this \
+                     issue as GitHub's or a slow runner's failure, with no `flaky` label and no \
+                     plan."
+                ),
+                "{}",
+                said[0]
+            );
+            assert!(fake.said(
+                "Fix main first: re-running the failed jobs of run 100 of acme/app once, to tell \
+                 GitHub's or a slow runner's failure from a real break"
+            ));
+            assert_eq!(
+                said[1],
+                "**GitHub's failure**: the re-run of the failed jobs of \
+                 [run 100](https://github.com/acme/app/actions/runs/100) passed (attempt 2), with \
+                 no change. The step `Tests (part 1 of 5)` timed out after 50 minutes, at test \
+                 1,694 of 2,069, and no test failed, so main isn't broken: it was GitHub's or a \
+                 slow runner's failure. The boss closes this issue: it drafts no plan and labels \
+                 nothing `flaky`."
+            );
+            assert_eq!(issue_state(gh, 7), "closed");
+            assert_eq!(labels(gh, 7), ["P0"]);
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            assert!(fake.started().is_empty());
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            assert_eq!(verdict(&profile), Some(Verdict::GithubFailure));
+            assert_eq!(
+                audited(&profile),
+                [(FixMainEvent::Taken, 7), (FixMainEvent::GithubFailure, 7)]
+            );
+        },
+    );
+}
+
+/// Issue #4336: the workflow's close job sees the re-run pass first and closes the issue: the
+/// boss then labels nothing `flaky`, says nothing more and drafts no plan.
+#[test]
+fn a_timed_out_step_whose_issue_the_close_job_closes_first_gets_no_label_and_no_plan() {
+    with_fake_gh(
+        "a_timed_out_step_whose_issue_the_close_job_closes_first_gets_no_label_and_no_plan",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            step_timeout_issue(gh, STEP_LINE, timed_out_jobs("success"), "success");
+
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(reruns(gh), 1);
+            change_state(gh, |state| state["issues"][0]["state"] = json!("closed"));
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            assert_eq!(reruns(gh), 1);
+            assert_eq!(comments(gh, 7).len(), 1, "{:?}", comments(gh, 7));
+            assert_eq!(labels(gh, 7), ["P0"]);
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+        },
+    );
+}
+
+/// Issue #4336: a step whose line has no test count is treated as one with it.
+#[test]
+fn a_timed_out_step_whose_line_has_no_test_count_is_treated_the_same() {
+    with_fake_gh(
+        "a_timed_out_step_whose_line_has_no_test_count_is_treated_the_same",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            step_timeout_issue(
+                gh,
+                "Tests (part 1 of 5) timed out after 50 minutes",
+                timed_out_jobs("success"),
+                "success",
+            );
+
+            let fake = FakeBoss::default();
+            let said = look_twice(gh, &profile, &fake).await;
+            assert!(
+                said[1].contains(
+                    "The step `Tests (part 1 of 5)` timed out after 50 minutes, and no test failed"
+                ),
+                "{}",
+                said[1]
+            );
+            assert_eq!(issue_state(gh, 7), "closed");
+            assert_eq!(labels(gh, 7), ["P0"]);
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            assert_eq!(verdict(&profile), Some(Verdict::GithubFailure));
+        },
+    );
+}
+
+/// Issue #4336: the re-run times out again: a real break, whose urgent plan names the step and
+/// how far its tests got, as the issue names no failing test. It holds merges.
+#[test]
+fn a_step_that_times_out_twice_is_a_real_break_whose_plan_names_it() {
+    with_fake_gh(
+        "a_step_that_times_out_twice_is_a_real_break_whose_plan_names_it",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            step_timeout_issue(gh, STEP_LINE, timed_out_jobs("success"), "failure");
+
+            let fake = FakeBoss::default();
+            let said = look_twice(gh, &profile, &fake).await;
+            assert!(said[1].starts_with(FAILED), "{said:?}");
+            assert_eq!(issue_state(gh, 7), "open");
+            assert_eq!(labels(gh, 7), ["P0"]);
+            assert_eq!(verdict(&profile), Some(Verdict::Real));
+            let named = "says step `Tests (part 1 of 5)` timed out after 50 minutes, at test \
+                         1,694 of 2,069";
+            let drafts = fake.drafts();
+            assert_eq!(drafts.len(), 1, "{drafts:?}");
+            assert!(drafts[0].0.contains(named), "{}", drafts[0].0);
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::Urgent));
+            assert!(
+                plan.steps[0].prompt.contains(named),
+                "{}",
+                plan.steps[0].prompt
+            );
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
+        },
+    );
+}
+
+/// Issue #4336: an issue that lists failing tests besides the step that timed out is a test
+/// failure, though its jobs show no other: flaky when its re-run passes.
+#[test]
+fn an_issue_with_failing_tests_besides_a_timed_out_step_is_flaky() {
+    with_fake_gh(
+        "an_issue_with_failing_tests_besides_a_timed_out_step_is_flaky",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let said = format!("{STEP_LINE}\n\nFailing tests:\n\n- `agents::a_peer_reconnects`");
+            step_timeout_issue(gh, &said, timed_out_jobs("success"), "success");
+
+            let fake = FakeBoss::default();
+            let said = look_twice(gh, &profile, &fake).await;
+            assert_flaky(gh, &profile, &fake, &said);
+        },
+    );
+}
+
+/// Issue #4336: GitHub's list of the attempt's jobs shows that the image build really failed
+/// besides the step that timed out, though the issue names no failing test: flaky when its
+/// re-run passes. So it is when that job failed only after the boss took the issue.
+#[test]
+fn a_job_that_really_failed_besides_a_timed_out_step_is_flaky() {
+    with_fake_gh(
+        "a_job_that_really_failed_besides_a_timed_out_step_is_flaky",
+        async |gh| {
+            for late in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                let at_first = if late { "success" } else { "failure" };
+                step_timeout_issue(gh, STEP_LINE, timed_out_jobs(at_first), "success");
+
+                let fake = FakeBoss::default();
+                fix_main::look(&profile, &fake).await.unwrap();
+                let took = comments(gh, 7);
+                assert_eq!(
+                    took[0].contains("to tell a flaky test from a real break"),
+                    !late,
+                    "{}",
+                    took[0]
+                );
+                change_state(gh, |state| {
+                    state["attempt_jobs"]["100"]["1"] = timed_out_jobs("failure");
+                });
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert_eq!(reruns(gh), 1);
+                assert_flaky(gh, &profile, &fake, &comments(gh, 7));
+            }
+        },
+    );
+}
+
+/// Issue #4336: the line counts only in the issue's own text, as #3120's does: in someone's
+/// comment on the issue, it changes nothing.
+#[test]
+fn a_timed_out_step_named_only_in_a_comment_changes_nothing() {
+    with_fake_gh(
+        "a_timed_out_step_named_only_in_a_comment_changes_nothing",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            step_timeout_issue(gh, "", timed_out_jobs("success"), "success");
+            change_state(gh, |state| {
+                state["comments"] = json!([{
+                    "id": 1, "issue": 7, "author": "mallory", "body": STEP_LINE,
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                }]);
+            });
+
+            let fake = FakeBoss::default();
+            let said = look_twice(gh, &profile, &fake).await;
+            assert_flaky(gh, &profile, &fake, &said[1..]);
+        },
+    );
+}
+
 /// Issue #3120: a person cancelled attempt 1 of run 100, and GitHub cancelled attempt 2's
 /// `test` job past its time limit, as the issue says. Only attempt 2 counts as failed: the boss
 /// re-runs it once, rather than take attempt 2 for the re-run of a failed attempt 1, and the
