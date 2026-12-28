@@ -991,6 +991,11 @@ if "%~2"=="--method" if "%~3"=="GET" if not "%ENDPOINT:/check-suites=%"=="%ENDPO
   )
   exit /b 0
 )
+if "%~2"=="--method" if "%~3"=="GET" if "%ENDPOINT%"=="repos/acme/app/actions/jobs/713" (
+  if not "%GH_TOKEN%"=="fake-token" exit /b 1
+  echo {"id":713,"status":"completed","conclusion":"failure","steps":[]}
+  exit /b 0
+)
 if "%~2"=="--method" if "%~3"=="GET" if not "%ENDPOINT:/pulls/7/files=%"=="%ENDPOINT%" (
   if not "%GH_TOKEN%"=="boss-token" exit /b 1
   echo [{"filename":"README.md"}]
@@ -1074,6 +1079,10 @@ if [ "$2" = --method ] && [ "$3" = GET ]; then
       else
         echo '{"total_count":0,"check_suites":[]}'
       fi
+      exit 0 ;;
+    repos/acme/app/actions/jobs/713)
+      [ "$GH_TOKEN" = fake-token ] || exit 1
+      echo '{"id":713,"status":"completed","conclusion":"failure","steps":[]}'
       exit 0 ;;
     repos/acme/app/pulls/7/files*)
       [ "$GH_TOKEN" = boss-token ] || exit 1

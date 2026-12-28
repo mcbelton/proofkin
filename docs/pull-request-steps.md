@@ -984,9 +984,11 @@ ship after ok pr @alice:shop
   #3839 is open*, or, once the fix is in, *main's fix is in: updating the branch*.
   With no CI fix left and no wait for main, the step remembers the comparison until the
   failed checks or their attempts change. After a restart, a head whose own CI fix failed
-  counts as already compared, since that fix did it. If any failure is its own or it can't
-  read a failed check's log yet, it asks a person instead of waiting for the log, and tries the log again
-  on its next few looks. While a run on main's latest push goes on, main may yet fail the
+  counts as already compared, since that fix did it. While a failed job's run is still going, so
+  its log can't be read, the step waits for the run to finish and asks no person
+  ([#4364](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)). If any failure is its own,
+  or a failed check's log can't be read though no run is going, it asks a person, and tries the
+  log again on its next few looks. While a run on main's latest push goes on, main may yet fail the
   same way, so it asks a person but compares again when main's CI changes. If GitHub's
   connection fails during the comparison, the step waits for GitHub and tries again; on an
   error that waiting doesn't fix, such as lost access, it asks a person.
@@ -1021,8 +1023,14 @@ ship after ok pr @alice:shop
   log or artifacts for the model; only if that names none does it ask for a person, saying
   why. The progress note and comment say which source it read, e.g. "read the failed job's
   log on the 2nd try" or "used the evidence report: the job's log wasn't available". While it
-  waits, the step's progress says what for: the failed job's log, or the run's other jobs to
-  finish before it re-runs a job that failed for GitHub's reasons. If someone re-runs the
+  waits, the step's progress says what for: the run to finish so the failed job's log can be
+  read, or the run's other jobs to
+  finish before it re-runs a job that failed for GitHub's reasons. A failed job whose run
+  is still going has no log to read yet, and its annotations say only "Process completed
+  with exit code 1", so the card says "waiting for the run to finish to read the log of the
+  failed job `windows / test-windows (part 1)` on `abc1234`". Nobody has to act: once the
+  run completes, the step re-runs its failed jobs if they failed for GitHub's reasons, or
+  asks for a CI fix when the code failed (a person, with no CI fix left). If someone re-runs the
   same check and it passes, the step stops waiting for the old job's log without spending
   a CI fix. This applies both while other jobs are running and during log retries after the
   run completes ([#3674](https://github.com/mcbelton/proofkin/issues/3674)).
@@ -1034,10 +1042,22 @@ ship after ok pr @alice:shop
   whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
   marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
   Server Error"), a runner that lost contact with GitHub or shut down, a job that exceeded
-  its maximum execution time, or an action or tool download that failed. When the job's log
+  its maximum execution time, an action or tool download that failed, or the runner's own
+  words that the failure isn't the code's: "bash startup failure" or "resolved by
+  re-running", as `taiki-e/install-action` says when the runner image's bash didn't start
+  ([#4364](https://github.com/mcbelton/proofkin/issues/4364)). When the job's log
   is missing (for example, a 404), the step looks for the same signs in its check run's
   annotations and quotes the matching message on the card. Without a match it keeps trying
   for the log.
+  A job whose first failed step is a setup action, before any build or test step,
+  is GitHub's failure too, once per head, even if its message names none of these signs:
+  no test ran, so no change can fix it. GitHub's job data doesn't say which steps are actions,
+  so only a `uses:` step without a `name:` of its own counts, which GitHub lists as
+  `Run owner/action@ref`, and only if the action's name says that it sets the job up
+  (`install`, `setup`, `checkout`, `cache`…) and not that it may also build or test (`test`,
+  `build`, `gradle`…). A step with its own name before it counts as a build or a test.
+  A second failure of such a job on the same head is the
+  code's and asks for a CI fix, as for any other re-run that fails.
   A failed build or test step's marked error is its exit code, so such a
   failure goes to the model at once, even if its output names a server error. For GitHub's
   reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
