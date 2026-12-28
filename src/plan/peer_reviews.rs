@@ -516,11 +516,24 @@ struct PrepareJob {
     evidence: Option<String>,
 }
 
+/// The reviewers among `offering`, as a step's `reviewers=` names them.
+fn candidates_of(offering: &[(EndpointId, String, ReviewerInfo)]) -> Vec<Candidate> {
+    offering
+        .iter()
+        .map(|(_, name, info)| Candidate {
+            name: name.clone(),
+            login: info.login.clone(),
+        })
+        .collect()
+}
+
 impl PrepareJob {
-    async fn run(self) -> anyhow::Result<Option<Prepared>> {
-        let offering: Vec<(EndpointId, String, ReviewerInfo)> = self
-            .agent
-            .review_peers()
+    /// Those of `peers` that review the pull request's repository.
+    fn covering(
+        &self,
+        peers: Vec<(EndpointId, String, Vec<ReviewerInfo>)>,
+    ) -> Vec<(EndpointId, String, ReviewerInfo)> {
+        peers
             .into_iter()
             .filter_map(|(id, name, infos)| {
                 let info = infos
@@ -528,22 +541,21 @@ impl PrepareJob {
                     .find(|info| info.covers(&self.host, &self.slug))?;
                 Some((id, name, info))
             })
-            .collect();
-        if offering.is_empty() {
+            .collect()
+    }
+
+    async fn run(self) -> anyhow::Result<Option<Prepared>> {
+        let offers = self.covering(self.agent.review_offers());
+        if offers.is_empty() {
             return Ok(None);
         }
-        let candidates: Vec<Candidate> = offering
-            .iter()
-            .map(|(_, name, info)| Candidate {
-                name: name.clone(),
-                login: info.login.clone(),
-            })
-            .collect();
-        let named = named_reviewers(self.names.as_deref(), &self.squads, &candidates);
         let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
             BossHub::Account(hub) => hub,
-            // The card names each it would have asked, and why it asks none.
+            // The card names each it would have asked, and why it asks none: also one that
+            // hasn't proven its account, which the boss can't check without its own there.
             BossHub::NoAccount(why) => {
+                let candidates = candidates_of(&offers);
+                let named = named_reviewers(self.names.as_deref(), &self.squads, &candidates);
                 let (_, skipped) =
                     reviewers_around(named.as_deref(), &candidates, &[], &self.workers, |_| {
                         Some(why.clone())
@@ -555,6 +567,12 @@ impl PrepareJob {
                 }));
             }
         };
+        let offering = self.covering(self.agent.review_peers());
+        if offering.is_empty() {
+            return Ok(None);
+        }
+        let candidates = candidates_of(&offering);
+        let named = named_reviewers(self.names.as_deref(), &self.squads, &candidates);
         let (head, base) = pull_head(&hub, &self.slug, self.pull.number).await?;
         let (paths, owners) =
             approvals::changed_paths_and_owners(&hub, &self.slug, self.pull.number, &base)

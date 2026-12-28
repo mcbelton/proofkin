@@ -25,7 +25,7 @@ use crate::pulls::peer_approve::{
     Approvers, HEAD_QUERY, Need, PeerApprovalLine, PeerApprovalState, SignedWork, checks_hold,
     choose_approver, head_variables, needs_of, parse_head,
 };
-use crate::pulls::peer_review::now_ms;
+use crate::pulls::peer_review::{ReviewerInfo, now_ms};
 use crate::pulls::retry::PullRef;
 
 /// How long the boss waits before it looks again at a head whose checks haven't passed, or
@@ -237,7 +237,8 @@ pub(super) struct Asking {
 /// What choosing found on a head: the peer to ask, or why none is asked yet, and the peers it
 /// leaves out, with why (#2311).
 pub(super) struct Chosen {
-    /// None when the boss has no account on the pull request's host to read it with (#4424).
+    /// None when the boss has no account on the pull request's host to read it with (#4424), or
+    /// no peer it may ask reviews there.
     head: Option<String>,
     asking: Option<Asking>,
     why: Option<String>,
@@ -331,7 +332,9 @@ impl PeerApprovals {
             let Some((host, slug)) = pull.repository() else {
                 return;
             };
-            let offered = agent.review_peers().iter().any(|(_, _, infos)| {
+            // Also a peer that hasn't proven its account: without an account on the host the
+            // boss can't check it, and the card says so.
+            let offered = agent.review_offers().iter().any(|(_, _, infos)| {
                 infos
                     .iter()
                     .any(|i| i.covers(&host, &slug) && i.approve_mode() != ApproveMode::Off)
@@ -598,10 +601,12 @@ struct ChooseJob {
 }
 
 impl ChooseJob {
-    /// The connected peers that review the pull request's repository for the boss.
-    fn offering(&self) -> Vec<(EndpointId, ApproverCandidate)> {
-        self.agent
-            .review_peers()
+    /// Those of `peers` that review the pull request's repository for the boss.
+    fn covering(
+        &self,
+        peers: Vec<(EndpointId, String, Vec<ReviewerInfo>)>,
+    ) -> Vec<(EndpointId, ApproverCandidate)> {
+        peers
             .into_iter()
             .filter_map(|(id, name, infos)| {
                 let info = infos
@@ -622,14 +627,14 @@ impl ChooseJob {
     async fn run(self) -> anyhow::Result<Chosen> {
         let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
             BossHub::Account(hub) => hub,
-            // The card names each peer that approves there, and why it asks none.
+            // The card names each peer that approves there, proven or not, and why it asks none.
             BossHub::NoAccount(why) => {
                 return Ok(Chosen {
                     head: None,
                     asking: None,
                     why: None,
                     skipped: self
-                        .offering()
+                        .covering(self.agent.review_offers())
                         .into_iter()
                         .filter(|(_, candidate)| asks_mode(self.approvers, candidate.mode))
                         .map(|(_, candidate)| (candidate, why.clone()))
@@ -637,6 +642,15 @@ impl ChooseJob {
                 });
             }
         };
+        let offering = self.covering(self.agent.review_peers());
+        if offering.is_empty() {
+            return Ok(Chosen {
+                head: None,
+                asking: None,
+                why: None,
+                skipped: Vec::new(),
+            });
+        }
         let number = self.pull.number;
         let pull = Hub::get(&hub, &format!("repos/{}/pulls/{number}", self.slug)).await?;
         let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
@@ -684,7 +698,7 @@ impl ChooseJob {
         // (#2311): those are left out, each with why.
         let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
         let trust = self.agent.trusted();
-        let (offering, skipped) = approvers_around(self.offering(), |id| {
+        let (offering, skipped) = approvers_around(offering, |id| {
             super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
         });
         let candidates: Vec<ApproverCandidate> = offering.iter().map(|(_, c)| c.clone()).collect();

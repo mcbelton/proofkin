@@ -356,15 +356,7 @@ impl Agent {
     /// where this agent checks peers' accounts, a peer reviews and approves only as the account
     /// it proved (#1204): GitHub is asked for its review by that account only.
     pub fn review_peers(&self) -> Vec<(EndpointId, String, Vec<ReviewerInfo>)> {
-        let offers: Vec<(EndpointId, String, Vec<ReviewerInfo>)> = self
-            .inner
-            .peers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, handle)| !handle.reviews.is_empty())
-            .map(|(id, handle)| (*id, handle.name.clone(), handle.reviews.clone()))
-            .collect();
+        let offers = self.review_offers();
         let proven_only = self.inner.account_lookup().is_some();
         let trust = self.inner.trust.lock().unwrap();
         offers
@@ -377,6 +369,20 @@ impl Agent {
                     .collect();
                 (!infos.is_empty()).then_some((id, name, infos))
             })
+            .collect()
+    }
+
+    /// What each connected peer says it reviews for this agent, also one that hasn't proven its
+    /// account or is paused: only to say why no peer is asked (#4424), as an agent without an
+    /// account on a host can't check its peers' there. Whom to ask is [`Agent::review_peers`].
+    pub fn review_offers(&self) -> Vec<(EndpointId, String, Vec<ReviewerInfo>)> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, handle)| !handle.reviews.is_empty())
+            .map(|(id, handle)| (*id, handle.name.clone(), handle.reviews.clone()))
             .collect()
     }
 }
