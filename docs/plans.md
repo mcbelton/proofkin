@@ -556,9 +556,10 @@ proofkin plan resume 12 --profile boss               # or --step review
 - **A paused plan** starts no step that hasn't started. Steps already running finish (stop
   one with its own **Stop step**). A pull request step makes no review, conflict or CI
   round and doesn't merge: it still follows the pull request, and goes on with its rounds
-  once resumed. Its card says **Paused**, who paused it and when, and offers **Resume
-  plan**, which goes on where the plan left off: the waiting steps start once their
-  dependencies allow.
+  once resumed. Its card says **Paused**, who paused it, where the pause came from if the
+  agent recorded it, and when ("Paused by you, from the web UI · 10:52 PM"). It offers
+  **Resume plan**, which goes on where the plan left off: the waiting steps start once
+  their dependencies allow. A paused step's card says the same about its own pause.
 - **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
   the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
   peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
@@ -574,12 +575,25 @@ proofkin plan resume 12 --profile boss               # or --step review
   [automatic resumes](#what-the-boss-does-by-itself), which only resume ended runs. The
   run's [plan record](lifecycle.md#tracked-work) says *paused by* who and since when, and names the
   paused steps.
+- **Records** (#4359). Each pause and resume that takes effect, of a plan or of a step, writes
+  one line in the activity and one in the [audit log](commands.md#audit-log), as a merge hold
+  does, with what it held and where the request came from: `Paused plan 12 (from the CLI): no
+  step starts until you resume it.` A refused one, such as a pause of what is already paused,
+  writes neither. The source is the web UI, with its page when it names one (Tasks or Lead),
+  the CLI, the API, a lead session by its title, or an Idea by its ID (`from idea-3`) when
+  pausing or resuming the Idea takes its running plan along.
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
   running here or an unknown step, and 409 when it is already so or the step has ended.
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
-  with who paused it (`by`) and when (`at_ms`).
+  with who paused it (`by`), when (`at_ms`) and, in words, where that came from (`from`,
+  such as `from the web UI, Tasks page` or `from the CLI`). A pause kept from before Proofkin
+  recorded that has no `from`.
+- A signed-in browser tab's request is recorded as the web UI's. The tab can name its page in
+  the body, `{"page": "tasks"}` or `{"page": "lead"}`. A request with the agent's own link is
+  the CLI's with the header `X-Proofkin-From: cli`, which `proofkin plan pause|resume` sends,
+  and any other is the API's; a page it names is ignored.
 
 <a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
 

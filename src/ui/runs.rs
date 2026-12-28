@@ -1118,6 +1118,9 @@ pub(super) async fn audit_of(
                 crate::audit::AuditRecord::PlanWait(wait) => {
                     Some(("plan_wait_text", wait.describe()))
                 }
+                crate::audit::AuditRecord::PlanPause(pause) => {
+                    Some(("plan_pause_text", pause.text()))
+                }
                 crate::audit::AuditRecord::ChatToolAction(action) => {
                     Some(("chat_action_text", action.describe()))
                 }

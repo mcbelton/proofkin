@@ -191,6 +191,26 @@ scope an approval widened it to. Each one a sign-off shows a peer approver gets 
 2026-12-08 10:15:02  Shared topic glossary (812 characters, SHA-256 0a1b2c3d4e5f…, scope own) with bob for step build of run 20261208-101500-48213: approved by you
 ```
 
+Each [pause or resume of a plan or of one of its steps](plans.md#plan-pause) writes a line to
+`audit.jsonl` and says the same in the activity (#4359), as a merge hold does. The line records
+the plan and its run, the step if the pause or resume was of one step, what it held or
+released, who did it and where the request came from: the web UI (with its page, Tasks or
+Lead, when it says), the CLI, the API, a lead session or an Idea. `proofkin audit` and the audit
+export show these lines as they show merge holds. A pause refused because it is already paused,
+or a resume of what isn't paused, writes none.
+
+```text
+2026-12-08 11:02:10  Paused plan 4477 (from the web UI, Tasks page): no step starts until you resume it.
+2026-12-08 11:20:41  Resumed plan 4477 (from the CLI): its steps can start again.
+2026-12-08 11:31:07  Paused step build of plan 4477 (from lead session "Fix the build"): it doesn't run until you resume it.
+```
+
+In the raw line (`proofkin audit --json`, and the export's record) the pause record has
+`plan_pause` (`pause` or `resume`), `by`, `from` (`web_ui`, `command_line`, `api`, `lead` or
+`idea`), `plan`, `run` and `held`. It has `step` only for one step, and `place` only when the
+web UI named its page (`{"page": "tasks"}` or `{"page": "lead"}`) or for an Idea
+(`{"idea": "idea-3"}`).
+
 ### Sending the audit log to one place
 
 Each agent keeps its audit log on its own machine. For incident response, it can also send

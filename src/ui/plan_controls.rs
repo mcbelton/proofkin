@@ -1,5 +1,85 @@
 use super::*;
-use crate::audit::{AuditRecord, PlanActionFrom, PlanWaitAction, PlanWaitRecord};
+use crate::audit::{
+    AuditRecord, PausePlace, PlanActionFrom, PlanPauseEvent, PlanPauseRecord, PlanWaitAction,
+    PlanWaitRecord, UiPage,
+};
+use crate::plan::Pause;
+
+/// Who pauses or resumes a plan or a step, and where they asked (#4359).
+pub(super) struct PauseCaller {
+    by: String,
+    from: PlanActionFrom,
+    place: Option<PausePlace>,
+}
+
+impl PauseCaller {
+    /// Lead session `by`, as its other changes name it.
+    pub(super) fn lead(by: String) -> Self {
+        Self {
+            by,
+            from: PlanActionFrom::Lead,
+            place: None,
+        }
+    }
+
+    /// The owner, through Idea `id`, whose pause or resume takes its running plan along.
+    pub(super) fn idea(id: &str) -> Self {
+        Self {
+            by: "you".to_owned(),
+            from: PlanActionFrom::Idea,
+            place: Some(PausePlace::Idea(id.to_owned())),
+        }
+    }
+
+    /// The pause it asks for, as of now.
+    fn pause(&self) -> Pause {
+        Pause {
+            from: Some(self.from),
+            place: self.place.clone(),
+            ..Pause::now(&self.by)
+        }
+    }
+}
+
+/// The page of the web UI a pause or resume names in its optional body.
+#[derive(Deserialize)]
+struct PausePage {
+    page: UiPage,
+}
+
+/// A request is the web UI's only when a signed-in tab sent it, whatever it says: one with the
+/// agent's own link is the CLI's when it says so, else the API's. Only the web UI's own requests
+/// have a page, and one it can't read is left out: a pause isn't refused for it.
+impl axum::extract::FromRequest<AppState> for PauseCaller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        s: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let said = request.headers().get("x-proofkin-from");
+        let tab = request.extensions().get::<sessions::Caller>().is_some();
+        let from = match said.map(|said| said.to_str().unwrap_or_default()) {
+            Some("cli") => PlanActionFrom::CommandLine,
+            None | Some("web_ui") if tab => PlanActionFrom::WebUi,
+            _ => PlanActionFrom::Api,
+        };
+        let place = if from == PlanActionFrom::WebUi {
+            axum::body::Bytes::from_request(request, s)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<PausePage>(&body).ok())
+                .map(|body| PausePlace::Page(body.page))
+        } else {
+            None
+        };
+        Ok(Self {
+            by: "you".to_owned(),
+            from,
+            place,
+        })
+    }
+}
 
 /// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
 pub(super) fn show_pauses(
@@ -23,14 +103,15 @@ pub(super) fn show_pauses(
 }
 
 /// Pauses (or with `resume`, resumes) running plan `plan`, or its step `step` (#1035), for
-/// `by`: what to tell its owner, or a 404 for a plan that isn't running here or an unknown
-/// step, and a 409 for one that already is so or a step that ended.
+/// `caller`, audited and said in the activity with where it came from (#4359): what to tell its
+/// owner, or a 404 for a plan that isn't running here or an unknown step, and a 409 for one
+/// that already is so or a step that ended.
 pub(super) fn pause_plan(
     shared: &Shared,
     plan: u64,
     step: Option<&str>,
     resume: bool,
-    by: &str,
+    caller: &PauseCaller,
 ) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
@@ -42,14 +123,36 @@ pub(super) fn pause_plan(
         .cloned()
         .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
     let pauses = &control.pauses;
+    let report = |held: &str| {
+        let record = PlanPauseRecord {
+            ts_ms: now_ms() as u64,
+            plan_pause: if resume {
+                PlanPauseEvent::Resume
+            } else {
+                PlanPauseEvent::Pause
+            },
+            by: caller.by.clone(),
+            from: caller.from,
+            place: caller.place.clone(),
+            plan,
+            run: control.run.clone(),
+            step: step.map(str::to_owned),
+            held: held.to_owned(),
+        };
+        AuditLog::new(shared.info.profile.audit_path()).record_plan_pause(&record);
+        shared.send(json!({ "type": "audit" }));
+        shared.system("info", record.text());
+    };
     let Some(step) = step else {
         return if resume {
             if pauses.resume_plan() {
+                report("its steps can start again");
                 Ok(format!("Resumed plan {plan}."))
             } else {
                 Err(conflict(format!("plan {plan} isn't paused")))
             }
-        } else if pauses.pause_plan(by) {
+        } else if pauses.pause_plan_as(caller.pause()) {
+            report("no step starts until you resume it");
             Ok(format!(
                 "Paused plan {plan}: no step starts until you resume it; steps already \
                  running finish."
@@ -62,13 +165,6 @@ pub(super) fn pause_plan(
         .steps
         .get(step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    if resume {
-        return if pauses.resume_step(step) {
-            Ok(format!("Resumed step {step} of plan {plan}."))
-        } else {
-            Err(conflict(format!("step {step} isn't paused")))
-        };
-    }
     let (ended, round, pull_step) = shared
         .tasks
         .lock()
@@ -82,12 +178,33 @@ pub(super) fn pause_plan(
                 t.pull_request,
             )
         });
+    if resume {
+        return if pauses.resume_step(step) {
+            report(if pull_step {
+                "its review, conflict and CI rounds and its merge can go on"
+            } else {
+                "it can run again"
+            });
+            Ok(format!("Resumed step {step} of plan {plan}."))
+        } else {
+            Err(conflict(format!("step {step} isn't paused")))
+        };
+    }
     if ended {
         return Err(conflict(format!("step {step} has already ended")));
     }
-    if !pauses.pause_step(step, by) {
+    if !pauses.pause_step_as(step, caller.pause()) {
         return Err(conflict(format!("step {step} is already paused")));
     }
+    // The round's own words come from its peer: they stay out of the log.
+    report(match (&round, pull_step) {
+        (Some(_), _) => {
+            "its peer stops the round in progress; no review, conflict or CI round and no merge \
+             until you resume it"
+        }
+        (None, true) => "no review, conflict or CI round and no merge until you resume it",
+        (None, false) => "it doesn't run until you resume it",
+    });
     // Its peer stops a round in progress, and drops what it hasn't committed (#1309).
     Ok(match (round, pull_step) {
         (Some(round), _) => format!(
@@ -120,32 +237,36 @@ fn pull_round_running(t: &TaskView) -> Option<String> {
 pub(super) async fn pause_plan_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, None, false, "you")?;
+    let message = pause_plan(&s, id, None, false, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn resume_plan_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, None, true, "you")?;
+    let message = pause_plan(&s, id, None, true, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn pause_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, Some(&step), false, "you")?;
+    let message = pause_plan(&s, id, Some(&step), false, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn resume_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, Some(&step), true, "you")?;
+    let message = pause_plan(&s, id, Some(&step), true, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -2035,9 +2156,13 @@ mod tests {
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
             t.progress = Some(Progress::new(Phase::Running, round));
         }
-        let Json(paused) = pause_step_route(State(s.clone()), Path((5, "ship".to_owned())))
-            .await
-            .unwrap();
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let paused = pause_step_route(State(s.clone()), Path((5, "ship".to_owned())), caller);
+        let Json(paused) = paused.await.unwrap();
         assert_eq!(
             paused["message"],
             format!(
@@ -2047,8 +2172,62 @@ mod tests {
             )
         );
         assert!(pauses.step_paused("ship"));
+        let resumed = pause_plan(&s, 5, Some("ship"), true, &PauseCaller::idea("idea-3"));
+        assert_eq!(resumed.unwrap(), "Resumed step ship of plan 5.");
+        // Audited without the round's words, which its peer wrote (#4359).
+        let said: Vec<String> = AuditLog::read_records(&profile.audit_path(), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanPause(record) => Some(record.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Paused step ship of plan 5 (from the web UI): its peer stops the round in \
+                 progress; no review, conflict or CI round and no merge until you resume it.",
+                "Resumed step ship of plan 5 (from idea-3): its review, conflict and CI rounds \
+                 and its merge can go on.",
+            ]
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: a card says where its plan's or step's pause came from, in words, but not
+    /// for a merge hold, and not for a pause kept before that was: one still loads.
+    #[test]
+    fn a_card_says_where_a_pause_came_from_and_one_kept_without_it_still_loads() {
+        let kept = json!({
+            "plan": {
+                "by": "you", "at": 1, "from": "web_ui", "place": { "page": "tasks" },
+            },
+            "steps": {
+                "new": { "by": "lead session \"Fix\"", "at": 2, "from": "lead" },
+                "old": { "by": "you", "at": 3 },
+            },
+            "merge_holds": { "new": { "by": "you", "at": 4, "from": "web_ui" } },
+        });
+        let paused: crate::plan::Paused = serde_json::from_value(kept.clone()).unwrap();
+        let again = serde_json::to_value(&paused).unwrap();
+        assert_eq!(again["plan"], kept["plan"]);
+        assert_eq!(again["steps"], kept["steps"]);
+        let shown = serde_json::to_value(StepPauses::of(&paused, "new")).unwrap();
+        assert_eq!(
+            shown,
+            json!({
+                "plan": { "by": "you", "at_ms": 1000, "from": "from the web UI, Tasks page" },
+                "step": {
+                    "by": "lead session \"Fix\"", "at_ms": 2000,
+                    "from": "from lead session \"Fix\"",
+                },
+                "merge": { "by": "you", "at_ms": 4000 },
+            })
+        );
+        let shown = serde_json::to_value(StepPauses::of(&paused, "old")).unwrap();
+        assert_eq!(shown["step"], json!({ "by": "you", "at_ms": 3000 }));
     }
 
     /// A run that goes on after a restart first audits, in order, the changes to its waits the

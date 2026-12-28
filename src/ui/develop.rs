@@ -2069,6 +2069,7 @@ pub(in crate::ui) mod tests {
                     by: "you".to_owned(),
                     at: 1_796_115_600,
                     from: None,
+                    place: None,
                 },
             )]
             .into(),

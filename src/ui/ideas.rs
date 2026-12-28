@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::idea_check::{Choice, Place};
+use super::plan_controls::PauseCaller;
 use super::plan_images::{PlanImages, StepImage};
 use super::{
     ApiError, AppState, PlanProgress, Shared, bad_request, internal, pause_plan,
@@ -560,7 +561,7 @@ pub(super) async fn pause(
     let mut message =
         format!("Paused {id}: nothing of it starts and you aren't asked until you resume it.");
     if let Some(plan) = plan
-        && let Ok(paused) = pause_plan(&s, plan, None, false, "you")
+        && let Ok(paused) = pause_plan(&s, plan, None, false, &PauseCaller::idea(&id))
     {
         message = format!("{message} {paused}");
     }
@@ -575,7 +576,7 @@ pub(super) async fn resume_route(
     let plan = s.ideas.resume(&id).map_err(refused)?;
     let mut message = format!("Resumed {id}.");
     if let Some(plan) = plan
-        && let Ok(resumed) = pause_plan(&s, plan, None, true, "you")
+        && let Ok(resumed) = pause_plan(&s, plan, None, true, &PauseCaller::idea(&id))
     {
         message = format!("{message} {resumed}");
     }

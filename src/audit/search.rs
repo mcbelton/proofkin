@@ -35,6 +35,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("chat_tool_action", Kind::ChatToolAction),
     ("plan_priority", Kind::PlanPriority),
     ("plan_wait", Kind::PlanWait),
+    ("plan_pause", Kind::PlanPause),
     ("peer_name", Kind::PeerName),
     ("fix_main", Kind::FixMain),
     ("owner_merge", Kind::OwnerMerge),
@@ -67,6 +68,7 @@ pub enum Kind {
     ChatToolAction,
     PlanPriority,
     PlanWait,
+    PlanPause,
     PeerName,
     FixMain,
     OwnerMerge,
@@ -118,12 +120,14 @@ pub const FROM: &[(&str, Source)] = &[
     ("lead", Source::Lead),
     ("schedule", Source::Schedule),
     ("api", Source::Api),
+    ("idea", Source::Idea),
 ];
 
 /// Where what an entry says came from, when the log knows: the web UI (its Chat, Inbox and
-/// settings among it), the command line, a lead session's tools, or the boss's own timed work
-/// (the Inbox's looks and the changes its handlers make on their own, Fix main first's watch,
-/// chat conversations' retention). An entry the log doesn't know the source of has none.
+/// settings among it), the command line, a lead session's tools, an Idea that took its plan
+/// along, or the boss's own timed work (the Inbox's looks and the changes its handlers make on
+/// their own, Fix main first's watch, chat conversations' retention). An entry the log doesn't
+/// know the source of has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     WebUi,
@@ -131,6 +135,7 @@ pub enum Source {
     Lead,
     Schedule,
     Api,
+    Idea,
 }
 
 impl From<super::InboxFrom> for Source {
@@ -149,6 +154,7 @@ impl From<PlanActionFrom> for Source {
             PlanActionFrom::CommandLine => Self::Cli,
             PlanActionFrom::Lead => Self::Lead,
             PlanActionFrom::Api => Self::Api,
+            PlanActionFrom::Idea => Self::Idea,
         }
     }
 }
@@ -171,6 +177,7 @@ impl AuditRecord {
             Self::ChatAction(r) => r.ts_ms,
             Self::PlanPriority(r) => r.ts_ms,
             Self::PlanWait(r) => r.ts_ms,
+            Self::PlanPause(r) => r.ts_ms,
             Self::ChatToolAction(r) => r.ts_ms,
             Self::PeerName(r) => r.ts_ms,
             Self::FixMain(r) => r.ts_ms,
@@ -204,6 +211,7 @@ impl AuditRecord {
             Self::ChatAction(_) => Kind::ChatAction,
             Self::PlanPriority(_) => Kind::PlanPriority,
             Self::PlanWait(_) => Kind::PlanWait,
+            Self::PlanPause(_) => Kind::PlanPause,
             Self::ChatToolAction(_) => Kind::ChatToolAction,
             Self::PeerName(_) => Kind::PeerName,
             Self::FixMain(_) => Kind::FixMain,
@@ -246,6 +254,8 @@ impl AuditRecord {
                 (ConversationEvent::Purged, _) | (_, Some(ConversationWhy::Retention)) => By::Boss,
                 _ => By::You,
             },
+            Self::PlanPause(r) if r.from == PlanActionFrom::Lead => By::Lead,
+            Self::PlanPause(_) => By::You,
             Self::PlanPriority(r) if r.by == "you" => By::You,
             Self::PlanPriority(_) => By::Boss,
             Self::PlanWait(r) => match r.by.as_str() {
@@ -278,6 +288,7 @@ impl AuditRecord {
                 from => Some(from.into()),
             },
             Self::PlanWait(r) => Some(r.from.into()),
+            Self::PlanPause(r) => Some(r.from.into()),
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => {
                 Some(Source::WebUi)
             }
@@ -335,6 +346,7 @@ impl AuditRecord {
             Self::ChatAction(r) => r.describe(),
             Self::PlanPriority(r) => r.describe(),
             Self::PlanWait(r) => r.describe(),
+            Self::PlanPause(r) => r.text(),
             Self::ChatToolAction(r) => r.describe(),
             Self::PeerName(r) => r.describe(),
             Self::FixMain(r) => r.describe(),
@@ -730,7 +742,7 @@ mod tests {
                 "",
                 "",
                 "mail",
-                "from is one of web_ui, cli, lead, schedule, api, not \"mail\"",
+                "from is one of web_ui, cli, lead, schedule, api, idea, not \"mail\"",
             ),
         ] {
             let error = Filter::of_query(None, Some(kind), Some(by), Some(from), None, None, now)

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PAUSED-LINE-FROM-4359",
+      "area": "web-ui",
+      "claim": "In Tasks (issue #4359), a paused plan's card and a paused step's say who paused it, where the pause came from when the agent's data says so (`from`), and when. The words show as given and as plain text, even when they hold HTML; without them the line reads as before. The web UI's requests to pause and resume a plan or a step name the page they are sent from: `tasks`, or `lead` while Lead shows beside the cards.",
+      "tests": [
+        "ui::a_paused_plan_and_step_say_where_the_pause_came_from_as_plain_text",
+        "ui::pausing_and_resuming_from_tasks_name_the_tasks_page",
+        "ui::new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer"
+      ]
+    }
+  ]
+}

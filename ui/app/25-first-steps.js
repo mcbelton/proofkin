@@ -2619,11 +2619,23 @@ async function setWait(planId, wait, busy, { startNow = false, notOverlap = fals
   }
 }
 
-/** Who paused a plan or a step and when, with what that means. */
+/** Who paused a plan or a step, where from when the agent says so (`from`, in words ready to
+ * show, #4359), and when, with what that means. */
 function pausedLine(pause, means) {
+  const from = pause.from ? `, ${pause.from}` : "";
   return el("p", { class: "task-meta plan-paused" },
     el("span", { class: "badge paused", text: "Paused" }),
-    ` by ${pause.by} · ${stamp(pause.at_ms)}. ${means}`);
+    ` by ${pause.by}${from} · ${stamp(pause.at_ms)}. ${means}`);
+}
+
+/** The page a pause or resume is sent from, as its request names it (#4359): `lead` while Lead
+ * shows, beside the plan cards or under the Plans view, else `tasks`, as when Tasks fills the
+ * page or is the tab a phone shows. */
+function pausePage() {
+  if (state.mode !== "develop") return "tasks";
+  const layout = typeof paneLayout === "undefined" ? null : paneLayout;
+  const tasksAlone = phoneLayout() ? layout?.tab === "right" : layout?.maximized === "right";
+  return tasksAlone ? "tasks" : "lead";
 }
 
 /** Pause and resume requests under way, by plan and step (`7:` for the plan itself): their
@@ -2665,6 +2677,7 @@ function pullRoundRunning(t) {
 async function setPause(planId, step, { pause, busy, stop, merge = false, round = null, keepFocus = false }) {
   const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   if (pauseRequests.has(key)) return;
+  const from = merge ? {} : { body: JSON.stringify({ page: pausePage() }) };
   if (stop && !(await confirmDialog({
     title: `Stop step ${step}?`,
     body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
@@ -2690,7 +2703,7 @@ async function setPause(planId, step, { pause, busy, stop, merge = false, round 
     const path = step == null
       ? `/api/plans/${planId}/${action}`
       : `/api/plans/${planId}/steps/${encodeURIComponent(step)}/${action}`;
-    const result = await api(path, { method: "POST" });
+    const result = await api(path, { method: "POST", ...from });
     if (result.message) toast(result.message);
   } catch (err) {
     toast(err.message, "error");

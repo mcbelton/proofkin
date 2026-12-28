@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PAUSE-AUDITED-4359",
+      "area": "plans",
+      "claim": "Each pause and resume of a plan or a step that takes effect, over the web UI's API or `proofkin plan pause|resume`, writes one audit line and one activity line in the same words, with where it came from: the web UI (with its Tasks or Lead page when it names one), the CLI, or the API. Only a signed-in tab's request is the web UI's: another client that says it is, or names a page, is still the API's or the CLI's, and an unknown page or an unreadable body doesn't refuse the pause. A pause of what is already paused, a resume of what isn't, an unknown plan and the integration token of MCP and A2A clients are refused and write neither line. `GET /api/audit`, `proofkin audit` and the web UI's audit log find and show them as `plan_pause`, and a pull request step's line leaves out the words its peer wrote about its round.",
+      "tests": [
+        "ui::each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_came_from",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges",
+        "lib::audit::a_plan_pause_record_keeps_where_it_came_from_and_says_it_in_words",
+        "lib::ui::plan_controls::moving_and_pausing_a_running_pull_request_step_through_the_api"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-CARD-4359",
+      "area": "plans",
+      "claim": "A step's card gets where its plan's and its own pause came from, in words ready to show (`from`), and the run kept for a restart keeps it. A pause kept before that was recorded still loads and has none, and a merge hold's has none.",
+      "tests": [
+        "lib::ui::plan_controls::a_card_says_where_a_pause_came_from_and_one_kept_without_it_still_loads",
+        "ui::each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_came_from"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-BY-IDEA-OR-LEAD-4359",
+      "area": "plans",
+      "claim": "An Idea that pauses or resumes its running plan writes one audit line and one activity line naming that Idea, and neither when the plan is already so. A lead session that pauses or resumes a step writes one of each naming the session.",
+      "tests": [
+        "ui::an_ideas_pause_and_resume_of_its_plan_are_recorded_as_from_that_idea",
+        "lib::ui::develop::upkeep::pausing_and_resuming_a_step_asks_first_or_acts_on_its_own_and_is_audited"
+      ]
+    }
+  ]
+}

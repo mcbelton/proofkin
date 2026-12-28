@@ -204,6 +204,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         // The peer whose GitHub account this agent checked (#1204): its proof, or its pause.
         AuditRecord::PeerAccount(account) => Asker::Peer(&account.peer, Some(account.peer_id)),
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
+        // The owner, or their lead session or Idea, paused or resumed their own plan (#4359).
+        AuditRecord::PlanPause(_) => Asker::Owner,
         // The owner's own plan shared it, with the peer the record names.
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
         // The owner's own conversation: they archived or deleted it, or their settings did.

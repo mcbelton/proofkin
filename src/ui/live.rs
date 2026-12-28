@@ -1069,6 +1069,7 @@ mod tests {
         let pause = PauseView {
             by: "you".into(),
             at_ms: 1,
+            from: None,
         };
         ship.paused.step = Some(pause.clone());
         check(&ship, Some("The step is paused"));
@@ -1353,6 +1354,7 @@ mod tests {
         sign.paused.step = Some(PauseView {
             by: "you".into(),
             at_ms: 1,
+            from: None,
         });
         let work = follow(&sign);
         assert_eq!((work.task, work.why), (4272, Some("The step is paused")));
