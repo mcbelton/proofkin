@@ -13639,9 +13639,9 @@ fn after_both_ci_fixes_a_comparison_github_never_answers_asks_a_person() {
 }
 
 #[test]
-fn after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_step() {
+fn after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_goes_on_once_it_can_be_read() {
     with_fake_gh(
-        "after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_step",
+        "after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_goes_on_once_it_can_be_read",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
             spent_ci_fixes(&mut f);
@@ -13651,8 +13651,9 @@ fn after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_ste
             f.state["runStatus"] = json!("in_progress");
             f.state["jobLogs"] = json!([]);
             let run = f.start();
-            let (seen, card) = f.says_after(0, "a person to fix CI").await;
-            assert_eq!(card.waiting, Some(Waiting::Person));
+            let wait = "waiting for the run to finish to read the log of the failed job `test`";
+            let (seen, card) = f.says_after(0, wait).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
             let shared = "TEST FAILED agents::shared";
             // Each look's flake check and comparison read it in turn, until there is one.
             f.state["ownJobLogs"] = json!(vec![shared; 40]);
@@ -13662,6 +13663,204 @@ fn after_both_ci_fixes_a_job_whose_log_must_wait_for_its_run_never_holds_the_ste
             f.finish(run, false).await;
             assert!(f.calls("RunStatus").is_empty(), "it waited for the run");
             f.shutdown().await;
+        },
+    );
+}
+
+/// The card of a step that waits for the run of failed jobs to finish, on a head like `f`'s
+/// (#4364): in these words, with nothing for a person to do.
+fn assert_waits_for_the_run(card: &Progress, words: &str) {
+    assert!(card.text.contains(words), "{card:?}");
+    // The step waits for GitHub, or its CI fix does, whose cards say no kind of wait.
+    assert!(
+        matches!(card.waiting, None | Some(Waiting::Github)),
+        "{card:?}"
+    );
+    assert!(card.needs.is_none(), "{card:?}");
+    assert!(!card.retry, "{card:?}");
+    assert!(!card.text.contains("person"), "{card:?}");
+    assert!(!card.text.contains("Try another round"), "{card:?}");
+}
+
+/// Issue #4364: jobs failed while their runs still go, so GitHub gives no log of them.
+#[test]
+fn failed_jobs_whose_runs_go_on_are_named_on_a_card_that_waits_for_no_person() {
+    with_fake_gh(
+        "failed_jobs_whose_runs_go_on_are_named_on_a_card_that_waits_for_no_person",
+        async |gh| {
+            for spent in [true, false] {
+                for several in [false, true] {
+                    let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+                    if spent {
+                        spent_ci_fixes(&mut f);
+                    }
+                    f.fail_ci_named("test");
+                    f.state["runStatus"] = json!("in_progress");
+                    f.state["runStatuses"] = json!(vec!["in_progress"; 2000]);
+                    let on = format!("on `{}`", &f.signed[..7]);
+                    let mut words = format!(
+                        "waiting for the run to finish to read the log of the failed job `test` {on}"
+                    );
+                    if several {
+                        // The runs of `test` and `build` go on, and that of `lint` completed.
+                        f.state["checks"] = json!([
+                            actions_check("test", 42, 713, true, Some("FAILURE")),
+                            actions_check("build", 43, 801, true, Some("FAILURE")),
+                            actions_check("lint", 44, 802, true, Some("FAILURE")),
+                        ]);
+                        f.state["failedJobs"] = json!(["713", "801", "802"]);
+                        f.state["runs"] = json!([
+                            {"id": 43, "status": "in_progress"},
+                            {"id": 44, "status": "completed", "conclusion": "failure"},
+                        ]);
+                        words = format!(
+                            "waiting for the runs to finish to read the logs of the failed jobs \
+                             `test`, `build` {on}"
+                        );
+                    }
+                    let run = f.start();
+                    let (_, card) = f.says_after(0, &words).await;
+                    assert_waits_for_the_run(&card, &words);
+                    if spent {
+                        let url = "https://github.com/acme/app/pull/7";
+                        assert_eq!(card.text, format!("pull request #7: {words} ({url})"));
+                        assert_eq!(card.waiting, Some(Waiting::Github), "{card:?}");
+                        // More looks than those a completed run's missing log gets.
+                        f.wait_polls(8).await;
+                        f.finish(run, false).await;
+                    } else {
+                        // The CI fix waits for as long as the run goes on.
+                        let looks = f.calls("OwnJobLog").len() + 8;
+                        wait_for("more looks for the log", || {
+                            f.calls("OwnJobLog").len() >= looks
+                        })
+                        .await;
+                        assert!(!run.is_finished());
+                        run.abort();
+                    }
+                    let progress = f.seen.lock().unwrap().clone();
+                    assert!(
+                        progress.iter().all(|p| p.waiting != Some(Waiting::Person)
+                            && p.needs.is_none()
+                            && !p.retry
+                            && !p.text.contains("a person")),
+                        "{progress:?}"
+                    );
+                    assert!(f.calls("RerunFailedJobs").is_empty());
+                    assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+                    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+                    f.shutdown().await;
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn a_setup_failure_read_once_its_run_completes_is_rerun_once_and_then_merges() {
+    with_fake_gh(
+        "a_setup_failure_read_once_its_run_completes_is_rerun_once_and_then_merges",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            spent_ci_fixes(&mut f);
+            f.fail_ci_here();
+            f.state["runStatus"] = json!("in_progress");
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            let words = format!(
+                "waiting for the run to finish to read the log of the failed job `{JOB}` on `{}`",
+                &f.signed[..7]
+            );
+            wait_for("the wait for the run", || {
+                let updates = updates.lock().unwrap();
+                updates.iter().any(|p| p.text.contains(&words))
+            })
+            .await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+
+            f.state["runStatus"] = json!("completed");
+            f.state["ownJobLogs"] = json!(vec![EXIT_1; 200]);
+            f.state["jobSteps"] = json!({"713": failed_in_last(&["Set up job", INSTALL_STEP])});
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, Some("SUCCESS"))],
+                "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            {
+                let updates = updates.lock().unwrap();
+                assert!(
+                    updates
+                        .iter()
+                        .all(|p| p.needs.is_none() && !p.text.contains("a person")),
+                    "{updates:?}"
+                );
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_failure_of_the_code_read_once_its_run_completes_asks_for_a_ci_fix() {
+    with_fake_gh(
+        "a_failure_of_the_code_read_once_its_run_completes_asks_for_a_ci_fix",
+        async |gh| {
+            for spent in [true, false] {
+                let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+                if spent {
+                    spent_ci_fixes(&mut f);
+                }
+                f.fail_ci_here();
+                f.state["runStatus"] = json!("in_progress");
+                f.state["runStatuses"] = json!(vec!["in_progress"; 2000]);
+                let run = f.start();
+                let words = format!(
+                    "waiting for the run to finish to read the log of the failed job `{JOB}` on \
+                     `{}`",
+                    &f.signed[..7]
+                );
+                let (seen, card) = f.says_after(0, &words).await;
+                assert_waits_for_the_run(&card, &words);
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+
+                let failed = "test serves_pages ... FAILED";
+                f.state["runStatus"] = json!("completed");
+                f.state.as_object_mut().unwrap().remove("runStatuses");
+                f.state["jobLog"] = job_log_with(&f, &[failed, EXIT_1]);
+                f.state["ownJobLogs"] = json!(vec![format!("{failed}\n{EXIT_1}"); 200]);
+                f.save();
+                if spent {
+                    // With no CI fix left, the card asks its owner for one more.
+                    let (_, card) = f.says_after(seen, "a person to fix CI").await;
+                    assert_eq!(card.waiting, Some(Waiting::Person));
+                    assert!(card.retry, "{card:?}");
+                    assert!(card.needs.is_some(), "{card:?}");
+                    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+                    f.finish(run, false).await;
+                } else {
+                    wait_for("the CI fix comment", || !f.ci_comments().is_empty()).await;
+                    let comment = f.ci_comments()[0].clone();
+                    assert!(
+                        comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+                        "{comment}"
+                    );
+                    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+                    assert!(f.reviewer.ci_logs.lock().unwrap()[0].contains(failed));
+                    f.finish(run, true).await;
+                }
+                assert!(f.calls("RerunFailedJobs").is_empty());
+                f.shutdown().await;
+            }
         },
     );
 }
@@ -15182,9 +15381,9 @@ fn a_head_with_no_ci_fix_left_still_tells_the_boss_the_rustc_its_ci_ran() {
                 ..Default::default()
             };
             let run = f.send_from(f.pull_task(), Some(origin));
-            f.says_after(0, "a person to fix CI").await;
+            f.says_after(0, "waiting for the run to finish to read the log")
+                .await;
             assert_eq!(kept().as_deref(), Some("1.100.1"));
-            // The step already waits for a person, so what it says doesn't change.
             let log = "rustc 1.101.0\nTEST FAILED agents::other";
             f.state["ownJobLogs"] = json!(vec![log; 40]);
             f.save();
@@ -16137,6 +16336,387 @@ fn a_second_lost_runner_without_a_log_gets_no_second_rerun() {
     );
 }
 
+/// What taiki-e/install-action says when the runner's bash didn't start (#4364).
+const BASH_STARTUP_FAILURE: &str = "##[error]install-action: installation failed due to bash \
+    startup failure (actions/partner-runner-images#169); this maybe resolved by re-running job";
+
+/// A marked error that doesn't say whose failure it is.
+const EXIT_1: &str = "##[error]Process completed with exit code 1.";
+
+const INSTALL_STEP: &str = "Run taiki-e/install-action@v2";
+
+/// The steps of a job, as GitHub's job data gives them, that failed in the last of `names`.
+fn failed_in_last(names: &[&str]) -> Value {
+    let last = names.len() - 1;
+    let step = |(i, name)| {
+        let conclusion = if i == last { "failure" } else { "success" };
+        json!({"name": name, "status": "completed", "conclusion": conclusion, "number": i + 1})
+    };
+    json!(names.iter().enumerate().map(step).collect::<Vec<_>>())
+}
+
+/// Issue #4364: the job's install-action fails as the runner's bash didn't start, while its run
+/// goes on.
+#[test]
+fn an_install_action_whose_bash_did_not_start_is_rerun_once_without_a_round_and_then_merges() {
+    with_fake_gh(
+        "an_install_action_whose_bash_did_not_start_is_rerun_once_without_a_round_and_then_merges",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            f.fail_ci_here();
+            let log = job_log_with(&f, &[BASH_STARTUP_FAILURE]);
+            f.state["runStatuses"] = json!(["in_progress", "completed"]);
+            f.state["ownJobLogs"] = json!([log]);
+            f.state["jobLog"] = log;
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, Some("SUCCESS"))],
+                "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            // Its log already says whose failure it is.
+            assert!(f.calls("JobSteps").is_empty());
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            let said = format!(
+                "re-ran `{JOB}`: it failed for GitHub's reasons (install-action: installation \
+                 failed due to bash startup failure"
+            );
+            {
+                let updates = updates.lock().unwrap();
+                assert!(
+                    updates.iter().any(|p| p.text.contains(&said)),
+                    "{updates:?}"
+                );
+                for never in ["the model is fixing", "a person"] {
+                    assert!(
+                        updates.iter().all(|p| !p.text.contains(never)),
+                        "{never}: {updates:?}"
+                    );
+                }
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The job's install-action fails with marked error `error`, and so does its one re-run, job
+/// 714, on the same head. The step, once the CI fix that follows pushed.
+async fn setup_fails_twice(gh: &Path, error: &str) -> (Fixture, Run) {
+    let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+    f.fail_ci_here();
+    let log = job_log_with(&f, &[error]);
+    let steps = failed_in_last(&["Set up job", "Run actions/checkout@v7", INSTALL_STEP]);
+    f.state["jobSteps"] = json!({"713": steps, "714": steps});
+    f.state["runStatuses"] = json!(["in_progress", "completed"]);
+    f.state["ownJobLogs"] = json!([log]);
+    f.state["jobLog"] = log;
+    f.state["rerun"] = json!({
+        "checks": [actions_check(JOB, 42, 714, true, Some("FAILURE"))], "failedJob": "714",
+    });
+    f.save();
+    let run = f.start();
+    wait_for("the CI fix of the second failure", || {
+        !f.ci_comments().is_empty()
+    })
+    .await;
+    let comment = f.ci_comments()[0].clone();
+    assert!(
+        comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+        "{comment}"
+    );
+    assert!(comment.contains("its re-run failed too"), "{comment}");
+    assert_eq!(
+        f.calls("RerunFailedJobs"),
+        [json!({"id": 42, "head": f.signed})]
+    );
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+    assert!(f.reviewer.ci_logs.lock().unwrap()[0].contains(error));
+    (f, run)
+}
+
+#[test]
+fn an_install_action_whose_bash_did_not_start_twice_on_a_head_gets_a_ci_fix() {
+    with_fake_gh(
+        "an_install_action_whose_bash_did_not_start_twice_on_a_head_gets_a_ci_fix",
+        async |gh| {
+            let (mut f, run) = setup_fails_twice(gh, BASH_STARTUP_FAILURE).await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_setup_action_that_fails_without_known_words_is_rerun_once_and_then_gets_a_ci_fix() {
+    with_fake_gh(
+        "a_setup_action_that_fails_without_known_words_is_rerun_once_and_then_gets_a_ci_fix",
+        async |gh| {
+            let (mut f, run) = setup_fails_twice(gh, EXIT_1).await;
+            // The first attempt's steps, read once over both looks. The re-run's aren't.
+            assert_eq!(f.calls("JobSteps"), [json!({"job": 713})]);
+            let progress = f.finish(run, true).await;
+            let why = "failed for GitHub's reasons (setup step taiki-e/install-action@v2 failed)";
+            for said in [
+                format!("re-ran `{JOB}`: it {why}"),
+                format!("`{JOB}` {why}: waiting for its run's other jobs"),
+            ] {
+                assert!(
+                    progress.iter().any(|p| p.text.contains(&said)),
+                    "{said}: {progress:?}"
+                );
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_head_gets_its_own_one_rerun_of_a_failed_setup_action() {
+    with_fake_gh(
+        "a_new_head_gets_its_own_one_rerun_of_a_failed_setup_action",
+        async |gh| {
+            let (mut f, run) = setup_fails_twice(gh, EXIT_1).await;
+            let fixed = f.head();
+            assert_ne!(fixed, f.signed);
+            // The setup action fails on the CI fix's head too, in that head's own first run.
+            f.state["rerun"] = Value::Null;
+            f.state["runAttempt"] = json!(1);
+            f.fail_ci_here();
+            wait_for("the new head's re-run", || {
+                f.calls("RerunFailedJobs").len() == 2
+            })
+            .await;
+            assert_eq!(
+                f.calls("RerunFailedJobs")[1],
+                json!({"id": 42, "head": fixed})
+            );
+            f.wait_polls(2).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 2);
+            assert_eq!(f.ci_comments().len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_failed_test_step_or_a_setup_action_after_a_build_goes_to_the_model_at_once() {
+    with_fake_gh(
+        "a_failed_test_step_or_a_setup_action_after_a_build_goes_to_the_model_at_once",
+        async |gh| {
+            for steps in [
+                ["Set up job", INSTALL_STEP, "Run cargo test --locked"],
+                ["Set up job", "Run cargo build --locked", INSTALL_STEP],
+            ] {
+                let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+                f.fail_ci_here();
+                // The run never completes: the model doesn't wait for it.
+                f.state["runStatuses"] = json!(vec!["in_progress"; 4 * SLOW_RUN_LOOKS]);
+                f.state["ownJobLogs"] = json!([job_log_with(&f, &[EXIT_1])]);
+                f.state["jobSteps"] = json!({"713": failed_in_last(&steps)});
+                f.save();
+                let run = f.start();
+                wait_for("the CI fix comment", || !f.ci_comments().is_empty()).await;
+                let comment = f.ci_comments()[0].clone();
+                assert!(
+                    comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+                    "{steps:?}: {comment}"
+                );
+                assert!(!comment.contains("Re-ran"), "{steps:?}: {comment}");
+                assert_eq!(f.calls("RunStatus").len(), 1, "{steps:?}");
+                assert_eq!(f.calls("JobSteps"), [json!({"job": 713})], "{steps:?}");
+                assert!(f.calls("RerunFailedJobs").is_empty(), "{steps:?}");
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_failed_setup_action_without_a_log_is_rerun_once_without_a_round() {
+    with_fake_gh(
+        "a_failed_setup_action_without_a_log_is_rerun_once_without_a_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            f.fail_ci_here();
+            f.state["jobLog404"] = json!(true);
+            f.state["jobSteps"] = json!({"713": failed_in_last(&["Set up job", INSTALL_STEP])});
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, Some("SUCCESS"))],
+                "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+const CLAIMS_JOB: &str = "windows / test-windows";
+
+/// `windows / test-windows`, job 714, fails only as part 1 of the tests, job 713, did, which
+/// failed in its setup action. Their run completed, and GitHub lists the claims' job first.
+fn a_part_fails_in_setup_and_the_claims_after_it(f: &mut Fixture) {
+    let part = format!("{CLAIMS_JOB} (part 1)");
+    f.fail_ci_named(&part);
+    f.state["checks"] = json!([
+        actions_check(CLAIMS_JOB, 42, 714, true, Some("FAILURE")),
+        actions_check(&part, 42, 713, true, Some("FAILURE")),
+    ]);
+    let claims = [
+        "  NO TEST RESULTS        target/windows-tests/windows-tests-1/junit.xml: no such file",
+        "  GATE FAILED            tests (see target/evidence/logs/tests.log)",
+        EXIT_1,
+        "##[error]a part of the tests (test-windows-part) ended: failure",
+        EXIT_1,
+    ]
+    .join("\n");
+    f.state["failedJobs"] = json!(["713", "714"]);
+    f.state["checkLogs"] = json!({"713": EXIT_1, "714": claims});
+    f.state["ownJobLogs"] = json!([claims, EXIT_1]);
+    f.state["jobSteps"] = json!({"713": failed_in_last(&["Set up job", INSTALL_STEP])});
+    f.state["rerun"] = json!({
+        "checks": [
+            actions_check(CLAIMS_JOB, 42, 716, true, Some("SUCCESS")),
+            actions_check(&part, 42, 715, true, Some("SUCCESS")),
+        ],
+        "ciRollup": "SUCCESS", "mergeStateStatus": "CLEAN",
+    });
+}
+
+/// The Windows tests' last job fails with each part that did. That is no failure of the code's.
+#[test]
+fn a_job_that_fails_only_as_another_failed_in_setup_is_rerun_with_it_and_then_merges() {
+    with_fake_gh(
+        "a_job_that_fails_only_as_another_failed_in_setup_is_rerun_with_it_and_then_merges",
+        async |gh| {
+            for spent in [true, false] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let profile = f.queue_profile(PlanMergeQueue::Off);
+                if spent {
+                    spent_ci_fixes(&mut f);
+                }
+                a_part_fails_in_setup_and_the_claims_after_it(&mut f);
+                f.save();
+                let run = f.queue_plan(&profile, "update=off");
+                let updates = run.updates.clone();
+                assert!(matches!(run.finish().await, StepState::Done { .. }));
+                assert_eq!(
+                    f.calls("RerunFailedJobs"),
+                    [json!({"id": 42, "head": f.signed})],
+                    "spent: {spent}"
+                );
+                assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+                assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+                let said = format!("re-ran `{CLAIMS_JOB}`: it failed only because a job it needs");
+                {
+                    let updates = updates.lock().unwrap();
+                    assert!(
+                        updates.iter().any(|p| p.text.contains(&said)),
+                        "{updates:?}"
+                    );
+                    assert!(
+                        updates
+                            .iter()
+                            .all(|p| p.needs.is_none() && !p.text.contains("a person")),
+                        "{updates:?}"
+                    );
+                }
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_failed_test_beside_a_job_that_failed_in_setup_still_asks_a_person() {
+    with_fake_gh(
+        "a_failed_test_beside_a_job_that_failed_in_setup_still_asks_a_person",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            a_part_fails_in_setup_and_the_claims_after_it(&mut f);
+            let failed = format!("TEST FAILED agents::own\n{EXIT_1}");
+            let part = format!("{CLAIMS_JOB} (part 2)");
+            let checks = f.state["checks"].as_array_mut().unwrap();
+            checks.push(actions_check(&part, 42, 717, true, Some("FAILURE")));
+            f.state["failedJobs"] = json!(["713", "714", "717"]);
+            f.state["checkLogs"]["717"] = json!(failed);
+            f.state["ownJobLogs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(failed));
+            let run = f.start();
+            let (_, card) = f.says_after(0, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+            f.finish(run, false).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// GitHub keeps the run's attempt, so a step that starts again knows of the re-run before.
+#[test]
+fn after_a_restart_a_head_whose_failed_setup_was_rerun_gets_no_second_rerun() {
+    with_fake_gh(
+        "after_a_restart_a_head_whose_failed_setup_was_rerun_gets_no_second_rerun",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            spent_ci_fixes(&mut f);
+            f.fail_ci_here();
+            let steps = failed_in_last(&["Set up job", INSTALL_STEP]);
+            f.state["jobSteps"] = json!({"713": steps, "714": steps});
+            f.state["jobLog"] = json!(EXIT_1);
+            f.state["ownJobLogs"] = json!(vec![EXIT_1; 200]);
+            f.state["rerun"] = json!({
+                "checks": [actions_check(JOB, 42, 714, true, None)], "failedJob": "714",
+            });
+            let run = f.start();
+            f.says_after(0, &format!("re-ran `{JOB}`")).await;
+            f.finish(run, false).await;
+
+            f.worker.shutdown().await;
+            f.restart_worker().await;
+            f.state["rerun"]["checks"] =
+                json!([actions_check(JOB, 42, 714, true, Some("FAILURE"))]);
+            let before = f.updates();
+            let run = f.start();
+            let (_, card) = f.says_after(before, "a person to fix CI").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+            f.finish(run, false).await;
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
 const JOB_TIMEOUT: &str = "The job has exceeded the maximum execution time of 30m0s";
 
 /// The job timed out, and so does its one re-run, job 714, whose run then waits for a person to
@@ -16423,7 +17003,7 @@ fn ci_fix_names_the_failed_linux_job_on_the_first_look_while_windows_runs() {
             assert!(
                 !progress
                     .iter()
-                    .any(|p| p.text.contains("waiting for the log"))
+                    .any(|p| p.text.contains("waiting for the run to finish"))
             );
             assert_eq!(f.calls("RunStatus"), [json!({"status": "in_progress"})]);
             assert_eq!(f.calls("OwnJobLog"), [json!({"found": true})]);
@@ -16492,8 +17072,9 @@ fn ci_fix_reads_failed_job_log_while_run_continues() {
             );
             let progress = f.finish(run, true).await;
             let waited = format!(
-                ": {FIRST_CI}: waiting for the log of failed check `{JOB}` while its run's \
-                 other jobs go on (up to the workflow's timeout, 6 h)"
+                ": {FIRST_CI}: waiting for the run to finish to read the log of the failed job \
+                 `{JOB}` on `{}` (up to the workflow's timeout, 6 h)",
+                &f.signed[..7]
             );
             let read = format!(
                 ": {FIRST_CI}: read the failed job's own log on the 3rd try for failed check \
@@ -16946,8 +17527,7 @@ fn a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_r
             f.save();
             drop(held);
             let waiting = format!(
-                "{FIRST_CI}: waiting for the log of failed check `ux` while its \
-                           run's other jobs go on"
+                "{FIRST_CI}: waiting for the run to finish to read the log of the failed job `ux`"
             );
             wait_for("the round to wait for `ux`'s log", || {
                 f.seen

@@ -7,13 +7,14 @@
 //! waits as long as the run's other jobs are queued or running, up to its workflow's timeout
 //! ([`workflow_timeout`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{check_run_conclusion, github_failure_of};
+use super::{FailedCheck, check_run_conclusion, github_failure_of};
 use crate::github::jobs::job_timeouts;
 use crate::github::{Repeat, retry_transient};
 use crate::tracker::GhApi;
@@ -140,14 +141,86 @@ pub(super) fn passed_since(jobs: &[Value], name_hash: &str, job: u64) -> bool {
         })
 }
 
+/// What a CI-fix round's wait for a failed job's log says, and to whom ([`FailedCheck::log`]).
+pub struct LogWait<'a> {
+    /// The pull request's head the checks failed on.
+    pub(crate) head: &'a str,
+    /// The failed checks whose logs the round reads, in turn.
+    pub(crate) failed: &'a [FailedCheck],
+    pub(crate) report: &'a (dyn for<'n> Fn(&'n str) + Sync),
+}
+
+impl LogWait<'_> {
+    /// Says that `check`'s log waits for its `run`, which goes on, with the other failed jobs
+    /// whose run does too (#4364).
+    pub(super) async fn for_log(
+        &self,
+        api: &GhApi,
+        slug: &str,
+        check: &FailedCheck,
+        run: NonZeroU64,
+        timeout: Duration,
+    ) -> String {
+        let mut runs = BTreeMap::from([(run, true)]);
+        let mut going = vec![check];
+        for other in self.failed {
+            let Some((run, _)) = other.job.filter(|_| !other.same_attempt(check)) else {
+                continue;
+            };
+            let goes_on = match runs.get(&run) {
+                Some(goes_on) => *goes_on,
+                None => {
+                    let status = run_status(api, slug, run).await;
+                    let goes_on = status.is_some_and(|status| status != "completed");
+                    *runs.entry(run).or_insert(goes_on)
+                }
+            };
+            if goes_on {
+                going.push(other);
+            }
+        }
+        format!(
+            "waiting for {} (up to the workflow's timeout, {})",
+            for_log(&going, self.head),
+            crate::check_history::span(u64::try_from(timeout.as_millis()).unwrap_or(0))
+        )
+    }
+}
+
+/// What the logs of failed `checks` on `head`, whose runs go on, wait for (#4364).
+pub(super) fn for_log(checks: &[&FailedCheck], head: &str) -> String {
+    let short: String = head.chars().take(7).collect();
+    let names: Vec<String> = checks.iter().map(|check| check.name.clone()).collect();
+    let named = crate::worktree::conflicts_named(&names);
+    let runs: BTreeSet<_> = checks.iter().map(|c| c.job.map(|(run, _)| run)).collect();
+    let run = if runs.len() > 1 { "runs" } else { "run" };
+    let (log, job) = if names.len() > 1 {
+        ("logs", "jobs")
+    } else {
+        ("log", "job")
+    };
+    format!("the {run} to finish to read the {log} of the failed {job} {named} on `{short}`")
+}
+
+/// The status of workflow run `run` of `slug`; none when GitHub doesn't say.
+pub(super) async fn run_status(api: &GhApi, slug: &str, run: NonZeroU64) -> Option<String> {
+    let endpoint = format!("repos/{slug}/actions/runs/{run}");
+    let found = retry_transient(Repeat::Safe, || api.rest("GET", &endpoint, None))
+        .await
+        .ok()?;
+    found["status"].as_str().map(str::to_owned)
+}
+
 /// What a CI-fix round does about a failed job while the job's run goes on (see
 /// [`while_running`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WhileRunning {
     /// Give the model the job's own log now: it failed for its code's reasons.
     ReadNow,
-    /// Wait for the run, as the step's progress says.
+    /// Wait for the run, to re-run the job then, as the step's progress says.
     Wait(String),
+    /// Wait for the job's log ([`LogWait::for_log`]).
+    WaitForLog,
     /// Stop waiting, saying why. `github`: the job failed for GitHub's reasons, so no evidence
     /// report stands in for its log.
     GiveUp { why: String, github: bool },
@@ -155,8 +228,9 @@ pub(super) enum WhileRunning {
 
 /// What a CI-fix round does about failed check `check`, a GitHub Actions job, while its run
 /// goes on with status `status` (any but `completed`), with the job's own log when GitHub gave
-/// it (`own`), else any GitHub failure its annotation named, whether the job is a re-run
-/// (`rerun`), and whether it waited past the run's workflow's `timeout` (`past`):
+/// it (`own`), the GitHub failure that its annotation, without a log, or its failed setup step
+/// shows (`named`), whether the job is a re-run (`rerun`), and whether it waited past the run's
+/// workflow's `timeout` (`past`):
 /// - a log whose failure isn't GitHub's goes to the model at once, as does that of a re-run
 ///   that ran past its time limit;
 /// - else, while the run's other jobs are queued or running and within the timeout, it waits:
@@ -168,16 +242,17 @@ pub(super) fn while_running(
     check: &str,
     status: &str,
     own: Option<&str>,
-    annotation: Option<&str>,
+    named: Option<&str>,
     rerun: bool,
     past: bool,
     timeout: Duration,
 ) -> WhileRunning {
-    let github = match own.map(|log| github_failure_of(log, rerun)) {
-        Some(None) => return WhileRunning::ReadNow,
-        Some(Some(why)) => Some(why),
-        None => annotation.map(str::to_owned),
-    };
+    let github = own
+        .and_then(|log| github_failure_of(log, rerun))
+        .or_else(|| named.map(str::to_owned));
+    if own.is_some() && github.is_none() {
+        return WhileRunning::ReadNow;
+    }
     let timeout = crate::check_history::span(u64::try_from(timeout.as_millis()).unwrap_or(0));
     let stopped = if status == "waiting" {
         Some("waits for a person to approve a deployment".to_owned())
@@ -204,10 +279,7 @@ pub(super) fn while_running(
             "`{check}` failed for GitHub's reasons ({why}): waiting for its run's other jobs to \
              finish before re-running it (up to the workflow's timeout, {timeout})"
         )),
-        (None, None) => WhileRunning::Wait(format!(
-            "waiting for the log of failed check `{check}` while its run's other jobs go on (up \
-             to the workflow's timeout, {timeout})"
-        )),
+        (None, None) => WhileRunning::WaitForLog,
     }
 }
 
@@ -341,11 +413,7 @@ mod tests {
                     false,
                     75 * Duration::from_secs(60)
                 ),
-                WhileRunning::Wait(
-                    "waiting for the log of failed check `test` while its run's other jobs go \
-                     on (up to the workflow's timeout, 1 h 15 min)"
-                        .to_owned()
-                ),
+                WhileRunning::WaitForLog,
                 "{status}"
             );
         }
@@ -397,6 +465,29 @@ mod tests {
             ),
             WhileRunning::GiveUp { github: true, .. }
         ));
+    }
+
+    #[test]
+    fn a_wait_for_logs_names_the_failed_jobs_and_the_short_head() {
+        let failed = |name: &str, run: u64, job: u64| {
+            let mut check = FailedCheck::named(name);
+            check.job = Some((run.try_into().unwrap(), job.try_into().unwrap()));
+            check
+        };
+        let (one, two, other) = (failed("a", 1, 1), failed("b", 1, 2), failed("c", 2, 3));
+        let head = "d38eed2f0c1b2a3948576a6b5c4d3e2f1a0b9c8d";
+        assert_eq!(
+            for_log(&[&one], head),
+            "the run to finish to read the log of the failed job `a` on `d38eed2`"
+        );
+        assert_eq!(
+            for_log(&[&one, &two], head),
+            "the run to finish to read the logs of the failed jobs `a`, `b` on `d38eed2`"
+        );
+        assert_eq!(
+            for_log(&[&one, &other], head),
+            "the runs to finish to read the logs of the failed jobs `a`, `c` on `d38eed2`"
+        );
     }
 
     /// A job's first timeout waits for its free re-run; the re-run's goes to the model at once,

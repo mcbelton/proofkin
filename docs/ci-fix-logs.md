@@ -79,13 +79,25 @@ time and ask a person (issues #1096, #1267 and #2968):
   failed tests of CI's `evidence-report` artifact, and only if that names none does it ask for a
   person, saying why.
 
-While it waits, the step's progress says what for: the failed job's log while its run's other
-jobs go on, or, for a failure for GitHub's reasons, the run's other jobs to finish before it
-re-runs the failed job, each with the workflow's timeout, e.g.:
+While it waits, the step's progress says what for: the run to finish so the failed job's log can
+be read, naming the job and the head, or, for a failure for GitHub's reasons, the run's other
+jobs to finish before it re-runs the failed job, each with the workflow's timeout, e.g.:
 
 ```
-CI fix (review rounds 0 of 3, CI fixes 1 of 2): waiting for the log of failed check `test` while its run's other jobs go on (up to the workflow's timeout, 1 h 15 min)
+CI fix (review rounds 0 of 3, CI fixes 1 of 2): waiting for the run to finish to read the log of the failed job `test` on `d38eed2` (up to the workflow's timeout, 1 h 15 min)
 ```
+
+When several jobs failed, it names those whose run is still going.
+
+**With no CI fix left**, the step waits the same way, and its card says
+``waiting for the run to finish to read the log of the failed job `test` on `d38eed2` `` (issue
+#4364). It doesn't ask a person or offer **Try another round** yet, as the log may show that no
+one has to do anything. Once it can read the logs, it re-runs the failed jobs once if they all
+failed for GitHub's reasons, in their setup, or in known flaky tests. A job whose log only says
+that such a job of its run failed, as `test-windows` does of its parts, is re-run with it. For a
+failure of the code, it compares with main, then asks a person. If one job's log can be read and
+another's can't, it waits for both before it decides. A run that waits for a person to approve a
+deployment, or that outlasts its timeout, still needs a person.
 
 ## The checks failing once it has its slot
 

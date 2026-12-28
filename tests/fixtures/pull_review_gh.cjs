@@ -626,7 +626,9 @@ if (ownLogEndpoint) {
     fs.writeSync(2, "gh: Not Found (HTTP 404)");
     process.exit(1);
   }
-  assert.equal(ownLogEndpoint, `repos/acme/app/actions/jobs/${state.failedJob ?? "713"}/logs`);
+  // `failedJobs` lists them when several failed.
+  const readable = state.failedJobs ?? [state.failedJob ?? "713"];
+  assert.ok(readable.includes(ownLogEndpoint.split("/").at(-2)), ownLogEndpoint);
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   assert.equal(process.env.GH_TOKEN, "fake-token");
   const n = prior.filter((call) => call.op === "OwnJobLog").length;
@@ -637,6 +639,19 @@ if (ownLogEndpoint) {
     process.exit(1);
   }
   fs.writeSync(1, answer);
+  process.exit(0);
+}
+// The failed job's steps, which the step's agent reads when its log doesn't name GitHub (#4364):
+// `jobSteps` gives them by job, else none.
+const jobEndpoint = !boss && args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+$/.test(arg));
+if (jobEndpoint) {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  const id = Number(jobEndpoint.split("/").at(-1));
+  record({ op: "JobSteps", variables: { job: id } });
+  console.log(JSON.stringify({ id, status: "completed", conclusion: "failure",
+    steps: state.jobSteps?.[id] ?? [] }));
   process.exit(0);
 }
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and

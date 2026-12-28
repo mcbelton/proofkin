@@ -2,6 +2,7 @@
 //! shown to the model: a single other failure still needs the usual CI fix.
 
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use tokio::time::Instant;
 
 use super::{
     CiLog, CiRerun, FailedCheck, LOG_TRIES, Rerun, excerpt, failed_test, named_failures,
-    short_test, waiting, without_failures,
+    setup_step, short_test, waiting, without_failures,
 };
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::plan::conventions::{Conventions, FILE};
@@ -195,6 +196,8 @@ pub(crate) enum FlakeRerun {
     Reran(Vec<(String, CiRerun)>),
     /// GitHub re-runs them only once their run completes.
     Waiting(String),
+    /// The run of some goes on, and GitHub gives no log of them until it completes (#4364).
+    ForLog(String),
     /// Their run doesn't complete without a person.
     Person(String),
 }
@@ -240,7 +243,12 @@ pub(crate) struct FlakeReruns {
     pending: Option<Pending>,
     /// The attempts that get no free re-run.
     judged: Vec<FailedCheck>,
-    /// The looks that found no log of a head no CI fix is left for.
+    /// The logs read of a head no CI fix is left for, until its failures are judged.
+    logs: Vec<(FailedCheck, CiLog)>,
+    /// The unfinished runs its other logs wait for, each with until when and its workflow's
+    /// timeout.
+    going: BTreeMap<NonZeroU64, (Instant, Duration)>,
+    /// The looks that found no log of a head no CI fix is left for, though no run goes on.
     looks: u32,
     /// The stalled head's job log can explain its failure even without another fix round.
     pub(crate) ci_rustc: Option<String>,
@@ -262,6 +270,7 @@ impl FlakeReruns {
     pub(crate) fn judge(&mut self, checks: &[FailedCheck]) {
         self.judged = checks.to_vec();
         self.pending = None;
+        self.logs.clear();
     }
 
     /// A CI fix of `checks` ended: if it couldn't tell whether they are flakes, no later look
@@ -298,14 +307,16 @@ impl FlakeReruns {
         self.known.check(repo, creds, closes, failures).await
     }
 
-    /// `jobs`, of failed `checks`, wait to be re-run ([`Self::rerun`]).
+    /// `jobs`, of failed `checks`, wait to be re-run ([`Self::rerun`]). A wait for their run
+    /// that began for its logs goes on, with no new timeout.
     pub(crate) fn hold(&mut self, checks: &[FailedCheck], jobs: Vec<(String, CiRerun)>) {
         let run = |checks: &[FailedCheck]| checks[0].job.map(|(run, _)| run);
         let until = self
             .pending
             .take()
             .filter(|pending| run(&pending.checks) == run(checks))
-            .and_then(|pending| pending.until);
+            .and_then(|pending| pending.until)
+            .or_else(|| run(checks).and_then(|run| self.going.get(&run).copied()));
         self.pending = Some(Pending {
             checks: checks.to_vec(),
             jobs,
@@ -350,22 +361,93 @@ impl FlakeReruns {
         Ok(pending.wait(&status, Instant::now() >= until, timeout))
     }
 
-    /// The free re-run of `checks` on a head no CI fix is left for. It needs no model, so it
-    /// tries the jobs' own logs once a look, [`LOG_TRIES`] looks at most.
+    /// Whether `run` goes on by itself, within its workflow's timeout: not one that waits for
+    /// a person to approve a deployment. If GitHub doesn't say, it is as it last was.
+    async fn goes_on(&mut self, api: &GhApi, slug: &str, run: NonZeroU64) -> bool {
+        let status = waiting::run_status(api, slug, run).await;
+        let until = match (status.as_deref(), self.going.get(&run)) {
+            (Some("completed" | "waiting"), _) => {
+                self.going.remove(&run);
+                return false;
+            }
+            (None, None) => return false,
+            (_, Some((until, _))) => *until,
+            (Some(_), None) => {
+                let timeout = waiting::run_timeout(api, slug, &run.to_string()).await;
+                let until = Instant::now() + timeout + waiting::GRACE;
+                self.going.insert(run, (until, timeout));
+                until
+            }
+        };
+        Instant::now() < until
+    }
+
+    /// What the logs of `unread` checks on `head` wait for, if the run of any goes on.
+    async fn run_wait(
+        &mut self,
+        api: &GhApi,
+        slug: &str,
+        head: &str,
+        unread: &[&FailedCheck],
+    ) -> Option<String> {
+        let mut runs = BTreeMap::new();
+        for (run, _) in unread.iter().filter_map(|check| check.job) {
+            if let Entry::Vacant(unknown) = runs.entry(run) {
+                unknown.insert(self.goes_on(api, slug, run).await);
+            }
+        }
+        let going: Vec<_> = unread
+            .iter()
+            .copied()
+            .filter(|check| check.job.is_some_and(|(run, _)| runs[&run]))
+            .collect();
+        (!going.is_empty()).then(|| waiting::for_log(&going, head))
+    }
+
+    /// The free re-run of `checks` on `head`, which no CI fix is left for: of known flakes, and
+    /// of failures of GitHub's or in a job's setup (#4364). It needs no model, so it tries the
+    /// jobs' own logs once a look: while the run of one it can't read goes on, then for
+    /// [`LOG_TRIES`] looks at most.
     pub(crate) async fn rerun_unasked(
         &mut self,
         repo: &Repo,
         creds: &GithubCredentials,
         closes: &[String],
+        head: &str,
         checks: &[FailedCheck],
     ) -> Result<FlakeRerun> {
         if !self.waits_for(checks) {
-            let mut logs = Vec::new();
-            self.ci_rustc = None;
+            self.logs
+                .retain(|(read, _)| checks.iter().any(|check| check.same_attempt(read)));
+            let mut unread = Vec::new();
             for check in checks {
-                let Some(log) = check.own_log(repo, creds).await else {
+                if self.logs.iter().any(|(read, _)| read.same_attempt(check)) {
+                    continue;
+                }
+                match check.own_log(repo, creds).await {
+                    Some(log) => self.logs.push((check.clone(), log)),
+                    None => unread.push(check),
+                }
+            }
+            self.ci_rustc = self.logs.iter().find_map(|(_, log)| log.rustc.clone());
+            if !checks.iter().all(FailedCheck::on_actions) {
+                self.judge(checks);
+                return Ok(FlakeRerun::No);
+            }
+            let api = GhApi::new(creds.clone());
+            let slug = &repo.slug;
+            if let Some(what) = self.run_wait(&api, slug, head, &unread).await {
+                return Ok(FlakeRerun::ForLog(what));
+            }
+            for check in unread {
+                // The run may have completed since the first try.
+                let mut log = check.own_log(repo, creds).await;
+                if log.is_none() {
+                    log = check.github_log(&api, slug).await;
+                }
+                let Some(log) = log else {
                     self.looks += 1;
-                    if !check.on_actions() || self.looks >= LOG_TRIES {
+                    if self.looks >= LOG_TRIES {
                         self.judge(checks);
                     }
                     return Ok(FlakeRerun::No);
@@ -373,14 +455,44 @@ impl FlakeReruns {
                 if self.ci_rustc.is_none() {
                     self.ci_rustc.clone_from(&log.rustc);
                 }
-                logs.push(log);
+                self.logs.push((check.clone(), log));
             }
-            let failures: Vec<_> = checks.iter().zip(&logs).collect();
-            let jobs = self.classify(repo, creds, closes, &failures).await?;
-            if jobs.is_empty() {
-                self.judge(checks);
-                return Ok(FlakeRerun::No);
+            for (check, log) in &mut self.logs {
+                if log.github_failure.is_none()
+                    && let Some((_, job)) = check.job
+                {
+                    log.github_failure = setup_step::read(&api, slug, &job.to_string()).await;
+                }
             }
+            let mut jobs = Vec::new();
+            let mut others = Vec::new();
+            let causes: Vec<_> = self
+                .logs
+                .iter()
+                .filter(|(_, log)| log.github_failure.is_some())
+                .map(|(check, _)| check)
+                .collect();
+            for check in checks {
+                let read = self.logs.iter().find(|(read, _)| read.same_attempt(check));
+                let (_, log) = read.context("a failed check has no log")?;
+                match &log.github_failure {
+                    Some(why) => jobs.push(check.reran(format!("for GitHub's reasons ({why})"))),
+                    None if check.follows(log, &causes) => jobs.push(check.reran_after()),
+                    None => others.push((check, log)),
+                }
+            }
+            if !others.is_empty() {
+                let flakes = self.known.check(repo, creds, closes, &others).await?;
+                if flakes.is_empty() {
+                    self.judge(checks);
+                    return Ok(FlakeRerun::No);
+                }
+                jobs.extend(flakes);
+            }
+            // GitHub re-runs one run's failed jobs together; another run's get their own look.
+            let run = |job: Option<(NonZeroU64, NonZeroU64)>| job.map(|(run, _)| run);
+            jobs.retain(|(_, rerun)| run(rerun.job) == run(checks[0].job));
+            self.logs.clear();
             self.hold(checks, jobs);
         }
         self.rerun(repo, creds).await

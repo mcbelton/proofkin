@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "CI-SETUP-STEP-RERUN-4364",
+      "area": "pull-requests",
+      "claim": "A pull request step takes a job that failed in its setup as failed for GitHub's reasons and re-runs the run's failed jobs once per head, without a CI fix, once the run has completed. It knows install-action's words for a runner whose bash didn't start. Without known words in the log, or without a log, it reads the failed job's steps once: the first failed step must be an action whose name says it sets the job up (Run owner/action@ref), after only the runner's own steps and such actions. A second failure on that head gets a CI fix, and a new head gets its own re-run. A failed build or test step, or a setup action that failed after a step that could be one, goes to the model at once.",
+      "tests": [
+        "lib::pulls::ci::only_a_first_marked_error_of_github_or_its_runner_is_a_failure_for_githubs_reasons",
+        "lib::pulls::ci::setup_step::a_job_whose_first_failed_step_is_a_setup_action_before_any_other_work_failed_in_setup",
+        "lib::pulls::ci::setup_step::a_job_that_failed_in_other_work_or_after_it_did_not_fail_in_setup",
+        "pull_reviews::an_install_action_whose_bash_did_not_start_is_rerun_once_without_a_round_and_then_merges",
+        "pull_reviews::an_install_action_whose_bash_did_not_start_twice_on_a_head_gets_a_ci_fix",
+        "pull_reviews::a_setup_action_that_fails_without_known_words_is_rerun_once_and_then_gets_a_ci_fix",
+        "pull_reviews::a_new_head_gets_its_own_one_rerun_of_a_failed_setup_action",
+        "pull_reviews::a_failed_test_step_or_a_setup_action_after_a_build_goes_to_the_model_at_once",
+        "pull_reviews::a_failed_setup_action_without_a_log_is_rerun_once_without_a_round",
+        "pull_reviews::after_a_restart_a_head_whose_failed_setup_was_rerun_gets_no_second_rerun"
+      ]
+    },
+    {
+      "id": "CI-SETUP-STEP-FOLLOWERS-4364",
+      "area": "pull-requests",
+      "claim": "A failed job whose log only blames other jobs of its run, each of which failed for GitHub's reasons or in its setup, is re-run with them, whether or not a CI fix is left. A job that names a failure of its own, or blames a job that failed otherwise, isn't: with no CI fix left, a failed test beside a job that failed in its setup still asks a person.",
+      "tests": [
+        "lib::pulls::ci::a_check_follows_only_failed_jobs_of_its_run_it_blames_for_all_that_failed",
+        "pull_reviews::a_job_that_fails_only_as_another_failed_in_setup_is_rerun_with_it_and_then_merges",
+        "pull_reviews::a_failed_test_beside_a_job_that_failed_in_setup_still_asks_a_person"
+      ]
+    }
+  ]
+}

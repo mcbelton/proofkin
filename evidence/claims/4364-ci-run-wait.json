@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CI-RUN-WAIT-4364",
+      "area": "pull-requests",
+      "claim": "While a failed job's workflow run goes on and GitHub gives no log of the job, the pull request step's card says it waits for the run to finish to read the log of that job on that head, naming only the failed jobs whose run goes on. It asks no person, offers no Try another round, and starts no CI fix, whether or not a CI fix is left. Once the run completes, the step goes on by itself: it re-runs the failed jobs once for a failure of GitHub's or in the job's setup, without a CI fix, and for a failure of the code it starts a CI fix or, with none left, asks a person.",
+      "tests": [
+        "lib::pulls::ci::waiting::a_wait_for_logs_names_the_failed_jobs_and_the_short_head",
+        "pull_reviews::failed_jobs_whose_runs_go_on_are_named_on_a_card_that_waits_for_no_person",
+        "pull_reviews::a_setup_failure_read_once_its_run_completes_is_rerun_once_and_then_merges",
+        "pull_reviews::a_failure_of_the_code_read_once_its_run_completes_asks_for_a_ci_fix"
+      ]
+    }
+  ]
+}
