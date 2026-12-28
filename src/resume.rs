@@ -35,7 +35,7 @@ use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::pulls::retry::{self, PullRepo, Receipt};
 use crate::pulls::{PullRequestAsk, PullTakeover};
 use crate::run_ledger::RunLedger;
-use crate::runs::{RunRecord, context_path};
+use crate::runs::{RunRecord, StepRecord, context_path};
 use crate::shares::ShareInfo;
 use crate::skills::Skills;
 use crate::tracker::TrackedRun;
@@ -43,6 +43,7 @@ use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
 
 pub mod automatic;
+pub(crate) mod kept;
 pub mod queued;
 pub mod retries;
 
@@ -189,7 +190,7 @@ pub fn parse_on(text: &str) -> Result<(Target, Option<String>)> {
 /// (`progress_dir` keeps the runs going, see [`crate::profile::Profile::runs_in_progress_dir`]).
 pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
     for entry in std::fs::read_dir(progress_dir).ok()?.flatten() {
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Ok(bytes) = crate::read_counts::read(&entry.path()) else {
             continue;
         };
         let Ok(progress) = serde_json::from_slice::<Value>(&bytes) else {
@@ -460,7 +461,7 @@ pub fn reused_workiq(
         .iter()
         .filter_map(|s| {
             let mut record = earlier.workiq.get(s)?.clone();
-            if let Ok(text) = std::fs::read_to_string(context_path(&dir, s)) {
+            if let Ok(text) = crate::read_counts::read_to_string(&context_path(&dir, s)) {
                 record.text = text;
             }
             Some((s.clone(), record))
@@ -892,27 +893,32 @@ fn signed_work(
 /// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(runs_dir, id, boss_id, ask, None, None)
+    prepare_with(runs_dir, id, boss_id, ask, None, None, &|_| {})
 }
 
 /// As [`prepare`], with the profile's receipts for PRs that steps already opened.
 pub fn prepare_profile(profile: &Profile, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(&profile.runs_dir(), id, boss_id, ask, Some(profile), None)
+    let runs_dir = profile.runs_dir();
+    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), None, &|_| {})
 }
 
-/// A run and the checks just made by [`RunRecord::reverified`].
+/// A run and its checks, as [`RunRecord::reverified`] makes them.
 pub(crate) type Reverified = (RunRecord, Vec<(String, Result<String>)>);
 
-/// Only for a preview request. An actual resume always reads and checks the run anew.
+/// Only for a preview request, telling `lap` as each part of the work ends. It takes the checks
+/// `report` has, and finds the run's receipts as [`kept::Kept::receipts`] does. An actual resume
+/// always reads and checks the run anew.
 pub(crate) fn prepare_preview(
     profile: &Profile,
     id: &str,
     boss_id: &str,
     ask: &Ask,
     report: &Reverified,
+    lap: &dyn Fn(&str),
 ) -> Result<Resumed> {
     let runs_dir = profile.runs_dir();
-    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), Some(report))
+    let report = Some(report);
+    prepare_with(&runs_dir, id, boss_id, ask, Some(profile), report, lap)
 }
 
 fn prepare_with(
@@ -922,6 +928,7 @@ fn prepare_with(
     ask: &Ask,
     profile: Option<&Profile>,
     report: Option<&Reverified>,
+    lap: &dyn Fn(&str),
 ) -> Result<Resumed> {
     let earlier = match report {
         Some((run, _)) => run.clone(),
@@ -946,7 +953,8 @@ fn prepare_with(
         }
     }
     let dir = runs_dir.join(&earlier.id);
-    let patch_of = |step: &str| std::fs::read_to_string(dir.join(format!("{step}.patch"))).ok();
+    let patch_of =
+        |step: &str| crate::read_counts::read_to_string(&dir.join(format!("{step}.patch"))).ok();
     let fresh;
     let (checked, checks) = match report {
         Some(report) => report,
@@ -975,15 +983,21 @@ fn prepare_with(
             .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
     };
 
+    lap("plan and patches");
     // Receipts are filed by task across the whole profile. Only an unfinished PR step
-    // can continue one, and an actual resume must read it anew.
-    let mut receipts = if let Some(profile) = profile
+    // can continue one, and an actual resume must read them all anew.
+    let receipts = if let Some(profile) = profile
         && plan.steps.iter().any(|step| step.pr && !done(&step.id))
     {
-        retry::for_run(profile, id)?
+        match report {
+            Some(_) => kept::Kept::of(profile).receipts(id),
+            None => retry::for_run(profile, id),
+        }
     } else {
-        BTreeMap::new()
+        Ok(BTreeMap::new())
     };
+    lap("receipts");
+    let mut receipts = receipts?;
     let mut pulls: BTreeMap<_, _> = plan
         .steps
         .iter()
@@ -1215,6 +1229,7 @@ fn prepare_with(
         .collect();
     // And another model or effort.
     let models = other_models(&plan, &written);
+    lap("what resumes");
     Ok(Resumed {
         earlier,
         plan,
@@ -2320,12 +2335,97 @@ pub(crate) fn ready_with(
     })
 }
 
+impl Resumed {
+    /// Verifies the run it resumes anew, as it is saved now, for the moment its resume starts:
+    /// it was prepared before that, and an automatic resume may have waited for its peers since.
+    /// Refused unless each step whose work it uses is still recorded as it was then, checks out
+    /// if it was signed (see [`prepare`]), and has the work that was read then and runs now.
+    pub(crate) fn recheck(&self, runs_dir: &Path) -> Result<()> {
+        let id = &self.earlier.id;
+        let saved = RunRecord::load(runs_dir, id)?;
+        let checks = saved.verify(Some(&runs_dir.join(id)));
+        let found = self.redo.values().flat_map(|rework| &rework.found);
+        let uses: BTreeSet<&String> = self
+            .finished
+            .keys()
+            .chain(self.redo.keys())
+            .chain(found.map(|found| &found.step))
+            .collect();
+        for step in uses {
+            if let Err(e) = self.recheck_step(step, &saved, &checks) {
+                bail!("step {step} of run {id} doesn't check out: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::recheck`]s step `step`, by the run as it is `saved` now and its `checks`.
+    fn recheck_step(
+        &self,
+        step: &str,
+        saved: &RunRecord,
+        checks: &[(String, Result<String>)],
+    ) -> Result<()> {
+        let mut checked = false;
+        for (_, check) in checks.iter().filter(|(of, _)| of == step) {
+            if let Err(e) = check {
+                bail!("{e:#}");
+            }
+            checked = true;
+        }
+        // A step without evidence has no check, so one that lost it, or its record, shows here.
+        let records = |run: &RunRecord| -> Vec<StepRecord> {
+            let of_step = run.steps.iter().filter(|record| record.step.id == step);
+            of_step.cloned().collect()
+        };
+        let prepared = records(&self.earlier);
+        if records(saved) != prepared {
+            bail!("its saved record changed after the resume was prepared");
+        }
+        let evidence = prepared.iter().find_map(|record| match &record.state {
+            StepState::Done { evidence, .. } | StepState::Failed { evidence, .. } => {
+                evidence.as_ref()
+            }
+            _ => None,
+        });
+        if evidence.is_some() && !checked {
+            bail!("its signed evidence wasn't checked");
+        }
+        let patch = match self.finished.get(step) {
+            Some(StepState::Done { patch, .. }) => patch.as_ref(),
+            _ => self.redo.get(step).and_then(|rework| rework.patch.as_ref()),
+        };
+        // A team's evidence is checked by its own run, not by the patch.
+        let signed = evidence
+            .filter(|evidence| evidence.team.is_none())
+            .and_then(|evidence| evidence.git.as_ref()?.patch_sha256.as_ref());
+        if let (Some(patch), Some(signed)) = (patch, signed)
+            && &crate::evidence::sha256_hex(patch.as_bytes()) != signed
+        {
+            bail!("the patch the resume was prepared with doesn't match the signed patch hash");
+        }
+        if let Some(work) = self.workiq.get(step)
+            && !work.text.is_empty()
+            && !work.sha256.is_empty()
+            && crate::evidence::sha256_hex(work.text.as_bytes()) != work.sha256
+        {
+            bail!("the Work IQ context the resume was prepared with doesn't have its hash");
+        }
+        Ok(())
+    }
+}
+
 impl ReadyResume {
     /// Runs it: on the GitHub issues of the run it resumes, if that run was tracked; then
     /// saves its evidence record, which says which run it resumes, and the knowledge the
     /// steps that ran produced. Returns the run (saved unless saving failed, which is
-    /// printed, like tracking problems).
-    pub async fn run(self, agent: &Agent, on_update: impl FnMut(&str, &StepState)) -> RunRecord {
+    /// printed, like tracking problems). Refused, with nothing started or saved, if the saved
+    /// work it uses doesn't check out any more: it may have changed since this was made ready.
+    pub async fn run(
+        self,
+        agent: &Agent,
+        on_update: impl FnMut(&str, &StepState),
+    ) -> Result<RunRecord> {
         self.run_cancellable(agent, RunCancellation::default(), on_update)
             .await
     }
@@ -2336,9 +2436,10 @@ impl ReadyResume {
         agent: &Agent,
         cancellation: RunCancellation,
         mut on_update: impl FnMut(&str, &StepState),
-    ) -> RunRecord {
+    ) -> Result<RunRecord> {
         let _awake = agent.plan_in_progress();
         let resumed = &self.resumed;
+        resumed.recheck(&self.profile.runs_dir())?;
         let mut resume = resumed.resume();
         if let Some(automatic) = &self.automatic {
             println!("{}", automatic.message);
@@ -2519,7 +2620,7 @@ impl ReadyResume {
                 .await;
             } => {},
         }
-        run
+        Ok(run)
     }
 }
 

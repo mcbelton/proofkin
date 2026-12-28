@@ -1,4 +1,9 @@
+use std::cell::Cell;
+use std::time::Instant;
+
 use super::*;
+use crate::read_counts::Counts;
+use crate::resume::kept::Kept;
 
 /// What `GET /api/audit` takes (#2499): `q` words, `kind`, `by` and `from` lists, `since` and
 /// `until` times, as [`crate::audit::search::Filter::of_query`] reads them; `before` the `next`
@@ -196,11 +201,38 @@ fn run_rows(
 /// with how many it keeps in all (`total`) and the cursor of the older page (`next`); and the
 /// runs resuming them now. Asked for a `limit`, the page's rows alone (see [`run_rows`]). The
 /// runs come from the profile's index of them (#3180), not a read of each record, and the
-/// answer is made off the server's workers.
+/// answer is made off the server's workers. Pages ask for it as they open and as runs are saved,
+/// so it then has the newest runs' resume previews prepared (see [`prepare_previews`]).
 pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let answer = runs_answer(s.clone(), query).await;
+    if answer.is_ok() {
+        tokio::task::spawn_blocking(move || prepare_previews(&s));
+    }
+    answer
+}
+
+/// How many of the newest runs that can be resumed have their previews prepared.
+const PREPARED: usize = 20;
+
+/// Does what the first resume previews of the newest stopped runs would otherwise wait for
+/// (#4298): verifies each run, and finds which run each pull request receipt is of. The boss
+/// does it as it starts, and each time the runs are listed. It blocks.
+pub(super) fn prepare_previews(s: &Shared) {
+    Kept::of(&s.info.profile).prepare_latest(|| {
+        s.runs_index.build();
+        let runs = s.runs_index.snapshot();
+        runs.iter()
+            .filter(|run| run.steps_done < run.steps && run.resumed_by.is_empty())
+            .take(PREPARED)
+            .map(|run| run.id.clone())
+            .collect()
+    });
+}
+
+async fn runs_answer(s: AppState, query: RunsQuery) -> Result<Json<Value>, ApiError> {
     if query.lists.is_some() && query.limit.is_none() {
         return tokio::task::spawn_blocking(move || {
             let (resuming, _) = resuming_runs(&s);
@@ -419,15 +451,10 @@ pub(super) async fn run_details(s: &AppState, id: String) -> Result<Value> {
     tokio::task::spawn_blocking(move || read_run_details(&s, &id)).await?
 }
 
-fn verified_run(s: &Shared, id: &str) -> Result<crate::resume::Reverified> {
-    let dir = s.info.profile.runs_dir();
-    let run = RunRecord::load(&dir, id)?;
-    Ok(run.reverified(Some(&dir.join(&run.id))))
-}
-
 fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
     let dir = s.info.profile.runs_dir();
-    let (run, checks) = verified_run(s, id)?;
+    let run = RunRecord::load(&dir, id)?;
+    let (run, checks) = run.reverified(Some(&dir.join(&run.id)));
     let checks: Vec<Value> = checks
         .into_iter()
         .map(|(step, r)| match r {
@@ -497,16 +524,41 @@ fn resumed_by(s: &Shared, id: &str) -> Option<Vec<String>> {
 }
 
 fn timed_preview<T>(s: &Shared, id: &str, part: &str, read: impl FnOnce() -> T) -> T {
-    let start = std::time::Instant::now();
+    let laps = Laps::new(s, id);
     let result = read();
-    let elapsed = start.elapsed();
+    laps.lap(part);
+    result
+}
+
+/// Times the parts of a preview that follow one another, with what each read and checked.
+struct Laps<'a> {
+    s: &'a Shared,
+    id: &'a str,
+    last: Cell<(Instant, Counts)>,
+}
+
+impl<'a> Laps<'a> {
+    fn new(s: &'a Shared, id: &'a str) -> Self {
+        let last = Cell::new((Instant::now(), Counts::now()));
+        Self { s, id, last }
+    }
+
+    /// `part` is what was done since the last lap.
+    fn lap(&self, part: &str) {
+        let (start, before) = self.last.get();
+        let (elapsed, counts) = (start.elapsed(), Counts::now().since(before));
+        preview_part(self.s, self.id, part, elapsed, counts);
+        self.last.set((Instant::now(), Counts::now()));
+    }
+}
+
+fn preview_part(s: &Shared, id: &str, part: &str, elapsed: Duration, counts: Counts) {
     if crate::profile::env_setting_os("DEBUG_RESUME").is_some() {
         let profile = &s.info.profile.name;
-        eprintln!("DEBUG resume-preview {profile} {id} {part}: {elapsed:?}");
+        eprintln!("DEBUG resume-preview {profile} {id} {part}: {elapsed:?} {counts}");
     }
     #[cfg(test)]
-    timing::record(&s.info.profile, part, elapsed);
-    result
+    timing::record(&s.info.profile, part, elapsed, counts);
 }
 
 /// Only the saved work and choices that don't need a placement check.
@@ -517,9 +569,15 @@ pub(super) async fn resume_preview(
     let ask = crate::resume::Ask::default();
     read_resume_preview(s, id, ask, |s, id, resumed| {
         let ledger = timed_preview(s, id, "ledger", || {
-            crate::run_ledger::RunLedger::load(&s.info.profile.runs_dir(), id)
+            let (laps, dir) = (Laps::new(s, id), s.info.profile.runs_dir());
+            crate::run_ledger::RunLedger::load_timed(&dir, id, &|part| laps.lap(part))
         });
-        resumed.preview_summary(ledger.as_ref(), &s.profile_now().skills())
+        let laps = Laps::new(s, id);
+        let skills = s.profile_now().skills();
+        laps.lap("profile and skills");
+        let summary = resumed.preview_summary(ledger.as_ref(), &skills);
+        laps.lap("summary");
+        summary
     })
     .await
 }
@@ -611,16 +669,26 @@ pub(super) async fn resume_placements(
     .await
 }
 
-/// Each GET verifies the saved run independently of the report, the other GET and the start.
+/// Each GET answers for the run as it is saved now. It reuses what verifying the run proved for
+/// an earlier GET, or ahead of the first one (see [`prepare_previews`]), while the files that
+/// read are the same by size, modified time and hash. Otherwise it waits for a new verification,
+/// which GETs at the same time share (see [`Kept::reverified`]). A failed one isn't kept. The
+/// report and the start don't use it: each verifies the run anew.
 async fn read_resume_preview(
     s: AppState,
     id: String,
     ask: crate::resume::Ask,
     render: impl FnOnce(&Shared, &str, &crate::resume::Resumed) -> Value + Send + 'static,
 ) -> Result<impl IntoResponse, ApiError> {
+    let asked = Instant::now();
     let preview = tokio::task::spawn_blocking(move || {
+        preview_part(&s, &id, "wait to start", asked.elapsed(), Counts::default());
         timed_preview(&s, &id, "load and checks", || {
-            verified_run(&s, &id).map(|report| checked_resume(&s, &id, &ask, &report))
+            let laps = Laps::new(&s, &id);
+            let lap = |part: &str| laps.lap(part);
+            Kept::of(&s.info.profile)
+                .reverified(&id, &lap)
+                .map(|report| checked_resume(&s, &id, &ask, &report, &lap))
         })
         .map(|resumed| match resumed {
             Ok(resumed) => render(&s, &id, &resumed),
@@ -638,16 +706,20 @@ fn checked_resume(
     id: &str,
     ask: &crate::resume::Ask,
     report: &crate::resume::Reverified,
+    lap: &dyn Fn(&str),
 ) -> Result<crate::resume::Resumed> {
     let profile = &s.info.profile;
-    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
+    let going = crate::resume::still_going(&profile.runs_in_progress_dir(), id);
+    lap("runs in progress");
+    if let Some(why) = going {
         bail!(why);
     }
     let boss = s.agent.id().to_string();
-    let resumed = crate::resume::prepare_preview(profile, id, &boss, ask, report)?;
+    let resumed = crate::resume::prepare_preview(profile, id, &boss, ask, report, lap)?;
     // Follow runs saved or removed by another process since the report opened. Starting
     // a resume still checks the saved records under the start lock, not this index.
     let runs = s.runs_index.runs();
+    lap("runs index");
     if let Some(next) = runs.iter().find(|r| r.resumes.as_deref() == Some(id)) {
         bail!("run {id} was already resumed in run {}", next.id);
     }

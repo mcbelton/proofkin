@@ -1200,7 +1200,7 @@ impl Profile {
         let dir = root.join(name);
         let file = dir.join("profile.json");
         let config = if file.is_file() {
-            let text = std::fs::read_to_string(&file)
+            let text = crate::read_counts::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             serde_json::from_str(&text).with_context(|| format!("parsing {}", file.display()))?
         } else {
@@ -2745,6 +2745,12 @@ impl Profile {
     /// Pull request steps this profile follows, and their owner's requests to try again.
     pub fn pull_retries_dir(&self) -> PathBuf {
         self.dir.join("pull-requests")
+    }
+
+    /// Which run each receipt in [`Self::pull_retries_dir`] is of, kept across restarts (see
+    /// [`crate::resume`]'s `kept`).
+    pub fn pull_routes_path(&self) -> PathBuf {
+        self.dir.join("pull-request-runs.json")
     }
 
     /// The record of this agent's last housekeeping pass: when it ran and what it removed (see

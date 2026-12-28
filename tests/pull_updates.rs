@@ -2013,6 +2013,7 @@ impl StoppedPull<'_> {
                     }
                 })
                 .await
+                .expect("its saved work checks out")
         });
         let message = timeout(wait(), updates.recv()).await.unwrap().unwrap();
         assert!(
@@ -3049,6 +3050,7 @@ impl StoppedPull<'_> {
                     }
                 })
                 .await
+                .expect("its saved work checks out")
         });
         if self.case == Case::Takeover {
             let (_, pulls) = replacement.as_ref().unwrap();

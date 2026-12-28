@@ -228,9 +228,10 @@ pub(super) async fn resume_run_for(
 
 /// Starts the run that resumes a stopped one (`ready`, see [`resume_run`]): its reused steps
 /// show as they ended there, the others as they go. Refused if the stopped run is being
-/// resumed already. It carries the session keeping watch as its origin when the stopped run
-/// did, or when lead session `session` asked for it and keeps watch (#1814), and where the
-/// stopped run was started (`via`, #2435).
+/// resumed already, or if the work it uses doesn't check out, verified anew under the start lock
+/// (#4298). It carries the session keeping watch as its origin when the stopped run did, or when
+/// lead session `session` asked for it and keeps watch (#1814), and where the stopped run was
+/// started (`via`, #2435).
 pub(super) fn start_resumed(
     s: &AppState,
     ready: crate::resume::ReadyResume,
@@ -315,6 +316,9 @@ pub(super) fn start_resumed(
                 "automatic resume of run {earlier} was turned off or taken over"
             ));
         }
+        resumed
+            .recheck(&profile.runs_dir())
+            .map_err(|error| format!("{error:#}"))?;
         progress
             .keep(&dir)
             .map_err(|e| format!("Could not save the resumed run's checkpoint: {e}"))?;

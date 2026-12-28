@@ -32,7 +32,16 @@ fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::auto
             let agent = work_agent.clone();
             let runs = runs.clone();
             tokio::spawn(async move {
-                let run = ready.run(&agent, print_step).await;
+                let earlier = ready.resumed.earlier.id.clone();
+                let run = match ready.run(&agent, print_step).await {
+                    Ok(run) => run,
+                    Err(e) => {
+                        eprintln!(
+                            "run {earlier} needs the owner: could not resume automatically: {e:#}"
+                        );
+                        return;
+                    }
+                };
                 println!("Evidence run {}: {}", run.id, run.verdict_line());
                 if runs.join(&run.id).join("run.json").is_file() {
                     retries.saved(&run);

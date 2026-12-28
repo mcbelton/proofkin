@@ -849,12 +849,17 @@ impl RunLedger {
     /// Run `id`'s ledger in `runs_dir`: none when it has none, or one that can't be read, and
     /// never one in a run folder a link leads to.
     pub fn load(runs_dir: &Path, id: &str) -> Option<Self> {
+        Self::load_timed(runs_dir, id, &|_| {})
+    }
+
+    /// [`RunLedger::load`], telling `lap` once it has read the file and once it has parsed it.
+    pub(crate) fn load_timed(runs_dir: &Path, id: &str, lap: &dyn Fn(&str)) -> Option<Self> {
         crate::profile::validate_name(id).ok()?;
         let folder = runs_dir.join(id);
         if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
             return None;
         }
-        Self::read(&folder.join(FILE))
+        Self::read_timed(&folder.join(FILE), lap)
     }
 
     /// The ledger at `path`: none when there is none, or it can't be read. One larger than
@@ -862,11 +867,24 @@ impl RunLedger {
     /// link, a folder, a pipe), is never read, so it can't hold up or exhaust what reads it.
     /// What an older one doesn't have reads as nothing.
     pub fn read(path: &Path) -> Option<Self> {
-        let bytes = read_at_most(path).ok().flatten()?;
+        Self::read_timed(path, &|_| {})
+    }
+
+    fn read_timed(path: &Path, lap: &dyn Fn(&str)) -> Option<Self> {
+        let bytes = read_at_most(path).ok().flatten();
+        lap("ledger file");
+        let bytes = bytes?;
         if too_many_values(&bytes) {
             return None;
         }
-        serde_json::from_slice(&bytes).ok()
+        let ledger: Self = serde_json::from_slice(&bytes).ok()?;
+        crate::read_counts::count(|c| {
+            for step in ledger.steps.values() {
+                c.ledger_entries += 1 + step.executions.len() as u64;
+            }
+        });
+        lap("ledger entries");
+        Some(ledger)
     }
 
     /// The ledgers of the runs in `runs_dir` that have one that can be read, newest first.
@@ -918,7 +936,7 @@ fn end_open(step: &mut StepLedger, at: u64) {
 
 /// The bytes of the file at `path`, read only when it is a file of its own (not a link, a
 /// folder or a pipe) of at most [`MAX_BYTES`]: none otherwise.
-fn read_at_most(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_at_most(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Ok(None);
@@ -927,6 +945,7 @@ fn read_at_most(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     std::fs::File::open(path)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
+    crate::read_counts::count_file(bytes.len());
     Ok((bytes.len() as u64 <= MAX_BYTES).then_some(bytes))
 }
 

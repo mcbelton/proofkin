@@ -87,6 +87,7 @@ pub mod profile;
 pub mod project;
 pub mod protocol;
 pub mod pulls;
+mod read_counts;
 pub mod ready;
 pub mod redact;
 pub mod release_notes;

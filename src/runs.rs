@@ -1116,6 +1116,12 @@ impl RunRecord {
     /// key of the peer the step ran on, of the right kind, produced during the run,
     /// and not reused by another step.
     pub fn verify(&self, dir: Option<&Path>) -> Vec<(String, Result<String>)> {
+        self.verify_hashed(dir, &hash_file)
+    }
+
+    /// [`Self::verify`], with the hash of each file in `dir` as `hash` has it: none for one that
+    /// isn't there.
+    fn verify_hashed(&self, dir: Option<&Path>, hash: HashOf) -> Vec<(String, Result<String>)> {
         let mut seen = std::collections::HashSet::new();
         self.steps
             .iter()
@@ -1144,8 +1150,8 @@ impl RunRecord {
                             Err(anyhow::anyhow!("the same evidence is used by another step"))
                         }
                     })
-                    .and_then(|()| self.context_recorded(s, evidence, dir))
-                    .and_then(|()| verify_step(evidence, output, &s.step.id, dir));
+                    .and_then(|()| self.context_recorded(s, evidence, dir, hash))
+                    .and_then(|()| verify_step(evidence, output, &s.step.id, dir, hash));
                 Some((s.step.id.clone(), check))
             })
             .collect()
@@ -1156,16 +1162,22 @@ impl RunRecord {
     /// new, else in its `<step>.workiq.md` in `dir`; a run.json alone has only the hash).
     /// Content never enters evidence, so this is how a record says which context the work
     /// was done with.
-    fn context_recorded(&self, s: &StepRecord, e: &Evidence, dir: Option<&Path>) -> Result<()> {
+    fn context_recorded(
+        &self,
+        s: &StepRecord,
+        e: &Evidence,
+        dir: Option<&Path>,
+        hash: HashOf,
+    ) -> Result<()> {
         let Some(work) = self.workiq.get(&s.step.id).filter(|w| !w.sha256.is_empty()) else {
             return Ok(());
         };
         let kept = if work.text.is_empty() {
-            dir.and_then(|d| std::fs::read(context_path(d, &s.step.id)).ok())
+            dir.and_then(|d| hash(&context_path(d, &s.step.id)))
         } else {
-            Some(work.text.as_bytes().to_vec())
+            Some(sha256_hex(work.text.as_bytes()))
         };
-        if kept.is_some_and(|text| crate::evidence::sha256_hex(&text) != work.sha256) {
+        if kept.is_some_and(|kept| kept != work.sha256) {
             bail!("the Work IQ context this run kept for it doesn't have the hash it records");
         }
         if !e
@@ -1220,7 +1232,17 @@ impl RunRecord {
     /// A copy whose `verified` flags come from re-checking the evidence now (not from
     /// what was stored), with the check results; verdicts of the copy are trustworthy.
     pub fn reverified(&self, dir: Option<&Path>) -> (Self, Vec<(String, Result<String>)>) {
-        let checks = self.verify(dir);
+        self.reverified_hashed(dir, &hash_file)
+    }
+
+    /// [`Self::reverified`], with the hash of each file in `dir` as `hash` has it: none for one
+    /// that isn't there.
+    pub(crate) fn reverified_hashed(
+        &self,
+        dir: Option<&Path>,
+        hash: HashOf,
+    ) -> (Self, Vec<(String, Result<String>)>) {
+        let checks = self.verify_hashed(dir, hash);
         let mut copy = self.clone();
         for s in &mut copy.steps {
             let ok = checks.iter().any(|(id, r)| id == &s.step.id && r.is_ok());
@@ -1628,7 +1650,7 @@ impl RunRecord {
             loads.push((id.to_owned(), std::thread::current().id()));
         }
         let path = runs_dir.join(id).join("run.json");
-        let text = std::fs::read_to_string(&path)
+        let text = crate::read_counts::read_to_string(&path)
             .with_context(|| format!("there is no run {id} ({})", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
@@ -1776,11 +1798,20 @@ pub(crate) fn context_path(dir: &Path, step: &str) -> PathBuf {
     dir.join(format!("{step}.workiq.md"))
 }
 
+/// The SHA-256 of a file by its path, if it is there.
+type HashOf<'a> = &'a dyn Fn(&Path) -> Option<String>;
+
+fn hash_file(path: &Path) -> Option<String> {
+    let bytes = crate::read_counts::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
 fn verify_step(
     evidence: &Evidence,
     output: &str,
     step: &str,
     dir: Option<&Path>,
+    hash: HashOf,
 ) -> Result<String> {
     evidence.verify_self(output)?;
     if let Some(run) = &evidence.team {
@@ -1794,13 +1825,13 @@ fn verify_step(
             if run.steps.len() == 1 { "" } else { "s" }
         ));
     }
-    if let (Some(dir), Some(hash)) = (
+    if let (Some(dir), Some(signed)) = (
         dir,
         evidence.git.as_ref().and_then(|g| g.patch_sha256.as_ref()),
     ) {
         let path = dir.join(format!("{step}.patch"));
-        if let Ok(patch) = std::fs::read(&path) {
-            if &sha256_hex(&patch) != hash {
+        if let Some(patch) = hash(&path) {
+            if &patch != signed {
                 bail!("{} doesn't match the signed patch hash", path.display());
             }
             return Ok(format!(

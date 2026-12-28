@@ -137,7 +137,9 @@ pub(crate) fn for_run(profile: &Profile, run: &str) -> Result<BTreeMap<String, R
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let receipt: Receipt = serde_json::from_slice(&std::fs::read(&path)?)
+        let bytes = crate::read_counts::read(&path)?;
+        crate::read_counts::count(|c| c.receipts += 1);
+        let receipt: Receipt = serde_json::from_slice(&bytes)
             .with_context(|| format!("reading pull request step in {}", path.display()))?;
         if receipt.run == run
             && latest

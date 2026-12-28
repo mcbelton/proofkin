@@ -11597,7 +11597,8 @@ async fn resume_saved(
         }),
     )
     .await
-    .expect("the resumed run finished");
+    .expect("the resumed run finished")
+    .expect("its saved work checks out");
     (run, said)
 }
 
@@ -17688,7 +17689,8 @@ async fn a_resumed_pull_request_steps_kept_work_that_conflicts_is_resolved_on_th
         }),
     )
     .await
-    .expect("the resumed run finished");
+    .expect("the resumed run finished")
+    .expect("its saved work checks out");
     let StepState::Done {
         peer,
         output,

@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-RESUME-PREVIEW-WORK",
+      "area": "web ui",
+      "claim": "Each part of GET /api/runs/{id}/resume-preview is timed with the files, bytes, hashes, signatures, pull request receipts and ledger entries it read or checked. For a prepared four-step run with three signed steps, their patches, a ledger and an unfinished pull request step, a repeat read does the same work as the first, and neither checks a signature or starts a git process. When the profile gets the receipts of 927 other runs, only preparing reads them: each preview still reads its run's own receipt alone.",
+      "tests": [
+        "lib::ui::runs::timing::a_repeat_preview_does_all_the_firsts_work_and_only_the_receipts_grow_with_the_profile"
+      ]
+    },
+    {
+      "id": "RUNS-RESUME-PREVIEW-KEPT",
+      "area": "web ui",
+      "claim": "      Starting the boss and listing the runs each have the newest resumable runs verified and the pull request receipts looked up in the background, so once that is done the first resume preview waits for no more verification than a repeat one, after a restart too. A preview reuses a verification only while the run's record (with the keys it is checked against), patches and Work IQ context, and its ledger, are unchanged by size, modified time and hash, and no other file of its folder came, left or changed its size or modified time. A failed verification is never kept, previews at the same time share one, and those of at most 64 runs are kept. A preview also follows receipts saved, changed or removed since. Starting a resume always verifies the run in full, and again under the start lock, so a run tampered with after its preview is refused by the start and by the next preview, and one tampered with while its start was prepared isn't started.",
+      "tests": [
+              "lib::ui::runs::timing::the_first_preview_after_a_restart_waits_for_no_verification",
+              "lib::ui::runs::timing::a_start_verifies_the_run_again_under_the_start_lock",
+        "lib::ui::runs::timing::a_repeat_preview_of_an_unchanged_run_doesnt_verify_it_again",
+        "lib::ui::runs::timing::the_first_preview_waits_for_no_more_verification_than_a_repeat_one",
+        "lib::ui::runs::timing::a_changed_added_or_removed_file_has_a_previewed_run_verified_again",
+        "lib::ui::runs::timing::a_start_verifies_a_run_whose_preview_kept_its_proof",
+        "lib::ui::runs::timing::previews_of_a_run_at_the_same_time_share_one_verification",
+        "lib::ui::runs::timing::proofs_are_kept_of_only_the_runs_previewed_last",
+        "lib::ui::runs::timing::a_preview_follows_receipts_saved_changed_and_removed_since_it_was_prepared"
+      ]
+    }
+  ]
+}

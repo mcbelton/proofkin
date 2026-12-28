@@ -1392,7 +1392,7 @@ impl PluginStore {
         if !path.is_file() {
             return Ok(Index::default());
         }
-        let text = std::fs::read_to_string(&path)?;
+        let text = crate::read_counts::read_to_string(&path)?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
