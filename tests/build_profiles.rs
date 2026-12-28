@@ -228,7 +228,9 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     for steps in [build, parts] {
         assert!(steps.contains("name: linux-test-build"));
     }
-    for step in ci.split("\n      - ") {
+    // report-failure's --what-failed runs no tests and matches no claims (#4336): it needs no cap.
+    let running = ci.replace("python3 scripts/evidence.py --what-failed ", "");
+    for step in running.split("\n      - ") {
         if [
             "cargo nextest ",
             "cargo test ",
@@ -254,7 +256,7 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     // Even complete, passing JUnit files can't excuse a cancelled or failed job.
     assert!(!join.contains("\n    name:"));
     assert!(join.contains("\n    needs: [fmt-clippy, test-build, test-part]\n    if: always()\n"));
-    assert_eq!(ci.matches("python3 scripts/evidence.py ").count(), 1);
+    assert_eq!(running.matches("python3 scripts/evidence.py ").count(), 1);
     assert!(join.contains("python3 scripts/evidence.py --no-gates"));
     for (name, var) in [
         ("fmt-clippy", "GATES"),
