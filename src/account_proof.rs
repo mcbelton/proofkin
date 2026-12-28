@@ -6,7 +6,8 @@
 //! (`GET /users/{login}/ssh_signing_keys`), and asks GitHub whether it still finds the account
 //! and whether it is suspended.
 //!
-//! No token is sent: each agent asks GitHub with its own sign-in. A proof holds only for its
+//! No token is sent to the peer: each agent asks GitHub with its own sign-in at the account's
+//! host, or an account it connected a repository there with. A proof holds only for its
 //! pair of endpoint IDs and for a few minutes, so it can't be shown to a third agent or kept
 //! for later. Enterprise Managed Users, who can't create public content, can register signing
 //! keys.
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditLog;
 use crate::profile::{DEFAULT_GITHUB_HOST, GithubAuth, Profile};
+use crate::repo_account::{self, Cli};
 use crate::trust::GithubAccount;
 
 /// How long a proof may be used after it was signed.
@@ -240,8 +242,8 @@ pub trait AccountLookup: Send + Sync {
     async fn signing_keys(&self, account: &GithubAccount) -> Result<Vec<String>, String>;
 }
 
-/// Asks GitHub's REST API. It uses this agent's own sign-in only at the host it signs in at;
-/// elsewhere it asks without one.
+/// Asks GitHub's REST API. It uses this agent's own sign-in only at the host it signs in at,
+/// and at another host that of a repository connected there; elsewhere it asks without one.
 pub struct GithubLookup {
     profile: Profile,
 }
@@ -251,19 +253,33 @@ impl GithubLookup {
         Self { profile }
     }
 
-    /// This agent's own GitHub token, if its owner signs in at `host`.
-    async fn token(&self, host: &str) -> Option<String> {
-        let (profile, host) = (self.profile.clone(), host.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let credentials = profile.reload().ok()?.github().ok()?;
-            credentials
-                .host
-                .eq_ignore_ascii_case(&host)
-                .then_some(credentials.token)
+    /// The token this agent asks `host` with, and sends to no other: its owner's own, if they
+    /// sign in there, else that of an account they connected a repository there with (#4424).
+    /// github.com answers without a sign-in, so it gets only the owner's own.
+    pub async fn token(&self, host: &str) -> Option<String> {
+        let (profile, asked) = (self.profile.clone(), host.to_owned());
+        let (profile, own) = tokio::task::spawn_blocking(move || {
+            let profile = profile.reload().ok()?;
+            let signs_in = profile
+                .github_host()
+                .is_some_and(|own| own.eq_ignore_ascii_case(&asked));
+            // A digital worker's owner is read again here, and may have switched hosts since.
+            let own = signs_in
+                .then(|| profile.github().ok())
+                .flatten()
+                .filter(|credentials| credentials.host.eq_ignore_ascii_case(&asked));
+            Some((profile, own))
         })
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+        if let Some(credentials) = own {
+            return Some(credentials.token);
+        }
+        if host.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
+            return None;
+        }
+        repo_account::github_token_on(&profile, host, &Cli::gh()).await
     }
 
     /// GETs `path` from `account`'s host: its status, its body, and whether this agent signed
@@ -477,12 +493,14 @@ pub struct AccountChecks {
     /// How it asks GitHub; none: it checks no peer's account.
     pub lookup: Option<Arc<dyn AccountLookup>>,
     /// The hosts its owner signs in at besides github.com and GHE.com: it asks them about
-    /// accounts too, as it does the hosts of the owner's own accounts.
+    /// accounts too, as it does the hosts of the owner's own accounts and those of the
+    /// repositories connected in `profile`.
     pub hosts: Vec<String>,
     /// Where it records proofs and pauses.
     pub audit: Option<Arc<AuditLog>>,
-    /// The profile whose allowlist keeps the proofs and holds; none: they are kept only
-    /// while the agent runs.
+    /// The profile whose allowlist keeps the proofs and holds, and whose connected
+    /// repositories' hosts are asked too; none: proofs and holds are kept only while the
+    /// agent runs.
     pub profile: Option<Profile>,
 }
 

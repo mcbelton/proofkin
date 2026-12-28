@@ -190,7 +190,67 @@ if (args[0] === "-C") {
 }
 
 const prior = readShared(log).split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
-const record = (call) => appendShared(log, JSON.stringify(call));
+// The GitHub host a call goes to, kept with each call.
+const host = args.includes("--hostname") ? args[args.indexOf("--hostname") + 1] : undefined;
+const record = (call) => appendShared(log, JSON.stringify({ ...call, host }));
+// Pull requests on more than one host (#4424): `state.peerPulls` gives, by host, the one a boss
+// has peers review and approve there, and the token of the account that reaches it. Every call is
+// recorded with its host before it is answered, also one that a host without a pull request, or
+// another account's token, refuses.
+if (state.peerPulls && args[0] === "api") answerForPeers();
+function answerForPeers() {
+  const refuse = (why) => {
+    fs.writeSync(2, `gh: ${why}`);
+    process.exit(1);
+  };
+  const answer = (value) => {
+    fs.writeSync(1, JSON.stringify(value));
+    process.exit(0);
+  };
+  const graphql = args[1] === "graphql";
+  const body = args.includes("--input") ? JSON.parse(fs.readFileSync(0, "utf8")) : undefined;
+  const op = graphql ? /(?:query|mutation) (\w+)/.exec(body.query)?.[1]
+    : `${args[args.indexOf("--method") + 1]} ${args[args.indexOf("--method") + 2]}`;
+  record({ op, variables: graphql ? body.variables : body });
+  const pull = state.peerPulls[host];
+  if (!pull) refuse("Not Found (HTTP 404)");
+  if (process["env"].GH_TOKEN !== pull.token) refuse("Bad credentials (HTTP 401)");
+  const { number, head, owner } = pull;
+  if (op === `GET repos/acme/app/pulls/${number}`) {
+    answer({ number, state: "open", head: { sha: head }, base: { ref: "main" } });
+  }
+  if (op === `POST repos/acme/app/pulls/${number}/requested_reviewers`) answer({ number });
+  if (!graphql) refuse("Not Found (HTTP 404)");
+  assert.equal(`${body.variables.owner}/${body.variables.name}`, "acme/app");
+  if (op === "CodeOwners") {
+    answer({ data: { repository: { github: { text: `* @${owner}` }, root: null, docs: null } } });
+  }
+  assert.equal(body.variables.number, number);
+  const lastCommit = {
+    oid: head,
+    committer: { user: { login: "worker" } },
+    statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [
+      { name: "ci", status: "COMPLETED", conclusion: "SUCCESS", isRequired: true },
+    ] } },
+  };
+  const pullRequest = {
+    PullRequestFiles: { files: { nodes: [{ path: "README.md" }], pageInfo: { hasNextPage: false } } },
+    PeerApprovalHead: {
+      headRefOid: head,
+      commits: { nodes: [{ commit: lastCommit }] },
+      reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+    },
+    PullRequestApprovals: {
+      reviewDecision: "REVIEW_REQUIRED",
+      author: { login: "worker" },
+      commits: { nodes: [{ commit: lastCommit }] },
+      latestOpinionatedReviews: { nodes: [] },
+      reviewRequests: { nodes: [] },
+    },
+  }[op];
+  if (!pullRequest) refuse(`unexpected query ${op}`);
+  answer({ data: { viewer: { login: "boss" }, repository: { pullRequest } } });
+}
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);

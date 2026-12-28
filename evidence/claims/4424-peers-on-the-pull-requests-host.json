@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PEERS-ASKED-ON-PULL-REQUEST-HOST-4424",
+      "area": "pull-requests",
+      "claim": "A boss signed in to github.com asks peers to review and approve a pull request on another GitHub host there, with the account its repository is connected to, and calls no other host about it, even when that host has a pull request of the same repository name and number. Without an account on the pull request's host it asks no peer and makes no GitHub call about it, and the step's card says why for the review and the approval, naming the host.",
+      "tests": [
+        "pull_reviews::a_boss_on_another_host_asks_peers_with_the_repositorys_connected_account",
+        "pull_reviews::a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone",
+        "pull_reviews::without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why"
+      ]
+    },
+    {
+      "id": "PEER-APPROVAL-LIMIT-PER-HOST-4424",
+      "area": "pull-requests",
+      "claim": "A peer's hourly approval limit counts a repository's approvals on its own GitHub host: approvals in a repository of the same name on another host don't count toward it.",
+      "tests": [
+        "lib::agent::peer_approvals::the_hourly_limit_counts_each_hosts_repository_on_its_own"
+      ]
+    }
+  ]
+}
