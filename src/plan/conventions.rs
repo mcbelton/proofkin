@@ -837,12 +837,16 @@ struct StepEdit {
 }
 
 impl StepEdit {
+    /// Gives `step` at least `minimum` seconds. One with no `timeout=` gets one only where its
+    /// default is shorter: where it has no limit, any `timeout=` would shorten it.
     fn minimum_timeout(&mut self, step: &Step, minimum: u64) {
         let secs = minimum.min(MAX_TIMEOUT);
         match step.timeout {
-            None => self.options.push(format!("timeout={}", timeout_text(secs))),
+            None if default_timeout(step).is_some_and(|default| default < secs) => {
+                self.options.push(format!("timeout={}", timeout_text(secs)));
+            }
             Some(has) if has < secs => self.replace_timeout = Some(secs),
-            Some(_) => {}
+            _ => {}
         }
     }
 }
@@ -862,10 +866,9 @@ pub(crate) fn with_measured_timeouts(text: String, history: &History) -> String 
             && let Some(role) = role(step)
             && let Some(times) = history.get(folder).and_then(|roles| roles.get(&role))
         {
-            let minimum = round_up_secs(times.p90_ms);
-            if step.timeout.is_none_or(|has| has < minimum) {
-                let mut edit = StepEdit::default();
-                edit.minimum_timeout(step, minimum);
+            let mut edit = StepEdit::default();
+            edit.minimum_timeout(step, round_up_secs(times.p90_ms));
+            if edit.replace_timeout.is_some() || !edit.options.is_empty() {
                 edits.insert(&step.id, edit);
             }
         }
@@ -1562,12 +1565,14 @@ impl Linked {
     /// whose folder a model works but no step opens one, the lines of the pull request steps
     /// that would, to go after the plan's last step. Each runs on the conventions' squad (one
     /// the profile has), else on who runs the folder's first model step, with the conventions'
-    /// `pr_labels:` and `ship_timeout:` and the plan's title, after the plan's last steps
-    /// (`ship after a,b pr #devs:app labels=windows Fix the parser`). Where that isn't a plan
-    /// that parses, it goes after the folder's last model step only, and without the title if
-    /// that's what it takes. Work on separate branches (no `apply=` joins it) is joined first
+    /// `pr_labels:` and the plan's title, after the plan's last steps
+    /// (`ship after a,b pr #devs:app labels=windows Fix the parser`), and no `timeout=`: a pull
+    /// request step has no limit, which `ship_timeout:` would only shorten. Where that isn't a
+    /// plan that parses, it goes after the folder's last model step only, and without the title
+    /// if that's what it takes. Work on separate branches (no `apply=` joins it) is joined first
     /// by a step on the same target with the conventions' `verify=` (`join after a,b #devs:app
-    /// apply=a,b verify=fmt Join the work of a and b`) and the timeout they give a fan-in
+    /// apply=a,b verify=fmt Join the work of a and b`) and, where it is longer than the default
+    /// one, the timeout they give a fan-in
     /// ([`Conventions::fan_in_minimum`], or the longest a step may have where that is longer,
     /// which [`Self::short_timeouts`] then warns of), and the one pull request goes after the
     /// plan's last steps and that join, so it still waits for their sign-offs. None that parses
@@ -1615,9 +1620,6 @@ impl Linked {
             if !repo.conventions.pr_labels.is_empty() {
                 options = format!(" labels={}", repo.conventions.pr_labels.join(","));
             }
-            if let Some(secs) = repo.conventions.ship_timeout {
-                options += &format!(" timeout={}", timeout_text(secs));
-            }
             let title = pull_title(plan, first);
             let free = |base: &str, taken: &[String]| {
                 (1..)
@@ -1641,6 +1643,7 @@ impl Linked {
                     verify = format!(" verify={}", repo.conventions.verify.join(","));
                 }
                 let timeout = (repo.conventions.fan_in_minimum(tail.len()))
+                    .filter(|&secs| secs > crate::llm::copilot::TASK_TIMEOUT.as_secs())
                     .map(|secs| format!(" timeout={}", timeout_text(secs.min(MAX_TIMEOUT))))
                     .unwrap_or_default();
                 lines.push(format!(
@@ -3623,12 +3626,12 @@ mod tests {
                     review-other @w1:web timeout=5m Check it";
         let applied = linked.apply(text, "", &[], &squads, None).text;
         let plan = Plan::parse(&applied).unwrap();
-        let seconds: Vec<_> = plan.steps.iter().map(|s| s.timeout.unwrap()).collect();
-        assert_eq!(
-            seconds,
-            [90, 30, 120, 90, 50, 75, 180, 5, 5].map(|m| m * 60),
-            "{applied}"
-        );
+        let minutes: Vec<_> = (plan.steps.iter())
+            .map(|s| s.timeout.map(|secs| secs / 60))
+            .collect();
+        // docs-api keeps its default hour, longer than its floor.
+        let least = [90, 0, 120, 90, 50, 75, 180, 5, 5].map(|m| (m > 0).then_some(m));
+        assert_eq!(minutes, least, "{applied}");
         assert_eq!(plan.steps[0].own_text(), "Fix timeout=10m in the example");
         assert_eq!(linked.apply(&applied, "", &[], &squads, None).text, applied);
         assert!(convention_warnings(&linked, &applied).is_empty());
@@ -3640,6 +3643,49 @@ mod tests {
         assert_eq!(plan.steps[4].timeout, Some(10 * 60));
         assert_eq!(plan.steps[5].timeout, Some(30 * 60));
         assert_eq!(plan.steps[6].timeout, Some(2 * 3600));
+    }
+
+    /// Issue #4402: a step without `timeout=` that has no limit, or a default at least as long
+    /// as its role's minimum, gets none from the conventions or the measured times: it would
+    /// only shorten the step.
+    #[test]
+    fn a_minimum_adds_a_timeout_only_where_the_default_is_shorter() {
+        use super::super::role_times::Times;
+        let linked = app_with(ROLE_FLOORS);
+        let squads = SquadStore::default();
+        let text = "patch @w1:app using claude Change it\n\
+                    tidy @w1:app using codex Tidy it\n\
+                    docs @w1:app Document it\n\
+                    slow @w1:app Rewrite it\n\
+                    combine after patch,tidy,docs,slow @w1:app using claude \
+                    apply=patch,tidy,docs,slow Combine it\n\
+                    publish after combine pr @w1:app Ship it";
+        let timeouts = |text: &str| -> Vec<_> {
+            let plan = Plan::parse(text).unwrap();
+            plan.steps.iter().map(|s| s.timeout).collect()
+        };
+        let only_slow = |minutes: u64| [None, None, None, Some(minutes * 60), None, None];
+        let applied = linked.apply(text, "", &[], &squads, None).text;
+        assert_eq!(timeouts(&applied), only_slow(90), "{applied}");
+        assert!(convention_warnings(&linked, &applied).is_empty());
+
+        let p90s = [
+            (Role::Code, 100),
+            (Role::Docs, 60),
+            (Role::Join, 100),
+            (Role::Ship, 240),
+        ];
+        let roles = p90s.map(|(role, minutes)| {
+            let times = Times {
+                median_ms: minutes * 30_000,
+                p90_ms: minutes * 60_000,
+                count: 10,
+            };
+            (role, times)
+        });
+        let history = History::from([("app".to_owned(), BTreeMap::from(roles))]);
+        let measured = with_measured_timeouts(text.to_owned(), &history);
+        assert_eq!(timeouts(&measured), only_slow(100), "{measured}");
     }
 
     #[test]
@@ -3778,7 +3824,8 @@ mod tests {
 
     /// Issue #3827: the fan-in that drafting and the plan check's fixes add, to ship work on
     /// separate branches in one pull request, gets the timeout its conventions give a fan-in of
-    /// that many branches, so the plan they make isn't warned of.
+    /// that many branches where its default hour is shorter, so the plan they make isn't warned
+    /// of. Their pull request step has no limit, so it gets none (#4402).
     #[test]
     fn a_fan_in_the_conventions_add_gets_their_timeout() {
         let linked = app_with("---\nchecks: ci\nfan_in_timeout: 45m\nship_timeout: 3h\n---\n");
@@ -3796,7 +3843,14 @@ mod tests {
             "{applied}"
         );
         let ship = plan.steps.iter().find(|s| s.pr).unwrap();
-        assert_eq!(ship.timeout, Some(3 * 3600), "{applied}");
+        assert_eq!(ship.timeout, None, "{applied}");
+        assert_eq!(linked.short_fan_ins(&plan, &[], &squads), [], "{applied}");
+
+        let two = "checks: ci\na @w1:app Change a\nb @w1:app Change b";
+        let applied = linked.apply_all(two, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        let join = plan.steps.iter().find(|s| joins(s)).unwrap();
+        assert_eq!((join.apply.len(), join.timeout), (2, None), "{applied}");
         assert_eq!(linked.short_fan_ins(&plan, &[], &squads), [], "{applied}");
     }
 

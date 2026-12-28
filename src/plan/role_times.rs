@@ -2,20 +2,25 @@
 //! timings and outcomes, but deliberately keeps no prompts. Match it to the saved plan
 //! steps by run and step id to get their folders and classify them just like a new plan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
 use super::Step;
-use crate::run_ledger::{RunLedger, StepEnd, StepLedger, TaskEnd, read_at_most, too_many_values};
+use crate::run_ledger::{
+    Execution, RunLedger, StepEnd, StepLedger, TaskEnd, read_at_most, too_many_values,
+};
 use crate::runs::index::COARSE;
 
 /// Fewer passing steps than this give no estimate.
 pub const MIN_SAMPLES: usize = 10;
 const WINDOW: usize = 40;
+/// The most run ledgers a measurement looks back through, newest first: a role with few
+/// passing steps would otherwise read every run there is.
+const LEDGERS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -102,29 +107,41 @@ struct SavedStep {
     step: Step,
 }
 
-/// The passing task's end and running time. Each placement has its own timeout clock;
-/// neither an earlier placement nor a step reused on resume counts here. For old ledgers,
-/// unclocked work and tasks taken up again after a boss restart (which starts their clock
-/// afresh), approximate the clock from the execution's awake, non-wait parts.
+/// The time `task`'s timeout counted. For old ledgers, unclocked work and tasks taken up again
+/// after a boss restart (which starts their clock afresh), approximate it from the execution's
+/// awake, non-wait parts.
+fn clocked(task: &Execution) -> Option<u64> {
+    let split = &task.split;
+    match task.counted_ms {
+        Some(ms) if !task.resumed_after_restart => Some(ms),
+        _ => split
+            .model_ms
+            .checked_add(split.ci_ms)?
+            .checked_add(split.other_ms),
+    }
+}
+
+/// The passing task's end and the time its work took. A task that went on from the placement
+/// before it did only the rest of the work, so the placements it went on from count too: else a
+/// step cut short by its timeout would pass as a short one. An earlier placement whose work it
+/// didn't go on from doesn't count, nor does a step reused on resume.
 fn passed(run: &str, step: &StepLedger) -> Option<(u64, u64)> {
-    let task = step.executions.last()?;
+    let (task, earlier) = step.executions.split_last()?;
     if step.ended != Some(StepEnd::Done) || task.run != run || task.end != Some(TaskEnd::Finished) {
         return None;
     }
-    let ms = match task.counted_ms {
-        Some(ms) if !task.resumed_after_restart => ms,
-        _ => {
-            let split = &task.split;
-            let ms = split
-                .model_ms
-                .checked_add(split.ci_ms)?
-                .checked_add(split.other_ms)?;
-            if ms == 0 {
-                return None;
-            }
-            ms
+    let mut ms = clocked(task)?;
+    if ms == 0 && (task.counted_ms.is_none() || task.resumed_after_restart) {
+        return None;
+    }
+    let mut after = task;
+    for before in earlier.iter().rev() {
+        if !after.continues {
+            break;
         }
-    };
+        ms = ms.checked_add(clocked(before)?)?;
+        after = before;
+    }
     Some((task.ended_unix_ms.unwrap_or(task.placed_unix_ms), ms))
 }
 
@@ -146,25 +163,25 @@ fn stamp(path: &Path) -> Option<Stamp> {
 
 struct Cached {
     stamps: [Stamp; 2],
-    read: Instant,
     samples: Arc<Vec<Sample>>,
 }
 
-// A sparse role can require looking all the way back. Keep only the small, prompt-free
-// result of each read across drafts and checks. Expire even equal stamps on coarse disks.
-static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
-const KEEP: Duration = Duration::from_secs(10 * 60);
+// Keep only the small, prompt-free result of each read across drafts and checks: by runs
+// folder, those of the runs its last measurement could look at.
+type Reads = BTreeMap<String, Cached>;
+static CACHE: Mutex<BTreeMap<PathBuf, Reads>> = Mutex::new(BTreeMap::new());
 
-fn samples(dir: &Path, id: &str, metrics: Stamp) -> Option<Arc<Vec<Sample>>> {
-    let folder = dir.join(id);
-    let path = folder.join("run.json");
+/// Run `id`'s passing steps, read again only when its files change. `now` is a time before
+/// `metrics` was read.
+fn samples(dir: &Path, id: &str, metrics: Stamp, now: SystemTime) -> Option<Arc<Vec<Sample>>> {
+    let path = dir.join(id).join("run.json");
     let stamps = [metrics, stamp(&path)?];
     if let Some(cached) = CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&folder)
+        .get(dir)
+        .and_then(|reads| reads.get(id))
         && cached.stamps == stamps
-        && cached.read.elapsed() < KEEP
     {
         return Some(cached.samples.clone());
     }
@@ -190,23 +207,27 @@ fn samples(dir: &Path, id: &str, metrics: Stamp) -> Option<Arc<Vec<Sample>>> {
             })
             .collect::<Vec<_>>(),
     );
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= 4096 {
-        cache.clear();
-    }
-    cache.insert(
-        folder,
-        Cached {
+    // A file written just now can change again with the same stamp, on a disk with coarse times.
+    let settled =
+        |&(modified, _): &Stamp| now.duration_since(modified).is_ok_and(|age| age > COARSE);
+    if stamps.iter().all(settled) {
+        let cached = Cached {
             stamps,
-            read: Instant::now(),
             samples: samples.clone(),
-        },
-    );
+        };
+        CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(dir.to_owned())
+            .or_default()
+            .insert(id.to_owned(), cached);
+    }
     Some(samples)
 }
 
 /// Read once for all requested folders and roles. Runs can overlap: order by the ledger's
-/// last write, not the run's start, and keep the last 40 passes by task completion time.
+/// last write, not the run's start, and keep the last 40 passes by task completion time, of
+/// those in the newest [`LEDGERS`].
 pub(crate) fn measure<'a>(
     runs_dir: &Path,
     wanted: impl IntoIterator<Item = (&'a str, Role)>,
@@ -218,6 +239,7 @@ pub(crate) fn measure<'a>(
     if windows.is_empty() {
         return History::new();
     }
+    let now = SystemTime::now();
     let mut runs: Vec<_> = std::fs::read_dir(runs_dir)
         .into_iter()
         .flatten()
@@ -232,6 +254,15 @@ pub(crate) fn measure<'a>(
         })
         .collect();
     runs.sort_unstable_by_key(|&((modified, _), _)| std::cmp::Reverse(modified));
+    runs.truncate(LEDGERS);
+    if let Some(reads) = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(runs_dir)
+    {
+        let kept: BTreeSet<&str> = runs.iter().map(|(_, id)| id.as_str()).collect();
+        reads.retain(|id, _| kept.contains(id.as_str()));
+    }
     for (metrics, id) in runs {
         if let Ok(written) = metrics.0.duration_since(SystemTime::UNIX_EPOCH)
             && windows.values().flat_map(BTreeMap::values).all(|recent| {
@@ -241,7 +272,7 @@ pub(crate) fn measure<'a>(
         {
             break;
         }
-        let Some(saved) = samples(runs_dir, &id, metrics) else {
+        let Some(saved) = samples(runs_dir, &id, metrics, now) else {
             continue;
         };
         for sample in saved.iter() {
@@ -284,7 +315,7 @@ mod tests {
     use super::*;
     use crate::plan::Plan;
     use crate::read_counts::Counts;
-    use crate::run_ledger::{Execution, Split, StepKind, VERSION};
+    use crate::run_ledger::{Split, StepKind, VERSION};
 
     const MIN: u64 = 60_000;
     const PLAN: &str = "\
@@ -344,12 +375,18 @@ mod tests {
         edit(&mut ledger);
         fs::create_dir(dir.join(&id)).unwrap();
         let record = serde_json::json!({ "id": id, "steps": steps });
-        fs::write(dir.join(&id).join("run.json"), record.to_string()).unwrap();
-        let path = RunLedger::path(dir, &id);
-        fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
-        let file = fs::File::options().write(true).open(path).unwrap();
         let written = Duration::from_millis((n * 1000 + n + 50) * MIN);
-        file.set_modified(SystemTime::UNIX_EPOCH + written).unwrap();
+        for (path, bytes) in [
+            (dir.join(&id).join("run.json"), record.to_string()),
+            (
+                RunLedger::path(dir, &id),
+                serde_json::to_string(&ledger).unwrap(),
+            ),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + written).unwrap();
+        }
     }
 
     #[test]
@@ -450,6 +487,77 @@ mod tests {
         assert_eq!(round_up_secs(9 * MIN), 600);
         assert_eq!(round_up_secs(10 * MIN), 600);
         assert_eq!(round_up_secs(10 * MIN + 1), 900);
+    }
+
+    /// Issue #4402: a step that timed out and passed as it went on from that work took both
+    /// placements' time, across runs and past a member that refused it. A task that started
+    /// over took its own.
+    #[test]
+    fn a_pass_that_went_on_from_earlier_placements_counts_their_time_too() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 1..=20 {
+            let goes_on = n <= 10;
+            let folder = if goes_on { "app" } else { "web" };
+            let text = format!("work @dev:{folder} Do it\nship after work pr @dev:{folder}");
+            fixture(dir.path(), n, &text, |ledger| {
+                let tasks = &mut ledger.steps.get_mut("ship").unwrap().executions;
+                tasks[0].continues = goes_on;
+                let earlier = |run: &str, end, minutes: u64, continues| Execution {
+                    run: run.into(),
+                    end: Some(end),
+                    counted_ms: Some(minutes * MIN),
+                    continues,
+                    ..Default::default()
+                };
+                let mut unclocked = earlier("before", TaskEnd::Moved, 0, true);
+                unclocked.counted_ms = None;
+                unclocked.split.ci_ms = 30 * MIN;
+                unclocked.split.checks_ms = 400 * MIN;
+                tasks.splice(
+                    0..0,
+                    [
+                        earlier("before", TaskEnd::TimedOut, 500, true),
+                        earlier("before", TaskEnd::TimedOut, 90, false),
+                        unclocked,
+                        earlier("before", TaskEnd::Refused, 0, true),
+                    ],
+                );
+            });
+        }
+        let p90 = |folder| for_folder(dir.path(), folder)[&Role::Ship].p90_ms;
+        assert_eq!(p90("app"), (90 + 30 + 19) * MIN);
+        assert_eq!(p90("web"), 29 * MIN);
+    }
+
+    /// Issue #4402: a role with few passes, or none, reads no more than the newest ledgers, and
+    /// each once until its files change.
+    #[test]
+    fn a_role_with_few_passes_reads_only_the_newest_ledgers_and_each_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let newest = LEDGERS as u64 + 20;
+        for n in 1..=newest {
+            let step = if n <= 20 { "docs" } else { "patch" };
+            fixture(dir.path(), n, &format!("{step} @dev:app Do it"), |_| {});
+        }
+        let read = || {
+            let before = Counts::now();
+            let roles: Vec<_> = for_folder(dir.path(), "app").into_keys().collect();
+            (roles, Counts::now().since(before).files)
+        };
+        let every = 2 * LEDGERS as u64;
+        assert_eq!(read(), (vec![Role::Code], every));
+        assert_eq!(read(), (vec![Role::Code], 0));
+
+        // One written just now can still change unseen, so it is read each time.
+        let path = RunLedger::path(dir.path(), &format!("run-{newest:03}"));
+        fs::write(&path, fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read(), (vec![Role::Code], 2));
+        assert_eq!(read(), (vec![Role::Code], 2));
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(read(), (vec![Role::Code], 2));
+        assert_eq!(read(), (vec![Role::Code], 0));
     }
 
     #[test]

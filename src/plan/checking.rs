@@ -943,6 +943,19 @@ pub fn preflight(
     preflight_for(plan, peers, squads, kb, skills, recipients, false)
 }
 
+/// [`preflight`] for a check that uses only its errors: without the warnings of timeouts, which
+/// take measuring the past runs' steps (#4402).
+pub(crate) fn preflight_untimed(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+) -> Vec<Problem> {
+    preflight_when(plan, peers, squads, kb, skills, recipients, When::Untimed)
+}
+
 /// A schedule can wait for an allowlisted peer even when the step is strictly pinned.
 /// Decide that here, not by matching the words of a problem after the check.
 pub(crate) fn preflight_for(
@@ -984,11 +997,12 @@ pub(crate) fn preflight_resumed(
     preflight_when(plan, peers, squads, kb, skills, recipients, when)
 }
 
-/// When the plan checked is to run: now, on its schedule, or now with the steps of the run it
-/// resumes that it reuses, as they ended.
+/// When the plan checked is to run: now, now with its timeouts left unchecked, on its schedule,
+/// or now with the steps of the run it resumes that it reuses, as they ended.
 #[derive(Clone, Copy)]
 enum When<'a> {
     Now,
+    Untimed,
     Scheduled,
     Resumed {
         finished: &'a BTreeMap<String, StepState>,
@@ -1163,7 +1177,8 @@ fn preflight_when(
     let unknown_peer = |name: &str| scheduling && recipients.trust.get_by_name(name).is_none();
     let offline =
         |name: &str| format!("{name} isn't connected now: each run waits up to an hour for it.");
-    let history = recipients.runs_dir.as_ref().map(|dir| {
+    let runs_dir = (recipients.runs_dir.as_ref()).filter(|_| !matches!(when, When::Untimed));
+    let history = runs_dir.map(|dir| {
         let wanted = marked.steps.iter().filter_map(|step| {
             step.timeout
                 .or_else(|| super::fan_in::default_timeout(step))?;

@@ -54,6 +54,7 @@ For each execution (`executions`):
 | `placed_unix_ms`, `ended_unix_ms` | When it was placed and ended | The boss's clock |
 | `end` | `finished`, `failed`, `stopped`, `refused`, `moved`, `paused`, `timed_out`, `lost`, `cancelled`, `interrupted` or `error` | Its task's result or error, and whether the boss or its owner took it back |
 | `resumed_after_restart` | It was taken up again after the boss restarted | The run's journal |
+| `continues` | It went on from the kept work, or the open pull request, of the placement before it, rather than start over; measured times then [count both](plans.md) | How the boss sent the task |
 | `counted_ms` | Awake milliseconds charged to this placement's `timeout=`, when set; with `resumed_after_restart`, only those since the last restart | The step's timeout clock when the task ends, used for [drafting and checking plans](plans.md) unless `resumed_after_restart` |
 | `split` | Its wall time, split | As the step's |
 | `attempts` | Each model attempt (see below) | Its member's progress, and its result's evidence |

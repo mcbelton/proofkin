@@ -625,12 +625,12 @@ impl Available {
             .missing_docs(&plan, &asked, &self.peers, &self.squads)
     }
 
-    /// One row per shared folder, even when several peers offer it (#4402).
-    fn measured_times(&self, project: Option<&Project>) -> History {
-        let Some(profile) = &self.profile else {
-            return History::new();
-        };
-        let folders: BTreeSet<_> = self
+    /// Measures the step times of the folders a plan can use: one row per shared folder, even
+    /// when several peers offer it (#4402). It reads run ledgers, so async code runs it on a
+    /// blocking thread.
+    fn measuring(&self, project: Option<&Project>) -> impl FnOnce() -> History + Send + use<> {
+        let runs_dir = self.profile.as_ref().map(Profile::runs_dir);
+        let folders: BTreeSet<String> = self
             .peers
             .iter()
             .filter(|peer| crate::profile::name_ok(&peer.name))
@@ -644,13 +644,18 @@ impl Available {
                         slug: slug.to_owned(),
                     })?;
                 }
-                Some(share.name.as_str())
+                Some(share.name.clone())
             })
             .collect();
-        let wanted = folders
-            .into_iter()
-            .flat_map(|folder| Role::ALL.map(|role| (folder, role)));
-        role_times::measure(&profile.runs_dir(), wanted)
+        move || {
+            let Some(runs_dir) = runs_dir else {
+                return History::new();
+            };
+            let wanted = folders
+                .iter()
+                .flat_map(|folder| Role::ALL.map(|role| (folder.as_str(), role)));
+            role_times::measure(&runs_dir, wanted)
+        }
     }
 
     fn times_text(history: &History) -> String {
@@ -1197,7 +1202,7 @@ fn deps_hint(what: &str) -> String {
 /// The prompt that asks the model for the plan `request` asks for, knowing what
 /// `available` holds.
 pub fn prompt(request: &Request, available: &Available) -> String {
-    let history = available.measured_times(request.project.as_ref());
+    let history = available.measuring(request.project.as_ref())();
     prompt_with_times(request, available, &history)
 }
 
@@ -1793,7 +1798,10 @@ pub(crate) async fn write(
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Drafted> {
     let provider = model.provider;
-    let history = available.measured_times(request.project.as_ref());
+    let measuring = available.measuring(request.project.as_ref());
+    let history = tokio::task::spawn_blocking(measuring)
+        .await
+        .context("measuring the folders' step times")?;
     let mut base = prompt_with_times(request, available, &history);
     if let Some(change) = &request.change {
         // The prompt has the model change only what the note asks, so the answers are part of it.
@@ -2445,7 +2453,7 @@ mod tests {
         };
         assert_eq!(
             draft(&f.available).await,
-            [Some(20 * 60), Some(50 * 60), Some(12 * 60), None]
+            [Some(20 * 60), None, Some(12 * 60), None]
         );
         f.available.conventions.repos.push(RepoConventions {
             folder: "app".into(),
@@ -2459,7 +2467,7 @@ mod tests {
         });
         assert_eq!(
             draft(&f.available).await,
-            [Some(3600), Some(50 * 60), Some(30 * 60), None]
+            [Some(3600), None, Some(30 * 60), None]
         );
 
         let project = Project::new("shop", &["github.com/acme/app".into()], &[], None).unwrap();

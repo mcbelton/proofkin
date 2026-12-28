@@ -1849,7 +1849,7 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&id, &state, None);
                     states.insert(id.clone(), state);
                     ctx.retro.started(&id, &peer);
-                    ctx.ledger.placed(&id, &peer, Some(sent.task_id));
+                    ctx.ledger.placed_to_go_on(&id, &peer, Some(sent.task_id));
                     task_ids.insert(id.clone(), sent.task_id);
                     let report = ctx.retro.clone().reporting(id.clone(), progress_tx.clone());
                     let report = ctx.ledger.watching(&id, report);
@@ -2059,6 +2059,8 @@ pub(crate) async fn run_plan_reporting(
                 let fail = |error: String| StepState::failed(None, error);
                 // What its card says while it is done again for a sign-off's changes.
                 let mut again: Option<String> = None;
+                // Whether it goes on from what its placement before this one left (#4402).
+                let mut goes_on = false;
                 // Where it runs, when that needs saying (see [`Choice`]).
                 let mut note: Option<String> = None;
                 // What its peer's release can't do of what it asks (see `skips`).
@@ -3177,6 +3179,7 @@ pub(crate) async fn run_plan_reporting(
                             task.fan_in = None;
                             started_from = None;
                             patch_from = Some(step.id.clone());
+                            goes_on = true;
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
@@ -3185,6 +3188,7 @@ pub(crate) async fn run_plan_reporting(
                         && let Some(retried) = ctx.retries.of(&step.id)
                     {
                         task.prompt = format!("{}\n\n{}", task.prompt, retried.prompt());
+                        goes_on = true;
                     }
                     // Of `.proofkin/`, the earlier work it starts from may change the files the
                     // steps that made it changed and named, as the plan allowed them to (#2795,
@@ -3274,6 +3278,7 @@ pub(crate) async fn run_plan_reporting(
                                     );
                                 }
                                 if let Some(takeover) = &mut ask.takeover {
+                                    goes_on = true;
                                     let queued =
                                         routes.get(&step.id).and_then(|route| route.queued_request);
                                     skipped.extend(takeover.lost_request(&peer, queued));
@@ -3584,7 +3589,11 @@ pub(crate) async fn run_plan_reporting(
                 states.insert(step.id.clone(), state);
                 let id = step.id.clone();
                 ctx.retro.started(&id, &peer_name);
-                ctx.ledger.placed(&id, &peer_name, sent_task);
+                if goes_on {
+                    ctx.ledger.placed_to_go_on(&id, &peer_name, sent_task);
+                } else {
+                    ctx.ledger.placed(&id, &peer_name, sent_task);
+                }
                 if let Some(task) = sent_task {
                     task_ids.insert(id.clone(), task);
                 }
@@ -5922,6 +5931,7 @@ mod tests {
     /// member that kept its work, with twice its timeout, its card saying so.
     #[tokio::test]
     async fn a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout() {
+        use crate::run_ledger::{Ledger, RunLedger, TaskEnd};
         let agent = boss_with(
             r#"{ "name": "w", "trust": { "own": true },
                  "hello": { "capabilities": ["copilot"],
@@ -5941,10 +5951,13 @@ mod tests {
         .unwrap();
         let retries = crate::plan::RunRetries::default();
         let (updates, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
         let run = {
             let (agent, retries) = (agent.clone(), retries.clone());
+            let ledger = Ledger::open(dir.path(), "run-1", None);
             tokio::spawn(async move {
                 let ctx = RunContext {
+                    ledger,
                     retries,
                     ..RunContext::default()
                 };
@@ -6011,6 +6024,13 @@ mod tests {
             |s| failed(s, "a", "2s"),
         )
         .await;
+        // The ledger says the second try went on from the first's work (#4402).
+        let ledger = RunLedger::load(dir.path(), "run-1").unwrap();
+        let tries: Vec<_> = (ledger.steps["a"].executions.iter())
+            .map(|task| (task.end, task.continues))
+            .collect();
+        let timed_out = Some(TaskEnd::TimedOut);
+        assert_eq!(tries, [(timed_out, false), (timed_out, true)]);
         run.abort();
         agent.shutdown().await;
     }

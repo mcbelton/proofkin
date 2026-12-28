@@ -3,7 +3,7 @@
     {
       "id": "PLAN-CONVENTIONS-ROLE-TIMEOUTS-1",
       "area": "plans",
-      "claim": "Repository plan conventions set independent minimum timeouts for code, docs, review, join and pull request steps (#4402). The drafter sees the settings and the plan check warns about shorter timeouts with a fix. Drafts apply the floors even without run history, preserve longer timeouts and leave unrelated steps alone. A join gains five minutes for each branch past three, and generated joins and pull requests get their own floors. A bad value is reported and only that key is left out.",
+      "claim": "Repository plan conventions set independent minimum timeouts for code, docs, review, join and pull request steps (#4402). The drafter sees the settings and the plan check warns about shorter timeouts with a fix. Drafts apply the floors even without run history, preserve longer timeouts and leave unrelated steps alone. A step without a timeout gets one only where its default is shorter. A join gains five minutes for each branch past three, and generated joins get their floor where it is over their default hour. A bad value is reported and only that key is left out.",
       "tests": [
         "lib::plan::conventions::plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use",
         "lib::plan::conventions::an_unusable_convention_value_leaves_out_only_that_key_and_says_why_once",

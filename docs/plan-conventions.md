@@ -50,11 +50,11 @@ models: docs claude-sonnet-5.5 high, design max
 | `wait: overlapping` (or `off`) | v0.56.1 | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | v0.56.5 | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | v0.56.1 | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
-| `code_timeout: 90m` | v0.56.43 | Minimum for code steps ([Timeouts by role](#timeouts-by-role)) | `timeout=` on code steps |
-| `docs_timeout: 30m` | v0.56.43 | Minimum for documentation steps | `timeout=` on docs steps |
-| `review_timeout: 75m` | v0.56.43 | Minimum for review steps | `timeout=` on reviews |
-| `fan_in_timeout: 45m` | v0.56.39 | Minimum for [fan-in (join) steps](evidence-driven-development.md#fan-in-steps) for up to three branches. Each branch past three adds 5 minutes ([A fan-in's timeout](#a-fan-ins-timeout)) | `timeout=` on joins, including those added before a pull request |
-| `ship_timeout: 3h` | v0.56.43 | Minimum for pull request steps | `timeout=` on pull request steps, including those the conventions add |
+| `code_timeout: 90m` | v0.56.43 | Minimum for code steps ([Timeouts by role](#timeouts-by-role)) | `timeout=` on code steps with a shorter limit |
+| `docs_timeout: 30m` | v0.56.43 | Minimum for documentation steps | `timeout=` on docs steps with a shorter limit |
+| `review_timeout: 75m` | v0.56.43 | Minimum for review steps | `timeout=` on reviews with a shorter limit |
+| `fan_in_timeout: 45m` | v0.56.39 | Minimum for [fan-in (join) steps](evidence-driven-development.md#fan-in-steps) for up to three branches. Each branch past three adds 5 minutes ([A fan-in's timeout](#a-fan-ins-timeout)) | `timeout=` on joins with a shorter limit, including those added before a pull request |
+| `ship_timeout: 3h` | v0.56.43 | Minimum for pull request steps | A longer `timeout=` on pull request steps that set a shorter one |
 | `pr_labels: a, b` | v0.56.6 | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
 | `flaky: a, b` | v0.56.38 | Extra [known flaky tests](#known-flaky-tests) by test ID, such as `pull_reviews::a_test` | None: the folder's agent reads them when a pull request's check fails |
 | `models: kind model effort, ...` | v0.56.16 | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
@@ -109,9 +109,11 @@ checks as they are.
 Issue [#4402](https://github.com/mcbelton/proofkin/issues/4402). Each timeout setting is
 optional. Give it one positive time, as for `timeout=` (such as `90m` or `2h`, at most `7d`).
 The minimum applies even in a new folder with no measured times. The drafter is told each
-minimum, and Proofkin fills in missing timeouts and raises shorter ones in the draft. A
-longer `timeout=` stays. For a plan you write by hand, the plan check warns and offers a fix
-instead of changing the plan.
+minimum, and Proofkin raises shorter timeouts in the draft. A longer `timeout=` stays. A
+step without a `timeout=` gets one only when its default is shorter than the minimum: a
+Copilot step, which has an hour, with a minimum over an hour. Claude, Codex and pull request
+steps have no limit by default, so they get none: it would only shorten them. For a plan you
+write by hand, the plan check warns and offers a fix instead of changing the plan.
 
 A pull request step is **ship**. Among model steps in the folder, one that applies several
 steps' work (`apply=a,b`) is a **join**. Naming a step `join` alone doesn't make it one.
@@ -135,11 +137,13 @@ review_timeout: 60m
 
 - The floor applies without measured times. It holds for a role with fewer than 10 passing
   steps in the folder too, where there is no p90 to go by.
-- It never lowers a longer timeout: a step whose `timeout=` is above the floor keeps it.
+- It never lowers a longer timeout: a step whose `timeout=` is above the floor keeps it, and
+  a step with no limit stays without one.
 - Where the folder has a [measured p90](plans.md) for the role, the draft uses the higher
   of the floor and the p90 rounded up to a multiple of 5 minutes, up to `7d`. A p90 of
   73 minutes with `review_timeout: 60m` gives a review at least 75 minutes; a p90 of 40
-  minutes gives it at least 60.
+  minutes gives it at least 60. Like the floor, it adds no `timeout=` to a step whose
+  default is at least as long.
 - A bad value leaves out just that key, as for `fan_in_timeout:`.
 
 ### A fan-in's timeout
@@ -160,7 +164,7 @@ A fan-in of N branches then needs at least `fan_in_timeout` plus 5 minutes for e
 past three: 45 minutes for up to three branches, 55 for five, 65 for seven. The branches are
 the steps it names in `apply=`; one that it only runs `after` doesn't count. The drafter tells
 the model this rule, and a join that the conventions add before a pull request step gets that
-`timeout=`.
+`timeout=` when it is over the hour the join has by default.
 
 The plan check warns when a fan-in step's effective timeout is shorter than that. The
 effective timeout is the step's own `timeout=`, or the default step timeout when it sets none:
@@ -242,7 +246,7 @@ the clone as it is. See
    - Each model step in the folder gets the conventions' `verify=` checks it doesn't
      already have.
    - Each step with a [minimum timeout for its role](#timeouts-by-role) gets at least that
-     much time.
+     much time. One whose default is long enough, or that has no limit, gets no `timeout=`.
    - The plan gets the conventions' `checks:` line, unless it already has one or two
      folders' conventions disagree.
    - With `wait: overlapping`, the plan gets a `wait:` line for each plan running on this
@@ -635,7 +639,7 @@ editor), and in the console's `/plan`.
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | With `checks: ci` and a `verify:` without `test` or `claims`, a model step runs the whole suite (`verify=test` or `verify=claims`). The warning names the step, and the plan's `// decision:` line that says why, if it has one ([The whole suite in CI](#the-whole-suite-in-ci)) | `(checks: ci)` | **Remove verify=...**, when the step keeps other checks |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
-| In a folder whose conventions ship through pull requests (`checks: ci` or `pr_labels:`), no step opens a pull request: the warning says the work stays on the workers' branches | `(checks: ci)`, else `(pr_labels: windows)` | **Open a pull request on #devboxes:folder**, which adds `ship after <its last steps> pr #devboxes:folder labels=windows <title>`; work on separate branches is joined first (`join after a,b #devboxes:folder apply=a,b verify=... Join the work of a and b`, with the `timeout=` that `fan_in_timeout:` gives it), and the pull request comes after the join and the last steps. None when no such plan parses |
+| In a folder whose conventions ship through pull requests (`checks: ci` or `pr_labels:`), no step opens a pull request: the warning says the work stays on the workers' branches | `(checks: ci)`, else `(pr_labels: windows)` | **Open a pull request on #devboxes:folder**, which adds `ship after <its last steps> pr #devboxes:folder labels=windows <title>`; work on separate branches is joined first (`join after a,b #devboxes:folder apply=a,b verify=... Join the work of a and b`, with the `timeout=` that `fan_in_timeout:` gives it when that is over an hour), and the pull request comes after the join and the last steps. None when no such plan parses |
 | A step's effective timeout (its `timeout=`, or when it sets none, an hour for a Copilot model step and no limit for Claude, Codex and pull requests) is shorter than [its role's minimum](#timeouts-by-role). No warning for a role without a minimum. | The setting, e.g. `(review_timeout: 75m)` or `(fan_in_timeout: 45m)` | **Set timeout=...**, the minimum for the role, including any extra time for a join's branches. None when that is longer than the 7 days a `timeout=` may be: the warning says so |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
 | A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
