@@ -684,11 +684,13 @@ function workerOfferTools(offer) {
 }
 
 /// Worker `w`'s MCP servers as the dialog sends them: one that has every tool names those its
-/// folder's offer knows. Those of its data folder aren't set here.
+/// folder's offer knows and those it has stopped offering. Those of its data folder aren't set
+/// here.
 function workerGiven(w) {
   return (w?.mcp ?? []).filter(({ folder }) => folder !== "data").map(({ folder, server, tools, changes = false }) => {
     const known = workerOfferTools(workerOffers(folder).find((o) => o.server === server));
-    const named = tools ?? [...known.reads, ...(changes ? known.changes : [])];
+    const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server)?.tools ?? [];
+    const named = tools ?? [...known.reads, ...(changes ? known.changes : []), ...gone];
     return { folder, server, ...(named.length ? { tools: named } : {}), changes };
   });
 }
@@ -1184,6 +1186,7 @@ async function saveWorker() {
     if (!showing()) return;
     const changedSince = JSON.stringify(workerChanges()) !== body;
     edit.start = saved;
+    edit.given = (changes.mcp ?? edit.given).filter(({ folder }) => saved.folders.includes(folder));
     if (changedSince) error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
     else dialog.close();
   });

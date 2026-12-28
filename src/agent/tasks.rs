@@ -153,6 +153,103 @@ impl Inner {
         ))
     }
 
+    /// The MCP servers `names` of folder `share` as a task from `id`, with `access` there, may
+    /// use them now. Fails, saying why, when it may not use one of them.
+    fn servers_now(
+        &self,
+        id: &EndpointId,
+        share: &Share,
+        access: Access,
+        names: &[String],
+    ) -> Result<BTreeMap<String, McpServer>> {
+        let mut mcp = BTreeMap::new();
+        if names.is_empty() {
+            return Ok(mcp);
+        }
+        let own = self.own();
+        let (entry, trust) = {
+            let live = self.trust.lock().unwrap();
+            let entry = live
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow!("not on the allowlist"))?;
+            (entry, self.trust_now(&live))
+        };
+        let name = &entry.name;
+        let ours = trust.owns(&own, &entry.id);
+        let squads = self.squads();
+        for server in names {
+            let Some(def) = share.mcp.get(server) else {
+                bail!(
+                    "folder '{}' on {} offers no MCP server named '{server}'",
+                    share.name,
+                    self.name
+                );
+            };
+            let def = self.offered_now(&share.name, server, def, &entry, ours)?;
+            // It runs with the owner's credentials: another person's peer must be named.
+            if !crate::shares::mcp_usable_by(&def, &entry, &trust, &own, &squads) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
+                     owner hasn't named {} among the peers that may use it: they can \
+                     with `proofkin mcp peers {} {server} {name} --add`",
+                    share.name,
+                    self.name,
+                    trust
+                        .other_person_label(&own, &entry.id)
+                        .unwrap_or_else(|| name.to_owned()),
+                    share.name
+                );
+            }
+            if !def.allows(access) {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} needs {} access; {name} has {access}",
+                    share.name,
+                    self.name,
+                    def.access
+                );
+            }
+            if def.paused || def.plugin_off {
+                bail!(
+                    "MCP server '{server}' in '{}' on {} is paused by its owner",
+                    share.name,
+                    self.name
+                );
+            }
+            if def.workiq {
+                // Work IQ through this agent's gateway, with its owner's work data.
+                if self.workiq_gateway.is_none() {
+                    bail!(
+                        "MCP server '{server}' in '{}' is Work IQ, which {} doesn't serve",
+                        share.name,
+                        self.name
+                    );
+                }
+                // Microsoft 365 content stays on company-managed machines, as this agent
+                // tells its bosses its machine is (#2311).
+                let management = self.device.management();
+                if let Some(machine) = crate::work_guard::not_managed(management) {
+                    let fix = match management {
+                        crate::device::Management::Unknown => {
+                            "; if it is company-managed, run `proofkin agent device managed` \
+                             there and start its agent again"
+                        }
+                        _ => "",
+                    };
+                    bail!(
+                        "MCP server '{server}' in '{}' is Work IQ, and {} is {machine}: {}{fix}",
+                        share.name,
+                        self.name,
+                        crate::work_guard::M365_STAYS
+                    );
+                }
+                self.workiq_audience(id, name)?;
+            }
+            mcp.insert(server.clone(), def);
+        }
+        Ok(mcp)
+    }
+
     /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
     /// its owner's accounts for a task from `id`; returns where and with what access it may
     /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
@@ -162,7 +259,7 @@ impl Inner {
         task: &LlmTask,
         run: &mut TaskRun,
     ) -> Result<(TaskContext, Share)> {
-        let (entry_id, name, can_delegate, per_hour, grant, granted_shares, entry) = {
+        let (entry_id, name, can_delegate, per_hour, grant, granted_shares) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
@@ -175,7 +272,6 @@ impl Inner {
                 peer.tasks_per_hour,
                 peer.access,
                 peer.shares.clone(),
-                peer.clone(),
             )
         };
         if !can_delegate {
@@ -318,82 +414,7 @@ impl Inner {
         if let Err(e) = crate::evidence::marked_use(&task.prompt, &task.m365) {
             bail!("{} refused the task: {e:#}", self.name);
         }
-        let mut mcp = BTreeMap::new();
-        let squads = if task.mcp.is_empty() {
-            crate::plan::SquadStore::default()
-        } else {
-            self.squads()
-        };
-        for server in &task.mcp {
-            let Some(def) = share.mcp.get(server) else {
-                bail!(
-                    "folder '{}' on {} offers no MCP server named '{server}'",
-                    share.name,
-                    self.name
-                );
-            };
-            let ours = trust.owns(&own, &entry_id);
-            let def = &self.offered_now(&share.name, server, def, &entry, ours)?;
-            // It runs with the owner's credentials: another person's peer must be named.
-            if !crate::shares::mcp_usable_by(def, &entry, &trust, &own, &squads) {
-                bail!(
-                    "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
-                     owner hasn't named {} among the peers that may use it: they can \
-                     with `proofkin mcp peers {} {server} {name} --add`",
-                    share.name,
-                    self.name,
-                    trust
-                        .other_person_label(&own, &entry_id)
-                        .unwrap_or_else(|| name.to_owned()),
-                    share.name
-                );
-            }
-            if !def.allows(access) {
-                bail!(
-                    "MCP server '{server}' in '{}' on {} needs {} access; {name} has {access}",
-                    share.name,
-                    self.name,
-                    def.access
-                );
-            }
-            if def.paused || def.plugin_off {
-                bail!(
-                    "MCP server '{server}' in '{}' on {} is paused by its owner",
-                    share.name,
-                    self.name
-                );
-            }
-            if def.workiq {
-                // Work IQ through this agent's gateway, with its owner's work data.
-                if self.workiq_gateway.is_none() {
-                    bail!(
-                        "MCP server '{server}' in '{}' is Work IQ, which {} doesn't serve",
-                        share.name,
-                        self.name
-                    );
-                }
-                // Microsoft 365 content stays on company-managed machines, as this agent
-                // tells its bosses its machine is (#2311).
-                let management = self.device.management();
-                if let Some(machine) = crate::work_guard::not_managed(management) {
-                    let fix = match management {
-                        crate::device::Management::Unknown => {
-                            "; if it is company-managed, run `proofkin agent device managed` \
-                             there and start its agent again"
-                        }
-                        _ => "",
-                    };
-                    bail!(
-                        "MCP server '{server}' in '{}' is Work IQ, and {} is {machine}: {}{fix}",
-                        share.name,
-                        self.name,
-                        crate::work_guard::M365_STAYS
-                    );
-                }
-                self.workiq_audience(id, &name)?;
-            }
-            mcp.insert(server.clone(), def.clone());
-        }
+        let mcp = self.servers_now(id, &share, access, &task.mcp)?;
         if !mcp.is_empty() && task.provider == Provider::Codex {
             bail!("Codex tasks can't use MCP servers; ask for copilot or claude");
         }
@@ -843,6 +864,21 @@ impl Inner {
             ready
                 .await
                 .expect("a queued task stays until scheduled or cancelled");
+            // While it waited, the owner may have taken back what their folder gave this worker.
+            let given: Vec<String> = ctx
+                .mcp
+                .iter()
+                .filter(|(_, def)| def.given_from.is_some())
+                .map(|(name, _)| name.clone())
+                .collect();
+            match self.servers_now(id, &share, ctx.access, &given) {
+                Ok(now) => ctx.mcp.extend(now),
+                Err(e) => {
+                    // Refused after all: nothing of it ran.
+                    run.granted = None;
+                    return Err(e);
+                }
+            }
             self.attempt_task(
                 executor.as_ref(),
                 id,

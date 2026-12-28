@@ -794,10 +794,10 @@ What a digital worker is, and what it does:
     doesn't offer, or one your folder stopped offering, stays while `mcp` is left out, and has to
     be left out of the list once you send it. The dialog shows it as *not offered now*.
   - A server given from your folder stays held to what that folder offers. Each task gets only
-    the tools, and Work IQ's changes, that the folder offers when the task starts, at the
-    stricter access and with the argument rules of both. A task that asks for a server you have
-    paused or removed since, whose plugin you turned off or whose folder you no longer share is
-    refused; offer it again and it works again. So is a task from
+    the tools, and Work IQ's changes, that the folder offers when the task starts (after any
+    wait for a slot), at the stricter access and with the argument rules of both. A task that
+    asks for a server you have paused or removed since, whose plugin you turned off or whose
+    folder you no longer share is refused; offer it again and it works again. So is a task from
     [another person's peer](security-model.md#other-peoples-peers-use-a-server-as-you) that your
     folder's offer no longer names, by your allowlist and squads, even if the worker's copy of
     the offer still does. How the server is started or reached (its

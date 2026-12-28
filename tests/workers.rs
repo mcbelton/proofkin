@@ -2232,6 +2232,150 @@ impl Executor for Given {
     }
 }
 
+/// [`Given`], whose tasks that say "hold" keep their slots until they are let go.
+struct Holding {
+    given: Given,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl Executor for Holding {
+    fn providers(&self) -> Vec<Provider> {
+        self.given.providers()
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.prompt == "hold" {
+            self.go.acquire().await?.forget();
+            return Ok(Ran::new("held", None));
+        }
+        self.given.execute(task, ctx).await
+    }
+}
+
+/// A task that waits for a slot gets what its owner's folder offers once it has one, not what it
+/// offered when the task came: a tool taken off meanwhile is gone, and a server that is paused,
+/// or no longer names the task's peer, has it refused before anything of it runs.
+#[tokio::test]
+async fn a_queued_task_of_a_worker_gets_only_what_is_still_offered_when_it_starts() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("queueing-owner", folders.path());
+    let offering = |tools: &[&str], paused: bool, peers: &[&str]| {
+        let tickets = json!({
+            "command": "ticket-server", "access": "read-only",
+            "tools": tools, "paused": paused, "peers": peers,
+        });
+        offer(&owner, "desk", json!({ "tickets": tickets }));
+    };
+    let whole = || offering(&["read", "close"], false, &["bob-laptop"]);
+    whole();
+    let (agent, _, ui) = owner_with_stand_ins("queueing-owner", bin.path()).await;
+    let spec = json!({
+        "name": "queueing-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets" }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("queueing-helper").unwrap();
+    let bob_key = SecretKey::generate();
+    let boss = helper.trust().unwrap().peers[0].clone();
+    let mut bob_there = boss.clone();
+    bob_there.name = "bob-laptop".into();
+    bob_there.id = bob_key.public();
+    bob_there.addrs.clear();
+    bob_there.own = false;
+    for profile in [&helper, &owner] {
+        profile
+            .update_trust(|trust| {
+                trust.allow(bob_there.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let model = Arc::new(Holding {
+        given: Given::default(),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let mut config = local("queueing-helper", helper.identity().unwrap());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(model.clone());
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper);
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut knows = boss;
+    knows.name = "queueing-helper".into();
+    knows.id = worker.id();
+    knows.addrs.clear();
+    let mut config = local("bob-laptop", bob_key);
+    config.trust.allow(knows);
+    let (bob, _) = Agent::bind(config).await.unwrap();
+    for peer in [&agent, &bob] {
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+    }
+    // What becomes of a task of `peer` that asks for the server and waits while `change` is made.
+    let queued = async |peer: &Agent, change: &dyn Fn()| {
+        let send = |prompt: &str, mcp: &[&str]| {
+            let mut task = LlmTask::new(Provider::Copilot, prompt).in_share("desk");
+            task.mcp = mcp.iter().map(|&server| server.to_owned()).collect();
+            peer.send_task(worker.id(), task, None).unwrap()
+        };
+        let load = |running: u32, queued: u32| {
+            peer.peers().iter().any(|p| {
+                let at = |load: proofkin::agent::PeerLoad| {
+                    (load.running, load.queued) == (running, queued)
+                };
+                p.id == worker.id() && p.load.is_some_and(at)
+            })
+        };
+        whole();
+        let holds = [send("hold", &[]), send("hold", &[])];
+        until("both slots are taken", || load(2, 0)).await;
+        let waits = send("Close ticket 7.", &["tickets"]);
+        until("the task waits", || load(2, 1)).await;
+        change();
+        model.go.add_permits(holds.len());
+        for hold in holds {
+            assert!(hold.finish(|_| {}).await.unwrap().ok);
+        }
+        let done = waits.finish(|_| {}).await.unwrap();
+        until("the slots are free", || load(0, 0)).await;
+        let given = model.given.0.lock().unwrap().pop();
+        assert_eq!((done.ok, done.refused), (given.is_some(), given.is_none()));
+        given
+            .map(|given| given["tickets"].tools.clone())
+            .ok_or(done.output)
+    };
+
+    let both = Ok(vec!["read".to_owned(), "close".to_owned()]);
+    assert_eq!(queued(&bob, &|| {}).await, both);
+    let narrowed = || offering(&["read"], false, &["bob-laptop"]);
+    assert_eq!(queued(&agent, &narrowed).await, Ok(vec!["read".to_owned()]));
+    let paused = || offering(&["read", "close"], true, &["bob-laptop"]);
+    let why = queued(&agent, &paused).await.unwrap_err();
+    assert!(why.contains("isn't offered now by its owner's"), "{why}");
+    let unnamed = || offering(&["read", "close"], false, &[]);
+    let why = queued(&bob, &unnamed).await.unwrap_err();
+    assert!(why.contains("doesn't name bob-laptop now"), "{why}");
+    bob.shutdown().await;
+    worker.shutdown().await;
+    agent.shutdown().await;
+}
+
 /// A worker's next task gets no more of a server than its owner's folder offers then: a tool
 /// taken off is gone, and a server that is paused, whose plugin is off, that is removed or whose
 /// folder isn't shared is refused, and `GET /api/workers` says so each time. What is offered

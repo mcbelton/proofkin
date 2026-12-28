@@ -359,6 +359,35 @@ async function editing() {
   answers[PATCH] = saved(full);
   assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { role: "Reviews" }]]);
 
+  // One given every tool keeps those its folder has stopped offering, each to be taken off.
+  const every = {
+    ...full, folders: ["docs"], mcp: [{ folder: "docs", server: "workiq", changes: true }],
+    mcp_gone: [{ folder: "docs", server: "workiq", all: false, tools: ["fetch", "create_entity"], changes: true }],
+  };
+  const asking = FOLDERS.map((f) => (f.name === "docs" ? { ...f, mcp: [{ ...f.mcp[0], tools: ["ask"] }] } : f));
+  await openEdit(every, { folders: asking });
+  assert.deepEqual(servers("docs"), [["*workiq", "*ask", "*fetch", "*create_entity"]]);
+  assert.equal(chip("docs", "workiq", "fetch"), "fetch (not offered now)");
+  assert.deepEqual(await send(), [], "as it is, nothing changed");
+  await openEdit(every, { folders: asking });
+  await press(toolBox("docs", "workiq", "fetch"), false);
+  await press(changesBox("docs", "workiq"), false);
+  answers[PATCH] = saved(every);
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { mcp: [{ folder: "docs", server: "workiq", tools: ["ask"], changes: false }] }]]);
+
+  // A server taken off while the save that gave it is on its way is taken off by the next Save.
+  const plain = { ...full, mcp: [] };
+  await openEdit(plain);
+  await press(serverBox("app", "tickets"), true);
+  answers[PATCH] = async (body) => {
+    if (body.mcp.length) await press(serverBox("app", "tickets"), false);
+    return { ...plain, ...body };
+  };
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { mcp: [TICKETS] }]]);
+  assert.ok($("#worker-dialog").open);
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { mcp: [] }]]);
+  assert.ok(!$("#worker-dialog").open);
+
   // One made private is still its owner's, but isn't followed: it says that, not that it was deleted.
   await openEdit({ ...bare, skills_gone: ["release"] });
   assert.deepEqual(skills(), ["code-review", "*release"]);
