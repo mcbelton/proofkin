@@ -2144,7 +2144,7 @@ of the last 40 passing steps in each [role](plan-conventions.md#timeouts-by-role
 members ([#4402](https://github.com/mcbelton/proofkin/issues/4402)). The boss reads the
 [run ledgers](run-ledger.md), counting only the placement that passed, not earlier tries
 or work reused on resume. It uses the time charged to `timeout=`. Where the ledger lacks
-that clock reading, it estimates from model, CI and other task time, excluding queue,
+that clock reading, or the boss restarted during the task, it estimates from model, CI and other task time, excluding queue,
 pause, sleep and post-model check time. That estimate can't separate out merge holds
 or time merging the base branch. Missing or unreadable records are skipped.
 

@@ -3,7 +3,7 @@
     {
       "id": "PLAN-ROLE-TIMES-1",
       "area": "plans",
-      "claim": "For each folder, Proofkin measures the last 40 passing code, docs, join, review and ship steps per role across members (#4402). It uses the same roles as for new plan steps, reports the median, nearest-rank p90 and count only from ten passes on, and rounds measured times up to five-minute timeout boundaries. The ledger records the time charged to a task's timeout, excluding held merges. Where that reading is absent, model, CI and other task time approximate it. Missing or damaged ledgers and reused work on resume are skipped. Reads stop when older ledgers can't change any requested window, and unchanged samples are cached.",
+      "claim": "For each folder, Proofkin measures the last 40 passing code, docs, join, review and ship steps per role across members (#4402). It uses the same roles as for new plan steps, reports the median, nearest-rank p90 and count only from ten passes on, and rounds measured times up to five-minute timeout boundaries. The ledger records the time charged to a task's timeout, excluding held merges. Where that reading is absent, or covers only the time since a boss restart, model, CI and other task time approximate it. Missing or damaged ledgers and reused work on resume are skipped. Reads stop when older ledgers can't change any requested window, and unchanged samples are cached.",
       "tests": [
         "lib::plan::role_times::plans_and_saved_steps_use_the_same_five_folder_roles",
         "lib::plan::role_times::ten_passes_in_one_folder_are_needed_and_only_the_passing_task_counts",

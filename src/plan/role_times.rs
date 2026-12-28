@@ -103,16 +103,17 @@ struct SavedStep {
 }
 
 /// The passing task's end and running time. Each placement has its own timeout clock;
-/// neither an earlier placement nor a step reused on resume counts here. For old ledgers
-/// and unclocked work, approximate the clock from the execution's awake, non-wait parts.
+/// neither an earlier placement nor a step reused on resume counts here. For old ledgers,
+/// unclocked work and tasks taken up again after a boss restart (which starts their clock
+/// afresh), approximate the clock from the execution's awake, non-wait parts.
 fn passed(run: &str, step: &StepLedger) -> Option<(u64, u64)> {
     let task = step.executions.last()?;
     if step.ended != Some(StepEnd::Done) || task.run != run || task.end != Some(TaskEnd::Finished) {
         return None;
     }
     let ms = match task.counted_ms {
-        Some(ms) => ms,
-        None => {
+        Some(ms) if !task.resumed_after_restart => ms,
+        _ => {
             let split = &task.split;
             let ms = split
                 .model_ms
@@ -398,7 +399,14 @@ mod tests {
         assert!(for_folder(runs, "app").is_empty());
         let work = "patch @dev:app Fix it";
         for n in 2..=10 {
-            fixture(runs, n, work, |_| {});
+            fixture(runs, n, work, |ledger| {
+                if n == 9 {
+                    // Its clock started afresh when the boss restarted; its split went on.
+                    let step = ledger.steps.get_mut("patch").unwrap();
+                    step.executions[0].resumed_after_restart = true;
+                    step.executions[0].counted_ms = Some(MIN);
+                }
+            });
         }
         fixture(runs, 11, "patch @dev:web Fix it", |_| {});
         for (n, ended, end) in [
