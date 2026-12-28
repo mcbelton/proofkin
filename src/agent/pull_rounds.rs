@@ -31,8 +31,8 @@ use crate::pulls::maintenance::{
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
 use crate::pulls::{
-    CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
-    RoundRequest, TRY_ANOTHER_ROUND, Updated,
+    CiLog, CommitStatus, Conflict, FailedCheck, LogWait, Opened, PullHead, PullRequestAsk,
+    PullRequests, RoundRequest, TRY_ANOTHER_ROUND, Updated,
 };
 use crate::shares::{Share, effective_access};
 use crate::step_activity::EventKind;
@@ -193,6 +193,7 @@ impl CiWork {
             FlakeRerun::No => None,
             FlakeRerun::Reran(jobs) => Some(Self::Reran(jobs)),
             FlakeRerun::Waiting(note) => Some(Self::Waiting(note)),
+            FlakeRerun::ForLog(what) => Some(Self::Waiting(format!("waiting for {what}"))),
             FlakeRerun::Person(why) => Some(Self::Person(why)),
         }
     }
@@ -1963,6 +1964,12 @@ impl Inner {
             let unread_flakes = |error: anyhow::Error| {
                 CiWork::Waiting(format!("couldn't read known flaky tests: {error:#}"))
             };
+            let say_wait = |note: &str| report(&format!("{round}: {note}"));
+            let queued_wait = LogWait {
+                head: &tip.commit,
+                failed: queued,
+                report: &say_wait,
+            };
             // The logs of checks other than the first, and of checks found failing once the
             // round had its slot, with the attempts they are of: read without the slot, since
             // reading one can wait for its job's run to go on (#2968).
@@ -2007,8 +2014,7 @@ impl Inner {
             } else {
                 // Read the log before taking a model slot: it can wait for the failed job's run
                 // to go on (#2968).
-                let waits = |note: &str| report(&format!("{round}: {note}"));
-                let Some(mut log) = pulls.ci_log(&share.name, check, &waits).await? else {
+                let Some(mut log) = pulls.ci_log(&share.name, check, &queued_wait).await? else {
                     return Ok(passed(check).await);
                 };
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
@@ -2048,7 +2054,8 @@ impl Inner {
                         Err(error) => return Ok(unread_flakes(error)),
                     };
                     let others = if jobs.is_empty() { &[] } else { &queued[1..] };
-                    for failed in others {
+                    for (at, failed) in others.iter().enumerate() {
+                        let waits = LogWait { failed: &others[at..], ..queued_wait };
                         let Some(other) = pulls.ci_log(&share.name, failed, &waits).await? else {
                             return Ok(passed(failed).await);
                         };
@@ -2164,16 +2171,16 @@ impl Inner {
                 // It gives up its slot while it reads them, and takes one again after.
                 drop(slot);
                 let unread: Vec<FailedCheck> = failing.into_iter().filter(unread).collect();
-                for failed in unread {
-                    let waits = |note: &str| report(&format!("{round}: {note}"));
-                    let Some(log) = pulls.ci_log(&share.name, &failed, &waits).await? else {
-                        return Ok(passed(&failed).await);
+                for (at, failed) in unread.iter().enumerate() {
+                    let waits = LogWait { failed: &unread[at..], ..queued_wait };
+                    let Some(log) = pulls.ci_log(&share.name, failed, &waits).await? else {
+                        return Ok(passed(failed).await);
                     };
                     report(&format!(
                         "{round}: {} for failed check `{}`",
                         log.source, failed.name
                     ));
-                    waited.push((failed, log));
+                    waited.push((failed.clone(), log));
                 }
             };
             let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
@@ -2248,8 +2255,9 @@ impl Inner {
                     failures.push((failed, log));
                 }
                 // Each check it read now that failed for GitHub's reasons, and why: when every
-                // check that fails did, the first one's jobs run again once instead.
-                let github: Vec<String> = failures
+                // check that fails did, or failed only because those did, the first one's jobs
+                // run again once instead.
+                let github: Vec<(&FailedCheck, String)> = failures
                     .iter()
                     .enumerate()
                     .filter(|(at, (failed, _))| {
@@ -2257,15 +2265,36 @@ impl Inner {
                             && failed.on_actions()
                             && rerun_of(&failed.name).is_none()
                     })
-                    .filter_map(|(_, (_, log))| log.github_failure.clone())
+                    .filter_map(|(_, (failed, log))| Some((failed, log.github_failure.clone()?)))
                     .collect();
-                if github.len() == failures.len() {
-                    let (first, _) = &failures[0];
-                    let why = github[0].clone();
+                let causes: Vec<_> = github.iter().map(|(failed, _)| *failed).collect();
+                let following: Vec<_> = failures
+                    .iter()
+                    .filter(|(failed, log)| {
+                        log.github_failure.is_none() && failed.follows(log, &causes)
+                    })
+                    .map(|(failed, _)| failed)
+                    .collect();
+                if let Some((first, why)) = github.first()
+                    && github.len() + following.len() == failures.len()
+                {
                     match first.rerun(&repo, &creds).await? {
                         Rerun::Started => {
-                            let job = first.reran(format!("for GitHub's reasons ({why})"));
-                            return Ok(CiWork::Reran(vec![job]));
+                            // GitHub re-runs only that run's; another run's get their own look.
+                            let mut jobs: Vec<_> = github
+                                .iter()
+                                .filter(|(failed, _)| failed.same_run(first))
+                                .map(|(failed, why)| {
+                                    failed.reran(format!("for GitHub's reasons ({why})"))
+                                })
+                                .collect();
+                            jobs.extend(
+                                following
+                                    .iter()
+                                    .filter(|failed| failed.same_run(first))
+                                    .map(|failed| failed.reran_after()),
+                            );
+                            return Ok(CiWork::Reran(jobs));
                         }
                         Rerun::Waiting(_) => return Ok(waiting_to_rerun(&first.name)),
                         Rerun::AlreadyTried => reran.push((
