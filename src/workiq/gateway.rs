@@ -794,7 +794,7 @@ fn cut_note_statuses(result: &ToolResult, text: &str) -> String {
 
 /// Whether the answer has a `contentProtection` mark other than `allowed` anywhere (even
 /// inside fetched entities), or contains retrieval hits the content policy would withhold.
-fn withheld_anywhere(result: &ToolResult) -> bool {
+pub(super) fn withheld_anywhere(result: &ToolResult) -> bool {
     fn has_withholding_mark(value: &Value) -> bool {
         match value {
             Value::Object(map) => map.iter().any(|(key, v)| {

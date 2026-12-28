@@ -6,6 +6,57 @@ let workiqChecking = false;
 const WORKIQ_RESULT = { ok: ["done", "Passed"], failed: ["failed", "Failed"], skipped: ["skipped", "Skipped"] };
 const WORKIQ_FIXER = { user: "you", admin: "admin", support: "support" };
 
+function workiqPeopleAvailable() {
+  return typeof workiq !== "undefined" && workiq?.people_search === true && !authLost
+    && workiq.signed_in && workiq.own && workiq.changes;
+}
+
+/** One directory read at a time across the page. Only the latest edit waits behind a read.
+ * Calls show(people, failed) only while current() says the text and destination still match.
+ * Call the returned cancel function, if any, when dismissing the list. */
+function searchWorkiqPeople(query, current, show) {
+  const search = searchWorkiqPeople;
+  search.pending?.cancel();
+  if (!query.trim() || !workiqPeopleAvailable()) return;
+  const account = workiq;
+  const job = {
+    cancel() {
+      clearTimeout(job.timer);
+      if (search.pending === job) search.pending = null;
+    },
+    async run() {
+      if (search.busy || search.pending !== job || job.timer !== null) return;
+      if (!workiqPeopleAvailable() || workiq.user !== account.user || !current()) return job.cancel();
+      search.busy = true;
+      let reply;
+      try {
+        // Keep prefixes out of URLs (including the browser's resource timings) and load caches.
+        reply = await api("/api/workiq/people", {
+          method: "POST", cache: "no-store", body: JSON.stringify({ q: query }),
+        });
+      } catch {
+        // A directory failure doesn't take away the local choices.
+        reply = null;
+      } finally {
+        search.busy = false;
+        if (reply?.available === false && workiq === account) workiq.people_search = false;
+        if (search.pending !== job) search.pending?.run();
+      }
+      if (search.pending !== job) return;
+      search.pending = null;
+      if (workiqPeopleAvailable() && workiq.user === account.user && current()) {
+        show(reply?.available === true ? reply.people : [], !reply);
+      }
+    },
+  };
+  search.pending = job;
+  job.timer = setTimeout(() => {
+    job.timer = null;
+    return job.run();
+  }, 400);
+  return job.cancel;
+}
+
 /** The Work IQ card: the account this agent uses for Microsoft 365 work context (a digital
  * worker may use its owner's), how it connects, and today's calls against its budgets. */
 async function loadWorkiq() {
@@ -271,6 +322,7 @@ async function signOutWorkiq() {
   if (!ok) return;
   try {
     await api("/api/workiq", { method: "DELETE" });
+    workiq.people_search = false;
     workiqReport = null;
     renderWorkiqChecks();
     toast("Signed out of Work IQ");

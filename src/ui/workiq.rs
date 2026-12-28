@@ -5,11 +5,13 @@
 //! profile as it is now, so a sign-in made in another process counts.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, AppState, bad_request, internal};
+use super::{ApiError, AppState, Shared, bad_request, chat, internal, is_local_request};
+use crate::device::{Management, management_of};
 use crate::profile::{Profile, WorkIqConnection};
 use crate::runs::one_line;
 use crate::workiq::account::{account_line, logout};
@@ -44,8 +46,16 @@ fn given(text: Option<String>) -> Option<String> {
 
 /// The account the agent uses (a digital worker may use its owner's), how it connects, and
 /// today's calls against the budgets.
-pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
-    let profile = s.profile_now();
+pub(super) async fn state(State(s): State<AppState>, req: Request) -> Json<Value> {
+    let current = s.info.profile.reload();
+    let allowed = current
+        .as_ref()
+        .is_ok_and(|profile| allows_people(&s, profile));
+    if !allowed {
+        forget_people(&s);
+    }
+    let people_search = allowed && is_local_request(&s, &req);
+    let profile = current.unwrap_or_else(|_| s.info.profile.clone());
     let (holder, account, not_used) = match profile.workiq_profile() {
         Ok(holder) => {
             let account = holder.config.workiq.clone();
@@ -81,6 +91,7 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
     let notices = Setting::of(&profile);
     Json(json!({
         "signed_in": account.is_some(),
+        "people_search": people_search,
         "line": account.as_ref().map(account_line),
         "connection": connection,
         "user": account.as_ref().map(|account| &account.upn),
@@ -103,6 +114,68 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
         "notices": notices.to_json(),
         "notices_line": notices.to.is_some().then(|| notices.describe()),
         "profile": profile.name,
+    }))
+}
+
+/// Only a direct tab on the owner's machine, with Next steps enabled. A digital worker
+/// cannot search even if its owner shares their Work IQ sign-in with it.
+fn allows_people(s: &Shared, profile: &Profile) -> bool {
+    s.agent.owner_id().is_none()
+        && s.info.profile.config.owner.is_none()
+        && profile.config.owner.is_none()
+        && profile.config.workiq.is_some()
+        && profile.config.workiq_changes.is_some()
+        && matches!(management_of(profile), Ok(Management::Managed))
+}
+
+/// Drops the searches' connection. A search still running drops it itself when it ends.
+fn forget_people(s: &Shared) {
+    if let Ok(mut kept) = s.people_search.try_lock() {
+        *kept = None;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeopleQuery {
+    q: String,
+}
+
+pub(super) async fn people(State(s): State<AppState>, req: Request) -> impl IntoResponse {
+    chat::no_store(find_people(&s, req).await)
+}
+
+async fn find_people(s: &Shared, req: Request) -> Result<Json<Value>, ApiError> {
+    let local = is_local_request(s, &req);
+    let query = Json::<PeopleQuery>::from_request(req, &()).await;
+    let off = || Json(json!({ "available": false, "people": [] }));
+    let current = s.info.profile.reload().ok();
+    let allowed = current.filter(|profile| allows_people(s, profile));
+    if allowed.is_none() {
+        forget_people(s);
+    }
+    let Some(profile) = allowed.filter(|_| local) else {
+        return Ok(off());
+    };
+    let Json(query) = query.map_err(|_| bad_request("Enter a name to search for."))?;
+    let mut kept = s
+        .people_search
+        .try_lock()
+        .map_err(|_| bad_request("A directory search is already running."))?;
+    // Work IQ errors can echo the search or its results.
+    let people = crate::workiq::people::search(&mut kept, &profile, &query.q)
+        .await
+        .map_err(|_| bad_request("Work IQ couldn't search the directory."));
+    // A sign-out or account change can race a slow directory reply.
+    if !profile.reload().is_ok_and(|current| {
+        current.config.workiq == profile.config.workiq && allows_people(s, &current)
+    }) {
+        *kept = None;
+        return Ok(off());
+    }
+    // With the day's searches used up, the page stops asking until it loads Work IQ again.
+    Ok(people?.map_or_else(off, |people| {
+        Json(json!({ "available": true, "people": people }))
     }))
 }
 
@@ -156,6 +229,7 @@ pub(super) async fn sign_out(State(s): State<AppState>) -> Result<Json<Value>, A
         )));
     }
     logout(&mut profile).map_err(internal)?;
+    forget_people(&s);
     s.system("info", "Work IQ signed out");
     Ok(Json(json!({ "signed_in": false })))
 }

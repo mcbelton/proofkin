@@ -643,6 +643,23 @@ function keepCases() {
     assert.equal(c.writeOption.getAttribute("aria-checked"), "true", what);
     assert.equal(p.document.activeElement, input, what);
   }
+  const input = p.$("#chat-input");
+  const c = p.mdPreview.attach(input, {});
+  const ana = { name: "Ana Ruiz", address: "ana@contoso.com" };
+  c.onValue = () => p.mdPreview.people(input, true, input.value.includes(ana.address) ? [ana] : []);
+  input.value = "Ask Ana Ruiz <ana@contoso.com>";
+  const chip = () => find(c.box, (n) => n.classList?.contains("md-person"));
+  assert.equal(chip().firstChild.textContent, ana.name);
+  assert.equal(chip().getAttribute("title"), ana.address);
+  assert.match(c.hint.textContent, /adds a person's address/);
+  c.show(true);
+  input.value = `Please ${input.value}`;
+  assert.ok(c.preview.textContent.includes(ana.address));
+  assert.ok(chip().textContent.includes(ana.address));
+  c.show(false);
+  assert.equal(input.value, "Please Ask Ana Ruiz <ana@contoso.com>");
+  input.value = "Ask Ana Ruiz";
+  assert.equal(chip(), undefined);
   return `keeps (${boxes.length} boxes)`;
 }
 

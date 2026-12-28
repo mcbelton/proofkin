@@ -26,6 +26,7 @@ pub mod gateway;
 pub mod import;
 pub mod login;
 pub mod notice;
+pub(crate) mod people;
 pub mod readable;
 pub mod stdio;
 pub mod write_check;

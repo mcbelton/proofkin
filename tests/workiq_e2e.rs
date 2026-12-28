@@ -53,6 +53,8 @@ struct Fake {
     grants: Mutex<Vec<String>>,
     /// The name and arguments of each tool call.
     calls: Mutex<Vec<(String, Value)>>,
+    /// How many MCP sessions were opened.
+    sessions: Mutex<usize>,
     /// The MCP result for `discover`, set by the catalog test.
     discover_result: Mutex<Value>,
 }
@@ -195,6 +197,38 @@ fn tool_answer(name: &str, arguments: &Value) -> Value {
 
     let fetched = arguments["entityUrls"][0].as_str().unwrap_or_default();
     let (structured, text) = match name {
+        "fetch" if fetched.starts_with("/users?") => {
+            let entity = if fetched.contains("startswith(displayName,'Ana')") {
+                json!({ "statusCode": 200, "data": { "value": [
+                    { "displayName": "Ana Ruiz", "jobTitle": "Design lead",
+                      "mail": "ana@contoso.com", "userType": "Member" },
+                    { "displayName": "Ana Moreno", "mail": null, "userType": "Member" },
+                    { "displayName": "[Ana](https://example.org)", "mail": "a@contoso.com",
+                      "userType": "Member" },
+                    { "displayName": "Ana", "jobTitle": "\u{202e}Lead", "mail": "b@contoso.com",
+                      "userType": "Member" },
+                    { "displayName": "Ana Guest", "mail": "ana@outside.example", "userType": "Guest" }
+                ] } })
+            } else if fetched.contains("startswith(displayName,'Blocked')") {
+                json!({ "statusCode": 200, "data": { "value": [
+                    { "displayName": "Blocked", "mail": "blocked@contoso.com",
+                      "userType": "Member", "contentProtection": "blocked" }
+                ] } })
+            } else if fetched.contains("startswith(displayName,'Team')") {
+                let rows: Vec<_> = (0..20)
+                    .map(|n| {
+                        json!({
+                            "displayName": format!("Team {n}"), "mail": format!("t{n}@contoso.com"),
+                            "userType": "Member",
+                        })
+                    })
+                    .collect();
+                json!({ "statusCode": 200, "data": { "value": rows } })
+            } else {
+                json!({ "statusCode": 403, "data": { "error": { "message": fetched } } })
+            };
+            (json!({ "results": [entity] }), String::new())
+        }
         "fetch" if fetched.starts_with("/me/chats") => (chats_answer(fetched), String::new()),
         "retrieve" => (
             json!({
@@ -293,11 +327,14 @@ async fn mcp(
     let message: Value = serde_json::from_str(&body).unwrap();
     let result = match message["method"].as_str().unwrap() {
         "notifications/initialized" => return (StatusCode::ACCEPTED, json, String::new()),
-        "initialize" => json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "fake-workiq", "version": "0" },
-        }),
+        "initialize" => {
+            *fake.sessions.lock().unwrap() += 1;
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fake-workiq", "version": "0" },
+            })
+        }
         "tools/list" => {
             let tools = [
                 "retrieve",
@@ -557,6 +594,196 @@ fn values_of(value: &Value, key: &str) -> Vec<Value> {
             .collect(),
         Value::Array(items) => items.iter().flat_map(|v| values_of(v, key)).collect(),
         _ => Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_local_owner_can_search_people_and_no_search_text_or_results_are_kept() {
+    use proofkin::device::Management;
+    use proofkin::profile::WorkIqChanges;
+
+    async fn get(request: reqwest::RequestBuilder, status: u16, private: bool) -> Value {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        if private {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert!(!response.headers().contains_key("etag"));
+        }
+        serde_json::from_str(&response.text().await.unwrap()).unwrap()
+    }
+
+    let (fake, base) = Fake::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let env = Env::new(home.path())
+        .with(TEST_WORKIQ_URL, &base)
+        .with(TEST_ENTRA_URL, &base);
+    env.ok(&[
+        "auth",
+        "login",
+        "workiq",
+        "--tenant",
+        "contoso",
+        "--client-id",
+        "app-1",
+        "--device-code",
+        "--profile",
+        "alice",
+    ])
+    .await;
+    let mut profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    profile.config.device = Some(Management::Managed);
+    profile.config.workiq_changes = Some(WorkIqChanges::default());
+    profile.save().unwrap();
+    let remote = "tunnel.example";
+    profile.add_ui_host(remote, true).unwrap();
+    let mut agent = Repl::start(
+        &env,
+        &[
+            "--name",
+            "alice",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+            "--ui",
+            "--no-open",
+        ],
+    );
+    agent.until("web UI: http://").await;
+    let link = std::fs::read_to_string(profile.ui_link_path()).unwrap();
+    let (url, token) = link.trim().split_once("/#t=").unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let request = |query: &str| {
+        let req = if query.is_empty() {
+            http.get(format!("{url}/api/workiq"))
+        } else {
+            http.post(format!("{url}/api/workiq/people"))
+                .header("content-type", "application/json")
+                .body(json!({ "q": query }).to_string())
+        };
+        req.bearer_auth(token)
+    };
+    let search = "Ana";
+    let grants = fake.grants();
+    // Signing in opened one too.
+    let sessions = *fake.sessions.lock().unwrap();
+    let topics = profile.knowledge().names();
+    assert_eq!(get(request(""), 200, false).await["people_search"], true);
+    let off = json!({ "available": false, "people": [] });
+    for forwarded in [false, true] {
+        let away = |path: &str| {
+            let req = request(path).header("host", remote);
+            if forwarded {
+                req.header("x-forwarded-host", remote)
+            } else {
+                req
+            }
+        };
+        assert_eq!(get(away(""), 200, false).await["people_search"], false);
+        assert_eq!(get(away(search), 200, true).await, off);
+    }
+    let signed_in = profile.reload().unwrap();
+    for case in ["signed out", "changes off", "personal", "worker"] {
+        let mut disabled = signed_in.clone();
+        match case {
+            "signed out" => disabled.config.workiq = None,
+            "changes off" => disabled.config.workiq_changes = None,
+            "personal" => disabled.config.device = Some(Management::Personal),
+            "worker" => disabled.config.owner = Some("boss".into()),
+            _ => unreachable!(),
+        }
+        disabled.save().unwrap();
+        assert_eq!(get(request(""), 200, false).await["people_search"], false);
+        assert_eq!(get(request(search), 200, true).await, off, "{case}");
+    }
+    signed_in.save().unwrap();
+    let short = get(request("A"), 200, true).await;
+    assert_eq!(short, json!({ "available": true, "people": [] }));
+    assert!(fake.calls().is_empty());
+    assert_eq!(fake.grants(), grants, "no token requests either");
+    for _ in 0..2 {
+        let reply = get(request(search), 200, true).await;
+        assert_eq!(
+            reply,
+            json!({ "available": true, "people": [
+                { "name": "Ana Ruiz", "title": "Design lead", "address": "ana@contoso.com" }
+            ] })
+        );
+    }
+    let failed = get(request("O'Neil&Co"), 400, true).await;
+    assert!(failed["error"].is_string() && !failed.to_string().contains("Neil"));
+    let blocked = get(request("Blocked"), 400, true).await;
+    assert!(blocked["error"].is_string() && !blocked.to_string().contains("Blocked"));
+    let many = get(request("Team"), 200, true).await;
+    assert_eq!(many["people"].as_array().unwrap().len(), 8);
+    assert_eq!(many["people"][0]["title"], "");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 5, "even the repeated search goes to Work IQ");
+    assert!(
+        calls[2].1["entityUrls"][0]
+            .as_str()
+            .unwrap()
+            .contains("O%27%27Neil%26Co")
+    );
+    let audit = profile.dir.join(proofkin::workiq::audit::FILE);
+    let entries = read(&audit).unwrap();
+    assert_eq!(entries.len(), 5);
+    for entry in entries {
+        assert_eq!(entry.query_chars, 0);
+        assert_eq!(entry.query_sha256, proofkin::evidence::sha256_hex(b""));
+        assert_eq!(entry.purpose, "people-search");
+    }
+    // The searches shared one token and one session, and left the profile's budget alone.
+    let opened = || {
+        let now = *fake.sessions.lock().unwrap();
+        (fake.grants().len() - grants.len(), now - sessions)
+    };
+    assert_eq!(opened(), (1, 1));
+    assert_eq!(get(request(""), 200, false).await["usage"]["today"], 0);
+    // Turning Microsoft 365 changes off drops the connection; another account gets its own.
+    let mut changed = signed_in.clone();
+    changed.config.workiq_changes = None;
+    changed.save().unwrap();
+    assert_eq!(get(request(""), 200, false).await["people_search"], false);
+    signed_in.save().unwrap();
+    get(request(search), 200, true).await;
+    assert_eq!(opened(), (2, 2));
+    changed = signed_in.clone();
+    changed.config.workiq.as_mut().unwrap().added += 1;
+    changed.save().unwrap();
+    get(request(search), 200, true).await;
+    assert_eq!(opened(), (3, 3));
+    let feed = get(
+        http.get(format!("{url}/api/feed")).bearer_auth(token),
+        200,
+        false,
+    )
+    .await;
+    agent.child.kill().await.unwrap();
+    assert_eq!(profile.knowledge().names(), topics);
+    while let Some(line) = agent.lines.recv().await {
+        agent.seen.push(line);
+    }
+    let kept = [
+        std::fs::read_to_string(audit).unwrap(),
+        std::fs::read_to_string(profile.audit_path()).unwrap_or_default(),
+        agent.seen.join("\n"),
+        feed.to_string(),
+    ]
+    .join("\n");
+    for private in ["Ana", "Ruiz", "Design lead", "ana@contoso.com", "Neil"] {
+        assert!(!kept.contains(private), "kept {private}");
     }
 }
 

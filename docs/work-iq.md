@@ -167,6 +167,41 @@ on a pull request, a plan, a digital worker's task or an MCP tool
 ([#1746](https://github.com/mcbelton/proofkin/issues/1746)); **Chat** under
 [Web UI](web-ui.md) describes their cards.
 
+#### People in the directory, from chat
+
+So that a meeting's attendees can be addresses the question gives
+([#1213](https://github.com/mcbelton/proofkin/issues/1213)), `@` in the chat composer also
+suggests people in the owner's organization
+([#4260](https://github.com/mcbelton/proofkin/issues/4260)); **Chat** under
+[Web UI](web-ui.md) says what the owner sees and how a picked person is kept in the question.
+
+- **Only on the owner's agent.** Use a direct local tab, not a remote connection or a
+  digital worker. Work IQ must be signed in, Microsoft 365 changes on for this profile and
+  the machine [company-managed](work-repositories.md#microsoft-365-content).
+  Otherwise `@` suggests peers and agents only.
+- **Only while typing.** After a short pause in a name of at least two characters after `@`,
+  or in a meeting card's **Attendees** field, Work IQ `fetch` looks up directory members by
+  name or mail prefix. There's at most one search at a time. The page shows each member's
+  name, job title if available and address. It doesn't cache searches or results. The audit
+  (purpose `people-search`) keeps neither the prefix nor its fingerprint or results.
+  Only what you choose goes into your question or edited meeting draft.
+- **On a budget of its own.** Searches have 100 calls a day, apart from the profile's daily
+  budget, so suggestions never use up the calls that Next steps and plans need. Once they are
+  used up, `@` suggests peers and agents only; reload the page the next day to search again.
+- **One connection.** Searches share one Work IQ connection, with its access token in memory
+  or its Work IQ CLI process. The agent drops it once it sees that you signed out, switched
+  accounts or can't search any more. It also stops a CLI that is still reading the directory
+  when a search times out (after eight seconds); the next search starts it again.
+- **Not for a question to a peer.** Selecting or `@`-mentioning a peer stops suggestions
+  from the directory and holds a question with picked addresses until you remove them or ask
+  your own agent. A question with picked addresses skips shared-notes lookup too.
+
+`GET /api/workiq` reports `people_search`. The page sends `POST /api/workiq/people`
+with `{"q":"Ana"}` in the body, not the URL. The agent checks access again and returns
+`available` and `people` (up to eight `name`, `title`, `address` entries), or
+`{"available":false,"people":[]}` when disabled or the day's searches are used up. Responses
+say `Cache-Control: no-store`.
+
 ### Work IQ troubleshooting
 
 When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacted
@@ -917,7 +952,10 @@ change, once.
   change's verb, path and the start of its body. **Exact change** unfolds the tool, path,
   ETag and body as they are sent, with the change's SHA-256. The owner can **Edit** the
   draft's words, subject and recipients, remove a recipient, or **Dismiss** it. An edit is
-  held to its kind's rules again, with secrets redacted.
+  held to its kind's rules again, with secrets redacted. In a new meeting's **Attendees**,
+  type email addresses separated by commas. When Work IQ people search is on, you can
+  also type a name. Use Up and Down to choose a person, then Enter or Tab to insert just
+  their address. Escape closes the suggestions without cancelling the edit.
 - **The item, as Microsoft 365 has it.** A change has only its item's id, so once the steps
   are proposed, one Work IQ `fetch` reads the items they act on, when Work IQ offers `fetch`:
   a meeting or event's `subject,start,end`, and the `subject,from,toRecipients,ccRecipients`
@@ -1064,8 +1102,9 @@ query's SHA-256 and length (not its text; for a change, its path's), outcome cla
 withheld counts, labels, request and correlation ids, and duration. The purposes are a run's
 step (`step`), `knowledge-import`, `spec-import`, `attachment`, a gateway task (`gateway`),
 `doctor`, a chat question (`chat-ask`), a chat answer's card, the read of its item or its change
-(`chat-action`, see [Actions from chat](#actions-from-chat)), a command (`command`), a
-sign-off's notice (`notice`), and the stand-in's (`stand-in`) and the inbox's (`inbox`) calls.
+(`chat-action`, see [Actions from chat](#actions-from-chat)), a search for people
+(`people-search`), a command (`command`), a sign-off's notice (`notice`), and the stand-in's
+(`stand-in`) and the inbox's (`inbox`) calls.
 The outcome is `ok`, a classified error, `refused` (over a budget), `cancelled`, `over-budget`
 or `uncertain-change`. If a tool's answer has a status
 of 400 or more, the audit records its error class (for example `denied-by-policy` for 403 or
@@ -1076,7 +1115,8 @@ Budgets in `profile.json` (`workiq_budget.calls_per_day`, default 200;
 sent, and the call is audited as refused. `proofkin workiq usage` and `proofkin workiq
 budget` show and change them. The web UI shows today's use. The stand-in's and the inbox's calls
 count on the stand-in's own daily budget (600 calls a day by default), not the profile's
-([Stand-in](stand-in.md)).
+([Stand-in](stand-in.md)). [Searches for people](#people-in-the-directory-from-chat) have their
+own too: 100 calls a day.
 
 ### 10. Diagnostics and the web UI
 

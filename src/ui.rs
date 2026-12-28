@@ -937,6 +937,9 @@ struct Shared {
     private_chat: Mutex<chat::History>,
     /// Held by a running Microsoft 365 ask until it ends, so asks don't race a conversation.
     workiq_chat: Arc<tokio::sync::Mutex<()>>,
+    /// At most one directory search across all of the owner's tabs. Never queue prefixes.
+    /// Keeps the searches' connection while the owner can search.
+    people_search: tokio::sync::Mutex<Option<crate::workiq::people::Directory>>,
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
     /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
@@ -2323,6 +2326,7 @@ async fn start_inner(
         peer_names,
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
+        people_search: Default::default(),
         chats: chats::Chats::default(),
         standin_versions: standin_versions::Versions::kept_in(&versions_dir, version),
         tasks: Mutex::new(tasks),
@@ -3343,6 +3347,7 @@ async fn start_inner(
         .route("/api/workiq/sign-in", post(workiq::sign_in))
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
+        .route("/api/workiq/people", post(workiq::people))
         .route(
             "/api/profile/name",
             get(profile_name::get).put(profile_name::put),

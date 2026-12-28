@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-4260-PEOPLE",
+      "area": "chat",
+      "claim": "When Work IQ allows people search, typing @ in a question for this agent or Microsoft 365 adds directory matches to the keyboard list separately from peers and agents. Searches are debounced, one at a time, and stale replies are ignored. A pick keeps the name and address in the draft without routing it. A peer responder or peer mention blocks search and holds a question with picked addresses until the owner removes them or asks this agent instead.",
+      "tests": [
+        "ui::plan_suggestions_take_up_down_enter_tab_and_esc_as_a_combobox_and_keep_undo",
+        "ui::switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position",
+        "ui::typing_at_in_the_chat_composer_suggests_peers_and_agents"
+      ]
+    }
+  ]
+}

@@ -493,6 +493,43 @@ function keysCases() {
     const [, l] = p.row.childNodes;
     assert.equal(l.style.top, `${40 - 6 * 24}px`);
   }
+  // A directory answer joins the same combobox without moving its active peer.
+  {
+    const p = page();
+    const peers = [{ type: "peer", value: "@anabel", online: true, status: "online" }];
+    const picks = [];
+    let answer;
+    p.suggest.on(p.input, true, { mention: () => p.suggest.messageChoices(peers, [], { me: "ana-bot" }) }, {
+      prose: true, people: {
+        allowed: () => true, pick: (person) => picks.push(person.value),
+        search(query, current, show) {
+          assert.equal(query, "Ana");
+          answer = () => show([
+            { name: "@Ana #<Ruiz>", title: "<Director>", address: "ana@contoso.com" },
+            { name: "[Ana](https://example.org)", address: "a@contoso.com" },
+            { name: "Ana", title: "\u202eDirector", address: "b@contoso.com" },
+            { name: "Ana", address: "[a](https://example.org)@contoso.com" },
+          ]);
+        },
+      },
+    });
+    p.type("Meet @Ana");
+    const list = p.row.childNodes.find((node) => node.localName === "ul");
+    assert.deepEqual(list.options.map((o) => o.textContent), ["@anabel online", "@ana-bot this agent"]);
+    p.key("ArrowDown");
+    answer();
+    assert.deepEqual(list.options.map((group) => group.getAttribute("aria-label")), ["Peers and agents", "People"]);
+    assert.equal(list.options[1].options[1].textContent, "Ana Ruiz <Director> · ana@contoso.com");
+    assert.equal(list.options[0].options[2].getAttribute("aria-selected"), "true");
+    p.key("ArrowDown");
+    assert.equal(p.input.getAttribute("aria-activedescendant"), list.options[1].options[1].id);
+    p.key("Tab");
+    assert.equal(p.input.value, "Meet Ana Ruiz <ana@contoso.com> ");
+    assert.deepEqual(picks, ["Ana Ruiz <ana@contoso.com>"]);
+    assert.equal(list.textContent, "");
+    p.undoLast();
+    assert.equal(p.input.value, "Meet @Ana");
+  }
   return "keys";
 }
 

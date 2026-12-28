@@ -318,7 +318,7 @@ function previewOf(p, box = p.input) {
 }
 
 // ---------- @ ----------
-function mentionCases() {
+async function mentionCases() {
   const p = page();
   p.write("Hi ");
   p.type("@");
@@ -363,7 +363,306 @@ function mentionCases() {
   p.write("mail bob@al|");
   p.type("i");
   assert.equal(list.hidden, true);
+  await peopleCases();
   return "mentions";
+}
+
+async function peopleCases() {
+  const { Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
+  mount(read("index.html"), "main", 'class="main" id="main"');
+  const state = { ...structuredClone(KNOWN), mode: "chat", me: { name: "ana-bot", id: ids.me, providers: ["copilot"] } };
+  state.peers[0].chat_context = true;
+  state.trusted.push({ name: "anabel", id: "5".repeat(64) });
+  const timers = new Set();
+  const runTimers = () => Promise.all([...timers].map((fn) => { timers.delete(fn); return fn(); }));
+  const workiq = { signed_in: true, own: true, changes: true, people_search: true };
+  const p = loadApp({
+    Node, document, state, workiq, console, tracker: null, composerBusy: false, authLost: false,
+    Event: newEvent, setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+  }, statement("const chat ="), statement("const chatOptionSignatures ="), statement("const ACCESS_SHORT ="),
+  statement("const PLAN_SUGGEST_SOURCES ="), statement("const CHAT_SUGGEST_SOURCES ="), "const trackLookups = new Map();");
+  for (const file of ["markdown.js", "md-preview.js", "avatars.js", "plan-text.js", "models.js", "plan-suggest.js"]) {
+    vm.runInContext(read(file), p, { filename: file });
+  }
+  const searches = [];
+  const posts = [];
+  const previews = [];
+  const ana = { name: "Ana Ruiz", title: "Design lead", address: "ana@contoso.com" };
+  const reply = { available: true, people: [ana] };
+  let answer = () => reply;
+  Object.assign(p, {
+    api: async (url, options) => {
+      if (url === "/api/workiq/people") {
+        searches.push([url, options.method, options.cache, JSON.parse(options.body)]);
+        return answer();
+      }
+      if (url === "/api/chat/context-preview") {
+        previews.push(JSON.parse(options.body));
+        return { peers: [ids.alice], words: ["review"] };
+      }
+      posts.push([url, JSON.parse(options.body)]);
+      return { id: posts.length, conversation: "c1" };
+    },
+    renderAskConversation() {}, askAsked() {}, upsertTask() {}, syncComposerImages() {},
+    updateComposer: () => p.updateChatAudience(),
+  });
+  const input = $("#chat-input");
+  input.setSelectionRange = (a, b) => { input.selectionStart = a; input.selectionEnd = b; };
+  input.setRangeText = (text, a, b) => { input.value = input.value.slice(0, a) + text + input.value.slice(b); };
+  const init = take("init");
+  vm.runInContext([
+    'chat.active = "ask"; chat.m365 = { account: "owner", agents: [{ id: "sales", name: "Sales" }] };',
+    line(take("markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input".+;/),
+    line(init, /planSuggestions\(\)\?\.on\(\$\("#chat-input".+;/),
+    line(init, /\$\("#composer"\).addEventListener\("submit", submitComposer\);/),
+    slice(init, 'for (const id of ["chat-responder",', eol + "  }"),
+    slice(init, '$("#chat-input").addEventListener("input",', eol + "  });"),
+    slice(init, '$("#chat-input").addEventListener("keydown",', eol + "  });"),
+    "wireChatPeople(); renderChatAsk();",
+  ].join(eol), p);
+  const list = $("#chat-input-suggestions");
+  const responder = $("#chat-responder");
+  const local = "local:copilot";
+  const peer = `${ids.alice}:copilot`;
+  const choose = async (key) => {
+    responder.value = key;
+    await fire(responder, "change");
+  };
+  const type = async (text) => {
+    input.focus();
+    input.value = text;
+    input.setSelectionRange(text.length, text.length);
+    await fire(input, "input", { inputType: "insertText" });
+  };
+  const key = (key) => fire(input, "keydown", { key });
+  const submit = () => fire($("#composer"), "submit");
+  const options = () => list.querySelectorAll('[role="option"]').map((o) => o.textContent);
+  const peers = ["@anabel offline", "@ana-bot this agent"];
+  $("#chat-lookup").checked = false;
+  await choose(local);
+  for (const flag of ["people_search", "signed_in", "own", "changes"]) {
+    workiq[flag] = false;
+    await type("@Ana");
+    await runTimers();
+    assert.deepEqual(options(), peers);
+    assert.equal(searches.length, 0, flag);
+    workiq[flag] = true;
+  }
+  await choose(peer);
+  await type("@Ana");
+  await runTimers();
+  assert.deepEqual(options(), peers);
+  await choose(local);
+  await type("Please ask @alice, with @Ana");
+  await runTimers();
+  assert.deepEqual(options(), peers);
+  assert.equal(searches.length, 0);
+
+  await type("@A");
+  await runTimers();
+  assert.equal(searches.length, 0, "one letter is too short to search for");
+  await type("@An");
+  await type("@Ana");
+  assert.deepEqual(options(), peers);
+  assert.equal(searches.length, 0);
+  await runTimers();
+  assert.deepEqual(searches, [["/api/workiq/people", "POST", "no-store", { q: "Ana" }]]);
+  assert.deepEqual(options(), [...peers, "Ana Ruiz Design lead · ana@contoso.com"]);
+  await choose(peer);
+  assert.deepEqual(options(), peers, "changing responder removes people immediately");
+  await choose(local);
+  workiq.user = "owner@contoso.com";
+  await type("@Ana");
+  await runTimers();
+  p.renderChatAsk();
+  assert.equal(options().length, 3, "reloading the same account keeps its people");
+  workiq.user = "other@contoso.com";
+  p.renderChatAsk();
+  assert.deepEqual(options(), peers, "changing account removes the previous account's people");
+  await type("@Ana");
+  await runTimers();
+  assert.equal(options().length, 3);
+  workiq.user = "owner@contoso.com";
+  await key("ArrowUp");
+  await key("Enter");
+  assert.equal(input.value, "@Ana", "a person from the previous account can't be picked");
+  searches.length = 1;
+  let release;
+  answer = () => new Promise((resolve) => { release = resolve; });
+  await type("@Ana");
+  const slow = runTimers();
+  await type("@Ann");
+  await runTimers();
+  assert.equal(searches.length, 2, "only one in flight");
+  answer = () => ({ available: false, people: [] });
+  release(reply);
+  await slow;
+  assert.equal(searches.length, 3);
+  assert.deepEqual(searches.at(-1)[3], { q: "Ann" });
+  assert.ok(!list.textContent.includes(ana.address), "a late answer for different text is discarded");
+  await type("@Anne");
+  await runTimers();
+  assert.equal(searches.length, 3, "a disabled reply stops further requests until Work IQ reloads");
+  workiq.people_search = true;
+  answer = () => new Promise((resolve) => { release = resolve; });
+  await type("@Ana");
+  const late = runTimers();
+  await choose(peer);
+  release(reply);
+  await late;
+  assert.deepEqual(options(), peers);
+  await choose(local);
+  await type("@Ana");
+  const dismissed = runTimers();
+  await key("Escape");
+  release(reply);
+  await dismissed;
+  assert.equal(list.textContent, "", "a closed list never reopens for a reply");
+  answer = () => { throw new Error("offline"); };
+  await type("@Ana");
+  await runTimers();
+  assert.deepEqual(options(), peers);
+  await key("Enter");
+  assert.equal(input.value, "@anabel ");
+  answer = () => reply;
+  await type("@Zoë");
+  await runTimers();
+  assert.deepEqual(searches.at(-1)[3], { q: "Zoë" });
+  await key("Escape");
+  for (const target of ["workiq", "workiq:sales", local]) {
+    await choose(target);
+    await type("Set up a review with @Ana");
+    await runTimers();
+    assert.match(list.textContent, /PeopleAna Ruiz Design lead · ana@contoso.com/);
+    await key("Escape");
+    assert.equal(list.textContent, "");
+  }
+
+  const question = "Set up a review with Ana Ruiz <ana@contoso.com>";
+  async function pick() {
+    await choose(local);
+    await type("Set up a review with @Ana");
+    await runTimers();
+    await key("ArrowUp");
+    await key("Enter");
+    assert.equal(responder.value, local);
+    assert.equal(input.value, `${question} `);
+    assert.equal($(".md-person").getAttribute("title"), ana.address);
+    assert.equal(list.textContent, "");
+    assert.equal(posts.length, 0);
+  }
+  await pick();
+  $("#chat-lookup").checked = true;
+  await submit();
+  assert.equal(posts.length, 1);
+  const [url, body] = posts.pop();
+  assert.equal(url, "/api/chat/ask");
+  assert.equal(body.target, "local");
+  assert.equal(body.prompt, question);
+  assert.equal(body.picked_people, true);
+  assert.equal(body.lookup_context, false);
+  assert.equal($(".md-person"), null);
+  $("#chat-lookup").checked = false;
+
+  for (const mention of [false, true]) {
+    for (const here of [false, true]) {
+      await pick();
+      const extra = `,  cc joana@contoso.com\nplease.${mention ? " @alice" : ""}`;
+      const draft = question + extra;
+      if (mention) {
+        await type(draft.slice(0, -3));
+        await key("Tab");
+        assert.ok($("#chat-address-hold"), "choosing a peer mention holds the question");
+      } else {
+        await type(draft);
+        await choose(peer);
+      }
+      await key("Enter");
+      await submit();
+      await p.submitComposer(); // Attachments and retries also call it directly.
+      assert.equal(posts.length, 0);
+      assert.equal(input.value, mention ? `${draft} ` : draft);
+      const hold = $("#chat-address-hold");
+      assert.equal(hold.hidden, false);
+      assert.equal(hold.getAttribute("role"), "alert");
+      assert.match(hold.textContent, /addresses .*would go to alice/);
+      assert.match(input.getAttribute("aria-describedby"), /chat-address-hold/);
+      const buttons = hold.querySelectorAll("button");
+      assert.equal(document.activeElement, buttons[0]);
+      assert.match(buttons[0].textContent, /Remove addresses/);
+      assert.match(buttons[1].textContent, /Ask this agent instead/);
+      await fire(buttons[here ? 1 : 0], "click");
+      assert.equal(posts.length, 1);
+      const [, sent] = posts.pop();
+      assert.equal(sent.target, here ? "local" : ids.alice);
+      assert.equal(Boolean(sent.picked_people), here);
+      assert.equal(sent.prompt, here ? draft : `Set up a review with Ana Ruiz${extra}`);
+      assert.ok(hold.hidden);
+    }
+  }
+  await pick();
+  await choose(peer);
+  await type("Set up a review with Ana Ruiz");
+  assert.ok($("#chat-address-hold").hidden);
+  await submit();
+  assert.equal(posts.pop()[1].target, ids.alice);
+
+  // A different address that contains the picked one is neither held nor cut; the picked
+  // one still is when quoted or possessive.
+  await pick();
+  await choose(peer);
+  const others = "Ask o'ana@contoso.com and ana@contoso.com.équipe";
+  await type(others);
+  assert.ok($("#chat-address-hold").hidden);
+  await type(`${others}, not 'ana@contoso.com' or ana@contoso.com's team`);
+  assert.equal($("#chat-address-hold").hidden, false);
+  await fire($("#chat-address-hold button"), "click");
+  assert.equal(posts.pop()[1].prompt, `${others}, not '' or 's team`);
+
+  // The default shared-notes lookup must not pass the picks to peers either. Once
+  // removed, only the remaining text goes through the lookup and send.
+  await pick();
+  $("#chat-lookup").checked = true;
+  answer = () => ({ available: true, people: [{ name: "Raj", title: "PM", address: "raj+pm@contoso.com" }] });
+  await type(`${question} and @Raj`);
+  await runTimers();
+  await key("Tab");
+  assert.equal(document.querySelectorAll(".md-person").length, 2);
+  await type(`${question} and Raj <raj+pm@contoso.com>, or ana@contoso.com.`);
+  await choose(peer);
+  await runTimers();
+  assert.ok($("#chat-lookup").disabled);
+  assert.equal(previews.length, 0);
+  await choose(local);
+  assert.ok($("#chat-address-hold").hidden);
+  await choose(peer);
+  await fire($("#chat-address-hold button"), "click");
+  assert.equal(posts.length, 0, "waiting for the preview");
+  await runTimers();
+  const remaining = "Set up a review with Ana Ruiz and Raj, or .";
+  assert.deepEqual(previews, [{ target: ids.alice, prompt: remaining }]);
+  assert.equal(posts.pop()[1].prompt, remaining);
+
+  // The shared textarea can belong to All Peers by the time a Microsoft 365 send fails.
+  $("#chat-lookup").checked = false;
+  answer = () => reply;
+  await pick();
+  await choose("workiq");
+  let fail;
+  p.toast = () => {};
+  p.api = () => new Promise((resolve, reject) => { fail = reject; });
+  await submit();
+  assert.equal(input.value, "");
+  const chat = vm.runInContext("chat", p);
+  chat.active = "all";
+  fail(new Error("offline"));
+  await new Promise(setImmediate);
+  assert.equal(input.value, "", "never restore a failed question in the public box");
+  assert.equal(chat.drafts.get("ask"), question);
+  chat.active = "ask";
+  input.value = chat.drafts.get("ask");
+  await choose(peer);
+  assert.equal($("#chat-address-hold").hidden, false, "the restored pick still holds a peer send");
 }
 
 // ---------- # ----------
@@ -683,8 +982,7 @@ const sections = {
   bold: boldCases, italic: italicCases, link: linkCases, paste: pasteCases,
 };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
-const done = chosen.map((name) => {
+Promise.all(chosen.map((name) => {
   assert.ok(sections[name], `no section ${name}`);
   return sections[name]();
-});
-console.log(`ok: writing a chat message: ${done.join(", ")}`);
+})).then((done) => console.log(`ok: writing a chat message: ${done.join(", ")}`));

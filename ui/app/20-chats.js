@@ -154,6 +154,9 @@ function syncChatWorkiq() {
   if (chat.m365.account !== account) chat.m365 = { account, agents: [] };
   if (!authLost && state.mode === "chat" && chat.active === "ask") {
     renderChatAsk();
+    if (chat.thread.conversation?.actions?.length) {
+      for (const input of $("#ask-feed").querySelectorAll(".chat-action-attendees")) chatActionSuggestAttendees(input);
+    }
     loadChatWorkiqAgents();
   }
 }
@@ -920,6 +923,12 @@ async function askWorkiq(chosen, text, input = null, again = false) {
       return;
     }
     if (authLost || thread !== chat.thread) return;
+    // The same textarea can now belong to All Peers or a private chat.
+    if (chat.active !== "ask") {
+      if (input && !chat.drafts.get("ask")) chat.drafts.set("ask", text);
+      toast(err.message, "error");
+      return;
+    }
     if (input && !input.value) {
       input.value = text;
       sizeChatQuestion(input);
@@ -1075,7 +1084,6 @@ function renderChatAsk() {
   effort.disabled = busy || !pick || pick.fixed;
   model.parentElement.hidden = effort.parentElement.hidden = m365;
   $("#chat-lookup-options").hidden = m365 || authLost;
-  $("#chat-lookup").disabled = busy || quotes.some((q) => q.m365);
   const canAsk = !archived && !mixed && (m365 || pick?.valid);
   chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk, pending } : null;
   if (m365) {
@@ -1151,6 +1159,7 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived, source })
 
 function updateChatQuestion(typing = false, edit = "") {
   const input = $("#chat-input");
+  chat.people?.sync();
   const undone = /^history(Undo|Redo)$/.test(edit) && restoreChatQuotes(input);
   if (typing && (undone || chat.quotes?.length)) {
     const count = undone ? -1 : chat.quotes.length;
@@ -1160,7 +1169,9 @@ function updateChatQuestion(typing = false, edit = "") {
     }
   }
   const { responder, target, m365, canAsk, pending } = chat.ask ?? {};
-  const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
+  const addresses = Boolean(chat.people?.picked().length);
+  $("#chat-lookup").disabled = authLost || composerBusy || addresses || Boolean(chat.quotes?.some((q) => q.m365));
+  const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing, addresses);
   const send = $("#send-btn");
   const label = send.querySelector("span");
   const text = composerBusy || pending ? (m365 ? "Asking…" : "Sending…")
@@ -1197,10 +1208,11 @@ function showChatLookup(message, updating = false, problem = "") {
   errorNote.hidden = !problem;
 }
 
-function updateChatLookup(responder, target, typing) {
-  if (chat.quotes?.some((q) => q.m365)) {
+function updateChatLookup(responder, target, typing, addresses) {
+  if (addresses || chat.quotes?.some((q) => q.m365)) {
     cancelChatLookup();
-    showChatLookup("Shared notes aren't searched for a question quoting Microsoft 365 content.");
+    showChatLookup(addresses ? "Shared notes aren't searched for a question with picked addresses."
+      : "Shared notes aren't searched for a question quoting Microsoft 365 content.");
     return { ready: true, pending: false };
   }
   const checked = $("#chat-lookup").checked;
@@ -1242,7 +1254,8 @@ function updateChatLookup(responder, target, typing) {
       ? `Looks up context: the hashed words ${result.words.join(", ")} go to ${result.peers.map(chatName).join(", ")}. A peer can guess common words from them.`
       : result.words.length ? "No connected peers are available for this context lookup."
         : "No words to look up in this question.";
-    chat.lookupTexts.set(responder, message);
+    // A preview can include a name still being typed for a directory search.
+    if (!workiqPeopleAvailable() || !prompt.includes("@")) chat.lookupTexts.set(responder, message);
     showChatLookup(message);
   } else if (pending) {
     const last = chat.lookupTexts.get(responder);
@@ -1351,6 +1364,7 @@ function chooseChat(key, conversation = null) {
     chat.active = key;
     showChatContext();
     input.value = chat.drafts.get(key) ?? "";
+    chat.drafts.delete(key);
     sizeChatQuestion(input);
     $("#chat-error").textContent = "";
   }

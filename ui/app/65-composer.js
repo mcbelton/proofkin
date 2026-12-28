@@ -155,7 +155,155 @@ const PLAN_EXAMPLE = "fix @alice:app skill=implement-change verify=test claims=C
 
 let composerBusy = false;
 
+/** A peer mentioned in prose, not in code or in an address. Use the same names and
+ * punctuation as the Markdown chips. An ordinary mention doesn't reroute a message. */
+function questionPeer(text) {
+  const prose = text.replace(/<[^<>\s@]+@[^<>\s@]+>/g, " ");
+  for (const match of prose.matchAll(MD_REFS)) {
+    let name = match.groups.name;
+    while (name) {
+      const peer = state.trusted.find((p) => p.name === name) ?? state.peers.find((p) => p.name === name);
+      if (peer && planText.mentionAt(prose, match.index + match[0].length)) return peer;
+      if (!/[._-]$/.test(name)) break;
+      name = name.slice(0, -1);
+    }
+  }
+  return null;
+}
+
+function wireChatPeople() {
+  if (typeof planSuggest === "undefined" || typeof planText === "undefined") return;
+  const input = $("#chat-input");
+  const responder = $("#chat-responder");
+  const picks = new Map();
+  let pending = 0;
+  const asking = () => state.mode === "chat" && chat.active === "ask" && !authLost;
+  const own = (target) => target?.target === "local" || target?.workiq === true;
+  const allowed = () => asking() && !composerBusy && workiqPeopleAvailable()
+    && own(chatAskTargets().get(responder.value)) && !questionPeer(input.value);
+  planSuggest.on(input, true, null, { people: {
+    allowed, account: () => workiq.user, search: searchWorkiqPeople,
+    pick({ label, address }) {
+      // Keep only the pick for this draft (including undo), not the search or title.
+      // Match the address even after edits to the name or brackets, never part of
+      // another address like joana@example.org or o'ana@example.org for ana@example.org.
+      // An apostrophe that only quotes the address or follows it ('s) isn't part of it.
+      const mail = address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const token = new RegExp(` ?<${mail}>|(?<![\\p{L}\\p{N}_.+%-]'?)${mail}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])`, "giu");
+      picks.set(address.toLowerCase(), { name: label, address, token });
+    },
+  } });
+
+  function picked(text = input.value) {
+    return [...picks.values()].filter(({ token }) => text.search(token) >= 0);
+  }
+
+  let hold;
+  let localChoice;
+  function destination(targets) {
+    const selected = targets.get(responder.value);
+    if (selected && !own(selected)) return { key: responder.value, name: selected.name };
+    const peer = questionPeer(input.value);
+    if (!peer || (localChoice && own(selected))) return null;
+    const key = [...targets].find(([, t]) => t.target === peer.id)?.[0];
+    return { key, name: peerShown(peer.name) };
+  }
+
+  function resolve(here, button) {
+    // Recheck the destination: a live change can replace the choices.
+    if (!asking() || composerBusy || !sync() || !button.isConnected) return;
+    const targets = chatAskTargets();
+    const key = here ? hold.local : hold.key;
+    if (!here) {
+      let draft = input.value;
+      for (const { token } of picked()) draft = draft.replace(token, "");
+      input.value = draft;
+      sizeChatQuestion(input);
+    }
+    localChoice = here ? { key, text: input.value } : null;
+    responder.value = key ?? "";
+    showChatContext();
+    updateChatAudience();
+    syncComposerImages();
+    input.focus();
+    if (!targets.has(key)) return responder.focus();
+    // Removing addresses can re-enable the shared-notes lookup. Wait for its new preview.
+    if (chat.lookup && !chat.lookup.result) {
+      const draft = input.value;
+      const thread = chat.thread;
+      chat.lookup.onReady = () => {
+        if (asking() && chat.thread === thread && responder.value === key && input.value === draft) return submitComposer();
+      };
+    } else return submitComposer();
+  }
+
+  function sync(sending = false) {
+    if (authLost) picks.clear();
+    planSuggest.refreshPeople(input);
+    const people = asking() ? picked() : [];
+    mdPreview.people(input, allowed(), people);
+    if (localChoice && (!people.length || responder.value !== localChoice.key || input.value !== localChoice.text)) {
+      localChoice = null;
+    }
+    const targets = people.length ? chatAskTargets() : null;
+    const peer = targets && destination(targets);
+    if (!peer) {
+      if (hold) {
+        hold.node.replaceChildren();
+        hold.node.hidden = true;
+        mdPreview.describe(input, hold.node.id, false);
+        input.removeAttribute("aria-invalid");
+        hold = null;
+      }
+      return false;
+    }
+    const local = targets.get(responder.value)?.target === "local" ? responder.value
+      : [...targets].find(([, t]) => own(t))?.[0];
+    if (!hold || hold.name !== peer.name || hold.key !== peer.key || hold.local !== local) {
+      let node = $("#chat-address-hold");
+      if (!node) {
+        node = el("div", { id: "chat-address-hold", class: "form-error", role: "alert" });
+        $("#composer").append(node);
+      }
+      const remove = el("button", { type: "button", class: "btn small", onclick: (e) => resolve(false, e.currentTarget) },
+        peer.key ? `Remove addresses and ask ${peer.name}` : "Remove addresses");
+      const who = targets.get(local)?.workiq ? targets.get(local).name : "this agent";
+      const here = el("button", { type: "button", class: "btn small", onclick: (e) => resolve(true, e.currentTarget) },
+        `Ask ${who} instead`);
+      node.hidden = false;
+      node.replaceChildren(`Not sent. The addresses you picked would go to ${peer.name}. `, remove, " ", here);
+      hold = { ...peer, local, node, remove };
+      mdPreview.describe(input, node.id, true);
+      input.setAttribute("aria-invalid", "true");
+    }
+    if (sending) hold.remove.focus();
+    return true;
+  }
+
+  chat.people = {
+    sync, picked,
+    // Microsoft 365 clears the box immediately but can restore the question on failure.
+    // A second send in the meantime must not forget the first question's picks.
+    sending() {
+      pending++;
+      return () => {
+        pending--;
+        chat.people.sent();
+      };
+    },
+    sent() {
+      if (pending || !picks.size) return;
+      const draft = chat.active === "ask" ? input.value : chat.drafts.get("ask") ?? "";
+      const drafts = [draft, ...Array.from(chat.quotedDrafts.values(), (d) => d.draft)];
+      const kept = new Set(drafts.flatMap(picked));
+      for (const [key, person] of picks) if (!kept.has(person)) picks.delete(key);
+    },
+  };
+  mdPreview.attach(input, {}).onValue = () => sync();
+}
+
 function wireComposerFrame() {
+  wireChatPeople();
   const split = $("#composer-split");
   const reset = () => setLayout({ ...paneLayout, composer: { ...paneLayout.composer, height: null } });
   split.addEventListener("dblclick", reset);
@@ -231,6 +379,7 @@ function updateComposer() {
   $("#chat-label").hidden = !chatting;
   $("#chat-label").textContent = asking ? "Question" : "Message";
   const chatInput = $("#chat-input");
+  if (!asking) chat.people?.sync();
   mdPreview.boxOf(chatInput).hidden = !chatting;
   chatInput.readOnly = composerBusy;
   chatInput.placeholder = asking ? "Write a question…"
@@ -415,6 +564,7 @@ async function submitComposer(e) {
   const input = $(chatting ? "#chat-input" : developing ? "#develop-input" : "#composer-input");
   const text = input.value.trim();
   const send = $("#send-btn");
+  if (chatting && chat.active === "ask" && chat.people?.sync(true)) return;
   if (!text || composerBusy || buttonBusy(send) || send.disabled) return;
   // An existing issue chosen without its number: the choice asks for it.
   if (state.mode === "plan" && !planTrack.ready()) return;
@@ -425,7 +575,8 @@ async function submitComposer(e) {
   const quotes = asking ? chatQuestionQuotes(input) : [];
   const quote = quotes[0];
   if (quotes.some((q) => q.message !== quote.message)) return;
-  const lookupContext = asking && !chosen.workiq && !quote?.m365 && $("#chat-lookup").checked;
+  const pickedPeople = asking && Boolean(chat.people?.picked().length);
+  const lookupContext = asking && !chosen.workiq && !quote?.m365 && !pickedPeople && $("#chat-lookup").checked;
   const preview = chat.lookup;
   if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
   const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
@@ -446,7 +597,8 @@ async function submitComposer(e) {
   // Keep a quoted question in the box until the agent has checked its source, even for Work IQ.
   if (chosen?.workiq && !quote) {
     // The question shows at once and the box clears; the ask runs as a task.
-    askWorkiq(chosen, text, input);
+    const settled = chat.people?.sending();
+    askWorkiq(chosen, text, input).finally(settled);
     imageBox?.sent();
     return;
   }
@@ -478,6 +630,7 @@ async function submitComposer(e) {
         const question = chatQuestionId(thread, text, responder, quote?.message);
         const body = {
           target, prompt: text,
+          ...(pickedPeople ? { picked_people: true } : {}),
           ...(quote ? { quote: { message: quote.message } } : {}),
           ...(chosen.workiq ? {} : {
             provider,
@@ -505,6 +658,7 @@ async function submitComposer(e) {
           // Sent already, by a retry or another tab: it shows once, where the agent kept it.
           if (quote) clearSentQuestion(input, thread, text);
           else input.value = "";
+          chat.people?.sent();
           imageBox?.sent();
           chatAskedAlready(thread, sent);
           return;
@@ -578,6 +732,7 @@ async function submitComposer(e) {
     }
     if (quote) clearSentQuestion(input, askedIn, text);
     else input.value = "";
+    if (asking) chat.people?.sent();
     imageBox?.sent();
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Send without images.

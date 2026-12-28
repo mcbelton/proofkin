@@ -98,13 +98,34 @@ const mdPreview = (() => {
 
   /// What a box takes, under it: Markdown with an example of each mark, then @ and # where
   /// they suggest (`mentions`), then the preview's key.
-  function hintParts(mentions) {
+  function hintParts(mentions, people = false) {
     const code = (text) => mdEl("code", { text });
     return [
       "Markdown works: ", code("**bold**"), ", ", code("*italic*"), ", ", code("[link](https://…)"), ", ", code("`code`"),
-      ...(mentions ? [" · ", code("@"), " mentions a peer · ", code("#"), " links an issue"] : []),
+      ...(mentions ? [" · ", code("@"), people ? " mentions a peer or adds a person's address · " : " mentions a peer · ",
+        code("#"), " links an issue"] : []),
       " · Ctrl+Shift+P previews",
     ];
+  }
+
+  // The textarea stays plain text for editing, copying and undo. Keep the picked chips
+  // beside it in both Write and Preview, only while their addresses are in the draft.
+  function people(input, enabled, picked) {
+    const c = boxes.get(input);
+    if (!c) return;
+    if (enabled !== Boolean(c.peopleEnabled)) {
+      c.peopleEnabled = enabled;
+      c.hint.replaceChildren(...hintParts(true, enabled));
+    }
+    if (!picked.length && !c.chips) return;
+    if (!c.chips) {
+      c.chips = mdEl("div", { class: "md-people small" });
+      c.box.append(c.chips);
+    }
+    c.chips.hidden = !picked.length;
+    c.chips.replaceChildren(...picked.map(({ name, address }) =>
+      mdEl("span", { class: "mention md-person", title: address }, name,
+        mdEl("span", { class: "visually-hidden", text: ` <${address}>` }))));
   }
 
   // ---------- the Markdown shortcuts ----------
@@ -281,6 +302,7 @@ const mdPreview = (() => {
     shortcuts(input);
     input.addEventListener("input", () => { if (c.on) draw(c); });
     watchValue(input, () => {
+      controls.onValue?.();
       if (!c.on) return;
       // Emptied (sent or saved): back to writing the next one.
       if (!input.value) show(c, false, document.activeElement === preview);
@@ -303,5 +325,5 @@ const mdPreview = (() => {
   /// The wrapper of a box with the switch (to hide or place it), else the box itself.
   const boxOf = (input) => boxes.get(input)?.box ?? input;
 
-  return { attach, boxOf, describe, SHORTCUT, KEYS };
+  return { attach, boxOf, describe, people, SHORTCUT, KEYS };
 })();

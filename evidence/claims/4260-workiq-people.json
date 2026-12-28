@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-PEOPLE-4260",
+      "area": "chat conversations",
+      "claim": "The owner's local Chat page can look up directory members through Work IQ on a managed machine with Microsoft 365 changes enabled. Disabled, worker and remote requests make no search. Suggestions include names, titles and addresses, not guests or people without mail. Replies are not cached, failures do not echo the query, and budget accounting keeps neither the prefix nor its fingerprint or results (#4260).",
+      "tests": [
+        "workiq_e2e::only_the_local_owner_can_search_people_and_no_search_text_or_results_are_kept"
+      ]
+    },
+    {
+      "id": "CHAT-MEETING-4260",
+      "area": "chat conversations",
+      "claim": "A person from the fake Work IQ directory grounds an unflagged meeting attendee in a local question without sending an invitation. The agent refuses a question marked as containing picks for a peer and skips shared-notes lookup for it locally (#4260).",
+      "tests": [
+        "chat_actions::a_picked_person_does_not_route_the_question_and_grounds_a_meeting_attendee"
+      ]
+    }
+  ]
+}

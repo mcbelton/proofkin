@@ -39,6 +39,7 @@ const CHAT_PATH: &str = "/chats/19:launch@thread.v2/messages";
 const REPLY: &str = "The deck is ready: I'll post it in the chat this afternoon.";
 const MAIL_QUESTION: &str = "What did Ana's mail say?";
 const ANA_MAIL_LINK: &str = "https://outlook.office.com/mail/inbox/id/AAMkAnaMail";
+const REVIEW: &str = "set up a review with Ana Ruiz <ana@contoso.com>";
 
 /// This agent's model, as it proposes next steps: a reply in the launch chat for the answer
 /// about it, and for Ana's mail a reply to her with what a model fooled by the instruction her
@@ -68,7 +69,23 @@ impl Executor for Proposer {
             gate.acquire().await.unwrap().forget();
         }
         let events = event_steps(&task.prompt);
-        let steps = if !events.is_empty() {
+        let steps = if task
+            .prompt
+            .contains(&format!("## Your owner's question\n\n{REVIEW}"))
+        {
+            vec![json!({
+                "kind": "event_create", "target": "Calendar", "summary": "Review with Ana",
+                "because": REVIEW,
+                "change": { "tool": "create_entity", "path": "/me/events", "body": {
+                    "subject": "Review",
+                    "start": { "dateTime": "2027-02-03T13:00:00", "timeZone": "UTC" },
+                    "end": { "dateTime": "2027-02-03T14:00:00", "timeZone": "UTC" },
+                    "attendees": [
+                        { "emailAddress": { "address": "ana@contoso.com" }, "type": "required" }
+                    ]
+                } }
+            })]
+        } else if !events.is_empty() {
             events
         } else if task.prompt.contains("sent you the launch notes") {
             mail_steps()
@@ -477,6 +494,57 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     tokio::time::timeout(wait(), waited)
         .await
         .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn a_picked_person_does_not_route_the_question_and_grounds_a_meeting_attendee() {
+    let (home, bin, state) = (temp(), temp(), temp());
+    let cli = fake_workiq_cli_at(bin.path(), state.path(), "chat-actions");
+    let profile = sign_in(home.path(), &cli, true);
+    let owner = page(home.path(), Arc::default()).await;
+    // Unlike the command-line agent, this in-process page hasn't probed the host.
+    let (_, unknown) = owner
+        .call("POST", "/api/workiq/people", json!({ "q": "Ana" }))
+        .await;
+    assert_eq!(unknown, json!({ "available": false, "people": [] }));
+    assert!(read(&profile.dir.join(FILE)).unwrap().is_empty());
+    profile
+        .set_device(Some(proofkin::device::Management::Managed))
+        .unwrap();
+    let (status, found) = owner
+        .call("POST", "/api/workiq/people", json!({ "q": "Ana" }))
+        .await;
+    assert_eq!(status, 200, "{found}");
+    let ana = &found["people"][0];
+    let name = ana["name"].as_str().unwrap();
+    let address = ana["address"].as_str().unwrap();
+    let body = json!({
+        "target": "local", "provider": "copilot", "picked_people": true,
+        "prompt": format!("set up a review with {name} <{address}>"),
+    });
+    let mut to_peer = body.clone();
+    to_peer["target"] = json!(SecretKey::generate().public().to_string());
+    let (status, denied) = owner.call("POST", "/api/chat/ask", to_peer).await;
+    assert_eq!(status, 400, "{denied}");
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("picked addresses")
+    );
+    let (status, asked) = owner.call("POST", "/api/chat/ask", body).await;
+    assert_eq!(status, 200, "{asked}");
+    assert_eq!(asked["target"], "this agent");
+    assert_eq!(asked["context"]["status"], "skipped");
+    let card = owner.card(asked["conversation"].as_str().unwrap(), 2).await;
+    assert_eq!(owner.prompts()[0], REVIEW);
+    assert_eq!(card["kind"], "event_create");
+    assert_eq!(card["state"], "draft");
+    assert_eq!(card["fields"]["attendees"], json!(["ana@contoso.com"]));
+    assert_eq!(card["flagged"], json!([]));
+    assert_eq!(card["available"], true);
+    assert!(writes(state.path()).is_empty());
+    owner.agent.shutdown().await;
 }
 
 /// An answer from Microsoft 365 Copilot that points to a reply in a Teams chat gets a card:

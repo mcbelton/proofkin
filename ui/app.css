@@ -830,6 +830,9 @@ textarea { resize: vertical; }
   overflow-y: auto; overscroll-behavior: contain; resize: none; field-sizing: content;
 }
 .composer-card .md-box:has(> .md-preview:not([hidden])) { min-height: 3lh; }
+.md-people { display: flex; flex: none; flex-wrap: wrap; gap: 4px; max-height: 4lh; overflow-y: auto; }
+.md-people .md-person { white-space: normal; overflow-wrap: anywhere; }
+.composer-card:has(.md-people:not([hidden])) { flex-shrink: 0; }
 .composer[data-mode="plan"] .composer-card { flex-shrink: 0; }
 .composer[data-mode="plan"] #composer-input { field-sizing: fixed; flex-shrink: 0; line-height: 1.4; }
 /* The suggestion list opens into the feed, not in the one line left above the footer. */
@@ -2682,6 +2685,7 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
   border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); font-size: 13px;
 }
 .ps-option { padding: 5px 10px 5px 12px; cursor: pointer; overflow-wrap: anywhere; color: var(--text); }
+.ps-heading { padding: 4px 12px; font-weight: 600; background: var(--surface-2); }
 .ps-option .ps-value { font-family: var(--mono); color: var(--text); }
 .ps-option .ps-detail { color: var(--muted); font-size: 12px; }
 .ps-option.active { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }

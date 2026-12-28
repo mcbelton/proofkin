@@ -282,8 +282,8 @@ Every call to [Work IQ](work-iq.md) (Microsoft 365 work context), whether it is 
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
 chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
-change), a sign-off's `notice`, with its run and step when it has them, the `stand-in`, or
-the [Inbox](inbox.md)'s `inbox`),
+change), a search for people from Chat (`people-search`), a sign-off's `notice`, with its run
+and step when it has them, the `stand-in`, or the [Inbox](inbox.md)'s `inbox`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -296,7 +296,8 @@ Calls are limited to 200 a day (the local date) and 25 per run. A call over a bu
 sent: it fails saying which budget is used up and how to raise it, and is recorded as
 `refused` (refused calls don't count). Use comes from the log. The stand-in's calls (purpose
 `stand-in`, like its reads of your automatic replies) and the Inbox's (purpose `inbox`) have
-their own budget of 600 a day instead, and `workiq usage` leaves them out.
+their own budget of 600 a day instead, searches for people (purpose `people-search`) have
+one of 100 a day, and `workiq usage` leaves them all out.
 
 ```text
 > proofkin workiq usage --profile alice

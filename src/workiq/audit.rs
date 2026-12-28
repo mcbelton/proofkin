@@ -8,7 +8,8 @@
 //! The log is also where usage comes from: a call counts for the day it was made (the local
 //! date) and for its run. A call over a budget is refused before it is sent. The stand-in's
 //! calls (purpose `stand-in`), and the Inbox's (purpose `inbox`, see [`crate::inbox::sources`]),
-//! count toward the stand-in's own daily budget instead of the profile's.
+//! count toward the stand-in's own daily budget instead of the profile's, and searches for
+//! people (purpose `people-search`) toward one of their own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
@@ -34,15 +35,34 @@ const REFUSED: &str = "refused";
 const STAND_IN: &str = "stand-in";
 const INBOX: &str = "inbox";
 
-/// Whether the stand-in's own daily budget counts a call of purpose `purpose`, as the audit
-/// file names it: the stand-in's and the Inbox's.
-fn on_standin_budget(purpose: &str) -> bool {
-    purpose == STAND_IN || purpose == INBOX
+const PEOPLE_SEARCH: &str = "people-search";
+
+/// Which daily budget counts a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Daily {
+    Profile,
+    StandIn,
+    People,
+}
+
+impl Daily {
+    /// The budget for a call of purpose `purpose`, as the audit file names it.
+    fn of(purpose: &str) -> Self {
+        match purpose {
+            STAND_IN | INBOX => Daily::StandIn,
+            PEOPLE_SEARCH => Daily::People,
+            _ => Daily::Profile,
+        }
+    }
 }
 
 /// The stand-in's daily Work IQ budget, in calls (docs/stand-in.md): its own, apart from the
 /// profile's budget for plans.
 pub const DEFAULT_STANDIN_CALLS_PER_DAY: u32 = 600;
+
+/// The most searches for people a day, as the owner types a name in Chat: apart from the
+/// profile's budget, so suggestions can't use up the calls its other work needs.
+const PEOPLE_SEARCHES_PER_DAY: u32 = 100;
 
 /// Appends are serialized across clients of the same process.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -81,6 +101,9 @@ pub enum Purpose {
     /// A change the owner signed off and made from an action in Chat, or a read it needs
     /// (see [`crate::chat_actions`]).
     ChatAction,
+    /// A search for people in the owner's organization as they type a name in Chat. Its own
+    /// daily budget counts it, not the profile's.
+    PeopleSearch,
     /// A command the owner ran.
     Command,
     /// A notice in Microsoft 365 (docs/work-iq.md, section 7). For a plan's sign-off,
@@ -110,6 +133,7 @@ impl Purpose {
             Purpose::Doctor => "doctor",
             Purpose::ChatAsk => "chat-ask",
             Purpose::ChatAction => "chat-action",
+            Purpose::PeopleSearch => PEOPLE_SEARCH,
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
             Purpose::StandIn => STAND_IN,
@@ -185,7 +209,7 @@ pub struct Entry {
     pub ts_ms: i64,
     pub tool: String,
     /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`,
-    /// `chat-action`, `command`, `notice`, `stand-in` or `inbox`.
+    /// `chat-action`, `people-search`, `command`, `notice`, `stand-in` or `inbox`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +366,17 @@ struct InFlight {
     per_run: HashMap<String, u32>,
     /// The stand-in's and the Inbox's calls, which the stand-in's own budget counts.
     stand_in: u32,
+    people: u32,
+}
+
+impl InFlight {
+    fn on(&mut self, daily: Daily) -> &mut u32 {
+        match daily {
+            Daily::Profile => &mut self.total,
+            Daily::StandIn => &mut self.stand_in,
+            Daily::People => &mut self.people,
+        }
+    }
 }
 
 /// A profile's Work IQ audit log and budgets.
@@ -396,10 +431,10 @@ impl Audit {
         &self.budget
     }
 
-    /// The calls made today, and by `run`, without the stand-in's and the Inbox's: the
-    /// stand-in's own budget counts them.
+    /// The calls made today, and by `run`, on the profile's budget: not the stand-in's, the
+    /// Inbox's or the searches for people.
     pub fn usage(&self, run: Option<&str>) -> Usage {
-        self.usage_on(self.clock.now().date_naive(), run, false)
+        self.usage_on(self.clock.now().date_naive(), run, Daily::Profile)
     }
 
     /// The stand-in's own daily budget, in calls.
@@ -415,21 +450,19 @@ impl Audit {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .stand_in;
-        self.usage_on(self.clock.now().date_naive(), None, true)
+        self.usage_on(self.clock.now().date_naive(), None, Daily::StandIn)
             .today
             .saturating_add(held)
     }
 
-    /// The calls made on `day`, and by `run`: those on the stand-in's budget when `stand_in`,
-    /// else the others.
-    fn usage_on(&self, day: NaiveDate, run: Option<&str>, stand_in: bool) -> Usage {
+    /// The calls made on `day`, and by `run`, that the budget `daily` counts.
+    fn usage_on(&self, day: NaiveDate, run: Option<&str>, daily: Daily) -> Usage {
         let mut usage = Usage {
             day,
             today: 0,
             run: run.map(|_| 0),
         };
-        let counted =
-            |e: &&Entry| e.outcome != REFUSED && on_standin_budget(&e.purpose) == stand_in;
+        let counted = |e: &&Entry| e.outcome != REFUSED && Daily::of(&e.purpose) == daily;
         for entry in self.entries().iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 usage.today += 1;
@@ -441,8 +474,8 @@ impl Audit {
         usage
     }
 
-    /// Today's use against the budgets, for `proofkin workiq usage`, without the stand-in's and
-    /// the Inbox's calls: the stand-in's own budget counts them.
+    /// Today's use against the profile's budgets, for `proofkin workiq usage`: without the
+    /// stand-in's and the Inbox's calls and the searches for people, which other budgets count.
     pub fn report(&self) -> Result<Report> {
         let day = self.clock.now().date_naive();
         let mut report = Report {
@@ -451,7 +484,7 @@ impl Audit {
             runs: BTreeMap::new(),
             budget: self.budget.clone(),
         };
-        let counted = |e: &&Entry| e.outcome != REFUSED && !on_standin_budget(&e.purpose);
+        let counted = |e: &&Entry| e.outcome != REFUSED && Daily::of(&e.purpose) == Daily::Profile;
         for entry in read(&self.path)?.iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 report.today += 1;
@@ -486,20 +519,28 @@ impl Audit {
         let now = self.clock.now();
         let mut entry = Entry::new(now, tool, context, &query_of(arguments));
         let run = context.purpose.run();
-        let stand_in = matches!(context.purpose, Purpose::StandIn | Purpose::Inbox);
+        let daily = Daily::of(context.purpose.name());
         let refusal = {
             let mut held = self
                 .in_flight
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let usage = self.usage_on(now.date_naive(), run, stand_in);
+            let usage = self.usage_on(now.date_naive(), run, daily);
             let run_held = run.map_or(0, |r| held.per_run.get(r).copied().unwrap_or(0));
-            let refusal = if stand_in {
+            let refusal = if daily == Daily::StandIn {
                 (usage.today + held.stand_in >= self.stand_in_per_day).then(|| {
                     format!(
                         "the stand-in's daily Work IQ budget of {} calls is used up for {}, so \
                          the call was not sent",
                         self.stand_in_per_day, usage.day
+                    )
+                })
+            } else if daily == Daily::People {
+                (usage.today + held.people >= PEOPLE_SEARCHES_PER_DAY).then(|| {
+                    format!(
+                        "the daily budget of {PEOPLE_SEARCHES_PER_DAY} searches for people is used \
+                         up for {}, so the call was not sent",
+                        usage.day
                     )
                 })
             } else if usage.today + held.total >= self.budget.per_day() {
@@ -523,11 +564,7 @@ impl Audit {
                 None
             };
             if refusal.is_none() {
-                if stand_in {
-                    held.stand_in += 1;
-                } else {
-                    held.total += 1;
-                }
+                *held.on(daily) += 1;
                 if let Some(run) = run {
                     *held.per_run.entry(run.to_owned()).or_default() += 1;
                 }
@@ -549,21 +586,18 @@ impl Audit {
             entry,
             audience: context.audience.clone(),
             run: run.map(str::to_owned),
-            stand_in,
+            daily,
             started: Instant::now(),
         })
     }
 
-    fn release(&self, run: Option<&str>, stand_in: bool) {
+    fn release(&self, run: Option<&str>, daily: Daily) {
         let mut held = self
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if stand_in {
-            held.stand_in = held.stand_in.saturating_sub(1);
-        } else {
-            held.total = held.total.saturating_sub(1);
-        }
+        let count = held.on(daily);
+        *count = count.saturating_sub(1);
         if let Some(count) = run.and_then(|run| held.per_run.get_mut(run)) {
             *count = count.saturating_sub(1);
         }
@@ -607,12 +641,18 @@ pub struct Pending<'a> {
     entry: Entry,
     audience: Audience,
     run: Option<String>,
-    /// Whether the stand-in's budget holds its place.
-    stand_in: bool,
+    /// The daily budget that holds its place.
+    daily: Daily,
     started: Instant,
 }
 
 impl Pending<'_> {
+    /// Count a private directory read without recording any part of the service reply,
+    /// including its request IDs or error details.
+    pub(super) fn finish_private(mut self, ok: bool) {
+        self.entry.outcome = if ok { "ok" } else { "error" }.to_owned();
+    }
+
     /// Records how the call ended.
     pub fn finish(mut self, result: &Result<ToolResult>) {
         match result {
@@ -655,7 +695,7 @@ impl Drop for Pending<'_> {
             self.entry.outcome = "cancelled".to_owned();
         }
         self.entry.duration_ms = self.started.elapsed().as_millis() as u64;
-        self.audit.release(self.run.as_deref(), self.stand_in);
+        self.audit.release(self.run.as_deref(), self.daily);
         self.audit.append(&self.entry);
     }
 }
@@ -737,6 +777,37 @@ mod tests {
 
         assert!(set_budget(&mut profile, Some(0), None).is_err());
         assert!(set_budget(&mut profile, None, None).is_err());
+    }
+
+    /// Searches for people have a daily budget of their own: they never use up the profile's
+    /// calls, and still run once those are used up.
+    #[test]
+    fn people_searches_have_their_own_daily_budget_apart_from_the_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = WorkIqBudget {
+            calls_per_day: Some(1),
+            calls_per_run: None,
+        };
+        let audit = Audit::new(root.path().join(FILE), "alice", budget);
+        let call = |purpose: Purpose| {
+            audit
+                .begin(&CallContext::local(purpose), "fetch", &json!({}))
+                .map(|pending| pending.finish_private(true))
+                .map_err(Box::new)
+        };
+
+        for _ in 1..PEOPLE_SEARCHES_PER_DAY {
+            call(Purpose::PeopleSearch).unwrap();
+        }
+        assert_eq!(audit.report().unwrap().today, 0);
+        call(Purpose::ChatAction).unwrap();
+        assert!(call(Purpose::ChatAction).is_err());
+        call(Purpose::PeopleSearch).unwrap();
+        let refused = call(Purpose::PeopleSearch).unwrap_err();
+        assert_eq!(refused.class, Class::OverBudget);
+        assert!(refused.message.contains("searches for people"));
+        assert_eq!(audit.usage(None).today, 1);
+        assert_eq!(audit.standin_today(), 0);
     }
 
     /// The stand-in's calls count toward its own daily budget, not the profile's: over it, a
