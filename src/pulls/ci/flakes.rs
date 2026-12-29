@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::{
-    CiLog, CiRerun, FailedCheck, LOG_TRIES, Rerun, excerpt, failed_test, named_failures,
-    setup_step, short_test, waiting, without_failures,
+    CiLog, CiRerun, FailedCheck, GithubFailure, LOG_TRIES, Rerun, excerpt, failed_test,
+    named_failures, setup_step, short_test, waiting, without_failures,
 };
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::plan::conventions::{Conventions, FILE};
@@ -488,7 +488,7 @@ impl FlakeReruns {
                     && let Some((_, job)) = check.job
                 {
                     match setup_step::read(&api, slug, &job.to_string()).await {
-                        Ok(why) => log.github_failure = why,
+                        Ok(why) => log.github_failure = why.map(GithubFailure::Said),
                         Err(_) => unsaid.push(check.name.clone()),
                     }
                 }
@@ -518,7 +518,7 @@ impl FlakeReruns {
                 let read = self.logs.iter().find(|(read, _)| read.same_attempt(check));
                 let (_, log) = read.context("a failed check has no log")?;
                 match &log.github_failure {
-                    Some(why) => jobs.push(check.reran(format!("for GitHub's reasons ({why})"))),
+                    Some(why) => jobs.push(check.reran_for_github(why)),
                     None if check.follows(log, &causes) => jobs.push(check.reran_after()),
                     None => others.push((check, log)),
                 }
@@ -601,6 +601,7 @@ impl SavedFlakes {
                 job: Some((saved.run, saved.job)),
                 why: saved.why.clone(),
                 flake: true,
+                step_timeout: false,
             };
             (saved.check.clone(), rerun)
         })
