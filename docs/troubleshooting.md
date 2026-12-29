@@ -320,6 +320,36 @@ stops**; a refusal shows on the card in those words. In the API,
 `POST /api/runs/{id}/steps/{step}/retry-now` does it, and a failed step's `retry` in
 `GET /api/state` has `now: true` where it is offered.
 
+If **Try again now** seems to do nothing, the card may say one of these (#4431). They aren't
+errors: the retry may still happen.
+
+- `Asked: the run takes it at its next look`: the run was too busy to take the ask within a
+  few seconds. The ask stays with it, and it takes it at its next look.
+- `The boss may still try step <step> again: its card changes when it does`: the page waited
+  10 minutes with no answer, or the connection dropped before one came, so it can't tell whether
+  the ask reached the boss.
+
+Wait for the card to change: **Try again now** stays away until the step's state changes. Once
+the run tries the step, the card says `tried again now with timeout=<new>: …`.
+
+To see what happened, look in the boss's log. It has one line for each ask, written once the
+ask has its final answer:
+
+```text
+try again now, run <id> step <step>: asked <time>, taken <time>, answer: tried again with timeout=2h
+```
+
+- A long time between `asked` and `taken`: the run was busy. When it took more than 10 seconds,
+  the line ends with what the run spent most of that time on, such as `; the run was starting
+  step <step> for 38s` or `; the run was saving the run for 12s`.
+- `never taken`, then `refused: <why>`: the boss refused it itself, or the run ended first.
+- No line: the run hasn't taken the ask yet, the boss restarted before it did (an ask isn't
+  kept across a restart), or the request never reached the boss, for example because it waited
+  in the browser or the boss was stopped. After a restart, or if the card still doesn't change,
+  reload the page to get
+  the button back. Asking again is safe: it joins an ask that still waits, so the step is tried
+  again once.
+
 A run is resumed once. A second resume is refused:
 
 - `run <id> was already resumed in run <next>`: resume the newer run instead.

@@ -1182,9 +1182,14 @@ pub(crate) async fn run_plan_reporting(
 ) -> BTreeMap<String, StepState> {
     // The run's ledger takes in every state its steps go through (#2267).
     let ledger = ctx.ledger.clone();
+    // What the run does is noted as it goes: an ask to try a step again now that it takes late
+    // says what held it (#4431).
+    let retries = &ctx.retries;
     let mut on_update = move |id: &str, state: &StepState, review: Option<&ReviewRound>| {
+        let before = retries.doing("saving the run", None);
         ledger.state(id, state);
         on_update(id, state, review);
+        retries.goes_on_with(before);
     };
     let sections = ctx.journal.is_some();
     // A run a restart would lose holds this agent busy from start to end, as a plan run.
@@ -1552,6 +1557,7 @@ pub(crate) async fn run_plan_reporting(
         }
     }
     'run: loop {
+        ctx.retries.doing("moving steps", None);
         // Its plan's pauses and waits may have changed what its waiting steps' time goes to.
         ctx.ledger.tick();
         // Its owner's squads as saved now (#1943): see [`LiveSquads`].
@@ -1761,6 +1767,7 @@ pub(crate) async fn run_plan_reporting(
                 ) {
                     continue;
                 }
+                ctx.retries.doing("starting", Some(&original.id));
                 // On the heap, as its pull request and peer below: each is kept while the
                 // step's Work IQ search runs.
                 let mut routed_step = Box::new(routed(plan, original, &targets, &states));
@@ -2914,12 +2921,16 @@ pub(crate) async fn run_plan_reporting(
                     let (prompt, context) = if step.workiq.is_empty() {
                         (prompt, None)
                     } else {
+                        ctx.retries
+                            .doing("searching Work IQ for", Some(&original.id));
                         // Boxed: awaited here, its future would be part of the run's (#1532).
-                        match Box::pin(search_work(agent, ctx, step, &peer, &mut |id, state| {
-                            on_update(id, state, None);
-                        }))
-                        .await
-                        {
+                        let searched =
+                            Box::pin(search_work(agent, ctx, step, &peer, &mut |id, state| {
+                                on_update(id, state, None);
+                            }))
+                            .await;
+                        ctx.retries.doing("starting", Some(&original.id));
+                        match searched {
                             Ok(work) => {
                                 let full =
                                     step_prompt_with(step, &deps, &format!("{issue}{}", work.text));
@@ -3656,6 +3667,7 @@ pub(crate) async fn run_plan_reporting(
                 });
             }
         }
+        ctx.retries.doing("placing its queued steps", None);
         // The branches its pull request steps are about to take now: a member holding one is
         // asked to upgrade when idle only once its step has taken it, as its task then keeps the
         // member busy (#2111).
@@ -4117,6 +4129,7 @@ pub(crate) async fn run_plan_reporting(
             || machine_waits.values().any(MachineWait::may_shift)
             || line.queued_at_member()
             || round_waits.waiting();
+        ctx.retries.doing("starting merges", None);
         for id in merges.start_ready(agent, ctx, plan, &states, &history) {
             if let Some(StepState::Running {
                 progress: Some(progress),
@@ -4169,6 +4182,7 @@ pub(crate) async fn run_plan_reporting(
             section = None;
         }
         let free = section.is_none();
+        ctx.retries.doing("waiting for its steps", None);
         let (woke, taken) = Box::pin(async {
             let woke = tokio::select! {
                 biased;
@@ -4198,6 +4212,8 @@ pub(crate) async fn run_plan_reporting(
             // What woke it is taken in, and what that starts is done, before a restart: at once
             // for what came to it, which a restart would lose; after a restart that waits for a
             // look its timers, a pause or a peer's progress asked for, which loses nothing.
+            ctx.retries
+                .doing("waiting for an upgrade or a restart of the boss", None);
             let taken = if !free {
                 None
             } else if woke.came() {
@@ -4217,6 +4233,7 @@ pub(crate) async fn run_plan_reporting(
                 let Some(Ok((id, peer, result, _taken_in))) = joined else {
                     continue;
                 };
+                ctx.retries.doing("recording the result of", Some(&id));
                 // Started again on its peer: what its old attempt answered changes nothing
                 // (#4360).
                 let result = match moving.get(&id) {
@@ -4836,6 +4853,7 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Merged(attempt) => {
+                ctx.retries.doing("recording a merge", None);
                 if let Some(Ok(attempt)) = attempt
                     && let Some(id) = merges.complete(agent, ctx, &mut states, attempt)
                 {
@@ -4843,6 +4861,7 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Reviewed(job) => {
+                ctx.retries.doing("recording a peer's review", None);
                 if let Some(Ok(job)) = job
                     && let Some(id) = peer_reviewing.complete(agent, ctx, &mut states, job)
                 {
@@ -4850,6 +4869,7 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Approved(job) => {
+                ctx.retries.doing("recording a peer's approval", None);
                 if let Some(Ok(job)) = job
                     && let Some(id) = peer_approving.complete(agent, ctx, &mut states, job)
                 {
@@ -4857,6 +4877,7 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Progress(id, mut progress) => {
+                ctx.retries.doing("recording the progress of", Some(&id));
                 // Its attempt's activity log is kept beside the run's record, never in its
                 // state (#2783): as its delegation's reporter took it in, else here.
                 if let Some(log) = progress.log.take() {
@@ -6090,6 +6111,49 @@ mod tests {
         assert_eq!(tries, [(timed_out, false), (timed_out, true)]);
         run.abort();
         agent.shutdown().await;
+    }
+
+    /// Issue #4431: a run that takes an ask to try a step again now late says in the ask's log
+    /// line what it was doing: here, saving its record.
+    #[tokio::test]
+    async fn a_run_held_by_a_slow_save_says_so_when_it_takes_an_ask_late() {
+        let agent = boss_with(
+            r#"{ "name": "w", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }] },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+                 "steps": { "build": { "result": { "output": "built" } } } }"#,
+        )
+        .await;
+        let plan = Plan::parse("build @w:app Build it").unwrap();
+        let slow = Duration::from_millis(500);
+        let (retries, lines) =
+            crate::plan::RunRetries::logged(crate::plan::retry_now::Retries::default(), slow);
+        // The ask waits before the run starts, so the run's first look takes it.
+        let asked = retries.ask_within("run-1", "build", Duration::ZERO).await;
+        assert_eq!(asked, Ok(None));
+        let ctx = RunContext {
+            retries,
+            ..RunContext::default()
+        };
+        let mut saves = 0;
+        run_plan_with(&agent, &SquadStore::default(), &plan, &ctx, |_, _| {
+            saves += 1;
+            if saves == 1 {
+                std::thread::sleep(slow * 4);
+            }
+        })
+        .await;
+        agent.shutdown().await;
+        let lines = lines.lock().unwrap();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}");
+        };
+        assert!(
+            line.contains("answer: refused: it didn't time out"),
+            "{line}"
+        );
+        assert!(line.contains("; the run was saving the run for "), "{line}");
     }
 
     /// Takes in the steps' states `seen` into `states` until `wanted` holds for them.

@@ -177,8 +177,10 @@ lists are drawn a page at a time:
   **The request took longer than 15 seconds. Check the result before trying again.**
   Changes known to take longer wait up to 10 minutes: a model drafts, checks or answers,
   the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, it resumes a run (which
-  waits up to 10 s for peers to reconnect, then checks the plan), or the request uploads
-  images. Trying a folder's checks
+  waits up to 10 s for peers to reconnect, then checks the plan), or the request uploads images.
+  **Try again now** waits as long too
+  ([#4431](https://github.com/mcbelton/proofkin/issues/4431)): the boss answers it within a few
+  seconds, but it may wait in the browser first. Trying a folder's checks
   waits as long as the checks run. Until then their buttons stay busy. The page's own reads,
   such as its state and health, have no limit: a busy agent may take longer than 15 s to answer
   them, and the page waits for it.
@@ -1328,7 +1330,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the step again at once in the running run, from its kept work with twice its timeout, and
   the steps skipped behind it go back to waiting. A step that failed for another reason,
   such as a check that found a problem, doesn't offer it, and the action refuses it with
-  the reason. The retry survives a restart of the boss. Once resumed, the step says **Resumed in plan N** (or **run**, when
+  the reason. The retry survives a restart of the boss. If the run hasn't taken it yet, the card
+  says *Asked: the run takes it at its next look*; if the page stops waiting for the answer,
+  or the connection drops before it, *The
+  boss may still try step `add` again: its card changes when it does* (#4431). The button stays
+  away until the step's state changes. Once resumed, the step says **Resumed in plan N** (or **run**, when
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
   merged*). A team run you led for a peer's team step is that peer's to resume, with the
   plan the step is in.
