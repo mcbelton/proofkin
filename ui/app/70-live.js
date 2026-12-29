@@ -1275,6 +1275,8 @@ function init() {
   onDialogReady("#schedule-dialog", () => {
     $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
     $("#schedule-form").addEventListener("submit", submitSchedule);
+    $("#schedule-anyway").addEventListener("click", confirmScheduleWaits);
+    $("#schedule-draft").addEventListener("click", draftForSchedule);
     $("#schedule-replan").addEventListener("change", scheduleReplanChanged);
     $("#when-repeat").addEventListener("change", syncWhenPicker);
     for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
@@ -1316,6 +1318,7 @@ function init() {
   // session ends.
   $("#plan-editor-page").addEventListener("close", () => {
     endPlanDraftSession();
+    setPlanDraftForSchedule(false);
     $("#composer-input").value = $("#plan-editor-text").value;
     if (!$("#composer-input").value.trim()) state.playbook = null;
     renderPlanExplain();

@@ -46,6 +46,8 @@ enum Goes {
     Hangs,
     /// It writes a plan with an error, so the draft asks again.
     Wrong,
+    /// It writes this answer.
+    Writes(&'static str),
     Fails,
 }
 
@@ -140,9 +142,10 @@ impl Executor for FakeModel {
         let asked = (task.provider, task.model.clone(), effort.clone());
         self.asked.lock().unwrap().push(asked);
         let goes = self.next.lock().unwrap().pop_front();
-        let plan = match goes {
-            None => "claim: C-1 It ships\nok approve @me claims=C-1 Ship it?",
-            Some(Goes::Wrong) => "claim: C-1 It ships\nfix @ghost:app Fix it",
+        let answer = match goes {
+            None => "```plan\nclaim: C-1 It ships\nok approve @me claims=C-1 Ship it?\n```",
+            Some(Goes::Wrong) => "```plan\nclaim: C-1 It ships\nfix @ghost:app Fix it\n```",
+            Some(Goes::Writes(answer)) => answer,
             Some(Goes::Fails) => anyhow::bail!("the model is out of order"),
             Some(Goes::Hangs) => {
                 let _ends = Ends(&self.ended);
@@ -150,7 +153,7 @@ impl Executor for FakeModel {
                 std::future::pending().await
             }
         };
-        let ran = Ran::new(format!("```plan\n{plan}\n```"), task.model.clone());
+        let ran = Ran::new(answer.to_owned(), task.model.clone());
         Ok(ran.with_effort(effort))
     }
 }
@@ -235,6 +238,11 @@ impl DraftUi {
     async fn ask(&self, more: Value) -> (u16, Value) {
         let mut ask = more;
         ask["goal"] = json!("Ship the release notes");
+        self.ask_for(ask).await
+    }
+
+    /// The status and answer of the draft `ask` asks for.
+    async fn ask_for(&self, ask: Value) -> (u16, Value) {
         let (status, body) = self
             .send("POST", "/api/plans/draft", &self.token, &ask.to_string())
             .await;
@@ -296,6 +304,83 @@ fn drafting_profile(home: &Path, copilot: Value) -> PathBuf {
     });
     std::fs::write(&file, profile.to_string()).unwrap();
     file
+}
+
+/// What a model writes that takes every plan to need claims and a sign-off.
+const WITH_CLAIMS: &str = "```plan
+about: Triage the new issues
+// The plan check requires at least one claim, so C-1 is here.
+claim: C-1 The new issues are triaged
+read @alice:app Read the new issues
+ok after read approve @me claims=C-1 Label them?
+label after ok @alice:app verify=test claims=C-1 Label them
+```
+
+```questions
+- The plan check requires claims: is C-1 right?
+- Which label do they get?
+```";
+
+/// Asserts that `ask`, whose model writes [`WITH_CLAIMS`] each time, drafts a plan without
+/// claims, sign-offs and words that the plan check requires claims, its steps still in order.
+async fn assert_drafted_for_a_schedule(ask: Value) {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    ui.model.goes(&[Goes::Writes(WITH_CLAIMS); 4]);
+    let (status, drafted) = ui.ask_for(ask).await;
+    assert_eq!(status, 200, "{drafted}");
+    let plan = drafted["plan"].as_str().unwrap();
+    assert!(
+        plan.ends_with(
+            "\nabout: Triage the new issues\n\
+             read @alice:app Read the new issues\n\
+             label after read @alice:app verify=test Label them\n"
+        ),
+        "{plan}"
+    );
+    assert!(!plan.contains("plan check"), "{plan}");
+    assert_eq!(drafted["questions"], json!(["Which label do they get?"]));
+    let problems = drafted["problems"].to_string();
+    assert!(!problems.contains("no_claims"), "{problems}");
+    ui.agent.shutdown().await;
+}
+
+/// #4486: a goal that says its plan is for a schedule gets no sign-off, no claims and no note
+/// that the plan check requires claims, though the model writes them each time it is asked.
+#[tokio::test]
+async fn a_goal_for_a_schedule_drafts_no_signoff_no_claims_and_no_note_that_they_are_required() {
+    let goal = "Triage the new issues, for a schedule that runs every 30 minutes";
+    assert_drafted_for_a_schedule(json!({ "goal": goal })).await;
+}
+
+/// #4486: `for_schedule` does the same with a goal that doesn't mention a schedule.
+#[tokio::test]
+async fn a_draft_asked_for_a_schedule_gets_no_signoff_and_no_claims_whatever_its_goal_says() {
+    let ask = json!({ "goal": "Triage the new issues", "for_schedule": true });
+    assert_drafted_for_a_schedule(ask).await;
+}
+
+/// #4486: a goal that only changes the schedule code isn't for a schedule: its draft keeps its
+/// claims and its sign-off.
+#[tokio::test]
+async fn a_goal_about_the_schedule_code_keeps_its_claims() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    ui.model.goes(&[Goes::Writes(WITH_CLAIMS); 4]);
+    let goal = "Fix src/schedule.rs: a schedule that runs every 30 minutes skips a slot";
+    let (status, drafted) = ui.ask_for(json!({ "goal": goal })).await;
+    assert_eq!(status, 200, "{drafted}");
+    let plan = drafted["plan"].as_str().unwrap();
+    for line in [
+        "claim: C-1 The new issues are triaged",
+        "ok after read approve @me claims=C-1 Label them?",
+        "label after ok @alice:app verify=test claims=C-1 Label them",
+    ] {
+        assert!(plan.lines().any(|l| l == line), "{line:?} in {plan}");
+    }
+    ui.agent.shutdown().await;
 }
 
 /// #4403: with nothing saved, as in an older profile, a draft is written at high effort by the

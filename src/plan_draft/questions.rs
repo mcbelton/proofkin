@@ -76,7 +76,7 @@ pub(super) fn answered(answers: &[Answer]) -> Vec<Answer> {
 /// owner in a block of their own, if any.
 pub(super) const ANSWER: &str = "## Your answer\n\n\
     Answer with the plan in one fenced block:\n\n\
-    ```plan\none claim, step or comment per line\n```\n\n\
+    ```plan\none setting, step, comment or claim (if it has any) per line\n```\n\n\
     If the plan needs something that none of the goal, the issue and the owner's decisions \
     settles, ask the owner about it after the plan's block, in a fenced block of its own with \
     one question per line:\n\n\

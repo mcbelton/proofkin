@@ -29,7 +29,9 @@
 //! owner's decisions, with those of the session's earlier rounds ([`Ask::earlier_answers`],
 //! #2728). The plan states each as a `// decision:` line, which every redraft keeps: one it
 //! drops is a problem of the draft. A draft with no claims or with a placeholder goes back to
-//! the model once, with those problems named. Then, without the model, option-shaped words in
+//! the model once, with those problems named; one for a schedule goes back for the claims and
+//! sign-offs it has instead, and never reaches the owner with them ([`scheduled`], #4486).
+//! Then, without the model, option-shaped words in
 //! its steps' text go in backticks, and any placeholder left is taken out of its text and asked
 //! of the owner instead ([`tidy`]). The plan conventions and maps of tracked paths come from
 //! each linked repository's branch as its clone fetched it, not from a working copy that may
@@ -84,6 +86,7 @@ mod placed;
 mod questions;
 mod related;
 pub(crate) mod running;
+mod scheduled;
 mod tidy;
 pub(crate) mod times;
 
@@ -182,6 +185,10 @@ pub struct Ask {
     /// keep. They don't stand for the note, and nothing keeps them past the request.
     #[serde(default)]
     pub earlier_answers: Vec<Answer>,
+    /// The plan is for a schedule, whether or not the goal says so (#4486): it gets no sign-off
+    /// and no claims (see [`scheduled`]).
+    #[serde(default)]
+    pub for_schedule: bool,
     /// Set by an Inbox handler's planner only, never read from a request (#2384): the plan is
     /// for a request in the owner's Inbox (see [`FromInbox`]).
     #[serde(skip)]
@@ -401,6 +408,7 @@ impl Ask {
                 &questions::answered(&self.answers),
             ),
             open_issues: Vec::new(),
+            for_schedule: self.for_schedule,
             inbox: self.inbox.clone(),
             placed: None,
         }
@@ -447,6 +455,8 @@ pub struct Request {
     /// those no plan running here works on reach the prompt (see [`related`]), and none for a
     /// plan that goes back to a model on a peer.
     pub open_issues: Vec<OpenIssue>,
+    /// The plan is for a schedule even if `goal` doesn't say so (#4486, see [`scheduled`]).
+    pub for_schedule: bool,
     /// The plan is for a request in the owner's Inbox (#2384, see [`FromInbox`]).
     pub inbox: Option<FromInbox>,
     /// Which issue `issue` is, on its host, and where the plan may be tracked (#4430).
@@ -1043,6 +1053,9 @@ pub struct Drafted {
     /// for the owner to answer (#2277): the questions the model asked after the plan, and those
     /// of the placeholders it left, taken out of the plan. Empty when nothing is open.
     pub questions: Vec<String>,
+    /// It was drafted for a schedule, without claims and sign-offs (#4486, see [`scheduled`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub for_schedule: bool,
     /// The proven factory agents its model steps could act as, and the steps whose `agent=`
     /// it keeps (#3048): the owner accepts, changes or declines each on the page.
     pub agents: crate::plan::agent_picks::Picks,
@@ -1091,7 +1104,8 @@ fn asking_texts(request: &Request) -> Vec<&str> {
 /// What the prompt asks of a plan's first lines: the kind of work it is, and its
 /// description in Markdown, with headings by kind.
 const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
-    Start the plan with a `kind:` line and an `about:` line, before its claims and steps:\n\n\
+    Start the plan with a `kind:` line and an `about:` line, before its claims (if any) and \
+    steps:\n\n\
     - `kind:` says what kind of work the plan is, from what the plan should do, and from the \
     issue's text for an issue: `bug` (something works wrong), `feature` (something new), \
     `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
@@ -1569,6 +1583,7 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
         text += &format!("\n### {name}: {about}\n\n```plan\n{}\n```\n", plan.trim());
     }
     text += "\n";
+    text += &scheduled::section(scheduled::is_for(request));
     text += questions::ANSWER;
     guard(&text)
 }
@@ -1909,6 +1924,9 @@ async fn once(executor: &dyn Executor, model: DraftModel, prompt: String) -> Res
 /// backticks, and the placeholders left are taken out of its text: each but those in **Not
 /// included** is asked of the owner, with the questions the model asked after the plan.
 ///
+/// A plan for a schedule (#4486, see [`scheduled`]) goes back that once for the claims and the
+/// sign-offs it has, not for having no claims, and those left are taken out without the model.
+///
 /// A try that takes over [`TRY_LIMIT`] is ended and no other starts. The draft is then the plan
 /// an earlier try wrote, with its problems and a warning that says so; with none written, it
 /// fails with [`TooLong`].
@@ -1933,13 +1951,24 @@ pub(crate) async fn write(
         .await
         .context("measuring the folders' step times")?;
     let mut base = prompt_with_times(request, available, &history);
+    let scheduled = scheduled::is_for(request);
+    let gaps_of = |plan: &str, asked: &[String]| {
+        if scheduled {
+            tidy::schedule_gaps(plan, asked)
+        } else {
+            tidy::gaps(plan)
+        }
+    };
     if let Some(change) = &request.change {
         // The prompt has the model change only what the note asks, so the answers are part of it.
-        let note = match change.note.trim() {
+        let mut note = match change.note.trim() {
             "" => ANSWERED.to_owned(),
             note if request.answers.is_empty() => note.to_owned(),
             note => format!("{note}\n\n{ANSWERED}"),
         };
+        if scheduled {
+            note = format!("{note}\n\n{}", scheduled::REDRAFT);
+        }
         base = changes_prompt(
             "plan",
             &base,
@@ -2006,7 +2035,7 @@ pub(crate) async fn write(
         let gaps = if named.contains(&true) {
             Vec::new()
         } else {
-            tidy::gaps(&plan)
+            gaps_of(&plan, &asked)
         };
         named.push(!gaps.is_empty());
         let wrong: Vec<String> = errors.iter().cloned().chain(gaps).collect();
@@ -2031,7 +2060,7 @@ pub(crate) async fn write(
     };
     let done = gone_back || tried.cut_off.is_some();
     if let Some(last) = tried.written.as_ref().filter(|_| !done) {
-        let gaps = tidy::gaps(&last.plan);
+        let gaps = gaps_of(&last.plan, &last.questions);
         if !gaps.is_empty() {
             let wrong: Vec<String> = last.errors.iter().cloned().chain(gaps).collect();
             let s = if wrong.len() == 1 { "" } else { "s" };
@@ -2067,9 +2096,13 @@ pub(crate) async fn write(
             }
         }
     }
-    let Some(written) = tried.written else {
+    let Some(mut written) = tried.written else {
         bail!("the model didn't write a plan in {TRIES} tries: its answers held none");
     };
+    if scheduled {
+        written.plan = tidy::for_schedule(&written.plan);
+        written.questions.retain(|q| !tidy::says_claims_required(q));
+    }
     let plan = tidy::options_in_backticks(&written.plan);
     let (plan, left) = tidy::without_placeholders(&plan);
     let questions = questions::merged(written.questions, left);
@@ -2122,7 +2155,7 @@ pub(crate) async fn write(
         _ => Default::default(),
     };
     if let Some(change) = &request.change {
-        let (previous, _) = Plan::parse_lines(&redacted(&change.plan));
+        let previous = kept_parts::previous_plan(&change.plan, scheduled);
         let asked = kept_parts::asked_for(&change.note, &request.answers);
         let compare = |revised: &Plan| dropped_parts(&previous, revised, &asked);
         warning.extend(match &parsed {
@@ -2147,7 +2180,7 @@ pub(crate) async fn write(
     if let Some(change) = &request.change {
         problems.extend(decisions::dropped(&change.plan, &plan));
     }
-    if !tidy::has_claims(&plan) {
+    if !scheduled && !tidy::has_claims(&plan) {
         problems.push(Problem {
             step: None,
             claim: None,
@@ -2173,6 +2206,7 @@ pub(crate) async fn write(
         goal_chars: request.goal.trim().chars().count(),
         images: Vec::new(),
         questions,
+        for_schedule: scheduled,
         agents,
     })
 }
@@ -4584,6 +4618,82 @@ mod tests {
         );
     }
 
+    /// Issue #4486: a draft for a schedule goes back to the model once for its claims and its
+    /// sign-off, and one without them doesn't go back for having none. Its prompt says that it is
+    /// for a schedule, also when a plan is written again, and every prompt that claims are
+    /// optional.
+    #[tokio::test]
+    async fn a_draft_for_a_schedule_goes_back_once_for_its_claims_and_signoff_not_without_them() {
+        let f = checked();
+        let bare = "fix @alice:app verify=test Fix the parser";
+        let signed = "claim: C-1 It parses\n\
+                      ok approve @me claims=C-1 Go on?\n\
+                      fix after ok @alice:app verify=test claims=C-1 Fix the parser";
+        let known = "This plan is for a schedule";
+        let ask = Request {
+            for_schedule: true,
+            ..goal("Fix the parser")
+        };
+        let model = Scripted::new(&[fenced(signed), fenced(bare)]);
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!((drafted.tries, model.asked().len()), (2, 2));
+        let first = &model.asked()[0].0.prompt;
+        assert!(first.contains(known) && first.contains("Claims are optional"));
+        let again = &model.asked()[1].0.prompt;
+        for gap in tidy::schedule_gaps(signed, &[]) {
+            assert!(again.contains(&gap), "{gap:?} in {again}");
+        }
+        assert!(
+            drafted.plan.ends_with(&format!("\n{bare}\n")),
+            "{}",
+            drafted.plan
+        );
+
+        let change = Request {
+            change: Some(Change {
+                plan: signed.into(),
+                note: "Write it for a schedule: leave the parser's tests out".into(),
+            }),
+            ..goal("")
+        };
+        for ask in [ask, change] {
+            let model = Scripted::new(&[fenced(bare)]);
+            let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!((drafted.tries, model.asked().len()), (1, 1));
+            assert!(
+                !(drafted.problems.iter())
+                    .any(|p| matches!(p.code, Some("no_claims" | "dropped_part"))),
+                "{:?}",
+                drafted.problems
+            );
+            assert!(drafted.for_schedule);
+            let prompt = &model.asked()[0].0.prompt;
+            assert!(prompt.contains(known), "{prompt}");
+            assert_eq!(prompt.contains(scheduled::REDRAFT), ask.change.is_some());
+        }
+
+        let other = prompt(&goal("Fix the parser"), &f.available);
+        assert!(other.contains("Claims are optional") && !other.contains(known));
+
+        // The editor's check of the redraft warns of what else it dropped, not of these.
+        let revision = Revision {
+            previous: format!("{signed}\ndocs @alice:app Update the guide"),
+            drafted: bare.into(),
+            note: String::new(),
+            answers: Vec::new(),
+            for_schedule: true,
+        };
+        let left: Vec<_> = still_dropped(&revision, bare)
+            .into_iter()
+            .map(|p| p.message)
+            .collect();
+        assert_eq!(left, ["The redraft dropped step docs."]);
+    }
+
     /// `git -C dir args`, which must succeed, as a test's author; its output, trimmed.
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -5557,6 +5667,7 @@ mod tests {
             drafted: SHORTER.into(),
             note: "Mention CSV in the fix".into(),
             answers: Vec::new(),
+            for_schedule: false,
         };
         let left = |text: &str| -> Vec<String> {
             let problems = still_dropped(&revision, text);

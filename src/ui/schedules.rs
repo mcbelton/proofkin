@@ -304,6 +304,35 @@ async fn checked_plan(s: &Shared, text: &str) -> Result<Value, ApiError> {
     Ok(answer)
 }
 
+/// Adds to `answer`, the plan check's, the sign-offs of plan `text` that go to the boss's
+/// model. With `ask`, refuses a plan with a step that waits for a person.
+fn with_person_waits(
+    s: &Shared,
+    text: &str,
+    mut answer: Value,
+    ask: bool,
+) -> Result<Value, ApiError> {
+    let plan = Plan::parse(text)
+        .map_err(|e| bad_request(format!("the scheduled plan is invalid: {e:#}")))?;
+    let profile = s
+        .info
+        .profile
+        .reload()
+        .map_err(|e| internal(format!("{e:#}")))?;
+    let found = crate::schedule::person_waits(&plan, &profile.config);
+    if !found.delegated.is_empty() {
+        answer["delegated"] = json!(found.delegated);
+    }
+    if !ask || found.waits.is_empty() {
+        return Ok(answer);
+    }
+    let mut lines: Vec<&str> = found.waits.iter().map(|w| w.warning.as_str()).collect();
+    lines.push("Confirm this to schedule the plan anyway.");
+    answer["error"] = json!(lines.join("\n"));
+    answer["waits"] = json!(found.waits);
+    Err((StatusCode::BAD_REQUEST, Json(answer)))
+}
+
 #[derive(Deserialize)]
 pub(super) struct ScheduleCheck {
     text: String,
@@ -355,6 +384,9 @@ pub(super) struct ScheduleBody {
     plan: String,
     #[serde(default)]
     source: String,
+    /// The owner knows that the plan has steps that wait for a person.
+    #[serde(default)]
+    confirm_waits: bool,
 }
 
 pub(super) async fn add_schedule(
@@ -371,6 +403,7 @@ pub(super) async fn add_schedule(
     let mut schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
         .map_err(schedule_error)?;
     let answer = checked_plan(&s, &schedule.plan).await?;
+    let answer = with_person_waits(&s, &schedule.plan, answer, !body.confirm_waits)?;
     // The check can take minutes: a slot that passed meanwhile isn't due.
     schedule.created_unix = chrono::Local::now().timestamp();
     let next = schedule.next_run();
@@ -403,6 +436,9 @@ pub(super) struct ScheduleEdit {
     when: Option<String>,
     #[serde(default)]
     plan: Option<String>,
+    /// As for a new schedule. Only a new plan needs it: the saved one keeps running.
+    #[serde(default)]
+    confirm_waits: bool,
 }
 
 // The picker can spell the same interval differently (e.g. every 60m as every
@@ -425,6 +461,10 @@ pub(super) async fn edit_schedule(
         .ok_or_else(|| bad_request(format!("no schedule named '{name}'")))?;
     let plan = body.plan.map(|plan| s.shown_names().real_targets(&plan));
     let answer = checked_plan(&s, plan.as_deref().unwrap_or(&current.plan)).await?;
+    let answer = match &plan {
+        Some(plan) => with_person_waits(&s, plan, answer, !body.confirm_waits)?,
+        None => answer,
+    };
     change_schedules(&s, |store| {
         let schedule = store
             .get_mut(&name)

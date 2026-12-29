@@ -265,13 +265,28 @@ pub(crate) struct Revision {
     /// The owner's answers to the questions of that plan's draft, which went with the note.
     #[serde(default)]
     pub(crate) answers: Vec<Answer>,
+    /// The redraft was for a schedule, as [`super::Drafted::for_schedule`] says.
+    #[serde(default)]
+    pub(crate) for_schedule: bool,
+}
+
+/// The plan `text` a redraft is compared with, redacted. A redraft for a schedule leaves out
+/// its claims and sign-offs on purpose (#4486), so they are no loss.
+pub(super) fn previous_plan(text: &str, for_schedule: bool) -> Plan {
+    let text = super::redacted(text);
+    let text = if for_schedule {
+        super::tidy::for_schedule(&text)
+    } else {
+        text
+    };
+    Plan::parse_lines(&text).0
 }
 
 /// The redraft's losses that `text`, the redraft as the owner edited it, still has. What the
 /// owner removed or lowered themselves is no loss of the redraft's.
 pub(crate) fn still_dropped(revision: &Revision, text: &str) -> Vec<Problem> {
     let parsed = |text: &str| Plan::parse_lines(text).0;
-    let previous = parsed(&super::redacted(&revision.previous));
+    let previous = previous_plan(&revision.previous, revision.for_schedule);
     let asked = asked_for(&revision.note, &questions::answered(&revision.answers));
     let drafted = losses(&previous, &parsed(&revision.drafted), &asked);
     losses(&previous, &parsed(text), &asked)

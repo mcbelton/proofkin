@@ -395,8 +395,8 @@ async function sessionCases() {
     assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${DROPPED.message}`]]);
 
     // A redraft dropped a part: every check of the editor's text, edited or not, sends the
-    // revision, with the note and answers that asked for it, for the agent to say which parts
-    // the text still lacks (#4030).
+    // revision, with the note and answers that asked for it, and that it was for a schedule
+    // (#4486), for the agent to say which parts the text still lacks (#4030).
     const part = { step: null, code: "dropped_part", error: false, message: "The redraft dropped step review." };
     $("#plan-draft-note").value = "Mention CSV";
     page.answer = () => ({ body: drafted(REVIEWED, [QUESTIONS[1]]) });
@@ -404,10 +404,10 @@ async function sessionCases() {
     fields()[0].value = ANSWERS[1];
     $("#plan-draft-note").value = "Use open orders only";
     const previous = editor().value.trim();
-    page.answer = () => ({ body: { ...drafted(PLAN, []), problems: [part] } });
+    page.answer = () => ({ body: { ...drafted(PLAN, []), problems: [part], for_schedule: true } });
     await draft();
     const answers = [{ question: QUESTIONS[1], answer: ANSWERS[1] }];
-    const revision = { previous, drafted: PLAN, note: "Use open orders only", answers };
+    const revision = { previous, drafted: PLAN, note: "Use open orders only", answers, for_schedule: true };
     page.answer = ({ body: sent }) => ({
       body: { ok: true, problems: sent.text.includes("review after") ? [] : [part], steps: 4, claims: 0 },
     });

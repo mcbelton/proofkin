@@ -1041,9 +1041,23 @@ function loadPlanDraftDefaults() {
 }
 
 /// Opens the plan editor on Describe, where the profile's own model drafts the plan; `opener`
-/// gets the focus back when it closes.
-function openPlanDraft(opener = null) {
+/// gets the focus back when it closes. `forSchedule`: opened from Schedule…, what it drafts is
+/// for a schedule.
+function openPlanDraft(opener = null, { forSchedule = false } = {}) {
   openPlanEditor("describe", { opener });
+  setPlanDraftForSchedule(forSchedule);
+}
+
+/// Whether the plan editor was opened from Schedule… to draft a plan for a schedule: each draft
+/// says so (`for_schedule`) until the editor closes.
+function planDraftForSchedule() {
+  return Boolean(planDraftForSchedule.on);
+}
+
+function setPlanDraftForSchedule(on) {
+  planDraftForSchedule.on = on;
+  const note = $("#plan-draft-for-schedule");
+  if (note) note.hidden = !on;
 }
 
 /// Fills in the Describe view: the providers the profile is signed in to; the tracker's
@@ -1349,6 +1363,7 @@ async function submitPlanDraft(e) {
     effort: effort ?? undefined,
     ...(sent.length ? { images: sent } : {}),
     ...(attachments ? { attachments } : {}),
+    ...(planDraftForSchedule() ? { for_schedule: true } : {}),
   };
   if (item) body.issue = planText.workItemRef(item);
   else if (reference) body.issue = planText.issueRef(reference);
@@ -1599,7 +1614,10 @@ function planDraftFlag(drafted, body) {
   planDraftFlag.kept = {
     problems: problems.filter((p) => p.code === "dropped_decision"),
     revision: body.plan && problems.some((p) => p.code === "dropped_part")
-      ? { previous: body.plan, drafted: drafted.plan, note: body.note ?? "", answers: body.answers ?? [] } : null,
+      ? {
+        previous: body.plan, drafted: drafted.plan, note: body.note ?? "", answers: body.answers ?? [],
+        ...(drafted.for_schedule ? { for_schedule: true } : {}),
+      } : null,
   };
 }
 
