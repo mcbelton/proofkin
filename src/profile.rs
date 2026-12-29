@@ -779,6 +779,10 @@ pub struct ProfileConfig {
     /// For a digital worker: its owner turned on its use of the owner's Work IQ account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workiq_from_owner: bool,
+    /// For a digital worker: the skills of its owner's it follows in every task, by name (see
+    /// [`crate::workers::instructions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// Limits on the Work IQ calls this profile makes. Kept apart from the account so they
     /// survive signing out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

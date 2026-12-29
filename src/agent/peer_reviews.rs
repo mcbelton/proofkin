@@ -208,7 +208,7 @@ impl Inner {
         let requester = name.clone().unwrap_or_else(|| peer.fmt_short().to_string());
         let checked = match self.account_hold(&peer) {
             Some(why) => Err(why),
-            None => self.review_checked(name, &ask).await,
+            None => self.review_checked(name, peer, &ask).await,
         };
         let answer = match checked {
             Ok(answer) => answer,
@@ -257,6 +257,7 @@ impl Inner {
     async fn review_checked(
         &self,
         name: Option<String>,
+        peer: EndpointId,
         ask: &ReviewAsk,
     ) -> Result<ReviewAnswer, String> {
         let reviewer = self
@@ -275,7 +276,7 @@ impl Inner {
             .account()
             .ok_or("this agent isn't signed in to GitHub")?;
         let repos = self.linked_repos();
-        let offer = self
+        let mut offer = self
             .shares
             .lock()
             .unwrap()
@@ -286,6 +287,7 @@ impl Inner {
                     ask.repo
                 )
             })?;
+        offer.requester = Some(peer);
         let _ = self.events.send(Event::PeerReview {
             warn: false,
             text: format!(
@@ -403,10 +405,11 @@ mod tests {
     use crate::trust::TrustedPeer;
 
     /// Ada's reviews with her GitHub account, each posted once its gate opens; how many she
-    /// started.
+    /// started, and who asked for the last.
     struct Gated {
         gate: Semaphore,
         started: Mutex<usize>,
+        requester: Mutex<Option<EndpointId>>,
     }
 
     #[async_trait]
@@ -415,7 +418,8 @@ mod tests {
             Some(("github.com".into(), "ada-bot".into()))
         }
 
-        async fn review(&self, _: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+        async fn review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+            *self.requester.lock().unwrap() = offer.requester;
             *self.started.lock().unwrap() += 1;
             self.gate.acquire().await.unwrap().forget();
             ReviewAnswer {
@@ -480,6 +484,7 @@ mod tests {
         let reviewer = Arc::new(Gated {
             gate: Semaphore::new(0),
             started: Mutex::new(0),
+            requester: Mutex::new(None),
         });
         config.reviewer = Some(reviewer.clone());
         let (ada, _events) = Agent::bind(config).await.unwrap();
@@ -494,6 +499,7 @@ mod tests {
         })
         .await
         .expect("ada reviews");
+        assert_eq!(*reviewer.requester.lock().unwrap(), Some(boss));
         // Asked again while it runs, as after the boss's restart: a new request, counting its
         // rounds again.
         let again = review(ask("abc123", 2));

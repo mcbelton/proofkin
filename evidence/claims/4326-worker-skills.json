@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-SKILLS-FOLLOWED-4326",
+      "area": "digital workers",
+      "claim": "A digital worker follows the skills its owner gives it in every task (issue #4326): the prompt of a task a running worker gets from its owner has the text of each, in front of its role, and of no other skill of its owner's. The worker keeps their names only, so with no restart its next task has them as an edit of the worker, or its owner's change of a skill, left them, and is without one its owner deleted.",
+      "tests": [
+        "workers::a_workers_next_task_follows_the_skills_it_has_as_its_owner_has_them_then"
+      ]
+    },
+    {
+      "id": "WORKER-SKILLS-API-4326",
+      "area": "digital workers",
+      "claim": "POST /api/workers and PATCH /api/workers/{name} take skills, a list of names of the owner's skills, and the worker's entry in the API has it in the same form (issue #4326). A worker created without it has none, an edit without it keeps those it has, and an empty list takes them away. A skill its owner has deleted or made private since is left out of skills and named in skills_gone until an edit sends skills, and an edit that leaves skills out isn't refused for it. A name its owner has no skill for, or whose skill is private, is refused on create and edit, naming the field and the skill: no worker is created, and one being edited has every file as it was. The worker's audit log says what its skills were set to.",
+      "tests": [
+        "workers::a_workers_skills_are_given_kept_and_cleared_and_name_those_its_owner_deleted",
+        "workers::a_skill_its_owner_cant_give_a_worker_is_refused_by_name_and_changes_nothing"
+      ]
+    },
+    {
+      "id": "WORKER-GRANTS-TOGETHER-4326",
+      "area": "digital workers",
+      "claim": "A digital worker given one tool of an MCP server in one folder, a skill and Work IQ in one request, when it is created or by an edit, has that tool alone in that folder, no server in its other folder, that skill alone of its owner's, and its owner's Work IQ sign-in (issue #4326).",
+      "tests": [
+        "workers::a_worker_given_a_tool_a_skill_and_work_iq_together_gets_only_those"
+      ]
+    }
+  ]
+}

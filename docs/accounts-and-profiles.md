@@ -597,9 +597,10 @@ owner control. One explicitly taken offline stays stopped even if it is set to *
 with this agent**, or was waiting to start again; choose **Online** to start it again.
 
 Under what it runs and where it works, a worker's row says what else it has: Work IQ, its MCP
-servers and the folders they are set for, its memory's topics (*+lessons* when it keeps
-lessons), models of its own, and its squads, for example "Work IQ · MCP: workiq (desk) ·
-memory: glossary (+lessons) · models: its own · squads: #a, #b". What it doesn't have is left
+servers and the folders they are set for, the skills it follows (one you deleted or made
+private since is marked *(deleted or private)*), its memory's topics (*+lessons* when it keeps
+lessons), models of its own, and its squads, for example "Work IQ · MCP: workiq (desk) · skills: code-review · memory:
+glossary (+lessons) · models: its own · squads: #a, #b". What it doesn't have is left
 out. Point at a part to read more. Its **More…** menu has:
 
 - **Chat with it**: a new conversation in Chat that it answers;
@@ -612,6 +613,26 @@ out. Point at a part to read more. Its **More…** menu has:
 
 **Chat with it** and **Give it a task** need the worker online; otherwise the menu says why.
 
+**New worker** and **Edit…** also set what the worker can use. A new worker has none of it
+until you tick it:
+
+- **Uses your Work IQ sign-in** lets it read Microsoft 365. Signed out of Work IQ, the dialog
+  says how to sign in instead.
+- **MCP servers**: under each folder you tick, the servers that folder offers, each with its
+  tools. Ticking a server ticks its tools; untick those it shouldn't have. A server whose
+  tools only it knows gives them all. Unticking the folder drops its servers.
+- A folder's **Work IQ server** is for reading, and ticking it also ticks **Uses your Work IQ
+  sign-in**. Where the folder offers changes, **It may also make changes in Microsoft 365** is
+  a separate choice, and each change still needs your sign-off.
+- **Skills it follows**: your skills, whose instructions go with each of its tasks that a peer
+  they are shared with asked for.
+- **Run a factory agent**: each agent with an active release has **Deploy…**, which opens that
+  agent's Deploy. It makes a new worker named after the agent, so a worker you are editing stays
+  as it is. An agent with no active release says why.
+
+Saving a change to a worker's MCP servers takes off any set for its data folder, which the
+dialog can't set; it says so when the worker has one.
+
 **Edit…** opens the New digital worker dialog, titled "Edit NAME", filled in with what the
 worker has now. **Save** changes any of:
 
@@ -619,7 +640,7 @@ worker has now. **Save** changes any of:
 - the **providers** it runs on (only your signed-in ones, as when you make a worker);
 - the **folders** it works in, each shared as you share it. Taking a folder off stops the
   worker sharing it;
-- **Work IQ** on your sign-in;
+- **Work IQ** on your sign-in, its folders' **MCP servers** and its **skills**, as above;
 - its **memory**: the knowledge topics put in every task, the lessons topic and the days
   lessons are kept (as `proofkin worker memory` sets them, below);
 - **Starts with this agent**.
@@ -636,12 +657,12 @@ until it is back. The feed and the worker's audit log say what changed, and the 
 changed it.
 
 A worker that runs a [factory agent](agent-factory.md)'s release keeps what its deployment
-sets: its role, providers, models, folders and memory. The dialog shows them read-only,
-with "Set by release X of factory agent Y: change them there", and **Open agent** to go to
-the agent. Its row has no **Models…**, and the web UI's API refuses to change any of them, so
+sets: its role, providers, models, folders, MCP servers, skills and memory. The dialog shows them
+read-only, with "Set by release X of factory agent Y: change them there", and **Open agent** to go
+to the agent. Its row has no **Models…**, and the web UI's API refuses to change any of them, so
 the worker doesn't drift from the pinned, evaluated release. Its **Work IQ** and **Starts with
-this agent** still change here. The dialog edits only what this section lists, not a worker's
-MCP servers, skills or agents.
+this agent** still change here, but Work IQ can't be turned off while the release gives the
+worker a folder's Work IQ server.
 
 What a digital worker is, and what it does:
 
@@ -655,6 +676,47 @@ What a digital worker is, and what it does:
   [Work IQ](work-iq.md#microsoft-365-work-context-work-iq) sign-in. While it serves tasks, its owner can
   ask it questions in **Chat** without setting up a folder's MCP server. The worker can read
   Microsoft 365 for those questions, but can't make changes.
+- **What a worker is given, on create and on edit.** In the web UI (**New worker**, and
+  **Edit…** on its row) or through the API, a worker can be given:
+  - **Work IQ:** "Uses your Work IQ sign-in (reads Microsoft 365)", as `--workiq` does. It
+    needs your Work IQ sign-in.
+  - **MCP servers, per folder:** for each folder the worker works in, the MCP servers that
+    folder offers, each with its tools; you tick the servers, and the tools, the worker gets.
+    A worker gets none by default, and never more than the folder offers: the
+    server must be offered, the tools must be ones it offers, and the access is the folder's
+    or less, as for a [deployed agent](agent-factory.md#9-deployments-canary-and-rollback).
+    Work IQ's server (`workiq`) is offered only for reading, and only with "Uses your Work IQ
+    sign-in" ticked; ticking the server in a folder also ticks that sign-in, and asking for the
+    server without `workiq` is refused naming both. It reads unless you choose **changes** for
+    it (`--changes`, as in [Work IQ as a tool for tasks](security-model.md#work-iq-as-a-tool-for-tasks-mcpworkiq));
+    each change still needs your sign-off, and a plan step's task never makes one.
+  - **Skills it follows:** your skills, picked by name from the ones you have (the factory's
+    Configure tab picks them the same way). The worker gets each with every task you give it,
+    as it gets its role. It follows *your* skill by name, so it gets your changes to the skill
+    and loses it when you delete it or make it private: the worker then runs without it, and
+    its row marks it *(deleted or private)*. A peer that may give the worker tasks could have it
+    repeat its instructions, so a task follows only the skills whose
+    [sharing](skills.md#who-your-skills-go-to) reaches the peer that asked for it: you and your
+    own peers get each of them; another person's peer gets one shared with any peer, or one that
+    names it or a squad it is in, by the names on *your* allowlist, not the worker's. The task
+    runs without the others, and its activity names them. The same goes for the rounds of a pull
+    request step and for a review the worker does for a peer.
+  - **Through the API,** `POST /api/workers` and `PATCH /api/workers/{name}` take `workiq`
+    (`true` or `false`), `mcp` (a list of `{"folder", "server", "tools", "changes"}`) and
+    `skills` (a list of names). On edit, a field you leave out is kept, and an empty list
+    clears it. A request is refused with words naming the field when a folder doesn't offer
+    the server or a tool, when a folder's Work IQ server is asked for without `workiq` (the
+    refusal names both), when `workiq` is asked for and Work IQ isn't signed in, or when you
+    have no skill of that name; nothing is saved.
+  - Without these, a worker has no MCP server, even in a folder that offers one. `proofkin
+    mcp add FOLDER SERVER … --profile NAME` still gives one from a terminal
+    ([security model](security-model.md#work-iq-as-a-tool-for-tasks-mcpworkiq)).
+- **A factory agent runs as a new worker.** A worker made from scratch has no release
+  pinned, and an existing worker can't take one ("'NAME' is a digital worker already, and
+  runs no release of NAME"). To run an agent, choose **Run a factory agent** in **New
+  worker**: it lists your agents with an active release and goes to that agent's
+  [Deploy](agent-factory.md#9-deployments-canary-and-rollback) (folders, canary, start),
+  which makes a new worker named after the agent. An agent with no release says why there.
 - Peers see `[digital worker of alice: test engineer for the parser]` next to it, and the
   role is given to the model with every task the worker runs.
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
@@ -694,27 +756,85 @@ What a digital worker is, and what it does:
     start it from **Digital workers**.
 - **Changing** a worker ([#4325](https://github.com/mcbelton/proofkin/issues/4325)):
   `PATCH /api/workers/{name}` on the owner's web UI server takes any of `role`, `providers`,
-  `folders` (all it works in, besides its data folder), `workiq`, `memory` (`context`,
-  `lessons`, `retention_days`) and `start_with_owner`. A setting left out stays as it is.
-  `null` clears the role or the lessons topic, and puts the retention back to 90 days; an
-  empty list clears the others.
+  `folders` (all it works in, besides its data folder), `workiq`, `mcp` (all the MCP servers
+  it has in them, as described next), `skills` (all it follows of your skills, described below
+  too), `memory` (`context`, `lessons`,
+  `retention_days`) and `start_with_owner`. A setting left out stays as it is. `null` clears
+  the role or the lessons topic, and puts the retention back to 90 days; an empty list clears
+  the others.
   - What creating a worker or `proofkin worker memory` refuses is refused here too. The error
     starts with the setting's name, and nothing in the request is changed. When part of a
     change can't be saved, what was saved of it is put back.
   - Changes to one worker take turns: of two `folders` lists sent at once, the worker ends up
     with one or the other, not both.
   - A folder added is shared as the owner shares it, and one taken off is no longer shared.
-    One that stays keeps its settings and MCP servers on the worker. The worker's allowlist
-    lets its owner give it tasks in the folders it has now.
-  - The role, providers, folders and memory of a worker that runs a factory agent's release
-    come from that release: change them there. So do its models, which
+    One that stays keeps its settings on the worker, and its MCP servers unless `mcp` is sent;
+    one taken off takes its MCP servers with it. The worker's allowlist lets its owner give it
+    tasks in the folders it has now.
+  - The role, providers, folders, MCP servers, skills and memory of a worker that runs a factory
+    agent's release come from that release: change them there. So do its models, which
     `PUT /api/workers/{name}/models` refuses to change. Its Work IQ use and its start with its
-    owner can change here.
+    owner can change here, but `workiq` can't be turned off while the release gives the worker a
+    folder's Work IQ server.
   - The answer is the worker as `GET /api/workers` shows it. It has `applies_on_start: true`
     when the worker is running and reads some of the change only when it next starts: its
     role, providers, memory or a folder added.
   - The feed, and the worker's audit log (kind `worker_edit`), say what changed. The audit
     log also says who changed it.
+- **MCP servers** ([#4326](https://github.com/mcbelton/proofkin/issues/4326)): a worker has
+  none of its folders'
+  [MCP servers](security-model.md#mcp-servers-owner-controlled-tools-for-peers-tasks) until its
+  owner gives it some.
+  `POST /api/workers` and `PATCH /api/workers/{name}` take them in `mcp`, and
+  `GET /api/workers` shows them in the same form:
+  `[{"folder": "desk", "server": "tickets", "tools": ["read"], "changes": false}]`.
+  - `folder` is one of the worker's folders, and `server` one that the owner's folder of that
+    name offers now (not paused). `tools` are those the worker may call; left out, all that the
+    folder offers of the server. The rest of the server's settings are the owner's.
+  - Work IQ's server is given for reading. With `"changes": true` it has its change tools too,
+    where the folder offers them; the owner still
+    [signs off each change](work-iq.md#7-changes-in-microsoft-365).
+  - A folder's Work IQ server needs **Uses your Work IQ sign-in** (`workiq`): a worker that
+    would have the server without it is refused, also when only `workiq` is turned off.
+  - Also refused: a folder that isn't the worker's, a server, tool or changes its owner's folder
+    doesn't offer, an empty `tools` list, and Work IQ's server while the owner isn't signed in.
+  - `mcp` replaces all the servers the worker has. One it got from a terminal that your folder
+    doesn't offer, or one your folder stopped offering, stays while `mcp` is left out, and has to
+    be left out of the list once you send it. The dialog shows it as *not offered now*.
+  - A server given from your folder stays held to what that folder offers. Each task gets only
+    the tools, and Work IQ's changes, that the folder offers when the task starts (after any
+    wait for a slot), at the stricter access and with the argument rules of both. A task that
+    asks for a server you have paused or removed since, whose plugin you turned off or whose
+    folder you no longer share is refused; offer it again and it works again. So is a task from
+    [another person's peer](security-model.md#other-peoples-peers-use-a-server-as-you) that your
+    folder's offer no longer names, by your allowlist and squads, even if the worker's copy of
+    the offer still does. How the server is started or reached (its
+    command, address and secrets) stays as it was given until you send `mcp` again. A server you
+    added to the worker from a terminal isn't held to your folder.
+  - `GET /api/workers` lists what a worker's tasks go without in `mcp_gone`:
+    `[{"folder": "desk", "server": "tickets", "all": false, "tools": ["close"], "changes": false}]`,
+    where `all` means nothing of the server is offered now. The worker's row and **Edit…** mark
+    it *not offered now*.
+  - For the choices, `GET /api/workers` lists the servers each of the owner's folders offers
+    (`folders[].mcp`: `server`, its `tools`, where none means every tool it has, `workiq` and
+    `changes`), and whether Work IQ is signed in (`workiq`).
+- **Skills** ([#4326](https://github.com/mcbelton/proofkin/issues/4326)): a worker follows none
+  of its owner's [skills](skills.md) in its tasks until its owner gives it some.
+  `POST /api/workers` and `PATCH /api/workers/{name}` take their names in `skills`, such as
+  `["house-style", "code-review"]`: any that `GET /api/skills` lists, of your own, built in or a
+  plugin's. `GET /api/workers` shows them in the same form.
+  - Their text goes into the prompt of each task the worker runs, as its role does, with any
+    skills the task brings: only those shared with the peer that asked for the task, as
+    described under **Skills it follows** above. Chat questions get neither.
+  - The worker keeps the names, not the text. Its next task follows what you changed in a skill,
+    or in the list, with no restart.
+  - A name you have no skill for is refused, and so is a
+    [private skill](skills.md#who-your-skills-go-to), which goes into no prompt.
+  - When you delete one of its skills, or make it private, its tasks run without it. The worker
+    then has it in `skills_gone` instead of `skills`, until an edit sends `skills`. If you add a
+    skill by that name again before that, or share it again, the worker follows it again.
+  - A worker that runs a factory agent's release has that release's skills in `skills`, as they
+    were when it was built. What you change, delete or make private since doesn't change them.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its

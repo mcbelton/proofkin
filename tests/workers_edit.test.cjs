@@ -57,7 +57,7 @@ page.guardDialog($("#worker-dialog"));
 
 const tester = {
   name: "tester", id: "w1", role: "test engineer", providers: ["copilot", "codex"], models: {}, folders: ["site", "old"],
-  mcp: {}, workiq: true, memory: { context: ["glossary", "gone"], lessons: "tester-lessons", retention_days: 30 },
+  mcp: [], workiq: true, memory: { context: ["glossary", "gone"], lessons: "tester-lessons", retention_days: 30 },
   squads: [], start_with_owner: true, paused: false, release: null, process: { state: "running", since_ms: 5 },
   online: true, data_folder: "/data/tester",
 };
@@ -66,7 +66,7 @@ const deployed = {
   models: { copilot: { default: "gpt-5.5" } }, release: { agent: "triage", version: "1.2.0", state: "running" },
 };
 const list = (...workers) => ({
-  profile: "boss", owner: null, can_own: true, workers, gh_accounts: [],
+  profile: "boss", owner: null, can_own: true, workers, gh_accounts: [], workiq: true,
   signed_in: [{ provider: "copilot", account: "ada" }, { provider: "claude", account: "ada@example.com" }],
   folders: [{ name: "site", path: "/src/site", max_access: "full" }, { name: "docs", path: "/src/docs", max_access: "read-only" }],
 });
@@ -416,15 +416,16 @@ async function newAfterEdit() {
   await fire($("#add-worker-btn"), "click");
   assert.equal(words($("#worker-h")), "New digital worker");
   assert.ok(!$("#worker-intro").hidden);
-  assert.match(words($("#worker-intro")), /doesn't set tools, skills or custom agents: .* Agent factory › Deploy\.$/);
+  assert.match(words($("#worker-intro")), /only the MCP servers and skills you tick\. .* Agent factory instead, use its Deploy, below\.$/);
   assert.equal($("#worker-name").value, "");
   assert.ok(!$("#worker-name").hasAttribute("readonly"));
   assert.match(words($("#worker-name-hint")), /letters, digits/);
   assert.equal($("#worker-role").value, "");
   assert.deepEqual(choices("#worker-providers"), ["-copilot", "*claude", "-codex"], "the only one signed in is picked");
   assert.deepEqual(choices("#worker-folders"), ["site", "docs"]);
-  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field"]) assert.ok(!$(`#${id}`).hidden, id);
-  for (const id of ["worker-release", "worker-workiq-field", "worker-memory-field"]) assert.ok($(`#${id}`).hidden, id);
+  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-workiq-field", "worker-skills-field"]) assert.ok(!$(`#${id}`).hidden, id);
+  for (const id of ["worker-release", "worker-memory-field"]) assert.ok($(`#${id}`).hidden, id);
+  assert.ok(!$("#worker-workiq").checked);
   assert.equal($("#worker-dialog").querySelector(".field-problem"), null);
   assert.ok($("#worker-start").checked);
   assert.ok(!$("#worker-start-new").hidden);

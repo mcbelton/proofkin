@@ -106,6 +106,8 @@ pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
                 folders,
                 start_with_owner,
                 workiq,
+                mcp: Vec::new(),
+                skills: Vec::new(),
             };
             let created = workers::create(&owner, addr, &trust, &spec)?;
             owner.update_trust_from(&Origin::cli(), |trust| {
