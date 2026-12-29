@@ -79,9 +79,10 @@ fn names(jobs: &[&str]) -> BTreeSet<String> {
 const CI_FAST: [&str; 3] = ["changes", "skill-tests", "test"];
 const CI_FULL: [&str; 5] = ["fmt-clippy", "latency", "test", "test-build", "test-part"];
 const WINDOWS_FAST: [&str; 3] = ["changes", "skill-tests", "test-windows"];
-const WINDOWS_FULL: [&str; 4] = [
+const WINDOWS_FULL: [&str; 5] = [
     "fmt-clippy",
     "test-windows",
+    "test-windows-build",
     "test-windows-part",
     "test-windows-times",
 ];
