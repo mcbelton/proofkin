@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-PROJECT-AGENT-4577",
+      "area": "lead sessions",
+      "claim": "A project chosen for a new Lead session, with Lead on its card in Settings or in the form's Project, puts the lead in a folder linked to one of its repositories. An agent in Runs on that has one is kept; otherwise the project's repositories are tried in the order their changes land, and the first ready agent with a folder linked to one, matched by host, owner and name, is chosen with that folder, never one paused or offline. When the peers or this agent's folders are listed only later, the choice is made then, and nothing is said before. An agent or folder the owner chose in the form is kept: when it isn't linked, whether chosen before the project or after, the form says so beside Project in a status region, naming the agent and folder that are, and Use it chooses them, removes the message and leaves the focus on Project. When no ready agent has such a folder, it says so there and leaves Runs on and Folder as they are; when one has it only with another provider, it names both. The message goes once it no longer holds.",
+      "tests": [
+        "ui::new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer",
+        "ui::the_project_form_takes_hosts_and_shows_each_error_by_its_field"
+      ]
+    }
+  ]
+}

@@ -1094,6 +1094,9 @@ textarea { resize: vertical; }
 .develop-field select { max-width: 100%; text-overflow: ellipsis; }
 .develop-field .model-name { width: 22ch; max-width: 100%; }
 .develop-field > p { margin: 0; max-width: 36ch; }
+#develop-project-note { overflow-wrap: anywhere; }
+/* Kept on the page while empty, so screen readers hear it change, but without the field's gap. */
+#develop-project-note:empty { margin-top: -4px; }
 .develop-group { min-width: 0; margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .develop-group[hidden] { display: none; }
 .develop-group legend { font-size: 13px; font-weight: 600; }
