@@ -2437,7 +2437,9 @@ still read the source files in `ui/`, never the bundle, as does a development bu
 
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
 dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
-and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
+and 390×844, and the plan editor: 1366×768 and 390×844. The test browser hides its scrollbars,
+so the page keeps no space for one there (`e2e/ux/fixtures.mjs`), as on a phone; the
+`page-scroll` project shows them, and tests that space. A test fails when:
 
 - an element spills past its container or the window, or its text is cut off (content a
   scrolling container lets you scroll to is fine);
