@@ -2435,6 +2435,17 @@ impl ReadyResume {
         self,
         agent: &Agent,
         cancellation: RunCancellation,
+        on_update: impl FnMut(&str, &StepState),
+    ) -> Result<RunRecord> {
+        plan::on_heap(|| self.run_whole(agent, cancellation, on_update)).await
+    }
+
+    /// [`Self::run_cancellable`]'s work, which that keeps on the heap: what a run holds from
+    /// start to end is large (#4474).
+    async fn run_whole(
+        self,
+        agent: &Agent,
+        cancellation: RunCancellation,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> Result<RunRecord> {
         let _awake = agent.plan_in_progress();
@@ -4156,5 +4167,68 @@ review after impl @w:app apply=impl check it";
         let kept = serde_json::to_string(&resumed.resuming()).unwrap();
         let kept: Resuming = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept.redo["docs"].built_on.as_ref(), Some(&core_from));
+    }
+
+    /// The most bytes [`ReadyResume::run`]'s future may take (#4474). Pull request #4446 measured
+    /// 40,296 before it put the run on the heap; it takes 6,648 now, in a debug build on Windows.
+    /// What is left is the [`ReadyResume`] it takes by value (6,624).
+    const RESUMED_RUN_FUTURE_LIMIT: usize = 8192;
+
+    /// The most bytes [`ReadyResume::run_cancellable`]'s future may take (#4474). It took 20,896
+    /// while it held the run's state, and 6,656 now that that is on the heap, in a debug build
+    /// on Windows. What is left is the [`ReadyResume`] it takes by value (6,624).
+    const CANCELLABLE_RESUME_FUTURE_LIMIT: usize = 8192;
+
+    /// A boss in `home` and a run of its own that is ready to be resumed. Its future is built
+    /// and never polled: nothing starts.
+    async fn a_run_ready_to_resume(home: &Path) -> (Agent, ReadyResume) {
+        use crate::agent::AgentConfig;
+        let profile = Profile::open_in(home, "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        let boss = agent.id().to_string();
+        let stopped = StepState::failed(None, "away stopped".into());
+        let text = "track: off\nnight offline @away";
+        saved(&profile.runs_dir(), &boss, text, &[("night", stopped)]);
+        let ready = start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        (agent, ready)
+    }
+
+    /// Issue #4474: a resumed run's future stays near the size of what it takes by value, so
+    /// polling it doesn't overflow a test thread's stack (2 MiB) in a debug build: what the run
+    /// holds and awaits is on the heap (see `the_plan_runs_future_stays_under_its_size_limit`).
+    #[tokio::test]
+    async fn a_resumed_runs_future_stays_under_its_size_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, ready) = a_run_ready_to_resume(home.path()).await;
+        let run = ready.run(&agent, |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= RESUMED_RUN_FUTURE_LIMIT,
+            "ReadyResume::run's future takes {size} bytes, over its limit of \
+             {RESUMED_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
+        );
+    }
+
+    /// Issue #4474: so does the future of a resumed run that can be cancelled, which tests and
+    /// the command line drive without [`ReadyResume::run`].
+    #[tokio::test]
+    async fn a_cancellable_resumed_runs_future_stays_under_its_size_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, ready) = a_run_ready_to_resume(home.path()).await;
+        let run = ready.run_cancellable(&agent, RunCancellation::default(), |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= CANCELLABLE_RESUME_FUTURE_LIMIT,
+            "ReadyResume::run_cancellable's future takes {size} bytes, over its limit of \
+             {CANCELLABLE_RESUME_FUTURE_LIMIT}: keep what the run holds across an await on the \
+             heap"
+        );
     }
 }
