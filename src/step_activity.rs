@@ -1,8 +1,9 @@
 //! A plan step's activity log (#2783): one short, timestamped line for each key event of each
 //! of its attempts, and of each attempt of a pull request step's rounds. A file the model
 //! edited (its path, `+n/−m`), a command or test it ran and how that ended, a check that ran
-//! and its result, a tool that was missing or failed, a commit made or pushed. Never a diff nor
-//! any output, and redacted as the rest of the run's record is (see [`crate::redact`]).
+//! and its result, a tool that was missing or failed, a commit made or pushed. A command that
+//! failed also keeps why, within limits ([`Failure`], #4447). Never a diff nor any other
+//! output, and redacted as the rest of the run's record is (see [`crate::redact`]).
 //!
 //! The member running the step keeps its current attempt's log ([`AttemptLog`]) and sends it
 //! whole with each progress it reports ([`crate::protocol::Progress::log`]), so its checks' and
@@ -14,9 +15,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// The most lines an attempt's log keeps: the oldest go first, counted in
@@ -26,6 +28,14 @@ pub const MAX_LINES: usize = 200;
 pub const LATEST: usize = 3;
 /// The most characters a line keeps.
 const MAX_TEXT: usize = 160;
+/// The most bytes each text of a [`Failure`] keeps.
+const MAX_FAILURE_TEXT: usize = 4 * 1024;
+/// The most lines of its output a failed command keeps.
+const MAX_OUTPUT_LINES: usize = 30;
+/// The most bytes the [`Failure`]s of one attempt keep in all, the oldest going first: about
+/// what its lines' own texts come to at most ([`MAX_LINES`] of [`MAX_TEXT`]), as each progress
+/// carries the whole log.
+const MAX_FAILURES: usize = 32 * 1024;
 /// The most attempt logs the boss keeps for a step: the oldest go first.
 const MAX_ROUNDS: usize = 30;
 /// The file beside the run's record that keeps its steps' logs.
@@ -54,6 +64,89 @@ pub enum EventKind {
     Other,
 }
 
+/// Why a command failed (#4447). A line of anything else has none of it, nor has one of an
+/// older member, or one whose newer ones fill [`MAX_FAILURES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    /// The whole command, from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The tool's error, from its start, when the call itself failed or was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// What the command exited with, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    /// The end of the output of a command that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+impl Failure {
+    /// It redacted and within its limits.
+    fn cleaned(self) -> Self {
+        let exit_code = self.exit_code.filter(|code| *code != 0);
+        let error = self.error.filter(|_| exit_code.is_none());
+        let output = self.output.filter(|_| exit_code.is_some());
+        Self {
+            command: self.command.and_then(|text| kept_start(&text)),
+            error: error.and_then(|text| kept_start(&text)),
+            exit_code,
+            output: output.and_then(|text| kept_end(&text)),
+        }
+    }
+
+    /// How many bytes its texts take.
+    fn size(&self) -> usize {
+        [&self.command, &self.error, &self.output]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum()
+    }
+}
+
+/// `text` with its lines kept, without terminal codes or other control characters, redacted.
+/// The codes go first: one right before a secret would hide where the secret starts. The other
+/// control characters go once it is redacted, as one can be all that ends a secret (the NUL
+/// between two variables of `/proc/self/environ`), and it is redacted again without them.
+fn readable(text: &str) -> String {
+    static CODES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+            .expect("valid regex")
+    });
+    let text = crate::redact::redact(&CODES.replace_all(text, "")).0;
+    let text: String = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect();
+    crate::redact::redact(&text).0
+}
+
+/// The start of `text` that a [`Failure`] keeps, cut only once redacted; none of a blank one.
+fn kept_start(text: &str) -> Option<String> {
+    let text = readable(text);
+    let text = text.trim();
+    let kept = &text[..text.floor_char_boundary(MAX_FAILURE_TEXT)];
+    (!kept.is_empty()).then(|| kept.to_owned())
+}
+
+/// The last lines of output `text` that a [`Failure`] keeps, cut only once redacted; none of a
+/// blank one.
+fn kept_end(text: &str) -> Option<String> {
+    let text = readable(text);
+    let text = text.trim_end();
+    let lines = text
+        .rmatch_indices('\n')
+        .nth(MAX_OUTPUT_LINES - 1)
+        .map_or(text, |(at, _)| &text[at + 1..]);
+    let from = lines.ceil_char_boundary(lines.len().saturating_sub(MAX_FAILURE_TEXT));
+    let kept = &lines[from..];
+    (!kept.is_empty()).then(|| kept.to_owned())
+}
+
 /// One event of an attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
@@ -71,6 +164,9 @@ pub struct LogLine {
     /// another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Why it failed, for a command that did: its fields sit on the line itself.
+    #[serde(flatten)]
+    pub failure: Failure,
 }
 
 /// One attempt's log: of a step, or of a pull request step's round.
@@ -132,6 +228,10 @@ impl RoundLog {
 
     /// Adds a line for an event of `kind` that happened now, ended `ok` if it can fail.
     pub fn push(&mut self, kind: EventKind, ok: Option<bool>, text: &str) {
+        self.add(kind, ok, text, Failure::default());
+    }
+
+    fn add(&mut self, kind: EventKind, ok: Option<bool>, text: &str, failure: Failure) {
         self.lines.push(LogLine {
             at_ms: crate::check_history::now_ms(),
             kind,
@@ -139,13 +239,26 @@ impl RoundLog {
             text: clean(text, MAX_TEXT),
             toolchain: None,
             head: None,
+            failure: failure.cleaned(),
         });
-        self.cap();
+        self.trim();
     }
 
-    /// Keeps it within its limits: its newest [`MAX_LINES`] lines, each short and redacted.
-    /// The boss does this to a log a member sent, too.
+    /// Keeps it within its limits: its newest [`MAX_LINES`] lines, each short and redacted, and
+    /// why its commands failed ([`Failure`]). The boss does this to a log a member sent.
     pub fn cap(&mut self) {
+        for line in &mut self.lines {
+            let failure = std::mem::take(&mut line.failure);
+            if line.kind == EventKind::Command && line.ok == Some(false) {
+                line.failure = failure.cleaned();
+            }
+        }
+        self.trim();
+    }
+
+    /// [`Self::cap`], its lines' [`Failure`]s being clean already: they are the long part, so
+    /// they aren't redacted again for each line added.
+    fn trim(&mut self) {
         if self.lines.len() > MAX_LINES {
             let over = self.lines.len() - MAX_LINES;
             self.lines.drain(..over);
@@ -170,6 +283,17 @@ impl RoundLog {
             if let Some(tools) = &mut line.toolchain {
                 tools.rustc = tools.rustc.take().filter(|v| crate::toolchain::version(v));
                 tools.clippy = tools.clippy.take().filter(|v| crate::toolchain::version(v));
+            }
+        }
+        let mut kept = 0;
+        for line in self.lines.iter_mut().rev() {
+            let size = line.failure.size();
+            if kept + size > MAX_FAILURES {
+                line.failure = Failure::default();
+                // None older than it is kept either.
+                kept = MAX_FAILURES;
+            } else {
+                kept += size;
             }
         }
     }
@@ -268,6 +392,12 @@ impl AttemptLog {
     /// Logs an event of `kind` that happened now (see [`RoundLog::push`]).
     pub fn push(&self, kind: EventKind, ok: Option<bool>, text: &str) {
         self.0.lock().unwrap().push(kind, ok, text);
+    }
+
+    /// Logs that a command failed now, as `text` says, and why (#4447).
+    pub(crate) fn failed_command(&self, text: &str, failure: Failure) {
+        let mut log = self.0.lock().unwrap();
+        log.add(EventKind::Command, Some(false), text, failure);
     }
 
     /// Logs that the machine slept, for `total` since the attempt's first start (#4360).
@@ -667,6 +797,158 @@ mod tests {
             texts(&third, "build"),
             [(Some("worker".to_owned()), "check test failed".to_owned())]
         );
+    }
+
+    fn failed(failure: Failure) -> RoundLog {
+        let mut log = RoundLog::new(None, Some(1));
+        log.add(EventKind::Command, Some(false), "ran `x`: failed", failure);
+        log
+    }
+
+    fn ran(output: String) -> Failure {
+        Failure {
+            command: Some("x".into()),
+            exit_code: Some(1),
+            output: Some(output),
+            error: None,
+        }
+    }
+
+    fn refused(command: String, error: String) -> Failure {
+        Failure {
+            command: Some(command),
+            error: Some(error),
+            ..Failure::default()
+        }
+    }
+
+    /// Issue #4447: a failed command's output over 4 KB keeps its end, its command and error
+    /// their start, cut between characters.
+    #[test]
+    fn a_failed_commands_long_texts_are_cut_to_4_kb_between_characters() {
+        let line = format!("{}the end", "0123456789".repeat(1000));
+        let log = failed(ran(line.clone()));
+        let output = log.lines[0].failure.output.as_deref().unwrap();
+        assert_eq!(output, &line[line.len() - MAX_FAILURE_TEXT..]);
+
+        // Three bytes each, so 4,096 bytes fall inside one.
+        let wide = "€".repeat(2000);
+        let fits = "€".repeat(MAX_FAILURE_TEXT / 3);
+        let log = failed(ran(wide.clone()));
+        assert_eq!(log.lines[0].failure.output.as_ref(), Some(&fits));
+        let log = failed(refused(wide.clone(), wide));
+        assert_eq!(log.lines[0].failure, refused(fits.clone(), fits));
+    }
+
+    /// Issue #4447: a secret in a failed command, its error or its output is redacted before the
+    /// cut, so no part of one across a cut is kept, nor one that a color code comes right
+    /// before or only a control character ends. The boss does the same to what a member sent.
+    #[test]
+    fn a_failed_commands_secrets_are_redacted_before_its_texts_are_cut() {
+        let secret = format!("ghp_{}", "a1B2".repeat(10));
+        let start = format!("{} {secret} rest", "x".repeat(MAX_FAILURE_TEXT - 20));
+        let end = format!("start {secret} {}", "y".repeat(MAX_FAILURE_TEXT - 20));
+        let key = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----\nfailed",
+            "a1B2a1B2\n".repeat(40)
+        );
+        let colored = format!("token \u{1b}[33m{secret}\u{1b}[0m\n");
+        let environ = format!("NPM_TOKEN=npm_{}\0PATH=/bin", "a1B2".repeat(9));
+        for failure in [
+            refused(format!("echo {secret}"), format!("bad {secret}")),
+            refused(start.clone(), start),
+            ran(format!("token {secret}")),
+            ran(colored.clone()),
+            ran(end),
+            ran(key),
+            ran(environ),
+        ] {
+            let mut sent = failed(Failure::default());
+            sent.lines[0].failure = failure.clone();
+            sent.cap();
+            for log in [failed(failure), sent] {
+                let kept = serde_json::to_string(&log.lines[0]).unwrap();
+                assert!(!kept.contains("a1B2"), "{kept}");
+                assert!(!kept.contains("ghp_"), "{kept}");
+            }
+        }
+        assert_eq!(
+            failed(ran(colored)).lines[0].failure.output.as_deref(),
+            Some("token [REDACTED:github-token]")
+        );
+    }
+
+    /// Issue #4447: what an attempt's failed commands keep is bounded in all, by the member and
+    /// by the boss. The newest keep it, as they say how the attempt ended; the older ones keep
+    /// only what they had before.
+    #[test]
+    fn an_attempts_newest_failed_commands_keep_at_most_32_kb_in_all_and_older_ones_their_lines() {
+        let full = || refused("c".repeat(MAX_FAILURE_TEXT), "e".repeat(MAX_FAILURE_TEXT));
+        let mut log = RoundLog::new(None, Some(1));
+        for _ in 0..6 {
+            log.add(EventKind::Command, Some(false), "ran `x`: failed", full());
+        }
+        let check = |log: &RoundLog| {
+            let sizes: Vec<usize> = log.lines.iter().map(|l| l.failure.size()).collect();
+            let each = 2 * MAX_FAILURE_TEXT;
+            assert_eq!(sizes, [0, 0, each, each, each, each]);
+            assert_eq!(sizes.iter().sum::<usize>(), 32 * 1024);
+            let mut oldest = serde_json::to_value(&log.lines[0]).unwrap();
+            oldest.as_object_mut().unwrap().remove("at_ms");
+            let plain = serde_json::json!({
+                "kind": "command", "ok": false, "text": "ran `x`: failed",
+            });
+            assert_eq!(oldest, plain);
+        };
+        check(&log);
+        // A member that sends more than its share.
+        for line in &mut log.lines {
+            line.failure = full();
+        }
+        let mut step = StepLog::default();
+        assert!(step.saw(Some("worker"), log));
+        check(&step.rounds[0].log);
+        let again = step.rounds[0].log.clone();
+        assert!(!step.saw(Some("worker"), again));
+    }
+
+    /// Issue #4447: a line of an older member, without the new fields, reads and shows as it
+    /// did; an older boss reads a line that has them; and only a failed command's line has them.
+    #[test]
+    fn a_line_without_why_it_failed_reads_as_before_and_an_older_boss_reads_one_with_it() {
+        #[derive(Deserialize)]
+        struct OlderLine {
+            at_ms: u64,
+            kind: EventKind,
+            ok: Option<bool>,
+            text: String,
+        }
+        let older = serde_json::json!({
+            "started_ms": 5,
+            "lines": [{ "at_ms": 7, "kind": "command", "ok": false, "text": "ran `x`: failed" }],
+        });
+        let mut step = StepLog::default();
+        step.saw(None, serde_json::from_value(older.clone()).unwrap());
+        let view = serde_json::to_value(step.view()).unwrap();
+        assert_eq!(view["latest"], older["lines"]);
+
+        let mut log = failed(ran("no such file".into()));
+        let line = serde_json::to_string(&log.lines[0]).unwrap();
+        assert!(line.contains("no such file"), "{line}");
+        let read: OlderLine = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (read.at_ms, read.kind, read.ok, read.text.as_str()),
+            (
+                log.lines[0].at_ms,
+                EventKind::Command,
+                Some(false),
+                "ran `x`: failed"
+            )
+        );
+
+        log.lines[0].kind = EventKind::Tool;
+        log.cap();
+        assert_eq!(log.lines[0].failure, Failure::default());
     }
 
     /// Issue #2783: a log its run couldn't write is written once the same log comes again.

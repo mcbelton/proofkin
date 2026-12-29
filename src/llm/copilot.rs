@@ -1165,14 +1165,57 @@ fn said_shell(result: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// How a command ended, for the attempt's log: by its exit code when it says one.
-fn command_ended(command: &str, ok: bool, code: Option<i64>) -> (Option<bool>, String) {
-    let how = match (ok, code) {
-        (true, _) => "ok".to_owned(),
-        (false, Some(code)) => format!("failed (exit code {code})"),
-        (false, None) => "failed".to_owned(),
+/// The command's own output in a shell tool's `result`: without the tool's last line, which
+/// says how the command ended (`<exited with exit code 1>`).
+fn command_output(result: &str) -> &str {
+    let result = result.trim_end();
+    let (output, last) = result.rsplit_once('\n').unwrap_or(("", result));
+    if last.starts_with('<') && last.ends_with('>') && exit_code(last).is_some() {
+        output
+    } else {
+        result
+    }
+}
+
+/// The whole of what a shell tool's `result` says, if it has it: what the model reads of a long
+/// one is only a preview of its start.
+fn whole_result(result: &Value) -> Option<&str> {
+    let whole = result["detailedContent"].as_str()?;
+    (!whole.trim().is_empty()).then_some(whole)
+}
+
+/// Logs how `command` ended in the attempt's log: by its exit code when it says one. When it
+/// failed, its line keeps the whole command and why (#4447): the end of its output, which the
+/// tool `said`, or the tool's error when the call itself failed or was refused.
+fn command_ended(
+    activity: &ActivityReporter,
+    command: &str,
+    ok: bool,
+    code: Option<i64>,
+    said: Option<&str>,
+) {
+    use crate::step_activity::{EventKind, Failure};
+    let ran = format!("ran `{}`", logged_command(command));
+    if ok {
+        activity.log(EventKind::Command, Some(true), &format!("{ran}: ok"));
+        return;
+    }
+    let mut failure = Failure {
+        command: Some(command.to_owned()),
+        exit_code: code,
+        ..Failure::default()
     };
-    (Some(ok), format!("ran `{command}`: {how}"))
+    let how = match code {
+        Some(code) => {
+            failure.output = said.map(|said| command_output(said).to_owned());
+            format!("failed (exit code {code})")
+        }
+        None => {
+            failure.error = said.map(str::to_owned);
+            "failed".to_owned()
+        }
+    };
+    activity.log_failed_command(&format!("{ran}: {how}"), failure);
 }
 
 impl ActivityEvents {
@@ -1237,7 +1280,7 @@ impl ActivityEvents {
                     let command = args["command"].as_str().unwrap_or_default();
                     let shell = args["shellId"].as_str().map(str::to_owned);
                     self.commands
-                        .insert(id.to_owned(), (logged_command(command), shell));
+                        .insert(id.to_owned(), (command.to_owned(), shell));
                 } else if !tool.is_empty() {
                     if builtin
                         && matches!(
@@ -1259,7 +1302,7 @@ impl ActivityEvents {
             "tool.execution_complete" if was_skipped(data) => {
                 self.reads.remove(id);
                 let call = if let Some((command, _)) = self.commands.remove(id) {
-                    Some(format!("command `{command}`"))
+                    Some(format!("command `{}`", logged_command(&command)))
                 } else {
                     let edit = self.edits.remove(id).map(|(tool, _)| tool);
                     edit.or_else(|| self.tools.remove(id))
@@ -1298,21 +1341,26 @@ impl ActivityEvents {
                         self.shells.insert(shell.to_owned(), command);
                     } else {
                         let ok = code.map_or(success != Some(false), |code| code == 0);
-                        let (ok, text) = command_ended(&command, ok, code);
-                        activity.log(EventKind::Command, ok, &text);
+                        let said = match code {
+                            Some(_) => whole_result(&data["result"]).or(said),
+                            None => said_text(&data["error"]).or(said),
+                        };
+                        command_ended(activity, &command, ok, code, said);
                     }
                 } else {
                     if let Some((stop, shell)) = self.reads.remove(id)
                         && success != Some(false)
                         && let Some(command) = self.shells.get(&shell)
                     {
-                        let ended = match said.and_then(exit_code) {
-                            Some(code) => Some(command_ended(command, code == 0, Some(code))),
-                            None if stop => Some((None, format!("ran `{command}`: stopped"))),
-                            None => None,
-                        };
-                        if let Some((ok, text)) = ended {
-                            activity.log(EventKind::Command, ok, &text);
+                        let code = said.and_then(exit_code);
+                        if code.is_some() {
+                            let said = whole_result(&data["result"]).or(said);
+                            command_ended(activity, command, code == Some(0), code, said);
+                        } else if stop {
+                            let text = format!("ran `{}`: stopped", logged_command(command));
+                            activity.log(EventKind::Command, None, &text);
+                        }
+                        if code.is_some() || stop {
                             self.shells.remove(&shell);
                         }
                     }
@@ -2632,6 +2680,136 @@ mod tests {
                 missing(),
             ]
         );
+    }
+
+    /// The line of a shell call of `command` that completed with `end`, as the web page reads
+    /// it: logged by the member, sent to the boss, kept there and shown after a restart.
+    fn shell_line(command: &str, end: Value) -> Value {
+        use crate::protocol::{Phase, Progress};
+        use crate::step_activity::{AttemptLog, RunActivity};
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let log = AttemptLog::new(None, Some(1));
+        let activity = ActivityReporter::logging(log.clone());
+        let mut events = ActivityEvents::default();
+        let start = json!({"toolCallId": "c", "toolName": "powershell",
+                           "arguments": {"command": command}});
+        events.note(&activity, &workspace, "tool.execution_start", &start);
+        let mut done = end;
+        done["toolCallId"] = json!("c");
+        events.note(&activity, &workspace, "tool.execution_complete", &done);
+        let sent = Progress {
+            log: Some(Box::new(log.snapshot())),
+            ..Progress::new(Phase::Running, "working")
+        };
+        let got: Progress = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        let runs = tempfile::tempdir().unwrap();
+        let kept = RunActivity::open(runs.path(), "run-1", None);
+        kept.saw("build", Some("worker"), *got.log.unwrap());
+        let view = RunActivity::open(runs.path(), "run-1", None).view("build");
+        let view = serde_json::to_value(view.unwrap()).unwrap();
+        assert_eq!(view["latest"], view["rounds"][0]["lines"]);
+        let mut line = view["latest"][0].clone();
+        assert!(line.as_object_mut().unwrap().remove("at_ms").is_some());
+        line
+    }
+
+    /// Issue #4447: a command that ran and failed keeps, up to the page, its exit code, the last
+    /// 30 lines of its own output and all its lines; one that ended well keeps only its line.
+    #[test]
+    fn a_command_that_exits_non_zero_keeps_its_exit_code_the_end_of_its_output_and_all_of_it() {
+        let command = "mkdir out\ncargo test --locked";
+        let output: Vec<String> = (1..=45).map(|n| format!("line {n}")).collect();
+        let end = |code: i64| {
+            let said = format!("{}\r\n<exited with exit code {code}>", output.join("\r\n"));
+            json!({"success": true, "result": {"content": said}})
+        };
+        assert_eq!(
+            shell_line(command, end(101)),
+            json!({
+                "kind": "command", "ok": false,
+                "text": "ran `mkdir out…`: failed (exit code 101)",
+                "command": command, "exit_code": 101, "output": output[15..].join("\n"),
+            })
+        );
+        assert_eq!(
+            shell_line(command, end(0)),
+            json!({"kind": "command", "ok": true, "text": "ran `mkdir out…`: ok"})
+        );
+    }
+
+    /// Issue #4447: of an output too long for the model, which reads only a preview of its
+    /// start, a failed command keeps the end, not the preview's.
+    #[test]
+    fn a_failed_command_with_a_long_output_keeps_its_end_and_not_the_models_preview() {
+        let output: Vec<String> = (1..=3000).map(|n| format!("line {n}")).collect();
+        let ended = "<shellId: 4 completed with exit code 101>";
+        let preview = format!(
+            "Output too large to read at once (27 KB). Saved to: out.txt\n\
+             Preview (first 500 chars):\nline 1\nline 2\n{ended}"
+        );
+        for whole in [output.join("\n"), format!("{}\n{ended}", output.join("\n"))] {
+            let end = json!({"success": true,
+                             "result": {"content": preview, "detailedContent": whole}});
+            let line = shell_line("cargo test", end);
+            assert_eq!(line["exit_code"], 101);
+            assert_eq!(line["output"], output[2970..].join("\n"));
+        }
+    }
+
+    /// Issue #4447: a command run in the background keeps the same, from the read that says how
+    /// it ended.
+    #[test]
+    fn a_background_command_that_fails_keeps_why_from_the_read_that_ends_it() {
+        use crate::step_activity::{AttemptLog, Failure};
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let log = AttemptLog::new(None, Some(1));
+        let activity = ActivityReporter::logging(log.clone());
+        let mut events = ActivityEvents::default();
+        let mut call = |id: &str, tool: &str, arguments: Value, said: &str| {
+            let start = json!({"toolCallId": id, "toolName": tool, "arguments": arguments});
+            events.note(&activity, &workspace, "tool.execution_start", &start);
+            let end = json!({"toolCallId": id, "success": true, "result": {"content": said}});
+            events.note(&activity, &workspace, "tool.execution_complete", &end);
+        };
+        let started = "<command started in background with shellId: b>";
+        let arguments = json!({"command": "cd app\ncargo build", "shellId": "b"});
+        call("a", "bash", arguments, started);
+        let ended = "error[E0425]\n<shellId: b completed with exit code 2>";
+        call("r", "read_bash", json!({"shellId": "b"}), ended);
+        let lines = log.snapshot().lines;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0].failure,
+            Failure {
+                command: Some("cd app\ncargo build".into()),
+                error: None,
+                exit_code: Some(2),
+                output: Some("error[E0425]".into()),
+            }
+        );
+    }
+
+    /// Issue #4447: a shell call that failed or was refused keeps the tool's error, whether or
+    /// not it has a result too, and says no exit code or output.
+    #[test]
+    fn a_failed_and_a_refused_shell_call_keep_the_tools_error() {
+        let refused = "The user rejected this tool call. User feedback: denied by proofkin: \
+                       ../x is outside the workspace\nRe-plan before retrying this call.";
+        for (error, result) in [
+            ("spawn pwsh ENOENT\nis it installed?", json!(null)),
+            (refused, json!({"content": "nothing ran"})),
+        ] {
+            let end = json!({"success": false, "error": {"message": error}, "result": result});
+            assert_eq!(
+                shell_line("git status", end),
+                json!({
+                    "kind": "command", "ok": false, "text": "ran `git status`: failed",
+                    "command": "git status", "error": error,
+                })
+            );
+        }
     }
 
     #[test]

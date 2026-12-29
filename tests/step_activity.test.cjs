@@ -7,6 +7,7 @@
 // button, found again on its redrawn card. A silent step's Restart attempt (#4360) keeps the
 // focus through live updates, sends one request, and hands the focus to its card as it goes.
 // A step whose activity only says how long its machine slept shows no count of tool calls.
+// A failed command's line in the dialog opens to why it failed (#4447).
 // app.js's taskNode and the dialog run on the small fake page of tests/fake-page.cjs.
 // tests/ui.rs runs this with node.
 "use strict";
@@ -316,6 +317,116 @@ async function dialogCases() {
   await fire($("#activity-close"), "click");
 }
 
+// ---------- why a command failed (#4447) ----------
+/** Presses `key` on `summary` as a browser does: unless the page took the key, Enter and Space
+ * click it, and the click opens or closes its details. */
+async function press(summary, key) {
+  assert.equal(summary.localName, "summary");
+  assert.equal(summary.parentNode.localName, "details");
+  assert.equal(summary.parentNode.firstElementChild, summary);
+  assert.notEqual(summary.getAttribute("tabindex"), "-1");
+  summary.focus();
+  if ((await fire(summary, "keydown", { key })).defaultPrevented) return;
+  if ((await fire(summary, "click")).defaultPrevented) return;
+  summary.parentNode.open = !summary.parentNode.open;
+  await fire(summary.parentNode, "toggle");
+}
+
+async function failedCommandCases() {
+  const command = "$null = New-Item -ItemType Directory out\ncargo test --locked --test agents a_very_long_name";
+  const output = "running 1 test\n  <img src=x onerror=alert(1)> **bold** [a](https://example.com)\ntest result: FAILED";
+  const error = "denied by proofkin:\n<script>alert(1)</script> is outside the workspace";
+  const exited = line(3000, "ran `$null = New-Item…`: failed (exit code 101)", { ok: false, command, exit_code: 101, output });
+  const refused = line(3001, "ran `git grep x`: failed", { ok: false, command: "git grep x ..", error });
+  const old = line(3002, "ran `make`: failed (exit code 2)", { ok: false });
+  const passed = line(3003, "ran `ls`: ok", { ok: true, command: "ls" });
+  const events = [exited, refused, old, passed];
+  const draw = (list) => {
+    sandbox.state.tasks = [step({ status: "running",
+      card: { activity: { latest: list.slice(0, 3), rounds: [{ attempt: 1, peer: "w1", started_ms: 1, lines: list }] } } })];
+    sandbox.drawActivityDialog();
+  };
+  draw(events);
+  const card = sandbox.taskNode(sandbox.state.tasks[0]);
+  document.body.append(card);
+  assert.equal(card.querySelector(".step-log-latest details"), null, "only the dialog's lines open");
+  await fire(card.querySelector("button[data-activity]"), "click");
+  const body = $("#activity-body");
+  const row = (at) => body.querySelectorAll(".activity-line").find((n) => n.textContent.startsWith(`T${at}`));
+  const fold = (at) => row(at).querySelector("details");
+  const blocks = (at) => fold(at).querySelectorAll("pre");
+  const labels = (at) => texts(fold(at).querySelectorAll("p"));
+
+  // Closed, it reads as before; its tooltip has the whole command.
+  assert.ok(!fold(3000).open);
+  assert.equal(fold(3000).querySelector("summary").textContent, exited.text);
+  assert.equal(row(3000).className, "activity-line failed");
+  assert.equal(row(3000).querySelector(".activity-mark").textContent, "✗");
+  assert.equal(row(3000).getAttribute("title"), command);
+  assert.equal(row(3001).getAttribute("title"), refused.command);
+
+  // A non-zero exit: the whole command, the exit code, and the output as its last lines.
+  assert.deepEqual(labels(3000), ["Whole command", "Exit code 101", "Last lines of its output"]);
+  assert.deepEqual(texts(blocks(3000)), [command, output]);
+  // A failed or refused call: the whole command, then the tool's error.
+  assert.deepEqual(labels(3001), ["Whole command", "Error"]);
+  assert.deepEqual(texts(blocks(3001)), [refused.command, error]);
+  // Markup in any of it is text: one text node, no element.
+  for (const block of [...blocks(3000), ...blocks(3001)]) {
+    assert.deepEqual(block.childNodes.map((n) => n.nodeType), [3]);
+    assert.equal(block.getAttribute("tabindex"), "0", "a block that scrolls is reached with the keyboard");
+  }
+  assert.equal(body.querySelector("img"), null);
+  assert.equal(body.querySelector("script"), null);
+  assert.equal(body.querySelector("button"), null, "no Full output");
+
+  // An older peer's line, and a command that passed, are as they were: no fold and no tooltip.
+  for (const [at, text] of [[3002, `T3002✗${old.text}`], [3003, `T3003✓${passed.text}`]]) {
+    assert.equal(row(at).textContent, text);
+    assert.equal(fold(at), null);
+    assert.equal(row(at).getAttribute("title"), null);
+    assert.deepEqual(row(at).children.map((n) => n.className), ["activity-when", "activity-mark", "activity-text"]);
+  }
+  // Any one of the fields is enough.
+  const only = (more) => sandbox.activityRoundNode({ attempt: 1, lines: [line(1, "ran `x`: failed", { ok: false, ...more })] }, true)
+    .querySelector(".activity-line details");
+  assert.deepEqual(texts(only({ exit_code: 1 }).querySelectorAll("p")), ["Exit code 1"]);
+  assert.deepEqual(texts(only({ error: "no shell" }).querySelectorAll("p")), ["Error"]);
+
+  // The keyboard opens and closes it.
+  await press(fold(3000).querySelector("summary"), "Enter");
+  assert.ok(fold(3000).open);
+  await press(fold(3000).querySelector("summary"), " ");
+  assert.ok(!fold(3000).open);
+  await press(fold(3000).querySelector("summary"), "Enter");
+
+  // Drawn again with new activity, it stays open with the focus, and the others stay closed.
+  const before = fold(3000);
+  draw([...events, line(3100, "edited a.rs (+1/−0)", { kind: "edit" })]);
+  assert.notEqual(fold(3000), before, "drawn again");
+  assert.ok(fold(3000).open);
+  assert.ok(!fold(3001).open);
+  assert.equal(document.activeElement, fold(3000).querySelector("summary"));
+  // Reading its output, you stay on it, where it scrolled to.
+  blocks(3000)[1].focus();
+  blocks(3000)[1].scrollTop = 40;
+  draw([...events, line(3101, "edited b.rs (+1/−0)", { kind: "edit" })]);
+  assert.equal(document.activeElement, blocks(3000)[1]);
+  assert.equal(blocks(3000)[1].scrollTop, 40);
+  // 20 newer lines on, it is among the earlier ones, which open to keep it in view.
+  draw([...events, ...lines(20, 3200)]);
+  assert.ok(fold(3000).open);
+  assert.ok(body.querySelector(".activity-earlier").open);
+  assert.ok(body.querySelector(".activity-earlier").contains(fold(3000)));
+  assert.equal(document.activeElement, blocks(3000)[1]);
+
+  // Two alike logged in the same millisecond open apart.
+  draw([exited, exited]);
+  assert.deepEqual(body.querySelectorAll(".activity-line details").map((n) => n.open), [true, false]);
+  await fire($("#activity-close"), "click");
+  card.remove();
+}
+
 // ---------- Restart attempt (#4360) ----------
 /** A silent step's Restart attempt through live updates, in the list Tasks draws. */
 async function restartCases() {
@@ -397,8 +508,8 @@ async function restartCases() {
   assert.deepEqual(posts, Array(2).fill(["/api/plans/3/steps/build/move", { to: "@w1", when: "now" }]));
 }
 
-dialogCases().then(restartCases).then(() => {
-  console.log("ok: a step's card shows its latest events, Activity… shows its whole log by round and attempt, and Restart attempt keeps the focus");
+dialogCases().then(failedCommandCases).then(restartCases).then(() => {
+  console.log("ok: a step's card shows its latest events, Activity… shows its whole log by round and attempt and why a command failed, and Restart attempt keeps the focus");
 }, (err) => {
   console.error(err);
   process.exit(1);

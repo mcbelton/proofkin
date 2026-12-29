@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FAILED-COMMAND-OPENS-IN-ACTIVITY-4447",
+      "area": "plans",
+      "claim": "In a step's Activity… dialog, a failed command's line that kept why it failed opens and closes with the mouse and the keyboard, as a native disclosure that tells a screen reader its state (#4447). Opened, it shows the whole command, then the tool's error when the call failed or was refused, or the exit code and the output, labeled as its last lines. The line's tooltip has the whole command. All of it is shown as text, so markup in it makes no element. An open line stays open when the dialog redraws with new activity, also once newer lines push it among the earlier ones, and the focus and the output's scroll stay where they were. A line without these fields, from an older peer, has no fold and no tooltip and reads as before.",
+      "tests": [
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

@@ -47,9 +47,14 @@ impl TaskView {
             // check scrolls out of latest. Don't send earlier attempts or the whole log.
             row["card"] = json!(StepCard {
                 activity: self.card.activity.as_ref().map(|log| {
-                    use crate::step_activity::{ActivityView, EventKind, RoundView};
+                    use crate::step_activity::{ActivityView, EventKind, Failure, RoundView};
+                    let mut latest = log.latest.clone();
+                    // Why a command failed (#4447) is long, and only the dialog shows it.
+                    for line in &mut latest {
+                        line.failure = Failure::default();
+                    }
                     let mut view = ActivityView {
-                        latest: log.latest.clone(),
+                        latest,
                         head: log.head.clone(),
                         ..ActivityView::default()
                     };
@@ -792,6 +797,23 @@ mod tests {
             assert_eq!(rounds[0]["ci_rustc"], "1.101.0");
             assert_eq!(rounds[0]["rust_note"], note);
             assert_eq!(rounds[0]["lines"], json!([check]));
+
+            // Why a command failed (#4447) waits for the detail read too.
+            let failed = json!({
+                "at_ms": 8, "kind": "command", "ok": false,
+                "text": "ran `make`: failed (exit code 2)",
+                "command": "make all", "exit_code": 2, "output": "no rule",
+            });
+            let log = t.card.activity.as_mut().unwrap();
+            log.latest = serde_json::from_value(json!([failed])).unwrap();
+            assert_eq!(json!(t.card)["activity"]["latest"], json!([failed]));
+            assert_eq!(
+                t.summary()["card"]["activity"]["latest"],
+                json!([{
+                    "at_ms": 8, "kind": "command", "ok": false,
+                    "text": "ran `make`: failed (exit code 2)",
+                }])
+            );
         });
         agent.shutdown().await;
         server.stopped().await.unwrap();
