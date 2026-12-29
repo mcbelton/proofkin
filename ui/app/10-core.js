@@ -1377,6 +1377,17 @@ function loadCopy(answer) {
   return typeof structuredClone === "function" ? structuredClone(answer) : JSON.parse(JSON.stringify(answer));
 }
 
+/** What `read` resolves to, or {} once `limit` ms pass without it. */
+async function readWithin(read, limit) {
+  let timer = null;
+  const stalled = new Promise((resolve) => { timer = setTimeout(() => resolve({}), limit); });
+  try {
+    return await Promise.race([read, stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function api(path, options = {}) {
   await signIn;
   // Once the session has ended nothing more goes out: the agent refuses the token.
@@ -1384,7 +1395,9 @@ async function api(path, options = {}) {
   if (!token) throw new Error("Open the agent's link to sign in.");
   // `answered`, when given, gets the answer's status and ETag (#3181); a read sent with
   // If-None-Match that the agent answers 304, nothing changed, resolves null.
-  const { answered, ...sent } = options;
+  // `bodyLimit`, when given, is how long (in ms) the answer's body may take once its status
+  // came (#4431): one that stalls longer reads as empty, as one cut short does.
+  const { answered, bodyLimit, ...sent } = options;
   // Only a change, which a button sends, has a limit (#2020). The page's own reads, such as
   // /api/state, wait as long as a busy agent takes to answer them, as they always did.
   const read = (sent.method ?? "GET").toUpperCase() === "GET";
@@ -1410,7 +1423,8 @@ async function api(path, options = {}) {
     throw new Error(SESSION_ENDED);
   }
   if (res.status === 304) return null;
-  const body = await res.json().catch(() => ({}));
+  const reading = res.json().catch(() => ({}));
+  const body = await (bodyLimit ? readWithin(reading, bodyLimit) : reading);
   if (!res.ok) {
     const err = new Error(body.error || `${res.status} ${res.statusText}`);
     err.body = body;

@@ -218,10 +218,10 @@ const said = (id = 2) => card(id).querySelector(".step-retry-asked");
 
 /** Plays the boss from here on: Try again now waits for `reply(status, body)`, and fails once
  * the page cancels it, as fetch does, or on `drop()`, as when the connection drops; `cut(status)`
- * drops it after the answer's headers, before its body. A read of step close answers
- * `reads.step`, or fails too when that is null. */
+ * drops it after the answer's headers, before its body, and `stall(status)` leaves that body
+ * never coming. A read of step close answers `reads.step`, or fails too when that is null. */
 function slowBoss() {
-  const boss = { reads: { step: null }, signal: null, reply: null, cut: null, drop: null };
+  const boss = { reads: { step: null }, signal: null, reply: null, cut: null, stall: null, drop: null };
   requests.length = 0;
   sandbox.stepRetryErrors.clear();
   sandbox.fetch = (p, options = {}) => {
@@ -237,6 +237,7 @@ function slowBoss() {
       boss.signal = options.signal;
       boss.reply = (status, body) => resolve(answered(status, body));
       boss.cut = (status) => resolve({ ...answered(status), json: () => Promise.reject(new TypeError("network error")) });
+      boss.stall = (status) => resolve({ ...answered(status), json: () => new Promise(() => {}) });
       boss.drop = () => reject(new TypeError("Failed to fetch"));
       options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
     });
@@ -258,6 +259,16 @@ function shownRunning() {
   assert.equal(card().querySelector(".step-retry-going"), null);
   assert.equal(said(), null);
   assert.equal(card().querySelector(".form-error"), null);
+}
+
+/** The run takes the ask: the boss clears the step's `retry` before its state changes. The card
+ * still says `text`, not that it can be tried again once the run stops. */
+async function retryGone(text) {
+  await liveUpdate({ retry: null });
+  assert.equal(said()?.textContent, text);
+  assert.equal(said().getAttribute("role"), "status");
+  assert.doesNotMatch(card().textContent, /once it stops/);
+  assert.equal(nowButton(), null);
 }
 
 async function answeredLateCase() {
@@ -307,6 +318,7 @@ async function abandonedCase() {
   kept();
   await liveUpdate({ retry: retry("automatic", { now: true, automatic_n: 1, automatic_of: 2 }) });
   kept();
+  await retryGone(MAY_STILL);
 
   await liveUpdate(again);
   shownRunning();
@@ -389,6 +401,24 @@ async function askedCase() {
   assert.equal(toasts.length, toasted, "said once, on the card");
   await liveUpdate();
   kept();
+  await retryGone(ASKED);
+  await liveUpdate(again);
+  shownRunning();
+  assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
+}
+
+async function askedStalledCase() {
+  // The 202's body never comes: its status says enough, and the card doesn't stay busy.
+  const boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  const asking = fire(nowButton(), "click");
+  await advance(3000);
+  boss.stall(202);
+  await advance(5000);
+  assert.equal(said()?.textContent, ASKED);
+  assert.equal(error(), "");
+  assert.equal(nowButton(), null);
+  await asking;
   await liveUpdate(again);
   shownRunning();
   assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
@@ -439,6 +469,7 @@ async function lateBossCases() {
   await droppedCases();
   await askedCase();
   await askedCutShortCase();
+  await askedStalledCase();
   await refusedLateCase();
 }
 

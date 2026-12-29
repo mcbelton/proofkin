@@ -525,7 +525,8 @@ function stepRetryChoice(task, progress, runs) {
  * waits_for, mode, time_factor, timeout_secs, next_timeout_secs, send_back, automatic_n,
  * automatic_of }): an automatic resume follows it, a resume its owner queued does, or it offers
  * Try again when the run stops, which queues one. The run is the retry's own, as a step card
- * of a run still going has no saved run yet. */
+ * of a run still going has no saved run yet. With no `retry`, as the run takes a try asked now
+ * before the step's state changes, what the card says of that try stays (#4431). */
 function stepRetryWhileGoing(task) {
   const retry = task.retry;
   const run = stepRetryRun(task);
@@ -533,6 +534,8 @@ function stepRetryWhileGoing(task) {
   if (retry?.kind === "automatic") return { kind: retry.kind, retry, run };
   if (retry?.kind === "queued") return { kind: retry.kind, retry, run, url };
   if (retry?.kind === "offer" && run) return { kind: "queue", retry, run, url };
+  const asked = stepRetryAskedText(task);
+  if (asked) return { kind: "asked", text: asked };
   return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
 }
 
@@ -605,7 +608,7 @@ function stepRetryWhileGoingNode(t, choice) {
   const line = el("p", { class: "task-meta step-retry-line", role: "status" }, ...stepRetryWhileGoingParts(choice));
   const now = stepRetryNowButton(t, choice);
   const said = stepRetryAskedText(t);
-  const asked = said ? el("p", { class: "task-meta step-retry-asked", role: "status", text: said }) : null;
+  const asked = said ? stepRetryAskedLine(said) : null;
   const error = el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) });
   if (choice.kind === "automatic") {
     return now || asked
@@ -652,6 +655,11 @@ function stepRetryAskedText(t) {
   if (asked.state === stepRetryState(t)) return asked.text;
   stepRetryAsked().delete(t.id);
   return null;
+}
+
+/** The card's line that says `text` of a try asked now (see stepRetryAskedText). */
+function stepRetryAskedLine(text) {
+  return el("p", { class: "task-meta step-retry-asked", role: "status", text });
 }
 
 /** Failed step `t`'s Try again now (#2962), where its `retry.now` offers it: it runs the step
@@ -706,8 +714,8 @@ async function retryStepNow(t, choice) {
   try {
     const path = `/api/runs/${encodeURIComponent(run)}/steps/${encodeURIComponent(t.step)}/retry-now`;
     const answered = {};
-    const result = await api(path, { method: "POST", answered });
-    // By its status: the connection may drop before the answer's body is read.
+    const result = await api(path, { method: "POST", answered, bodyLimit: 5000 });
+    // By its status: the connection may drop or stall before the answer's body is read.
     if (answered.status === 202) {
       mayStill(result?.message || "Asked: the run takes it at its next look");
       return;
@@ -924,6 +932,7 @@ function stepRetryNode(t, choice) {
       choice.outcome ? ` · ${choice.outcome}` : null);
   }
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
+  if (choice.kind === "asked") return stepRetryAskedLine(choice.text);
   if (["automatic", "queued", "queue"].includes(choice.kind)) return stepRetryWhileGoingNode(t, choice);
   const round = choice.kind === "round";
   const merge = choice.kind === "merge";
