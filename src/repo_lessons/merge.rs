@@ -682,13 +682,13 @@ impl Follow<'_> {
             Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
             Readiness::Repair(needs) if needs.head == head => {
-                let rewritten = if pull.compaction {
-                    follow.rewritten_at(&head).await?
+                let checked = if pull.compaction {
+                    Some(follow.checked_at(&head).await?)
                 } else {
-                    Vec::new()
+                    None
                 };
                 return super::repair::needed(
-                    profile, repo, pull, workers, asked, &needs, rewritten, now,
+                    profile, repo, pull, workers, asked, &needs, checked, now,
                 );
             }
             Readiness::Repair(_) => {
@@ -1028,13 +1028,16 @@ impl Follow<'_> {
         Ok(true)
     }
 
-    /// The lines this compaction rewrote, as they are at `head`: a repair round that starts
-    /// there may change only those.
-    async fn rewritten_at(&self, head: &str) -> Result<Vec<Lesson>> {
+    /// What a repair of this compaction needs of `head`: the lines it rewrote, as they are
+    /// there, as a round that starts there may change only those; and its size warning.
+    async fn checked_at(&self, head: &str) -> Result<super::repair::Checked> {
         let (repo, pull) = (self.repo, self.pull);
         let before = file_at(&repo.path, &pull.base, &pull.file).await?;
         let after = file_at(&repo.path, head, &pull.file).await?;
-        Ok(compaction::rewritten(&before, &after))
+        Ok(super::repair::Checked {
+            rewritten: compaction::rewritten(&before, &after),
+            size_warning: size_warning(&before, &after),
+        })
     }
 
     /// Leaves it to its owner at `head`, because of `reason`: told and audited once.

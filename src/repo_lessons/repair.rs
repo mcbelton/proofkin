@@ -1011,13 +1011,20 @@ fn on_round(
     Ok(())
 }
 
+/// What the boss read of a compaction at the head it checked, which its repair needs name.
+pub(super) struct Checked {
+    /// The lines the compaction rewrote, as they are at that head.
+    pub(super) rewritten: Vec<super::Lesson>,
+    pub(super) size_warning: String,
+}
+
 /// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
 /// `workers`, or none (it then waits for its owner, as before #2816): assigns it as the
 /// repository's repair setting says as it saves the assignment, or the round its owner `asked`
 /// for (#2889), waits for its worker, or stops (see the module's docs). A new round of a
-/// compaction may change only `rewritten`, the lines it rewrote as they are at the head that
-/// `needs` names; a rejoined one keeps those it was sent. What it said, and, when its owner
-/// asked, what became of their ask.
+/// compaction, which `checked` is of, may change only the lines it rewrote as they are at the
+/// head that `needs` names; a rejoined one keeps those it was sent. What it said, and, when its
+/// owner asked, what became of their ask.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn needed(
     profile: &Profile,
@@ -1026,7 +1033,7 @@ pub(super) fn needed(
     workers: Option<&dyn Workers>,
     asked: Option<&RepairAsk>,
     needs: &Needs,
-    rewritten: Vec<super::Lesson>,
+    checked: Option<Checked>,
     now: u64,
 ) -> Result<Followed> {
     let Some(workers) = workers else {
@@ -1149,14 +1156,6 @@ pub(super) fn needed(
                 // A new round's task is saved with it before it is sent: a restart, even one
                 // before it was sent, rejoins that task rather than sending another.
                 let rejoin = task.is_some();
-                if open.compaction && !rejoin {
-                    // The boss checked this head, also one that a lost round pushed (#4460).
-                    open.commit = head.clone();
-                    // Saved with the round: the one before it may have pushed and ended while
-                    // the boss looked.
-                    open.rewritten = rewritten;
-                    store.compaction.pushed(&open.branch, &head);
-                }
                 let task = task.unwrap_or_else(|| {
                     let id = workers.reserve();
                     if let Some(r) = open.repair.as_mut() {
@@ -1167,6 +1166,25 @@ pub(super) fn needed(
                 (Some((worker, round, head, task, rejoin)), told, answer)
             }
         };
+        let starts = matches!(&send, Some((.., rejoin)) if !rejoin);
+        // A round that goes on compares with the commit it started from.
+        let settled = open.repair.as_ref().is_some_and(|r| {
+            r.head == needs.head
+                && (starts || !matches!(r.state, RepairState::Assigned | RepairState::Running))
+        });
+        if let Some(checked) = checked.filter(|_| settled) {
+            // The round before may have pushed this head and ended while the boss looked, or
+            // been lost: saved with what the repair does next, or the next look would take the
+            // head for someone else's push (#4460).
+            if open.commit != needs.head {
+                open.commit = needs.head.clone();
+                open.size_warning = checked.size_warning;
+            }
+            store.compaction.pushed(&open.branch, &needs.head);
+            if starts {
+                open.rewritten = checked.rewritten;
+            }
+        }
         // Computed after a refused ask put its repair back as it was, as it then lets go of
         // nothing.
         let after = open
@@ -1597,6 +1615,11 @@ pub(super) mod tests {
 
         pub(in crate::repo_lessons) fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
             self.sent.lock().unwrap().clone()
+        }
+
+        /// Task `task`, sent through another `FakeWorkers`, runs.
+        pub(in crate::repo_lessons) fn runs(&self, task: u64) {
+            self.live.lock().unwrap().insert(task);
         }
     }
 

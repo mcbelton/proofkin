@@ -3210,6 +3210,48 @@ pub(super) mod tests {
         assert_eq!(store.pull.unwrap().rewritten, sent);
     }
 
+    /// #4460: a round pushes and ends while the boss reads GitHub, and that look starts no other
+    /// round, as repairs are set to ask first by then or no worker is eligible: the boss keeps
+    /// the commit it checked, and the next look asks to approve it.
+    #[tokio::test]
+    async fn a_round_that_ends_while_the_boss_looks_keeps_its_push_though_no_round_follows() {
+        for asks in [true, false] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            let workers = FakeWorkers::with(&["laptop"]);
+            repairing(&g, &github, &workers, now + 1).await;
+            let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+            // While the round runs, its push isn't the boss's commit yet.
+            look_with(&g, &github, &workers, now + 2).await;
+            assert_eq!(repair_state(&g), repair::RepairState::Assigned);
+            assert_eq!(recorded_commit(&g), commit);
+
+            let (profile, repo) = (g.profile.clone(), g.repo.clone());
+            github.meanwhile(move || {
+                if asks {
+                    let mode = repair::RepairMode::Ask;
+                    repair::set_repairs(&profile, &repo, mode, &owner(), "web UI").unwrap();
+                }
+                repair::ended(&profile, &repo, 31, 1, Ok(String::new()), now + 3).unwrap();
+            });
+            let nobody = FakeWorkers::with(&[]);
+            let left = if asks { &workers } else { &nobody };
+            // The round's task runs on its worker until it ends.
+            left.runs(100);
+            look_with(&g, &github, left, now + 3).await;
+            assert_eq!(repair_state(&g), repair::RepairState::Waiting);
+            assert_eq!(workers.sent().len(), 1);
+            assert!(nobody.sent().is_empty());
+            assert_eq!(recorded_commit(&g), fixed, "asks: {asks}");
+
+            github.ready(31, "ready");
+            look_with(&g, &github, left, now + 4).await;
+            let row = compaction_row(&g);
+            assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+        }
+    }
+
     /// #4460: a round that changes a lesson the compaction left as it was, though it cites the
     /// same pull request and round as one the compaction rewrote, isn't the boss's commit.
     #[tokio::test]
