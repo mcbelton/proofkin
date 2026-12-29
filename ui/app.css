@@ -3233,6 +3233,9 @@ a.btn { text-decoration: none; }
 .settings-section { display: flex; flex-direction: column; gap: 12px; }
 .settings-section > h2 { font-size: 16px; font-weight: 700; }
 .settings-section .card-head h3 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .02em; }
+/* The setting a link opened (#settings/<section>/<setting>), marked for a moment, without motion. */
+.settings-section [data-setting] { scroll-margin-top: 8px; }
+.settings-section [data-linked] { outline: 3px solid var(--accent); outline-offset: 2px; }
 .setting-about { display: flex; flex-direction: column; gap: 2px; }
 .setting-about:empty { display: none; }
 /* Get started (#start): the steps from a model sign-in to the first plan. */

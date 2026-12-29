@@ -838,7 +838,7 @@ const START_MORE = [
     },
   },
   {
-    id: "approvals", name: "Peer approvals", route: "#settings/agent",
+    id: "approvals", name: "Peer approvals", route: "#settings/agent/pull-request-reviews",
     what: "This agent reviews your peers' pull requests with its own GitHub account, and approves them as you choose: asking you each time, or automatically on your conditions.",
     state: ({ reviews: r }) => {
       if (!r) return null;

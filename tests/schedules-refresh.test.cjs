@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { before, beforeEach, afterEach, test } = require("node:test");
 const vm = require("node:vm");
-const { $, Event, EventSource, answer, context, load, navigate, pageErrors, requests, settle, toasts,
+const { $, Event, EventSource, answer, context, document, load, navigate, pageErrors, requests, settle, toasts,
   useVirtualClock, version } = require("./whole-page.cjs");
 
 useVirtualClock(Date.UTC(2025, 0, 1));
@@ -27,6 +27,25 @@ const reads = () => requests.filter((r) => r.method === "GET" && r.path === path
 const card = () => $("#schedule-list [data-schedule=daily]");
 const button = (label) => card().querySelectorAll("button").find((b) => b.textContent === label);
 const state = () => vm.runInContext("state", context);
+const plansPath = "/api/plans/settings";
+const plans = { "auto-resume": { enabled: true }, delegate: { enabled: true }, "keep-awake": { mode: "off", status: "off" } };
+const planReads = () => requests.filter((r) => r.method === "GET" && r.path === plansPath).length;
+const says = () => $("#schedule-settings").textContent.replace(/\s+/g, " ").trim();
+/** Checks what the panel says of the two settings, and that its sign-off sentence fits. */
+function checkSettings(resume, delegated) {
+  assert.equal(says(), `Failed runs resume on their own: ${resume ? "on" : "off"} · `
+    + `Your sign-offs: answered by ${delegated ? "the boss's model" : "you"}`);
+  assert.equal($("#schedule-signoffs-skip").hidden, delegated);
+}
+/** The agent's settings change elsewhere: its next answer has them, and its event says so. */
+async function settingsChange(resume, delegated) {
+  plans["auto-resume"] = { enabled: resume };
+  plans.delegate = { enabled: delegated };
+  const from = planReads();
+  EventSource.last.send({ type: "plan-settings" });
+  await settle();
+  assert.equal(planReads(), from + 1, "one refresh");
+}
 const visible = (shown) => {
   $("#schedules-h").closest("section").listInView = shown;
   context.readsShown();
@@ -85,10 +104,23 @@ before(async () => {
   EventSource.last.send({ type: "opened", seq: 1 }, "opened");
   await settle();
   assert.equal(reads(), 0);
+  assert.equal(planReads(), 0, "the settings wait until the panel shows");
   answer(get, active);
+  // The settings' first read fails: the panel claims nothing until one answers.
+  answer(`GET ${plansPath}`, { status: 503, body: { error: "Busy" } });
+  answer("GET /api/runs", { runs: [], resuming: [], auto_resumes: [], run_links: [] });
+  answer("GET /api/workers", { workers: [], folders: [], profile: "boss" });
   visible(true);
   await settle();
   assert.equal(reads(), 1);
+  assert.equal(planReads(), 1);
+  assert.equal(says(), "Failed runs resume on their own: not known yet · Your sign-offs: not known yet");
+  assert.ok($("#schedule-signoffs-skip").hidden);
+  answer(`GET ${plansPath}`, () => structuredClone(plans));
+  await context.loadState();
+  await settle();
+  assert.equal(planReads(), 2, "the page's next refresh reads them again");
+  checkSettings(true, true);
 });
 beforeEach(async () => {
   answer(get, active);
@@ -432,6 +464,59 @@ test("overlapping actions reconcile in server order after both settle", async ()
   await reply(list({ ...edited, enabled: false }));
   checkPaused();
   assert.equal(state().schedules[0].when, "daily 11:00");
+});
+
+test("each setting changed elsewhere shows within one refresh, and a focused link keeps the focus", async () => {
+  assert.ok($("#settings-template")?.content, "Settings hasn't been opened yet");
+  const [resume, signoffs] = $("#schedule-settings").querySelectorAll("a");
+  for (const [link, off] of [[resume, [false, true]], [signoffs, [true, false]]]) {
+    link.focus();
+    await settingsChange(...off);
+    checkSettings(...off);
+    assert.equal(document.activeElement, link);
+    await settingsChange(...off);
+    assert.equal(document.activeElement, link, "nothing changed");
+    await settingsChange(true, true);
+    checkSettings(true, true);
+    assert.equal(document.activeElement, link);
+  }
+  // A change made with the command line sends no event: the page's own refresh shows it.
+  plans["auto-resume"] = { enabled: false };
+  await context.loadState();
+  await settle();
+  checkSettings(false, true);
+  await settingsChange(true, true);
+});
+
+test("a read that fails keeps what the panel last knew", async () => {
+  await settingsChange(true, false);
+  answer(`GET ${plansPath}`, { status: 503, body: { error: "Busy" } });
+  EventSource.last.send({ type: "plan-settings" });
+  await settle();
+  checkSettings(true, false);
+  answer(`GET ${plansPath}`, () => structuredClone(plans));
+  await settingsChange(true, true);
+  checkSettings(true, true);
+});
+
+test("each setting changed on this page's Settings shows in the panel once saved", async () => {
+  navigate("#settings/agent");
+  await settle();
+  for (const [name, button, off] of [["auto-resume", "#plan-auto-resume", [false, true]], ["delegate", "#plan-delegate", [true, false]]]) {
+    answer(`PUT /api/plans/${name}`, (sent) => {
+      plans[name] = sent;
+      return sent;
+    });
+    for (const now of [off, [true, true]]) {
+      const from = planReads();
+      $(button).click();
+      await settle();
+      checkSettings(...now);
+      assert.equal(planReads(), from, "the save's own answer is enough");
+    }
+  }
+  navigate("#");
+  await settle();
 });
 
 async function startSave() {

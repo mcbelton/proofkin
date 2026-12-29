@@ -1142,8 +1142,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     `GET /api/kb?q=WORDS` lists the topics that contain all the words. Each change is an
     audit line: the topic, that it came from the web UI (and from which file or link) and its
     size, never its text.
-- **Schedules**: each schedule in plain words, its next run, its last run's result (with
-  a link to the evidence run), and Run now, Pause/Resume, Edit and Delete. A running
+- **Schedules**: whether failed runs resume on their own and who answers your sign-offs now,
+  each linked to its setting. Then each schedule in plain words, its next run, its last
+  run's result (with a link to the evidence run), and Run now, Pause/Resume, Edit and
+  Delete. A running
   schedule's card shows the start time and **Show in Tasks**, which opens that
   schedule's own plan in Tasks, also after Run now or after the boss restarts and recovers
   the run. It expands a collapsed group and focuses the plan's card; if the filters or the
@@ -1501,10 +1503,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `settings_say_where_each_value_comes_from_reset_each_one_and_filter_the_modified`). Where the main page needs a setting, it links
   to that setting: **Set up GitHub** in Lead when no folder has a repository yet, **Add a
   peer** and **Peers and allowlist settings** under Connected peers, **Plugins & tools**
-  under Skills, and **plan settings** under Schedules. The page follows
+  under Skills, and **Failed runs resume on their own** and **Your sign-offs** under
+  Schedules, which say each setting's value now. The page follows
   [the UX guidelines](ux-guidelines.md). The sections are a list of links with the
-  current one marked (`aria-current`). Opening a section moves focus to its heading, and
-  **Back to the conversation** returns it to the gear. The search reports its results in a
+  current one marked (`aria-current`). Opening a section moves focus to its heading. **Back to
+  the conversation**, or the browser's Back, returns it to the main page's link that opened
+  Settings, such as one under Schedules, or else to the gear. The search reports its results in a
   live status, and the colors meet WCAG AA in both themes. Tests:
   `the_settings_page_sections_show_their_settings_and_save_through_the_same_api`,
   `settings_deep_links_open_their_section_and_search_finds_a_setting` and
@@ -3372,7 +3376,8 @@ that is hidden, and reads long lists a page at a time:
   Inbox's handlers did (`GET /api/inbox/runs`) and the requests they wait on are read.
 - **Settings reads one section at a time.** ([#3536](https://github.com/mcbelton/proofkin/issues/3536).)
   `#settings` opens **This agent**. A link such as `#settings/github` opens its section
-  directly. When a search shows several sections, each loads as it scrolls into view.
+  directly, and one such as `#settings/agent/delegate` opens that setting's card in it.
+  When a search shows several sections, each loads as it scrolls into view.
   **Modified only** also reads the checks and Inbox policies it needs to filter the cards.
   Moving between sections shares pending reads and their answers until you leave Settings;
   live updates still refresh changed settings. The plan switches and agent limits share
