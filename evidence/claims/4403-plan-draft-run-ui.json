@@ -3,7 +3,7 @@
     {
       "id": "PLAN-DRAFT-RUN-UI-4403",
       "area": "plans",
-      "claim": "With a fake agent and clock, the plan editor's Describe view starts Model and Reasoning on plan drafting's own defaults for the provider picked and leaves them out of the request, and sends what the owner picks instead. While a draft runs it shows the elapsed time each second, outside any live region, with the usual time for the draft's effort when the agent gives one. Stop sends the draft's id to the cancel route and ends the page's request; the editor, goal and note keep their text, and a late answer of the stopped draft changes nothing, even while the next draft runs. A Stop that fails is said and the draft stays shown as running, and the agent's 504 error shows as it is.",
+      "claim": "With a fake agent and clock, the plan editor's Describe view starts Model and Reasoning on plan drafting's own defaults for the provider picked and leaves them out of the request, and sends what the owner picks instead. Draft plan waits for those defaults, which are read again when the agent's allowed models or efforts change, and whether images can go is asked of the default drafting model when none is picked. While a draft runs it shows the elapsed time each second, outside any live region, with the usual time for the draft's effort when the agent gives one. Stop sends the draft's id to the cancel route and ends the page's request; the editor, goal and note keep their text, and a late answer of the stopped draft changes nothing, even while the next draft runs. A Stop that fails is said and the draft stays shown as running, and the agent's 504 error shows as it is.",
       "tests": [
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
       ]

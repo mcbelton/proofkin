@@ -6,6 +6,8 @@
 // CI does with ui::task_forms_offer_the_models_and_levels_the_worker_allows.
 // - `defaults`: Model and Reasoning start on plan drafting's own defaults, which the request
 //   leaves out, each provider on its own ones; what the owner picks is sent; without the defaults, drafting works as before;
+//   Draft plan waits for them, and they are read again when the allowed models or efforts change;
+// - `images`: whether images can go is asked of the model the draft runs on, drafting's default too;
 // - `elapsed`: how long the draft has run, each second, with how long drafts at its effort usually
 //   take when the agent knows, outside any live region; it ends with the draft;
 // - `stop`: Stop cancels the draft by its id and ends its request; the editor and the form keep
@@ -42,7 +44,7 @@ const DEFAULTS = {
 /// Describe on the fake page. `clock.pass(ms)` moves the time and runs the timers due;
 /// `drafts` are the drafts asked for, each held until `reply(status, body)`; `cancels` the ids
 /// Stop sent, each answered by `cancel`.
-async function describeView({ defaults = DEFAULTS, plan = "", me = ME } = {}) {
+async function describeView({ defaults = DEFAULTS, plan = "", me = ME, images = null } = {}) {
   body.replaceChildren();
   document.activeElement = body;
   mount(index, "form", 'class="plan-describe" id="plan-describe"');
@@ -63,7 +65,7 @@ async function describeView({ defaults = DEFAULTS, plan = "", me = ME } = {}) {
       due.fn();
     }
   };
-  const page = { clock, editor, drafts: [], cancels: [], toasts: [], cancel: async () => ({ cancelled: true }) };
+  const page = { clock, editor, drafts: [], cancels: [], toasts: [], reads: 0, defaults: async () => defaults, cancel: async () => ({ cancelled: true }) };
   const sandbox = {
     document, Node, HTMLElement: Element, console, setTimeout, clearTimeout,
     Date: class extends Date {
@@ -92,8 +94,9 @@ async function describeView({ defaults = DEFAULTS, plan = "", me = ME } = {}) {
       const at = `${options.method ?? "GET"} ${url}`;
       if (at === "GET /api/plans/draft") return { providers: me.providers.map((provider) => ({ provider })), tracker: null, github_signed_in: false };
       if (at === "GET /api/plans/draft/defaults") {
+        page.reads += 1;
         if (!defaults) throw failed(404, { error: "not found" });
-        return defaults;
+        return page.defaults();
       }
       if (at === "POST /api/plans/draft/cancel") {
         const { id } = JSON.parse(options.body);
@@ -113,10 +116,17 @@ async function describeView({ defaults = DEFAULTS, plan = "", me = ME } = {}) {
     },
     toast: (text) => page.toasts.push(text),
     confirmDialog: async () => true,
-    syncPlanDraftImages() {}, planDraftImages: () => null, showPlanDraftOffers() {},
+    planDraftImages: () => images, showPlanDraftOffers() {},
     planBuilder: { view: () => "text", setView() {} },
   });
   vm.runInContext(fs.readFileSync(path.join(ui, "plan-text.js"), "utf8"), sandbox, { filename: "plan-text.js" });
+  page.sandbox = sandbox;
+  /// This agent's settings changed: what the `me` event does to Describe (ui/app/70-live.js).
+  page.live = async (next) => {
+    sandbox.state.me = next;
+    sandbox.renderPlanDraftModels();
+    await tick();
+  };
   await sandbox.showPlanDescribe();
   $("#plan-draft-goal").value = GOAL;
   /// Presses Draft plan; the draft runs until the case answers it.
@@ -193,6 +203,64 @@ async function defaultsCases() {
   draft = await page.draft();
   assert.equal(elapsed(), "Drafting for 0 s");
   await draft.reply(200, DRAFTED);
+
+  // The agent's options answer first: Draft plan waits for the defaults.
+  page = await describeView();
+  let answer;
+  page.defaults = () => new Promise((resolve) => { answer = resolve; });
+  const opened = page.sandbox.showPlanDescribe();
+  await tick();
+  assert.equal($("#plan-draft-submit").disabled, true);
+  answer({ ...DEFAULTS, effort: "low" });
+  await opened;
+  assert.deepEqual([$("#plan-draft-submit").disabled, options("effort")[0]], [false, "low (drafting default)"]);
+
+  // The owner allows other efforts: the defaults are read again, and a late answer for the
+  // settings before doesn't count.
+  page = await describeView();
+  await page.live({ ...ME });
+  assert.equal(page.reads, 1, "nothing they depend on changed");
+  const answers = [];
+  page.defaults = () => new Promise((resolve) => answers.push(resolve));
+  const allow = (...efforts) => ({ ...ME, models: { copilot: { ...ME.models.copilot, efforts } } });
+  await page.live(allow("low", "medium"));
+  await page.live(allow("low"));
+  assert.equal(page.reads, 3);
+  answers[1]({ ...DEFAULTS, effort: "low" });
+  await tick();
+  answers[0]({ ...DEFAULTS, effort: "medium" });
+  await tick();
+  assert.deepEqual([options("effort"), page.reads], [["low (drafting default)"], 3]);
+  draft = await page.draft();
+  assert.equal(elapsed(), "Drafting for 0 s · at low this usually takes 12 to 40 seconds");
+  await draft.reply(200, DRAFTED);
+}
+
+async function imagesCases() {
+  const asked = [];
+  const images = {
+    ask: (query) => asked.push(query), blocked: () => "", payload: () => [], attachments: () => null,
+    attachedItems: () => [], disable() {}, sent() {},
+  };
+  const claude = { provider: "claude", model: null, effort: "high" };
+  const page = await describeView({
+    images, me: { ...ME, providers: ["copilot", "claude"] },
+    defaults: { ...DEFAULTS, providers: [{ provider: "copilot", model: "opus", effort: "high" }, claude] },
+  });
+  const assertAsked = (choice) => assert.equal(asked.at(-1), `target=local&provider=${choice}`);
+  assertAsked("copilot&model=opus");
+  const draft = await page.draft();
+  assert.equal(draft.asked.model, undefined, "the draft still leaves the default out");
+  await draft.reply(200, DRAFTED);
+  await page.pick("model", "mini");
+  page.sandbox.syncPlanDraftImages();
+  assertAsked("copilot&model=mini");
+  await page.pick("model", "");
+
+  // The saved model is no longer allowed: the agent's own default drafts.
+  page.defaults = async () => ({ ...DEFAULTS, model: null, providers: [{ provider: "copilot", model: null, effort: "high" }, claude] });
+  await page.live({ ...page.sandbox.state.me, models: { copilot: { ...ME.models.copilot, allowed: ["gpt"] } } });
+  assertAsked("copilot");
 }
 
 async function elapsedCases() {
@@ -337,7 +405,7 @@ async function failuresCases() {
   assert.match(status(), /^Drafting stopped\./);
 }
 
-const sections = { defaults: defaultsCases, elapsed: elapsedCases, stop: stopCases, failures: failuresCases };
+const sections = { defaults: defaultsCases, images: imagesCases, elapsed: elapsedCases, stop: stopCases, failures: failuresCases };
 (async () => {
   const asked = process.argv[2];
   assert.ok(!asked || sections[asked], `no section ${asked}`);

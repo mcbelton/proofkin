@@ -991,6 +991,8 @@ function renderPlanDraftModels() {
   const hint = $("#plan-draft-list-error");
   const message = error ? `Couldn't list the models your account offers: ${error.match(/^.*/)[0]}` : "";
   if (hint.textContent !== message) hint.textContent = message;
+  // Once read, the defaults follow the models and efforts this agent allows.
+  if (planDraftDefaults.loading && planDraftDefaults.policy !== planDraftPolicy()) loadPlanDraftDefaults();
 }
 
 /** Plan drafting's own defaults and how long its drafts usually take (#4403), as the agent
@@ -1006,14 +1008,32 @@ function planDraftDefaultsOn(provider) {
   return defaults?.providers?.find((p) => p.provider === provider) ?? defaults;
 }
 
-async function loadPlanDraftDefaults() {
-  try {
-    planDraftDefaults.now = await api("/api/plans/draft/defaults");
-  } catch {
-    // Drafting works without them: a default entry sends no model or effort anyway.
-    return;
-  }
-  renderPlanDraftModels();
+/** What of this agent's settings those defaults depend on. */
+function planDraftPolicy() {
+  return JSON.stringify([state.me?.providers, state.me?.models]);
+}
+
+/** Reads those defaults and shows them. Resolves once the last read asked for has ended. */
+function loadPlanDraftDefaults() {
+  const read = async () => {
+    let answer = null;
+    try {
+      answer = await api("/api/plans/draft/defaults");
+    } catch {
+      // Drafting works without them: a default entry sends no model or effort anyway.
+    }
+    // A later read, for newer settings, counts instead.
+    if (planDraftDefaults.loading !== loading) return planDraftDefaults.loading;
+    if (!answer) return undefined;
+    planDraftDefaults.now = answer;
+    renderPlanDraftModels();
+    syncPlanDraftImages();
+    return undefined;
+  };
+  planDraftDefaults.policy = planDraftPolicy();
+  const loading = read();
+  planDraftDefaults.loading = loading;
+  return loading;
 }
 
 /// Opens the plan editor on Describe, where the profile's own model drafts the plan; `opener`
@@ -1045,6 +1065,8 @@ async function showPlanDescribe({ focus = true } = {}) {
     $("#plan-draft-error").textContent = err.message;
     return;
   }
+  // A draft started before them would show another model and effort than it runs at.
+  await defaults;
   const select = $("#plan-draft-provider");
   const chosen = select.value;
   const providers = options.providers ?? [];
@@ -1061,7 +1083,6 @@ async function showPlanDescribe({ focus = true } = {}) {
   }
   showPlanDraftIssueHint();
   syncPlanDraftImages();
-  await defaults;
 }
 
 /** The images that go to the model that drafts the plan (#1401): made the first time, in place
@@ -1083,12 +1104,13 @@ function planDraftImages() {
   return box;
 }
 
-/** Asks whether the drafting model (the profile's own, on this agent) takes images. */
+/** Asks whether the drafting model (the profile's own, on this agent) takes images: the one
+ * picked, else drafting's default, which may not be the agent's default for tasks. */
 function syncPlanDraftImages() {
   const box = planDraftImages();
   if (!box) return;
   const provider = $("#plan-draft-provider").value;
-  const { model } = draftModelPicker.selected();
+  const model = draftModelPicker.selected().model ?? planDraftDefaultsOn(provider)?.model;
   box.ask(provider ? `target=local&provider=${encodeURIComponent(provider)}${model ? `&model=${encodeURIComponent(model)}` : ""}` : null);
 }
 
