@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4460-11",
+      "area": "pull-requests",
+      "claim": "When a compaction's repair round pushes and ends while the boss reads GitHub, and that look starts the next round, the next round is sent the lines the compaction rewrote as they are at the new head, saved with its assignment (#4460).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_round_that_ends_while_the_boss_looks_leaves_the_next_the_lines_it_pushed"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-12",
+      "area": "pull-requests",
+      "claim": "A repair round may reword a lesson's line so that it resembles an unchanged lesson with the same evidence more than its own: the new line counts as the reworded lesson's, not as an added lesson. A line added beside both is still refused (#4460).",
+      "tests": [
+        "lib::repo_lessons::scope::a_reworded_line_may_resemble_an_unchanged_lesson_that_shares_its_evidence"
+      ]
+    }
+  ]
+}

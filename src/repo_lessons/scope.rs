@@ -12,7 +12,7 @@
 //! blocker. A round refused only for a lesson line's form ([`RefusalKind::Line`]) can be made
 //! again, its model told why (#3032); [`line_rules`] tells the model those rules first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use super::compaction;
 use super::merge::{fails, links, split};
@@ -146,6 +146,25 @@ fn exact(lessons: &[Lesson], lines: &[&str]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// As [`paired`], among only those of `lessons` whose index `among` takes.
+fn paired_among(
+    lessons: &[Lesson],
+    lines: &[&str],
+    among: impl Fn(usize) -> bool,
+) -> Vec<Option<usize>> {
+    let (at, some): (Vec<usize>, Vec<Lesson>) = lessons
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(lesson, _)| among(*lesson))
+        .unzip();
+    let mut pairs = vec![None; lessons.len()];
+    for (lesson, on) in at.into_iter().zip(paired(&some, lines)) {
+        pairs[lesson] = on;
+    }
+    pairs
+}
+
 /// [`refusal`], where `own` says which of the lines a round removes each lesson is.
 fn refused(
     file: &str,
@@ -194,17 +213,13 @@ fn refused(
              request's lessons",
         ));
     }
-    let now = paired(lessons, &added);
+    // A lesson whose line stays has no new line, however much one resembles it.
+    let now = paired_among(lessons, &added, |lesson| was[lesson].is_some());
     // Whose new line `added[on]` is, in words.
     let whose = |on: usize| match now.iter().position(|line| *line == Some(on)) {
         Some(lesson) => format!("lesson {}'s new line", lesson + 1),
         None => "a new line of the Lessons section".to_owned(),
     };
-    let reworded: BTreeSet<usize> = was
-        .iter()
-        .enumerate()
-        .filter_map(|(lesson, on)| on.map(|_| lesson))
-        .collect();
     let mut lines: Vec<(usize, usize)> = now
         .iter()
         .enumerate()
@@ -219,7 +234,14 @@ fn refused(
         ));
     }
     let bulleted = added.iter().filter(|line| bullet(line)).count();
-    if bulleted > reworded.len() || lines.iter().any(|(_, lesson)| !reworded.contains(lesson)) {
+    let left: Vec<&str> = added
+        .iter()
+        .enumerate()
+        .filter(|(on, _)| !now.contains(&Some(*on)))
+        .map(|(_, line)| *line)
+        .collect();
+    let copies = paired_among(lessons, &left, |lesson| was[lesson].is_none());
+    if bulleted > removed.len() || copies.iter().any(Option::is_some) {
         return Some(Refusal::scope(ADDS_LESSON));
     }
     lines.sort_unstable();
@@ -429,6 +451,42 @@ mod tests {
                 refused.why.contains("aren't this pull request's lessons"),
                 "{refused:?}"
             );
+        }
+    }
+
+    /// #4460: a lesson's new line is its own, though another lesson that shares its evidence and
+    /// stays says more of what the new line says.
+    #[test]
+    fn a_reworded_line_may_resemble_an_unchanged_lesson_that_shares_its_evidence() {
+        let kept = "- Run cargo clippy before pushing. (evidence: #21 ci-1)";
+        let short = "- Run cargo fmt before committing. (evidence: #21 ci-1)";
+        let at = |lines: &[&str]| skill(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        let before = at(&[kept, short]);
+        let own = compaction::rewritten(&at(&[]), &before);
+        assert_eq!(own.len(), 2);
+        let reworded = "- Run cargo fmt and cargo clippy before pushing. (evidence: #21 ci-1)";
+        assert_eq!(paired(&own, &[reworded]), [Some(0), None]);
+        for exact in [false, true] {
+            let check = |lines: &[&str]| {
+                let after = at(lines);
+                if exact {
+                    compaction_refusal(FILE, &only_file(), &before, &after, &own)
+                } else {
+                    refusal(FILE, &only_file(), &before, &after, &own)
+                }
+            };
+            assert_eq!(check(&[kept, reworded]), None);
+            // A line rule's refusal still names the lesson by its place among them all.
+            let long = reworded.replace("pushing", &format!("pushing {}", "really ".repeat(50)));
+            let refused = check(&[kept, &long]).unwrap();
+            assert_eq!(refused.kind, RefusalKind::Line);
+            assert!(
+                refused.why.contains("lesson 2's new line has"),
+                "{refused:?}"
+            );
+            let refused = check(&[kept, short, reworded]).unwrap();
+            assert_eq!(refused.kind, RefusalKind::Scope);
+            assert!(refused.why.contains("adds a lesson"), "{refused:?}");
         }
     }
 

@@ -682,10 +682,14 @@ impl Follow<'_> {
             Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
             Readiness::Repair(needs) if needs.head == head => {
-                if pull.compaction {
-                    follow.save_rewritten(&head).await?;
-                }
-                return super::repair::needed(profile, repo, pull, workers, asked, &needs, now);
+                let rewritten = if pull.compaction {
+                    follow.rewritten_at(&head).await?
+                } else {
+                    Vec::new()
+                };
+                return super::repair::needed(
+                    profile, repo, pull, workers, asked, &needs, rewritten, now,
+                );
             }
             Readiness::Repair(_) => {
                 follow.wait("its branch moved: waiting for GitHub to check it".into())?;
@@ -1024,29 +1028,13 @@ impl Follow<'_> {
         Ok(true)
     }
 
-    /// Saves the lines this compaction rewrote, as they are at `head`: its next repair round
-    /// may change only those. A running round keeps those it was sent.
-    async fn save_rewritten(&self, head: &str) -> Result<()> {
+    /// The lines this compaction rewrote, as they are at `head`: a repair round that starts
+    /// there may change only those.
+    async fn rewritten_at(&self, head: &str) -> Result<Vec<Lesson>> {
         let (repo, pull) = (self.repo, self.pull);
-        if pull
-            .repair
-            .as_ref()
-            .is_some_and(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
-        {
-            return Ok(());
-        }
         let before = file_at(&repo.path, &pull.base, &pull.file).await?;
         let after = file_at(&repo.path, head, &pull.file).await?;
-        let lines = compaction::rewritten(&before, &after);
-        if lines != pull.rewritten {
-            Store::update(&self.profile.dir, repo, |store| {
-                let open = store.pull.as_mut();
-                if let Some(open) = open.filter(|open| open.number == pull.number) {
-                    open.rewritten = lines;
-                }
-            })?;
-        }
-        Ok(())
+        Ok(compaction::rewritten(&before, &after))
     }
 
     /// Leaves it to its owner at `head`, because of `reason`: told and audited once.

@@ -124,8 +124,8 @@ pub struct LessonsPull {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
-    /// The lines a compaction rewrote, when it last needed a repair (#4460): all a round may
-    /// change. They aren't lessons of the queue, as [`lessons`](Self::lessons) are.
+    /// The lines a compaction rewrote, as its last repair round started (#4460): all that round
+    /// may change. They aren't lessons of the queue, as [`lessons`](Self::lessons) are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewritten: Vec<Lesson>,
 }
@@ -3179,6 +3179,35 @@ pub(super) mod tests {
     fn repair_state(g: &Gathering) -> repair::RepairState {
         let store = Store::read(&g.profile.dir, &g.repo).unwrap();
         store.pull.unwrap().repair.unwrap().state
+    }
+
+    /// #4460: a round pushes and ends while the boss reads GitHub, which then starts the next
+    /// round in the same look: that round may change the lines as the one before it left them.
+    #[tokio::test]
+    async fn a_round_that_ends_while_the_boss_looks_leaves_the_next_the_lines_it_pushed() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, _) = opened_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        repairing(&g, &github, &workers, now + 1).await;
+        let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+        let (profile, repo) = (g.profile.clone(), g.repo.clone());
+        github.meanwhile(move || {
+            repair::ended(&profile, &repo, 31, 1, Ok(String::new()), now + 2).unwrap();
+        });
+        look_with(&g, &github, &workers, now + 3).await;
+        assert_eq!(
+            workers.sent()[1..],
+            [("laptop".to_owned(), 2, None, fixed.clone())]
+        );
+        let (ask, _) = workers.requests.lock().unwrap()[1].clone();
+        let sent = ask.lessons.unwrap().lessons;
+        let base = file_at(&g.repo.path, &g.merged, SKILL).await.unwrap();
+        let skill = file_at(&g.repo.path, &fixed, SKILL).await.unwrap();
+        assert_eq!(sent, compaction::rewritten(&base, &skill));
+        assert!(sent.iter().any(|l| l.text == "Check the tenth fixture."));
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        assert_eq!(store.pull.unwrap().rewritten, sent);
     }
 
     /// #4460: a round that changes a lesson the compaction left as it was, though it cites the

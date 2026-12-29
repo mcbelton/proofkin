@@ -1014,8 +1014,11 @@ fn on_round(
 /// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
 /// `workers`, or none (it then waits for its owner, as before #2816): assigns it as the
 /// repository's repair setting says as it saves the assignment, or the round its owner `asked`
-/// for (#2889), waits for its worker, or stops (see the module's docs). What it said, and, when
-/// its owner asked, what became of their ask.
+/// for (#2889), waits for its worker, or stops (see the module's docs). A new round of a
+/// compaction may change only `rewritten`, the lines it rewrote as they are at the head that
+/// `needs` names; a rejoined one keeps those it was sent. What it said, and, when its owner
+/// asked, what became of their ask.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn needed(
     profile: &Profile,
     repo: &Repo,
@@ -1023,6 +1026,7 @@ pub(super) fn needed(
     workers: Option<&dyn Workers>,
     asked: Option<&RepairAsk>,
     needs: &Needs,
+    rewritten: Vec<super::Lesson>,
     now: u64,
 ) -> Result<Followed> {
     let Some(workers) = workers else {
@@ -1148,6 +1152,9 @@ pub(super) fn needed(
                 if open.compaction && !rejoin {
                     // The boss checked this head, also one that a lost round pushed (#4460).
                     open.commit = head.clone();
+                    // Saved with the round: the one before it may have pushed and ended while
+                    // the boss looked.
+                    open.rewritten = rewritten;
                     store.compaction.pushed(&open.branch, &head);
                 }
                 let task = task.unwrap_or_else(|| {
