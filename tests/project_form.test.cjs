@@ -231,6 +231,9 @@ function lead() {
   const folder = select("develop-folder", ["notes", "public", "work", "boards"]);
   const chosen = select("develop-project", ["solo"]);
   chosen.value = "solo";
+  for (const [tag, id] of [["p", "develop-project-note"], ["button", "develop-project-use"]]) {
+    body.append(sandbox.el(tag, { id }));
+  }
   const picked = (repo) => {
     sandbox.state.projects = [{ name: "solo", repos: [repo] }];
     folder.value = "notes";

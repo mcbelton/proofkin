@@ -77,8 +77,18 @@ The pane above the text box has:
   [project of several repositories](plans.md#projects-an-app-of-several-repositories): the lead
   learns its repositories in the order their changes land, with the folders linked to each,
   and drafts and runs plans for it (`project:`), each step in the repository it changes and
-  their pull requests in that order. Choosing one picks a **Folder** linked to one of its
-  repositories; a project's **Lead** button in Settings opens a new session on it. An issue you
+  their pull requests in that order. A project's **Lead** button in Settings opens a new
+  session on it, and choosing it in **Project** does the same as the button: the agent in
+  **Runs on** stays if it has a folder linked to the project and the form picks that
+  **Folder**. If it has none, the form picks the first ready agent (not paused, not offline)
+  with a folder linked to one of the project's repositories, trying them in the order their
+  changes land, and fills in **Runs on** and **Folder**. If no ready agent has one, the form
+  says so beside **Project** and keeps the current choices: share a folder linked to the
+  project, or start a peer that has one. Only agents that run the chosen **Provider** count: if
+  one has such a folder with another provider, the form names both. What you chose in the form
+  is kept: if that leaves a folder that isn't linked to the project, the form says so beside
+  **Project** and names a ready agent and folder that are, with a **Use it** button that picks
+  them. An issue you
   name in it is the project's (see
   [Issues in a project's session](#issues-in-a-projects-session)). <a id="issues-in-a-project"></a>The
   lead reads and names a project's issues as a plan does
