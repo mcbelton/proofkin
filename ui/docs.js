@@ -1,7 +1,8 @@
 // The Documents view (#1040): a folder's Markdown documents (spec/, design/, review/, docs/
 // and the README) with their Mermaid diagrams. They come from a run's result, a folder this
 // agent shares (read only), a linked repository at a branch or a pull request, or each
-// repository of a project (#1158), read through GitHub with the profile's account.
+// repository of a project (#1158), each repository read on its own GitHub host with the account
+// it uses there (#4576).
 // POST /api/documents lists them for a sandbox like the previews' (an opaque origin with no
 // network). This page relays a listed document to that frame as data, only when opened.
 // docs-reader.js draws the first document at once, each other one when it is opened. Until the

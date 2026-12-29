@@ -5480,11 +5480,11 @@
         <label class="field" id="docs-repo-field" hidden><span>Repository</span><select id="docs-repo"></select></label>
         <label class="field" id="docs-project-field" hidden><span>Project</span>
           <select id="docs-project" aria-describedby="docs-project-hint"></select>
-          <span class="muted small" id="docs-project-hint">The documents of each of its repositories, under its owner/repo, at the branch its link tracks (else its default branch). Read through GitHub with this profile's account.</span>
+          <span class="muted small" id="docs-project-hint">The documents of each of its repositories, under its owner/repo, at the branch its link tracks (else its default branch). Each is read on its own GitHub host, with the account it uses there.</span>
         </label>
         <label class="field" id="docs-at-field" hidden><span>Branch or pull request <span class="muted">(optional)</span></span>
           <input id="docs-at" type="text" spellcheck="false" autocomplete="off" placeholder="main or #12" aria-describedby="docs-at-hint">
-          <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>
+          <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read on the repository's own GitHub host, with the account it uses there.</span>
         </label>
         <div class="dialog-actions">
           <button type="submit" class="btn primary" id="docs-submit" data-icon="documents">Show documents</button>
