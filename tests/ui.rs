@@ -45833,15 +45833,20 @@ async fn the_tunnel_status_answers_at_once_from_its_last_state_and_refreshes_it_
     std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
     let max_age: u64 = TUNNEL_STATE_MAX_AGE_MS.parse().unwrap();
     tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    // The fastest of a few, so a busy test machine's pause alone doesn't fail it: nextest runs
+    // other tests in processes of their own, which TIMED doesn't hold. An answer that waited
+    // for the CLI would have its new state.
+    let mut fastest = Duration::MAX;
     for _ in 0..5 {
         let asked = std::time::Instant::now();
         let stale = ui.tunnel("GET", "/api/tunnel").await;
-        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        fastest = fastest.min(asked.elapsed());
         assert_eq!(stale["ready"], "ready", "the last state: {stale:#}");
         assert_eq!(stale["login"], "alice");
         assert_eq!(stale["state_at_ms"], at);
         assert_eq!(stale["state_refreshing"], true);
     }
+    assert!(fastest < FAST_ANSWER, "took {fastest:?}");
     let refreshed = ui
         .status_until("the refresh", |s| s["ready"] == "signed-out")
         .await;

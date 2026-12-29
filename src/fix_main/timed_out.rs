@@ -59,7 +59,7 @@ const WHOLE_PAGE_TESTS: &str = "Whole-page tests at 00:30 and 12:00 UTC";
 static LINE: LazyLock<Regex> = LazyLock::new(|| {
     let number = r"[1-9][0-9]{0,2}(?:,[0-9]{3})*";
     Regex::new(&format!(
-        r"^(?<step>[A-Za-z0-9][A-Za-z0-9 _./(),:+'@-]{{0,99}}) timed out after (?<minutes>{number}) minutes?(?:, at test (?<done>0|{number}) of (?<total>{number})|(?<unstarted>, before any test started))?$"
+        r"^(?<step>[A-Za-z0-9][A-Za-z0-9 _./(),:+'@?-]{{0,99}}) timed out after (?<minutes>{number}) minutes?(?:, at test (?<done>0|{number}) of (?<total>{number})|(?<unstarted>, before any test started))?$"
     ))
     .expect("a valid regex")
 });
@@ -339,8 +339,8 @@ mod tests {
 
     /// Issue #4336: every step with a time limit in the four workflows that open an issue about
     /// main failing is read from the line `scripts/evidence.py --what-failed` writes for it,
-    /// whatever its name has: an apostrophe, or the `@` of an action without a name. Without a
-    /// count, only the steps that run tests may hide a failed one.
+    /// whatever its name has: an apostrophe, a question mark, or the `@` of an action without a
+    /// name. Without a count, only the steps that run tests may hide a failed one.
     #[test]
     fn every_step_with_a_time_limit_in_the_workflows_is_read_from_its_line() {
         let mut names = Vec::new();

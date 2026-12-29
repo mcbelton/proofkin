@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "CI-SKILLS-FAST-PATH-4473-1",
+      "area": "evidence",
+      "claim": "A pull request into the default branch that changes only files under .proofkin/skills/ takes a fast path in CI: ci.yml runs its changes and skill-tests jobs and the required test job, and skips its build, test, fmt, clippy, latency, image and wait-for jobs. With the `windows` label, windows.yml does the same by both its entry points, its own run for the label and ci.yml's windows job; without the label no Windows test runs. A docs-only pull request, one with a skill and a .rs file, one into another branch (changing its base starts no run, so its checks stay), a push to main, a merge-queue branch, a failed changes job, even one that chose the fast path before it failed, and an empty output get the full CI, each job under the conditions it had. So does a cancelled changes job in ci.yml; in windows.yml, where a newer run cancels it, the parts don't run and test-windows fails. The changes job of each workflow decides from the merge commit the run tests, against its first parent: no file outside the folder, a renamed one counted by both its paths, and at least one inside, however many files change (GitHub's own list stops at 3,000). It may only read (issue #4473).",
+      "tests": [
+        "ci_fast_path::ci_runs_only_the_skill_tests_for_a_skills_only_pull_request_and_everything_for_any_other",
+        "ci_fast_path::both_windows_entry_points_run_only_the_skill_tests_for_a_skills_only_pull_request",
+        "ci_fast_path::the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read",
+        "ci_fast_path::the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_size"
+      ]
+    },
+    {
+      "id": "CI-SKILLS-FAST-PATH-4473-2",
+      "area": "evidence",
+      "claim": "The required jobs test (ci.yml) and test-windows (windows.yml) keep their names and run on the fast path too. There they pass only when the changes job succeeded and chose it and skill-tests, with the skill tests and the claims gate, passed; on the full path a failed, cancelled or skipped part fails them as before. latency is skipped on the fast path, which branch protection takes as passed. wait-for-test and wait-for-test-windows, which poll for those jobs, don't run on the fast path (issue #4473).",
+      "tests": [
+        "ci_fast_path::the_summary_jobs_pass_on_the_fast_path_only_with_the_skill_tests_and_else_need_every_part",
+        "ci_fast_path::no_job_polls_for_another_on_the_fast_path"
+      ]
+    },
+    {
+      "id": "CI-SKILLS-FAST-PATH-4473-3",
+      "area": "evidence",
+      "claim": "The fast path runs exactly the tests of tests/agents.rs listed beside the filter, the same list in both workflows, each of which exists, and `scripts/evidence.py --ids-only`, which checks without test results that the claims files can be read and each claim has an id of its own. A scan of the source of the Rust tests in src/ and tests/ and of the .cjs and .mjs tests in tests/ fails, naming the test, when one that reads this repository's own files under .proofkin/skills/ isn't in the list: it follows the path through constants, variables, loops, closures and helpers, the library's and other scripts' too, and catches made-up unlisted tests of each kind, but no test that only writes such a path in a temporary folder. tests/docs_links.test.cjs, which lists every file with git, is left out by name: the docs link only to a skill whose absence fails the listed tests, and to no heading of it (issue #4473).",
+      "tests": [
+        "ci_fast_path::the_fast_path_runs_its_listed_tests_which_all_exist_and_the_claims_gate_without_results",
+        "ci_fast_path::every_test_that_reads_the_repositorys_skills_is_on_the_fast_paths_list",
+        "ci_fast_path::the_scan_names_a_made_up_unlisted_test_and_no_test_that_only_writes_to_a_temporary_folder",
+        "ci_fast_path::the_docs_link_only_to_the_skill_the_listed_tests_read_and_to_no_heading_of_it"
+      ]
+    }
+  ]
+}
