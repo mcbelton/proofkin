@@ -118,13 +118,24 @@ async fn check(profile: &Profile, text: String) -> Result<ReadyPlan> {
     if let Some(plan) = proofkin::ui::backlog_plan_in_running_ui(profile, &text).await? {
         return Ok(plan);
     }
+    crate::device::find_out(profile).await;
     let (peers, recipients) =
         proofkin::plan_draft::connected(profile, Duration::from_secs(10), Network::Internet)
             .await?;
     let squads = SquadStore::load(&profile.squads_path())?;
     let clones = proofkin::github::clones::Clones::of(profile);
-    let mut available =
-        proofkin::plan_draft::Available::of(profile, peers, squads, recipients, &clones).await;
+    let project = Plan::parse(&text)
+        .ok()
+        .and_then(|plan| proofkin::project::named_by(profile, &plan));
+    let mut available = proofkin::plan_draft::Available::of(
+        profile,
+        peers,
+        squads,
+        recipients,
+        &clones,
+        project.as_ref(),
+    )
+    .await;
     available.read_overlaps(Vec::new()).await;
     ReadyPlan::check(text, &available)
 }

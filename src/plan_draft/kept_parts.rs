@@ -48,15 +48,16 @@ fn excludes(part: &str) -> bool {
     })
 }
 
-/// Whether `target` only names a step, claim or wait, as an item of a list does.
+/// Whether `target` only names a step, claim, wait or project, as an item of a list does.
 fn names_one_part(target: &str) -> bool {
     let words: Vec<_> = target.split_whitespace().collect();
-    matches!(
-        words.as_slice(),
-        [_] | ["step" | "steps" | "claim" | "claims" | "wait:", _]
-            | [_, "step" | "claim"]
-            | ["wait:", "plan", _]
-    )
+    matches!(words.as_slice(), [first, _] if first.trim_end_matches(':').eq_ignore_ascii_case("project"))
+        || matches!(
+            words.as_slice(),
+            [_] | ["step" | "steps" | "claim" | "claims" | "wait:", _]
+                | [_, "step" | "claim"]
+                | ["wait:", "plan", _]
+        )
 }
 
 impl Requested {
@@ -76,7 +77,20 @@ impl Requested {
                     continue;
                 }
                 let (first, rest) = part.split_once(' ').unwrap_or((part, ""));
-                let verb = match first.to_ascii_lowercase().as_str() {
+                let first = first.to_ascii_lowercase();
+                // "Take it out of project site" names the project apart from its verb.
+                if matches!(first.as_str(), "take" | "move")
+                    && let Some((_, from)) = rest.split_once("out of ")
+                    && from.contains("project")
+                {
+                    list = None;
+                    if !excludes(from) {
+                        let from = from.trim_start_matches("the ");
+                        asked.removals.push(from.to_owned());
+                    }
+                    continue;
+                }
+                let verb = match first.as_str() {
                     "drop" | "remove" | "delete" | "omit" => Some(Verb::Remove),
                     "add" | "set" | "change" | "lower" | "reduce" | "shorten" | "cut" => {
                         Some(Verb::Limit)
@@ -107,6 +121,27 @@ impl Requested {
         let reversed = format!("{id} {kind}");
         self.removals.iter().any(|target| {
             target == &named || target == &reversed || (kind == "step" && target == id)
+        })
+    }
+
+    /// Whether it asks to drop the plan's `project:` line, which names project `name`.
+    fn removes_project(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.removals.iter().any(|target| {
+            let target = target.to_lowercase();
+            let words: Vec<_> = target
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(':'))
+                .collect();
+            let words = match words.as_slice() {
+                [words @ .., "line"] => words,
+                words => words,
+            };
+            match words {
+                ["project"] => true,
+                ["project", named] | [named, "project"] => *named == name,
+                _ => false,
+            }
         })
     }
 
@@ -158,6 +193,13 @@ pub(super) fn asked_for(note: &str, answers: &[Answer]) -> String {
         }
     }
     asked
+}
+
+/// The project a redraft of `previous` stays in: the one that names, unless `note` (with the
+/// owner's answers, see [`asked_for`]) asks to drop it.
+pub(super) fn kept_project(previous: &Plan, note: &str) -> Option<String> {
+    let project = previous.project.clone()?;
+    (!Requested::from_note(note).removes_project(&project)).then_some(project)
 }
 
 /// The change `question` proposes, without its "Should I": none for one that asks several things
@@ -248,6 +290,16 @@ fn losses(previous: &Plan, revised: &Plan, note: &str) -> Vec<Loss> {
             message,
         });
     };
+    if let Some(name) = &previous.project
+        && revised.project.is_none()
+        && !asked.removes_project(name)
+    {
+        lost(
+            "project",
+            name,
+            format!("The redraft dropped `project: {name}`."),
+        );
+    }
     for step in &previous.steps {
         let id = &step.id;
         let Some(now) = revised.steps.iter().find(|s| &s.id == id) else {
