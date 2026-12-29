@@ -13,7 +13,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::awake::{Clocks, TICK};
 use crate::protocol::{Activity, ActivityCheck, ActivityCheckStatus};
-use crate::step_activity::{AttemptLog, EventKind};
+use crate::step_activity::{AttemptLog, EventKind, Failure};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(120);
@@ -316,6 +316,14 @@ impl ActivityReporter {
     pub(crate) fn log(&self, kind: EventKind, ok: Option<bool>, text: &str) {
         if let Some(log) = &self.log {
             log.push(kind, ok, text);
+        }
+    }
+
+    /// Logs a command of the model's that failed, and why, in its attempt's log, if it keeps
+    /// one.
+    pub(crate) fn log_failed_command(&self, text: &str, failure: Failure) {
+        if let Some(log) = &self.log {
+            log.failed_command(text, failure);
         }
     }
 
