@@ -524,15 +524,26 @@ fn the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_si
     assert_eq!(decision(&many), not_only, "more files than GitHub lists");
 }
 
+/// The tests the list must keep. The scan finds only those that read this repository's skills,
+/// so it wouldn't name the last one, which uses temporary repositories, if the list lost it.
+const REQUIRED: [&str; 3] = [
+    "the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists",
+    "a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists",
+    "a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it",
+];
+
 /// Both skill-tests jobs run the listed tests, all of them by their full names, and the part of
-/// the claims gate that needs no results. The two lists are one, and each test on it exists.
+/// the claims gate that needs no results. The two lists are one, it has the required tests, and
+/// each test on it exists.
 #[test]
 fn the_fast_path_runs_its_listed_tests_which_all_exist_and_the_claims_gate_without_results() {
     let ci = workflow_file("ci.yml");
     let windows = workflow_file("windows.yml");
     let list = listed(&ci);
     assert_eq!(list, listed(&windows), "the two workflows' lists");
-    assert!(!list.is_empty());
+    for test in REQUIRED {
+        assert!(list.iter().any(|listed| listed == test), "no {test}");
+    }
     let unique: BTreeSet<&String> = list.iter().collect();
     assert_eq!(unique.len(), list.len(), "{list:?}");
 
