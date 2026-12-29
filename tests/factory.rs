@@ -2164,6 +2164,13 @@ fn server(tools: &[&str]) -> McpServer {
     server
 }
 
+/// [`server`] as a worker has it, given from its owner's folder `folder`.
+fn given(folder: &str, tools: &[&str]) -> McpServer {
+    let mut server = server(tools);
+    server.given_from = Some(folder.to_owned());
+    server
+}
+
 /// Sets the most access of folder `name` in `shares`.
 fn set_access(shares: &mut ShareStore, name: &str, access: Access) {
     let share = shares.shares.iter_mut().find(|s| s.name == name).unwrap();
@@ -2272,7 +2279,7 @@ fn a_factory_worker_lowered_as_it_starts_updates_its_deployment() {
     let wiki = rep.share("reports").unwrap().mcp["wiki"].clone();
     assert_eq!((wiki.paused, wiki.access), (true, Access::Full));
     assert_eq!(rep.share("reports").unwrap().max_access, Access::ReadOnly);
-    let kept = BTreeMap::from([("wiki".to_owned(), server(&["search"]))]);
+    let kept = BTreeMap::from([("wiki".to_owned(), given("notes", &["search"]))]);
     assert_eq!(rep.share("notes").unwrap().mcp, kept);
     let recorded = [
         ("reports", FolderHow::Narrowed, LOWERED),
@@ -2288,7 +2295,10 @@ fn a_factory_worker_lowered_as_it_starts_updates_its_deployment() {
 fn an_mcp_server_its_owner_stops_offering_stays_off_a_factory_agents_deployment() {
     let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
     let mcp = || rep.share("reports").unwrap().mcp;
-    let offered = [("pdf", server(&["read_pdf"])), ("wiki", server(&[]))];
+    let offered = [
+        ("pdf", given("reports", &["read_pdf"])),
+        ("wiki", given("reports", &[])),
+    ];
     assert_eq!(mcp(), offered.map(|(n, s)| (n.to_owned(), s)).into());
     rep.change(|shares| {
         for folder in ["reports", "notes"] {
@@ -2298,7 +2308,7 @@ fn an_mcp_server_its_owner_stops_offering_stays_off_a_factory_agents_deployment(
             .add_mcp("reports", "wiki", server(&["search"]))
             .unwrap();
     });
-    let kept = BTreeMap::from([("wiki".to_owned(), server(&["search"]))]);
+    let kept = BTreeMap::from([("wiki".to_owned(), given("reports", &["search"]))]);
     assert_eq!(mcp(), kept);
     let recorded = [
         ("reports", FolderHow::Narrowed, NO_PDF),
@@ -2347,7 +2357,7 @@ fn an_mcp_server_or_tool_offered_again_stays_off_a_factory_agents_deployment() {
     };
     offers(false, &["search"]);
     offers(true, &[]);
-    let kept = BTreeMap::from([("wiki".to_owned(), server(&["search"]))]);
+    let kept = BTreeMap::from([("wiki".to_owned(), given("reports", &["search"]))]);
     let mcp = |folder: &str| rep.share(folder).unwrap().mcp;
     assert_eq!(mcp("reports"), kept);
     rep.release_again();
@@ -2358,7 +2368,10 @@ fn an_mcp_server_or_tool_offered_again_stays_off_a_factory_agents_deployment() {
     assert_eq!(rep.record().version, "1.0.0");
     assert_eq!(mcp("reports"), kept);
     // The other folder, whose servers stayed, has them all.
-    let all = [("pdf", server(&["read_pdf"])), ("wiki", server(&[]))];
+    let all = [
+        ("pdf", given("notes", &["read_pdf"])),
+        ("wiki", given("notes", &[])),
+    ];
     assert_eq!(mcp("notes"), all.map(|(n, s)| (n.to_owned(), s)).into());
 }
 
