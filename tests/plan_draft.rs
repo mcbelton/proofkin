@@ -13,11 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proofkin::mcp::McpServer;
 use proofkin::models::{self, Models, Offered};
+use proofkin::shares::ShareStore;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
-    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
-    TaskContext,
+    Access, Agent, AgentConfig, EndpointId, Executor, LlmTask, Network, Profile, Provider, Ran,
+    SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +50,8 @@ enum Goes {
     Wrong,
     /// It writes this answer.
     Writes(&'static str),
+    /// It writes the answer this makes of the prompt it got.
+    Reads(fn(&str) -> String),
     Fails,
 }
 
@@ -60,6 +64,8 @@ struct FakeModel {
     /// The profile's models, as it started with them.
     allowed: Models,
     asked: Mutex<Vec<Asked>>,
+    /// The prompt of each run.
+    prompts: Mutex<Vec<String>>,
     /// How its next runs go, one each.
     next: Mutex<VecDeque<Goes>>,
     /// Listing its models never answers.
@@ -141,11 +147,17 @@ impl Executor for FakeModel {
         }
         let asked = (task.provider, task.model.clone(), effort.clone());
         self.asked.lock().unwrap().push(asked);
+        self.prompts.lock().unwrap().push(task.prompt.clone());
         let goes = self.next.lock().unwrap().pop_front();
+        let read;
         let answer = match goes {
             None => "```plan\nclaim: C-1 It ships\nok approve @me claims=C-1 Ship it?\n```",
             Some(Goes::Wrong) => "```plan\nclaim: C-1 It ships\nfix @ghost:app Fix it\n```",
             Some(Goes::Writes(answer)) => answer,
+            Some(Goes::Reads(answer)) => {
+                read = answer(&task.prompt);
+                &read
+            }
             Some(Goes::Fails) => anyhow::bail!("the model is out of order"),
             Some(Goes::Hangs) => {
                 let _ends = Ends(&self.ended);
@@ -304,6 +316,261 @@ fn drafting_profile(home: &Path, copilot: Value) -> PathBuf {
     });
     std::fs::write(&file, profile.to_string()).unwrap();
     file
+}
+
+/// `name`, whose agent is `id`, on an allowlist, granted `folders`.
+fn trusted(name: &str, id: EndpointId, folders: &[&str]) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: folders.iter().map(|&folder| folder.to_owned()).collect(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// Connects an agent that says it is planner's digital worker `name` to `ui`, sharing `folder`
+/// with MCP server `server`. It is one of planner's only when `hired`: its profile is then in
+/// planner's `home`. Returns it with its events, which it needs while it runs.
+async fn worker(
+    ui: &DraftUi,
+    home: &Path,
+    (name, folder, server): (&str, &str, &str),
+    hired: bool,
+) -> (Agent, impl Sized + use<>) {
+    let key = if hired {
+        let mut profile = Profile::open_in(home, name).unwrap();
+        profile.config.owner = Some("planner".into());
+        profile.save().unwrap();
+        profile.identity().unwrap()
+    } else {
+        SecretKey::generate()
+    };
+    let path = home.join("folders").join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let mut offered = McpServer::local("mcp-server", Vec::new());
+    offered.access = Access::ReadOnly;
+    let mut config = AgentConfig::new(name, key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.owner = Some("planner".into());
+    config.owner_id = Some(ui.agent.id());
+    config.shares = ShareStore::default();
+    config.shares.add(folder, &path, Access::ReadOnly).unwrap();
+    config.shares.add_mcp(folder, server, offered).unwrap();
+    config
+        .trust
+        .allow(trusted("planner", ui.agent.id(), &[folder]));
+    config.executor = Some(Arc::new(FakeModel::default()));
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    ui.agent.allow(trusted(name, agent.id(), &[]));
+    ui.agent.connect(agent.addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let shared = || {
+            let peers = ui.agent.peers();
+            peers.iter().any(|p| p.name == name && !p.shares.is_empty())
+        };
+        while !shared() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker connects");
+    (agent, events)
+}
+
+/// What `prompt` lists for peer `name`: its line and its folders'.
+fn listed<'a>(prompt: &'a str, name: &str) -> &'a str {
+    let at = prompt.find(&format!("\n- @{name}")).expect("it is listed") + 1;
+    let rest = &prompt[at..];
+    let end = rest.find("\n- ").or_else(|| rest.find("\n\n"));
+    &rest[..end.unwrap_or(rest.len())]
+}
+
+/// The digital workers `prompt` says are the agent's own, by name, sorted.
+fn own_workers(prompt: &str) -> Vec<&str> {
+    let named = prompt
+        .split_once("This agent's own digital workers connected now: ")
+        .and_then(|(_, rest)| rest.split_once(". "))
+        .map_or("", |(named, _)| named);
+    let mut names: Vec<&str> = named
+        .split(", ")
+        .filter_map(|name| name.strip_prefix('@'))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// What a model that goes by its prompt alone writes for [`HERE`]: a step on the agent's own
+/// digital worker that has folder site and MCP server browser, with a question that names them
+/// when several do. It pins the step there if it is told to. Told of none, it writes the step
+/// on the agent itself.
+fn opens_the_page(prompt: &str) -> String {
+    let fit: Vec<&str> = own_workers(prompt)
+        .into_iter()
+        .filter(|name| {
+            let listed = listed(prompt, name);
+            listed.contains("- folder site:") && listed.contains("MCP servers browser")
+        })
+        .collect();
+    let target = fit.first().unwrap_or(&"me");
+    let pinned = prompt.contains("write `pin=strict` on each model step you put there");
+    let pin = if pinned { "pin=strict " } else { "" };
+    let mut answer = format!(
+        "```plan\n\
+         claim: C-1 The start page opens\n\
+         open @{target}:site {pin}mcp=browser Open the start page and say what it shows\n\
+         ok after open approve @me claims=C-1 Does the start page open?\n\
+         ```\n"
+    );
+    if fit.len() > 1 {
+        let names: Vec<String> = fit.iter().map(|name| format!("@{name}")).collect();
+        let names = names.join(" or ");
+        answer += &format!("\n```questions\n- Which one opens the page: {names}?\n```\n");
+    }
+    answer
+}
+
+/// A goal that asks for the agent itself.
+const HERE: &str = "This agent itself opens the start page in its browser and says what it shows";
+
+/// Asserts that `drafted` is a plan the plan check finds no error in, whose step runs on
+/// digital worker `name`, pinned there.
+fn assert_opens_on(drafted: &Value, name: &str) {
+    let plan = drafted["plan"].as_str().unwrap();
+    let step = format!("open @{name}:site pin=strict mcp=browser Open the start page");
+    assert!(plan.contains(&step), "{plan}");
+    assert!(!plan.contains("@me:"), "{plan}");
+    let problems = drafted["problems"].as_array().unwrap();
+    let errors: Vec<_> = problems.iter().filter(|p| p["error"] == true).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// #4488: the prompt names the agent's own digital workers, each listed once with its folder
+/// and MCP server, and not a peer that only says it is one. It says that `@me` only approves,
+/// and lists the agent's own folders by name, as ones no step can run in.
+#[tokio::test]
+async fn the_prompt_names_the_agents_digital_workers_and_says_no_step_runs_on_me() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let notes = home.path().join("folders").join("private-place");
+    std::fs::create_dir_all(&notes).unwrap();
+    let planner = Profile::open_in(home.path(), "planner").unwrap();
+    planner
+        .update_shares(|shares| shares.add("notes", &notes, Access::Full).map(|_| ()))
+        .unwrap();
+    let ui = DraftUi::start(home.path()).await;
+    let site = ("site-helper", "site", "browser");
+    let docs = ("docs-helper", "docs", "search");
+    let guest = ("guest", "site", "browser");
+    let (site, _site) = worker(&ui, home.path(), site, true).await;
+    let (docs, _docs) = worker(&ui, home.path(), docs, true).await;
+    let (guest, _guest) = worker(&ui, home.path(), guest, false).await;
+    let (status, drafted) = ui.ask_for(json!({ "goal": HERE })).await;
+    assert_eq!(status, 200, "{drafted}");
+
+    let prompt = ui.model.prompts.lock().unwrap()[0].clone();
+    assert_eq!(own_workers(&prompt), ["docs-helper", "site-helper"]);
+    for (name, folder, server) in [
+        ("site-helper", "site", "browser"),
+        ("docs-helper", "docs", "search"),
+    ] {
+        let listed = listed(&prompt, name);
+        assert!(listed.contains(&format!("- folder {folder}:")), "{listed}");
+        let servers = format!("MCP servers {server}");
+        assert!(listed.contains(&servers), "{listed}");
+        let marked = format!("\n- @{name}, a digital worker of planner");
+        assert_eq!(prompt.matches(&marked).count(), 1, "{prompt}");
+    }
+    for said in [
+        "it only approves (`approve @me`)",
+        "Never write `@me:FOLDER` as a step's target",
+        "\n- folder notes: not runnable by steps\n",
+    ] {
+        assert!(prompt.contains(said), "{said:?} in {prompt}");
+    }
+    assert!(!prompt.contains("- folder data: not runnable"), "{prompt}");
+    assert!(!prompt.contains("private-place"), "the folder's name only");
+    for agent in [&site, &docs, &guest, &ui.agent] {
+        agent.shutdown().await;
+    }
+}
+
+/// #4488: a goal that asks for this agent itself gets a step on its digital worker with the
+/// folder and the MCP server the work needs, and the plan check takes the draft.
+#[tokio::test]
+async fn a_goal_for_this_agent_itself_drafts_a_step_on_its_digital_worker() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let docs = ("docs-helper", "docs", "search");
+    let site = ("site-helper", "site", "browser");
+    let (docs, _docs) = worker(&ui, home.path(), docs, true).await;
+    let (site, _site) = worker(&ui, home.path(), site, true).await;
+    ui.model.goes(&[Goes::Reads(opens_the_page); 4]);
+    let (status, drafted) = ui.ask_for(json!({ "goal": HERE })).await;
+    assert_eq!(status, 200, "{drafted}");
+    assert_opens_on(&drafted, "site-helper");
+    assert_eq!(drafted["questions"], json!([]));
+    for agent in [&docs, &site, &ui.agent] {
+        agent.shutdown().await;
+    }
+}
+
+/// #4488: when several of the agent's digital workers could do what the goal asks of the agent
+/// itself, the draft asks the owner which one, naming them.
+#[tokio::test]
+async fn a_goal_for_this_agent_itself_asks_which_digital_worker_when_several_fit() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let first = ("page-helper", "site", "browser");
+    let second = ("site-helper", "site", "browser");
+    let (first, _first) = worker(&ui, home.path(), first, true).await;
+    let (second, _second) = worker(&ui, home.path(), second, true).await;
+    ui.model.goes(&[Goes::Reads(opens_the_page); 4]);
+    let (status, drafted) = ui.ask_for(json!({ "goal": HERE })).await;
+    assert_eq!(status, 200, "{drafted}");
+    assert_opens_on(&drafted, "page-helper");
+    assert_eq!(
+        drafted["questions"],
+        json!(["Which one opens the page: @page-helper or @site-helper?"])
+    );
+    let prompt = ui.model.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("naming each one that could"), "{prompt}");
+    for agent in [&first, &second, &ui.agent] {
+        agent.shutdown().await;
+    }
+}
+
+/// #4488: with no digital worker connected, the prompt still says that `@me` only approves, and
+/// names no worker.
+#[tokio::test]
+async fn the_prompt_names_no_digital_worker_when_the_agent_has_none() {
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let (status, drafted) = ui.ask_for(json!({ "goal": HERE })).await;
+    assert_eq!(status, 200, "{drafted}");
+    let prompt = ui.model.prompts.lock().unwrap()[0].clone();
+    for said in [
+        "it only approves (`approve @me`)",
+        "No digital worker of this agent's own is connected.",
+    ] {
+        assert!(prompt.contains(said), "{said:?} in {prompt}");
+    }
+    assert!(own_workers(&prompt).is_empty(), "{prompt}");
+    assert!(!prompt.contains("a digital worker of"), "{prompt}");
+    ui.agent.shutdown().await;
 }
 
 /// What a model writes that takes every plan to need claims and a sign-off.

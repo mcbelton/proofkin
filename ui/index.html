@@ -212,7 +212,7 @@
               <p class="muted small" id="chat-search-hint">Finds the conversations, archived ones too, whose title or messages have these words.</p>
             </form>
             <p class="muted small" id="chat-kept"></p>
-            <p class="small"><a href="#settings/data">Change how long conversations are kept</a></p>
+            <p class="small"><a href="#settings/data/chat-retention">Change how long conversations are kept</a></p>
             <div class="chat-undo" id="chat-undo" role="status"></div>
             <p class="form-error" id="chat-list-error" role="alert"></p>
             <p class="small" id="chat-found" role="status"></p>
@@ -821,7 +821,9 @@
           <h2 id="schedules-h" tabindex="-1">Schedules</h2>
           <span class="count" id="schedules-count"></span>
         </div>
-        <p class="muted small">Plans this agent runs on its own at set times. Each run is an evidence run. If the previous run is still going, the agent skips the next one. How plans resume after failures and who answers their <span class="whole-word">sign-offs</span>: <a href="#settings/agent">plan settings</a>.</p>
+        <p class="muted small">Plans this agent runs on its own at set times. Each run is an evidence run. If the previous run is still going, the agent skips the next one.</p>
+        <p class="muted small" id="schedule-settings"><a href="#settings/agent/auto-resume">Failed runs resume on their own: <strong id="schedule-resume-now">not known yet</strong></a> · <a href="#settings/agent/delegate">Your <span class="whole-word">sign-offs</span>: <strong id="schedule-signoffs-now">not known yet</strong></a></p>
+        <p class="muted small" id="schedule-signoffs-skip" hidden>A scheduled plan that waits for your <span class="whole-word">sign-off</span> skips its next runs until you answer.</p>
         <div class="task-filter-host" id="schedules-filter-host" hidden></div>
         <ol class="task-list" id="schedule-list"></ol>
       </section>

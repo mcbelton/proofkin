@@ -8,16 +8,18 @@
 //   them, and says where to add them.
 // - workers: step 4 lists only the connected coding peers as workers, names the offline ones
 //   apart, and leaves the Microsoft 365 digital workers out.
+// - approvals: Set up more's Peer approvals opens the Settings card its guided steps fill in, by
+//   the card's own link (#4552).
 //
-//   node tests/start_steps.test.cjs <checks|workers>
+//   node tests/start_steps.test.cjs <checks|workers|approvals>
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
-const { Element, Node, document, $, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, mount, mountSettings } = require("./fake-page.cjs");
 
-const SECTIONS = ["checks", "workers"];
+const SECTIONS = ["checks", "workers", "approvals"];
 const [section] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section), `usage: start_steps.test.cjs <${SECTIONS.join("|")}>`);
 
@@ -38,7 +40,7 @@ const sandbox = loadApp({
 mount(index, "a", 'class="btn small" id="start-open"');
 mount(index, "section", 'class="start-page" id="start"');
 vm.runInContext(fs.readFileSync(path.join(ui, "start.js"), "utf8"), sandbox, { filename: "start.js" });
-const S = vm.runInContext("({ state, startPage, startRender })", sandbox);
+const S = vm.runInContext("({ state, startPage, startRender, startGuideOpen, START_MORE })", sandbox);
 
 const LIMITS = "memory floor: the larger of 10% and 2 GiB; tasks at once: 4";
 /** What GET /api/start answers for an agent with folder app (acme/app) and no checks of its
@@ -168,4 +170,30 @@ if (section === "workers") {
   assert.ok($("#invite-dialog").open);
   assert.equal(document.activeElement, $("#invite-name"));
   console.log("ok: step 4 lists the connected coding peers as workers, the offline ones apart, and no Microsoft 365 digital worker");
+}
+
+if (section === "approvals") {
+  mountSettings(index);
+  const visited = [];
+  S.startPage.win = {
+    location: {
+      get hash() {
+        return visited.at(-1) ?? "#start";
+      },
+      set hash(value) {
+        visited.push(value);
+      },
+    },
+    addEventListener: (type, fn) => setImmediate(fn),
+  };
+  S.startGuideOpen("approvals").then(() => {
+    assert.deepEqual(visited, ["#settings/agent/pull-request-reviews"], "one address, so one history entry");
+    const [, settings, setting] = visited[0].split("/");
+    const card = $(`#settings-${settings} [data-setting="${setting}"]`);
+    assert.ok(card, "the link names a card of its section");
+    const here = S.START_MORE.find((c) => c.id === "approvals").steps({ reviews: null }).filter((step) => !step.route);
+    assert.ok(here.length > 0);
+    for (const step of here) assert.ok(card.querySelector(step.control.split(" ")[0]), `${step.label} is in the card it opens`);
+    console.log("ok: Peer approvals opens the Pull request reviews card, where its guided steps are");
+  });
 }

@@ -25,7 +25,7 @@ const app = loadApp({
     toLocaleTimeString(_, options) { return super.toLocaleTimeString("en-US", options); }
   },
 }, ...["const relative", "const andList", "const DAY_KEYS", "const LAST_STATUS",
-  "let scheduleEditing", "let whenTimer"].map(statement));
+  "let scheduleEditing", "let whenTimer", "let autoResumeEnabled", "let delegateSetting"].map(statement));
 Object.assign(app, {
   toast: (message) => toasts.push(message), planDraftDone: (text) => drafts.push(text),
 });
@@ -758,8 +758,112 @@ async function draft() {
   assert.deepEqual(sent.at(-1), { goal: "Summarize" });
 }
 
+/** What the panel says of the two plan settings, and where each part leads. */
+async function settings() {
+  const say = (resume, delegate) => {
+    vm.runInContext(`autoResumeEnabled = ${resume}; delegateSetting = ${delegate}`, app);
+    app.renderScheduleSettings();
+  };
+  const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
+  const line = $("#schedule-settings");
+  const skips = $("#schedule-signoffs-skip");
+  const [resume, signoffs] = line.querySelectorAll("a");
+  assert.equal(words(line), "Failed runs resume on their own: not known yet · Your sign-offs: not known yet");
+  assert.ok(skips.hidden);
+  assert.equal(words(skips), "A scheduled plan that waits for your sign-off skips its next runs until you answer.");
+  assert.equal(line.querySelectorAll("a").length, 2);
+  assert.equal(resume.getAttribute("href"), "#settings/agent/auto-resume");
+  assert.equal(signoffs.getAttribute("href"), "#settings/agent/delegate");
+  for (const link of [resume, signoffs]) assert.equal(link.getAttribute("aria-label"), null, "its words are its name");
+
+  for (const [on, delegated] of [[true, true], [false, true], [true, false], [false, false]]) {
+    say(on, delegated);
+    assert.equal(words(resume), `Failed runs resume on their own: ${on ? "on" : "off"}`);
+    assert.equal(words(signoffs), `Your sign-offs: answered by ${delegated ? "the boss's model" : "you"}`);
+    assert.equal(words(line), `${words(resume)} · ${words(signoffs)}`);
+    assert.equal(skips.hidden, delegated);
+  }
+
+  // One known: nothing is claimed of the other.
+  say(true, undefined);
+  assert.equal(words(line), "Failed runs resume on their own: on · Your sign-offs: not known yet");
+  assert.ok(skips.hidden);
+
+  // Drawn again, the same or changed, a focused link stays the element that has the focus.
+  say(true, false);
+  signoffs.focus();
+  const value = signoffs.querySelector("strong").firstChild;
+  say(true, false);
+  assert.equal(signoffs.querySelector("strong").firstChild, value, "nothing changed, nothing is written");
+  say(false, true);
+  assert.equal(document.activeElement, signoffs);
+  assert.ok(signoffs.isConnected);
+}
+
+/** Each of the panel's links opens Settings at its setting, and Back returns to that link. */
+async function links() {
+  const layout = document.createElement("div");
+  layout.className = "layout";
+  document.body.append(layout);
+  const panel = $("#schedule-settings").closest("section");
+  layout.append(panel);
+  mount(index, "header", 'class="topbar"');
+  mount(index, "section", 'class="settings-page" id="settings"');
+  loadUi("settings.js");
+  const scrolled = [];
+  Object.getPrototypeOf(layout).scrollIntoView = function scrollIntoView() {
+    scrolled.push(this.getAttribute("data-setting") ?? this.id);
+  };
+  const follows = [];
+  const wrote = [];
+  const write = (...entry) => wrote.push(entry);
+  app.history = { pushState: write, replaceState: write };
+  const win = {
+    location: { hash: "" }, addEventListener: (_, fn) => follows.push(fn),
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  };
+  const go = (hash) => {
+    win.location.hash = hash;
+    for (const follow of follows) follow();
+  };
+  app.initSettings(win);
+  const page = $("#settings");
+  assert.ok(page.hidden && !layout.hidden);
+  const marked = () => document.querySelectorAll("[data-linked]").map((n) => n.getAttribute("data-setting"));
+  const all = panel.querySelectorAll("#schedule-settings a");
+  assert.equal(all.length, 2);
+  for (const [at, id] of ["auto-resume", "delegate"].entries()) {
+    const link = all[at];
+    link.focus();
+    go(link.getAttribute("href"));
+    const card = $(`[data-setting="${id}"]`);
+    assert.ok(!page.hidden && layout.hidden && !card.closest("[hidden]"), `${id}'s card shows in Settings`);
+    assert.deepEqual(scrolled.splice(0), [id], `${id}'s card scrolls into view`);
+    assert.equal(document.activeElement, document.getElementById(card.getAttribute("aria-labelledby")), `${id}'s heading has the focus`);
+    assert.deepEqual(marked(), [id], `only ${id}'s card is marked`);
+
+    go("");
+    assert.ok(page.hidden && !layout.hidden, "Back shows the main page");
+    assert.equal(document.activeElement, link, "Back returns to the link in Schedules");
+    assert.deepEqual([scrolled, marked()], [[], []]);
+  }
+
+  // The link is in a pane that no longer shows, or didn't open Settings: the gear takes the focus.
+  all[0].focus();
+  go(all[0].getAttribute("href"));
+  panel.hidden = true;
+  go("");
+  assert.equal(document.activeElement, $("#settings-open"));
+  panel.hidden = false;
+  document.body.focus();
+  go("#settings/agent/delegate");
+  go("");
+  assert.equal(document.activeElement, $("#settings-open"));
+  assert.deepEqual(wrote, [], "the page adds and replaces no history entry");
+}
+
 (async () => {
-  const sections = { times, live, focus, fields, check, claimless, waits, delegated, draft };
+  const sections = { times, live, focus, fields, check, claimless, waits, delegated, draft, settings, links };
   for (const section of process.argv[2] ? [process.argv[2]] : Object.keys(sections)) {
     await sections[section]();
     console.log(`ok: ${section}`);
