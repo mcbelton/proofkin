@@ -12,6 +12,12 @@ name: windows
 # main, and test-windows-times hands the latest to every part. On a pull request and a batch
 # branch, wait-for-test-windows keeps a check running until test-windows starts, so the head's
 # checks never all look finished before it.
+#
+# A pull request that changes only files under .proofkin/skills/ takes ci.yml's fast path here
+# too (#4473): skill-tests instead of fmt, clippy and the parts, and test-windows reports on
+# it. The changes job below decides, both in ci's call and in this workflow's own run for the
+# label. The other jobs run unless it succeeded and said exactly 'true'. Not when it was
+# cancelled: a newer run does that, and this run's jobs would cancel the newer run's.
 run-name: >-
   Windows tests: ${{ github.event_name == 'pull_request'
   && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
@@ -33,13 +39,118 @@ on:
   workflow_call:
 
 jobs:
+  # Whether the pull request changes only skills: files under .proofkin/skills/ and none outside
+  # it, as ci.yml's changes job decides. Skipped on every other event, which gets the full run.
+  changes:
+    if: >-
+      github.event_name == 'pull_request'
+      && ((github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-changes
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+    # Only to list the pull request's files.
+    permissions:
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      skills-only: >-
+        ${{ steps.skills.outputs.outside == 'false' && steps.skills.outputs.inside == 'true' }}
+      # The tests of tests/agents.rs the fast path runs: those that read this repository's own
+      # skills. ci.yml has the same list, and tests/ci_fast_path.rs fails when the two differ
+      # or a test that reads the skills isn't in it.
+      skill-tests: >-
+        the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists
+        a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists
+        a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it
+    steps:
+      # With `every`, a file must match all of a filter's patterns. A filter is true when any
+      # one file matches it, hence the two.
+      - uses: dorny/paths-filter@v3
+        id: skills
+        timeout-minutes: 5
+        with:
+          predicate-quantifier: every
+          filters: |
+            outside:
+              - '**'
+              - '!.proofkin/skills/**'
+            inside:
+              - '.proofkin/skills/**'
+
+  # The fast path's one job of tests (#4473): the tests that read this repository's own skills,
+  # listed in the changes job, and the part of the claims gate that needs no test results.
+  # scripts/ci_timed.py fails it unless every listed test ran and passed.
+  skill-tests:
+    needs: changes
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true'
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-skill-tests
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    # The parts' target folder and cache, which main saves.
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build the skill tests
+        timeout-minutes: 45
+        run: >-
+          python scripts/ci_timed.py "Build of the skill tests" --
+          cargo test --locked --no-run --test agents
+      - name: Skill tests
+        timeout-minutes: 10
+        env:
+          PROOFKIN_RESOURCE_FLOORS: "off"
+          SKILL_TESTS: ${{ needs.changes.outputs.skill-tests }}
+        run: |
+          PROOFKIN_HOME=$(cygpath -w "$(mktemp -d)")
+          export PROOFKIN_HOME
+          python scripts/ci_timed.py "Skill tests" -- \
+            cargo test --locked --test agents -- --exact $SKILL_TESTS
+      - name: Claims gate (ids only)
+        run: python scripts/evidence.py --ids-only
+
   # fmt and clippy, once: the parts below run only the tests.
   fmt-clippy:
+    needs: changes
     if: >-
-      github.event_name != 'pull_request'
+      !cancelled() && needs.changes.result != 'cancelled'
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
-      && contains(github.event.pull_request.labels.*.name, 'windows'))
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
     # One Windows run per pull request: a push cancels the run for the commit before it. So
     # does a push to a merge-queue batch branch, which the boss builds with a push per pull
     # request it merges in, so only the batch's head is tested (#2780); every commit on main
@@ -92,11 +203,14 @@ jobs:
   # every part, so a save on main while the parts start can't give two parts different splits.
   # It never fails a run: without times (found isn't true) the parts split the tests by name.
   test-windows-times:
+    needs: changes
     if: >-
-      github.event_name != 'pull_request'
+      !cancelled() && needs.changes.result != 'cancelled'
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
-      && contains(github.event.pull_request.labels.*.name, 'windows'))
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
     # A group of its own, keyed as the parts' are: a newer run's cancels an older run's still
     # restoring, whose parts then don't start, so they can't start after the newer run's parts
     # and cancel them.
@@ -143,11 +257,13 @@ jobs:
   # slow runner (#4336).
   test-windows-part:
     name: test-windows (part ${{ matrix.part }})
-    needs: test-windows-times
+    needs: [changes, test-windows-times]
     # Though test-windows-times failed: then the parts split the tests by name. Not when a newer
     # run cancelled it: this run is superseded, and its parts would cancel the newer run's.
     if: >-
       !cancelled() && needs.test-windows-times.result != 'cancelled'
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && needs.changes.result != 'cancelled'
       && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
@@ -240,14 +356,18 @@ jobs:
   # start, or a merge that reads only the head's checks (a merge-queue batch, or one without
   # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
   # finished or skipped). It never fails: after 110 minutes, or when GitHub doesn't list the
-  # run's jobs within 60 s 10 times in a row, it ends with a warning.
+  # run's jobs within 60 s 10 times in a row, it ends with a warning. Not on the fast path,
+  # whose test-windows waits for one short job only.
   wait-for-test-windows:
+    needs: changes
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+      !cancelled() && needs.changes.result != 'cancelled'
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
       || (github.event_name == 'pull_request'
       && ((github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
-      && contains(github.event.pull_request.labels.*.name, 'windows'))))
+      && contains(github.event.pull_request.labels.*.name, 'windows')))))
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
@@ -299,9 +419,10 @@ jobs:
   # cancelled or skipped part fails it, so a check named test-windows never passes, nor is
   # skipped (which branch protection takes as passed), without every test's result. GitHub
   # gives a matrix job's needs result success only when every part passed. It also records
-  # each test's time for the next runs' split.
+  # each test's time for the next runs' split. On the fast path (SKILLS_ONLY) only the first
+  # step can run, and it fails the job unless skill-tests passed.
   test-windows:
-    needs: [fmt-clippy, test-windows-part]
+    needs: [changes, skill-tests, fmt-clippy, test-windows-part]
     if: >-
       always() && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
@@ -327,15 +448,28 @@ jobs:
     # Whether it uploaded the tests' times, for save-test-times.
     outputs:
       times: ${{ steps.times.outcome }}
+    env:
+      SKILLS_ONLY: >-
+        ${{ needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true' }}
     steps:
+      - name: The skill tests and claims gate didn't pass
+        if: always() && env.SKILLS_ONLY == 'true' && needs.skill-tests.result != 'success'
+        env:
+          SKILL_TESTS: ${{ needs.skill-tests.result }}
+        run: |
+          echo "::error::skill-tests ended: $SKILL_TESTS"
+          exit 1
       - uses: actions/checkout@v7
+        if: env.SKILLS_ONLY != 'true'
       - name: Download every part's results
+        if: env.SKILLS_ONLY != 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: windows-tests-*
           path: target/windows-tests
       # Each part's log goes in the report's artifact, as the one job's log did.
       - name: The parts' logs
+        if: env.SKILLS_ONLY != 'true'
         run: |
           mkdir -p target/evidence/logs
           for part in 1 2 3 4 5; do
@@ -347,6 +481,7 @@ jobs:
       # With every part's results read, it saves each test's time (--save-times). The summary has
       # each part's time, and on main says when the slowest took over 80% of its timeout (#4336).
       - name: Evidence (gates, tests, claims)
+        if: env.SKILLS_ONLY != 'true'
         env:
           FMT: ${{ needs.fmt-clippy.outputs.fmt }}
           CLIPPY: ${{ needs.fmt-clippy.outputs.clippy }}
@@ -375,7 +510,7 @@ jobs:
       # A job it needs that didn't pass fails it too, though its results passed, and in a
       # cancelled run.
       - name: The jobs it needs
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         env:
           FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
           PARTS: ${{ needs.test-windows-part.result }}
@@ -391,7 +526,7 @@ jobs:
           fi
           exit "$failed"
       - name: Upload evidence report
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: evidence-report-windows
@@ -402,7 +537,7 @@ jobs:
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         run: |
           summary=target/evidence/summary.md
           test -f "$summary"
@@ -538,11 +673,13 @@ jobs:
   # nightly run or a run by hand on main. Never for a pull request (ci.yml's call of this
   # workflow or the `windows` label, both on refs/pull/<n>/merge) or another branch. Only a
   # pass on main's current head closes it: runs on consecutive commits finish out of order,
-  # and a pass on an older commit says nothing about the newer one that failed (#2779).
+  # and a pass on an older commit says nothing about the newer one that failed (#2779). Not
+  # success(): it counts every job before this one, and changes is skipped on main (#1896).
   close-failure-issue:
     needs: test-windows
     if: >-
-      success() && github.ref == 'refs/heads/main'
+      !cancelled() && needs.test-windows.result == 'success'
+      && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest

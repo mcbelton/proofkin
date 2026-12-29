@@ -255,8 +255,16 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
 
     // Even complete, passing JUnit files can't excuse a cancelled or failed job.
     assert!(!join.contains("\n    name:"));
-    assert!(join.contains("\n    needs: [fmt-clippy, test-build, test-part]\n    if: always()\n"));
-    assert_eq!(running.matches("python3 scripts/evidence.py ").count(), 1);
+    assert!(join.contains(
+        "\n    needs: [changes, skill-tests, fmt-clippy, test-build, test-part]\n    if: always()\n"
+    ));
+    // The fast path's skill-tests checks only the claims' ids (#4473): the claims are matched on
+    // the tests' results once, here.
+    let ids_only = "python3 scripts/evidence.py --ids-only\n";
+    assert_eq!(running.matches(ids_only).count(), 1);
+    assert!(job(&ci, "skill-tests").contains(ids_only));
+    let matching = running.replace(ids_only, "");
+    assert_eq!(matching.matches("python3 scripts/evidence.py ").count(), 1);
     assert!(join.contains("python3 scripts/evidence.py --no-gates"));
     for (name, var) in [
         ("fmt-clippy", "GATES"),
@@ -303,6 +311,8 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     );
     // The caller grants every permission the called jobs ask for.
     let windows_jobs = [
+        "changes",
+        "skill-tests",
         "fmt-clippy",
         "test-windows-times",
         "test-windows-part",
@@ -563,11 +573,12 @@ fn block_after<'a>(lines: &[&'a str], opening: &str, job: &str) -> Vec<&'a str> 
 #[test]
 fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
     // Its permissions, contents: read and issues: write, are ones ci.yml's windows job grants
-    // (the test above checks it grants what each job asks for).
+    // (the test above checks it grants what each job asks for). Not success(): that counts
+    // changes too, which is skipped on main (#4473).
     assert_a_pass_on_main_closes_the_failure_issue(
         &workflow("windows.yml"),
         "test-windows",
-        "success()",
+        "!cancelled() && needs.test-windows.result == 'success'",
         "windows-failure-issue",
         "Windows CI is failing on main",
     );
@@ -627,7 +638,7 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     // Every part splits by the same file: main's latest times, restored once from the Actions
     // cache by test-windows-times, which never fails the run, and handed on as one artifact.
     assert!(
-        parts.contains("\n    needs: test-windows-times\n"),
+        parts.contains("\n    needs: [changes, test-windows-times]\n"),
         "{parts}"
     );
     let restore = &times[times
@@ -709,10 +720,13 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         lint.contains("        id: clippy\n        if: ${{ !cancelled() }}\n"),
         "{lint}"
     );
-    let gate_runs: Vec<&str> = windows
+    // The fast path's skill-tests checks only the claims' ids (#4473).
+    let (ids_only, gate_runs): (Vec<&str>, Vec<&str>) = windows
         .lines()
         .filter(|line| line.contains("python scripts/evidence.py"))
-        .collect();
+        .partition(|line| line.ends_with(" --ids-only"));
+    assert_eq!(ids_only.len(), 1, "{ids_only:?}");
+    assert!(job(&windows, "skill-tests").contains(ids_only[0]));
     assert_eq!(gate_runs.len(), 2, "{gate_runs:?}");
     assert!(
         gate_runs.iter().all(|line| line.contains(" --no-gates ")),
@@ -730,10 +744,18 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         (times, "-times"),
         (parts, "-part-${{ matrix.part }}"),
         (claims, "-claims"),
+        (job(&windows, "skill-tests"), "-skill-tests"),
     ] {
         assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
         assert_eq!(concurrency_group(job), format!("{run}{end}"), "{job}");
     }
+    let changes = job(&windows, "changes");
+    assert_eq!(
+        job_block(changes, "permissions"),
+        ["pull-requests: read"],
+        "{changes}"
+    );
+    assert_eq!(concurrency_group(changes), format!("{run}-changes"));
     let save = job(&windows, "save-test-times");
     assert_eq!(job_block(save, "permissions"), ["contents: read"], "{save}");
 }
@@ -791,7 +813,7 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
     let windows = workflow("windows.yml");
     let claims = job(&windows, "test-windows");
     assert!(
-        claims.contains("\n    needs: [fmt-clippy, test-windows-part]\n"),
+        claims.contains("\n    needs: [changes, skill-tests, fmt-clippy, test-windows-part]\n"),
         "{claims}"
     );
     assert_eq!(
@@ -1401,27 +1423,31 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
 /// Issue #2059: GitHub adds the check run of a job that needs others only once they finished,
 /// as test-windows needs every part, so between the parts' end and test-windows's start every
 /// check on a pull request's head would have finished. On a pull request labeled `windows`, and
-/// on a push to a merge-queue batch branch (#2780), wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
+/// on a push to a merge-queue batch branch (#2780), wait-for-test-windows keeps a check of the
+/// run in progress, from when the changes job decided on the full run (#4473), until GitHub
 /// lists test-windows on it, by the name its check run has (test-windows, or `<calling job> /
 /// test-windows` in ci.yml's call), queued, running or finished: so neither a boss on a release
 /// before this one nor a merge that reads only the head's checks finds them all passed in
-/// between. It only lists the run's jobs, which ci.yml's call lets it, needs nothing and
+/// between. It only lists the run's jobs, which ci.yml's call lets it, needs only changes and
 /// nothing needs it, and it never fails, ending with a warning before its job's time limit.
 #[test]
 fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run() {
     let windows = workflow("windows.yml");
     let wait = job(&windows, "wait-for-test-windows");
 
-    // For a pull request labeled `windows` and a push to a batch branch only, from the run's
-    // start.
+    // For a pull request labeled `windows` and a push to a batch branch only, as soon as the
+    // changes job decided on the full run.
     assert_eq!(
         job_block(wait, "if").join(" "),
-        "(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/')) \
+        "!cancelled() && needs.changes.result != 'cancelled' \
+         && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true') \
+         && ((github.event_name == 'push' \
+         && startsWith(github.ref, 'refs/heads/proofkin/queue/')) \
          || (github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
          && github.event.label.name == 'windows') || (github.event.action != 'labeled' \
-         && contains(github.event.pull_request.labels.*.name, 'windows'))))"
+         && contains(github.event.pull_request.labels.*.name, 'windows')))))"
     );
-    assert!(!wait.contains("\n    needs:"), "{wait}");
+    assert!(wait.contains("\n    needs: changes\n"), "{wait}");
     // Nothing waits for it: on main, where it doesn't run, the failure issue's jobs still run.
     let needs: Vec<&str> = windows
         .lines()
@@ -2981,7 +3007,8 @@ fn a_latency_gate_fails_unless_its_named_tests_ran_from_the_jobs_one_build() {
 }
 
 /// Issue #2324: the chat memory's strict latency gate (a probe's context built in under 150 ms
-/// at p95) runs in a job of its own, ci's `latency`, for every pull request and push to main:
+/// at p95) runs in a job of its own, ci's `latency`, for every pull request and push to main but
+/// a pull request that changes only skills (#4473):
 /// the gate alone, by the exact name of its test, in a release build, with
 /// PROOFKIN_STRICT_LATENCY set, the flag without which that test measures nothing. The job reads
 /// the repository only. Nothing else sets the flag, neither another job of any workflow nor the
@@ -2991,7 +3018,12 @@ fn a_latency_gate_fails_unless_its_named_tests_ran_from_the_jobs_one_build() {
 fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
     let ci = workflow("ci.yml");
     let latency = job(&ci, "latency");
-    assert!(!latency.contains("\n    if:"), "{latency}");
+    assert_eq!(
+        job_block(latency, "if").join(" "),
+        "!cancelled() \
+         && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')",
+        "{latency}"
+    );
     assert_eq!(
         job_block(latency, "permissions"),
         ["contents: read"],

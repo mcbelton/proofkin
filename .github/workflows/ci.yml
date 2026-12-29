@@ -20,6 +20,11 @@ concurrency:
     ${{ github.event_name == 'pull_request'
     || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
+# The fast path (#4473): a pull request that changes only files under .proofkin/skills/ runs
+# just the tests that read them and the claims' ids (skill-tests), and test reports on those.
+# The changes job decides. The jobs the fast path skips run unless changes succeeded and said
+# exactly 'true': a push, a failed changes job and an empty output get the full CI. They say
+# !cancelled(), as a job whose need failed or was skipped is skipped without a status function.
 jobs:
   # Linux evidence (#3503): 14.6 to 18.8 min on 2026-12-12, 21.9 to 34.1 min on 12-21
   # with 5,182 tests, plus one timeout (#3493, 35 min at test 4,394). Keep the 60 min job
@@ -32,6 +37,10 @@ jobs:
   # Compare test-build's start through test's finish on main for a week (goal <=20 min),
   # including transfers and queueing. Check PRs for timeouts over the same week.
   test-build:
+    needs: changes
+    if: >-
+      !cancelled()
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Build with Cargo's default jobs (the runner's cores). With one job, this pull request's
@@ -238,6 +247,10 @@ jobs:
             target/evidence/tests.json
 
   fmt-clippy:
+    needs: changes
+    if: >-
+      !cancelled()
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -286,6 +299,9 @@ jobs:
   test-part:
     name: test (part ${{ matrix.part }})
     needs: test-build
+    # Without a status function it would be skipped on every push, where changes is skipped:
+    # success() counts the jobs test-build needs too.
+    if: ${{ !cancelled() && needs.test-build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -393,10 +409,14 @@ jobs:
 
   # As on Windows, keep a check running across both job handoffs. A merge that sees only
   # the head's check runs mustn't see all green before GitHub adds the required test job.
+  # Not on the fast path, whose test job waits for one short job only.
   wait-for-test:
+    needs: changes
     if: >-
-      github.event_name == 'pull_request'
-      || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+      !cancelled()
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (github.event_name == 'pull_request'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/')))
     permissions:
       actions: read
     runs-on: ubuntu-latest
@@ -418,23 +438,39 @@ jobs:
 
   # Never skip the required check on a failed, timed-out, cancelled or skipped dependency.
   # Name all three files explicitly: a missing upload must not shrink the set being checked.
+  # On the fast path (SKILLS_ONLY) only the first step can run, and it fails the job unless
+  # skill-tests passed; on the full path every other step runs as it did before #4473.
   test:
-    needs: [fmt-clippy, test-build, test-part]
+    needs: [changes, skill-tests, fmt-clippy, test-build, test-part]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      SKILLS_ONLY: >-
+        ${{ needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true' }}
     steps:
+      - name: The skill tests and claims gate didn't pass
+        if: always() && env.SKILLS_ONLY == 'true' && needs.skill-tests.result != 'success'
+        timeout-minutes: 1
+        env:
+          SKILL_TESTS: ${{ needs.skill-tests.result }}
+        run: |
+          echo "::error::skill-tests ended: $SKILL_TESTS"
+          exit 1
       - uses: actions/checkout@v7
+        if: env.SKILLS_ONLY != 'true'
         timeout-minutes: 3
       - name: Download every part's results, the test list and the machine report
+        if: env.SKILLS_ONLY != 'true'
         timeout-minutes: 3
         uses: actions/download-artifact@v8
         with:
           pattern: linux-results-*
           path: target/results
       - name: Collect evidence logs
+        if: env.SKILLS_ONLY != 'true'
         timeout-minutes: 1
         run: |
           mkdir -p target/evidence/logs
@@ -446,7 +482,7 @@ jobs:
             cp target/results/linux-results-build/machine.* target/evidence/
           fi
       - name: Evidence (gates, tests, claims)
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         timeout-minutes: 50
         shell: bash scripts/ci_capped.sh {0}
         env:
@@ -474,7 +510,7 @@ jobs:
           path: target/test-times/linux.json
           key: linux-test-times-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload evidence report
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
@@ -483,7 +519,7 @@ jobs:
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
-        if: always()
+        if: always() && env.SKILLS_ONLY != 'true'
         timeout-minutes: 1
         run: |
           summary=target/evidence/summary.md
@@ -510,6 +546,59 @@ jobs:
           printf 'Linux evidence (build through claims): %d min %02d s (goal: at most 20 min).\n' \
             "$((elapsed / 60))" "$((elapsed % 60))" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # The fast path's one job of tests (#4473): the tests that read this repository's own skills,
+  # listed in the changes job, and the part of the claims gate that needs no test results.
+  # scripts/ci_timed.py fails it unless every listed test ran and passed.
+  skill-tests:
+    needs: changes
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env: *test-build-env
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 4
+      # test-build's cache, which main saves.
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 6
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux build dependencies
+        timeout-minutes: 6
+        run: *linux-deps
+      - uses: actions/setup-node@v7
+        timeout-minutes: 3
+        with:
+          node-version: 22
+      - name: Build the skill tests
+        timeout-minutes: 50
+        shell: bash scripts/ci_capped.sh {0}
+        run: >-
+          python3 scripts/ci_timed.py "Build of the skill tests" --
+          cargo test --locked --no-run --test agents
+      - name: Skill tests
+        timeout-minutes: 10
+        shell: bash scripts/ci_capped.sh {0}
+        env:
+          PROOFKIN_RESOURCE_FLOORS: "off"
+          SKILL_TESTS: ${{ needs.changes.outputs.skill-tests }}
+        run: |
+          PROOFKIN_HOME=$(mktemp -d)
+          export PROOFKIN_HOME
+          python3 scripts/ci_timed.py "Skill tests" -- \
+            cargo test --locked --test agents -- --exact $SKILL_TESTS
+      - name: Claims gate (ids only)
+        timeout-minutes: 2
+        shell: bash scripts/ci_capped.sh {0}
+        run: python3 scripts/evidence.py --ids-only
+
   # The chat memory's strict latency gate (#2324): a probe's context built in under 150 ms at
   # p95, timed in a release build, alone, so no other test slows it. Only this job asks for it
   # (PROOFKIN_STRICT_LATENCY): in the test job's run of the suite the p95 is report-only, and
@@ -520,7 +609,12 @@ jobs:
   # One release build serves the three gates (#4185): all are integration tests, so they use
   # the same build of the library. Each gate then runs in a step of its own, with nothing else
   # running, and the job's summary says how long the build and each gate took.
+  # The fast path (#4473) skips it, which branch protection takes as passed.
   latency:
+    needs: changes
+    if: >-
+      !cancelled()
+      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
     runs-on: ubuntu-latest
     # A release build from scratch, until main saves its cache, takes longer than the test job's.
     timeout-minutes: 60
@@ -623,7 +717,9 @@ jobs:
           --exact a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume
           --nocapture --test-threads=1
 
-  # Whether the pull request changes what the image is built from.
+  # Whether the pull request changes what the image is built from, and whether it changes only
+  # skills: files under .proofkin/skills/ and none outside it (a renamed file counts as both its
+  # paths). Only a pull request can take the fast path: on a push this job is skipped.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -631,7 +727,29 @@ jobs:
       pull-requests: read
     outputs:
       image: ${{ steps.filter.outputs.image }}
+      skills-only: >-
+        ${{ steps.skills.outputs.outside == 'false' && steps.skills.outputs.inside == 'true' }}
+      # The tests of tests/agents.rs the fast path runs: those that read this repository's own
+      # skills. windows.yml has the same list, and tests/ci_fast_path.rs fails when the two
+      # differ or a test that reads the skills isn't in it.
+      skill-tests: >-
+        the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists
+        a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists
+        a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it
     steps:
+      # A step of its own: with `every`, a file must match all of a filter's patterns, in every
+      # filter of the step. A filter is true when any one file matches it, hence the two.
+      - uses: dorny/paths-filter@v3
+        id: skills
+        timeout-minutes: 5
+        with:
+          predicate-quantifier: every
+          filters: |
+            outside:
+              - '**'
+              - '!.proofkin/skills/**'
+            inside:
+              - '.proofkin/skills/**'
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -694,12 +812,13 @@ jobs:
     # What windows.yml's jobs ask for: issues: write for its failure report on main, and
     # actions: read for wait-for-test-windows, which lists the run's jobs; checks: read and
     # contents: read for the report's scripts/ci_cancelled.py and scripts/evidence.py, which
-    # read their annotations.
+    # read their annotations; pull-requests: read for its changes job, which lists the files.
     permissions:
       actions: read
       checks: read
       contents: read
       issues: write
+      pull-requests: read
 
   # A failure of the tests or the image on main, never on a pull request (refs/pull/<n>/merge):
   # opens the issue, labeled P0, with the failing tests, or comments on it if it is open, as

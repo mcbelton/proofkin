@@ -191,6 +191,8 @@ pull requests only when what it is built from changed). On Linux, `test-build` m
 nextest archive and lists the tests. Three runners share the archive, split by the last
 recorded times from `main` or by count. The required `test` job checks the claims and
 checks that the three JUnit files together cover each listed test exactly once (#3503).
+A pull request that changes only files under `.proofkin/skills/` runs just the tests that read
+them (see [How long CI takes](troubleshooting.md#how-long-ci-takes)).
 
 On pull requests labeled `windows`,
 the same `ci` run also runs the checks on Windows, so a push makes one run. A pull request
