@@ -787,16 +787,15 @@ fn save_folders(
     let change = FolderChanges {
         added: Vec::new(),
         removed,
-        shares,
     };
     let mut entry = None;
-    let saved = change.shares.save(&worker.shares_path()).and_then(|()| {
+    let saved = shares.save(&worker.shares_path()).and_then(|()| {
         if change.removed.is_empty() {
             return Ok(());
         }
         worker.update_trust(|trust| {
             entry = trust.get_by_name(&owner.name).cloned();
-            change.grant(trust, &owner.name);
+            change.grant(trust, &owner.name, &shares);
             Ok(())
         })?;
         Ok(())
