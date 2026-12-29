@@ -928,6 +928,14 @@ measure a warm build: setting its `LastWriteTime` alone rebuilt nothing here.
 Every pull request, CI fix and merge waits for the slowest CI job, so CI is kept short. What
 each job does to stay short (issue #1120):
 
+- **A fast path for skills** (#4473). A pull request into `main` that changes only files under
+  `.proofkin/skills/` runs `skill-tests` instead of the full CI: the tests that read those
+  files, listed as `skill-tests` in the `changes` jobs of `ci.yml` and `windows.yml`, and the
+  claims gate without test results. The required `test` job reports on it, and with the
+  `windows` label `test-windows` does. Any other file, another base branch, a push, or a
+  `changes` job that fails gets the full CI. When
+  `ci_fast_path::every_test_that_reads_the_repositorys_skills…` fails, add the test it names to
+  the list in both workflows.
 - **A build cache.** Every job that installs Rust restores the compiled dependencies with
   [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache), keyed by `Cargo.lock` and
   the toolchain. Runs on `main` save it; pull requests only restore it, so the dependencies
