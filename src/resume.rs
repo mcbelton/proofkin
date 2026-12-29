@@ -2426,8 +2426,7 @@ impl ReadyResume {
         agent: &Agent,
         on_update: impl FnMut(&str, &StepState),
     ) -> Result<RunRecord> {
-        self.run_cancellable(agent, RunCancellation::default(), on_update)
-            .await
+        plan::on_heap(|| self.run_cancellable(agent, RunCancellation::default(), on_update)).await
     }
 
     /// As [`Self::run`], with explicit cancellation that still saves the run.
@@ -2471,14 +2470,17 @@ impl ReadyResume {
                     repos: repos.clone(),
                     ..crate::tracker::PlanInfo::default()
                 };
-                match crate::tracker::take_up(
-                    &self.profile,
-                    &plan,
-                    &run_id,
-                    agent.name(),
-                    tracked,
-                    &info,
-                )
+                // On the heap, as what it awaits below, to keep the run's future small (#1532).
+                match plan::on_heap(|| {
+                    crate::tracker::take_up(
+                        &self.profile,
+                        &plan,
+                        &run_id,
+                        agent.name(),
+                        tracked,
+                        &info,
+                    )
+                })
                 .await
                 {
                     Ok(tracking) => tracking,
@@ -2574,7 +2576,7 @@ impl ReadyResume {
         run.holds = Some(plan::RunHolds::of(&ctx.pauses.now()));
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
-            let tracked = t.finish(&run).await;
+            let tracked = plan::on_heap(|| t.finish(&run)).await;
             for problem in tracked.warnings(known) {
                 eprintln!("tracker: {problem}");
             }
@@ -2599,7 +2601,7 @@ impl ReadyResume {
         tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => {},
-            _ = async {
+            _ = plan::on_heap(|| async {
                 crate::retro::finish(
                     agent.local_executor(),
                     &self.profile,
@@ -2618,7 +2620,7 @@ impl ReadyResume {
                     |line| eprintln!("{line}"),
                 )
                 .await;
-            } => {},
+            }) => {},
         }
         Ok(run)
     }

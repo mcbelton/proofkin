@@ -1710,6 +1710,7 @@ pub fn refresh_offers(
             fresh.description = def.description.clone();
             fresh.paused = def.paused;
             fresh.plugin_off = def.plugin_off;
+            fresh.given_from = def.given_from.clone();
             // The owner's rules stay, with any the updated plugin adds.
             fresh.add_rules(&def.arg_rules);
             if !fresh.same_connection(def) {
