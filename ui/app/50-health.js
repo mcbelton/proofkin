@@ -458,8 +458,7 @@ function topicEditor(id, name, whole) {
     // Said once as it goes over, not at every key.
     if (long.textContent !== said) long.textContent = said;
     // Its rows grow the box where the stylesheet's field-sizing can't.
-    sizeChatQuestion(input);
-    input.rows = Math.max(8, input.rows);
+    sizeChatQuestion(input, 8);
   };
   mdPreview.attach(input, { name: "the topic", shown: "topic", aside: size }).onValue = show;
   input.addEventListener("input", show);
@@ -709,9 +708,11 @@ function kbNewReady() {
 
 /** Checks each field of New topic as it is left, unless the owner is on the way out: to Cancel,
  * or to the question whether to discard. A field left by pressing the mouse is checked once the
- * click is done, so that no message moves what is clicked. */
+ * click is done, so that no message moves what is clicked. The sharing's fields are left
+ * together, and what they miss waits for Save, as an empty field does. */
 function watchKbNewLeaving() {
   const dialog = $("#kb-new-dialog");
+  const sharing = $("#kb-new-sharing");
   let pressed = false;
   let left = null;
   const check = () => {
@@ -720,7 +721,12 @@ function watchKbNewLeaving() {
     const at = document.activeElement;
     const leaving = at === $("#kb-new-cancel") || (at && at !== document.body && !dialog.contains(at));
     if (!field || at === field || leaving || !dialog.open || kbNew().saving || kbNew().saved) return;
-    checkKbNew(field);
+    if (!sharing.contains(field)) {
+      checkKbNew(field);
+    } else if (kbNew().asked && !sharing.contains(at)) {
+      kbNew().sharing.check();
+      checkKbNew();
+    }
   };
   dialog.addEventListener("mousedown", () => { pressed = true; }, { capture: true });
   dialog.addEventListener("mouseup", () => {
@@ -728,7 +734,7 @@ function watchKbNewLeaving() {
     setTimeout(check, 0);
   }, { capture: true });
   dialog.addEventListener("focusout", (e) => {
-    if (![$("#kb-new-name"), kbNewSourceField()].includes(e.target)) return;
+    if (![$("#kb-new-name"), kbNewSourceField()].includes(e.target) && !sharing.contains(e.target)) return;
     left = e.target;
     // Once the focus is where it goes.
     if (!pressed) setTimeout(check, 0);

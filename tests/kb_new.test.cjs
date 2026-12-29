@@ -507,9 +507,13 @@ async function messageCases() {
   const nameHint = said("#kb-new-name-hint");
   assert.equal(described(name), nameHint);
 
-  // Left empty, a field waits for Save.
+  // Left empty, a field waits for Save, and so does who gets it.
   await leave(name, personal);
   assert.equal(problem("kb-new-name"), "");
+  await pick("kb-new-sharing-scope", "peers");
+  await leave(document.activeElement, name);
+  assert.equal(said("#kb-new-sharing-error"), "");
+  await pick("kb-new-sharing-scope", "own");
 
   // Left with a bad name, its problem takes the hint's place, without its label again; it goes,
   // and the hint is back, the moment the name is good.
@@ -614,6 +618,23 @@ async function messageCases() {
   await leave(text(), personal);
   assert.equal(problem("kb-new-text"), "Write the topic's text.");
   assert.equal(said("#kb-new-problems"), "2 problems: Name, Text");
+  // So does who gets it, with none picked, once the focus leaves its fields: not between
+  // them, nor on the way to Cancel.
+  const sharingError = () => said("#kb-new-sharing-error");
+  const filter = $("#kb-new-sharing-filter");
+  alice.checked = false;
+  await fire(alice, "change");
+  await pick("kb-new-sharing-scope", "own");
+  await pick("kb-new-sharing-scope", "peers");
+  assert.equal(sharingError(), "");
+  await leave(document.activeElement, filter);
+  assert.equal(sharingError(), "");
+  await leave(filter, cancel);
+  assert.equal(sharingError(), "");
+  filter.focus();
+  await leave(filter, submit());
+  assert.equal(sharingError(), "Pick at least one peer or squad, or choose another scope.");
+  assert.equal(said("#kb-new-problems"), "3 problems: Name, Text, Who gets it");
   await fire(cancel, "click");
   await answerConfirm(true);
   await settle();

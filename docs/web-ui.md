@@ -1134,7 +1134,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     web UI*, the file's name or the link.
 
     A field's problem replaces its hint while it stands, and is checked when you leave the
-    field and on **Save**; a field left empty waits for **Save**, and nothing is checked on the
+    field and on **Save**; a field left empty waits for **Save**, as does **Named peers** with
+    none picked, checked again as you leave the sharing's fields; and nothing is checked on the
     way to **Cancel**. When more than one field has a problem, the footer says how many
     and links each (*2 problems: Name, Who gets it*); a link scrolls to its field. After
     **Save**, the dialog stays with **Open topic**, **New topic** (an empty form for

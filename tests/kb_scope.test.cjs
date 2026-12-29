@@ -257,6 +257,22 @@ async function run() {
   assert.equal(heard, 1, "a pick is an edit");
   await filterBy("devb");
   assert.deepEqual(shownPicks(), ["@alice", "#devboxes"]);
+  // Unpicked, it goes at once if the filter leaves it out, and the filter gets its focus; a
+  // row that matches stays, with its focus.
+  alice.focus();
+  alice.checked = false;
+  await fire(alice, "change");
+  assert.deepEqual(shownPicks(), ["#devboxes"]);
+  assert.equal(sandbox.document.activeElement, filter);
+  await filterBy("ali");
+  await pick("@alice");
+  alice.focus();
+  alice.checked = false;
+  await fire(alice, "change");
+  assert.deepEqual(shownPicks(), ["@alice"]);
+  assert.equal(sandbox.document.activeElement, alice);
+  await pick("@alice");
+  await filterBy("devb");
 
   // Picked, Save sharing gives it the scope: the box, the toast and the list say so.
   await pick("#devboxes");

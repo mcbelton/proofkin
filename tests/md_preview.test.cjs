@@ -791,6 +791,17 @@ function topicCases() {
   assert.equal(input.rows, 20, "a longer one gets its own");
   input.value = "short";
   assert.equal(input.rows, 8);
+  // Laid out, 20 px a line in a box of at least 8: the lines a paragraph wraps to count too.
+  p.run('globalThis.getComputedStyle = () => ({ lineHeight: "20px" })');
+  let wrapped = 10;
+  Object.defineProperty(input, "clientHeight", { configurable: true, get: () => 20 * Math.max(8, input.rows) });
+  Object.defineProperty(input, "scrollHeight", { configurable: true, get: () => Math.max(20 * wrapped, input.clientHeight) });
+  input.value = "one long paragraph";
+  assert.equal(input.rows, 10, "a line that wraps to ten gets ten");
+  wrapped = 3;
+  input.value = "a shorter one";
+  assert.equal(input.rows, 8);
+  for (const k of ["clientHeight", "scrollHeight"]) Object.defineProperty(input, k, { value: 0, writable: true });
   assert.ok(input.classList.contains("topic-text"));
   const box = rule(".md-box > .topic-text");
   assert.equal(box["field-sizing"], "content");

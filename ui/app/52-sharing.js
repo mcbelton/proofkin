@@ -257,6 +257,10 @@ function sharingFields(kind, id) {
     node.addEventListener("change", () => {
       const still = asking ? missing() : "";
       tell(still, Boolean(still));
+      // Unpicked, a row the filter doesn't match goes; the focus it had goes to the filter.
+      const at = document.activeElement;
+      narrow();
+      if (rows().some((row) => row.hidden && row.contains(at))) filter.focus();
     });
   }
   return {
