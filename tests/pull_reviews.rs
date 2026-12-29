@@ -185,6 +185,7 @@ impl Executor for Reviewer {
         assert_eq!(task.attempts, Some(2));
         assert_eq!(task.checks, *self.checks.lock().unwrap());
         assert_eq!(ctx.access, Access::Full);
+        assert!(ctx.requester.is_some(), "a round says who asked for it");
         assert!(!ctx.workspace.ends_with("clone"));
         assert!(task.prompt.starts_with(proofkin::boundary::DIRECTIVE));
         assert!(task.prompt.contains("Change nothing else"));

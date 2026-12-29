@@ -143,6 +143,8 @@ See [Sharing your knowledge with peers](knowledge-sharing.md) for the whole of i
 - A skill left out of a peer's prompt is left out by name too. In a repository's folder, that
   repository's own skill of the same name still goes, as every repository skill does.
 - A peer that gets one follows it for that task only: it can't keep it.
+- A [digital worker](accounts-and-profiles.md) can be given skills that it follows in every task,
+  whoever asks for it. A `private` one can't be given, and one made private later stops going.
 
 Change a skill's scope by opening it under **Knowledge › Skills** or in **Plugins & tools**, under
 **Sharing**, or with `PUT /api/scopes/skills/{name}`. Built-in, plugin and repository skills

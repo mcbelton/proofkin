@@ -1157,7 +1157,7 @@ impl Woke {
 /// The future `make` makes, made and kept on the heap. In a debug build, a future made in
 /// [`run_plan_reporting`] itself takes its whole size in that function's stack frame, which is
 /// on the stack whenever the run is polled (#1532).
-fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+pub(crate) fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
     Box::pin(make())
 }
 

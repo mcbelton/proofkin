@@ -27942,6 +27942,24 @@ fn a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_fie
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #4326: the New digital worker dialog and Edit… offer Work IQ (or how to sign in), each
+/// ticked folder's MCP servers with their tools, and skills, none ticked for a new worker; Work
+/// IQ's server brings the sign-in and keeps changes a choice of its own; a refusal shows beside
+/// the field it names; a factory agent with an active release opens its Deploy; and a worker's row
+/// says what it has, a skill its owner deleted too.
+#[test]
+fn a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workers.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the web UI's worker tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #4328: a digital worker's row says what it has and leaves out what it doesn't, also once
 /// it is edited; its More… menu chats with it, gives it a task, shows its log, data folder and
 /// audit log, and deletes it once its name is typed; and the worker dialog shows each folder on

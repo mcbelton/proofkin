@@ -4737,6 +4737,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let mut ctx = TaskContext::new(access, &wt.path);
         ctx.sessions = self.task_sessions(id, task_id);
+        ctx.requester = Some(*id);
         // What a fix of the claims's claims gate is judged against: the tests CI ran, and what
         // the gate finds where the round starts that CI didn't report, left to CI (#2246).
         let against = match &claims_fix {
@@ -5123,6 +5124,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let by = answer.provider.unwrap_or(provider);
                     (Ran::new(answer.output, answer.model), by)
                 } else {
+                    for note in executor.notes(&task, &ctx) {
+                        log.push(EventKind::Tool, Some(false), &note);
+                    }
                     self.send_progress(id, task_id, progress.clone());
                     // Only Copilot reports what its model does.
                     let activity = copilot.then(|| reporter.clone());
