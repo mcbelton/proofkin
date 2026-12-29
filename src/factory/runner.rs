@@ -816,6 +816,8 @@ pub fn eval_worker(
                     folders: Vec::new(),
                     start_with_owner: false,
                     workiq: false,
+                    mcp: Vec::new(),
+                    skills: Vec::new(),
                 },
             )
             .context("making the evaluation worker")?;

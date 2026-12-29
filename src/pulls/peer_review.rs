@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -183,6 +184,8 @@ pub struct ResolvedOffer {
     pub repo: Option<Repo>,
     /// For a shared folder: its checks (name -> command).
     pub checks: BTreeMap<String, String>,
+    /// The peer that asked for the review (see [`TaskContext::requester`]).
+    pub requester: Option<EndpointId>,
 }
 
 /// What a peer tells a requester it allows: that it reviews `repo`'s pull requests, with what
@@ -491,6 +494,7 @@ impl ShareStore {
                 slug: offer.repo.clone(),
                 repo: None,
                 checks: BTreeMap::new(),
+                requester: None,
             });
         }
         let share = self
@@ -504,6 +508,7 @@ impl ShareStore {
             slug: repo.slug.clone(),
             repo: Some(repo.clone()),
             checks: share.checks.clone(),
+            requester: None,
         })
     }
 
@@ -916,6 +921,8 @@ pub(crate) struct Reviewing<'a> {
     pub workspace: &'a Path,
     /// What the folder's checks said of the head.
     pub checks: Option<String>,
+    /// The peer it reviews for (see [`TaskContext::requester`]).
+    pub requester: Option<EndpointId>,
 }
 
 impl Reviewing<'_> {
@@ -991,9 +998,9 @@ impl Reviewing<'_> {
         task.title = Some(format!("Review of {}#{}", ask.repo, ask.number));
         let mut task = crate::llm::with_role(role.as_deref(), &task);
         task.prompt = crate::boundary::guard(&task.prompt);
-        let ran = executor
-            .execute(&task, &TaskContext::new(Access::ReadOnly, self.workspace))
-            .await?;
+        let mut ctx = TaskContext::new(Access::ReadOnly, self.workspace);
+        ctx.requester = self.requester;
+        let ran = executor.execute(&task, &ctx).await?;
         let verdict = parse_verdict(&ran.output)?;
         let posted = post_review(self.hub, &ask.repo, ask.number, &pull.head, &verdict).await?;
         Ok(ReviewAnswer {
@@ -1158,6 +1165,7 @@ impl ProfileReviewer {
             login: &creds.user,
             workspace: &workspace,
             checks,
+            requester: offer.requester,
         };
         let answer = reviewing.review_head(&offer.offer, ask, &pull).await;
         if worktree.is_none() {
@@ -1355,10 +1363,11 @@ mod tests {
         }
     }
 
-    /// A model that answers with `output` and records the task it was given.
+    /// A model that answers with `output` and records the task it was given, and who for.
     struct FakeModel {
         output: String,
         tasks: Mutex<Vec<LlmTask>>,
+        requesters: Mutex<Vec<Option<EndpointId>>>,
     }
 
     impl FakeModel {
@@ -1366,6 +1375,7 @@ mod tests {
             Self {
                 output: output.into(),
                 tasks: Mutex::new(Vec::new()),
+                requesters: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1379,6 +1389,7 @@ mod tests {
         async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
             assert_eq!(ctx.access, Access::ReadOnly);
             self.tasks.lock().unwrap().push(task.clone());
+            self.requesters.lock().unwrap().push(ctx.requester);
             Ok(Ran::new(&self.output, task.model.clone()))
         }
     }
@@ -1691,6 +1702,7 @@ mod tests {
         let skills = Skills::new(dir.path().join("skills"));
         let hub = FakeHub::default();
         let model = FakeModel::new(FINDINGS);
+        let requester = Some(iroh::SecretKey::generate().public());
         let reviewing = Reviewing {
             hub: &hub,
             executor: Some(&model),
@@ -1698,6 +1710,7 @@ mod tests {
             login: "belton",
             workspace: dir.path(),
             checks: Some("test: passed in 3s".into()),
+            requester,
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),
@@ -1721,6 +1734,7 @@ mod tests {
         assert_eq!(answer.head.as_deref(), Some("abc123"));
         assert_eq!(answer.engine, "skill:code-review");
         assert_eq!(answer.model.as_deref(), Some("claude-opus-5.5"));
+        assert_eq!(*model.requesters.lock().unwrap(), [requester]);
         let task = model.tasks.lock().unwrap()[0].clone();
         assert_eq!(task.model.as_deref(), Some("claude-opus-5.5"));
         assert!(task.prompt.starts_with(crate::boundary::DIRECTIVE));
@@ -1763,6 +1777,7 @@ mod tests {
             login: "belton",
             workspace: dir.path(),
             checks: None,
+            requester: None,
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),
@@ -1800,6 +1815,7 @@ mod tests {
             login: "belton",
             workspace: dir.path(),
             checks: None,
+            requester: None,
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),

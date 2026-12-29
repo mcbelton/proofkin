@@ -67,13 +67,17 @@ for (const mode of ["chat", "task"]) {
 }
 
 const bare = {
-  name: "bare", id: "w2", role: "", providers: ["copilot"], models: {}, folders: [], mcp: {}, workiq: false,
+  name: "bare", id: "w2", role: "", providers: ["copilot"], models: {}, folders: [], mcp: [], workiq: false,
   memory: { context: [], lessons: null, retention_days: 90 }, squads: [], start_with_owner: false, paused: false,
   release: null, process: null, online: false, data_folder: "/data/bare",
 };
 const full = {
   ...bare, name: "full", id: "w1", providers: ["copilot", "codex"], folders: ["site"], workiq: true,
-  models: { copilot: { default: "gpt-5.5" } }, mcp: { data: ["workiq"], desk: ["workiq", "github"] },
+  models: { copilot: { default: "gpt-5.5" } },
+  mcp: [
+    { folder: "data", server: "workiq", changes: false }, { folder: "desk", server: "workiq", changes: false },
+    { folder: "desk", server: "github", tools: ["read"], changes: false },
+  ],
   memory: { context: ["glossary", "style"], lessons: "full-lessons", retention_days: 30 },
   squads: ["qa", "web"], data_folder: "/data/full",
 };

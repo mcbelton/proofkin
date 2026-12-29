@@ -173,13 +173,15 @@ impl Inner {
         let Some((_, login)) = reviewer.account() else {
             return refused("this agent isn't signed in to GitHub");
         };
-        let Some((offer, policy, forbidden_by)) = self.approve_policy(&name, &ask.host, &ask.repo)
+        let Some((mut offer, policy, forbidden_by)) =
+            self.approve_policy(&name, &ask.host, &ask.repo)
         else {
             return refused(format!(
                 "this agent doesn't approve {}'s pull requests for {name}",
                 ask.repo
             ));
         };
+        offer.requester = Some(peer);
         let hub = match reviewer.hub(&ask.host) {
             Ok(hub) => hub,
             Err(error) => return ApproveAnswer::failed(policy.mode, format!("{error:#}")),

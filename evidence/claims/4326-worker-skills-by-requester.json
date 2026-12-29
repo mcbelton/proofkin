@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-SKILLS-BY-REQUESTER-4326",
+      "area": "digital workers",
+      "claim": "A digital worker's task follows only those of the skills its owner gave it whose sharing reaches the peer that asked for the task (issue #4326), so that a peer allowed to give the worker tasks can't have it repeat a skill that isn't shared with that peer. The owner's agent and the owner's own peers get each of them; another person's peer gets one shared with any peer, or one whose sharing names it, or a squad it is in, as the owner's allowlist and squads have it, whatever the worker's allowlist calls it. The task runs without the others, and its activity names them without their text. A pull request step's rounds, and a review for a peer, run for the peer that asked for them.",
+      "tests": [
+        "workers::a_workers_task_follows_only_the_skills_shared_with_the_peer_that_asked_for_it",
+        "pull_reviews::pull_request_checks_run_in_review_conflict_and_ci_fix_rounds",
+        "lib::agent::peer_reviews::a_review_asked_again_for_the_same_head_gets_the_one_running_or_posted_not_a_second",
+        "lib::pulls::peer_review::skill_engine_reviews_with_model_and_code_review_skill"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-MCP-OFFER-NOW-4326",
+      "area": "digital workers",
+      "claim": "Each task of a digital worker gets no more of an MCP server given from its owner's folder than that folder offers when the task starts (issue #4326): only the tools and Work IQ changes still offered, at the stricter access and by the argument rules of both. A task that asks for a server that is paused, whose plugin is off, that is removed, that shares no tool with what the worker has, or whose folder is no longer shared is refused, saying that the owner's folder doesn't offer it now; offered again, it works again. A server set up on the worker itself isn't held to the offer.",
+      "tests": [
+        "workers::a_workers_next_task_gets_only_what_its_owners_folder_still_offers",
+        "lib::mcp::a_given_server_keeps_only_what_its_offer_still_has"
+      ]
+    },
+    {
+      "id": "WORKER-MCP-GONE-4326",
+      "area": "digital workers",
+      "claim": "GET /api/workers and the answer to an edit name in mcp_gone what a worker has of the MCP servers its owner's folders gave it that they don't offer now: the whole server, tools of it, or Work IQ changes (issue #4326). In the web UI, the worker's row says so beside the server and its folder, and Edit… marks the server, tool or changes as not offered now.",
+      "tests": [
+        "workers::a_workers_next_task_gets_only_what_its_owners_folder_still_offers",
+        "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
+      ]
+    }
+  ]
+}
