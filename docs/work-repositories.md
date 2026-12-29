@@ -194,9 +194,19 @@ sign-off asked of one fails, saying why.
 
 **Its issues stay there too.** A step or sign-off whose task gets the text of a work
 repository's issue, the one it works on (`issue=#N`) or one of the plan's issues its words only
-name (`#N`), with that issue's comments, is held back the same way: placement skips such members
-for it, and one pinned to such a member, or a sign-off asked of one, fails, saying why. The plan
-check can't tell this beforehand, as the issues' text is read when the run starts.
+name (`#N`), with that issue's comments, is held back the same way, and so is one given the
+results of such a step, which may tell the issue
+([#4430](https://github.com/mcbelton/proofkin/issues/4430)). Placement skips such members for it,
+and one pinned to such a member, or a sign-off asked of one, fails, saying why. In a tracked
+plan, the plan check says so before the run starts (*…, and the step is given the text of issue
+acme/app#497, a work repository's (…): work repositories stay on managed machines*). An
+untracked plan (`track: off`) gives no step the issue's text, but the steps' own words may tell
+it, so in one that names a work repository's issue every step and sign-off is held back the same
+way (*…, and the step is given words that may tell of issue acme/app#497, …*). So is every one
+in a plan that works on such an issue itself (`track: corp.ghe.com/acme/app#497`), which splits
+it in its steps' own words. The plan check tells an
+issue's host as [the plan's project](plans.md#projects-an-app-of-several-repositories) does, so
+github.com's issue of the same name and number goes to every member.
 
 **Pull request reviews and approvals.** A work repository's pull request is reviewed and
 approved only by peers on managed machines: the boss asks no other peer, though it offers

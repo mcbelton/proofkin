@@ -45,6 +45,7 @@ use serde_json::{Map, Value, json};
 use crate::chat_actions::{Edit, Ended, Grounds, SignedOff, Status, digest_line};
 use crate::mcp::McpServer;
 use crate::redact::redact;
+use crate::tracker::{ISSUE_FORMS, parse_issue_ref};
 use crate::workiq::client::Tool;
 use crate::workiq::notice::clean_to;
 
@@ -340,8 +341,8 @@ impl Kind {
             }
             Kind::Plan => {
                 "`goal` (what the plan should do, in plain words) and `issue` (#N or \
-                 owner/repo#N, when it is for one); the plan is drafted for the card, and starts \
-                 only once your owner signs it off"
+                 owner/repo#N, or its address on another host, when it is for one); the plan is \
+                 drafted for the card, and starts only once your owner signs it off"
             }
             Kind::WorkerTask => {
                 "`worker`, `folder` (one of its folders, optional) and `text` (the task, in \
@@ -1375,10 +1376,11 @@ fn goal(value: Option<&Value>) -> Result<String, String> {
     Ok(redact(goal).0)
 }
 
-/// The issue a plan is for, as `#N` or `owner/repo#N`, when it names one: one the question or
+/// The issue a plan is for, in any of [`ISSUE_FORMS`], when it names one: one the question or
 /// the answer's own words name, by a number they say (`#12`, or in its link), in one of the
-/// owner's repositories or one they name; never one only what the answer quotes names (#1213),
-/// as its plan is drafted from it before the owner clicks anything.
+/// owner's repositories or one they name, with its host when it names one (#4430); never one
+/// only what the answer quotes names (#1213), as its plan is drafted from it before the owner
+/// clicks anything.
 fn issue(
     value: Option<&Value>,
     grounds: &Grounds,
@@ -1389,11 +1391,18 @@ fn issue(
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(text)) if text.trim().is_empty() => return Ok(None),
         Some(Value::String(text)) => text.trim().to_owned(),
-        Some(_) => return Err("issue is #N or owner/repo#N".into()),
+        Some(_) => return Err(format!("issue is {ISSUE_FORMS}")),
     };
-    let bare = text.strip_prefix('#').unwrap_or(&text);
-    let issue = crate::plan::NamedIssue::parse(bare).ok_or("issue is #N or owner/repo#N")?;
-    if let Some(repo) = issue.repo() {
+    let issue = parse_issue_ref(&text)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| format!("issue is {ISSUE_FORMS}"))?;
+    if let (Some(host), Some(repo)) = (issue.host(), issue.repo()) {
+        if !grounds.says(&format!("{host}/{repo}")) {
+            return Err(
+                "neither you nor the answer's own words name its repository on that host".into(),
+            );
+        }
+    } else if let Some(repo) = issue.repo() {
         let known = toolbox
             .repos
             .iter()
@@ -1838,10 +1847,25 @@ mod tests {
                 because,
                 json!({ "goal": goal, "issue": "acme/app#7" }),
             ),
+            // acme/app is the owner's, but nobody named the one on corp.ghe.com.
+            proposal(
+                "plan",
+                because,
+                json!({ "goal": goal, "issue": "corp.ghe.com/acme/app#12" }),
+            ),
             proposal("plan", because, json!({ "goal": goal, "issue": "#12" })),
         ]);
         let targets: Vec<String> = plans.iter().map(|a| a.act.target()).collect();
         assert_eq!(targets, ["plan for #12"], "{plans:#?}");
+
+        // One on another host keeps its host (#4430).
+        let address = "https://corp.ghe.com/acme/app/issues/12";
+        let asked = Grounds::new(&format!("Plan the work of {address} for me"), "", &[]);
+        let fields = json!({ "goal": goal, "issue": address });
+        let plan = proposal("plan", "Plan the work of", fields);
+        let plans = check(vec![plan], &asked, &tools, 3, 1, 6);
+        let targets: Vec<String> = plans.iter().map(|a| a.act.target()).collect();
+        assert_eq!(targets, ["plan for corp.ghe.com/acme/app#12"], "{plans:#?}");
 
         // gh signed out, a stopped worker, a server no folder offers: kept, saying what is
         // missing.

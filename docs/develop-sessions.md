@@ -241,11 +241,19 @@ request, the page draws the session's messages again. A number GitHub couldn't b
 is asked about again 10 minutes later. Without a GitHub tracker, the page links no `#N`, and
 nothing is asked.
 
+In a session of a project, a `#N` is the project's (see
+[Issues in a project's session](lead-sessions.md#issues-in-a-projects-session)). The page
+links it to the project's repository, on that repository's own host, whether or not it is the
+tracker's. When the project doesn't settle which repository it is in, the page links no `#N`
+rather than another repository's.
+
 A message mentions the `#N` the page links: `#` and a number of at most 9 digits that doesn't
 start with 0, not inside a word, an address, an HTML entity or `owner/repo#N`, and not in
 code. In `GET /api/develop/sessions/{id}`, `mentions_repo` is the repository its numbers are
-of (`null` without a tracker), and each message but an event (which shows as plain text) that
-mentions pull requests of it lists them in `pull_requests`. The page names them so only while
+of (`null` without a tracker; in a project's session the project's, as `host/owner/repo` when
+it isn't the tracker's, and `null` when the project doesn't settle it), and each message but
+an event (which shows as plain text) that mentions pull requests of it lists them in
+`pull_requests`. The page names them so only while
 `mentions_repo` is the repository it links `#N` to.
 
 ## Plans a lead drafts

@@ -751,7 +751,8 @@ pub(super) async fn draft_plan(
 /// [`draft_plan`] for the Inbox's handlers (see [`crate::inbox::actions::Planner`]): with
 /// `read`, the issue or work item `ask` names as a handler read it with its repository's
 /// account, which the drafter reads as it reads one it read itself, in an envelope of its own,
-/// and doesn't read again.
+/// and doesn't read again: only who can read an issue's repository is asked, for where its plan
+/// may be tracked.
 pub(super) async fn draft_plan_read(
     s: &Shared,
     ask: crate::plan_draft::Ask,
@@ -777,7 +778,8 @@ struct PageDraft<'a> {
 /// that touch the same work (#2309, see [`crate::plan_draft::open_issues`]), and the page can
 /// stop the draft (#4403).
 /// With `read`, the drafter uses the issue or work item already read by the handler
-/// (see [`draft_plan_read`]).
+/// (see [`draft_plan_read`]). An issue that could be in several of the project's repositories is
+/// asked about before a model runs (see [`crate::plan_draft::read_issue`]).
 async fn draft_plan_attached(
     s: &Shared,
     ask: crate::plan_draft::Ask,
@@ -911,19 +913,18 @@ async fn gather_for_draft(
             .map_err(|e| super::images::refused(format!("{e:#}")))?;
     }
     let model = model.with_images(crate::images::as_told(&ask.images, &told));
+    // The peers say which hosts the project's repositories are on.
+    s.agent.settle_peers().await;
+    let peers = s.agent.peers();
     // An issue or work item it can't read is refused by its field, so the page says why there.
-    // One a handler read already isn't read again.
-    let issue = match (&ask.issue, read) {
-        (Some(_), Some(read)) => Some(read),
-        (Some(n), None) => Some(plan_draft::read_issue(&profile, n).await.map_err(|e| {
+    let found = plan_draft::read_issue(&profile, &ask, project.as_ref(), &peers, read)
+        .await
+        .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("{e:#}"), "field": "issue" })),
             )
-        })?),
-        (None, _) => None,
-    };
-    s.agent.settle_peers().await;
+        })?;
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
     let linked = linked_clones(s, &profile);
@@ -958,7 +959,7 @@ async fn gather_for_draft(
         attached,
         offers,
         open_issues,
-        ..ask.request(issue)
+        ..ask.request_found(found)
     };
     Ok(Gathered {
         profile,

@@ -194,7 +194,11 @@ impl Tracker {
 
     /// The board items of those of `contents` (issues and pull requests, by node id)
     /// that are on the board, by content id. None when GitHub can't say.
-    async fn board_items(&self, board: &Board, contents: &[&String]) -> HashMap<String, String> {
+    pub(super) async fn board_items(
+        &self,
+        board: &Board,
+        contents: &[&String],
+    ) -> HashMap<String, String> {
         const QUERY: &str = "query BoardItems($ids: [ID!]!) { nodes(ids: $ids) { \
             ... on Issue { id projectItems(first: 50) { nodes { id project { id } } } } \
             ... on PullRequest { id projectItems(first: 50) { nodes { id project { id } } } } } }";

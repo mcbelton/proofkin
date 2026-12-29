@@ -40,6 +40,7 @@ impl Tracker {
             board: None,
             board_problem: None,
             board_scope: None,
+            elsewhere: Arc::default(),
         };
         if let Some(project) = tracker.config.project.clone() {
             match tracker.open_board(&project).await {
@@ -166,12 +167,64 @@ impl Tracker {
         }
     }
 
-    fn issue_fields(&self) -> String {
+    /// The API with the account the issues of `repo` on the tracker's host are reached with, when
+    /// that isn't the tracker's account.
+    pub(super) async fn other_api(&self, repo: &str) -> Result<Option<Arc<dyn Api>>> {
+        if repo.eq_ignore_ascii_case(&self.config.repo) {
+            return Ok(None);
+        }
+        self.api.of_repo(repo).await
+    }
+
+    /// The node id of the account issue `id` is assigned to: the one its repository is reached
+    /// with.
+    pub(super) fn assignee(&self, id: &str) -> String {
+        let elsewhere = self.elsewhere.lock().unwrap();
+        let viewer = elsewhere.get(id).and_then(|issue| issue.viewer.clone());
+        viewer.unwrap_or_else(|| self.viewer.clone())
+    }
+
+    /// Notes which of `issues` and their sub-issues are in other repositories, for the changes
+    /// made to them. `issues` were read as `viewer`, when that isn't the tracker's account.
+    fn note_elsewhere<'a>(&self, issues: impl Iterator<Item = &'a Issue>, viewer: Option<&str>) {
+        let own = |issue: &Issue| issue.repo.eq_ignore_ascii_case(&self.config.repo);
+        let mut elsewhere = self.elsewhere.lock().unwrap();
+        for issue in issues {
+            for sub in issue.subs.iter().filter(|sub| !own(sub)) {
+                elsewhere
+                    .entry(sub.id.clone())
+                    .or_insert_with(|| Elsewhere {
+                        repo: sub.repo.clone(),
+                        viewer: None,
+                    });
+            }
+            if !own(issue) {
+                let read = Elsewhere {
+                    repo: issue.repo.clone(),
+                    viewer: viewer.map(str::to_owned),
+                };
+                elsewhere.insert(issue.id.clone(), read);
+            }
+        }
+    }
+
+    /// The repository of the issue `op` changes, when it isn't the tracker's.
+    fn changes_in(&self, op: &Op) -> Option<String> {
+        let id = ["subjectId", "issueId", "assignableId", "labelableId", "id"]
+            .iter()
+            .find_map(|key| op.input.get(key)?.as_str())?;
+        let elsewhere = self.elsewhere.lock().unwrap();
+        Some(elsewhere.get(id)?.repo.to_ascii_lowercase())
+    }
+
+    /// The fields read of an issue, with its item on the board when the tracker's account reads
+    /// it (`own`): GitHub answers nothing to an account that may not read boards.
+    fn issue_fields(&self, own: bool) -> String {
         let mut fields =
             "id number title url state stateReason timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { id } } } body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
                           subIssues(first: 100) { nodes { id number title url state stateReason body repository { nameWithOwner } } }"
                 .to_owned();
-        if let Some(board) = &self.board {
+        if let Some(board) = self.board.as_ref().filter(|_| own) {
             let status = board
                 .status
                 .as_ref()
@@ -309,18 +362,25 @@ impl Tracker {
             return Ok((found, missing));
         }
         let (owner, name) = repo.split_once('/').unwrap_or_default();
-        let fields = self.issue_fields();
+        let other = self.other_api(repo).await?;
+        let fields = self.issue_fields(other.is_none());
+        let viewer = if other.is_some() {
+            "viewer { id } "
+        } else {
+            ""
+        };
         let wanted: std::collections::BTreeSet<u64> = numbers.iter().copied().collect();
         let query = format!(
-            "query Issues($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }}",
+            "query Issues($owner: String!, $name: String!) {{ {viewer}repository(owner: $owner, name: $name) {{ {} }} }}",
             wanted
                 .iter()
                 .map(|n| format!("n{n}: issue(number: {n}) {{ {fields} }}"))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let reply = self
-            .api
+        let reply = other
+            .as_ref()
+            .unwrap_or(&self.api)
             .graphql(&query, json!({ "owner": owner, "name": name }))
             .await?;
         for n in &wanted {
@@ -340,6 +400,17 @@ impl Tracker {
                     };
                     missing.insert(*n, missed);
                 }
+            }
+        }
+        let viewer = reply.data.pointer("/viewer/id").and_then(Value::as_str);
+        self.note_elsewhere(found.values(), viewer.filter(|_| other.is_some()));
+        if let Some(board) = self.board.as_ref().filter(|_| other.is_some()) {
+            let ids: Vec<String> = found.values().map(|issue| issue.id.clone()).collect();
+            let on_board = self
+                .board_items(board, &ids.iter().collect::<Vec<_>>())
+                .await;
+            for issue in found.values_mut() {
+                issue.item = on_board.get(&issue.id).cloned();
             }
         }
         Ok((found, missing))
@@ -372,6 +443,11 @@ impl Tracker {
             .await?
             .remove(&number)
             .ok_or_else(|| anyhow!("there is no issue #{number} in {}", self.config.repo))?;
+        Ok(self.for_draft(issue))
+    }
+
+    /// What a drafter reads of `issue` of the tracker repository.
+    pub(super) fn for_draft(&self, issue: Issue) -> IssueForDraft {
         let parent = issue.parent.map(|number| match &issue.parent_repo {
             Some(repo) if !repo.eq_ignore_ascii_case(&issue.repo) => NamedIssue::Qualified {
                 repo: repo.clone(),
@@ -379,11 +455,11 @@ impl Tracker {
             },
             _ => NamedIssue::Local(number),
         });
-        Ok(IssueForDraft {
+        IssueForDraft {
             text: issue_text(&self.config.repo, &issue),
             parent,
             labels: issue.labels,
-        })
+        }
     }
 
     /// Runs `ops` (in order, `BATCH` to a request); each one's result by position.
@@ -422,7 +498,9 @@ impl Tracker {
     /// position, or why it has no answer: one GitHub refused for a secondary rate limit,
     /// alone or with its request, fails with [`api::RateLimited`]. A request that creates
     /// content waits for the account's [`Pacer`] as `wait` says (see [`Tracker::send`]): the
-    /// changes of one it holds back fail with [`HeldBack`].
+    /// changes of one it holds back fail with [`HeldBack`]. Changes to the issues of a
+    /// repository reached with another account go in requests of their own, with that account
+    /// (see [`Tracker::other_api`]).
     async fn answer_ops_in(
         &self,
         name: &str,
@@ -430,8 +508,35 @@ impl Tracker {
         size: usize,
         wait: Wait,
     ) -> Vec<Result<Answer>> {
+        let mut repos: Vec<Option<String>> = ops.iter().map(|op| self.changes_in(op)).collect();
+        let mut others: BTreeMap<String, Option<Result<Arc<dyn Api>>>> = BTreeMap::new();
+        for name in repos.iter().flatten() {
+            if !others.contains_key(name) {
+                let api = self.other_api(name).await.transpose();
+                others.insert(name.clone(), api);
+            }
+        }
+        for repo in &mut repos {
+            repo.take_if(|name| others[name].is_none());
+        }
         let mut results = Vec::with_capacity(ops.len());
-        for chunk in ops.chunks(size.max(1)) {
+        while results.len() < ops.len() {
+            let start = results.len();
+            let repo = &repos[start];
+            let together = repos[start..]
+                .iter()
+                .take(size.max(1))
+                .take_while(|other| *other == repo)
+                .count();
+            let chunk = &ops[start..start + together];
+            let api = match repo.as_ref().and_then(|name| others[name].as_ref()) {
+                None => &self.api,
+                Some(Ok(api)) => api,
+                Some(Err(e)) => {
+                    results.extend(chunk.iter().map(|_| Err(anyhow!("{e:#}"))));
+                    continue;
+                }
+            };
             let mut vars = serde_json::Map::new();
             let (mut decl, mut body) = (Vec::new(), Vec::new());
             for (i, op) in chunk.iter().enumerate() {
@@ -452,7 +557,7 @@ impl Tracker {
                 .filter(|op| pace::creates_content(op.field))
                 .count();
             let sent = self
-                .send(&query, Value::Object(vars), chunk.len(), content, wait)
+                .send(api, &query, Value::Object(vars), chunk.len(), content, wait)
                 .await;
             // Even one GitHub answered with an error may have made some of its changes.
             if chunk.iter().any(|op| cache::changes_items(op.field)) {
@@ -487,21 +592,27 @@ impl Tracker {
         results
     }
 
-    /// Sends mutation `query` of `ops` mutations, `content` of which create content, once
-    /// the account's [`Pacer`] lets it go, waiting for it as `wait` says: one it would hold
+    /// Sends mutation `query` of `ops` mutations, `content` of which create content, with `api`
+    /// once its account's [`Pacer`] lets it go, waiting for it as `wait` says: one it would hold
     /// back longer isn't sent, and fails with [`HeldBack`]. A secondary rate limit GitHub
     /// refuses it, or one of its mutations, for holds all content creation with the account
     /// until GitHub's retry-after (or for a backoff).
     async fn send(
         &self,
+        api: &Arc<dyn Api>,
         query: &str,
         vars: Value,
         ops: usize,
         content: usize,
         wait: Wait,
     ) -> Result<Reply> {
-        let Some(pacer) = &self.pacer else {
-            return self.api.graphql(query, vars).await;
+        let pacer = if Arc::ptr_eq(api, &self.api) {
+            self.pacer.clone()
+        } else {
+            api.pacer()
+        };
+        let Some(pacer) = pacer else {
+            return api.graphql(query, vars).await;
         };
         let by = match wait {
             Wait::Paced => None,
@@ -516,7 +627,7 @@ impl Tracker {
                 }
             }
         }
-        let reply = self.api.graphql(query, vars).await;
+        let reply = api.graphql(query, vars).await;
         let limited = match &reply {
             Err(e) => e.downcast_ref::<api::RateLimited>().cloned(),
             Ok(reply) => (0..ops).find_map(|i| reply.rate_limited(&format!("m{i}"))),

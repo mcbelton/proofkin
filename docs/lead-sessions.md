@@ -78,7 +78,18 @@ The pane above the text box has:
   learns its repositories in the order their changes land, with the folders linked to each,
   and drafts and runs plans for it (`project:`), each step in the repository it changes and
   their pull requests in that order. Choosing one picks a **Folder** linked to one of its
-  repositories; a project's **Lead** button in Settings opens a new session on it.
+  repositories; a project's **Lead** button in Settings opens a new session on it. An issue you
+  name in it is the project's (see
+  [Issues in a project's session](#issues-in-a-projects-session)). <a id="issues-in-a-project"></a>The
+  lead reads and names a project's issues as a plan does
+  ([which issue `issue=` and `track:` mean](plans.md#projects-an-app-of-several-repositories)):
+  `corp.ghe.com/acme/app#497` or its URL `https://corp.ghe.com/acme/app/issues/497` is read on
+  that host with the account connected to `acme/app`, and `acme/app#497` naming a repository of
+  the project is read on that repository's host. In a session on a project, a bare `#497` is
+  the project's tracker's issue, or its only repository's when it has no tracker, never a
+  repository outside the project. When it is neither, the lead asks which repository. An issue
+  of a repository with no connected account isn't read
+  ([issues and their accounts](repository-accounts.md#issues-and-their-accounts)).
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
   running, resuming and keeping plans, cancelling tasks and automatic resumes, holding a
   pull request's merge, reviewing pull requests, moving, pausing and resuming steps,
@@ -245,7 +256,7 @@ the page doesn't need the answer's tool result or the start event
 | --- | --- |
 | `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits, whether a lead runs on this agent with the profile's own sign-in (`here`: see [A new session's lead](develop-sessions.md#a-new-sessions-lead)) and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name`, its `repo` and that repository's `slug` and `host`). |
 | `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](plans.md#projects-an-app-of-several-repositories) it plans in. |
-| `GET /api/develop/sessions/{id}` | Shows a session's messages, each answer with the lead tool calls its turn made (`tools`: each with its `name`, `arguments` and `result`, and `error`, true for a call that failed, was refused, timed out or hadn't answered when the turn ended; see [what each turn called](develop-sessions.md#what-each-turn-called)), its running turn's live status, the plans its lead is drafting in the background (`drafting`: each with its `id`, the `issue` it is for, if any, and `started_ms`; see [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)), the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](develop-sessions.md#what-each-turn-cost)). `mentions_repo` is the repository the `#N` in its messages are numbers of (the tracker's; `null` without one), and each message but an event that mentions pull requests of it lists them in `pull_requests` (see [Pull requests a message names](develop-sessions.md#pull-requests-a-message-names)). |
+| `GET /api/develop/sessions/{id}` | Shows a session's messages, each answer with the lead tool calls its turn made (`tools`: each with its `name`, `arguments` and `result`, and `error`, true for a call that failed, was refused, timed out or hadn't answered when the turn ended; see [what each turn called](develop-sessions.md#what-each-turn-called)), its running turn's live status, the plans its lead is drafting in the background (`drafting`: each with its `id`, the `issue` it is for, if any, and `started_ms`; see [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)), the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](develop-sessions.md#what-each-turn-cost)). `mentions_repo` is the repository the `#N` in its messages are numbers of (the tracker's, or in a project's session the project's; `null` when there is none), and each message but an event that mentions pull requests of it lists them in `pull_requests` (see [Pull requests a message names](develop-sessions.md#pull-requests-a-message-names)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
 | `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](develop-sessions.md). |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?, "attachments"?}`; the lead's turn answers it, one turn at a time. `images` and `attachments` go to the lead's runner with that turn only (see [Attachments in a message](web-ui.md#attachments-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each image. |
@@ -330,7 +341,9 @@ kept plans change.
     its whole output, with secrets redacted, cut at 20,000 characters. A plan or step that
     isn't there is an error that says so, naming the plan's steps.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
-  - `read_issue`: an issue on GitHub with its sub-issues and needs.
+  - `read_issue`: an issue on GitHub with its sub-issues and needs, named as `#N`,
+    `owner/repo#N`, `host/owner/repo#N` or by its address (see
+    [Issues in a project's session](#issues-in-a-projects-session)).
   - `read_pull_request`: a pull request's state, the files it changes with their status,
     additions and deletions (every one, or the first page of a long list, which `files_note`
     says how to list on), its checks (with the failing job's log as a CI-fix round shows
@@ -454,6 +467,53 @@ kept plans change.
   - A message is at most 20,000 characters.
   - An answer is cut to 40,000 characters.
   - Each tool result kept with an answer is cut to 4,000 characters.
+
+## Issues in a project's session
+
+In a session of a [project](plans.md#projects-an-app-of-several-repositories), an issue you
+name is the project's (#4430), read on its repository's host with the account connected to that
+repository. `read_issue`, `close_issue` and `run_plan_after` take each form:
+
+| You write | The issue |
+| --- | --- |
+| `#497` | In the project's tracker, or, when the project names none, in its only repository. Never one outside the project, this agent's own tracker included. |
+| `acme/app#497` | In that repository of the project, on its host. A repository outside the project is on the host the project's plans are tracked on, as in a plan. |
+| `corp.ghe.com/acme/app#497` | On the host it names. |
+| `https://corp.ghe.com/acme/app/issues/497` | The same, from the issue's address. |
+
+- When the project doesn't settle which repository it is (it names no tracker and has several
+  repositories, or has `acme/app` on two hosts), nothing is read. The lead is told the
+  references it could be, and asks you which one you mean.
+- When no connected account can read the issue, the lead says what to connect. It doesn't
+  read another repository's issue of the same number.
+- The lead names the issue in full, as `corp.ghe.com/acme/app#497`, in its answers and in the
+  plans it writes, so it can't be taken for the same number on another host.
+- For a private issue, `read_issue` also says which of this agent's trackers its text may not
+  go to (`keep_its_text_out_of`), each with why. The lead is told to keep the issue's title,
+  text and comments out of the issues it files and the plans it tracks there, and to name the
+  issue instead. Once it has read such an issue, filing an issue in one of those trackers, or
+  running a plan, posting a review or closing an issue with a note there, waits for your
+  approval, even in a session acting on its own. So does running a plan with a step whose issue
+  (`issue=`) is in such a repository, wherever the plan is tracked, or one that opens a pull request
+  in such a repository, even with `track: off`. The approval names the private
+  issue. Proofkin doesn't compare the words themselves: check that they say nothing of it before
+  you approve. The board (`board_items`) and a draft count as `read_issue` does: once the lead has
+  seen a private issue's title on the board, or had a plan drafted for one, these wait too. So do
+  the sub-issues and needs `read_issue` lists with an issue, whichever repositories they are in.
+- A work repository's issues stay on managed machines. Once the lead has read one, running a plan,
+  resuming a run or moving a step waits for your approval when a step may run on a peer whose
+  machine is personal or not known to be managed, even your own peer and in a session acting on its
+  own: the lead's words may tell of the issue without naming it. The approval names the issue and
+  the peers. Steps in a work repository's folder never go to such peers, so they don't make it wait.
+- When the turn runs [on a peer](#a-lead-on-a-peer) whose machine may not have the issue's
+  text, or the title of a sub-issue or need of it, `read_issue` is refused there, and so is
+  `board_items` when the tracker's issues may not go there. A session
+  that has read such an issue runs no more turns on that peer, as each turn sends the session's
+  messages: the turn is refused, naming the issue, before anything is sent. Run it on this agent
+  or on a peer that may have it, or start a new session.
+
+Without a project, `#497` is an issue of this agent's tracker, `acme/app#497` one of that
+repository, and a form that names its host is read on that host.
 
 ## A lead on a peer
 
@@ -585,7 +645,9 @@ on everything the boss runs, whoever started it, and keeps it going between your
     request step carried and merged, naming that pull request), or an issue whose sub-issues
     are all closed, in its tracker or one of those runs' issues, saying how its Done when is
     met. An issue with an open sub-issue, any other issue, or one whose pull request hasn't
-    merged, isn't closed.
+    merged, isn't closed. Each pull request is looked up on its repository's own host, with the
+    account connected to it there; name one as `corp.ghe.com/acme/app#12` when this agent links
+    `acme/app` on several hosts.
 
   Under **Ask me first**, each is a card with **Approve** and **Reject…**, as the lead's
   other changes are; under **Act on its own**, it is made at once. Either way it is in the
@@ -741,7 +803,8 @@ When GitHub can't be asked, the request keeps waiting, with the error on its car
   going or has no automatic resume coming.
 - **`run_plan_after`** keeps a plan, checked as `run_plan` checks it, until issue #N
   closes as completed (`issue`) or pull request #M merges (`pull_request`), in the
-  tracker's repository or the session's folder's (or `repo`). This replaces scripts that
+  tracker's repository (in a project's session, the project's) or the session's folder's
+  (or `repo`). This replaces scripts that
   start one plan after another's work lands. One already closed as completed or merged
   starts the plan at once; one closed otherwise refuses it. The plans are kept in the
   profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
@@ -763,7 +826,9 @@ When GitHub can't be asked, the request keeps waiting, with the error on its car
   - The folder's [plan conventions](plan-conventions.md) decide `checks:`, `verify=`, squads
     and models. The skill's own example applies only where a folder has none.
     `issue=#N` goes on the step that does the work, so that step gets the issue's text and
-    comments. A repository skill never replaces `implement-change` or `code-review`: the
+    comments. In a project's session it is the issue's full name
+    (`issue=corp.ghe.com/acme/app#497`). A repository skill never replaces
+    `implement-change` or `code-review`: the
     folder's skills go with every step in it anyway
     ([Repository skills](lifecycle.md)).
   - A drafted plan goes to you as drafted. The lead changes it only for the plan check's

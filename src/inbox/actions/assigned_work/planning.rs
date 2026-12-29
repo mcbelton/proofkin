@@ -122,7 +122,7 @@ pub(in crate::inbox::actions) async fn draft(
     if members.is_empty() {
         return Err(no_members(&repo));
     }
-    let (issue, mut reply) = named_for(named, &repo)?;
+    let (issue, mut reply) = named_for(profile, named, &repo)?;
     let proposed = proposal.text.trim();
     let read = ItemText {
         text: with_proposed(&work.text, proposed),
@@ -406,18 +406,20 @@ fn listed(members: &[String]) -> String {
 }
 
 /// How plan drafting names the issue or work item `named`, work of `repo` (`host/slug`):
-/// `owner/repo#N`, or `ado:<organization>/<project>#N`; and where its reply goes:
+/// `owner/repo#N` (with its host when that isn't the profile's), or
+/// `ado:<organization>/<project>#N`; and where its reply goes:
 /// `{"repo", "issue"}` in the issue's own repository, or `{"repo", "work_item"}` in `repo`,
 /// whose project the work item is in.
-fn named_for(named: &Ref, repo: &str) -> Result<(String, Value), String> {
+fn named_for(profile: &Profile, named: &Ref, repo: &str) -> Result<(String, Value), String> {
     match named {
         Ref::Issue {
             repo: issues,
             number,
         } => {
-            let slug = issues.split_once('/').map_or("", |(_, slug)| slug);
+            let (host, slug) = issues.split_once('/').unwrap_or_default();
             let reply = json!({ "repo": issues, "issue": number });
-            Ok((format!("{slug}#{number}"), reply))
+            let issue = crate::tracker::named_on(profile, host, slug, *number);
+            Ok((issue.to_string(), reply))
         }
         Ref::WorkItem { id, .. } => {
             let (host, slug) = repo.split_once('/').unwrap_or_default();

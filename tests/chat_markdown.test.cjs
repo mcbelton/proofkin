@@ -435,9 +435,14 @@ function issueCases() {
   // In a heading, a list and a table too.
   const blocks = bubble(p, "### About #3\n\n- #4\n\n| a |\n|---|\n| #5 |");
   assert.deepEqual(walk(blocks, (n) => n.tagName === "A").map((a) => a.firstChild.textContent), ["#3", "#4", "#5"]);
+  // A tracker on another GitHub host has its issues there (#4430), not github.com's of that number.
+  p.setTracker({ linked: true, tracker: { repo: "acme/app", host: "corp.ghe.com" } });
+  assert.deepEqual(walk(bubble(p, "Fixes #12"), (n) => n.tagName === "A").map((a) => [a.textContent, a.getAttribute("href")]),
+    [["#12 (corp.ghe.com)", "https://corp.ghe.com/acme/app/issues/12"]]);
   // No tracker, one not linked, or a name that isn't a GitHub repository: #N is text.
   for (const tracker of [null, { linked: false, signed_in: true, tasks: { repo: "acme/tasks" } },
     { linked: false, signed_in: true, tracker: { repo: "acme/app" } },
+    { linked: true, tracker: { repo: "acme/app", host: "evil.com/x?y" } },
     { linked: true, tracker: { repo: "javascript:alert(1)//x" } }, { linked: true, tracker: { repo: "evil.com/x?y" } },
     { linked: true, tracker: {} }]) {
     p.setTracker(tracker);

@@ -1043,8 +1043,8 @@ const planDesigner = (() => {
       issue.value = planText.valuesOf(s, "issue")[0] ?? "";
       issue.addEventListener("change", () => {
         const value = issue.value.trim();
-        const named = value ? planText.namedIssue(value) : null;
-        change(d, "issue", value && !named ? { error: "Give an issue as #12 or owner/repo#12" }
+        const named = value ? planText.namedIssue(value) ?? planText.hostedIssue(value) : null;
+        change(d, "issue", value && !named ? { error: "Give an issue as #12, owner/repo#12 or its address" }
           : setOption(d.opts.getText(), s.id, "issue", named ? planText.issueRef(named) : null), issue);
       });
       fields.push(field(d, "issue", "Issue", issue, "The issue it works on: it gets the issue's text"));

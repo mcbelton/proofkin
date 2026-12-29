@@ -1,0 +1,68 @@
+{
+  "claims": [
+    {
+      "id": "ISSUE-HOST-UNCONNECTED-4430",
+      "area": "tracker",
+      "claim": "A tracker's account is never used for another repository connected to no account on a host other than the profile's: reading its issues fails, saying to connect it, and asks no host (issue #4430).",
+      "tests": [
+        "lib::tracker::mapping::a_trackers_account_never_reaches_a_repository_connected_to_none_on_another_host"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-OWN-PRIVATE-4430",
+      "area": "tracker",
+      "claim": "A run on a private repository's issue (track:) with a step on a public repository's issue is refused by the plan check and as it starts, since what its steps answer would be posted there (issue #4430).",
+      "tests": [
+        "lib::tracker::guard::a_run_on_a_private_issue_never_writes_to_its_steps_public_one"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-RESUME-KEPT-4430",
+      "area": "tracker",
+      "claim": "A run that resumes, or goes on after a restart, is checked with the step issues it was given when it started, so one on a private issue is refused in a public tracker even when its project has the issue's number elsewhere now; an issue the run made for a step in its own tracker isn't one it was given (issue #4430).",
+      "tests": [
+        "lib::tracker::guard::a_resumed_run_is_checked_with_the_step_issues_it_kept"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-BARE-STEP-4430",
+      "area": "plans",
+      "claim": "In a project, a step's bare issue number is in the project's tracker or its only repository, whichever repository the run's own issue (track:) is in; when the project settles neither, it is asked (issue #4430).",
+      "tests": [
+        "lib::tracker::issue_refs::a_bare_number_in_a_project_is_its_trackers_else_its_only_repositorys_else_asked"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-PEERS-4430",
+      "area": "develop",
+      "claim": "Once a lead session has read a work repository's issue, a plan that may run on a peer whose machine isn't known to be managed waits for the owner's approval, even in a session acting on its own and on the owner's own peer, and when the plan doesn't name the issue (issue #4430).",
+      "tests": [
+        "lib::ui::develop::changes::after_a_work_issue_a_lead_on_its_own_asks_before_a_plan_runs_on_an_unmanaged_peer"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-PULLS-4430",
+      "area": "develop",
+      "claim": "Once a lead session has read a private issue, a plan that opens a pull request in a repository the issue's text may not go to waits for the owner's approval, even with track: off and in a session acting on its own (issue #4430).",
+      "tests": [
+        "lib::ui::develop::changes::after_a_private_issue_a_lead_on_its_own_asks_before_an_untracked_plan_opens_a_public_pull_request"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-WAIT-ACCOUNT-4430",
+      "area": "develop",
+      "claim": "Whether an issue a wait names as owner/repo closed is asked with the account connected to that repository, or the profile's when it is connected to none (issue #4430).",
+      "tests": [
+        "lib::ui::develop::github::an_issues_state_by_owner_and_name_is_asked_with_its_repositorys_account"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-UI-PROJECT-4430",
+      "area": "ui",
+      "claim": "In a project's plan, the tracking line says a bare issue number is where the project has it, even beside a tracker: line, and doesn't look it up in that tracker (issue #4430).",
+      "tests": [
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    }
+  ]
+}

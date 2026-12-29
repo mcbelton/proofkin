@@ -1140,7 +1140,14 @@ tracker link has no exception. It holds for every plan kind, and for all a run w
 issue, its step issues and their comments, its plan record, and the issues its plan names for
 its steps (`issue=owner/repo#N`). So do the [performance fixes](commands.md#performance-tests-perf) you
 file from a run once it ended: they go where the run is tracked, and the guard reads who can
-read again first, refusing them with the error and fixes it would refuse the run with.
+read again first, refusing them with the error and fixes it would refuse the run with. The
+repository of each issue a step works on, and of the run's own issue (`track:`), counts as one the
+run works in, even when no step's folder is in it (#4430): the steps read the issue, and what they
+answer goes to the run's issues. So a step on a private repository's issue is refused in a public
+tracker, and also beside a step on a public repository's issue, which the run would comment on; so
+is a run on a private repository's issue with such a step. A run that resumes, or goes on after a
+restart, is checked with the step issues it was given when it started too, wherever its project
+has their numbers now.
 
 - **The plan check** says each problem as an error, with its fixes: track the repository in its
   own issues (`proofkin tracker link own --repo <repository>`), map it to a tracker
@@ -1343,7 +1350,10 @@ When a run is tracked:
   them (`Refs: acme/shop#15` trailers), `repo branches` and the
   web UI show them, and a pull request from the branch **closes** them, every one a step of
   the plan names with `issue=` (`Closes #15` in
-  its own repository or `Closes acme/shop#15` in another). GitHub links the pull request
+  its own repository or `Closes acme/shop#15` in another), when the pull request is on that
+  issue's host: on another host, `acme/shop#15` would be another issue, so neither the commit
+  nor the pull request names it there (#4430). The title of an issue in a repository that isn't
+  public titles commits and pull requests in that repository only. GitHub links the pull request
   to the issues and closes them when it merges. The run's
   issue waits *In review* until then (or, if it has other open sub-issues, where it was)
   and is closed once all its sub-issues are (checked every 10 minutes by a running

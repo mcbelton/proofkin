@@ -132,6 +132,7 @@ mod comments;
 mod continuations;
 mod filing;
 mod guard;
+mod issue_refs;
 mod issues;
 mod items;
 mod linking;
@@ -147,7 +148,7 @@ mod source;
 mod suggest;
 mod superseding;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod texts;
 mod tracking;
 
@@ -166,8 +167,15 @@ use comments::{
     unmarked, with_model,
 };
 pub use filing::{Filed, IssueToFile};
-pub(crate) use guard::UNRESOLVED as REPO_UNKNOWN;
 pub use guard::{PrivacyRefusal, REFUSED_BY, Readers, problems as guard_problems, refused};
+pub(crate) use guard::{UNRESOLVED as REPO_UNKNOWN, own_tracker, trackers_written};
+pub use issue_refs::{
+    ISSUE_FORMS, IssuePlaces, IssueRead, IssueResolver, ResolvedIssue, parse_issue_ref,
+};
+pub(crate) use issue_refs::{
+    SavedIssue, issues_api, issues_in_run, issues_may_go_to_peer, issues_of_plan, named_on,
+    repo_of_issue, repo_on, saved_issues,
+};
 pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
 pub use items::{
     IssueDetail, Item, ItemState, Items, ItemsRead, Need, SubIssue, SubIssueTree, TREE_DEPTH,
@@ -176,13 +184,13 @@ pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_for_run, open_repo,
     plans_repository, prepare_link, run_repository, unlink, work_repo_warning,
 };
-pub(crate) use linking::{check_issue_destination, plans_tracker, run_tracker};
+pub(crate) use linking::{check_issue_destination, plans_tracker, run_tracker, unnamed_tracker};
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
     TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, project_tracked_in,
     work_repositories,
 };
-pub(crate) use mapping::{parse_named_repository, wait_credentials};
+pub(crate) use mapping::{own_host, parse_named_repository, wait_credentials};
 use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
@@ -207,6 +215,7 @@ pub use superseding::{
     settle_superseded, superseded_by, superseded_in, superseded_runs,
 };
 pub use texts::IssueTexts;
+pub(crate) use texts::issues_given;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
 use tracking::{Kept, Msg, holds_m365};
 
@@ -662,6 +671,17 @@ pub struct Tracker {
     pub board_problem: Option<String>,
     /// The scope the account's token lacks for the board, when that is the problem.
     pub board_scope: Option<String>,
+    /// The issues it read of other repositories, by node id, which say with which account they
+    /// are changed (see [`Tracker::other_api`]).
+    elsewhere: Arc<std::sync::Mutex<HashMap<String, Elsewhere>>>,
+}
+
+/// An issue of another repository than the tracker's.
+#[derive(Debug, Clone)]
+struct Elsewhere {
+    repo: String,
+    /// The node id of the account it was read with, when that isn't the tracker's.
+    viewer: Option<String>,
 }
 
 /// The account's token lacks the scope the board needs.

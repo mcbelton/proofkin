@@ -176,7 +176,7 @@ pub struct LivePlan {
     pub plan: u64,
     pub run: String,
     pub priority: Priority,
-    /// The issues it works on, as `(owner/name, number)` (see [`plan_issues`]): its priority
+    /// The issues it works on, as `(owner/name, number)` (see [`live_issues`]): its priority
     /// follows the first's label.
     pub issues: Vec<(String, u64)>,
 }
@@ -560,70 +560,21 @@ fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|l| l.trim().eq_ignore_ascii_case(name))
 }
 
-/// The issue plan `plan` works on, as `(owner/name, number)`: the first of [`plan_issues`].
-pub fn plan_issue(plan: &Plan, default_repo: Option<&str>) -> Option<(String, u64)> {
-    plan_issues(plan, default_repo).into_iter().next()
-}
-
-/// The issues plan `plan` works on, as `(owner/name, number)`: the issue it tracks the run on
-/// (`track: #N`), then those its steps name (`issue=`), each once; a bare number is of
-/// `default_repo` (the plans' tracker repository, see [`crate::tracker::plans_repository`]).
-pub fn plan_issues(plan: &Plan, default_repo: Option<&str>) -> Vec<(String, u64)> {
-    let default_repo = default_repo.map(str::to_owned);
-    issues_in(plan, default_repo.clone(), |_| default_repo.clone())
-}
-
-/// The issues a plan that waits or runs works on (see [`plan_issues`]), as its run takes them: a
-/// bare number is of the repository that tracks the run (see
-/// [`crate::tracker::run_repository`]), which the one its steps work in may map to; for a run
-/// nothing tracks, of the one that step works in.
+/// The issues a plan that waits or runs works on, as `(owner/name, number)`, as its run takes
+/// them (see [`crate::tracker::issues_of_plan`]): those on the profile's own host, where Fix main
+/// first takes issues. One of the same name on another host is another issue.
 pub fn live_issues(
     profile: &Profile,
     plan: &Plan,
     peers: &[crate::agent::PeerInfo],
     squads: &crate::plan::SquadStore,
 ) -> Vec<(String, u64)> {
-    let works_in = |plan: &Plan| crate::tracker::work_repositories(profile, plan, peers, squads);
-    let tracker = crate::tracker::run_repository(profile, plan, &works_in(plan));
-    match tracker.ok().flatten() {
-        Some(repo) => plan_issues(plan, Some(&repo)),
-        None => issues_in(plan, None, |step| {
-            let alone = Plan {
-                steps: vec![step.clone()],
-                ..plan.clone()
-            };
-            works_in(&alone).one().map(|repo| repo.slug)
-        }),
-    }
-}
-
-/// [`plan_issues`], where a bare number is of `run_repo` in `track:`, and in a step of the
-/// repository `step_repo` gives.
-fn issues_in(
-    plan: &Plan,
-    run_repo: Option<String>,
-    step_repo: impl Fn(&crate::plan::Step) -> Option<String>,
-) -> Vec<(String, u64)> {
-    let run = plan.run_issue().map(|issue| (issue, run_repo));
-    let steps = plan.steps.iter().filter_map(|step| {
-        let issue = step.issue.as_ref()?;
-        let bare = issue.repo().is_none().then(|| step_repo(step)).flatten();
-        Some((issue, bare))
-    });
-    let mut issues: Vec<(String, u64)> = Vec::new();
-    for (issue, bare) in run.into_iter().chain(steps) {
-        let Some(repo) = issue.repo().or(bare.as_deref()) else {
-            continue;
-        };
-        let number = issue.number();
-        if !issues
-            .iter()
-            .any(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
-        {
-            issues.push((repo.to_owned(), number));
-        }
-    }
-    issues
+    let own = crate::tracker::own_host(profile);
+    crate::tracker::issues_of_plan(profile, plan, peers, squads)
+        .into_iter()
+        .filter(|issue| issue.repo.host.eq_ignore_ascii_case(&own))
+        .map(|issue| (issue.repo.slug, issue.number))
+        .collect()
 }
 
 /// The workflow run an issue's text names (`…/actions/runs/123…`): the first.
@@ -1920,6 +1871,14 @@ impl Intake<'_> {
             .await
     }
 
+    /// How a draft names issue `number` of `repo`, which this looks for on the profile's GitHub
+    /// host, whatever host the linked tracker is on.
+    fn draft_issue(&self, repo: &str, number: u64) -> NamedIssue {
+        let host = crate::tracker::github_host(self.profile)
+            .unwrap_or_else(|_| crate::profile::DEFAULT_GITHUB_HOST.to_owned());
+        crate::tracker::named_on(self.profile, &host, repo, number)
+    }
+
     /// Drafts and starts the plan of issue `number`, at its verdict's priority, while this agent
     /// still holds the issue (see [`Intake::still_holds`]), it still asks for one (see
     /// [`Intake::gone`]), no other plan works on it (see [`Intake::other_plan`]) and, for a real
@@ -1946,10 +1905,9 @@ impl Intake<'_> {
         };
         let ask = crate::plan_draft::Ask {
             goal: Some(goal),
-            issue: Some(crate::plan_draft::Subject::Issue(NamedIssue::Qualified {
-                repo: repo.to_owned(),
-                number,
-            })),
+            issue: Some(crate::plan_draft::Subject::Issue(
+                self.draft_issue(repo, number),
+            )),
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {

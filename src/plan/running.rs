@@ -1285,19 +1285,18 @@ pub(crate) async fn run_plan_reporting(
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
         let recipients = fresh_recipients(agent, ctx);
+        let squads = live.now();
         let own = super::own_peer::kept(plan, step);
+        let peers = agent.peers();
+        let in_words = super::managed::issue_in_words(plan, &peers, &squads, &recipients);
         let carries = super::managed::Carries {
             own,
             m365: own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
-            work: super::managed::work_given(
-                plan,
-                step,
-                &agent.peers(),
-                &recipients,
-                &ctx.issue_texts.get(&step.id),
-            ),
+            work: super::managed::work_given(plan, step, &peers, &recipients, |id| {
+                super::managed::work_issue(&ctx.issue_texts.get(id), &recipients)
+                    .or_else(|| in_words.clone())
+            }),
         };
-        let squads = live.now();
         let pr_routes = PullRequestRoutes::new(plan, &squads);
         pick_peer(
             agent,
@@ -2152,6 +2151,13 @@ pub(crate) async fn run_plan_reporting(
                                             true => own_recipients(agent, ctx),
                                             false => fresh_recipients(agent, ctx),
                                         };
+                                        let peers = agent.peers();
+                                        let in_words = super::managed::issue_in_words(
+                                            plan,
+                                            &peers,
+                                            &live.now(),
+                                            &recipients,
+                                        );
                                         let carries = super::managed::Carries {
                                             own,
                                             m365: own
@@ -2160,9 +2166,15 @@ pub(crate) async fn run_plan_reporting(
                                             work: super::managed::work_given(
                                                 plan,
                                                 step,
-                                                &agent.peers(),
+                                                &peers,
                                                 &recipients,
-                                                &ctx.issue_texts.get(&step.id),
+                                                |id| {
+                                                    super::managed::work_issue(
+                                                        &ctx.issue_texts.get(id),
+                                                        &recipients,
+                                                    )
+                                                    .or_else(|| in_words.clone())
+                                                },
                                             ),
                                         };
                                         super::managed::sign_off_refusal(
@@ -3036,20 +3048,32 @@ pub(crate) async fn run_plan_reporting(
                     task.join_retry = fan_in::join_retry(plan, step);
                     task.context_window = step.context_window.clone();
                     task.title = Some(crate::llm::title_of(step.own_text()));
+                    let repo = original
+                        .share
+                        .as_deref()
+                        .and_then(|f| peer.shares.iter().find(|s| s.name == f))
+                        .and_then(|s| s.repo.as_deref());
                     // A step working on an issue commits with the issue's title.
-                    task.subject = (ctx.issue_texts.get(&step.id).iter())
-                        .find(|t| t.works_on)
-                        .and_then(|t| crate::tracker::issue_title(&t.text))
-                        .map(crate::llm::title_of);
+                    task.subject = issue_subject(&ctx.issue_texts.get(&step.id), repo);
                     task.issues = if step.pr {
-                        let repo = original
-                            .share
-                            .as_deref()
-                            .and_then(|f| peer.shares.iter().find(|s| s.name == f))
-                            .and_then(|s| s.repo.as_deref());
-                        pr_task_issues(plan, original, &states, &peer.name, repo, &ctx.issues)
+                        let places = (ctx.owner_profile.as_ref())
+                            .filter(|_| plan.names_issues())
+                            .map(|profile| {
+                                let peers = agent.peers();
+                                crate::tracker::work_repositories(profile, plan, &peers, squads)
+                                    .issues
+                            });
+                        pr_task_issues(
+                            plan,
+                            original,
+                            &states,
+                            &peer.name,
+                            repo,
+                            &ctx.issues,
+                            places.as_ref(),
+                        )
                     } else {
-                        commit_issues(plan, original, &ctx.issues)
+                        commit_issues(plan, original, repo, &ctx.issues)
                     };
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
@@ -5147,9 +5171,41 @@ fn unshipped_refs(
     refs
 }
 
+/// The host of the repository `repo` (`owner/repo`, or `host/owner/repo` off github.com).
+fn host_of(repo: &str) -> &str {
+    crate::plan::split_tracker_host(repo)
+        .0
+        .unwrap_or(crate::github::default_host())
+}
+
+/// The title of the issue a step works on, among the `texts` its task gets, for its commit and
+/// pull request in `repo`, its folder's repository. A private repository's issue gives its title
+/// to its own repository only (#4430): a folder that links none pushes nothing.
+fn issue_subject(texts: &[super::IssueText], repo: Option<&str>) -> Option<String> {
+    let issue = texts.iter().find(|text| text.works_on)?;
+    let own = |repo: &str| {
+        let slug = crate::plan::split_tracker_host(repo).1;
+        host_of(repo).eq_ignore_ascii_case(&issue.host)
+            && (issue.issue.rsplit_once('#')).is_some_and(|(own, _)| own.eq_ignore_ascii_case(slug))
+    };
+    if !issue.public && !repo.is_none_or(own) {
+        return None;
+    }
+    crate::tracker::issue_title(&issue.text).map(crate::llm::title_of)
+}
+
 /// The worker also closes the issues in the branch's `Refs:` trailers, so keep already
-/// shipped work out of those too.
-fn commit_issues(plan: &Plan, step: &Step, issues: &crate::tracker::IssueRefs) -> Vec<String> {
+/// shipped work out of those too, and any on another host than `repo`, the folder's repository:
+/// there, they name other issues.
+fn commit_issues(
+    plan: &Plan,
+    step: &Step,
+    repo: Option<&str>,
+    issues: &crate::tracker::IssueRefs,
+) -> Vec<String> {
+    if repo.is_some_and(|repo| !issues.named_on(host_of(repo))) {
+        return Vec::new();
+    }
     let refs = issues.get(&step.id);
     if step.apply.is_empty() || refs.is_empty() {
         return refs;
@@ -5164,8 +5220,11 @@ fn commit_issues(plan: &Plan, step: &Step, issues: &crate::tracker::IssueRefs) -
 /// Then the issue each step whose work it holds names with `issue=` (#2561): those steps,
 /// and each step their `apply=` reaches, as a fan-in's that other members did, when the run's
 /// tracking gave that step none (an untracked run). `#N` is an issue of the plan's tracker,
-/// else of the folder's repository on `peer` (`repo`). Each step is looked up at send time,
-/// so issues made later are included too (#3611).
+/// else of the folder's repository on `peer` (`repo`), unless `places`, which has the
+/// repositories the plan's references name, says another. Each step is looked up at send time,
+/// so issues made later are included too (#3611). GitHub reads `owner/repo#N` on the pull
+/// request's own host, so an issue on another isn't among them (#4430): it would close the one
+/// of that name and number there.
 pub(crate) fn pr_task_issues(
     plan: &Plan,
     step: &Step,
@@ -5173,7 +5232,12 @@ pub(crate) fn pr_task_issues(
     peer: &str,
     repo: Option<&str>,
     issues: &crate::tracker::IssueRefs,
+    places: Option<&crate::tracker::IssuePlaces>,
 ) -> Vec<String> {
+    let here = repo.map(host_of);
+    if here.is_some_and(|here| !issues.named_on(here)) {
+        return Vec::new();
+    }
     let sources: Vec<_> = pr_sources(plan, step)
         .into_iter()
         .filter(|s| pr_commit(states.get(&s.id), peer).is_some())
@@ -5203,11 +5267,19 @@ pub(crate) fn pr_task_issues(
     for source in std::iter::once(step).chain(work) {
         let refs = issues.get(&source.id);
         if refs.is_empty() {
+            let place = places.and_then(|places| places.named(&source.id));
             if let Some(named) = &source.issue
-                && let Some(repo) = named.repo().or(local)
+                && !places.is_some_and(|places| places.unknown(&source.id))
+                && let Some(repo) = place.map(|p| p.slug.as_str()).or(named.repo()).or(local)
+                && place
+                    .map(|p| p.host.as_str())
+                    .or(named.host())
+                    .or(plan.tracking_host())
+                    .zip(here)
+                    .is_none_or(|(host, here)| host.eq_ignore_ascii_case(here))
                 && !plan
                     .run_issue()
-                    .is_some_and(|run| run.identity(local) == named.identity(local))
+                    .is_some_and(|run| run.same(named, local, plan.tracking_host()))
             {
                 let issue = format!("{repo}#{}", named.number());
                 if crate::tracker::valid_ref(&issue) {
@@ -5740,7 +5812,7 @@ mod tests {
         };
         let issues = crate::tracker::IssueRefs::default();
         let carried = |states: &BTreeMap<String, StepState>| {
-            pr_task_issues(&plan, &plan.steps[2], states, "bob", None, &issues)
+            pr_task_issues(&plan, &plan.steps[2], states, "bob", None, &issues, None)
         };
         // The work's issues are still to make: it carries its own.
         issues.set(refs(&[("ship", vec!["acme/app#4"])]));
@@ -5824,7 +5896,8 @@ mod tests {
         ]);
         let ship = &plan.steps[3];
         let untracked = crate::tracker::IssueRefs::default();
-        let carried = pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), &untracked);
+        let at = Some("acme/app");
+        let carried = pr_task_issues(&plan, ship, &states, "bob", at, &untracked, None);
         assert_eq!(carried, ["acme/app#2", "acme/lib#3"]);
         let asked = crate::pulls::Asked {
             by: "boss".into(),
@@ -5843,7 +5916,7 @@ mod tests {
             ("ship", &["acme/tracker#10"]),
         ]);
         assert_eq!(
-            pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), &tracked),
+            pr_task_issues(&plan, ship, &states, "bob", at, &tracked, None),
             [
                 "acme/tracker#10",
                 "acme/tracker#2",
@@ -5890,6 +5963,7 @@ mod tests {
             "carol",
             Some("acme/app"),
             &issues,
+            None,
         );
         let body = crate::pulls::description(&carried, "acme/app", &Default::default(), &[]);
         let mut closes: Vec<_> = body.lines().filter(|l| l.starts_with("Closes ")).collect();
@@ -5932,9 +6006,10 @@ mod tests {
             ("ship", &["acme/app#5"]),
         ]);
         let ship = &plan.steps[4];
-        let carried = |refs| pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), refs);
+        let at = Some("acme/app");
+        let carried = |refs| pr_task_issues(&plan, ship, &states, "bob", at, refs, None);
         assert_eq!(
-            commit_issues(&plan, &plan.steps[3], &issues),
+            commit_issues(&plan, &plan.steps[3], at, &issues),
             ["acme/app#4"]
         );
         assert_eq!(carried(&issues), ["acme/app#5", "acme/app#4"]);
@@ -5957,21 +6032,73 @@ mod tests {
         ]);
         let ship = &plan.steps[1];
         let untracked = crate::tracker::IssueRefs::default();
-        let on = |repo, issues| pr_task_issues(&plan, ship, &states, "bob", repo, issues);
+        let on = |repo, issues| pr_task_issues(&plan, ship, &states, "bob", repo, issues, None);
         assert_eq!(on(Some("acme/app"), &untracked), ["acme/app#7"]);
         assert_eq!(
             on(Some("git.example.com/acme/app"), &untracked),
             ["acme/app#7"]
         );
         assert!(on(None, &untracked).is_empty());
+        // GitHub reads `acme/app#7` on the pull request's own host, so an issue on another host
+        // isn't given to it, where it would close the one of that number there.
+        let hosted = Plan::parse(
+            "fix @bob:app issue=corp.ghe.com/acme/app#7 Fix it\n\
+             ship after fix pr @bob:app",
+        )
+        .unwrap();
+        let hosted_on = |repo| {
+            let ship = &hosted.steps[1];
+            pr_task_issues(&hosted, ship, &states, "bob", repo, &untracked, None)
+        };
+        assert_eq!(hosted_on(Some("corp.ghe.com/acme/app")), ["acme/app#7"]);
+        assert!(hosted_on(Some("acme/app")).is_empty());
         let tracked = step_refs(&[("fix", &["acme/app#7"]), ("ship", &["acme/app#8"])]);
         assert_eq!(on(Some("acme/app"), &tracked), ["acme/app#8", "acme/app#7"]);
         // Work its peer didn't commit isn't the pull request's.
         let mut elsewhere = states.clone();
         elsewhere.insert("fix".into(), committed("alice"));
         assert!(
-            pr_task_issues(&plan, ship, &elsewhere, "bob", Some("acme/app"), &untracked).is_empty()
+            pr_task_issues(
+                &plan,
+                ship,
+                &elsewhere,
+                "bob",
+                Some("acme/app"),
+                &untracked,
+                None
+            )
+            .is_empty()
         );
+    }
+
+    #[test]
+    fn a_private_issues_title_and_another_hosts_issues_stay_out_of_a_folders_commits() {
+        let text = |public| crate::plan::IssueText {
+            host: "corp.ghe.com".to_owned(),
+            public,
+            ..crate::plan::IssueText::works_on(
+                "acme/app#497",
+                "acme/app#497 Rotate the corp signing keys\n\nThe keys are a year old.",
+            )
+        };
+        let title = Some("Rotate the corp signing keys".to_owned());
+        for (repo, private) in [
+            (Some("corp.ghe.com/Acme/App"), title.clone()),
+            (None, title.clone()),
+            (Some("acme/app"), None),
+            (Some("corp.ghe.com/acme/site"), None),
+        ] {
+            assert_eq!(issue_subject(&[text(false)], repo), private, "{repo:?}");
+            assert_eq!(issue_subject(&[text(true)], repo), title, "{repo:?}");
+        }
+
+        let plan = Plan::parse("fix @bob:app issue=#497 Fix it").unwrap();
+        let issues = step_refs(&[("fix", &["acme/app#497"])]);
+        issues.on_host("corp.ghe.com");
+        let refs = |repo| commit_issues(&plan, &plan.steps[0], repo, &issues);
+        assert_eq!(refs(Some("corp.ghe.com/acme/app")), ["acme/app#497"]);
+        assert_eq!(refs(None), ["acme/app#497"]);
+        assert!(refs(Some("acme/app")).is_empty());
     }
 
     /// The most bytes [`run_plan_with`]'s future may take (#1532). It took 7,208 before the run

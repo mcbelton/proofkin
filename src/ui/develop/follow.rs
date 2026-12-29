@@ -586,7 +586,9 @@ pub(in crate::ui) fn plan_ended(
     let sessions = index(s, |index| index.of_run(run));
     if let Some(tracked) = tracked.filter(|tracked| !tracked.in_boards())
         && let Some(issue) = &tracked.issue
-        && let Some(repo) = tracked.repo.clone().or_else(|| repo_of(&issue.url))
+        && let own = crate::tracker::own_host(&s.info.profile)
+        && let Some(repo) =
+            crate::tracker::repo_of_issue(&own, issue).or_else(|| tracked.repo.clone())
     {
         for id in &sessions {
             update(s, id, |session| {
@@ -611,13 +613,23 @@ pub(super) fn repo_of(url: &str) -> Option<String> {
     (repo.split('/').count() == 2).then(|| repo.to_owned())
 }
 
-/// Issues `numbers` of `repo` are closed (`why`, in plain words after "closed"): the
+/// Issues `numbers` of `repo` on `host` are closed (`why`, in plain words after "closed"): the
 /// sessions following one are told, and so is the session keeping watch.
-pub(in crate::ui) fn issues_closed(s: &AppState, repo: &str, numbers: &[u64], why: &str) {
+pub(in crate::ui) fn issues_closed(
+    s: &AppState,
+    host: &str,
+    repo: &str,
+    numbers: &[u64],
+    why: &str,
+) {
     // A plan may wait for one of them.
     super::after::soon(s);
+    if numbers.is_empty() {
+        return;
+    }
+    let repo = crate::tracker::repo_on(&crate::tracker::own_host(&s.info.profile), host, repo);
     for number in numbers {
-        let sessions = with_watching(s, index(s, |index| index.of_issue(repo, *number)));
+        let sessions = with_watching(s, index(s, |index| index.of_issue(&repo, *number)));
         if sessions.is_empty() {
             continue;
         }

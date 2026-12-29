@@ -1808,12 +1808,19 @@ function developTotalText(u) {
 /** What message `m` of `session` links, as a chat message does (chatRefs): its #N to the
  * tracker's issues, each the agent says is a pull request named and linked as one (#2332). The
  * agent lists them in the message's `pull_requests`, numbers of the session's `mentions_repo`,
- * which must be the repository the page links #N to. */
+ * which must be the repository the page links #N to. In a project's session a #N is the
+ * project's: when that isn't the tracker's it links to the project's repository, on the host
+ * `mentions_repo` names, and when nothing says whose it is, no #N is linked (#4430). */
 function developRefs(m, session) {
   const refs = chatRefs();
   const repo = session?.mentions_repo;
   const linked = typeof refs.issues === "string" && typeof repo === "string" && refs.issues.toLowerCase() === repo.toLowerCase();
-  return linked && m.pull_requests?.length ? { ...refs, pulls: new Set(m.pull_requests) } : refs;
+  const pulls = m.pull_requests?.length ? { pulls: new Set(m.pull_requests) } : {};
+  if (session?.project && repo !== undefined && !linked) {
+    const [, host, name] = /^([^/]+)[/]([^/]+[/][^/]+)$/.exec(repo ?? "") ?? [];
+    return { ...refs, issues: name ?? null, host, ...pulls };
+  }
+  return linked ? { ...refs, ...pulls } : refs;
 }
 
 function developMessageNode(m, session) {

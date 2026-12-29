@@ -1192,13 +1192,15 @@ async fn a_plan_for_an_issue_on_github_com_or_ghe_com_is_drafted_runs_by_policy_
     assert_eq!((ran.status, ran.policy), (Status::Done, Policy::Auto));
     let at = ran.change.unwrap().at;
     let on_seven = json!({ "repo": TOOLS, "issue": 7, "label": LABEL, "text": replied(TOOLS) });
+    // Named with its host: `team/tools#7` alone would be github.com's.
+    let seven = format!("{TOOLS}#7");
     assert_eq!(
         (&at["issue"], &at["members"], &at["reply"]),
-        (&json!("team/tools#7"), &json!(["devbox2"]), &on_seven)
+        (&json!(seven), &json!(["devbox2"]), &on_seven)
     );
     let asked = acts.plans.drafted.lock().unwrap()[2].clone();
-    let told = goal_for("issue team/tools#7", TOOLS, &members(&["devbox2"]));
-    assert_eq!(asked, (told, Some("team/tools#7".to_owned())));
+    let told = goal_for(&format!("issue {seven}"), TOOLS, &members(&["devbox2"]));
+    assert_eq!(asked, (told, Some(seven)));
     let read = acts.plans.read.lock().unwrap()[2].clone().unwrap();
     let lint = with_proposal(&format!("{TOOLS}#7 Add a lint step"), "Add a lint step.");
     assert_eq!(read.text, lint);

@@ -487,6 +487,24 @@ cases.push(
     "tracker: acme/app\ntrack: acme/docs#42\na @x Do it"],
   ["an existing issue can name its own repository",
     planText.issueRef(planText.trackOf("track: acme/docs#42")), "acme/docs#42"],
+  // An issue that names its host, or one of a project's plan, is the agent's to place (#4430).
+  ["an existing issue can name its host, as its address does",
+    ["Corp.ghe.com/acme/app#497", "https://corp.ghe.com/acme/app/issues/497"]
+      .map((issue) => planText.issueRef(planText.trackOf(`track: ${issue}\na @x Do it`))).join(" "),
+    "corp.ghe.com/acme/app#497 corp.ghe.com/acme/app#497"],
+  ["an issue that names its host is worked on there",
+    planText.placedNote("track: https://corp.ghe.com/acme/app/issues/497\na @x Do it").join(""),
+    "Running it works on corp.ghe.com/acme/app#497, on the host it names: its repository needs a connected GitHub account there."],
+  ["a project's issue is where the project has it",
+    ["#497", "acme/app#497"].map((issue) => planText.placedNote(`project: shop\ntrack: ${issue}\na @x Do it`).join("")).join("\n"),
+    ["#497", "acme/app#497"].map((issue) => `Running it works on ${issue}, in the repository project shop has it in. The plan check asks which when the project doesn't say.`).join("\n")],
+  ["a project's bare issue is where the project has it, whatever tracker: names",
+    planText.placedNote("project: shop\ntracker: acme/other\ntrack: #497\na @x Do it")?.join(""),
+    "Running it works on #497, in the repository project shop has it in. The plan check asks which when the project doesn't say."],
+  ["any other issue is in the plan's tracker",
+    JSON.stringify(["track: #497", "track: acme/app#497", "project: shop\ntracker: acme/other\ntrack: acme/app#497",
+      "project: shop\ntracker: ado:acme/shop\ntrack: #497", "project: shop\ntrack: Ship it"]
+      .map((lines) => planText.placedNote(`${lines}\na @x Do it`))), "[null,null,null,null,null]"],
   ["the existing issue chooses the destination when there is no header or link",
     planText.trackerForPlan("track: acme/docs#42", { signed_in: true }).repo, "acme/docs"],
   ["a signed-in profile without a link starts without a repository",
@@ -748,6 +766,22 @@ async function trackingControls() {
   }
   assert.deepEqual(looked.sort(), ["/api/tracker/issues/42?repo=acme%2Fdocs", "/api/tracker/repo?name=acme%2Fdocs"]);
   assert.match(box.textContent, /#42 Document the API in acme[/]docs.*Work board.*anyone can read/);
+  // The agent places an issue that names its host, and one of a project's plan (#4430): the page
+  // looks up no issue of that number in the tracker, and doesn't hold Run back.
+  looked.length = 0;
+  for (const [lines, shown, note] of [
+    ["project: shop\ntrack: #497", "", /on #497, in the repository project shop has it in/],
+    ["project: shop\ntrack: acme/app#497", "acme/app", /on acme[/]app#497, in the repository project shop has it in/],
+    ["track: corp.ghe.com/acme/app#497", "corp.ghe.com/acme/app", /on corp[.]ghe[.]com[/]acme[/]app#497, on the host it names/],
+  ]) {
+    input.value = `${lines}\na @x Do it`;
+    controls.sync();
+    assert.equal(repo.value, shown, lines);
+    assert.equal(repo["aria-invalid"], "false", lines);
+    assert.match(box.textContent, note);
+    assert.equal(controls.ready(), true, lines);
+  }
+  assert.deepEqual([pending.size, looked], [0, []]);
 }
 
 function peerFolderChoices() {

@@ -566,7 +566,7 @@ async function draftCases() {
     ["ado:acme corp/app#4", "Name the work item as ado:organization/project#N, as its address on dev.azure.com names them."],
     ["#42", "Sign in to GitHub to name an issue (Settings › GitHub and the tracker), or name a work item in Azure Boards as"
       + " ado:organization/project#N."],
-    ["the export bug", "Name the issue as #N or owner/repo#N, or a work item in Azure Boards as ado:organization/project#N."],
+    ["the export bug", "Name the issue as #N, owner/repo#N or its address, or a work item in Azure Boards as ado:organization/project#N."],
   ]) {
     await typeIn(typed);
     assert.equal(field.getAttribute("aria-invalid"), null, "typing clears what was refused");
@@ -625,7 +625,7 @@ async function draftCases() {
   answer = () => options({ tracker: "acme/app", github_signed_in: true });
   await sandbox.showPlanDescribe();
   await typeIn("");
-  assert.equal(squash(hint.textContent), "Use #N in acme/app, owner/repo#N for another repository, or ado:organization/project#N for a"
+  assert.equal(squash(hint.textContent), "Use #N in acme/app, owner/repo#N or its address for another repository, or ado:organization/project#N for a"
     + " work item in Azure Boards. The model gets the issue's text.");
   await draft();
   assert.equal(error.textContent, "Say what the plan should do, or name an issue or a work item.");
@@ -635,6 +635,16 @@ async function draftCases() {
   assert.equal(requests.at(-1).body.issue, "#42");
   assert.equal(error.textContent, "Couldn't read issue #42: there is no issue #42 in acme/app");
   assert.deepEqual(marked(), ["true", true]);
+  // An issue on another host goes with its host (#4430), and what the agent asks back is shown.
+  const several = "project shop has acme/app on several hosts: write which issue you mean,"
+    + " github.com/acme/app#497 or corp.ghe.com/acme/app#497";
+  for (const typed of ["corp.ghe.com/acme/app#497", "https://corp.ghe.com/acme/app/issues/497#issuecomment-1"]) {
+    await typeIn(typed);
+    answer = () => ({ status: 400, body: { error: several, field: "issue" } });
+    await draft();
+    assert.equal(requests.at(-1).body.issue, "corp.ghe.com/acme/app#497", typed);
+    assert.ok(error.textContent.endsWith(several), error.textContent);
+  }
 }
 
 // ---------- the tracking choice of a plan that works on a work item ----------

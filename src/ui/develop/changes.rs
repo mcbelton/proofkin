@@ -2,6 +2,7 @@
 //! unless the lead may act on its own, and carrying it out and recording it.
 
 use super::*;
+use crate::tracker::{ResolvedIssue, TrackerConfig, TrackerRef};
 
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_LABELS: usize = 10;
@@ -257,7 +258,11 @@ impl Change {
                     ),
                 };
                 let number = number_value(number).context("give its number, as in 12")?;
-                let repo = repo_arg(args)?.map(str::to_owned);
+                let repo = match kind {
+                    after::ItemKind::Issue => github::issue_repo_arg(args)?,
+                    after::ItemKind::PullRequest => repo_arg(args)?,
+                }
+                .map(str::to_owned);
                 Ok(Self::RunPlanAfter(
                     text,
                     after::Trigger { kind, repo, number },
@@ -447,10 +452,12 @@ fn run_arg(args: &Value) -> Result<String> {
 /// A change tool's call: refused first when the session keeps watch and the change is one it
 /// never makes (see [`never`]), whatever its mode; a plan is checked (refused with its errors).
 /// Then it is made at once when the session lets the lead act on its own (never a release
-/// tool's, a change to the owner's decisions, nor a plan that runs on another person's peers:
-/// those always ask); else the owner is asked, which ends the turn. A review of a pull request
-/// that merged or closed meanwhile isn't posted: the owner is offered to file its findings as
-/// an issue instead, which always asks (#2339, see [`holds::offer`]).
+/// tool's, a change to the owner's decisions, a plan that runs on another person's peers, one
+/// that may run on a peer the text of a work issue the session read may not go to, see
+/// [`kept_from_peers`], nor words that go where a private issue the session read may not, see
+/// [`private_words`]: those always ask); else the owner is asked, which ends the turn. A review
+/// of a pull request that merged or closed meanwhile isn't posted: the owner is offered to file
+/// its findings as an issue instead, which always asks (#2339, see [`holds::offer`]).
 pub(super) async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
@@ -471,8 +478,7 @@ pub(super) async fn change_or_ask(
         _ => None,
     };
     let warnings = if let Some(text) = plan {
-        s.agent.settle_peers().await;
-        refuse_errors(&super::plan_check(s, text).await)?
+        refuse_errors(&checked_plan(s, tools, text).await?)?
     } else {
         Vec::new()
     };
@@ -487,7 +493,9 @@ pub(super) async fn change_or_ask(
     } else {
         Vec::new()
     };
-    if on_its_own && others.is_empty() {
+    let private = private_words(s, tools, &change).await?;
+    let kept = kept_from_peers(s, tools, &change)?;
+    if on_its_own && others.is_empty() && private.is_none() && kept.is_none() {
         let done = match carry_out(s, &tools.origin, &change, args).await {
             Ok(done) => done,
             // It merged or closed after it was read above.
@@ -515,12 +523,15 @@ pub(super) async fn change_or_ask(
         .map(|name| format!("@{name}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut why = (!others.is_empty()).then(|| {
-        format!(
+    let mut reasons = Vec::new();
+    if !others.is_empty() {
+        reasons.push(format!(
             "It runs on another person's peer ({named}): a plan the lead makes or changes for \
              other people's peers waits for you, even in a session that acts on its own."
-        )
-    });
+        ));
+    }
+    reasons.extend(kept.clone());
+    reasons.extend(private.clone());
     // Keep check text on the card, out of the summary repeated in the owner's answer.
     let mut notice = String::new();
     if !releases && !warnings.is_empty() {
@@ -530,10 +541,7 @@ pub(super) async fn change_or_ask(
             list = format!("{list}\n\nWhy the lead kept them: {note}");
         }
         notice = format!("\n{}", crate::boundary::wrap("plan check", &list));
-        why = Some(match why {
-            Some(reason) => format!("{reason}\n\n{list}"),
-            None => list,
-        });
+        reasons.push(list);
     }
     ask_owner(
         tools,
@@ -543,7 +551,7 @@ pub(super) async fn change_or_ask(
             arguments: args.clone(),
             summary: summary.clone(),
             state: Decision::Waiting,
-            why,
+            why: (!reasons.is_empty()).then(|| reasons.join("\n\n")),
             note: None,
             outcome: None,
             decided_ms: None,
@@ -561,6 +569,14 @@ pub(super) async fn change_or_ask(
             " A plan that runs on another person's peer ({named}) always asks first, even when \
              you act on your own."
         )
+    } else if kept.is_some() && tools.mode == Mode::OnItsOwn {
+        " A plan that may run on a peer that the text of a work repository's issue this session \
+         read may not go to always asks first, even when you act on your own."
+            .to_owned()
+    } else if private.is_some() && tools.mode == Mode::OnItsOwn {
+        " What goes to a tracker or a pull request that the text of a private issue this session \
+         read stays out of always asks first, even when you act on your own."
+            .to_owned()
     } else {
         String::new()
     };
@@ -568,6 +584,165 @@ pub(super) async fn change_or_ask(
         "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
          answer will be your next message.{notice}"
     )))
+}
+
+/// The plan check of `text`, a plan of `tools`' session. An error when an issue it names isn't
+/// the session's (see [`github::check_plans_issues`]).
+pub(super) async fn checked_plan(
+    s: &Arc<Shared>,
+    tools: &ToolSession,
+    text: &str,
+) -> Result<Value> {
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let project = tools.origin.project.as_deref();
+    github::check_plans_issues(&s.profile_now(), project, &s.agent.peers(), &squads, text)?;
+    Ok(super::plan_check(s, text).await)
+}
+
+/// Why the owner sees `change` before it is made, even in a session that acts on its own: its
+/// words go to a repository, any its plan's run writes to or opens a pull request in included,
+/// that the text of a private issue the session read may not go to (#4430, see
+/// [`ResolvedIssue::kept_out_of`]). None for other changes. Whether they tell of the issue is
+/// the owner's to judge.
+async fn private_words(s: &Shared, tools: &ToolSession, change: &Change) -> Result<Option<String>> {
+    let profile = s.profile_now();
+    let trackers = writes_in(s, tools, &profile, change);
+    if trackers.is_empty() {
+        return Ok(None);
+    }
+    let github = s.develop.github();
+    for issue in issues_read(tools, &profile)? {
+        for tracker in &trackers {
+            if let Some(why) = github.kept_out_of(&profile, &issue, tracker).await {
+                return Ok(Some(format!(
+                    "This session read {issue}, whose text may not go to {tracker}: {why}. \
+                     Approve this only if it says nothing of that issue; it waits for you even in \
+                     a session that acts on its own."
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Why the owner sees `change` before it is made, even in a session that acts on its own: its
+/// plan, or the run it resumes or the step it moves, may run on a peer that the text of a work
+/// repository's issue the session read may not go to (#4430, see
+/// [`ResolvedIssue::may_go_to_peer`]), and the lead's words may tell of the issue without naming
+/// it, so placement can't know. A peer placement keeps the step from already, as its folder there
+/// is a work repository's, doesn't count. None for other changes.
+fn kept_from_peers(s: &Shared, tools: &ToolSession, change: &Change) -> Result<Option<String>> {
+    let profile = s.profile_now();
+    let squads = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let connected = s.agent.peers();
+    let mut names = match change {
+        Change::Upkeep(upkeep::Upkeep::Move { to, .. }) => recipients.named([to], &squads),
+        _ => Default::default(),
+    };
+    for step in steps_run(s, &profile, change) {
+        let kept_off = |name: &String| {
+            connected.iter().any(|peer| {
+                peer.name == *name
+                    && crate::plan::hand_refusal(&s.agent, step.share.as_deref(), peer).is_some()
+            })
+        };
+        let may_run_it = recipients.named([&step.target], &squads);
+        names.extend(may_run_it.into_iter().filter(|name| !kept_off(name)));
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    for issue in issues_read(tools, &profile)? {
+        let mut refused = names.iter().filter_map(|name| {
+            let peer = recipients.trust.get_by_name(name)?;
+            let why = issue.may_go_to_peer(&profile, &peer.id).err()?;
+            Some((format!("@{name}"), why))
+        });
+        if let Some((first, why)) = refused.next() {
+            let more: Vec<String> = refused.map(|(name, _)| name).collect();
+            let more = match more.as_slice() {
+                [] => String::new(),
+                more => format!(" Nor may it go to {}.", more.join(", ")),
+            };
+            return Ok(Some(format!(
+                "This session read {issue}, whose text may not go to {first}, which this may run \
+                 on: {why:#}.{more} Approve this only if it says nothing of that issue; it waits \
+                 for you even in a session that acts on its own."
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The issues whose text `tools`' session was given, in this turn or an earlier one (see
+/// [`github::session_read`]).
+fn issues_read(tools: &ToolSession, profile: &Profile) -> Result<Vec<ResolvedIssue>> {
+    let session = Sessions::of(profile).get(&tools.session)?;
+    let this_turn = tools.calls();
+    Ok(github::session_read(
+        profile,
+        session.as_ref(),
+        this_turn.so_far(),
+    ))
+}
+
+/// Where `change` posts the lead's words: the tracker a new issue goes to, those its plan's run
+/// writes to (see [`crate::tracker::trackers_written`]) and, tracked or not, the repositories it
+/// opens pull requests in, or the repository of the issue it closes with a note or of the pull
+/// request it reviews. Empty when it posts none, or that isn't known.
+fn writes_in(
+    s: &Shared,
+    tools: &ToolSession,
+    profile: &Profile,
+    change: &Change,
+) -> Vec<TrackerRef> {
+    let place = match change {
+        Change::FileIssue(issue) => {
+            let config = TrackerConfig::for_kind(profile, issue.kind).ok().flatten();
+            config.map(|config| (config.host, config.repo))
+        }
+        Change::RunPlan(text) | Change::RunPlanAfter(text, _) => {
+            let Ok(mut plan) = Plan::parse(text) else {
+                return Vec::new();
+            };
+            let squads = s.squads.lock().unwrap().clone();
+            let peers = s.agent.peers();
+            let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
+            let mut written =
+                crate::tracker::trackers_written(profile, &plan, &repos).unwrap_or_default();
+            // Only its pull request steps' folders are left.
+            for step in plan.steps.iter_mut().filter(|step| !step.pr) {
+                step.share = None;
+            }
+            let opened = crate::tracker::work_repositories(profile, &plan, &peers, &squads).known;
+            for repo in opened
+                .iter()
+                .filter_map(|r| crate::tracker::own_tracker(r).ok())
+            {
+                if !written.iter().any(|tracker| tracker.same(&repo)) {
+                    written.push(repo);
+                }
+            }
+            return written;
+        }
+        Change::ReviewPullRequest { repo, .. } => {
+            let repo = github::linked(profile, &tools.folder, repo.as_deref()).ok();
+            repo.map(|repo| (repo.host, repo.slug))
+        }
+        Change::Upkeep(upkeep::Upkeep::Close {
+            repo,
+            note: Some(_),
+            ..
+        }) => {
+            let repo = github::issue_repository(profile, repo.as_deref());
+            repo.map(|repo| (repo.host, repo.slug))
+        }
+        _ => None,
+    };
+    let tracker = place.map(|(host, repo)| TrackerRef::Github { host, repo });
+    tracker.into_iter().collect()
 }
 
 /// Makes `approval` the change `tools`' turn asks the owner to approve: refused when it asked
@@ -604,29 +779,28 @@ fn offer_instead(tools: &ToolSession, closed: &holds::Closed) -> Result<Value> {
 /// for a run that can't be resumed (carrying it out says why).
 fn others_peers(s: &Shared, change: &Change) -> Vec<String> {
     let profile = s.profile_now();
-    let steps = match change {
+    let squads = s.squads.lock().unwrap().clone();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    if let Change::Upkeep(moved @ upkeep::Upkeep::Move { .. }) = change {
+        return recipients.others_at(&moved.peers(s), &squads);
+    }
+    recipients.others_peers(&steps_run(s, &profile, change), &squads)
+}
+
+/// The steps `change` runs: its plan's, or those that run again when it resumes a run. None for
+/// other changes, or for a run that can't be resumed.
+fn steps_run(s: &Shared, profile: &Profile, change: &Change) -> Vec<crate::plan::Step> {
+    match change {
         Change::RunPlan(text) | Change::RunPlanAfter(text, _) => {
-            match crate::plan::Plan::parse(text) {
-                Ok(plan) => plan.steps,
-                Err(_) => return Vec::new(),
-            }
+            Plan::parse(text).map_or_else(|_| Vec::new(), |plan| plan.steps)
         }
         Change::ResumeRun { run, ask } => {
             let boss = s.agent.id().to_string();
-            match crate::resume::prepare_profile(&profile, run, &boss, ask) {
-                Ok(resumed) => resumed.running_plan().steps,
-                Err(_) => return Vec::new(),
-            }
+            crate::resume::prepare_profile(profile, run, &boss, ask)
+                .map_or_else(|_| Vec::new(), |resumed| resumed.running_plan().steps)
         }
-        Change::Upkeep(moved @ upkeep::Upkeep::Move { .. }) => {
-            let squads = s.squads.lock().unwrap().clone();
-            let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-            return recipients.others_at(&moved.peers(s), &squads);
-        }
-        _ => return Vec::new(),
-    };
-    let squads = s.squads.lock().unwrap().clone();
-    crate::plan::Recipients::of(&s.agent, &profile).others_peers(&steps, &squads)
+        _ => Vec::new(),
+    }
 }
 
 fn tool_of(change: &Change) -> &'static str {
@@ -1309,6 +1483,210 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(switched["mode"], "ask_first");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: the board gives the lead the titles of private issues, a tracked issue's
+    /// sub-issues in other repositories too. After it, in a later turn as well, what the lead
+    /// writes to a tracker their text may not go to waits for the owner, even when it acts on
+    /// its own.
+    #[tokio::test]
+    async fn after_a_board_with_a_private_issue_a_lead_on_its_own_asks_before_it_files() {
+        let f = fixture(false).await;
+        crate::tracker::testing::link_app(&f.server.shared.info.profile);
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/app".to_owned());
+        let bug = json!({
+            "title": "The sign-in page fails",
+            "body": "Signing in shows an error.\n\nDone when: signing in works.",
+            "kind": "bug",
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![
+            vec![("board_items", json!({}))],
+            vec![("file_issue", bug)],
+        ]);
+        *f.github.board.lock().unwrap() = vec![json!({
+            "number": 7,
+            "title": "Ship the album page",
+            "url": "https://github.com/acme/app/issues/7",
+            "children": [{
+                "number": 3,
+                "title": "Rotate the vault keys",
+                "repo": "acme/vault",
+                "url": "https://github.com/acme/vault/issues/3",
+            }],
+        })];
+        let _ = f.ask(&id, "What is on the board?").await.unwrap();
+        f.messages(&id, 2).await;
+        let _ = f.ask(&id, "File the sign-in bug").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        let approval = &session["messages"][3]["approval"];
+        assert_eq!(approval["tool"], "file_issue", "{session}");
+        assert!(
+            approval["why"].as_str().unwrap().contains(
+                "whose text may not go to github.com/acme/app: github.com/acme/app is private"
+            ),
+            "{approval}"
+        );
+        assert!(f.github.filed.lock().unwrap().is_empty());
+
+        let read = github::session_read(
+            &f.server.shared.info.profile,
+            Sessions::of(&f.server.shared.info.profile)
+                .get(&id)
+                .unwrap()
+                .as_ref(),
+            [],
+        );
+        let read: Vec<String> = read.iter().map(ToString::to_string).collect();
+        assert_eq!(read, ["github.com/acme/app#7", "github.com/acme/vault#3"]);
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a plan writes to its steps' own issues (`issue=`) too, so one tracked where a
+    /// private issue's text may go waits for the owner when a step's issue is where it may not.
+    #[tokio::test]
+    async fn after_a_private_issue_a_lead_on_its_own_asks_before_a_plan_writes_to_a_public_one() {
+        let f = fixture(false).await;
+        crate::tracker::testing::link_app(&f.server.shared.info.profile);
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/public".to_owned());
+        let w = f.worker(false).await;
+        f.agent.allow(TrustedPeer {
+            own: true,
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "look @worker:app issue=acme/public#12 Read the README";
+        f.script(vec![vec![
+            ("read_issue", json!({ "number": 7 })),
+            ("run_plan", json!({ "plan": plan })),
+        ]]);
+        let _ = f.ask(&id, "Run it").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let approval = &session["messages"][1]["approval"];
+        assert_eq!(approval["tool"], "run_plan", "{session}");
+        assert!(
+            approval["why"].as_str().unwrap().starts_with(
+                "This session read github.com/acme/app#7, whose text may not go to \
+                 github.com/acme/public"
+            ),
+            "{approval}"
+        );
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a pull request is read by all who read its repository, so an untracked plan
+    /// that opens one where a private issue's text may not go waits for the owner too.
+    #[tokio::test]
+    async fn after_a_private_issue_a_lead_on_its_own_asks_before_an_untracked_plan_opens_a_public_pull_request()
+     {
+        let f = fixture(false).await;
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/app".to_owned());
+        let vault = crate::repo_account::RepoRef {
+            host: "github.com".into(),
+            slug: "acme/vault".into(),
+        };
+        crate::tracker::testing::connect(&f.server.shared.info.profile, vault, "alice");
+        let w = f.worker(false).await;
+        f.agent.allow(TrustedPeer {
+            own: true,
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let edits = crate::llm::Access::WorkspaceWrite;
+        let mut shares = w.agent.shares();
+        let folder = shares.get("app").unwrap().path.clone();
+        shares.remove("app").unwrap();
+        shares
+            .add_with("app", &folder, edits, Default::default(), true)
+            .unwrap();
+        shares.set_pull_requests("app", true, false).unwrap();
+        w.agent.set_shares(shares);
+        w.agent.allow(TrustedPeer {
+            access: edits,
+            ..trusted("boss", f.agent.id(), vec!["app".to_owned()])
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !f.agent.peers().iter().any(|peer| {
+                peer.name == "worker" && crate::plan::pull_request_refusal(peer, "app").is_none()
+            }) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the worker's folder takes pull request steps");
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "track: off\nbuild @worker:app Build it\nship after build pr @worker:app";
+        f.script(vec![vec![
+            ("read_issue", json!({ "issue": "github.com/acme/vault#3" })),
+            ("run_plan", json!({ "plan": plan })),
+        ]]);
+        let _ = f.ask(&id, "Run it").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let approval = &session["messages"][1]["approval"];
+        assert_eq!(approval["tool"], "run_plan", "{session}");
+        assert!(
+            approval["why"].as_str().unwrap().starts_with(
+                "This session read github.com/acme/vault#3, whose text may not go to \
+                 github.com/acme/app"
+            ),
+            "{approval}"
+        );
+        assert!(f.server.shared.tasks.lock().unwrap().is_empty());
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a lead's plan may tell of a work repository's issue without naming it, so
+    /// after reading one, a plan that may run on a machine not known to be managed waits for the
+    /// owner, even on the owner's own peer.
+    #[tokio::test]
+    async fn after_a_work_issue_a_lead_on_its_own_asks_before_a_plan_runs_on_an_unmanaged_peer() {
+        let f = fixture(false).await;
+        let corp = crate::repo_account::RepoRef {
+            host: "corp.ghe.com".into(),
+            slug: "acme/app".into(),
+        };
+        crate::tracker::testing::connect(&f.server.shared.info.profile, corp, "alice_corp");
+        let w = f.worker(false).await;
+        f.agent.allow(TrustedPeer {
+            own: true,
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "track: off\nlook @worker:app Read the README";
+        f.script(vec![vec![
+            (
+                "read_issue",
+                json!({ "issue": "corp.ghe.com/acme/app#497" }),
+            ),
+            ("run_plan", json!({ "plan": plan })),
+        ]]);
+        let _ = f.ask(&id, "Run it").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let approval = &session["messages"][1]["approval"];
+        assert_eq!(approval["tool"], "run_plan", "{session}");
+        let why = approval["why"].as_str().unwrap();
+        assert!(
+            why.starts_with(
+                "This session read corp.ghe.com/acme/app#497, whose text may not go to @worker"
+            ) && why.contains(crate::work_guard::WORK_REPOS_STAY),
+            "{why}"
+        );
+        assert!(f.server.shared.tasks.lock().unwrap().is_empty());
+        w.agent.shutdown().await;
         f.agent.shutdown().await;
     }
 

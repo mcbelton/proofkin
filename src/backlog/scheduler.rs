@@ -6,6 +6,7 @@ use crate::github::Repo;
 use crate::plan::NamedIssue;
 use crate::plan_draft::{Ask, Subject};
 use crate::pulls::reviews::Author;
+use crate::tracker::ResolvedIssue;
 
 /// How long a pass that found nothing to start stands while nothing it knows of changes: an
 /// issue in another repository can stop blocking an item without the boss hearing of it.
@@ -65,7 +66,11 @@ fn reason(error: anyhow::Error) -> String {
 }
 
 async fn read_source(boss: &dyn Boss, tracker: &Tracker, number: u64) -> Result<Source> {
-    let read = tracker.issue_source(number).await?;
+    let issue = ResolvedIssue {
+        repo: tracker.config.repository(),
+        number,
+    };
+    let read = tracker.issue_source(&issue).await?;
     let outsider = if read.unknown_author {
         Some("a deleted account".to_owned())
     } else {
@@ -162,10 +167,12 @@ pub(crate) async fn tick(
         Action::Start => previous.context("missing approved plan")?.text,
         Action::Draft => {
             let ask = Ask {
-                issue: Some(Subject::Issue(NamedIssue::Qualified {
-                    repo: tracker.config.repo.clone(),
+                issue: Some(Subject::Issue(crate::tracker::named_on(
+                    profile,
+                    &tracker.config.host,
+                    &tracker.config.repo,
                     number,
-                })),
+                ))),
                 ..Default::default()
             };
             // Read before the drafter reads the issue, so that a change made while it drafts

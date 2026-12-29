@@ -13,6 +13,7 @@
 use super::*;
 use crate::develop::{Drafting, EventKind};
 use crate::plan_draft::{Ask, Drafted, Subject};
+use crate::tracker::IssueResolver;
 
 /// Why the plans a session was drafting when the agent started weren't drafted.
 pub(super) const STOPPED: &str = "the agent stopped while it was being drafted";
@@ -121,9 +122,23 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
         serde_json::from_value(ask).map_err(|e| anyhow!("the arguments don't fit: {e}"))?;
     ask.validate()?;
     // What the draft checks first without asking anyone is checked now, so that the lead hears
-    // of it in this turn: the project, the provider's sign-in and the model.
+    // of it in this turn: the project, which issue it means there, the provider's sign-in and
+    // the model. A turn on a peer wakes with the plan of no issue it may not read.
     let profile = s.profile_now();
-    ask.project(&profile)?;
+    let project = ask.project(&profile)?;
+    let mut reads = None;
+    if let Some(Subject::Issue(issue)) = &ask.issue {
+        let resolver = IssueResolver::new(&profile, project.as_ref(), &s.agent.peers())?;
+        reads = if project.is_some() || tools.peer.is_some() {
+            Some(resolver.resolve(issue)?)
+        } else {
+            // One nothing places is the drafter's to refuse.
+            resolver.place(issue).ok()
+        };
+        if let (Some(peer), Some(issue)) = (&tools.peer, &reads) {
+            issue.may_go_to_peer(&profile, &super::tools::running_on(s, peer)?.id)?;
+        }
+    }
     let provider = crate::plan_draft::provider_for(&profile, ask.provider)?;
     ask.pick_model(&profile, provider)?;
     let work = crate::ui::new_work(&s.agent, crate::agent::WorkKind::PlanDraft).map_err(
@@ -179,7 +194,7 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
         task.abort();
     }
     s.send(json!({ "type": "develop", "session": tools.session }));
-    Ok(json!({
+    let answer = json!({
         "draft": draft.id,
         "drafting": true,
         "issue": draft.issue,
@@ -190,7 +205,11 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
              drafted, or with why it wasn't",
             what(&draft)
         ),
-    }))
+    });
+    Ok(match &reads {
+        Some(issue) => github::read_from(std::slice::from_ref(issue), answer),
+        None => answer,
+    })
 }
 
 /// Draft `draft` of `origin`'s session ended with `drafted`: its end wakes the session's lead
@@ -566,6 +585,45 @@ mod tests {
             shown(&f, &id).await["drafting"].as_array().unwrap().len(),
             1
         );
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a plan drafted for a private issue can say what is in it, so once a session
+    /// asked for one, what its lead writes to a tracker the issue's text may not go to waits
+    /// for the owner, even when it acts on its own and never read the issue itself.
+    #[tokio::test]
+    async fn after_a_draft_for_a_private_issue_a_lead_on_its_own_asks_before_it_files() {
+        let f = fixture(false).await;
+        let (_drafter, _end) = fake_drafter(&f);
+        f.sign_in(copilot);
+        crate::tracker::testing::link_app(&f.server.shared.info.profile);
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/app".to_owned());
+        let id = f.session().await;
+        let tools = tools_of(&f, &id, Mode::OnItsOwn);
+        let draft = json!({ "issue": "corp.ghe.com/acme/vault#497" });
+        let (failed, said) = use_tool(&f, &tools, "draft_plan", draft).await;
+        assert!(!failed, "{said}");
+        let bug = json!({
+            "title": "The sign-in page fails",
+            "body": "Signing in shows an error.\n\nDone when: signing in works.",
+            "kind": "bug",
+        });
+        let (failed, said) = use_tool(&f, &tools, "file_issue", bug).await;
+        assert!(!failed, "{said}");
+        let asked = tools.pending.lock().unwrap().take().unwrap();
+        assert!(
+            asked
+                .why
+                .as_deref()
+                .unwrap()
+                .contains("corp.ghe.com/acme/vault#497, whose text may not go to"),
+            "{asked:?}"
+        );
+        assert!(f.github.filed.lock().unwrap().is_empty());
         f.agent.shutdown().await;
     }
 
