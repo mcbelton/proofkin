@@ -1611,11 +1611,48 @@ textarea { resize: vertical; }
 .worker-signin-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .worker-signin-row select { min-width: 0; max-width: 100%; }
 .worker-restart { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; font-size: 12.5px; }
-.worker-unshared { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
-.worker-unshared > span { min-width: 0; }
-.worker-unshared > .form-error { flex-basis: 100%; }
+/* Positioned, so the whole path's hidden text stays in the row's or the dialog's scroll. */
+.worker-unshared { position: relative; display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.worker-unshared > p { margin: 0; }
+.worker-unshared-actions { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 2px; }
 .worker-release { display: grid; justify-items: start; gap: 8px; }
 .worker-release > p { margin: 0; }
+/* The worker dialog: its title stays at the top, and its error and buttons at the bottom; only the
+   form between them scrolls (#4550). */
+#worker-dialog { overflow: hidden; }
+#worker-dialog[open] { display: flex; flex-direction: column; }
+#worker-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+.worker-dialog-head { flex: none; padding: 20px 20px 12px; border-bottom: 1px solid var(--border); }
+.worker-dialog-head h2 { margin: 0; overflow-wrap: anywhere; }
+.worker-dialog-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 12px; padding: 16px 20px;
+  /* A field focused near the body's end scrolls clear of the footer, its problem in view too. */
+  scroll-padding-top: 16px; scroll-padding-bottom: 48px;
+}
+#worker-form > .worker-dialog-foot { flex: none; position: static; margin: 0; padding: 10px 20px 16px; border-top: 1px solid var(--border); }
+#worker-intro { margin: 0; }
+#worker-error:empty { display: none; }
+#worker-form .check { min-height: 24px; }
+#worker-providers, #worker-folders { gap: 2px; }
+.worker-dialog-cell { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+/* As the sign-ins' legend beside it, so the first checkboxes of both are in line. */
+.worker-dialog-cell > legend { margin-bottom: 6px; padding: 0; font-weight: 600; font-size: 13px; }
+.worker-role-about { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; }
+/* Two lines, and as many more as its text takes. */
+#worker-role { field-sizing: content; width: 100%; min-height: calc(2lh + 14px); line-height: 1.4; resize: none; overflow-wrap: anywhere; }
+.worker-skills-find { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 4px 12px; margin-bottom: 6px; }
+.worker-skills-find > .field { flex: 1 1 240px; min-width: 0; }
+.worker-skills-find > span { padding-bottom: 6px; overflow-wrap: anywhere; }
+#worker-skills-filter { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
+/* About six lines show; the rest scroll. */
+.worker-skills {
+  display: flex; flex-direction: column; gap: 4px; max-height: 180px; margin-bottom: 6px; padding: 6px 8px;
+  overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.worker-skills .check { flex: none; min-height: 24px; padding: 2px 0; font-weight: 400; }
+.worker-skills strong { font-weight: 600; }
+.worker-memory-none { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; font-weight: 600; }
 .worker-memory { display: flex; flex-direction: column; gap: 12px; }
 .worker-topics { max-height: 180px; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
 .who .worker-has { display: block; overflow-wrap: anywhere; }
@@ -1629,10 +1666,11 @@ textarea { resize: vertical; }
 }
 /* The MCP servers under a ticked folder, in line with the folder's name. */
 .worker-mcp { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0 0 6px 24px; padding: 0 0 0 12px; border: 0; border-left: 2px solid var(--border); }
+.worker-mcp > legend.muted { margin-bottom: 0; font-weight: 400; font-size: 12.5px; }
 #worker-form .mcp-chip, .worker-agents { font-weight: 400; }
 .worker-mcp:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .worker-server { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.worker-server .check > span, .worker-server .mcp-chip > span, #worker-skills .mcp-chip > span { min-width: 0; overflow-wrap: anywhere; }
+.worker-server .check > span, .worker-server .mcp-chip > span, .worker-skills .check > span { min-width: 0; overflow-wrap: anywhere; }
 .worker-server > :not(:first-child) { margin-left: 24px; }
 .worker-server > p, #worker-workiq-signin, #worker-data-servers { margin-top: 0; margin-bottom: 0; overflow-wrap: anywhere; }
 .worker-server > p:empty { display: none; }

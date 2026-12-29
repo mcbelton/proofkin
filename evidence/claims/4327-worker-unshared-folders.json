@@ -13,7 +13,7 @@
     {
       "id": "WORKER-UNSHARED-FOLDERS-UI-4327",
       "area": "digital workers",
-      "claim": "In the web UI, a digital worker's row and its Edit… warn of each folder its owner doesn't share, with the folder's name and path as text, and of no folder its owner shares (issue #4327). Take it off, which names its folder and worker to a screen reader, takes the folder off from either place. It is busy while it runs, also when the row is drawn again meanwhile. A failure shows beside the folder. Afterwards the row and the dialog show the folders the worker has now, and the dialog's other unsaved edits stay.",
+      "claim": "In the web UI, a digital worker's row and its Edit… say of each folder its owner doesn't share that only the worker shares it, with the folder's name and path as text, and of no folder its owner shares (issue #4327). Take it off, which names its folder and worker to a screen reader, takes the folder off from either place. It is busy while it runs, also when the row is drawn again meanwhile. A failure shows beside the folder. Afterwards the row and the dialog show the folders the worker has now, and the dialog's other unsaved edits stay.",
       "tests": [
         "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
       ]

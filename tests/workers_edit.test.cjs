@@ -14,7 +14,7 @@ const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 
 // The browser's form.reset(): its fields go back to what the page's HTML gives them.
 Element.prototype.reset = function reset() {
-  for (const field of this.querySelectorAll("input")) {
+  for (const field of this.querySelectorAll("input, textarea")) {
     delete field._value;
     delete field._checked;
   }
@@ -243,6 +243,44 @@ async function lessonsTopic() {
   $("#worker-dialog").close();
 }
 
+async function roleAndMemory() {
+  // The role's box takes several lines, but the role stays one line of text.
+  await edit(tester);
+  assert.equal(words($("#worker-role-count")), "13 of 200 characters");
+  await type("#worker-role", "tests\nthe parser");
+  assert.equal($("#worker-role").value, "tests the parser");
+  assert.equal(words($("#worker-role-count")), "16 of 200 characters");
+  answers[PATCH] = (body) => ({ ...tester, ...body });
+  assert.deepEqual(await save(), [["PATCH", "/api/workers/tester", { role: "tests the parser" }]]);
+  await edit({ ...tester, role: "tests\r\nthe parser" });
+  assert.deepEqual(await save(), [], "a break it was given elsewhere isn't a change");
+
+  // A worker without memory says so on one line, with the way to set some up.
+  const parts = () => ["#worker-memory-none", "#worker-memory-field"].map((id) => !$(id).hidden);
+  const none = { ...tester, memory: { context: [], lessons: null, retention_days: 90 } };
+  await edit(tester);
+  assert.deepEqual(parts(), [false, true]);
+  $("#worker-dialog").close();
+  await edit({ ...none, memory: { ...none.memory, retention_days: 30 } });
+  assert.deepEqual(parts(), [false, true], "days of its own are shown");
+  $("#worker-dialog").close();
+  for (const memory of [none.memory, undefined]) {
+    await edit({ ...none, memory });
+    assert.deepEqual(parts(), [true, false]);
+    assert.match(words($("#worker-memory-none")), /^Memory: none/);
+    await fire($("#worker-memory-open"), "click");
+    assert.deepEqual(parts(), [false, true]);
+    assert.equal(document.activeElement, boxes("#worker-context")[0]);
+    assert.deepEqual(await save(), [], "opening it changes nothing");
+  }
+  await edit(none);
+  assert.deepEqual(parts(), [true, false], "it is collapsed again");
+  await fire($("#worker-memory-open"), "click");
+  await tick("#worker-context", "glossary", true);
+  answers[PATCH] = (body) => ({ ...none, ...body });
+  assert.deepEqual(await save(), [["PATCH", "/api/workers/tester", { memory: { context: ["glossary"] } }]]);
+}
+
 async function refusals() {
   // [what the owner changes, the field the agent's refusal names first, its words, where it shows]
   const cases = [
@@ -390,7 +428,7 @@ async function deployedWorker() {
   assert.match(facts.Models, /Copilot: gpt-5\.5/);
   assert.equal(facts.Folders, "its data folder, site");
   assert.equal(facts.Memory, "reads glossary, gone; keeps lessons in tester-lessons for 30 days");
-  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-memory-field"]) {
+  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-memory-field", "worker-memory-none", "worker-agents-field"]) {
     assert.ok($(`#${id}`).hidden, id);
   }
   await fire(button("#worker-release", "Open agent"), "click");
@@ -423,8 +461,8 @@ async function newAfterEdit() {
   assert.equal($("#worker-role").value, "");
   assert.deepEqual(choices("#worker-providers"), ["-copilot", "*claude", "-codex"], "the only one signed in is picked");
   assert.deepEqual(choices("#worker-folders"), ["site", "docs"]);
-  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-workiq-field", "worker-skills-field"]) assert.ok(!$(`#${id}`).hidden, id);
-  for (const id of ["worker-release", "worker-memory-field"]) assert.ok($(`#${id}`).hidden, id);
+  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-workiq-field", "worker-skills-field", "worker-agents-field"]) assert.ok(!$(`#${id}`).hidden, id);
+  for (const id of ["worker-release", "worker-memory-field", "worker-memory-none"]) assert.ok($(`#${id}`).hidden, id);
   assert.ok(!$("#worker-workiq").checked);
   assert.equal($("#worker-dialog").querySelector(".field-problem"), null);
   assert.ok($("#worker-start").checked);
@@ -440,7 +478,7 @@ async function newAfterEdit() {
 }
 
 (async () => {
-  for (const cases of [filledIn, onlyChanges, lessonsTopic, refusals, restart, deployedWorker, newAfterEdit]) await cases();
+  for (const cases of [filledIn, onlyChanges, lessonsTopic, roleAndMemory, refusals, restart, deployedWorker, newAfterEdit]) await cases();
   console.log("ok: Edit… fills in the worker, sends only what changed, says refusals beside their field and offers a restart");
 })().catch((error) => {
   console.error(error);

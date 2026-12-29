@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-ONLY-FOLDER-SAYS-4549",
+      "area": "digital workers",
+      "claim": "A digital worker's row and its Edit… say \"Only X shares Y\" of a folder its owner doesn't share, with its path, shortened when long and whole in its tooltip and for a screen reader, and one sentence on what that means: the worker can still use the files there, with its own access, and changes to the owner's folders don't reach it. It says so when the owner shares another folder by that name (issue #4549). Both offer Take it off and Share it as yours…. The row has no failure of the UX check on a phone (390 px), in the light and dark themes.",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-row-layout.spec.mjs the row says*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Edit… says*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-row-layout.spec.mjs the row with such a folder*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Take it off in the row*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Take it off in Edit…*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    },
+    {
+      "id": "WORKER-ONLY-FOLDER-KEPT-4549",
+      "area": "digital workers",
+      "claim": "Edit… of a digital worker shows a folder only the worker shares without a checkbox, and that folder's MCP servers as text, each with its tools or, when its tasks go without it, that it isn't offered as the owner doesn't share the folder (issue #4549). Save keeps the folder and its servers. A change to the worker's other MCP servers, which the agent can't save without losing those, isn't sent: the form says so and what to do.",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Edit… shows the folder's MCP servers*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    },
+    {
+      "id": "WORKER-ONLY-FOLDER-SHARE-4549",
+      "area": "digital workers",
+      "claim": "Share it as yours…, on a digital worker's row and in its Edit…, opens Get started's form that shares a folder, with the folder's name and path filled in, and sends nothing until its owner chooses Share folder (issue #4549). The form warns when that would replace another folder the owner shares by that name. Cancel shares nothing, and both go back to the worker. Edit… with unsaved changes asks before it closes for the form, and stays open if its owner keeps editing. Once the folder is shared, GET /api/workers says that its owner shares it, and the worker's row and Edit… no longer say that only the worker does.",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit",
+        "workers::a_folder_only_its_worker_shares_is_its_owners_too_once_shared_by_name_and_path"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Share it as yours… in the row*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-row-layout.spec.mjs Share it as yours… in Edit…*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    }
+  ]
+}
