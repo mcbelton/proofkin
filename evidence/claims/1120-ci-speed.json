@@ -12,7 +12,7 @@
     {
       "id": "CI-SPEED-1120-2",
       "area": "evidence",
-      "claim": "CI caches compiled dependencies with Swatinem/rust-cache, saved only from main. Both fmt-clippy jobs restore the cache before the gates. Linux's test-build and Windows' test-windows-part restore it and install cargo-nextest before building tests. The evidence profile writes the JUnit files the claims gate reads (issues #1120, #2059, #2883, #3503).",
+      "claim": "CI caches compiled dependencies with Swatinem/rust-cache, saved only from main. Both fmt-clippy jobs restore the cache before the gates. Linux's test-build and Windows' test-windows-build restore it and install cargo-nextest before building tests. The evidence profile writes the JUnit files the claims gate reads (issues #1120, #2059, #2883, #3503, #4567).",
       "tests": [
         "build_profiles::every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest"
       ]

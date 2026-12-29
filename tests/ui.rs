@@ -22950,7 +22950,9 @@ fn the_develop_session_list_renames_pins_deletes_with_undo_searches_and_says_wha
 /// The Develop tab's lead settings: New session starts with those the last session started
 /// with (Provider, Runs on, Model, Reasoning, Folder and Changes), kept in the browser; Runs
 /// on marks the peers paused or offline and never chooses one, even the one the last session
-/// ran on. Pausing or resuming a plan or a step while Lead shows names the Lead page (#4359)
+/// ran on. A project's lead runs on a ready agent with a folder linked to it, unless the owner
+/// chose otherwise, and the form says beside Project when it doesn't (#4577). Pausing or
+/// resuming a plan or a step while Lead shows names the Lead page (#4359)
 /// (tests/develop_lead.test.cjs, run in node, with ui/models.js's model picker).
 #[test]
 fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer() {
@@ -46542,7 +46544,9 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// Issue #3995: while its repair waits for its owner, the pull request's row and worker picker
 /// name Address now… first and marking a peer yours second, and say no worker can repair it only
 /// when none can run even a confirmed round; right after Approve merge…, the row says only that
-/// it is approved, at that commit (tests/repo_lessons.test.cjs, run in node).
+/// it is approved, at that commit. Issue #4460: a compaction's row says why the boss doesn't
+/// follow it, with Follow it only when its branch is this boss's; then it says the boss follows
+/// it, or why it can't (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
     let cases =

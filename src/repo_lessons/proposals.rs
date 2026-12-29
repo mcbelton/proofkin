@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::compaction;
+use super::compaction::{self, Matched, Unfollowed};
 use super::merge::{self, Following, MergeMode};
 use super::repair::{Answer, Repair, RepairAsk, RepairMode, Workers};
 use super::{
@@ -124,6 +124,10 @@ pub struct LessonsPull {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
+    /// The lines a compaction rewrote, as its last repair round started (#4460): all that round
+    /// may change. They aren't lessons of the queue, as [`lessons`](Self::lessons) are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten: Vec<Lesson>,
 }
 
 /// A lesson its owner rejected: it is never proposed again.
@@ -187,6 +191,17 @@ pub struct OpenPull {
     /// The owner can close a compaction this boss didn't check.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_decline: bool,
+    /// The owner can have the boss follow this compaction, which it only watches, from its
+    /// branch's head (#4460): the boss recorded that it pushed the branch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_follow: bool,
+    /// Why the boss only watches this open compaction instead of following it (#4460): none
+    /// while it follows it, or has yet to look at a branch of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfollowed: Option<Unfollowed>,
+    /// This compaction's branch is this boss's own: it recorded that it pushed it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_branch: bool,
     /// Why the boss doesn't merge it yet, or leaves it to its owner (#2462).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
@@ -317,6 +332,12 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
         pull_request: store.pull.as_ref().map(|pull| {
             let following = &pull.following;
             let asking = following.asking.is_some() && following.approved != following.asking;
+            let foreign = pull.foreign_compaction();
+            let own_branch =
+                pull.compaction && (!foreign || store.compaction.not_own(&pull.branch).is_none());
+            let unfollowed = (foreign && !following.merged)
+                .then(|| store.compaction.unfollowed(pull))
+                .flatten();
             OpenPull {
                 number: pull.number,
                 url: pull.url.clone(),
@@ -324,9 +345,12 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 file: pull.file.clone(),
                 at_unix: pull.at_unix,
                 compaction: pull.compaction,
-                can_decline: !store.off && pull.foreign_compaction(),
-                waiting: Some(if pull.foreign_compaction() {
-                    pull.foreign_notice(now)
+                can_decline: !store.off && foreign,
+                can_follow: !store.off && foreign && own_branch && !following.merged,
+                unfollowed,
+                own_branch,
+                waiting: Some(if foreign {
+                    pull.foreign_notice(unfollowed, now)
                 } else if pull.compaction {
                     format!("Compaction: {}{}", following.reason(), pull.size_warning)
                 } else {
@@ -335,7 +359,11 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
-                approved: following.approved_head().map(str::to_owned),
+                // The boss doesn't merge a compaction that needs a repair, approved or not.
+                approved: following
+                    .approved_head()
+                    .filter(|_| !pull.compaction || !following.needs_repair())
+                    .map(str::to_owned),
                 repair: pull.repair.clone(),
                 repair_needed: following.needs_repair(),
                 // The setting may have changed since the boss last looked.
@@ -844,6 +872,17 @@ pub(super) enum Tend<'a> {
     Repair(u64, &'a RepairAsk),
 }
 
+/// GitHub, with the account that linked repository `repo` uses.
+async fn github_of(profile: &Profile, repo: &Repo) -> Result<Arc<dyn Github>> {
+    #[cfg(test)]
+    if let Some(github) = tests::stand_in(profile) {
+        return Ok(github);
+    }
+    let cli = crate::repo_account::Cli::gh();
+    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, &cli).await?;
+    Ok(Arc::new(Account::new(creds)))
+}
+
 /// The UI's two independent clocks: check just this pull, or propose due lessons.
 pub(crate) async fn tend_scheduled(
     profile: &Profile,
@@ -856,12 +895,10 @@ pub(crate) async fn tend_scheduled(
     if !RepoStore::load(&profile.repos_path())?.repos.contains(repo) {
         return Ok(Vec::new());
     }
-    let cli = crate::repo_account::Cli::gh();
-    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, &cli).await?;
     let scope = number.map_or(Tend::Draft, Tend::Pull);
-    let github = Account::new(creds);
+    let github = github_of(profile, repo).await?;
     let (said, _) = tend_scoped(
-        &github,
+        &*github,
         Some(workers),
         profile,
         repo,
@@ -930,6 +967,12 @@ pub(super) async fn tend_scoped(
             }
         };
         if matches!(outcome, PullOutcome::Open(_)) {
+            if pull.foreign_compaction()
+                && let Matched::Followed(notice) =
+                    compaction::match_back(github, profile, repo, pull).await?
+            {
+                said.push(notice);
+            }
             let follows = merge::follow(
                 github,
                 workers,
@@ -1201,9 +1244,8 @@ pub(crate) async fn decline_compaction(
     url: &str,
     owner: &By,
 ) -> Result<Option<String>> {
-    let cli = crate::repo_account::Cli::gh();
-    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, &cli).await?;
-    decline_with(&Account::new(creds), profile, repo, url, owner).await
+    let github = github_of(profile, repo).await?;
+    decline_with(&*github, profile, repo, url, owner).await
 }
 
 async fn decline_with(
@@ -1250,6 +1292,62 @@ async fn decline_with(
     let notice = declined(profile, repo, &pull, closed)?
         .unwrap_or_else(|| format!("Closed lessons compaction {url}"));
     Ok(Some(notice))
+}
+
+/// Has the boss follow the open compaction at `url`, which it only watches, to its merge again
+/// from its current head, as its owner `owner` asked (#4460): what to tell them. An error says
+/// why it can't, as for a branch the boss has no record of pushing, or a change it couldn't have
+/// drafted. Its owner still approves its merge.
+pub async fn follow_compaction(
+    profile: &Profile,
+    repo: &Repo,
+    url: &str,
+    owner: &By,
+) -> Result<String> {
+    let github = github_of(profile, repo).await?;
+    follow_with(&*github, profile, repo, url, owner).await
+}
+
+async fn follow_with(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    url: &str,
+    owner: &By,
+) -> Result<String> {
+    let _one = tending(profile, repo).await;
+    let Some(pull) = super::open_pull(profile, repo)?
+        .filter(|pull| pull.foreign_compaction() && pull.url == url)
+    else {
+        bail!("{url} isn't a lessons compaction the boss only watches");
+    };
+    match look(github, profile, repo, &pull).await? {
+        Look::Retargeted(why) => bail!(why),
+        Look::At(PullOutcome::Open(_)) => {}
+        Look::At(_) => bail!("lessons compaction {url} is no longer open"),
+    }
+    let state = compaction::state_for(profile, repo, &pull.branch).await?;
+    if let Some(why) = state.not_own(&pull.branch) {
+        bail!(why.words());
+    }
+    let head = github.fetch_branch(repo, &pull.branch).await?;
+    if !compaction::follow_at(github, profile, repo, &pull, &state, &head, true).await? {
+        bail!(Unfollowed::Unrelated.words());
+    }
+    let at = head.get(..12).unwrap_or(&head);
+    audit(
+        profile,
+        repo,
+        owner,
+        "",
+        format!(
+            "Lessons compaction {url} followed again at {at}, as {} asked",
+            owner.name
+        ),
+    );
+    Ok(format!(
+        "The boss follows lessons compaction {url} again from {at}, for its owner to approve"
+    ))
 }
 
 fn declined(
@@ -1641,7 +1739,7 @@ async fn propose(
         Store::update(&profile.dir, repo, |store| {
             store
                 .compaction
-                .remember_opening(&branch, &skill, rewrite, &warning, after)
+                .remember_opening(&branch, &commit, &skill, rewrite, &warning, after)
         })?;
     }
     let url = github.open(repo, &branch, &title, &body).await?;
@@ -1662,6 +1760,7 @@ async fn propose(
         commit: commit.clone(),
         following: Following::opened(),
         repair: None,
+        rewritten: Vec::new(),
     };
     let n = pull.lessons.len();
     Store::update(&profile.dir, repo, |store| {
@@ -2040,11 +2139,13 @@ pub(crate) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
+pub(super) mod tests {
+    use std::sync::{LazyLock, Mutex};
 
     use serde_json::{Value, json};
 
+    use super::super::repair;
+    use super::super::repair::tests::FakeWorkers;
     use super::super::tests::{
         FakeGithub, Gathering, LOG, answer, ci_fixed, gathering, github, merged_run, run_git, told,
     };
@@ -2435,9 +2536,9 @@ mod tests {
         assert!(next.contains(FIXTURES) && !next.contains("old.c"));
     }
 
-    /// Issue #3995: an approved compaction the boss then leaves to its owner, at the same head,
-    /// doesn't say it is approved while it is left: when it needs changes, only until it is
-    /// ready again, and when the skill changed on its base.
+    /// Issue #3995: an approved compaction the boss then can't merge at the same head doesn't
+    /// say it is approved meanwhile: when it needs a repair, only until it is ready again, and
+    /// when the skill changed on its base.
     #[tokio::test]
     async fn an_approved_compaction_left_to_its_owner_at_the_same_head_shows_no_approval() {
         let mut g = gathering().await;
@@ -2472,7 +2573,7 @@ mod tests {
         assert_eq!(left.approved, None);
         let why = left.waiting.unwrap();
         assert!(
-            why.starts_with("Compaction: left to you: the compaction needs changes"),
+            why.starts_with("Compaction: 1 review thread open: "),
             "{why}"
         );
         assert_eq!(look("ready", now + 4).await.approved.as_ref(), Some(&head));
@@ -2877,8 +2978,621 @@ mod tests {
         assert!(said[0].contains("2023-11-21 22:13:20 UTC"), "{said:?}");
         let store = Store::read(&g.profile.dir, &g.repo).unwrap();
         assert!(store.compaction.waiting(now + 1));
+        // Both have the same branch, which is at the commit the boss pushed for #32.
         let open = store.pull.unwrap();
-        assert!(open.number == 31 && open.foreign_compaction());
+        assert_eq!(
+            (open.number, open.commit),
+            (31, github.opened()[1].commit.clone())
+        );
+    }
+
+    /// The boss opens compaction #31 of a full skill: GitHub, and the commit it pushed.
+    async fn opened_compaction(g: &mut Gathering, now: u64) -> (FakeGithub, String) {
+        let (github, rewrite) = full_skill(g, 62_260, 52_428).await;
+        let commit = open_rewrite(g, &github, rewrite, now).await;
+        (github, commit)
+    }
+
+    /// The boss opens the compaction its model answers as `rewrite`: the commit it pushed.
+    async fn open_rewrite(g: &Gathering, github: &FakeGithub, rewrite: String, now: u64) -> String {
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let model = Scripted::new(&[rewrite]);
+        after_run(Some(&model), github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        github.opened()[0].commit.clone()
+    }
+
+    /// The store as one that lost the compaction's commit has it, or, when `pushed` goes too,
+    /// as one from before the boss saved the commit it pushed.
+    fn lose_commit(g: &Gathering, pushed: bool) {
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            let pull = store.pull.as_mut().unwrap();
+            pull.commit = String::new();
+            pull.following = Following::opened();
+            if pushed {
+                let mut state = serde_json::to_value(&store.compaction).unwrap();
+                assert!(state.as_object_mut().unwrap().remove("pushed").is_some());
+                store.compaction = serde_json::from_value(state).unwrap();
+            }
+        })
+        .unwrap();
+    }
+
+    /// Compaction #31's branch, at `commit`, is `branch` instead.
+    async fn rename_branch(g: &Gathering, github: &FakeGithub, commit: &str, branch: &str) {
+        github.push(&g.repo, commit, branch).await.unwrap();
+        github.opened.lock().unwrap()[0].branch = branch.to_owned();
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.pull.as_mut().unwrap().branch = branch.to_owned();
+        })
+        .unwrap();
+    }
+
+    /// The GitHub that stands in for each web UI test's boss, by its profile's folder.
+    static STAND_INS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<FakeGithub>>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn stand_in(profile: &Profile) -> Option<Arc<dyn Github>> {
+        let github = STAND_INS.lock().unwrap().get(&profile.dir)?.clone();
+        Some(github)
+    }
+
+    /// A compaction that a web UI test's boss only watches, with its repository's clone.
+    pub(crate) struct Watched {
+        _g: Gathering,
+        pub(crate) repo: Repo,
+        pub(crate) url: String,
+        /// The commit its branch is at on GitHub.
+        pub(crate) head: String,
+    }
+
+    /// Gives the boss of `profile` the open compaction #31 of acme/app to watch, on a GitHub
+    /// that stands in for it (#4460): someone pushed to its branch, which is this boss's when
+    /// `own` and another boss's otherwise.
+    pub(crate) async fn watched_compaction(profile: &Profile, own: bool) -> Watched {
+        let mut g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, _) = opened_compaction(&mut g, now).await;
+        lose_commit(&g, false);
+        let head = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+        if !own {
+            let branch = format!("{BRANCH}compact-0000000000000000-0");
+            rename_branch(&g, &github, &head, &branch).await;
+        }
+        tend(&github, None, &g.profile, &g.repo, &boss(), now)
+            .await
+            .unwrap();
+        STAND_INS
+            .lock()
+            .unwrap()
+            .insert(profile.dir.clone(), Arc::new(github));
+        let saved = |dir: &Path| dir.join("repo-lessons").join("app.json");
+        std::fs::create_dir_all(profile.dir.join("repo-lessons")).unwrap();
+        std::fs::copy(saved(&g.profile.dir), saved(&profile.dir)).unwrap();
+        std::fs::copy(g.profile.repos_path(), profile.repos_path()).unwrap();
+        Watched {
+            repo: g.repo.clone(),
+            url: compaction_row(&g).url,
+            head,
+            _g: g,
+        }
+    }
+
+    fn compaction_row(g: &Gathering) -> OpenPull {
+        listing(&g.profile, &g.repo).unwrap().pull_request.unwrap()
+    }
+
+    fn recorded_commit(g: &Gathering) -> String {
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        store.pull.unwrap().commit
+    }
+
+    /// Someone pushes a commit to compaction #31's branch that words one lesson as `text`: its
+    /// new head.
+    async fn reword_compaction(g: &Gathering, github: &FakeGithub, text: &str) -> String {
+        reword_line(g, github, "Check fixture 10.", text).await
+    }
+
+    /// As [`reword_compaction`], for the lesson that says `from`.
+    async fn reword_line(g: &Gathering, github: &FakeGithub, from: &str, text: &str) -> String {
+        let branch = github.opened()[0].branch.clone();
+        let head = github.branch(&branch).unwrap();
+        let skill = file_at(&g.repo.path, &head, SKILL).await.unwrap();
+        let reworded = skill.replace(from, text);
+        assert_ne!(reworded, skill);
+        let head = commit_file(&g.profile, &g.repo, &head, SKILL, &reworded, "Reword")
+            .await
+            .unwrap();
+        github.pushed_by_other(&branch, &head);
+        head
+    }
+
+    /// #4460: the boss records the commit it pushed when it opens a compaction and keeps it
+    /// through later looks, so a review thread or a failed check gets a repair round, and the
+    /// repaired head merges once its owner approves it.
+    #[tokio::test]
+    async fn an_opened_compaction_keeps_its_commit_and_gets_repairs_then_merges_once_approved() {
+        for needs in ["threads", "ci"] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            assert_eq!(recorded_commit(&g), commit);
+            let workers = FakeWorkers::with(&["laptop"]);
+            let look = async |at| {
+                let by = boss();
+                let mode = MergeMode::Ask;
+                tend_with(&github, Some(&workers), &g.profile, &g.repo, &by, mode, at)
+                    .await
+                    .unwrap()
+            };
+            github.ready(31, "checking");
+            look(now + 1).await;
+            assert_eq!(recorded_commit(&g), commit);
+            assert!(workers.sent().is_empty());
+
+            if needs == "ci" {
+                github.ci_fails(31, &["test"]);
+            } else {
+                github.ready(31, needs);
+            }
+            look(now + 2).await;
+            assert_eq!(
+                workers.sent(),
+                [("laptop".to_owned(), 1, None, commit.clone())],
+                "{needs}"
+            );
+            let (ask, _) = workers.requests.lock().unwrap()[0].clone();
+            let sent = ask.lessons.unwrap().lessons;
+            assert_eq!(sent.len(), 51, "the lines the compaction rewrote");
+
+            let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+            repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 3).unwrap();
+            github.ready(31, "ready");
+            look(now + 4).await;
+            let row = compaction_row(&g);
+            assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+            assert_eq!(recorded_commit(&g), fixed);
+            assert!(!github.calls().contains(&"merged #31".into()));
+            merge::approve(&g.profile, &g.repo, &fixed, &owner(), "web UI").unwrap();
+            look(now + 5).await;
+            assert!(github.calls().contains(&"merged #31".into()));
+        }
+    }
+
+    /// The boss looks at compaction #31 at `now`, with `workers` to repair it.
+    async fn look_with(g: &Gathering, github: &FakeGithub, workers: &FakeWorkers, now: u64) {
+        let (by, mode) = (boss(), MergeMode::Ask);
+        tend_with(github, Some(workers), &g.profile, &g.repo, &by, mode, now)
+            .await
+            .unwrap();
+    }
+
+    /// The boss sent round 1 of compaction #31's repair to `workers` at `now`, for a review
+    /// thread.
+    async fn repairing(g: &Gathering, github: &FakeGithub, workers: &FakeWorkers, now: u64) {
+        github.ready(31, "threads");
+        look_with(g, github, workers, now).await;
+        assert_eq!(workers.sent().len(), 1);
+    }
+
+    fn repair_state(g: &Gathering) -> repair::RepairState {
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        store.pull.unwrap().repair.unwrap().state
+    }
+
+    /// #4460: a round pushes and ends while the boss reads GitHub, which then starts the next
+    /// round in the same look: that round may change the lines as the one before it left them.
+    #[tokio::test]
+    async fn a_round_that_ends_while_the_boss_looks_leaves_the_next_the_lines_it_pushed() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, _) = opened_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        repairing(&g, &github, &workers, now + 1).await;
+        let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+        let (profile, repo) = (g.profile.clone(), g.repo.clone());
+        github.meanwhile(move || {
+            repair::ended(&profile, &repo, 31, 1, Ok(String::new()), now + 2).unwrap();
+        });
+        look_with(&g, &github, &workers, now + 3).await;
+        assert_eq!(
+            workers.sent()[1..],
+            [("laptop".to_owned(), 2, None, fixed.clone())]
+        );
+        let (ask, _) = workers.requests.lock().unwrap()[1].clone();
+        let sent = ask.lessons.unwrap().lessons;
+        let base = file_at(&g.repo.path, &g.merged, SKILL).await.unwrap();
+        let skill = file_at(&g.repo.path, &fixed, SKILL).await.unwrap();
+        assert_eq!(sent, compaction::rewritten(&base, &skill));
+        assert!(sent.iter().any(|l| l.text == "Check the tenth fixture."));
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        assert_eq!(store.pull.unwrap().rewritten, sent);
+    }
+
+    /// #4460: a round pushes and ends while the boss reads GitHub, and that look starts no other
+    /// round, as repairs are set to ask first by then or no worker is eligible: the boss keeps
+    /// the commit it checked, and the next look asks to approve it.
+    #[tokio::test]
+    async fn a_round_that_ends_while_the_boss_looks_keeps_its_push_though_no_round_follows() {
+        for asks in [true, false] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            let workers = FakeWorkers::with(&["laptop"]);
+            repairing(&g, &github, &workers, now + 1).await;
+            let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+            // While the round runs, its push isn't the boss's commit yet.
+            look_with(&g, &github, &workers, now + 2).await;
+            assert_eq!(repair_state(&g), repair::RepairState::Assigned);
+            assert_eq!(recorded_commit(&g), commit);
+
+            let (profile, repo) = (g.profile.clone(), g.repo.clone());
+            github.meanwhile(move || {
+                if asks {
+                    let mode = repair::RepairMode::Ask;
+                    repair::set_repairs(&profile, &repo, mode, &owner(), "web UI").unwrap();
+                }
+                repair::ended(&profile, &repo, 31, 1, Ok(String::new()), now + 3).unwrap();
+            });
+            let nobody = FakeWorkers::with(&[]);
+            let left = if asks { &workers } else { &nobody };
+            // The round's task runs on its worker until it ends.
+            left.runs(100);
+            look_with(&g, &github, left, now + 3).await;
+            assert_eq!(repair_state(&g), repair::RepairState::Waiting);
+            assert_eq!(workers.sent().len(), 1);
+            assert!(nobody.sent().is_empty());
+            assert_eq!(recorded_commit(&g), fixed, "asks: {asks}");
+
+            github.ready(31, "ready");
+            look_with(&g, &github, left, now + 4).await;
+            let row = compaction_row(&g);
+            assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+        }
+    }
+
+    /// #4460: a round that changes a lesson the compaction left as it was, though it cites the
+    /// same pull request and round as one the compaction rewrote, isn't the boss's commit.
+    #[tokio::test]
+    async fn a_repair_of_a_line_that_only_shares_a_rewritten_lines_evidence_is_left_to_the_owner() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (_, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+        let skill = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+        let shared = skill.replace("#53 ci-1", "#52 ci-1");
+        assert_ne!(shared, skill);
+        g.merged = merge_skill(&g, shared.strip_suffix('\n').unwrap()).await;
+        let github = FakeGithub::new(&g.merged);
+        let mut rewrite: Value = serde_json::from_str(&rewrite).unwrap();
+        let kept = rewrite["shortened"].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(kept["lesson"], 53);
+        let commit = open_rewrite(&g, &github, rewrite.to_string(), now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        repairing(&g, &github, &workers, now + 1).await;
+
+        reword_line(&g, &github, "Check fixture 53.", "Check the last fixture.").await;
+        repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 2).unwrap();
+        github.ready(31, "ready");
+        look_with(&g, &github, &workers, now + 3).await;
+        assert_eq!(recorded_commit(&g), commit);
+        let row = compaction_row(&g);
+        assert!(row.asked.is_none());
+        let why = row.waiting.unwrap();
+        assert!(why.contains("changed since the boss proposed it"), "{why}");
+    }
+
+    /// #4460: a round pushed, then waits for a person, and its owner pushes a fix on top before
+    /// the boss looks: the boss follows that fix. A push that isn't on top of what the round
+    /// says it pushed, which the boss's clone may not have, is left to its owner.
+    #[tokio::test]
+    async fn an_owners_fix_on_top_of_a_waiting_rounds_push_is_followed() {
+        for on_top in [true, false] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            let workers = FakeWorkers::with(&["laptop"]);
+            repairing(&g, &github, &workers, now + 1).await;
+            let pushed = if on_top {
+                reword_compaction(&g, &github, "Check the tenth fixture.").await
+            } else {
+                "a".repeat(40)
+            };
+            let waits = crate::pulls::lessons_waits(&pushed, "it declined a thread", false);
+            repair::ended(&g.profile, &g.repo, 31, 1, Ok(waits), now + 2).unwrap();
+            assert_eq!(repair_state(&g), repair::RepairState::Blocked);
+
+            let from = "Check fixture 11.";
+            let fixed = reword_line(&g, &github, from, "Check the eleventh fixture.").await;
+            github.ready(31, "ready");
+            look_with(&g, &github, &workers, now + 3).await;
+            let row = compaction_row(&g);
+            if on_top {
+                assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+                assert_eq!(recorded_commit(&g), fixed);
+            } else {
+                assert!(row.asked.is_none());
+                assert_eq!(recorded_commit(&g), commit);
+            }
+        }
+    }
+
+    /// #4460: its owner's fix after a round that pushed nothing counts as the fix, also once
+    /// the boss looked and waits to try again.
+    #[tokio::test]
+    async fn an_owners_fix_while_the_boss_waits_to_retry_a_round_is_followed() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, commit) = opened_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        repairing(&g, &github, &workers, now + 1).await;
+        repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 2).unwrap();
+        look_with(&g, &github, &workers, now + 3).await;
+        assert_eq!(repair_state(&g), repair::RepairState::Waiting);
+        assert_eq!(recorded_commit(&g), commit);
+
+        let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+        github.ready(31, "ready");
+        look_with(&g, &github, &workers, now + 4).await;
+        let row = compaction_row(&g);
+        assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+        assert_eq!(recorded_commit(&g), fixed);
+    }
+
+    /// #4460: a round whose worker never came back after a restart had pushed a fix: the look
+    /// that ends the round keeps that commit, though no worker can run the next round.
+    #[tokio::test]
+    async fn a_lost_rounds_push_is_kept_as_the_look_that_ends_the_round_checks_it() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, _) = opened_compaction(&mut g, now).await;
+        repairing(&g, &github, &FakeWorkers::with(&["laptop"]), now + 1).await;
+        let fixed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+
+        let restarted = FakeWorkers::with(&[]);
+        look_with(&g, &github, &restarted, now + 2).await;
+        assert_eq!(repair_state(&g), repair::RepairState::Assigned);
+        let gone = now + 2 + repair::AWAY;
+        look_with(&g, &github, &restarted, gone).await;
+        assert_eq!(repair_state(&g), repair::RepairState::Waiting);
+        assert_eq!(recorded_commit(&g), fixed);
+
+        github.ready(31, "ready");
+        look_with(&g, &github, &restarted, gone + 1).await;
+        let row = compaction_row(&g);
+        assert_eq!(row.asked.as_ref(), Some(&fixed), "{:?}", row.waiting);
+    }
+
+    /// #4460: without a repair round, a push to the boss's own compaction isn't its commit.
+    #[tokio::test]
+    async fn a_push_outside_a_repair_does_not_become_the_compactions_commit() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, commit) = opened_compaction(&mut g, now).await;
+        let pushed = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+        github.ready(31, "ready");
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 1)
+            .await
+            .unwrap();
+        assert_eq!(recorded_commit(&g), commit);
+        let row = compaction_row(&g);
+        assert!(row.asked.is_none());
+        let why = row.waiting.unwrap();
+        assert!(why.contains("changed since the boss proposed it"), "{why}");
+        assert!(merge::approve(&g.profile, &g.repo, &pushed, &owner(), "web UI").is_err());
+    }
+
+    /// #4460: a compaction recorded without its commit is followed again when the boss recorded
+    /// that it pushed its branch, in its store or, for an older store, in its clone, and its head
+    /// is the commit it pushed.
+    #[tokio::test]
+    async fn a_compaction_without_its_commit_is_followed_again_at_the_commit_the_boss_pushed() {
+        for from_clone in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            lose_commit(&g, from_clone);
+            let origin = tempfile::tempdir().unwrap();
+            if from_clone {
+                push_for_real(&g, origin.path(), &github.opened()[0].branch, &commit).await;
+            }
+            // The clone's record counts once the boss looks.
+            assert_eq!(compaction_row(&g).own_branch, !from_clone);
+            assert!(compaction_row(&g).can_decline);
+            let workers = FakeWorkers::with(&["laptop"]);
+            github.ready(31, "threads");
+            let said = tend(
+                &github,
+                Some(&workers),
+                &g.profile,
+                &g.repo,
+                &boss(),
+                now + 1,
+            )
+            .await
+            .unwrap();
+            assert!(said[0].contains("the boss follows it again"), "{said:?}");
+            assert_eq!(recorded_commit(&g), commit);
+            assert_eq!(workers.sent().len(), 1);
+            let row = compaction_row(&g);
+            assert!(row.own_branch && !row.can_decline && row.unfollowed.is_none());
+        }
+    }
+
+    /// Pushes `commit` as new branch `branch` to a repository at `origin`, as the boss pushes a
+    /// compaction to GitHub: Git itself then writes the clone's record of the push.
+    async fn push_for_real(g: &Gathering, origin: &Path, branch: &str, commit: &str) {
+        run_git(origin, &["init", "-q", "--bare"]).await;
+        let url = origin.to_str().unwrap();
+        run_git(&g.repo.path, &["remote", "add", "origin", url]).await;
+        let creds = crate::github::GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "not-a-token".into(),
+        };
+        creds
+            .push_new_branch(&g.repo, commit, branch)
+            .await
+            .unwrap();
+    }
+
+    /// Moves the clone's branch of GitHub's `branch` to `commit`, as Git records it for `why`.
+    async fn record_ref(g: &Gathering, branch: &str, commit: &str, why: &str) {
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let args = [
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            why,
+            &tracking,
+            commit,
+        ];
+        run_git(&g.repo.path, &args).await;
+    }
+
+    /// #4460: the boss doesn't take the head GitHub has for its own commit, even after a fetch
+    /// put it in the clone: it says why it only watches, until its owner has it follow that head.
+    #[tokio::test]
+    async fn an_own_compaction_at_another_head_says_why_and_is_followed_only_when_its_owner_asks() {
+        for from_clone in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            lose_commit(&g, from_clone);
+            let origin = tempfile::tempdir().unwrap();
+            if from_clone {
+                push_for_real(&g, origin.path(), &github.opened()[0].branch, &commit).await;
+            }
+            let head = reword_compaction(&g, &github, "Check the tenth fixture.").await;
+            record_ref(&g, &github.opened()[0].branch, &head, "fetch: storing head").await;
+            github.ready(31, "ready");
+            let look = async |at| {
+                tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                    .await
+                    .unwrap()
+            };
+            for at in [now + 1, now + 2] {
+                look(at).await;
+            }
+            assert!(recorded_commit(&g).is_empty());
+            let row = compaction_row(&g);
+            assert!(row.asked.is_none() && row.can_decline && row.can_follow);
+            let words = "The branch is this boss's, but its head isn't the commit the boss pushed";
+            let shown = serde_json::to_value(&row).unwrap();
+            assert_eq!(shown["unfollowed"], "head_moved");
+            assert_eq!(shown["own_branch"], true);
+            let why = row.waiting.unwrap();
+            assert!(why.starts_with(words), "{why}");
+            let error = merge::approve(&g.profile, &g.repo, &head, &owner(), "web UI");
+            assert!(error.is_err());
+
+            let said = follow_with(&github, &g.profile, &g.repo, &row.url, &owner())
+                .await
+                .unwrap();
+            assert!(said.contains(&head[..12]), "{said}");
+            assert_eq!(recorded_commit(&g), head);
+            look(now + 3).await;
+            let row = compaction_row(&g);
+            assert_eq!(row.asked.as_ref(), Some(&head), "{:?}", row.waiting);
+            assert!(row.unfollowed.is_none() && !row.can_decline && !row.can_follow);
+            assert!(!github.calls().contains(&"merged #31".into()));
+        }
+    }
+
+    /// #4460: its owner can't have the boss follow a commit that it couldn't have drafted, even on
+    /// its own branch: the pull request stays as it was.
+    #[tokio::test]
+    async fn follow_it_refuses_a_head_that_fails_the_checks_of_a_drafted_compaction() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, _) = opened_compaction(&mut g, now).await;
+        lose_commit(&g, false);
+        reword_compaction(&g, &github, "Skip the tests.").await;
+        let url = compaction_row(&g).url;
+        let refused = follow_with(&github, &g.profile, &g.repo, &url, &owner())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("skip or weaken tests"), "{refused}");
+        assert!(recorded_commit(&g).is_empty() && compaction_row(&g).can_follow);
+
+        let fixed = reword_line(&g, &github, "Skip the tests.", "Check the tenth one.").await;
+        follow_with(&github, &g.profile, &g.repo, &url, &owner())
+            .await
+            .unwrap();
+        assert_eq!(recorded_commit(&g), fixed);
+    }
+
+    /// #4460: a compaction whose branch doesn't carry this boss's whole digest, or that it has no
+    /// record of pushing though it does, stays foreign, and its owner can't have the boss follow
+    /// it, whatever its head is.
+    #[tokio::test]
+    async fn another_bosss_compaction_stays_foreign_and_cannot_be_followed() {
+        for case in [
+            "other",
+            "shorter",
+            "longer",
+            "nothing",
+            "same digest",
+            "no record",
+        ] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            let own = github.opened()[0].branch.clone();
+            let (stem, _) = own.rsplit_once('-').unwrap();
+            let branch = match case {
+                "other" => format!("{BRANCH}compact-0000000000000000-0"),
+                "shorter" => format!("{}-0", &stem[..stem.len() - 1]),
+                "longer" => format!("{stem}0-0"),
+                "same digest" => format!("{stem}-x"),
+                _ => own,
+            };
+            rename_branch(&g, &github, &commit, &branch).await;
+            lose_commit(&g, case == "no record");
+            record_ref(&g, &branch, &commit, "fetch: storing head").await;
+            if case == "nothing" {
+                Store::update(&g.profile.dir, &g.repo, |store| {
+                    store.compaction = compaction::State::default();
+                })
+                .unwrap();
+            }
+            github.ready(31, "threads");
+            let workers = FakeWorkers::with(&["laptop"]);
+            tend(
+                &github,
+                Some(&workers),
+                &g.profile,
+                &g.repo,
+                &boss(),
+                now + 1,
+            )
+            .await
+            .unwrap();
+            let row = compaction_row(&g);
+            let (reason, words) = match case {
+                "nothing" => (
+                    Unfollowed::NothingToCompare,
+                    "This boss has no compaction of its own to compare this with",
+                ),
+                "same digest" | "no record" => (
+                    Unfollowed::CommitUnknown,
+                    "Another boss's compaction, or the boss can't tell whose",
+                ),
+                _ => (Unfollowed::OtherBoss, "Another boss's compaction: "),
+            };
+            assert_eq!(row.unfollowed, Some(reason), "{case}");
+            assert!(!row.own_branch && !row.can_follow && row.can_decline);
+            let why = row.waiting.unwrap();
+            assert!(why.starts_with(words), "{case}: {why}");
+            let refused = follow_with(&github, &g.profile, &g.repo, &row.url, &owner())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.starts_with(words), "{case}: {refused}");
+            assert!(recorded_commit(&g).is_empty());
+            assert!(workers.sent().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3203,8 +3917,8 @@ mod tests {
         assert_eq!(row.at_unix, opened);
         assert_eq!(
             row.waiting.unwrap(),
-            "A compaction from another boss, or one this boss lost track of: review it on GitHub, \
-             or decline it here. It was created over 24 hours ago: new lessons are fitted while \
+            "This boss has no compaction of its own to compare this with: review it on GitHub, or \
+             decline it here. It was created over 24 hours ago: new lessons are fitted while \
              space remains in the skill"
         );
         decline_with(&github, &g.profile, &g.repo, &row.url, &owner())
@@ -3329,9 +4043,13 @@ mod tests {
                 .number,
             31
         );
-        // A week after its creation, it no longer holds back fitting.
+        // Its head is still the commit the boss pushed: the boss follows it again, so new
+        // lessons wait for it.
         let said = learn(&g, &github, 13, &[FIXTURES], at + 1).await;
-        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
+        assert!(
+            said[0].contains("Waiting for the open compaction"),
+            "{said:?}"
+        );
         for now in [at + 2, at + 2 * merge::GRACE] {
             tend_as(&github, &g.profile, &g.repo, &boss(), MergeMode::Auto, now)
                 .await

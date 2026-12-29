@@ -5,9 +5,10 @@
 // in the open lessons pull request and rejected, each with its evidence, as GET and PUT
 // /api/repos/{name}/lessons answer. The Merging card's row of an open lessons pull request and
 // its worker picker (ui/app/35-plan-settings.js) name the light action first, and an approved
-// one says only that (#3995). The cards and the dialogs load from ui/index.html on the small
-// fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
-// that records each request and answers as the agent would.
+// one says only that (#3995); a compaction's row says why the boss doesn't follow it, and offers
+// Follow it when its branch is this boss's (#4460). The cards and the dialogs load from
+// ui/index.html on the small fake page of tests/fake-page.cjs, with app.js's own functions
+// (tests/app-loader.cjs) and an API that records each request and answers as the agent would.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -224,6 +225,104 @@ async function repairChoiceCases() {
   await show({ ...done, asking: true, asked: old, waiting: "ready: waiting for your approval" }, []);
   assert.doesNotMatch(words(row()), /Approved at/);
   assert.match(words(row()), /Approve merge…/);
+}
+
+/** #4460: the row of a compaction the boss only watches says why, and offers Follow it only when
+ * its branch is this boss's; then it says the boss follows it, or why it can't. */
+async function followCases() {
+  const row = () => $("#lessons-pulls").querySelector('[data-lessons-row="app"]');
+  const follow = () => row().querySelector("[data-follow-lessons]");
+  const refusal = () => row().querySelector('[role="alert"]');
+  const queue = "New lessons wait until it is merged, closed or declined, for at most 24 hours from its creation";
+  const moved = `The branch is this boss's, but its head isn't the commit the boss pushed: review it on GitHub, or decline it here. ${queue}`;
+  const foreign = `Another boss's compaction: its branch isn't the one this boss last pushed: review it on GitHub, or decline it here. ${queue}`;
+  const own = { ...pull, compaction: true, asking: false, can_decline: true, can_follow: true, own_branch: true, unfollowed: "head_moved", waiting: moved };
+  const other = { ...own, can_follow: undefined, own_branch: undefined, unfollowed: "other_boss", waiting: foreign };
+  const followed = { ...pull, compaction: true, asking: false, own_branch: true, waiting: "Compaction: waiting for GitHub checks to finish" };
+  let pulls;
+  const list = (pull_request) => {
+    pulls = pull_request ? [{ name: "app", repository: "acme/app", merge: "ask", repairs: "automatic", workers: [], pull_request }] : [];
+  };
+  let post = () => assert.fail("nothing was asked of the agent");
+  answer = (request) => request.startsWith("POST") ? post() : { body: { pulls, repair: { rounds: 5, tries: 3 } } };
+  const asked = [`POST /api/repos/app/lessons/follow {"url":"${pull.url}"}`, "GET /api/lessons/pulls"];
+  /** The row still links the pull request on GitHub and offers Decline…. */
+  const reviewed = () => {
+    assert.equal(row().querySelector("a").getAttribute("href"), pull.url);
+    assert.ok(row().querySelector("[data-decline-lessons]"));
+  };
+  toasts.length = 0;
+
+  // Another boss's: the reason, with no Follow it.
+  list(other);
+  await sandbox.loadLessonsPulls();
+  assert.equal(words(row().querySelector(".lessons-wait")), foreign);
+  assert.equal(follow(), null);
+  assert.doesNotMatch(words(row()), /Follow it/);
+  reviewed();
+
+  // This boss's: the reason, with Follow it, a button named by what it follows.
+  list(own);
+  await sandbox.loadLessonsPulls();
+  assert.equal(words(row().querySelector(".lessons-wait")), moved);
+  assert.equal(follow().localName, "button");
+  assert.equal(words(follow()), "Follow it");
+  assert.equal(follow().getAttribute("aria-label"), "Follow it: lessons compaction #40 of acme/app");
+  assert.match(words(row()), /merges it only once you approve/);
+  reviewed();
+  requests.length = 0;
+
+  // Refused: the row says why, in the agent's words, and Follow it keeps the focus.
+  const why = "The branch is this boss's, but it shares no history with the linked branch: review it on GitHub, or decline it here";
+  let release;
+  post = () => new Promise((resolve) => { release = resolve; });
+  follow().focus();
+  const refused = fire(follow(), "click");
+  await tick();
+  assert.equal(words(follow()), "Following…");
+  assert.equal(follow().getAttribute("aria-label"), "Following…: lessons compaction #40 of acme/app");
+  assert.equal(follow().getAttribute("aria-disabled"), "true");
+  assert.equal(document.activeElement, follow());
+  await fire(follow(), "click");
+  release({ status: 409, body: { error: why } });
+  await refused;
+  assert.deepEqual(requests.splice(0), asked, "a second press asks nothing");
+  assert.equal(words(refusal()), why);
+  assert.equal(document.activeElement, follow());
+  assert.deepEqual(toasts, []);
+  reviewed();
+
+  // Followed: the row says so and takes the focus, and the refusal is gone.
+  const notice = `The boss follows lessons compaction ${pull.url} again from c1c1c1c1c1c1, for its owner to approve`;
+  post = () => { list(followed); return { body: { notice } }; };
+  await fire(follow(), "click");
+  assert.deepEqual(requests.splice(0), asked);
+  assert.deepEqual(toasts.splice(0).map((t) => t.text), [notice]);
+  assert.deepEqual([...row().querySelectorAll("p")].map(words),
+    ["#40 · acme/app", "Merged by the boss, once you approve", "Compaction: waiting for GitHub checks to finish"]);
+  assert.equal(follow(), null);
+  assert.equal(row().querySelector("[data-decline-lessons]"), null);
+  assert.equal(document.activeElement, row());
+
+  // The boss follows it by itself after a refusal: the row no longer says why it couldn't.
+  list(own);
+  await sandbox.loadLessonsPulls();
+  post = () => ({ status: 409, body: { error: why } });
+  await fire(follow(), "click");
+  assert.equal(words(refusal()), why);
+  list(followed);
+  await sandbox.loadLessonsPulls();
+  assert.equal(refusal(), null);
+
+  // Refused as it was retargeted, which drops the row: the list says why.
+  list(own);
+  await sandbox.loadLessonsPulls();
+  const gone = "Lessons compaction #40 no longer merges into main: left on GitHub";
+  post = () => { list(null); return { status: 409, body: { error: gone } }; };
+  await fire(follow(), "click");
+  assert.equal(row(), null);
+  assert.equal(words($("#lessons-pulls-error")), gone);
+  requests.length = 0;
 }
 
 (async () => {
@@ -614,6 +713,7 @@ async function repairChoiceCases() {
   assert.deepEqual(toasts.splice(0), [{ text: "the web UI's session ended", kind: "error" }]);
 
   await repairChoiceCases();
+  await followCases();
 
   console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, and the merge setting sets who merges their pull requests, and the repair setting whether the boss repairs them by itself, each saying so meanwhile and showing a refusal in the server's words");
 })().catch((err) => {

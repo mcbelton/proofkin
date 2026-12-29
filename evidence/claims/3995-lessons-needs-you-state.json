@@ -11,7 +11,7 @@
     {
       "id": "LESSONS-APPROVED-LEFT-TO-OWNER-3995",
       "area": "repo-lessons",
-      "claim": "While the boss leaves an approved lessons compaction to its owner at the approved head, as when it needs changes or the skill changed on its base, the lessons data leaves out approved and says why it is left; ready again at that head, the approval still counts.",
+      "claim": "While an approved lessons compaction needs a repair at the approved head, or is left to its owner because the skill changed on its base, the lessons data leaves out approved and says why it waits; ready again at that head, the approval still counts.",
       "tests": [
         "lib::repo_lessons::proposals::an_approved_compaction_left_to_its_owner_at_the_same_head_shows_no_approval"
       ]

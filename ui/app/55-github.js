@@ -23,6 +23,7 @@ async function loadGithub() {
     showGhFlow(github.flow);
   }
   whenSettingsReady(renderGithubCard);
+  if (typeof developFoldersLoaded === "function") developFoldersLoaded();
 }
 
 function renderGithubCard() {

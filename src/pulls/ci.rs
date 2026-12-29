@@ -3790,6 +3790,19 @@ mod tests {
         }
         let blames_none = CiLog::read(exit, "the failed job's log", 1);
         assert!(!claims.follows(&blames_none, &[&part]));
+
+        // The parts' shared build failed, so no part ran (#4567).
+        let unbuilt = [
+            "  NO TEST RESULTS        target/windows-tests/junit.xml: no such file",
+            "##[error]the build of the tests (test-windows-build) ended: failure",
+            "##[error]a part of the tests (test-windows-part) ended: skipped",
+            exit,
+        ]
+        .join("\n");
+        let unbuilt = CiLog::read(&unbuilt, "the failed job's log", 1);
+        let build = check("windows / test-windows-build", 1, 2);
+        assert!(claims.follows(&unbuilt, &[&build]));
+        assert!(!claims.follows(&unbuilt, &[&part]));
     }
 
     #[test]
