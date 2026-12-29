@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "REPLY-AND-ADDRESS-4455",
+      "area": "pull-requests",
+      "claim": "Address reviews (`POST /api/pr/address-reviews`) takes an optional `reply` with a review thread's ID and the owner's note (#4455). The boss posts the note in that thread with the account the step's pull request uses, as the owner's own words without a mark of Proofkin's, then asks for a round, which takes the note as its request, also when the step's rounds are used up. Only the plan's owner may, and the run keeps who replied what, where, apart from Mark handled's decisions. Without posting anything or asking for a round, it refuses an empty note, one that reads as Proofkin's own reply, a thread that isn't an open one of the step's pull request, one a person opened, and a peer whose release takes no bot's thread; when GitHub refuses the note it says so and asks for no round. A note no round answered yet isn't posted again, so a double click posts once, and a retry after a failed ask only asks for the round. Without `reply`, Address reviews works as before.",
+      "tests": [
+        "pull_reviews::reply_and_address_posts_the_owners_note_once_and_a_round_takes_it_as_its_request",
+        "pull_reviews::reply_and_address_refuses_what_it_cant_post_and_asks_for_no_round",
+        "pull_reviews::a_retried_reply_and_address_asks_for_the_round_without_posting_again",
+        "pull_reviews::reply_and_address_posts_nothing_for_a_peer_whose_rounds_take_no_bots_thread",
+        "pull_reviews::address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_open_and_declined_threads",
+        "lib::pulls::reviews::an_owners_note_is_posted_again_only_once_a_round_answered_it",
+        "lib::ui::plan_runs::only_the_plan_owner_can_reply_in_a_review_thread_with_address_reviews"
+      ]
+    }
+  ]
+}

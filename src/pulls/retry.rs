@@ -22,9 +22,16 @@ use crate::store::FileLock;
 const REVIEW_PERMISSIONS_SINCE: &str = "0.56.39";
 
 pub(crate) fn supports_review_permissions(version: Option<&str>) -> bool {
+    at_least(version, REVIEW_PERMISSIONS_SINCE)
+}
+
+/// The first release whose rounds take a bot's review thread a writer replied in (#4455).
+const BOT_THREADS_SINCE: &str = "0.56.44";
+
+fn at_least(version: Option<&str>, since: &str) -> bool {
     version
         .and_then(|v| v.parse::<crate::upgrade::Version>().ok())
-        .zip(REVIEW_PERMISSIONS_SINCE.parse().ok())
+        .zip(since.parse().ok())
         .is_some_and(|(version, since)| version >= since)
 }
 
@@ -541,6 +548,20 @@ pub(crate) fn request_reviews_with(
     allow: &[String],
     peers: &[crate::agent::PeerInfo],
 ) -> Result<PullRef> {
+    let (receipt, bytes) = review_ask(profile, pr, allow, peers)?;
+    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("reviews");
+    let _lock = FileLock::acquire(&path)?;
+    crate::store::write_atomic(&path, &bytes)?;
+    Ok(receipt.pull)
+}
+
+/// The live step [`request_reviews_with`] asks, and the ask it writes for it.
+fn review_ask(
+    profile: &Profile,
+    pr: &str,
+    allow: &[String],
+    peers: &[crate::agent::PeerInfo],
+) -> Result<(Receipt, Vec<u8>)> {
     let mut files = BTreeSet::new();
     for path in allow {
         let named = crate::llm::policy::round_grant_path(path).map_err(anyhow::Error::msg)?;
@@ -556,16 +577,14 @@ pub(crate) fn request_reviews_with(
             "the boss is watching pull request #{number} for merging only: no peer holds its branch to address its review comments"
         );
     }
-    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("reviews");
     let bytes = if allow.is_empty() {
         b"reviews".to_vec()
     } else {
-        let work = receipt.work.context("no worker for this pull request")?;
-        let version = peers
-            .iter()
-            .find(|peer| peer.name == work.peer)
-            .and_then(|peer| peer.version.as_deref());
-        if !supports_review_permissions(version) {
+        let work = receipt
+            .work
+            .as_ref()
+            .context("no worker for this pull request")?;
+        if !supports_review_permissions(version_of(peers, &work.peer)) {
             bail!(
                 "connect {} at v{REVIEW_PERMISSIONS_SINCE} or later to grant files to a review round",
                 work.peer
@@ -576,9 +595,94 @@ pub(crate) fn request_reviews_with(
             allow: files.into_iter().collect(),
         })?
     };
-    let _lock = FileLock::acquire(&path)?;
-    crate::store::write_atomic(&path, &bytes)?;
-    Ok(receipt.pull)
+    Ok((receipt, bytes))
+}
+
+fn version_of<'a>(peers: &'a [crate::agent::PeerInfo], name: &str) -> Option<&'a str> {
+    let peer = peers.iter().find(|peer| peer.name == name)?;
+    peer.version.as_deref()
+}
+
+/// What the owner replies in a bot's review thread as they ask for a round (#4455).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewReply {
+    thread: String,
+    note: String,
+}
+
+/// Reply and address (#4455): posts the owner's note in a review thread a bot opened, as their
+/// own words, which hands the thread to the rounds, then asks for a round as
+/// [`request_reviews_with`] does. Everything that would refuse the ask is checked before the
+/// note is posted. A note still waiting for a round's answer isn't posted again, so a request
+/// made again after a failed ask, or twice at once, only asks for the round.
+pub(crate) async fn reply_and_address(
+    profile: &Profile,
+    agent: &crate::agent::Agent,
+    pr: &str,
+    reply: ReviewReply,
+    allow: &[String],
+    owner: &str,
+) -> Result<PullRef> {
+    let note = super::reviews::owner_note(&reply.note)?;
+    let (receipt, _) = review_ask(profile, pr, allow, &agent.peers())?;
+    let pull = &receipt.pull;
+    let work = receipt.work.context("no worker for this pull request")?;
+    let repo = work.repo.context("no linked repository for this step")?;
+    ensure!(
+        pull.in_repo(&repo.host, &repo.slug),
+        "the pull request isn't in the folder's linked repository"
+    );
+    let current = || agent.review_decisions(receipt.task, pull);
+    let decisions = current().context(
+        "the step hasn't said yet that it follows the pull request; try again in a moment",
+    )?;
+    // A second click waits here for the first, then finds its note posted.
+    let pauses = decisions.lock().await;
+    let slug = &repo.slug;
+    let creds = super::merge_host(profile, &repo.host, slug).await?;
+    let open = creds.review_pull(slug, pull.number, &work.branch).await?;
+    creds.may_resolve(slug).await?;
+    let threads = creds.decline_threads(slug, &open).await?;
+    let thread = threads.bot_thread(&reply.thread, &note)?;
+    ensure!(
+        !thread.needs_adoption
+            || at_least(version_of(&agent.peers(), &work.peer), BOT_THREADS_SINCE),
+        "connect {} at v{BOT_THREADS_SINCE} or later: before that, its review rounds take no \
+         bot's review thread",
+        work.peer
+    );
+    if !thread.noted {
+        let fresh = profile.reload()?;
+        creds.confirm_account(&fresh, slug)?;
+        ensure!(
+            fresh.github_com_user() == profile.github_com_user(),
+            "the plan owner's account changed"
+        );
+        ensure!(
+            current().is_some_and(|now| Arc::ptr_eq(&now, &decisions)),
+            "the step no longer follows the pull request; check its card again"
+        );
+        creds
+            .reply_as_owner(&reply.thread, &note)
+            .await
+            .context("couldn't post your note in the review thread, so no round was asked for")?;
+    }
+    pauses.record_replied(
+        crate::plan::HandledReviews {
+            step: receipt.step.clone(),
+            pull: pull.url.clone(),
+            head: open.head.clone(),
+            by: owner.to_owned(),
+            threads: vec![reply.thread],
+            note: Some(note),
+        },
+        !thread.noted,
+    );
+    request_reviews_with(profile, &pull.url, allow, &agent.peers()).context(
+        "your note is in the review thread, but asking for the round failed; try again, and the \
+         note won't be posted twice",
+    )
 }
 
 /// A review thread the owner marks handled, with the latest comment they saw on it.

@@ -142,6 +142,10 @@ pub struct RunHolds {
     /// Owner decisions only, never instructions to resolve threads again on resume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marked_handled: Vec<HandledReviews>,
+    /// The owner's replies in bots' review threads that asked for a round (#4455): what was
+    /// decided, as in `marked_handled`, never posted again on resume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replied_reviews: Vec<HandledReviews>,
 }
 
 impl RunHolds {
@@ -155,6 +159,7 @@ impl RunHolds {
             plan: paused.plan.clone(),
             owner_merges: paused.owner_merges.clone(),
             marked_handled: paused.marked_handled.clone(),
+            replied_reviews: paused.replied_reviews.clone(),
         }
     }
 
@@ -297,6 +302,9 @@ pub struct Paused {
     pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marked_handled: Vec<HandledReviews>,
+    /// The owner's replies in review threads with Reply and address (#4455).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replied_reviews: Vec<HandledReviews>,
 }
 
 /// A wait for an overlap that ended before the plan it was for did (see [`Paused::settled`]).
@@ -307,7 +315,8 @@ pub struct SettledWait {
     pub why: String,
 }
 
-/// The owner's decision to mark these review threads handled (#3976).
+/// The owner's decision to mark these review threads handled (#3976), or to reply in one and
+/// have a round address it (#4455).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandledReviews {
     pub step: String,
@@ -372,6 +381,7 @@ impl Paused {
             && self.merged_anyway.is_empty()
             && self.owner_merges.is_empty()
             && self.marked_handled.is_empty()
+            && self.replied_reviews.is_empty()
             && self.met.is_empty()
             && self.settled.is_empty()
             && self.not_overlaps.is_empty()
@@ -682,6 +692,21 @@ impl RunPauses {
     pub(crate) fn record_handled(&self, decision: HandledReviews) {
         self.change(|p| {
             p.marked_handled.push(decision);
+            true
+        });
+    }
+
+    /// Records the owner's reply in a review thread (#4455): `posted` now, or found there
+    /// already, which is recorded only if the request that posted it couldn't.
+    pub(crate) fn record_replied(&self, reply: HandledReviews, posted: bool) {
+        self.change(|p| {
+            let recorded = p.replied_reviews.iter().any(|kept| {
+                kept.pull == reply.pull && kept.threads == reply.threads && kept.note == reply.note
+            });
+            if recorded && !posted {
+                return false;
+            }
+            p.replied_reviews.push(reply);
             true
         });
     }
@@ -1818,6 +1843,7 @@ mod tests {
                 plan: None,
                 owner_merges: BTreeMap::new(),
                 marked_handled: Vec::new(),
+                replied_reviews: Vec::new(),
             })
         );
         assert_eq!(RunHolds::audited(&path, "run-2", &BTreeMap::new()), None);

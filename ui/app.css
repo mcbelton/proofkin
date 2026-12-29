@@ -2369,7 +2369,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .badge.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
 .badge.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
 .task-progress { margin: 4px 0 0; font-size: 12.5px; color: var(--accent); overflow-wrap: anywhere; }
-.review-needs { overflow-wrap: anywhere; }
+.review-needs, #reply-address-dialog { overflow-wrap: anywhere; }
 .review-threads { margin: 4px 0 0; padding-left: 20px; font-size: 12.5px; }
 .review-needs .btn { max-width: 100%; }
 .task-progress.queued, .task-progress.reconnecting,
