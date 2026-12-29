@@ -1,5 +1,104 @@
 use super::*;
-use crate::audit::{AuditRecord, PlanActionFrom, PlanWaitAction, PlanWaitRecord};
+use crate::audit::{
+    AuditRecord, PausePlace, PlanActionFrom, PlanPauseEvent, PlanPauseRecord, PlanWaitAction,
+    PlanWaitRecord, UiPage,
+};
+use crate::plan::Pause;
+
+/// Who pauses or resumes a plan or a step, and where they asked (#4359).
+pub(super) struct PauseCaller {
+    by: String,
+    from: PlanActionFrom,
+    place: Option<PausePlace>,
+}
+
+impl PauseCaller {
+    /// Lead session `by`, as its other changes name it.
+    pub(super) fn lead(by: String) -> Self {
+        Self {
+            by,
+            from: PlanActionFrom::Lead,
+            place: None,
+        }
+    }
+
+    /// The same person, through Idea `id`, whose pause or resume takes its running plan along.
+    pub(super) fn idea(self, id: &str) -> Self {
+        Self {
+            by: self.by,
+            from: PlanActionFrom::Idea,
+            place: Some(PausePlace::Idea(id.to_owned())),
+        }
+    }
+
+    /// The pause it asks for, as of now.
+    fn pause(&self) -> Pause {
+        Pause {
+            from: Some(self.from),
+            place: self.place.clone(),
+            ..Pause::now(&self.by)
+        }
+    }
+}
+
+/// The page of the web UI a pause or resume names in its optional body.
+#[derive(Deserialize)]
+struct PausePage {
+    page: UiPage,
+}
+
+/// A request with a session is recorded as the web UI's, whatever it says, and no other is: one
+/// with the agent's own link is the CLI's when it says so, else the API's. That is where the
+/// request says it is from, not proof of it: a script with the link can make a session too, and
+/// name a page. Only requests with a session have a page, and one it can't read is left out: a
+/// pause isn't refused for it.
+impl axum::extract::FromRequest<AppState> for PauseCaller {
+    type Rejection = ApiError;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        s: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let tab = request.extensions().get::<sessions::Caller>().cloned();
+        let said = request.headers().get("x-proofkin-from");
+        let from = if tab.is_some() {
+            PlanActionFrom::WebUi
+        } else if said.is_some_and(|said| said == "cli") {
+            PlanActionFrom::CommandLine
+        } else {
+            PlanActionFrom::Api
+        };
+        let by = asked_by(s, tab).await?;
+        let place = if from == PlanActionFrom::WebUi {
+            axum::body::Bytes::from_request(request, s)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<PausePage>(&body).ok())
+                .map(|body| PausePlace::Page(body.page))
+        } else {
+            None
+        };
+        Ok(Self { by, from, place })
+    }
+}
+
+/// Who sent a request, by the session it signed in with: "you" on this computer or through
+/// the owner's own GitHub account, "peer LOGIN" through another the owner allows, else "a
+/// token", as with the agent's link.
+async fn asked_by(s: &Shared, caller: Option<sessions::Caller>) -> Result<String, ApiError> {
+    if caller.as_ref().is_some_and(|c| c.local) {
+        return Ok("you".to_owned());
+    }
+    let Some(login) = sessions::github_login_of(s, caller).await? else {
+        return Ok("a token".to_owned());
+    };
+    let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+    Ok(if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
+        "you".to_owned()
+    } else {
+        format!("peer {login}")
+    })
+}
 
 /// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
 pub(super) fn show_pauses(
@@ -23,14 +122,15 @@ pub(super) fn show_pauses(
 }
 
 /// Pauses (or with `resume`, resumes) running plan `plan`, or its step `step` (#1035), for
-/// `by`: what to tell its owner, or a 404 for a plan that isn't running here or an unknown
-/// step, and a 409 for one that already is so or a step that ended.
+/// `caller`, audited and said in the activity with where it came from (#4359): what to tell its
+/// owner, or a 404 for a plan that isn't running here or an unknown step, and a 409 for one
+/// that already is so or a step that ended.
 pub(super) fn pause_plan(
     shared: &Shared,
     plan: u64,
     step: Option<&str>,
     resume: bool,
-    by: &str,
+    caller: &PauseCaller,
 ) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
@@ -42,33 +142,53 @@ pub(super) fn pause_plan(
         .cloned()
         .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
     let pauses = &control.pauses;
+    let _turn = pauses.in_turn();
+    // Kept with the change until it is audited, so a restart in between still audits it.
+    let record = |held: &str| PlanPauseRecord {
+        ts_ms: now_ms() as u64,
+        plan_pause: if resume {
+            PlanPauseEvent::Resume
+        } else {
+            PlanPauseEvent::Pause
+        },
+        by: caller.by.clone(),
+        from: caller.from,
+        place: caller.place.clone(),
+        plan,
+        run: control.run.clone(),
+        step: step.map(str::to_owned),
+        held: held.to_owned(),
+    };
+    let report = |record: &PlanPauseRecord| {
+        shared.system("info", record.text());
+        audit_pauses(shared, pauses);
+    };
     let Some(step) = step else {
         return if resume {
-            if pauses.resume_plan() {
+            let record = record("its steps can start again");
+            if pauses.resume_plan_as(Some(&record)) {
+                report(&record);
                 Ok(format!("Resumed plan {plan}."))
             } else {
                 Err(conflict(format!("plan {plan} isn't paused")))
             }
-        } else if pauses.pause_plan(by) {
-            Ok(format!(
-                "Paused plan {plan}: no step starts until you resume it; steps already \
-                 running finish."
-            ))
         } else {
-            Err(conflict(format!("plan {plan} is already paused")))
+            let record = record("no step starts until you resume it");
+            if pauses.pause_plan_as(caller.pause(), Some(&record)) {
+                report(&record);
+                Ok(format!(
+                    "Paused plan {plan}: no step starts until you resume it; steps already \
+                     running finish."
+                ))
+            } else {
+                Err(conflict(format!("plan {plan} is already paused")))
+            }
         };
     };
     let task = *control
         .steps
         .get(step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    if resume {
-        return if pauses.resume_step(step) {
-            Ok(format!("Resumed step {step} of plan {plan}."))
-        } else {
-            Err(conflict(format!("step {step} isn't paused")))
-        };
-    }
     let (ended, round, pull_step) = shared
         .tasks
         .lock()
@@ -82,12 +202,44 @@ pub(super) fn pause_plan(
                 t.pull_request,
             )
         });
+    if resume {
+        let record = record(if pull_step {
+            "its review, conflict and CI rounds and its merge can go on"
+        } else {
+            "it can run again"
+        });
+        return if pauses.resume_step_as(step, Some(&record)) {
+            report(&record);
+            Ok(format!("Resumed step {step} of plan {plan}."))
+        } else {
+            Err(conflict(format!("step {step} isn't paused")))
+        };
+    }
     if ended {
         return Err(conflict(format!("step {step} has already ended")));
     }
-    if !pauses.pause_step(step, by) {
+    // Pausing doesn't stop Microsoft 365 changes being made: none is made twice.
+    let applies_changes = control
+        .plan
+        .steps
+        .iter()
+        .any(|s| s.id == step && s.applies_changes().is_some());
+    // The round's own words come from its peer: they stay out of the log.
+    let record = record(match (&round, pull_step) {
+        (Some(_), _) => {
+            "its peer stops the round in progress; no review, conflict or CI round and no merge \
+             until you resume it"
+        }
+        (None, true) => "no review, conflict or CI round and no merge until you resume it",
+        (None, false) if applies_changes => {
+            "it doesn't start until you resume it; Microsoft 365 changes already being made finish"
+        }
+        (None, false) => "it doesn't run until you resume it",
+    });
+    if !pauses.pause_step_as(step, caller.pause(), Some(&record)) {
         return Err(conflict(format!("step {step} is already paused")));
     }
+    report(&record);
     // Its peer stops a round in progress, and drops what it hasn't committed (#1309).
     Ok(match (round, pull_step) {
         (Some(round), _) => format!(
@@ -98,6 +250,10 @@ pub(super) fn pause_plan(
         (None, true) => format!(
             "Paused step {step} of plan {plan}: no review, conflict or CI round and no merge \
              until you resume it."
+        ),
+        (None, false) if applies_changes => format!(
+            "Paused step {step} of plan {plan}: it doesn't start until you resume it; Microsoft \
+             365 changes already being made finish."
         ),
         (None, false) => format!("Paused step {step} of plan {plan} until you resume it."),
     })
@@ -120,32 +276,36 @@ fn pull_round_running(t: &TaskView) -> Option<String> {
 pub(super) async fn pause_plan_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, None, false, "you")?;
+    let message = pause_plan(&s, id, None, false, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn resume_plan_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, None, true, "you")?;
+    let message = pause_plan(&s, id, None, true, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn pause_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, Some(&step), false, "you")?;
+    let message = pause_plan(&s, id, Some(&step), false, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub(super) async fn resume_step_route(
     State(s): State<AppState>,
     Path((id, step)): Path<(u64, String)>,
+    caller: PauseCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let message = pause_plan(&s, id, Some(&step), true, "you")?;
+    let message = pause_plan(&s, id, Some(&step), true, &caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -1635,18 +1795,7 @@ impl axum::extract::FromRequestParts<AppState> for WaitCaller {
         s: &AppState,
     ) -> Result<Self, ApiError> {
         let caller = parts.extensions.get::<sessions::Caller>().cloned();
-        let by = if caller.as_ref().is_some_and(|c| c.local) {
-            "you".to_owned()
-        } else if let Some(login) = sessions::github_login_of(s, caller).await? {
-            let own = s.info.profile.reload().map_err(internal)?.github_com_user();
-            if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
-                "you".to_owned()
-            } else {
-                format!("peer {login}")
-            }
-        } else {
-            "a token".to_owned()
-        };
+        let by = asked_by(s, caller).await?;
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         let from = match header("x-proofkin-from") {
             Some("web_ui") => PlanActionFrom::WebUi,
@@ -1688,17 +1837,56 @@ fn publish_wait(s: &Shared, record: &PlanWaitRecord) {
     s.system("info", record.describe());
 }
 
-/// Audits the changes to the waits of a run kept for a restart that the agent stopped before
-/// auditing, skipping any it had written but not noted as audited.
-pub(super) fn audit_waits_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
-    let left = std::mem::take(&mut progress.paused.unaudited_waits);
-    if left.is_empty() {
+/// Audits, in order, the pauses and resumes of a run that aren't yet, for a caller that holds
+/// [`crate::plan::RunPauses::in_turn`]. Those that can't be written stay kept.
+fn audit_pauses(s: &Shared, pauses: &crate::plan::RunPauses) {
+    let left = pauses.now().unaudited_pauses;
+    for record in &left[..append_pauses(s, &left)] {
+        pauses.pause_audited(record);
+    }
+}
+
+/// Tries once more to audit the pauses and resumes of a run that ended, which keeps them no
+/// longer.
+pub(super) fn audit_pauses_at_end(s: &Shared, pauses: &crate::plan::RunPauses) {
+    let _turn = pauses.in_turn();
+    audit_pauses(s, pauses);
+}
+
+/// Writes `records` to the audit log up to the first that can't be, so they stay in order: how
+/// many it wrote.
+fn append_pauses(s: &Shared, records: &[PlanPauseRecord]) -> usize {
+    let log = AuditLog::new(s.info.profile.audit_path());
+    for (written, record) in records.iter().enumerate() {
+        if let Err(e) = log.try_append(record) {
+            s.system(
+                "warn",
+                format!(
+                    "Could not write a pause or resume of plan {} to the audit log: {e}",
+                    record.plan
+                ),
+            );
+            return written;
+        }
+        s.send(json!({ "type": "audit" }));
+    }
+    records.len()
+}
+
+/// Audits the changes to the waits, and the pauses and resumes, of a run kept for a restart that
+/// the agent stopped before auditing, skipping any it had written but not noted as audited. The
+/// activity starts empty, so it says each of those pauses and resumes again, and one that can't
+/// be written stays kept.
+pub(super) fn audit_changes_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
+    let waits = std::mem::take(&mut progress.paused.unaudited_waits);
+    let mut pauses = std::mem::take(&mut progress.paused.unaudited_pauses);
+    if waits.is_empty() && pauses.is_empty() {
         return;
     }
     let audited = AuditLog::read_records(&s.info.profile.audit_path(), usize::MAX)
         .inspect_err(|e| s.system("warn", format!("Could not read the audit log: {e}")))
         .unwrap_or_default();
-    for record in &left {
+    for record in &waits {
         let written = audited
             .iter()
             .any(|kept| matches!(kept, AuditRecord::PlanWait(kept) if kept == record));
@@ -1706,6 +1894,16 @@ pub(super) fn audit_waits_left(s: &Shared, progress: &mut PlanProgress, dir: &st
             publish_wait(s, record);
         }
     }
+    for record in &pauses {
+        s.system("info", record.text());
+    }
+    pauses.retain(|record| {
+        !audited
+            .iter()
+            .any(|kept| matches!(kept, AuditRecord::PlanPause(kept) if kept == record))
+    });
+    pauses.drain(..append_pauses(s, &pauses));
+    progress.paused.unaudited_pauses = pauses;
     progress.save(dir);
 }
 
@@ -2088,9 +2286,13 @@ mod tests {
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
             t.progress = Some(Progress::new(Phase::Running, round));
         }
-        let Json(paused) = pause_step_route(State(s.clone()), Path((5, "ship".to_owned())))
-            .await
-            .unwrap();
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let paused = pause_step_route(State(s.clone()), Path((5, "ship".to_owned())), caller);
+        let Json(paused) = paused.await.unwrap();
         assert_eq!(
             paused["message"],
             format!(
@@ -2100,6 +2302,377 @@ mod tests {
             )
         );
         assert!(pauses.step_paused("ship"));
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let resumed = pause_plan(&s, 5, Some("ship"), true, &caller.idea("idea-3"));
+        assert_eq!(resumed.unwrap(), "Resumed step ship of plan 5.");
+        // Audited without the round's words, which its peer wrote (#4359).
+        let said: Vec<String> = AuditLog::read_records(&profile.audit_path(), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanPause(record) => Some(record.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Paused step ship of plan 5 (from the web UI): its peer stops the round in \
+                 progress; no review, conflict or CI round and no merge until you resume it.",
+                "Resumed step ship of plan 5 (from idea-3): its review, conflict and CI rounds \
+                 and its merge can go on.",
+            ]
+        );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: a card says where its plan's or step's pause came from, in words, but not
+    /// for a lead session, which `by` names already, nor for a merge hold, and not for a pause
+    /// kept before that was: one still loads.
+    #[test]
+    fn a_card_says_where_a_pause_came_from_and_one_kept_without_it_still_loads() {
+        let kept = json!({
+            "plan": {
+                "by": "you", "at": 1, "from": "web_ui", "place": { "page": "tasks" },
+            },
+            "steps": {
+                "new": { "by": "lead session \"Fix\"", "at": 2, "from": "lead" },
+                "old": { "by": "you", "at": 3 },
+            },
+            "merge_holds": { "new": { "by": "you", "at": 4, "from": "web_ui" } },
+        });
+        let paused: crate::plan::Paused = serde_json::from_value(kept.clone()).unwrap();
+        let again = serde_json::to_value(&paused).unwrap();
+        assert_eq!(again["plan"], kept["plan"]);
+        assert_eq!(again["steps"], kept["steps"]);
+        let shown = serde_json::to_value(StepPauses::of(&paused, "new")).unwrap();
+        assert_eq!(
+            shown,
+            json!({
+                "plan": { "by": "you", "at_ms": 1000, "from": "from the web UI, Tasks page" },
+                "step": { "by": "lead session \"Fix\"", "at_ms": 2000 },
+                "merge": { "by": "you", "at_ms": 4000 },
+            })
+        );
+        let shown = serde_json::to_value(StepPauses::of(&paused, "old")).unwrap();
+        assert_eq!(shown["step"], json!({ "by": "you", "at_ms": 3000 }));
+    }
+
+    /// Issue #4359: when pauses and resumes of a plan overlap, the audit log and the activity
+    /// have them in the order they were made, and the last says how the plan was left.
+    #[tokio::test]
+    async fn overlapping_pauses_and_resumes_are_recorded_in_the_order_they_were_made() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (s, start) = (&s, &start);
+                threads.spawn(move || {
+                    let caller = PauseCaller {
+                        by: "you".to_owned(),
+                        from: PlanActionFrom::WebUi,
+                        place: None,
+                    };
+                    start.wait();
+                    for _ in 0..40 {
+                        // One that finds the plan already so is refused, and not recorded.
+                        let _ = pause_plan(s, 5, None, n % 2 == 0, &caller);
+                    }
+                });
+            }
+        });
+        let audited: Vec<PlanPauseRecord> =
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect();
+        assert!(!audited.is_empty());
+        for (n, record) in audited.iter().enumerate() {
+            let expected = if n % 2 == 0 {
+                PlanPauseEvent::Pause
+            } else {
+                PlanPauseEvent::Resume
+            };
+            assert_eq!(record.plan_pause, expected, "record {n}");
+        }
+        assert_eq!(audited.len() % 2 == 1, pauses.now().plan.is_some());
+        let said: Vec<String> = s
+            .feed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| text.starts_with("Paused ") || text.starts_with("Resumed "))
+            .map(str::to_owned)
+            .collect();
+        let texts: Vec<String> = audited.iter().map(PlanPauseRecord::text).collect();
+        assert_eq!(said, texts);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: each pause and resume is kept in one write with its record, which stays until
+    /// it is audited. A run that goes on after a restart first audits those left, in order, with
+    /// who asked and from where, but not one it had written already; the activity, which starts
+    /// empty, says them all. One that couldn't be written is audited when its run ends.
+    #[tokio::test]
+    async fn pauses_around_a_restart_are_kept_and_audited_once_in_order() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let audited = || -> Vec<PlanPauseRecord> {
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect()
+        };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let kept = writes.clone();
+        pauses.set_keep(move |paused| kept.lock().unwrap().push(paused.clone()));
+        let caller = PauseCaller {
+            by: "peer bob".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: Some(PausePlace::Page(UiPage::Tasks)),
+        };
+        for step in [None, Some("ship")] {
+            for resume in [false, true] {
+                pause_plan(&s, 5, step, resume, &caller).unwrap();
+            }
+        }
+        let log = audited();
+        assert_eq!(log.len(), 4);
+        let mut expected = vec![(false, vec![])];
+        for (n, record) in log.iter().enumerate() {
+            let paused = n % 2 == 0;
+            expected.extend([(paused, vec![record.clone()]), (paused, vec![])]);
+        }
+        let writes: Vec<_> = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let paused = p.plan.is_some() || !p.steps.is_empty();
+                (paused, p.unaudited_pauses.clone())
+            })
+            .collect();
+        assert_eq!(writes, expected);
+
+        let paused = PlanPauseRecord {
+            plan: 4,
+            run: "run-4".to_owned(),
+            ..log[0].clone()
+        };
+        let resumed = PlanPauseRecord {
+            plan: 4,
+            run: "run-4".to_owned(),
+            from: PlanActionFrom::Idea,
+            place: Some(PausePlace::Idea("idea-3".to_owned())),
+            ..log[1].clone()
+        };
+        // It stopped once the first was written, before noting so.
+        AuditLog::new(profile.audit_path()).record_plan_pause(&paused);
+        let mut check = task(6, "waiting", Some(4));
+        check.step = Some("check".to_owned());
+        s.tasks.lock().unwrap().push(check);
+        let dir = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "run-4".to_owned(),
+            text: "check @worker Report the health of the service".to_owned(),
+            started: crate::runs::unix_now(),
+            plan: 4,
+            steps: HashMap::from([("check".to_owned(), 6)]),
+            paused: crate::plan::Paused {
+                unaudited_pauses: vec![paused.clone(), resumed.clone()],
+                ..Default::default()
+            },
+            ..PlanProgress::default()
+        }
+        .keep(&dir)
+        .unwrap();
+
+        assert_eq!(resume_plans(&s).tasks, 1);
+        assert_eq!(audited()[4..], [paused.clone(), resumed.clone()]);
+        for record in [&paused, &resumed] {
+            assert_eq!(times_said(&s, record), 1, "{}", record.text());
+        }
+        let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
+        let kept: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+        assert!(kept.paused.unaudited_pauses.is_empty());
+
+        let unblock = block_audit_log(&profile);
+        pause_plan(&s, 4, None, false, &caller).unwrap();
+        unblock();
+        assert_eq!(audited().len(), 6);
+        assert_eq!(cancel_running(&s, 6, "boss", None).await, Ok(true));
+        let log = audited();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[6].plan, 4);
+        assert_eq!(log[6].plan_pause, PlanPauseEvent::Pause);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// How often the activity says `record`.
+    fn times_said(s: &Shared, record: &PlanPauseRecord) -> usize {
+        let text = record.text();
+        let feed = s.feed.lock().unwrap();
+        feed.iter().filter(|item| item["text"] == text).count()
+    }
+
+    /// Makes the audit log unwritable, with a folder in its place, until the answer is called.
+    fn block_audit_log(profile: &Profile) -> impl FnOnce() + use<> {
+        let path = profile.audit_path();
+        let aside = path.with_extension("aside");
+        let kept = path.exists();
+        if kept {
+            std::fs::rename(&path, &aside).unwrap();
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        move || {
+            std::fs::remove_dir(&path).unwrap();
+            if kept {
+                std::fs::rename(&aside, &path).unwrap();
+            }
+        }
+    }
+
+    /// Issue #4359: a pause that can't be written to the audit log is still said in the
+    /// activity, and stays kept until it is written: before the run's next pause or resume, or
+    /// at a restart, which keeps it too while the log still can't be written.
+    #[tokio::test]
+    async fn a_pause_that_cant_be_audited_is_kept_until_it_is() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let audited = || -> Vec<PlanPauseRecord> {
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect()
+        };
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+
+        let unblock = block_audit_log(&profile);
+        pause_plan(&s, 5, None, false, &caller).unwrap();
+        let left = pauses.now().unaudited_pauses;
+        assert_eq!(left.len(), 1);
+        assert_eq!(times_said(&s, &left[0]), 1);
+
+        let dir = profile.runs_in_progress_dir();
+        let mut progress = PlanProgress {
+            run_id: "run-5".to_owned(),
+            plan: 5,
+            paused: pauses.now(),
+            ..PlanProgress::default()
+        };
+        progress.keep(&dir).unwrap();
+        let kept = || -> Vec<PlanPauseRecord> {
+            let bytes = std::fs::read(PlanProgress::path(&dir, 5)).unwrap();
+            let kept: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+            kept.paused.unaudited_pauses
+        };
+        audit_changes_left(&s, &mut progress, &dir);
+        assert_eq!(progress.paused.unaudited_pauses, left);
+        assert_eq!(kept(), left);
+
+        unblock();
+        pause_plan(&s, 5, None, true, &caller).unwrap();
+        let log = audited();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], left[0]);
+        assert_eq!(log[1].plan_pause, PlanPauseEvent::Resume);
+        assert!(pauses.now().unaudited_pauses.is_empty());
+
+        let other = PlanPauseRecord {
+            run: "run-6".to_owned(),
+            ..left[0].clone()
+        };
+        progress.paused.unaudited_pauses = vec![other.clone()];
+        audit_changes_left(&s, &mut progress, &dir);
+        assert_eq!(audited()[2..], [other]);
+        assert!(kept().is_empty());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #4359: a pause of a step that makes Microsoft 365 changes, which goes on with those
+    /// it is making, doesn't say that it stops.
+    #[tokio::test]
+    async fn a_pause_of_a_step_that_applies_changes_says_those_being_made_finish() {
+        let (_root, profile, agent, server, _pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let plan = Plan::parse(
+            "draft @worker:app mcp=workiq Draft the replies\n\
+             ok after draft approve @me Send these replies?\n\
+             send after ok @workiq apply=draft",
+        )
+        .unwrap();
+        {
+            let mut plans = s.plans.lock().unwrap();
+            let control = plans.get_mut(&5).unwrap();
+            control.plan = Arc::new(plan);
+            control.steps = ["draft", "ok", "send"]
+                .map(str::to_owned)
+                .into_iter()
+                .zip(80..)
+                .collect();
+        }
+        for (id, step) in [(80, "draft"), (82, "send")] {
+            let mut card = task(id, "running", Some(5));
+            card.step = Some(step.to_owned());
+            s.tasks.lock().unwrap().push(card);
+        }
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let pause = |step| pause_plan(&s, 5, Some(step), false, &caller).unwrap();
+        assert_eq!(
+            pause("send"),
+            "Paused step send of plan 5: it doesn't start until you resume it; Microsoft 365 \
+             changes already being made finish."
+        );
+        assert_eq!(
+            pause("draft"),
+            "Paused step draft of plan 5 until you resume it."
+        );
+        let held: Vec<String> = AuditLog::read_records(&profile.audit_path(), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanPause(record) => Some(record.held),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "it doesn't start until you resume it; Microsoft 365 changes already being made \
+                 finish",
+                "it doesn't run until you resume it",
+            ]
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

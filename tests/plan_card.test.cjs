@@ -2,12 +2,16 @@
 // as one short warning line that names no file, whose View shared files lists each with its
 // files and Run after it (#2739); `issue` checks that the
 // card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
-// project plan's card groups its pull requests by repository in the order they merge.
+// project plan's card groups its pull requests by repository in the order they merge. `paused`
+// and `page` (#4359) draw the cards in Tasks on tests/fake-page.cjs: a paused plan and a paused
+// step say who paused them, where from when the agent says so, and when; and pausing and resuming
+// name the page they are sent from.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { loadApp } = require("./app-loader.cjs");
+const page = require("./fake-page.cjs");
 
 const eol = String.fromCharCode(10);
 
@@ -45,7 +49,111 @@ const find = (node, test) => test(node) ? node : node.children.map((c) => find(c
 const all = (node, test) => [...(test(node) ? [node] : []), ...node.children.flatMap((c) => all(c, test))];
 const direct = (node) => node.text + node.children.filter((c) => c.tag === null).map((c) => c.text).join("");
 
+/// Tasks on the fake page, drawn by app.js's own renderTasks, with the parts these cases don't
+/// look at stubbed (as in tests/plan_family.test.cjs): `show(tasks)` draws them, `requests` is
+/// what the page asked of the agent, and `sandbox` the page's globals.
+function tasksPage() {
+  const ui = path.join(__dirname, "..", "ui");
+  const requests = [];
+  const sandbox = Object.assign(loadApp({}), {
+    document: page.document, Node: page.Node, HTMLElement: page.Element, CSS: { escape: (s) => s },
+    state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [] }, autoResumeEnabled: true,
+    openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),
+    stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+    stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
+    promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
+    statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
+    icon: () => null, ICONS: {}, renderSquads() {}, loadBadge: () => null, renderMergeCard() {}, stepMovable: () => false,
+    confirmDialog: async () => true,
+    toast: (message, kind) => assert.notEqual(kind, "error", message),
+    api: async (url, options = {}) => {
+      requests.push({ url, method: options.method ?? "GET", body: options.body && JSON.parse(options.body) });
+      return {};
+    },
+  });
+  for (const file of ["plan-text.js", "resume.js", "plan-family.js", "task-clear.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+  }
+  page.mount(fs.readFileSync(path.join(ui, "index.html"), "utf8"), "section", 'aria-labelledby="tasks-h"');
+  const show = (tasks) => {
+    sandbox.state.tasks = tasks;
+    sandbox.renderTasks();
+  };
+  return { sandbox, requests, show };
+}
+
+/// Plan 7's two steps, `build` running and `review` waiting, with `paused` on them: the plan's
+/// pause is on every step's task, a step's on its own.
+const pausedPlan = ({ plan, step } = {}) => ["build", "review"].map((name, i) => ({
+  id: 70 + i, plan: 7, step: name, status: i ? "waiting" : "running", provider: "copilot", target: "helper:app",
+  prompt: `${name} it`, started_ms: 1000 + i,
+  paused: { ...(plan ? { plan } : {}), ...(step && i ? { step } : {}) },
+}));
+
 const cases = {
+  paused() {
+    const { show } = tasksPage();
+    const lines = () => page.document.querySelectorAll(".plan-paused");
+    const plan = "No step that hasn't started starts until you resume the plan; steps already running finish.";
+    const step = "It doesn't start until you resume it; the steps after it wait.";
+    const by = { by: "you", at_ms: 5 };
+    for (const [from, said] of [
+      ["from the web UI, Tasks page", "Paused by you, from the web UI, Tasks page · T5. "],
+      ["from the CLI", "Paused by you, from the CLI · T5. "],
+      // An agent that doesn't say where from: as before.
+      [undefined, "Paused by you · T5. "],
+      [null, "Paused by you · T5. "],
+      ["", "Paused by you · T5. "],
+      ["<img src=x onerror=alert(1)><b>web</b>", "Paused by you, <img src=x onerror=alert(1)><b>web</b> · T5. "],
+    ]) {
+      for (const [pause, means] of [[{ plan: { ...by, from } }, plan], [{ step: { ...by, from } }, step]]) {
+        show(pausedPlan(pause));
+        assert.deepEqual(lines().map((line) => line.textContent), [said + means]);
+        const [line] = lines();
+        // Text only, beside the badge: nothing in it is read as markup, and no name of its own
+        // replaces what it shows for a screen reader.
+        assert.deepEqual(line.querySelectorAll("*").map((n) => n.className), ["badge paused"]);
+        for (const name of ["aria-label", "aria-hidden", "title"]) assert.equal(line.getAttribute(name), null);
+      }
+    }
+    // Each says where its own pause came from.
+    show(pausedPlan({ plan: { ...by, from: "from the CLI" }, step: by }));
+    assert.deepEqual(lines().map((line) => line.textContent),
+      [`Paused by you, from the CLI · T5. ${plan}`, `Paused by you · T5. ${step}`]);
+    return "a paused plan and a paused step say where the pause came from, as text, when the agent says so";
+  },
+
+  async page() {
+    const { sandbox, requests, show } = tasksPage();
+    const by = { by: "you", at_ms: 5 };
+    const press = async (key, label) => {
+      const button = page.document.querySelector(`[data-pause="${key}"]`);
+      assert.equal(button.textContent, label);
+      requests.length = 0;
+      await page.fire(button, "click");
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      return requests;
+    };
+    const sent = (url, body) => [{ url, method: "POST", body }];
+    const tasks = { page: "tasks" };
+    // The composer's other modes, and a page that hasn't chosen one yet.
+    for (const mode of [undefined, "chat", "plan"]) {
+      sandbox.state.mode = mode;
+      show(pausedPlan());
+      assert.deepEqual(await press("7:", "Pause plan"), sent("/api/plans/7/pause", tasks));
+      assert.deepEqual(await press("7:review", "Hold step"), sent("/api/plans/7/steps/review/pause", tasks));
+      assert.deepEqual(await press("7:build", "Stop step"), sent("/api/plans/7/steps/build/pause", tasks));
+      show(pausedPlan({ plan: by, step: by }));
+      assert.deepEqual(await press("7:", "Resume plan"), sent("/api/plans/7/resume", tasks));
+      assert.deepEqual(await press("7:review", "Resume step"), sent("/api/plans/7/steps/review/resume", tasks));
+    }
+    // A merge hold, which goes through the same request, names no page.
+    requests.length = 0;
+    await sandbox.setPause(7, "review", { pause: true, busy: "Holding…", merge: true });
+    assert.deepEqual(requests, sent("/api/plans/7/steps/review/hold", undefined));
+    return "pausing and resuming a plan and a step from Tasks name the Tasks page";
+  },
+
   overlaps() {
     // Plan 290 (#1168, #2739): eleven running plans and two open pull requests change the
     // same files, long paths among them, and several change the same file. Plan 284's open
@@ -217,4 +325,7 @@ const cases = {
 
 const which = process.argv[2];
 assert.ok(cases[which], `say which case to run: ${Object.keys(cases).join(" or ")}`);
-console.log(`ok: ${cases[which]()}`);
+(async () => console.log(`ok: ${await cases[which]()}`))().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

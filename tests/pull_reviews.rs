@@ -6245,6 +6245,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                         by: "you".into(),
                         at: held_at,
                         from: Some(proofkin::audit::MergeHoldFrom::WebUi),
+                        place: None,
                     },
                 )]),
                 ..Default::default()

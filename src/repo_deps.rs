@@ -1539,6 +1539,7 @@ mod tests {
             by: "alice".into(),
             at: 1,
             from: None,
+            place: None,
         });
         frozen.save().unwrap();
         look(&profile, &host, &merger, &boss, &owner())

@@ -313,6 +313,7 @@ impl Case {
             by: "you".into(),
             at,
             from: Some(proofkin::audit::MergeHoldFrom::WebUi),
+            place: None,
         };
         let mut holds = proofkin::plan::RunHolds::default();
         match self {

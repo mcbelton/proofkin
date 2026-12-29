@@ -1360,6 +1360,7 @@ mod tests {
         let pause = PauseView {
             by: "boss".into(),
             at_ms: 1,
+            from: None,
         };
         let paused = TaskView {
             paused: StepPauses {
