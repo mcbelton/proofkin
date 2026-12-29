@@ -705,9 +705,11 @@ async function retryStepNow(t, choice) {
   if (focused) refocus();
   try {
     const path = `/api/runs/${encodeURIComponent(run)}/steps/${encodeURIComponent(t.step)}/retry-now`;
-    const result = await api(path, { method: "POST" });
-    if (result?.asked === true) {
-      mayStill(result.message || "Asked: the run takes it at its next look");
+    const answered = {};
+    const result = await api(path, { method: "POST", answered });
+    // By its status: the connection may drop before the answer's body is read.
+    if (answered.status === 202) {
+      mayStill(result?.message || "Asked: the run takes it at its next look");
       return;
     }
     // Until the agent's next word on the step: it isn't offered again.

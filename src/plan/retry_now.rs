@@ -579,7 +579,9 @@ impl RunRetries {
         let said = answer_text(outcome);
         for ask in waiting.asks {
             let (run, step) = (&waiting.run, &waiting.step);
-            let mut line = log_line(run, step, ask.came, waiting.taken, &said);
+            // One that joined after the run took the step's ask is taken as it comes.
+            let taken = waiting.taken.map(|taken| taken.max(ask.came));
+            let mut line = log_line(run, step, ask.came, taken, &said);
             if let Some(held) = &ask.held {
                 line.push_str("; the run was ");
                 line.push_str(held);
@@ -807,12 +809,19 @@ mod tests {
         let retries = run.retries.clone();
         let first = asking(&retries, "a").await;
         let [(_, answer)] = <[Asked; 1]>::try_from(retries.take_asks()).unwrap();
+        // The logged times are the real clock's, to the millisecond.
+        std::thread::sleep(Duration::from_millis(5));
         let (joined, ()) = tokio::join!(retries.ask("a"), async {
             assert_eq!(run.look(), 0, "it is taken already");
             answer.send(Err(NotEligible::NoProgress));
         });
         assert_eq!(joined, Err(NotEligible::NoProgress));
         assert_eq!(first.await.unwrap(), Err(NotEligible::NoProgress));
+        let lines = std::mem::take(&mut *run.lines.lock().unwrap());
+        let [first, joined] = <[String; 2]>::try_from(lines).unwrap();
+        let (came, taken) = (time_after(&joined, "asked "), time_after(&joined, "taken "));
+        assert!(time_after(&first, "taken ") < came, "{first}\n{joined}");
+        assert!(came <= taken, "not taken before it came: {joined}");
         assert!(retries.close_if_none_asked());
     }
 

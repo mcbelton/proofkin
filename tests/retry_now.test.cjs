@@ -217,10 +217,11 @@ const MAY_STILL = "The boss may still try step close again: its card changes whe
 const said = (id = 2) => card(id).querySelector(".step-retry-asked");
 
 /** Plays the boss from here on: Try again now waits for `reply(status, body)`, and fails once
- * the page cancels it, as fetch does, or on `drop()`, as when the connection drops; a read of
- * step close answers `reads.step`, or fails too when that is null. */
+ * the page cancels it, as fetch does, or on `drop()`, as when the connection drops; `cut(status)`
+ * drops it after the answer's headers, before its body. A read of step close answers
+ * `reads.step`, or fails too when that is null. */
 function slowBoss() {
-  const boss = { reads: { step: null }, signal: null, reply: null, drop: null };
+  const boss = { reads: { step: null }, signal: null, reply: null, cut: null, drop: null };
   requests.length = 0;
   sandbox.stepRetryErrors.clear();
   sandbox.fetch = (p, options = {}) => {
@@ -235,6 +236,7 @@ function slowBoss() {
     return new Promise((resolve, reject) => {
       boss.signal = options.signal;
       boss.reply = (status, body) => resolve(answered(status, body));
+      boss.cut = (status) => resolve({ ...answered(status), json: () => Promise.reject(new TypeError("network error")) });
       boss.drop = () => reject(new TypeError("Failed to fetch"));
       options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
     });
@@ -392,6 +394,24 @@ async function askedCase() {
   assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
 }
 
+async function askedCutShortCase() {
+  // The connection drops after the 202's headers, before its body: it was asked all the same.
+  const boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  const toasted = toasts.length;
+  const asking = fire(nowButton(), "click");
+  await advance(3000);
+  boss.cut(202);
+  await asking;
+  assert.equal(toasts.length, toasted, "not said to be tried again");
+  await liveUpdate({ retry: retry("offer", { now: true }) });
+  assert.equal(said()?.textContent, ASKED);
+  assert.equal(error(), "");
+  assert.equal(nowButton(), null);
+  await liveUpdate(again);
+  shownRunning();
+}
+
 async function refusedLateCase() {
   // A refusal shows as ever, however late, with the button and no other line.
   for (const status of [400, 404, 409]) {
@@ -418,6 +438,7 @@ async function lateBossCases() {
   await abandonedThenReadCases();
   await droppedCases();
   await askedCase();
+  await askedCutShortCase();
   await refusedLateCase();
 }
 
