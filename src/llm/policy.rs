@@ -2474,6 +2474,8 @@ pub(crate) mod tests {
             r"git grep '\.x' src; Get-Content \Windows\win.ini",
             r"git grep '\.x' src | Get-Content \Windows\win.ini",
             r"Set-Alias git gc; git grep '\Windows\win.ini'",
+            r"Set-Alias -Name ('git') -Value Copy-Item; git grep '\outside.txt'",
+            r"Set-Alias -Name ('g' + 'it') -Value Copy-Item; git grep '\outside.txt'",
             r"$function:git = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
             r"${function:git} = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
             r"$alias:git = 'gc'; git grep '\Windows\win.ini'",
@@ -2496,6 +2498,7 @@ pub(crate) mod tests {
             r#"Select-String "\{\}|\|" src\main.rs"#,
             r"Get-ChildItem src | ForEach-Object { sls '\(' $_ }",
             r"git log --grep='\(x\)'",
+            r"git log --grep='\(x\)' $branch",
             r"rg '\(' $folder; cmd /c ver",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
@@ -2547,6 +2550,10 @@ pub(crate) mod tests {
             r"git -c diff.external='(cd \)&type Windows\win.ini' diff",
             r"git grep -O'(cd \)&type Windows\win.ini' x",
             r"git grep --open-files-in-pager='(cd \)&type Windows\win.ini' x",
+            concat!(
+                r#"$pager = '-O'; git grep "$pager powershell -NoProfile -Command "#,
+                r#"'(cd \); gc Windows\win.ini'" x"#,
+            ),
             r#"echo "$(Get-ChildItem \)""#,
             r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
         ] {

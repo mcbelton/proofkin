@@ -38,6 +38,9 @@ const LOADERS: &[&str] = &[
     "eval",
 ];
 
+/// PowerShell's commands that define an alias.
+const ALIASERS: &[&str] = &["set-alias", "sal", "new-alias", "nal"];
+
 /// PowerShell's keywords and commands that run the `{ ... }` after them in PowerShell.
 const BLOCK_RUNNERS: &[&str] = &[
     "%",
@@ -308,7 +311,8 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
 /// Where the shell command `text` has the arguments of a search that takes a regex and runs none
 /// of them as a command: those of one of [`SEARCHES`], and those after the subcommand of `git
 /// grep`, `git log` and `git diff`. None in a part or a command that may run something else, as
-/// in [`spans`], nor of a `git grep` that names a pager to run (`-O`).
+/// in [`spans`], nor of a `git grep` that names a pager to run (`-O`), or may once the shell
+/// expands an argument ([`Arg::moves`], `"$pager x"`).
 pub(super) fn search_arguments(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let Some((segments, git_is_git)) = commands(text) else {
@@ -332,7 +336,7 @@ fn git_search_arguments(args: &[Arg]) -> &[Arg] {
     let Some((name, rest)) = rest.split_first() else {
         return &[];
     };
-    let pager = |arg: &Arg| opens_pager(arg) || arg.text.starts_with("--op");
+    let pager = |arg: &Arg| arg.moves || opens_pager(arg) || arg.text.starts_with("--op");
     let searches = match name.text.as_str() {
         "grep" => !rest.iter().any(pager),
         "log" | "diff" => true,
@@ -531,9 +535,9 @@ fn names_git(word: &str) -> bool {
 /// `Set-Alias rg gc`, `alias grep=cat`), unless `harmless` says that command defines none,
 /// assigns one in PowerShell (`$function:rg = { ... }`, `${alias:rg} = 'gc'`), defines one as a
 /// POSIX shell's function (`rg() { ...; }`), changes `PATH`, where the shell finds a program
-/// (`$env:PATH = ".;$env:PATH"`, `PATH=.:$PATH`, `SetEnvironmentVariable('Path', ...)`), or runs
-/// code that may define one ([`LOADERS`]). On Windows it reads each word without its backticks,
-/// which PowerShell drops (`` Set-Alias r`g gc ``).
+/// (`$env:PATH = ".;$env:PATH"`, `PATH=.:$PATH`, `SetEnvironmentVariable('Path', ...)`), runs
+/// code that may define one ([`LOADERS`]), hands one on as a value in parentheses
+/// (`Set-Alias -Name ('git') gc`), or defines what this can't read ([`defines_unread`]).
 fn redefines(
     segments: &[Segment],
     names: impl Fn(&str) -> bool,
@@ -544,14 +548,6 @@ fn redefines(
             || ["path=", "path+=", "env:path"]
                 .iter()
                 .any(|s| lower.contains(s))
-    };
-    let plain = |arg: &Arg| {
-        let lower = arg.text.to_lowercase();
-        if cfg!(windows) {
-            lower.replace('`', "")
-        } else {
-            lower
-        }
     };
     segments.iter().enumerate().any(|(i, segment)| {
         let mut operands = segment.args.iter().skip(1);
@@ -565,13 +561,56 @@ fn redefines(
             && segments
                 .get(i + 1)
                 .is_some_and(|next| next.opener == Some('('));
+        let value = segment.opener == Some('(')
+            && segment
+                .args
+                .first()
+                .is_some_and(|first| matches!(first.lead, '\'' | '"') && names(&plain(first)));
         let paths = segment.args.iter().any(|arg| path(&plain(arg)));
         let loads = segment
             .args
             .first()
             .is_some_and(|first| LOADERS.contains(&program(&plain(first))));
-        named || assigned || defined || paths || loads
+        named || assigned || defined || value || paths || loads || defines_unread(segments, i)
     })
+}
+
+/// Whether the command in `segments[i]`, perhaps assigned (`$null = Set-Alias ...`), defines an
+/// alias or a function whose name this can't surely read: one of [`ALIASERS`], or a command given
+/// a path in PowerShell's `alias:` or `function:` drive, with an argument that a shell may make
+/// another (`Set-Alias $name gc`), that goes on in another part (`Set-Alias ('g' + 'it') gc`), or
+/// that a pipe hands to one of [`ALIASERS`].
+fn defines_unread(segments: &[Segment], i: usize) -> bool {
+    let args = &segments[i].args;
+    let assigned = args
+        .iter()
+        .rposition(|arg| ASSIGNMENTS.contains(&arg.text.as_str()));
+    let Some((first, rest)) = args[assigned.map_or(0, |at| at + 1)..].split_first() else {
+        return false;
+    };
+    let first = plain(first);
+    let name = program(&first);
+    let aliaser = ALIASERS.contains(&name);
+    let drive = |arg: &Arg| {
+        let word = plain(arg);
+        word.contains("alias:") || word.contains("function:")
+    };
+    let searches = name == "git" || SEARCHES.contains(&name);
+    (aliaser || (!searches && rest.iter().any(drive)))
+        && (rest.iter().any(|arg| arg.moves || arg.unsure)
+            || continues(segments, i)
+            || (aliaser && segments[i].opener == Some('|')))
+}
+
+/// The text of `arg` in lowercase, and on Windows without its backticks, which PowerShell drops
+/// (`` Set-Alias r`g gc ``).
+fn plain(arg: &Arg) -> String {
+    let lower = arg.text.to_lowercase();
+    if cfg!(windows) {
+        lower.replace('`', "")
+    } else {
+        lower
+    }
 }
 
 /// Which of the arguments of `segment` are the right operands of PowerShell's [`OPERATORS`]: on
@@ -926,6 +965,17 @@ mod tests {
             (r"./git grep '\.x'", vec![]),
             (r"Set-Alias git gc; git grep '\.x'", vec![]),
             (r"Set-Alias git sal; git rg gc; rg '\.x'", vec![]),
+            (r"Set-Alias -Name ('git') -Value gc; git grep '\.x'", vec![]),
+            (r"sal ('g' + 'it') gc; git grep '\.x'", vec![]),
+            (r"$null = New-Alias $name gc; git grep '\.x'", vec![]),
+            (r"Import-Csv a.csv | Set-Alias; git grep '\.x'", vec![]),
+            (r"New-Item alias:$name -Value gc; git grep '\.x'", vec![]),
+            (
+                r"cd alias:; New-Item ('git') -Value gc; git grep '\.x'",
+                vec![],
+            ),
+            (r"Set-Alias ll gci; git grep '\.x'", vec![r"'\.x'"]),
+            (r"rg 'alias:' $dir; git grep '\.x'", vec![r"'\.x'"]),
             (r"New-Item alias:\git -Value gc; git grep '\.x'", vec![]),
             (r"git() { cat $2; }; git grep '\.x'", vec![]),
             (r"$function:git = { gc $args[1] }; git grep '\.x'", vec![]),
@@ -1040,6 +1090,7 @@ mod tests {
             r"function rg { gc $args[0] }; rg \x",
             r"rg() { cat $1; }; rg \x",
             r"Set-Alias rg gc; rg \x",
+            r"Set-Alias -Name ('rg') -Value gc; rg \x",
             r"$function:rg = { gc $args[0] }; rg \x",
             r"${alias:rg} = 'gc'; rg \x",
             r"alias grep=cat; grep \x",

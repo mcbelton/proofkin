@@ -1313,7 +1313,8 @@ names the drive's root and is refused. So is one in quotes where the check can't
 the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote, any after
 a backtick), in a
 string of any other command, which may run it (`cmd /c '(cd \)'`, `python -c`, `npx -c`,
-`git submodule foreach`), or in a git option that names a program (`git -c`, `git grep -O`). A
+`git submodule foreach`), in a git option that names a program (`git -c`, `git grep -O`), or in a
+`git grep` with a variable or a splat, which may give it that option (`git grep "$pager x"`). A
 real root path such as `\Windows\win.ini`, a wildcard such as `\w*\win.ini`, the files those
 commands search and the pattern files they read (`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
 its shell: one with a here-document or here-string, a quote over several lines, an escaped or
@@ -1325,7 +1326,9 @@ parentheses or words past a redirection may give other roles (`grep -m $opts x`)
 named in quotes rather than run (`gc @('rg', ...)`) or by a folder (`./rg`), Select-String's
 `-Pattern` after `--`, what git reads as a path past `--end-of-options` or after `(`, `)`,
 `--and` or `--not` in `git grep`, and one that names a search command or `git` as an argument, as
-`function rg` or `Set-Alias rg gc` do, assigns one (`$function:rg = { ... }`, `$alias:git = 'gc'`),
+`function rg`, `Set-Alias rg gc` or `Set-Alias ('git') gc` do, defines an alias or a function by a
+name the check can't read (`Set-Alias $name gc`), assigns one (`$function:rg = { ... }`,
+`$alias:git = 'gc'`),
 changes `PATH` or loads code (`. ./x.ps1`, `iex`). On Linux and macOS a
 backslash outside quotes or a wildcard that starts a word does too, and a comma stays in its
 word.
