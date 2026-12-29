@@ -45,7 +45,7 @@ use crate::factory::{capabilities, conflict, invalid, not_found, routing, runner
 use crate::llm::{Access, LlmTask, Provider};
 use crate::profile::Profile;
 use crate::shares::{DATA_SHARE, Share, ShareStore};
-use crate::store::FileLock;
+use crate::store::KeptLock;
 use crate::trust::{TrustStore, TrustedPeer};
 use crate::workers::{Process, Supervisor, WorkerSpec};
 
@@ -214,6 +214,24 @@ pub(crate) fn folders_changed(
         Ok(())
     })?;
     Ok(())
+}
+
+/// The state of `owner`'s agent `name`, once its deployments record all that their workers'
+/// folders lost (see [`crate::workers::follow::record_missed`]): a release placed without that
+/// would give it back. The caller holds the lock of the owner's shares.
+fn recorded_state(owner: &Profile, name: &str) -> Result<AgentState> {
+    let store = FactoryStore::of(owner);
+    let read = || {
+        store
+            .state(name)?
+            .ok_or_else(|| not_found(format!("the factory has no agent '{name}'")))
+    };
+    for deployment in read()?.deployments {
+        if let Ok(worker) = crate::workers::worker_of(owner, &deployment.worker) {
+            crate::workers::follow::record_missed(owner, &worker)?;
+        }
+    }
+    read()
 }
 
 /// Takes the folders their owner no longer shares, `shares` being all it does, from
@@ -516,10 +534,8 @@ pub fn deploy(
     let store = FactoryStore::of(owner);
     // Held until the deployment is recorded: a change of the owner's folders reaches its worker
     // before or after, not in between.
-    let _folders = FileLock::acquire(&owner.shares_path())?;
-    let state = store
-        .state(name)?
-        .ok_or_else(|| not_found(format!("the factory has no agent '{name}'")))?;
+    let _folders = KeptLock::acquire(&owner.shares_path())?;
+    let state = recorded_state(owner, name)?;
     if state.state == Lifecycle::Retired {
         return Err(conflict(format!(
             "{name} is retired: it isn't deployed again"
@@ -705,8 +721,8 @@ pub fn effective(release: &Budgets, changed: &Budgets) -> Budgets {
 /// Pins `release` (of blueprint `bp`) on `worker`, owned by `owner`, as `deployment` says (its
 /// folders, budgets and state): its copy of the release, its pin, role, providers, model
 /// settings and memory, and its folders at no more access than the agent asks for or was left
-/// there, with only the checks, MCP servers and tools it asks for. The caller holds the lock of
-/// the owner's shares until the deployment is recorded.
+/// there, with only the checks, MCP servers and tools it asks for and was left. The caller holds
+/// the lock of the owner's shares until the deployment is recorded.
 fn place(
     owner: &Profile,
     worker: &mut Profile,
@@ -754,7 +770,10 @@ fn place(
                             .arg_rules
                             .retain(|rule| tools.iter().any(|t| t == rule.tool()));
                     }
-                    mcp.insert(asked.server.clone(), offer);
+                    // Offered again or not, what the deployment lost stays gone.
+                    if let Some(left) = deployment.left_of(folder, &asked.server, offer) {
+                        mcp.insert(asked.server.clone(), left.given_by_owner());
+                    }
                 }
             }
             let most = deployment.most_access(folder).unwrap_or(access);
@@ -921,11 +940,9 @@ pub fn rollback(
     }
     let store = FactoryStore::of(owner);
     // As in [`deploy`].
-    let _folders = FileLock::acquire(&owner.shares_path())?;
+    let _folders = KeptLock::acquire(&owner.shares_path())?;
     let shares = owner.shares()?;
-    let state = store
-        .state(name)?
-        .ok_or_else(|| not_found(format!("the factory has no agent '{name}'")))?;
+    let state = recorded_state(owner, name)?;
     if state.state == Lifecycle::Retired {
         return Err(conflict(format!("{name} is retired")));
     }
@@ -1222,11 +1239,11 @@ pub fn settle_canary(
 ) -> Result<(DeploymentRecord, Settled)> {
     let store = FactoryStore::of(owner);
     // As in [`deploy`].
-    let _folders = FileLock::acquire(&owner.shares_path())?;
+    let _folders = KeptLock::acquire(&owner.shares_path())?;
     let shares = owner.shares()?;
-    let record = store
-        .state(name)?
-        .and_then(|s| s.deployment(worker).cloned())
+    let record = recorded_state(owner, name)?
+        .deployment(worker)
+        .cloned()
         .ok_or_else(|| not_found(format!("{name} has no deployment on '{worker}'")))?;
     let mut profile = crate::workers::worker_of(owner, worker)?;
     let version = record.version.clone();
@@ -1308,7 +1325,10 @@ async fn decide_canary(
 ) -> Result<DeploymentRecord> {
     let failed = canary.failed.join("; ");
     let passed = canary.passed;
-    let (updated, settled) = settle_canary(&host.owner, name, worker, canary)?;
+    let (owner, agent, on) = (host.owner.clone(), name.to_owned(), worker.to_owned());
+    // Off the async threads: the shared folders may be locked a while.
+    let (updated, settled) =
+        tokio::task::spawn_blocking(move || settle_canary(&owner, &agent, &on, canary)).await??;
     if settled == Settled::Stop {
         host.supervisor.stop(worker).await;
     }

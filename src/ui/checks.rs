@@ -339,7 +339,7 @@ pub(super) async fn save_checks(
         return Err(no_share(&name));
     }
     let folder = name.clone();
-    let (checks, shares, followed) = super::tools::change_shares(&s, move |shares| {
+    let (checks, followed) = super::tools::change_shares(&s, move |shares| {
         shares.set_checks(&folder, body.checks)?;
         Ok(shares
             .get(&folder)
@@ -347,7 +347,7 @@ pub(super) async fn save_checks(
             .unwrap_or_default())
     })
     .await?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&s.info.profile);
     s.start.changed();
     s.broadcast_me();
     let answer = json!({ "name": name, "checks": checks });

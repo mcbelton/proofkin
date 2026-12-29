@@ -31,6 +31,7 @@ use serde_json::Value;
 use crate::factory::build::Build;
 use crate::factory::report::{self, Evaluation};
 use crate::llm::{Access, Provider};
+use crate::mcp::McpServer;
 use crate::profile::{Profile, validate_name};
 use crate::store::{FileLock, write_atomic};
 
@@ -336,6 +337,42 @@ impl DeploymentRecord {
             .min()
     }
 
+    /// What it gets of MCP server `name` in `folder`, which its owner's folder offers as `offer`
+    /// now: without what it lost there since, even when that is offered again. None when nothing
+    /// is left.
+    pub fn left_of(&self, folder: &str, name: &str, mut offer: McpServer) -> Option<McpServer> {
+        use crate::workiq::changes::TOOLS;
+        let changes = self
+            .followed
+            .iter()
+            .filter(|c| c.folder == folder && c.server.as_deref() == Some(name));
+        for change in changes {
+            let ToolsLost { lost, left } = change.tools.as_ref()?;
+            if !offer.tools.is_empty() {
+                offer.tools.retain(|tool| match lost.is_empty() {
+                    true => left.contains(tool),
+                    false => !lost.contains(tool),
+                });
+                // A server that lists no tools offers all it has.
+                if offer.tools.is_empty() {
+                    return None;
+                }
+            } else if left.is_empty() {
+                offer.changes = false;
+            } else {
+                offer.tools = left.clone();
+            }
+        }
+        if !offer.tools.is_empty() {
+            let tools = &offer.tools;
+            offer
+                .arg_rules
+                .retain(|rule| tools.iter().any(|tool| tool == rule.tool()));
+            offer.changes &= tools.iter().any(|tool| TOOLS.contains(&tool.as_str()));
+        }
+        Some(offer)
+    }
+
     /// Records `changes` of its folders, and returns those it took: not one of a folder it
     /// doesn't have.
     pub fn follow(&mut self, changes: &[FolderChange]) -> Vec<FolderChange> {
@@ -381,7 +418,22 @@ pub struct FolderChange {
     /// The MCP server its tasks lost there, or lost tools of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The tools of `server` they lost, when they keep others: without it, they lost the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolsLost>,
     pub at: String,
+}
+
+/// The tools of an MCP server that a deployment lost in a folder (see
+/// [`DeploymentRecord::left_of`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsLost {
+    /// Empty when it had all of the server's: it lost those not in `left`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<String>,
+    /// Empty when it still has all but `lost`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
 }
 
 impl FolderChange {
@@ -392,6 +444,7 @@ impl FolderChange {
             what: what.into(),
             access: None,
             server: None,
+            tools: None,
             at: now(),
         }
     }

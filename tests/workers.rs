@@ -2018,6 +2018,11 @@ fn a_folder_its_owner_stops_sharing_goes_from_the_workers_copy_alone() {
     assert_eq!(folder(&worker, "desk"), desk);
     assert_eq!(folder(&worker, "data"), data);
     assert_eq!(folder(&owner, "lab"), None);
+    // Another folder of that name, shared on the worker later, isn't its owner's to use.
+    let trust = worker.trust().unwrap();
+    let boss = trust.get_by_name("gone-owner").unwrap();
+    assert_eq!(boss.shares, ["data", "desk"]);
+    assert_eq!(boss.access, Access::ReadOnly);
 }
 
 /// The copy keeps the rest of its settings: here a check of its own and a limit of its own.
@@ -2333,6 +2338,63 @@ async fn an_mcp_server_the_owner_pauses_is_paused_on_the_worker_until_it_is_resu
     assert!(!out.contains("mcp-pause-helper"), "{out}");
     assert_eq!(offered(), [true; 3]);
     agent.shutdown().await;
+}
+
+/// A server the worker paused itself, and one of its own under the name of one of its owner's.
+#[test]
+fn a_workers_own_mcp_pause_and_server_stay_whatever_its_owner_does_with_theirs() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("ownmcp-owner", folders.path(), ["ownmcp-helper"]);
+    for (profile, tickets) in [(&owner, "tickets"), (&worker, "own-tickets")] {
+        set_folder(profile, "lab", |lab| {
+            for (name, command) in [("docs", "docs"), ("wiki", "wiki"), ("tickets", tickets)] {
+                lab.mcp.insert(name.to_owned(), server(command, &["read"]));
+            }
+        });
+    }
+    set_folder(&worker, "lab", |lab| {
+        lab.mcp.get_mut("docs").unwrap().set_paused(true);
+    });
+    let before = folder(&worker, "lab").unwrap().mcp;
+    let paused = || {
+        let mcp = folder(&worker, "lab").unwrap().mcp;
+        ["docs", "wiki", "tickets"].map(|name| mcp[name].paused)
+    };
+    let stays = "MCP server docs stays paused: it was paused on the worker itself";
+    let resumed = vec![stays, "MCP server wiki offered again"];
+    for (pause, expected, said) in [
+        (true, [true, true, false], vec!["MCP server wiki paused"]),
+        (false, [true, false, false], resumed),
+    ] {
+        let told = owner_changes_lab(&owner, |lab| {
+            for server in lab.mcp.values_mut() {
+                server.set_paused(pause);
+            }
+        });
+        assert_eq!(paused(), expected);
+        assert_eq!(told.changed, [followed(&worker, "lab", &said)]);
+    }
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
+
+    // Its plugin turned off and on again.
+    for (off, said) in [
+        (true, "MCP server docs off with its plugin"),
+        (false, stays),
+    ] {
+        let told = owner_changes_lab(&owner, |lab| {
+            lab.mcp.get_mut("docs").unwrap().set_plugin_off(off);
+        });
+        assert_eq!(told.changed, [followed(&worker, "lab", &[said])]);
+        let docs = folder(&worker, "lab").unwrap().mcp["docs"].clone();
+        assert_eq!((docs.paused, docs.plugin_off), (true, off));
+    }
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
+
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.mcp.remove("tickets");
+    });
+    assert_eq!(told, Followed::default());
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
 }
 
 #[test]
@@ -2740,6 +2802,35 @@ async fn the_workers_list_says_which_folders_their_owner_does_not_share() {
         ("lab", (elsewhere.to_str().unwrap(), false)),
     ]);
     assert_eq!(told, expected);
+    agent.shutdown().await;
+}
+
+/// The folder a factory evaluation has its worker work in is the owner's own doing: it isn't
+/// said to be the worker's alone, and can't be taken off while the evaluation runs.
+#[tokio::test]
+async fn the_folder_a_workers_evaluation_runs_in_is_neither_warned_of_nor_taken_off() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("evaluating-owner", folders.path(), ["evaluating-helper"]);
+    let evaluation = proofkin::factory::FactoryStore::of(&owner).evaluation_dir();
+    share_on_worker(&worker, "eval", &evaluation.join("folder"));
+    let (agent, _, ui) = owner_with_stand_ins("evaluating-owner", bin.path()).await;
+    let shown = ui
+        .until("evaluating-helper", "its folders", |w| {
+            w["folder_shares"].as_array().is_some_and(|f| f.len() == 3)
+        })
+        .await;
+    for folder in shown["folder_shares"].as_array().unwrap() {
+        assert_eq!(folder["shared_by_owner"], true, "{folder}");
+    }
+    let before = saved(&worker);
+    let path = "/api/workers/evaluating-helper/folders/eval";
+    let (status, refused) = ui.call("DELETE", path, Value::Null).await;
+    assert_eq!(status, 400, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("evaluation runs in"), "{error}");
+    assert!(saved(&worker) == before, "changed though refused");
     agent.shutdown().await;
 }
 

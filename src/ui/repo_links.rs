@@ -55,11 +55,10 @@ pub(super) async fn link_repo(
         .map_err(link_error)?;
     let repo_notes =
         check_link_grant(&s, &profile, &body.repo, name.as_deref(), &body.grant).await?;
-    let (repo, shares) =
-        crate::github::link(&profile, &body.repo, name.as_deref(), body.access, checks)
-            .await
-            .map_err(|e| bad_request(format!("{e:#}")))?;
-    s.agent.set_shares(shares);
+    let (repo, _) = crate::github::link(&profile, &body.repo, name.as_deref(), body.access, checks)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent.publish_shares(&profile);
     grant_folder(&s, &repo.name, &body.grant)?;
     s.system(
         "info",
@@ -191,7 +190,7 @@ pub(super) async fn new_repo(
             let made = crate::repo_new::create(&me, &body.repo, body.access, None)
                 .await
                 .map_err(refused)?;
-            s.agent.set_shares(me.shares().map_err(internal)?);
+            s.agent.publish_shares(&me);
             let (granted, said) = new_repo_grant(&s, &me, &made.folder, &body.grant).await?;
             grant_folder(&s, &made.folder, &granted)?;
             s.broadcast_peers();
@@ -362,12 +361,12 @@ pub(super) async fn unlink_repo(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
     let folder = name.clone();
-    let (shares, followed) =
+    let (_, followed) =
         tokio::task::spawn_blocking(move || crate::github::unlink(&profile, &folder, false))
             .await
             .map_err(internal)?
             .map_err(|e| bad_request(format!("{e:#}")))?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&s.info.profile);
     s.system("info", format!("Unlinked {name} (the clone stays on disk)"));
     s.repo_accounts.changed();
     s.start_changed();

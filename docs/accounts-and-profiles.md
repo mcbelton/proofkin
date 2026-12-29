@@ -674,15 +674,18 @@ What a digital worker is, and what it does:
     people's peers that may use it as you, the least access it needs and the rules on its
     arguments. Loosening yours never loosens a worker's.
   - You pause an MCP server, or turn its plugin off: it is paused on the worker too, until you
-    resume it or turn the plugin on again.
+    resume it or turn the plugin on again. One paused on the worker itself stays paused when
+    you resume yours or turn the plugin on again, and your agent's feed says so.
   - A worker that runs a factory agent's release gets only the checks its release asks for, and
     [its deployment](agent-factory.md#9-deployments-canary-and-rollback) records what changed.
 
-  The copy's other settings stay, and so do the worker's data folder and a folder of the same
-  name at another path. The command's output, the web UI's answer and your agent's feed say
-  which workers changed. They also name a worker that couldn't be changed, and why: the
-  others still are. Fix what it says, then change that worker's own folders with
-  `proofkin share` or `proofkin mcp` and `--profile <worker>`.
+  The copy's other settings stay, and so do the worker's data folder, a folder of the same
+  name at another path and an MCP server of the worker's own under the name of one of yours. A
+  folder that goes from the worker also goes from what its allowlist lets you give it tasks in.
+  The command's output, the web UI's answer and your agent's feed say which workers changed.
+  They also name a worker that couldn't be changed, and why: the others still are. That worker
+  takes no task until it has followed. Fix what it says: the change is tried again about every
+  30 seconds while your agent runs, and when the worker starts.
 - **At each start**, however it is started, a worker compares its folders with yours of the
   same name and path. One with more access than you allow there is lowered to yours before
   the worker takes a task, and your agent's feed says so. A worker that runs a factory agent's
@@ -748,7 +751,9 @@ What a digital worker is, and what it does:
   a worker can have a folder its owner doesn't share, such as one added on the worker's own
   profile or one its owner stopped sharing. In `GET /api/workers`, each worker's
   `folder_shares` gives the `name` and `path` of its folders, besides its data folder, and
-  `shared_by_owner`: whether one of the owner's shared folders has the same name and path.
+  `shared_by_owner`: whether one of the owner's shared folders has the same name and path. It is
+  true too for the folder a factory agent's evaluation has the worker work in, which goes when
+  the evaluation ends.
   - In the web UI, the worker's row and its **Edit…** warn "you don't share desk: it shares it on
     its own (path)", with **Take it off**, which takes effect at once, without **Save**. What
     else you changed in **Edit…** stays. If it can't be taken off, the reason shows beside the
@@ -757,8 +762,9 @@ What a digital worker is, and what it does:
     files stay where they are, and the worker's allowlist no longer lets its owner give it tasks
     there. A running worker applies it within seconds. The answer, the feed and the audit log
     are as for a change.
-  - It refuses a worker that isn't yours, a folder the worker doesn't have, its data folder
-    and a folder you share: for that one, change the worker's `folders`.
+  - It refuses a worker that isn't yours, a folder the worker doesn't have, its data folder,
+    the folder its evaluation runs in, and a folder you share: for that one, change the
+    worker's `folders`.
   - It also works on a worker that runs a factory agent's release. The folder goes from its
     [deployment](agent-factory.md#9-deployments-canary-and-rollback) too, whose record says so,
     and a later upgrade or rollback doesn't bring it back.

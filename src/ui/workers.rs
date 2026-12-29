@@ -19,6 +19,7 @@ use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, intern
 use crate::agent::PeerInfo;
 use crate::audit::{AuditLog, WorkerEditRecord};
 use crate::auth::{LoginMethod, ProviderTools};
+use crate::factory::runner::is_evaluation_folder;
 use crate::llm::Provider;
 use crate::plan::SquadStore;
 use crate::profile::{CopilotAuth, Profile};
@@ -58,8 +59,9 @@ fn mcp_json(worker: &Profile) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The folders `worker` works in besides its data folder, each with whether its owner, whose
-/// shared folders are `owners`, shares it too.
-fn folders_json(worker: &Profile, owners: &ShareStore) -> Vec<Value> {
+/// shared folders are `owners`, shares it too. The one its evaluation runs in counts as shared:
+/// the owner's factory gives it, and takes it away when that ends.
+fn folders_json(owner: &Profile, worker: &Profile, owners: &ShareStore) -> Vec<Value> {
     let shares = worker.shares().map(|s| s.shares).unwrap_or_default();
     shares
         .iter()
@@ -68,7 +70,8 @@ fn folders_json(worker: &Profile, owners: &ShareStore) -> Vec<Value> {
             json!({
                 "name": f.name,
                 "path": f.path.display().to_string(),
-                "shared_by_owner": workers::shared_by_owner(owners, f),
+                "shared_by_owner": workers::shared_by_owner(owners, f)
+                    || is_evaluation_folder(owner, f),
             })
         })
         .collect()
@@ -76,6 +79,7 @@ fn folders_json(worker: &Profile, owners: &ShareStore) -> Vec<Value> {
 
 fn worker_json(
     sup: &Supervisor,
+    owner: &Profile,
     worker: &Profile,
     owners: &ShareStore,
     trusted: &TrustStore,
@@ -99,7 +103,7 @@ fn worker_json(
         // Its own model settings (for the providers it sets nothing for: its owner's).
         "models": worker.config.models,
         "folders": workers::folders(worker),
-        "folder_shares": folders_json(worker, owners),
+        "folder_shares": folders_json(owner, worker, owners),
         "mcp": mcp_json(worker),
         // It uses its owner's Work IQ account.
         "workiq": worker.config.workiq_from_owner,
@@ -154,7 +158,7 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
             let squads = s.squads.lock().unwrap().clone();
             workers::workers_of(&me)?
                 .iter()
-                .map(|w| worker_json(sup, w, &shares, &trusted, &peers, &squads))
+                .map(|w| worker_json(sup, &me, w, &shares, &trusted, &peers, &squads))
                 .collect()
         }
         None => Vec::new(),
@@ -374,7 +378,8 @@ async fn changed(
     s.send(json!({ "type": "workers" }));
     let squads = s.squads.lock().unwrap().clone();
     let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
-    let mut answer = worker_json(&sup, worker, &shares, &trusted, &peers, &squads);
+    let owner = &s.info.profile;
+    let mut answer = worker_json(&sup, owner, worker, &shares, &trusted, &peers, &squads);
     if on_start {
         answer["applies_on_start"] = true.into();
     }

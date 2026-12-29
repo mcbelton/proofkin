@@ -2329,6 +2329,113 @@ fn an_mcp_server_its_owner_stops_offering_stays_off_a_factory_agents_deployment(
     rep.recorded("alice", &recorded);
 }
 
+/// Its owner stops offering a server and all but one tool of another, then offers all of it
+/// again before the upgrade: what the worker lost stays lost.
+#[test]
+fn an_mcp_server_or_tool_offered_again_stays_off_a_factory_agents_deployment() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let offers = |pdf: bool, wiki: &[&str]| {
+        rep.change(|shares| {
+            if pdf {
+                let pdf = server(&["read_pdf", "search_pdf"]);
+                shares.add_mcp("reports", "pdf", pdf).unwrap();
+            } else {
+                assert!(shares.remove_mcp("reports", "pdf").unwrap());
+            }
+            shares.add_mcp("reports", "wiki", server(wiki)).unwrap();
+        });
+    };
+    offers(false, &["search"]);
+    offers(true, &[]);
+    let kept = BTreeMap::from([("wiki".to_owned(), server(&["search"]))]);
+    let mcp = |folder: &str| rep.share(folder).unwrap().mcp;
+    assert_eq!(mcp("reports"), kept);
+    rep.release_again();
+    rep.deploy(&[]);
+    assert_eq!(rep.record().version, "1.0.1");
+    assert_eq!(mcp("reports"), kept);
+    rep.roll_back();
+    assert_eq!(rep.record().version, "1.0.0");
+    assert_eq!(mcp("reports"), kept);
+    // The other folder, whose servers stayed, has them all.
+    let all = [("pdf", server(&["read_pdf"])), ("wiki", server(&[]))];
+    assert_eq!(mcp("notes"), all.map(|(n, s)| (n.to_owned(), s)).into());
+}
+
+/// Its deployment's record is locked as its owner lowers a folder. The folder is lowered all the
+/// same, and the record has it before anything goes by it: as the worker starts, or, when its
+/// owner raised the access again meanwhile, as a release is deployed.
+#[test]
+fn a_factory_workers_folder_is_lowered_while_its_deployment_cant_record_it_yet() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let state = FactoryStore::of(&rep.alice).state_path("rep");
+    let lock = state.with_file_name("state.json.lock");
+    let access = |folder: &str| rep.share(folder).unwrap().max_access;
+    let lower_locked = |folder: &str| {
+        std::fs::write(&lock, "").unwrap();
+        let (_, _, followed) = follow::update_shares(&rep.alice, |shares| {
+            set_access(shares, folder, Access::ReadOnly);
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!((followed.changed.len(), followed.failed.len()), (1, 0));
+        assert_eq!(followed.unrecorded[0].worker, "rep");
+        let warned = followed.notes().into_iter().filter(|note| note.warn);
+        assert_eq!(warned.count(), 1);
+        assert_eq!(access(folder), Access::ReadOnly);
+    };
+    let reports = ("reports", FolderHow::Narrowed, LOWERED);
+    let notes = ("notes", FolderHow::Narrowed, LOWERED);
+
+    lower_locked("reports");
+    assert_eq!(rep.record().followed, []);
+    assert_eq!(follow::at_start(&rep.worker()).unwrap(), []);
+    rep.recorded("alice", &[reports]);
+
+    lower_locked("notes");
+    rep.recorded("alice", &[reports]);
+    rep.change_unseen(|shares| {
+        set_access(shares, "reports", Access::Full);
+        set_access(shares, "notes", Access::Full);
+    });
+    rep.release_again();
+    rep.deploy(&[]);
+    assert_eq!(rep.record().version, "1.0.1");
+    assert_eq!(access("reports"), Access::ReadOnly);
+    assert_eq!(access("notes"), Access::ReadOnly);
+    let followed = rep.record().followed;
+    let said = followed
+        .iter()
+        .map(|c| (c.folder.as_str(), c.how, c.what.as_str()));
+    assert_eq!(said.collect::<Vec<_>>(), [reports, notes]);
+}
+
+/// Its deployment's record can't be changed, so neither its folders nor its allowlist are.
+#[test]
+fn a_folder_isnt_taken_off_a_factory_worker_when_its_deployment_cant_record_it() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let other = rep.folder("other-notes");
+    rep.change_unseen(|shares| {
+        shares.add("notes", &other, Access::WorkspaceWrite).unwrap();
+    });
+    let granted = || {
+        let trust = rep.worker().trust().unwrap();
+        trust.get_by_name("alice").unwrap().shares.clone()
+    };
+    let (notes, before) = (rep.share("notes"), granted());
+    assert!(notes.is_some() && before.iter().any(|folder| folder == "notes"));
+    let state = FactoryStore::of(&rep.alice).state_path("rep");
+    std::fs::write(state, "not JSON").unwrap();
+    let error = take_off(&rep.alice, "rep", "notes").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("recording it on its deployment"),
+        "{error:#}"
+    );
+    assert_eq!(rep.share("notes"), notes);
+    assert_eq!(granted(), before);
+}
+
 #[test]
 fn a_factory_worker_gets_no_more_than_its_release_asks_when_its_owner_offers_more() {
     let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());

@@ -102,6 +102,9 @@ impl Inner {
                 self.name
             );
         }
+        if let Some(profile) = &self.key_profile {
+            crate::workers::follow::admits(profile)?;
+        }
         let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
         let share = self
             .shares

@@ -656,7 +656,7 @@ fn set_mcp_paused(share: &str, name: &str, profile: &str, paused: bool) -> Resul
     let profile = Profile::open(profile)?;
     let (_, _, followed) = follow::update_shares(&profile, |shares| {
         shares.edit_mcp(share, name, |server| {
-            server.paused = paused;
+            server.set_paused(paused);
             Ok(())
         })
     })?;

@@ -20,6 +20,8 @@ const workerState = {
   restarts: new Map(),
   // By takeOffKey, the folders being taken off a worker (`busy`), and why one wasn't (`error`).
   takeOffs: new Map(),
+  // By worker, the end of the last change asked for of it: see inWorkersTurn.
+  turns: new Map(),
 };
 const WORKER_PROVIDERS = ["copilot", "claude", "codex"];
 const WORKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -35,6 +37,9 @@ async function loadWorkers(accounts = false) {
   }
   if (request < (loadWorkers.applied ?? 0)) return;
   loadWorkers.applied = request;
+  const edited = () => JSON.stringify([workerState.folders,
+    workerState.list.find((x) => x.name === workerEdit?.start.name)?.folder_shares]);
+  const before = edited();
   Object.assign(workerState, {
     loaded: true,
     canOwn: w.can_own,
@@ -46,6 +51,8 @@ async function loadWorkers(accounts = false) {
   });
   settleRestarts();
   renderWorkers();
+  // Its folders can follow the owner's, or be changed elsewhere, while its Edit… is open.
+  if (workerEdit && edited() !== before) renderEditedFolders(workerEdit.start.name);
   // Whether an agent is a digital worker gives its avatar's shape and mark: this agent's (a
   // boss's has digital workers), and the peers' and squad members' this agent owns.
   renderMeAvatar();
@@ -170,6 +177,21 @@ function workerUnsharedNode(w, folder, at) {
     error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
 }
 
+/// Runs `change`, which changes worker `name` and shows the answer, once the changes of it asked
+/// for before have ended: each answer is all of the worker, so a late one would bring back what a
+/// later change took away.
+async function inWorkersTurn(name, change) {
+  const before = workerState.turns.get(name);
+  const turn = before ? before.then(change) : change();
+  const ended = turn.catch(() => {});
+  workerState.turns.set(name, ended);
+  try {
+    return await turn;
+  } finally {
+    if (workerState.turns.get(name) === ended) workerState.turns.delete(name);
+  }
+}
+
 /// Takes `folder`, which its owner doesn't share, off worker `name`: its row and its Edit… show
 /// it going, then the folders the worker has now, or beside the folder why it wasn't taken off.
 async function takeFolderOff(name, folder) {
@@ -181,22 +203,24 @@ async function takeFolderOff(name, folder) {
   };
   workerState.takeOffs.set(key, { busy: true });
   show();
-  let error = "";
-  try {
-    const route = `/api/workers/${encodeURIComponent(name)}/folders/${encodeURIComponent(folder)}`;
-    keepWorkerAnswer(name, await api(route, { method: "DELETE" }));
-  } catch (err) {
-    error = err.message;
-    // It may be off all the same (a lost reply, another tab), or shared by its owner by now.
-    await loadWorkers().catch(() => {});
-  }
-  const worker = workerState.list.find((w) => w.name === name);
-  const stays = Boolean(worker) && workerUnshared(worker).some((f) => f.name === folder);
-  if (error && stays) workerState.takeOffs.set(key, { error });
-  else workerState.takeOffs.delete(key);
-  show();
-  if (!error) toast(`Took ${folder} off ${name}. Its files stay where they are`);
-  else if (!stays) toast(error, "error");
+  await inWorkersTurn(name, async () => {
+    let error = "";
+    try {
+      const route = `/api/workers/${encodeURIComponent(name)}/folders/${encodeURIComponent(folder)}`;
+      keepWorkerAnswer(name, await api(route, { method: "DELETE" }));
+    } catch (err) {
+      error = err.message;
+      // It may be off all the same (a lost reply, another tab), or shared by its owner by now.
+      await loadWorkers().catch(() => {});
+    }
+    const worker = workerState.list.find((w) => w.name === name);
+    const stays = Boolean(worker) && workerUnshared(worker).some((f) => f.name === folder);
+    if (error && stays) workerState.takeOffs.set(key, { error });
+    else workerState.takeOffs.delete(key);
+    show();
+    if (!error) toast(`Took ${folder} off ${name}. Its files stay where they are`);
+    else if (!stays) toast(error, "error");
+  });
 }
 
 /// Puts `worker`, as the agent answered a change to worker `name`, in the list.
@@ -684,10 +708,11 @@ function renderWorkerFolders(picked = [], has = picked) {
 }
 
 /// Shows the folders worker `name` has now in its Edit…, if that is open. What else is chosen
-/// there stays: the other folders' ticks, and every other field.
+/// there stays: the other folders' ticks, and every other field. While it saves, they are those
+/// it had, which its changes are compared with.
 function renderEditedFolders(name) {
   if (workerEdit?.start.name !== name || !$("#worker-dialog").open) return;
-  const now = workerState.list.find((w) => w.name === name);
+  const now = workerEdit.saving ? workerEdit.start : workerState.list.find((w) => w.name === name);
   if (!now) return;
   const { start } = workerEdit;
   const picked = workerPicks("#worker-folders").filter((f) => now.folders.includes(f) || !start.folders.includes(f));
@@ -918,20 +943,39 @@ async function saveWorker() {
   error.textContent = "";
   edit.refused = null;
   if (!formReady(form, workerProblems)) return;
-  const changes = workerChanges();
+  const had = edit.start.folders;
+  let changes = workerChanges();
   if (!Object.keys(changes).length) {
     dialog.close();
     return;
   }
-  const body = JSON.stringify(changes);
+  let body = JSON.stringify(changes);
   // The fields can change while it saves: a refusal is of what they said now.
-  const said = Object.fromEntries(["worker-role", "worker-providers-field", "worker-folders-field", "worker-workiq",
+  const fields = () => Object.fromEntries(["worker-role", "worker-providers-field", "worker-folders-field", "worker-workiq",
     "worker-context-field", "worker-lessons", "worker-retention"].map((id) => [id, workerFieldValue(id)]));
-  await busyButton(button, "Saving…", async () => {
+  let said = fields();
+  const waits = workerState.turns.has(name);
+  await busyButton(button, "Saving…", () => inWorkersTurn(name, async () => {
+    if (waits && showing()) {
+      // What it waited for changed what the worker has, and what is left to save.
+      if (!formReady(form, workerProblems)) return;
+      changes = workerChanges();
+      if (!Object.keys(changes).length) {
+        dialog.close();
+        return;
+      }
+      said = fields();
+    } else if (waits && changes.folders) {
+      const now = workerState.list.find((w) => w.name === name)?.folders ?? [];
+      changes.folders = changes.folders.filter((f) => now.includes(f) || !had.includes(f));
+    }
+    body = JSON.stringify(changes);
+    edit.saving = true;
     let answer;
     try {
       answer = await api(`/api/workers/${encodeURIComponent(name)}`, { method: "PATCH", body });
     } catch (err) {
+      edit.saving = false;
       if (!showing()) {
         toast(`${name} wasn't saved: ${err.message}`, "error");
         return;
@@ -939,10 +983,12 @@ async function saveWorker() {
       const refused = workerRefused(err.message);
       if (!refused) {
         error.textContent = err.message;
-        return;
+      } else {
+        edit.refused = { ...refused, value: said[refused.field] };
+        if (formReady(form, workerProblems)) error.textContent = "Not saved: what you chose was changed while it was saving. Save it again.";
       }
-      edit.refused = { ...refused, value: said[refused.field] };
-      if (formReady(form, workerProblems)) error.textContent = "Not saved: what you chose was changed while it was saving. Save it again.";
+      // What changed meanwhile wasn't shown.
+      renderEditedFolders(name);
       return;
     }
     const { applies_on_start: later, ...worker } = answer;
@@ -955,12 +1001,13 @@ async function saveWorker() {
     }
     renderWorkers();
     toast(later ? `Saved ${name}. It applies when ${name} next starts` : `Saved ${name}`);
+    edit.saving = false;
     if (!showing()) return;
     const changedSince = JSON.stringify(workerChanges()) !== body;
     edit.start = saved;
     if (changedSince) error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
     else dialog.close();
-  });
+  }));
 }
 
 async function submitWorker(e) {

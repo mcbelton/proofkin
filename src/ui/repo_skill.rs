@@ -213,10 +213,10 @@ pub(super) async fn save_skill(
         .map_err(|e| bad_request(format!("committing AGENTS.md: {e:#}")))?;
         unchanged = skill.agents_md.is_none();
     }
-    let (_, shares) = profile
+    profile
         .update_shares(|shares| shares.set_skill(&name, Some(skill.clone())))
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&profile);
     repo_skill::remove_draft(&profile.dir, &name).map_err(internal)?;
     let committed = match (&skill.agents_md, unchanged) {
         (Some(branch), _) => format!(", and committed it as AGENTS.md on branch {branch}"),
@@ -298,10 +298,10 @@ pub(super) async fn remove_skill(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let repo = linked(&profile, &name)?;
-    let (_, shares) = profile
+    profile
         .update_shares(|shares| shares.set_skill(&name, None))
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&profile);
     s.system(
         "info",
         format!("Stopped using the skill saved for folder {name}"),

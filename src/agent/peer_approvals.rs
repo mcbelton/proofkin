@@ -378,8 +378,8 @@ impl Agent {
         if profile.shares()?.forbid_auto().is_empty() {
             return Ok(Vec::new());
         }
-        let (changed, shares) = profile.update_shares(|shares| Ok(shares.forbid_auto()))?;
-        self.set_shares(shares);
+        let (changed, _) = profile.update_shares(|shares| Ok(shares.forbid_auto()))?;
+        self.publish_shares(profile);
         for change in &changed {
             let _ = self.inner.events.send(Event::PeerReview {
                 warn: true,

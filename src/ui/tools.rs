@@ -179,24 +179,27 @@ fn server_json(name: &str, d: &McpServer) -> Value {
     })
 }
 
-/// Gives the saved `shares` to the agent (peers learn what changed) and refreshes the page.
-fn shares_changed(s: &Shared, shares: ShareStore, note: String) {
-    s.agent.set_shares(shares);
+/// Gives the saved shared folders to the agent (peers learn what changed) and refreshes the page.
+fn shares_changed(s: &Shared, note: String) {
+    s.agent.publish_shares(&s.info.profile);
     s.system("info", note);
     s.send(json!({ "type": "tools" }));
 }
 
 /// Changes the profile's shared folders with `change` and has its digital workers follow (see
 /// [`follow::update_shares`]), off the async threads: a worker's folders may be locked a while.
+/// The caller then has the agent take them ([`crate::agent::Agent::publish_shares`]).
 pub(super) async fn change_shares<T: Send + 'static>(
     s: &Shared,
     change: impl FnOnce(&mut ShareStore) -> anyhow::Result<T> + Send + 'static,
-) -> Result<(T, ShareStore, Followed), ApiError> {
+) -> Result<(T, Followed), ApiError> {
     let profile = s.info.profile.clone();
-    tokio::task::spawn_blocking(move || follow::update_shares(&profile, change))
-        .await
-        .map_err(internal)?
-        .map_err(err400)
+    let (out, _, followed) =
+        tokio::task::spawn_blocking(move || follow::update_shares(&profile, change))
+            .await
+            .map_err(internal)?
+            .map_err(err400)?;
+    Ok((out, followed))
 }
 
 /// Says in the feed which digital workers followed a change of the shared folders, and which
@@ -362,11 +365,10 @@ pub(super) async fn update_plugin(
     let fetched = crate::plugins::fetch(&source, &store.staging(), profile.github().ok().as_ref())
         .await
         .map_err(err400)?;
-    let ((plugin, changes), shares, followed) =
+    let ((plugin, changes), followed) =
         change_shares(&s, move |shares| store.update(&name, &fetched, shares)).await?;
     shares_changed(
         &s,
-        shares,
         format!(
             "Updated plugin {}: {}",
             plugin.name,
@@ -389,13 +391,12 @@ pub(super) async fn toggle_plugin(
 ) -> Result<Json<Value>, ApiError> {
     let store = s.info.profile.plugins();
     let plugin = name.clone();
-    let (changes, shares, followed) = change_shares(&s, move |shares| {
+    let (changes, followed) = change_shares(&s, move |shares| {
         store.set_enabled(&plugin, body.enabled, shares)
     })
     .await?;
     shares_changed(
         &s,
-        shares,
         format!(
             "Plugin {name} is {}",
             if body.enabled {
@@ -415,9 +416,9 @@ pub(super) async fn remove_plugin(
 ) -> Result<Json<Value>, ApiError> {
     let store = s.info.profile.plugins();
     let plugin = name.clone();
-    let (changes, shares, followed) =
+    let (changes, followed) =
         change_shares(&s, move |shares| store.remove(&plugin, shares)).await?;
-    shares_changed(&s, shares, format!("Removed plugin {name}"));
+    shares_changed(&s, format!("Removed plugin {name}"));
     let answer = json!({ "changes": changes.lines });
     Ok(say_followed(&s, &followed, answer))
 }
@@ -764,7 +765,7 @@ pub(super) async fn offer_mcp(
         server.headers = pairs(&body.headers);
         Box::new(|_| Ok(server))
     };
-    let (offer, (server, shares, followed)) = {
+    let (offer, (server, followed)) = {
         let offer = Arc::new(offer);
         let offered = offer.clone();
         let changed = change_shares(&s, move |shares| shares.offer_mcp(&offered, make)).await?;
@@ -777,7 +778,6 @@ pub(super) async fn offer_mcp(
     };
     shares_changed(
         &s,
-        shares,
         format!(
             "'{}' offers MCP server '{}' to {subject} with at least {} access",
             offer.share, offer.name, offer.access
@@ -843,7 +843,7 @@ pub(super) async fn set_team(
             .steps
             .len()
     };
-    let (found, shares) = s
+    let (found, _) = s
         .info
         .profile
         .update_shares(|shares| {
@@ -859,7 +859,6 @@ pub(super) async fn set_team(
     }
     shares_changed(
         &s,
-        shares,
         format!(
             "'{name}' takes team steps (a team plan of {steps} step{})",
             if steps == 1 { "" } else { "s" }
@@ -871,7 +870,7 @@ pub(super) async fn set_team(
 /// Has this agent's model write the team plan for each team step shared folder `name`
 /// takes, in place of a written one; with `approve`, the owner approves each plan first.
 fn set_team_model(s: &Shared, name: &str, approve: bool) -> Result<Json<Value>, ApiError> {
-    let (found, shares) = s
+    let (found, _) = s
         .info
         .profile
         .update_shares(|shares| {
@@ -887,7 +886,6 @@ fn set_team_model(s: &Shared, name: &str, approve: bool) -> Result<Json<Value>, 
     }
     shares_changed(
         s,
-        shares,
         format!(
             "'{name}' takes team steps; its model writes the team plan for each one{}",
             if approve { ", approved by you" } else { "" }
@@ -903,7 +901,7 @@ pub(super) async fn remove_team(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (found, shares) = s
+    let (found, _) = s
         .info
         .profile
         .update_shares(|shares| {
@@ -917,7 +915,7 @@ pub(super) async fn remove_team(
     if !found {
         return Err(no_share(&name));
     }
-    shares_changed(&s, shares, format!("'{name}' no longer takes team steps"));
+    shares_changed(&s, format!("'{name}' no longer takes team steps"));
     Ok(Json(json!({ "name": name })))
 }
 
@@ -938,9 +936,9 @@ pub(super) async fn set_task_limit(
         return Err(no_share(&name));
     }
     let folder = name.clone();
-    let (_, shares, followed) =
+    let (_, followed) =
         change_shares(&s, move |shares| shares.set_task_limit(&folder, limit)).await?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&s.info.profile);
     s.broadcast_me();
     let answer = json!({ "name": name, "task_limit": limit });
     Ok(say_followed(&s, &followed, answer))
@@ -976,7 +974,7 @@ pub(super) async fn set_pull_requests(
             })?;
     }
     let (mut approval, mut without_ci) = (false, false);
-    let (found, shares) = s
+    let (found, _) = s
         .info
         .profile
         .update_shares(|shares| {
@@ -1003,7 +1001,6 @@ pub(super) async fn set_pull_requests(
     };
     shares_changed(
         &s,
-        shares,
         if approval {
             format!(
                 "'{name}' takes pull request steps from peers with edit access, each once you approve it{merges}"
@@ -1204,8 +1201,7 @@ pub(super) async fn set_reviews(
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .collect();
-    let (_, shares) = s
-        .info
+    s.info
         .profile
         .update_shares(|shares| {
             if body.on && approve == Some(ApproveMode::Auto) {
@@ -1255,7 +1251,6 @@ pub(super) async fn set_reviews(
     };
     shares_changed(
         &s,
-        shares,
         if body.on {
             format!("Reviews {repo}'s pull requests for {who}{approving}")
         } else {
@@ -1309,7 +1304,7 @@ pub(super) async fn edit_mcp(
         confirm_mcp_peers(&s, &share, &name, peers, body.confirm)?;
     }
     let (in_share, server_name) = (share.clone(), name.clone());
-    let (server, shares, followed) = change_shares(&s, move |shares| {
+    let (server, followed) = change_shares(&s, move |shares| {
         let (share, name) = (in_share, server_name);
         let folder = shares
             .get(&share)
@@ -1327,8 +1322,7 @@ pub(super) async fn edit_mcp(
                 fresh.access = server.access;
                 fresh.tools = server.tools.clone();
                 fresh.description = server.description.clone();
-                fresh.paused = server.paused;
-                fresh.plugin_off = server.plugin_off;
+                fresh.paused_as(server);
                 fresh.add_rules(&server.arg_rules);
                 *server = fresh;
             }
@@ -1348,7 +1342,7 @@ pub(super) async fn edit_mcp(
                 server.description = description.trim().to_owned();
             }
             if let Some(paused) = body.paused {
-                server.paused = paused;
+                server.set_paused(paused);
             }
             if let Some(peers) = peers {
                 server.peers = peers;
@@ -1361,7 +1355,6 @@ pub(super) async fn edit_mcp(
     let server = server.ok_or_else(|| internal("the server is gone"))?;
     shares_changed(
         &s,
-        shares,
         format!(
             "MCP server '{name}' in '{share}' {}",
             if server.paused {
@@ -1380,7 +1373,7 @@ pub(super) async fn remove_mcp(
     Path((share, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let (in_share, server) = (share.clone(), name.clone());
-    let (_, shares, followed) = change_shares(&s, move |shares| {
+    let (_, followed) = change_shares(&s, move |shares| {
         if !shares.remove_mcp(&in_share, &server)? {
             anyhow::bail!("'{in_share}' offers no MCP server named '{server}'");
         }
@@ -1389,7 +1382,6 @@ pub(super) async fn remove_mcp(
     .await?;
     shares_changed(
         &s,
-        shares,
         format!("'{share}' no longer offers MCP server '{name}'"),
     );
     Ok(say_followed(&s, &followed, json!({ "removed": name })))

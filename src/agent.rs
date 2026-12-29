@@ -1406,6 +1406,9 @@ struct Inner {
     serve_checks: bool,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
+    /// Held while the shared folders are read to become [`Inner::shares`] (see
+    /// [`Agent::publish_shares`]).
+    publishing: Mutex<()>,
     repos_path: Option<PathBuf>,
     /// The owner's own besides the allowlist's marks (see [`AgentConfig::own`]).
     owners_own: crate::trust::Own,
@@ -1738,6 +1741,7 @@ impl Agent {
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
+            publishing: Mutex::default(),
             repos_path: config.repos_path,
             owners_own: config.own,
             squads_path: config.squads_path,
@@ -2310,6 +2314,27 @@ impl Agent {
         self.inner.decline_revoked();
     }
 
+    /// Gives the agent the shared folders saved for `profile`, its own, after a change of them.
+    /// It takes them as they are saved now, so of two changes at once, the earlier one never
+    /// replaces the later one.
+    pub fn publish_shares(&self, profile: &crate::profile::Profile) {
+        if let Err(e) = self.publish(|| profile.shares(), true) {
+            // [`Agent::watch_shares`] tries again.
+            eprintln!("could not reload the shared folders: {e:#}");
+        }
+    }
+
+    /// Reads the shared folders with `load` and gives them to the agent, one at a time; those it
+    /// has already only when `always`.
+    fn publish(&self, load: impl FnOnce() -> Result<ShareStore>, always: bool) -> Result<()> {
+        let _one = self.inner.publishing.lock().unwrap();
+        let shares = load()?;
+        if always || shares != self.shares() {
+            self.set_shares(shares);
+        }
+        Ok(())
+    }
+
     /// Reloads the shared folders from `path` (the built-in data folder is at `data`)
     /// when the shares or repository links change, checking every `every`.
     pub fn watch_shares(&self, path: PathBuf, data: PathBuf, every: Duration) {
@@ -2326,11 +2351,7 @@ impl Agent {
             };
             let (mut seen, mut reported) = (versions(), None);
             // They may have changed since the agent was given them, before the first look.
-            if let Ok(shares) = ShareStore::load(&path, data.clone())
-                && shares != agent.shares()
-            {
-                agent.set_shares(shares);
-            }
+            let _ = agent.publish(|| ShareStore::load(&path, data.clone()), false);
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(every) => {}
@@ -2340,13 +2361,8 @@ impl Agent {
                 if now == seen {
                     continue;
                 }
-                match ShareStore::load(&path, data.clone()) {
-                    Ok(shares) => {
-                        if now.1 != seen.1 || shares != agent.shares() {
-                            agent.set_shares(shares);
-                        }
-                        seen = now;
-                    }
+                match agent.publish(|| ShareStore::load(&path, data.clone()), now.1 != seen.1) {
+                    Ok(()) => seen = now,
                     // Tried again next time (a writer may hold the file for a moment).
                     Err(e) if reported != Some(now) => {
                         reported = Some(now);
@@ -3670,5 +3686,34 @@ mod tests {
             github: None,
             agents: Vec::new(),
         }
+    }
+
+    /// The first reads the shared folders as they were before the second's change, and is slow
+    /// to give them to the agent.
+    #[tokio::test]
+    async fn shared_folders_read_before_a_change_never_replace_those_read_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _events) = Agent::bind(local_peer("publisher")).await.unwrap();
+        let older = ShareStore::with_data(dir.path().join("older"));
+        let newer = ShareStore::with_data(dir.path().join("newer"));
+        let (read, was_read) = std::sync::mpsc::channel();
+        let (done, was_done) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let first = &agent;
+            threads.spawn(move || {
+                let load = || {
+                    read.send(()).unwrap();
+                    // As long as the second takes, were it not to wait for this one.
+                    let _ = was_done.recv_timeout(Duration::from_millis(300));
+                    Ok(older)
+                };
+                first.publish(load, true).unwrap();
+            });
+            was_read.recv().unwrap();
+            agent.publish(|| Ok(newer.clone()), true).unwrap();
+            let _ = done.send(());
+        });
+        assert_eq!(agent.shares(), newer);
+        agent.shutdown().await;
     }
 }

@@ -282,8 +282,53 @@ async function deployed() {
   assert.ok($("#worker-release").contains(document.activeElement));
 }
 
+async function inTurn() {
+  // Each answer is all of the worker, so its changes wait for one another.
+  await edit(worker([SITE, DESK, LAB]));
+  await type("#worker-role", "reads mail");
+  await tick("docs", true);
+  const [first, second] = [held(), held()];
+  answers[DELETE("desk")] = first.answer;
+  answers[DELETE("lab")] = second.answer;
+  answers["PATCH /api/workers/reader"] = worker([SITE, at("docs", "/src/docs", true)], { role: "reads mail" });
+  const clicks = [fire(takeOff("row", 0), "click"), fire(takeOff("row", 1), "click"), fire($("#worker-form"), "submit")];
+  await settle();
+  assert.deepEqual(requests, [["DELETE", route("desk")]]);
+  assert.deepEqual([0, 1].map((i) => words(takeOff("row", i))), ["Taking it off…", "Taking it off…"]);
+  first.resolve(worker([SITE, LAB]));
+  await settle();
+  assert.deepEqual(requests.slice(1), [["DELETE", route("lab")]]);
+  second.resolve(worker([SITE]));
+  await Promise.all(clicks);
+  assert.deepEqual(requests.slice(2), [["PATCH", "/api/workers/reader", { role: "reads mail", folders: ["site", "docs"] }]]);
+  assert.deepEqual(warnings("row"), []);
+  assert.ok(!$("#worker-dialog").open);
+
+  // One that fails doesn't hold up the next.
+  await show(worker([DESK, LAB]));
+  answers[DELETE("desk")] = () => { throw new Error("the agent is stopping"); };
+  answers[DELETE("lab")] = worker([DESK]);
+  await Promise.all([fire(takeOff("row", 0), "click"), fire(takeOff("row", 1), "click")]);
+  assert.deepEqual(requests, [["DELETE", route("desk")], ["DELETE", route("lab")]]);
+  assert.deepEqual(warnings("row"), [warning(DESK)]);
+}
+
+async function refreshed() {
+  // Its owner stops sharing one, and it loses another, while its Edit… is open.
+  await edit(worker([SITE, LAB]));
+  await type("#worker-role", "typed");
+  await tick("docs", true);
+  const now = list(worker([at("site", "/src/site", false)]));
+  now.folders = [{ name: "docs", path: "/src/docs", max_access: "read-only" }];
+  answers[LIST] = now;
+  await page.loadWorkers();
+  assert.deepEqual(folders(), ["*docs", "*site"]);
+  assert.deepEqual(warnings("edit"), [warning(SITE)]);
+  assert.equal($("#worker-role").value, "typed");
+}
+
 (async () => {
-  for (const cases of [warned, asText, fromTheRow, fromEdit, refused, deployed]) await cases();
+  for (const cases of [warned, asText, fromTheRow, fromEdit, refused, deployed, inTurn, refreshed]) await cases();
   console.log("ok: a folder only the worker shares is warned of on its row and in Edit…, and Take it off takes it off from both");
 })().catch((err) => {
   console.error(err);

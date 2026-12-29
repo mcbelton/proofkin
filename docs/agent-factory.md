@@ -557,13 +557,18 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   - The deployment's record keeps each change that took something away or moved a folder: which
     folder, how (`removed`, `moved` or `narrowed`), what and when. It names no path. The
     agent's history and the audit log have the same line, with who changed it.
+  - When the record can't be changed, such as while another command holds it, the worker's
+    folders change all the same, and the owner's feed says that the record doesn't have it yet.
+    It is tried again about every 30 seconds while the owner's agent runs, when the worker
+    starts, and before a release is deployed or rolled back, which is refused until it is there.
   - It records a folder [taken off its worker](accounts-and-profiles.md#digital-workers) too,
     and what the worker lost as it started: access its owner no longer allows, or an MCP
     server or tool the owner's folder no longer offers.
   - A later upgrade or rollback gives none of it back. A removed folder comes back only when a
     deployment names it (`--folders`, or its folders in the web UI). A lowered access stays the
     most the deployment gets in that folder, even when the owner raises theirs again, until the
-    folder is removed and named again.
+    folder is removed and named again. So does an MCP server or tool the owner stopped offering
+    there stay off, even when they offer it again.
   - An upgrade is refused while its release asks for access, a check or an MCP tool that one of
     its folders doesn't offer, as any deployment is. A rollback isn't: its worker gets what the
     folders still offer.

@@ -226,22 +226,25 @@ fn not_offered(
             .folders
             .iter()
             .filter_map(|f| folders.get(f))
-            .find_map(|f| f.mcp.get(&ask.server));
+            .find_map(|f| Some((&f.name, f.mcp.get(&ask.server)?)));
         let gone = match offer {
             None => format!("MCP server {}", ask.server),
-            Some(offer) if offer.paused || offer.plugin_off => {
+            Some((_, offer)) if offer.paused || offer.plugin_off => {
                 format!("MCP server {}", ask.server)
             }
-            Some(offer) if ask.tools.iter().any(|t| t == "*") => {
+            Some((folder, offer)) if ask.tools.iter().any(|t| t == "*") => {
+                // Lost in another folder, the evaluation has it all the same.
                 let lost_tools = deployment.followed.iter().any(|c| {
-                    c.server.as_ref() == Some(&ask.server) && c.at.as_str() >= made
+                    c.folder == *folder
+                        && c.server.as_ref() == Some(&ask.server)
+                        && c.at.as_str() >= made
                 });
                 if offer.tools.is_empty() || !lost_tools {
                     return None;
                 }
                 format!("some tools of MCP server {}", ask.server)
             }
-            Some(offer) => {
+            Some((_, offer)) => {
                 let tool = ask.tools.iter().find(|t| !offer.allows_tool(t))?;
                 format!("tool {tool} of MCP server {}", ask.server)
             }
@@ -755,6 +758,9 @@ mod tests {
         let some = why(&value, &deployment, Some(&["read_pdf"])).unwrap();
         assert!(some.contains("no longer offer some tools of MCP server pdf"));
         assert_eq!(why(&value, &deployment, Some(&[])), None);
+        // Another folder's server of that name lost some: the evaluation doesn't use that one.
+        deployment.followed[0].folder = "papers".into();
+        assert_eq!(why(&value, &deployment, Some(&["read_pdf"])), None);
     }
 
     /// A failed run says what its gate missed once, without its one model before each reason.

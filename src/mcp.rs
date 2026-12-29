@@ -64,6 +64,13 @@ pub struct McpServer {
     /// Its plugin is turned off: offered to no task until it is turned on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plugin_off: bool,
+    /// On a digital worker: it is paused because its owner paused theirs, so it is offered again
+    /// when they resume it (see [`crate::workers::follow`]). One paused on the worker isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_by_owner: bool,
+    /// As `paused_by_owner`, for its plugin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_off_by_owner: bool,
     /// What it is for, in the owner's words: peers see it with the name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -405,6 +412,8 @@ impl McpServer {
             from: None,
             paused: false,
             plugin_off: false,
+            paused_by_owner: false,
+            plugin_off_by_owner: false,
             description: String::new(),
             secret_args: Vec::new(),
             secret_url: false,
@@ -415,6 +424,33 @@ impl McpServer {
             preset: None,
             peers: Vec::new(),
         }
+    }
+
+    /// Pauses it, or offers it again, on its own profile.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.paused_by_owner = false;
+    }
+
+    /// Has it follow its plugin, turned off or on, on its own profile.
+    pub fn set_plugin_off(&mut self, off: bool) {
+        self.plugin_off = off;
+        self.plugin_off_by_owner = false;
+    }
+
+    /// Has it paused, or offered, as `other` is.
+    pub fn paused_as(&mut self, other: &McpServer) {
+        self.paused = other.paused;
+        self.plugin_off = other.plugin_off;
+        self.paused_by_owner = other.paused_by_owner;
+        self.plugin_off_by_owner = other.plugin_off_by_owner;
+    }
+
+    /// As a digital worker gets it from its owner: what pauses it is its owner's.
+    pub(crate) fn given_by_owner(mut self) -> Self {
+        self.paused_by_owner = self.paused;
+        self.plugin_off_by_owner = self.plugin_off;
+        self
     }
 
     /// A remote server at `url`.
@@ -1075,6 +1111,8 @@ impl McpTemplate {
             from: None,
             paused: false,
             plugin_off: false,
+            paused_by_owner: false,
+            plugin_off_by_owner: false,
             description: String::new(),
             secret_args,
             secret_url,

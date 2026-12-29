@@ -28,12 +28,13 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::agent::{Agent, Network};
 use crate::factory::deploy::folders_changed;
 use crate::factory::memory;
+use crate::factory::runner::is_evaluation_folder;
 use crate::factory::store::{FolderChange, FolderHow};
 use crate::llm::{Access, Provider};
 use crate::profile::{InstanceProcess, Profile, ProfileConfig, same_folder, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share, ShareStore};
-use crate::store::{FileLock, write_atomic_private};
+use crate::store::{FileLock, KeptLock, write_atomic_private};
 use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
 pub mod follow;
@@ -115,22 +116,25 @@ pub fn create(
     let _folders = if spec.folders.is_empty() {
         None
     } else {
-        Some(FileLock::acquire(&owner.shares_path())?)
+        Some(KeptLock::acquire(&owner.shares_path())?)
     };
     let folders = folders_given(owner, &spec.folders)?;
     let worker = owner.create_digital_worker(name, role)?;
-    finish(
-        owner,
-        owner_addr,
-        worker.clone(),
-        providers,
-        folders,
-        spec.start_with_owner,
-        spec.workiq,
-    )
-    .inspect_err(|_| {
-        let _ = worker.delete();
-    })
+    follow::forget(owner, name)
+        .and_then(|()| {
+            finish(
+                owner,
+                owner_addr,
+                worker.clone(),
+                providers,
+                folders,
+                spec.start_with_owner,
+                spec.workiq,
+            )
+        })
+        .inspect_err(|_| {
+            let _ = worker.delete();
+        })
 }
 
 /// The role `role` gives a worker: its words, none when it has none.
@@ -696,6 +700,71 @@ pub fn shared_by_owner(owners: &ShareStore, folder: &Share) -> bool {
         .is_some_and(|theirs| same_folder(&theirs.path, &folder.path))
 }
 
+/// A worker's folders as they were before [`save_folders`], to undo it.
+struct SavedFolders {
+    shares: Before,
+    /// Its owner's entry on its allowlist, when that changed.
+    entry: Option<TrustedPeer>,
+}
+
+impl SavedFolders {
+    /// Puts `worker`'s folders back as they were, after `error`: the error to answer with, which
+    /// also names what couldn't be put back.
+    fn undo(self, worker: &Profile, error: anyhow::Error) -> anyhow::Error {
+        let error = self.shares.put_back(error);
+        let Some(was) = self.entry else {
+            return error;
+        };
+        let undone = worker.update_trust(|trust| {
+            if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == was.name) {
+                (entry.shares, entry.access) = (was.shares, was.access);
+            }
+            Ok(())
+        });
+        match undone {
+            Ok(_) => error,
+            Err(e) => error.context(format!(
+                "part of the change was saved and couldn't be undone, in {}'s allowlist ({e:#})",
+                worker.name
+            )),
+        }
+    }
+}
+
+/// Saves `shares` as `worker`'s and takes its folders `removed` out of what its allowlist lets
+/// `owner` give it tasks in: both, or neither. The caller holds the lock of its shares, and
+/// records the change on the deployment it runs, if any (see [`folders_changed`]).
+fn save_folders(
+    owner: &Profile,
+    worker: &Profile,
+    shares: ShareStore,
+    removed: Vec<String>,
+) -> Result<SavedFolders> {
+    let before = Before::read(vec![worker.shares_path()])?;
+    let change = FolderChanges {
+        added: Vec::new(),
+        removed,
+        shares,
+    };
+    let mut entry = None;
+    let saved = change.shares.save(&worker.shares_path()).and_then(|()| {
+        if change.removed.is_empty() {
+            return Ok(());
+        }
+        worker.update_trust(|trust| {
+            entry = trust.get_by_name(&owner.name).cloned();
+            change.grant(trust, &owner.name);
+            Ok(())
+        })?;
+        Ok(())
+    });
+    saved.map_err(|error| before.put_back(error))?;
+    Ok(SavedFolders {
+        shares: before,
+        entry,
+    })
+}
+
 /// Takes `folder`, which `owner` doesn't share (see [`shared_by_owner`]), off its digital
 /// worker `name`, and out of what the worker's allowlist lets its owner give it tasks in. Its
 /// files stay. Unlike an [`edit`] of the folders, it is also for a worker that runs a factory
@@ -705,7 +774,7 @@ pub fn take_off(owner: &Profile, name: &str, folder: &str) -> Result<Edited> {
     let found = worker_of(owner, name)?;
     // Held from the first read to the last save, as an edit does: the owner's first, as when a
     // worker follows a change of them.
-    let _owners = FileLock::acquire(&owner.shares_path())?;
+    let _owners = KeptLock::acquire(&owner.shares_path())?;
     let _shares = FileLock::acquire(&found.shares_path())?;
     let worker = worker_of(owner, name)?;
     ensure!(
@@ -720,22 +789,18 @@ pub fn take_off(owner: &Profile, name: &str, folder: &str) -> Result<Edited> {
         !shared_by_owner(&owner.shares()?, taken),
         "you share folder '{folder}': to take it off {name}, change the folders {name} works in"
     );
+    ensure!(
+        !is_evaluation_folder(owner, taken),
+        "'{folder}' is the folder {name}'s evaluation runs in: it goes when that ends"
+    );
     shares.remove(folder)?;
-    let change = FolderChanges {
-        added: Vec::new(),
-        removed: vec![folder.to_owned()],
-        shares,
-    };
     let gone = FolderChange::new(folder, FolderHow::Removed, "taken off by its owner");
-    let before = Before::read(vec![worker.shares_path()])?;
-    worker
-        .update_trust(|trust| {
-            change.grant(trust, &owner.name);
-            change.shares.save(&worker.shares_path())?;
-            folders_changed(owner, &worker, &[gone], &owner.name)
-                .context("recording it on its deployment")
-        })
-        .map_err(|error| before.put_back(error))?;
+    let removed = vec![folder.to_owned()];
+    let saved = save_folders(owner, &worker, shares, removed)?;
+    // Last: a record can't be taken back.
+    folders_changed(owner, &worker, &[gone], &owner.name)
+        .context("recording it on its deployment")
+        .map_err(|error| saved.undo(&worker, error))?;
     Ok(Edited {
         worker,
         changes: vec![format!("folder {folder} removed")],

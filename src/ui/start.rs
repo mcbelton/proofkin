@@ -184,14 +184,14 @@ pub(super) async fn share_folder(
     let name = body.name.trim().to_owned();
     let path = std::path::PathBuf::from(body.path.trim());
     let folder = name.clone();
-    let (shared, shares, followed) = super::tools::change_shares(&s, move |shares| {
+    let (shared, followed) = super::tools::change_shares(&s, move |shares| {
         Ok(shares
             .add_with(&folder, &path, Access::WorkspaceWrite, checks, false)?
             .path
             .clone())
     })
     .await?;
-    s.agent.set_shares(shares);
+    s.agent.publish_shares(&s.info.profile);
     s.system(
         "info",
         format!("Shared {} as folder {name}", shared.display()),
