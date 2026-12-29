@@ -23,7 +23,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use proofkin::Profile;
 use proofkin::profile::GithubAuth;
 use proofkin::project::{Project, ProjectStore};
 use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
