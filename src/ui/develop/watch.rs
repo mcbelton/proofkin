@@ -32,6 +32,7 @@ use crate::develop::{self, EventKind, Scope, Session, Sessions, WatchRunner, Wat
 use crate::llm::Provider;
 use crate::plan::{SquadStore, StepState};
 use crate::protocol::Phase;
+use crate::repo_account::RepoRef;
 use crate::runs::RunRecord;
 use crate::ui::{ApiError, AppState, Shared, TaskView, bad_request, internal};
 
@@ -547,30 +548,31 @@ struct LeftOpen {
 }
 
 /// A pull request a pull request step merged, as its output says: its number, and its
-/// repository (`owner/name`) when the output gives its address.
+/// repository, on its host, when the output gives its address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MergedPull {
-    pub(super) repo: Option<String>,
+    pub(super) repo: Option<RepoRef>,
     pub(super) number: u64,
 }
 
 impl MergedPull {
-    /// Whether it is pull request `number` of `repo`.
-    pub(super) fn is(&self, repo: &str, number: u64) -> bool {
+    /// Whether it is pull request `number` of `repo`: `host/owner/name`, or `owner/name` on
+    /// `own`, the profile's host.
+    pub(super) fn is(&self, own: &str, repo: &str, number: u64) -> bool {
+        let (host, slug) = crate::plan::split_tracker_host(repo);
         self.number == number
-            && self
-                .repo
-                .as_deref()
-                .is_none_or(|own| own.eq_ignore_ascii_case(repo))
+            && self.repo.as_ref().is_none_or(|merged| {
+                merged.host.eq_ignore_ascii_case(host.unwrap_or(own))
+                    && merged.slug.eq_ignore_ascii_case(slug)
+            })
     }
 
-    /// `owner/name#12`, or `#12` when its repository isn't known.
-    pub(super) fn named(&self) -> String {
-        format!(
-            "{}#{}",
-            self.repo.as_deref().unwrap_or_default(),
-            self.number
-        )
+    /// `owner/name#12`, with its host unless that is `own`, the profile's, or `#12` when its
+    /// repository isn't known.
+    pub(super) fn named(&self, own: &str) -> String {
+        let repo = self.repo.as_ref();
+        let repo = repo.map(|repo| crate::tracker::repo_on(own, &repo.host, &repo.slug));
+        format!("{}#{}", repo.unwrap_or_default(), self.number)
     }
 }
 
@@ -592,10 +594,13 @@ fn merged_pull(state: &StepState) -> Option<MergedPull> {
         let path = address
             .split(|c: char| c.is_whitespace() || c == ')')
             .next()?;
-        let (_, path) = path.split_once('/')?;
+        let (host, path) = path.split_once('/')?;
         let (slug, pulled) = path.rsplit_once("/pull/")?;
         let pulled: u64 = pulled.trim_end_matches(['/', '.', ',', ';']).parse().ok()?;
-        (pulled == number && crate::github::valid_repo_slug(slug)).then(|| slug.to_owned())
+        (pulled == number && crate::github::valid_repo_slug(slug)).then(|| RepoRef {
+            host: host.to_ascii_lowercase(),
+            slug: slug.to_owned(),
+        })
     });
     Some(MergedPull { repo, number })
 }
@@ -755,7 +760,7 @@ async fn left_open(s: &AppState, now_ms: u64) -> Result<(Vec<Finding>, bool)> {
             .unwrap_or_default();
         let pull = issue.pull.as_ref().map_or_else(
             || "its pull request".to_owned(),
-            |pull| format!("pull request {}", pull.named()),
+            |pull| format!("pull request {}", pull.named(&own)),
         );
         found.push(Finding {
             kind: EventKind::IssueLeftOpen,
@@ -929,10 +934,9 @@ pub(super) fn link(result: &Value, session: &str) -> String {
         } else {
             "issues"
         };
-        return format!(
-            "https://{}/{repo}/{kind}/{number}",
-            crate::github::default_host()
-        );
+        let (host, repo) = crate::plan::split_tracker_host(repo);
+        let host = host.unwrap_or(crate::github::default_host());
+        return format!("https://{host}/{repo}/{kind}/{number}");
     }
     format!("#develop-{session}")
 }

@@ -199,7 +199,10 @@ results of such a step, which may tell the issue
 ([#4430](https://github.com/mcbelton/proofkin/issues/4430)). Placement skips such members for it,
 and one pinned to such a member, or a sign-off asked of one, fails, saying why. In a tracked
 plan, the plan check says so before the run starts (*…, and the step is given the text of issue
-acme/app#497, a work repository's (…): work repositories stay on managed machines*). It tells an
+acme/app#497, a work repository's (…): work repositories stay on managed machines*). An
+untracked plan (`track: off`) gives no step the issue's text, but the steps' own words may tell
+it, so in one that names a work repository's issue every step and sign-off is held back the same
+way (*…, and the step is given words that may tell of issue acme/app#497, …*). The plan check tells an
 issue's host as [the plan's project](plans.md#projects-an-app-of-several-repositories) does, so
 github.com's issue of the same name and number goes to every member.
 

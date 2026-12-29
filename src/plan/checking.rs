@@ -1012,7 +1012,8 @@ enum When<'a> {
 /// The issue of a work repository whose text each step of `plan` will get, by step, in words
 /// (see [`super::managed::work_issue`]), as `recipients` tell (#4430): the run reads it once it
 /// has started, so what the plan says of its issues tells it before. None without the owner's
-/// profile, or for a run that isn't tracked: it reads no issue.
+/// profile, or for a run that isn't tracked: it reads no issue (see
+/// [`super::managed::untracked_issue`] for its steps' own words).
 fn work_issues(
     plan: &Plan,
     peers: &[PeerInfo],
@@ -1070,6 +1071,7 @@ fn preflight_when(
     };
     let mut holder_notes: Vec<Problem> = Vec::new();
     let work_issues = work_issues(plan, peers, squads, recipients);
+    let untracked = super::managed::untracked_issue(plan, peers, squads, recipients);
     let marked = plan.marked(kb);
     let routes = PullRequestRoutes::new(&marked, squads);
     // A scheduled step goes to the peer it is pinned to once that peer connects.
@@ -1588,7 +1590,7 @@ fn preflight_when(
             own: kept_own,
             m365: holds_m365 || kept_own,
             work: super::managed::work_given(plan, step, peers, recipients, |id| {
-                work_issues.get(id).cloned()
+                work_issues.get(id).cloned().or_else(|| untracked.clone())
             }),
         };
         if matches!(step.target, Target::Peer(_)) {

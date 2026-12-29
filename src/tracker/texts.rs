@@ -165,8 +165,10 @@ impl Tracker {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let reply = self
-            .api
+        let other = self.other_api(repo).await?;
+        let reply = other
+            .as_ref()
+            .unwrap_or(&self.api)
             .graphql(&query, json!({ "owner": owner, "name": name }))
             .await?;
         Ok(wanted

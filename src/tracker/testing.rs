@@ -755,8 +755,9 @@ impl Fake {
                     }
                     repo.insert(format!("n{n}"), issue);
                 }
+                let (id, _) = self.viewer.unwrap_or(("U1", "alice"));
                 return Ok(Reply {
-                    data: json!({ "repository": repo }),
+                    data: json!({ "viewer": { "id": id }, "repository": repo }),
                     errors,
                     retry_after: None,
                 });

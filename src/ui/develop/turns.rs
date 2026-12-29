@@ -39,8 +39,17 @@ pub(super) fn begin_with(
     let place = match &session.peer {
         Some(name) => {
             let peer = lead_peer(s, name, session.provider, &session.folder)?;
+            let profile = s.profile_now();
+            // The conversation goes with the turn, and may tell of any issue read before: when
+            // the peer could have that text, or on this agent.
+            for issue in github::session_read(&profile, Some(&session), []) {
+                issue.may_go_to_peer(&profile, &peer.id).map_err(|why| {
+                    bad_request(format!(
+                        "this session read {issue}, and its messages can't go to {name}: {why:#}"
+                    ))
+                })?;
+            }
             if !attached.is_empty() {
-                let profile = s.profile_now();
                 let recipients = crate::plan::Recipients::of(&s.agent, &profile);
                 let squads = s.squads.lock().unwrap().clone();
                 let runner = crate::attachments::Runner {
@@ -804,6 +813,59 @@ mod tests {
                 }
             }
         }
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: what a lead read is in its answers, so a session runs its next turn on a
+    /// peer only while each issue it read may go there: after a work repository's, not on one
+    /// not known to be on a managed machine, which gets nothing of the conversation. The
+    /// message isn't kept either.
+    #[tokio::test]
+    async fn a_session_that_read_a_work_issue_sends_no_turn_to_a_peer_that_may_not_have_it() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let profile = f.server.shared.info.profile.clone();
+        let corp = crate::repo_account::RepoRef {
+            host: "corp.ghe.com".into(),
+            slug: "acme/app".into(),
+        };
+        crate::tracker::testing::connect(&profile, corp, "alice_corp");
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        let read = |issue: &str| {
+            let call = ToolCall {
+                name: "read_issue".to_owned(),
+                arguments: json!({ "issue": issue }),
+                result: format!("{{\n  \"issue\": \"{issue}\",\n  \"title\": \"Rotate\"\n}}"),
+                error: false,
+            };
+            Sessions::of(&profile)
+                .update(&id, |session| {
+                    let said = format!("{issue} is about the signing keys.");
+                    session.answer(develop::Message::answer(&said, None, vec![call], 1));
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        read("github.com/acme/app#497");
+        w.script(vec![vec![]]);
+        let _ = f.ask(&id, "What does it say?").await.unwrap();
+        f.messages(&id, 3).await;
+        let sent = w.lead.seen.lock().unwrap().prompt.clone();
+        assert!(sent.contains("github.com/acme/app#497 is about"), "{sent}");
+
+        read("corp.ghe.com/acme/app#497");
+        let (_, Json(error)) = f.ask(&id, "And this one?").await.unwrap_err();
+        let why = error["error"].as_str().unwrap();
+        assert!(
+            why.starts_with("this session read corp.ghe.com/acme/app#497")
+                && why.contains(crate::work_guard::WORK_REPOS_STAY),
+            "{why}"
+        );
+        assert_eq!(w.lead.seen.lock().unwrap().prompt, sent);
+        let session = f.messages(&id, 4).await;
+        assert_eq!(session["messages"].as_array().unwrap().len(), 4);
         w.agent.shutdown().await;
         f.agent.shutdown().await;
     }

@@ -6,7 +6,9 @@
 //! - `host/owner/repo#N` and `https://host/owner/repo/issues/N` are on that host, whatever the
 //!   plan's project has.
 //! - `owner/repo#N` that names a repository of the project is that repository on its host. Any
-//!   other is on the run's tracker's host, else on the profile's.
+//!   other is on the run's tracker's host, else on the profile's: in a draft or a message in a
+//!   project, on that of the tracker its plans go to. In one without a project it is on the
+//!   profile's, wherever the linked tracker is.
 //! - `#N` in a project is in the tracker the project names, else in its only repository. The
 //!   plan's own tracker says which only when it is the project's tracker or one of its
 //!   repositories. Without a project it is in the run's tracker.
@@ -255,30 +257,49 @@ pub struct IssueResolver<'a> {
     /// Where the run is tracked, or would be: a bare number's repository without a project, and
     /// the host of a repository named without one outside the project.
     default: Option<RepoRef>,
+    /// Why where the project's plans are tracked isn't known, when it isn't.
+    unsettled: Option<String>,
+    /// Whether a repository named without a host is on the profile's, not `default`'s: people
+    /// write a draft's or a message's outside a project, before any run has a tracker.
+    on_own_host: bool,
 }
 
 impl<'a> IssueResolver<'a> {
     /// For a draft or a message in `project`, if it names one, with `peers` connected: they
     /// report which hosts the project's repositories are on. Without a project, bare numbers are
-    /// in the tracker linked to `profile`.
+    /// in the tracker linked to `profile`, and `owner/repo#N` is on the profile's GitHub host.
+    /// In one, a repository outside it is on the host its plans are tracked on, as a plan's step
+    /// has it (see [`Self::for_steps`]).
     pub fn new(
         profile: &'a Profile,
         project: Option<&Project>,
         peers: &[PeerInfo],
     ) -> Result<Self> {
-        let default = TrackerConfig::load(&Slot::Main.path(profile))?.map(|config| RepoRef {
-            host: config.host.to_ascii_lowercase(),
-            slug: config.repo,
-        });
+        let (default, unsettled) = match project {
+            Some(_) => match unnamed_tracker(profile, project, peers) {
+                Ok(tracker) => (tracker, None),
+                Err(why) => (None, Some(format!("{why:#}"))),
+            },
+            None => {
+                let linked = TrackerConfig::load(&Slot::Main.path(profile))?;
+                let linked = linked.map(|config| RepoRef {
+                    host: config.host.to_ascii_lowercase(),
+                    slug: config.repo,
+                });
+                (linked, None)
+            }
+        };
         let project = project.map(|project| {
             let hosts = repo_hosts(profile, project, peers, &[]);
             InProject::new(project, |slug| hosts_in(&hosts, slug).unwrap_or_default())
         });
         Ok(Self {
             profile,
+            on_own_host: project.is_none(),
             project,
             named: None,
             default,
+            unsettled,
         })
     }
 
@@ -329,6 +350,8 @@ impl<'a> IssueResolver<'a> {
             project,
             named,
             default,
+            unsettled: None,
+            on_own_host: false,
         })
     }
 
@@ -363,16 +386,20 @@ impl<'a> IssueResolver<'a> {
     }
 
     /// The reference to write for `issue` in a plan: `owner/repo#N` when it is on the profile's
-    /// GitHub host and that names it here too, else with its host. Never a bare number, which
-    /// the plan's own tracker could place elsewhere.
+    /// GitHub host and a plan, whose tracker may be on another host, takes that for it too, else
+    /// with its host. Never a bare number, which the plan's own tracker could place elsewhere.
     pub fn name(&self, issue: &ResolvedIssue) -> NamedIssue {
         let (repo, number) = (issue.repo.slug.clone(), issue.number);
         let short = NamedIssue::Qualified { repo, number };
+        let in_plan = Self {
+            on_own_host: false,
+            ..self.clone()
+        };
         if issue
             .repo
             .host
             .eq_ignore_ascii_case(&own_host(self.profile))
-            && self.place(&short).is_ok_and(|placed| placed.same(issue))
+            && in_plan.place(&short).is_ok_and(|placed| placed.same(issue))
         {
             return short;
         }
@@ -405,7 +432,11 @@ impl<'a> IssueResolver<'a> {
                 return Ok(Placed::known(&tracker.host, &tracker.slug));
             }
         }
+        if let Some(why) = &self.unsettled {
+            bail!("{slug}#{number} doesn't say its host: write host/{slug}#{number} ({why})");
+        }
         let tracker = self.default.as_ref().or(self.named.as_ref());
+        let tracker = tracker.filter(|_| !self.on_own_host);
         Ok(Placed::guessed(tracker.map_or(&own, |t| &t.host), slug))
     }
 
@@ -1339,6 +1370,79 @@ mod tests {
         ] {
             assert_eq!(linked.resolve_text(form).unwrap().to_string(), expected);
         }
+    }
+
+    #[test]
+    fn a_drafts_repository_is_on_the_profiles_host_and_a_runs_on_its_trackers() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        let mut config = TrackerConfig::load(&profile.tracker_path())
+            .unwrap()
+            .unwrap();
+        config.host = "corp.ghe.com".into();
+        config.save(&profile.tracker_path()).unwrap();
+
+        let draft = IssueResolver::new(&profile, None, &[]).unwrap();
+        for (form, expected) in [("acme/app#497", PUBLIC), ("#497", CORP)] {
+            assert_eq!(
+                draft.resolve_text(form).unwrap().to_string(),
+                format!("{expected}#497")
+            );
+        }
+        // The plan drafted for it names it so that a run reads the same one.
+        let public = draft.resolve_text("acme/app#497").unwrap();
+        assert_eq!(draft.name(&public).to_string(), format!("{PUBLIC}#497"));
+
+        let plan = Plan::parse("work @dev:app issue=acme/app#497 Fix it").unwrap();
+        let repos = works(&profile, &plan);
+        let steps = IssueResolver::for_steps(&profile, &plan, &repos).unwrap();
+        assert_eq!(
+            steps.resolve_text("acme/app#497").unwrap().to_string(),
+            format!("{CORP}#497")
+        );
+    }
+
+    #[test]
+    fn a_draft_and_a_plan_of_a_project_place_a_repository_outside_it_on_the_same_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        let shop = |repos: &[&str], tracker: Option<&str>| {
+            save_shop(&profile, repos, tracker);
+            let store = crate::project::ProjectStore::load(&profile.projects_path()).unwrap();
+            store.find("shop").unwrap().clone()
+        };
+        let form = "acme/lib#3";
+        // The profile's own tracker is on github.com all along.
+        for (repo, tracker, host) in [
+            (CORP, None, "corp.ghe.com"),
+            (CORP, Some(PUBLIC), "github.com"),
+            (PUBLIC, Some("corp.ghe.com/acme/plans"), "corp.ghe.com"),
+            (PUBLIC, None, "github.com"),
+        ] {
+            let project = shop(&[repo], tracker);
+            let draft = IssueResolver::new(&profile, Some(&project), &[]).unwrap();
+            let found = draft.resolve_text(form).unwrap();
+            assert_eq!(found.to_string(), format!("{host}/{form}"), "{tracker:?}");
+            assert_eq!(checked(&profile, "", form).unwrap(), found.to_string());
+            // The plan drafted for it names it so that its run reads the same one.
+            let named = draft.name(&found).to_string();
+            let plan = in_shop("", &format!("fix @dev issue={named} Fix it"));
+            let steps = IssueResolver::for_steps(&profile, &plan, &works(&profile, &plan)).unwrap();
+            let read = steps.place(plan.steps[0].issue.as_ref().unwrap()).unwrap();
+            assert!(read.same(&found), "{named}");
+        }
+
+        // Which host its plans are tracked on isn't known: it is asked, never guessed.
+        let project = shop(&["acme/app"], None);
+        let peers = [
+            peer("dev", &[("app", CORP)]),
+            peer("ops", &[("app", PUBLIC)]),
+        ];
+        let draft = IssueResolver::new(&profile, Some(&project), &peers).unwrap();
+        let text = error(draft.resolve_text(form).map(|issue| issue.to_string()));
+        assert!(text.contains("write host/acme/lib#3"), "{text}");
+        let whole = draft.resolve_text("corp.ghe.com/acme/app#497").unwrap();
+        assert_eq!(whole.to_string(), format!("{CORP}#497"));
     }
 
     #[tokio::test]

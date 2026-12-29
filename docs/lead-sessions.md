@@ -477,7 +477,7 @@ repository. `read_issue`, `close_issue` and `run_plan_after` take each form:
 | You write | The issue |
 | --- | --- |
 | `#497` | In the project's tracker, or, when the project names none, in its only repository. Never one outside the project, this agent's own tracker included. |
-| `acme/app#497` | In that repository of the project, on its host. |
+| `acme/app#497` | In that repository of the project, on its host. A repository outside the project is on the host the project's plans are tracked on, as in a plan. |
 | `corp.ghe.com/acme/app#497` | On the host it names. |
 | `https://corp.ghe.com/acme/app/issues/497` | The same, from the issue's address. |
 
@@ -495,8 +495,13 @@ repository. `read_issue`, `close_issue` and `run_plan_after` take each form:
   running a plan, posting a review or closing an issue with a note there, waits for your
   approval, even in a session acting on its own. The approval names the private issue. Proofkin
   doesn't compare the words themselves: check that they say nothing of it before you approve.
+  The board (`board_items`) and a draft count as `read_issue` does: once the lead has seen a
+  private issue's title on the board, or had a plan drafted for one, these wait too.
 - When the turn runs [on a peer](#a-lead-on-a-peer) whose machine may not have the issue's
-  text, `read_issue` is refused there.
+  text, `read_issue` is refused there, and so is `board_items` when the tracker's issues may not go there. A session
+  that has read such an issue runs no more turns on that peer, as each turn sends the session's
+  messages: the turn is refused, naming the issue, before anything is sent. Run it on this agent
+  or on a peer that may have it, or start a new session.
 
 Without a project, `#497` is an issue of this agent's tracker, `acme/app#497` one of that
 repository, and a form that names its host is read on that host.
@@ -631,7 +636,9 @@ on everything the boss runs, whoever started it, and keeps it going between your
     request step carried and merged, naming that pull request), or an issue whose sub-issues
     are all closed, in its tracker or one of those runs' issues, saying how its Done when is
     met. An issue with an open sub-issue, any other issue, or one whose pull request hasn't
-    merged, isn't closed.
+    merged, isn't closed. Each pull request is looked up on its repository's own host, with the
+    account connected to it there; name one as `corp.ghe.com/acme/app#12` when this agent links
+    `acme/app` on several hosts.
 
   Under **Ask me first**, each is a card with **Approve** and **Reject…**, as the lead's
   other changes are; under **Act on its own**, it is made at once. Either way it is in the

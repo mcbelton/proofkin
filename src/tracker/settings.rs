@@ -351,12 +351,13 @@ impl TrackerConfig {
 
     /// GitHub's API on its host with the account it acts with (see
     /// [`super::mapping::tracker_account`]): the one mapped to its repository there, else the
-    /// profile's GitHub account when it is on that host.
+    /// profile's GitHub account when it is on that host. The issues of other repositories there
+    /// are reached with their own accounts (see [`Api::of_repo`]).
     pub(super) async fn api(&self, profile: &Profile) -> Result<Arc<GhApi>> {
         let creds = self
             .credentials(profile, &crate::repo_account::Cli::gh())
             .await?;
-        Ok(Arc::new(GhApi::new(creds)))
+        Ok(Arc::new(GhApi::new(creds).with_accounts_of(profile)))
     }
 
     pub async fn connect(self, profile: &Profile) -> Result<Tracker> {

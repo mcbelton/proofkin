@@ -22,6 +22,12 @@ pub trait Api: Send + Sync {
     fn working(&self) -> &WorkingIssues {
         &super::WORKING
     }
+
+    /// The API with the account the issues of `repo`, another repository on the same host, are
+    /// reached with, when that is another account than this one's.
+    async fn of_repo(&self, _repo: &str) -> Result<Option<Arc<dyn Api>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -173,11 +179,34 @@ pub struct GhApi {
     creds: GithubCredentials,
     /// The CLI to run instead of the one [`crate::github::gh_program`] finds.
     cli: Option<Cli>,
+    /// The accounts of its host's other repositories (see [`Api::of_repo`]).
+    others: Option<Box<OtherAccounts>>,
+}
+
+/// The accounts `profile` reaches repositories with, by repository in lowercase once asked
+/// for: none for one reached with the account that asks.
+struct OtherAccounts {
+    profile: Profile,
+    known: tokio::sync::Mutex<HashMap<String, Option<Arc<GhApi>>>>,
 }
 
 impl GhApi {
     pub fn new(creds: GithubCredentials) -> Self {
-        Self { creds, cli: None }
+        Self {
+            creds,
+            cli: None,
+            others: None,
+        }
+    }
+
+    /// It, reaching the issues of other repositories on its host with the account `profile` has
+    /// for each (see [`super::mapping::issues_credentials`]).
+    pub(super) fn with_accounts_of(mut self, profile: &Profile) -> Self {
+        self.others = Some(Box::new(OtherAccounts {
+            profile: profile.clone(),
+            known: tokio::sync::Mutex::default(),
+        }));
+        self
     }
 
     /// [`Self::new`] through `cli`, the GitHub CLI its token came from.
@@ -185,6 +214,7 @@ impl GhApi {
         Self {
             creds,
             cli: Some(cli),
+            others: None,
         }
     }
 
@@ -221,6 +251,39 @@ impl Api for GhApi {
 
     fn pacer(&self) -> Option<Arc<Pacer>> {
         Some(pace::for_account(&self.creds.host, &self.creds.user))
+    }
+
+    async fn of_repo(&self, repo: &str) -> Result<Option<Arc<dyn Api>>> {
+        let Some(others) = &self.others else {
+            return Ok(None);
+        };
+        let (profile, host) = (&others.profile, &self.creds.host);
+        let mut known = others.known.lock().await;
+        let key = repo.to_ascii_lowercase();
+        if !known.contains_key(&key) {
+            let connected = crate::repo_account::kept_github(profile, host, repo)?.is_some()
+                || github_host(profile).is_ok_and(|own| own.eq_ignore_ascii_case(host));
+            let api = if connected {
+                let cli = self.cli.clone().unwrap_or_else(Cli::gh);
+                let creds = super::mapping::issues_credentials(profile, host, repo, &cli)
+                    .await
+                    .with_context(|| format!("reading the account of {host}/{repo}"))?;
+                // A repository's own token names no account: two of them may be two accounts'.
+                let same = creds.user.eq_ignore_ascii_case(&self.creds.user)
+                    && creds.token == self.creds.token;
+                (!same).then(|| {
+                    Arc::new(Self {
+                        creds,
+                        cli: self.cli.clone(),
+                        others: None,
+                    })
+                })
+            } else {
+                None
+            };
+            known.insert(key.clone(), api);
+        }
+        Ok(known[&key].clone().map(|api| api as Arc<dyn Api>))
     }
 }
 

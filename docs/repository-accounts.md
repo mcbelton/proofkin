@@ -115,6 +115,12 @@ issue. An issue of a repository with no connected account on its host isn't read
 or the plan check says to connect it, and nothing is taken from another host instead. See
 [which issue `issue=` and `track:` mean](plans.md#projects-an-app-of-several-repositories).
 
+A run does the same with the issue of a step in another repository than its tracker's: it reads
+it, comments on it, assigns it and closes it with the account of the issue's repository. Its link
+as a sub-issue of the run's issue and its place on the board are made with the tracker's account.
+When that account can't see the issue, they aren't made, and the run says so among its tracking
+problems and goes on.
+
 ## In Settings
 
 **Settings › GitHub and the tracker** has two cards for this. **Repository accounts** shows your

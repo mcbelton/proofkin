@@ -446,6 +446,24 @@ fn a_private_issues_plan_that_no_tracker_may_have_says_why_it_isnt_tracked() {
             "ok approve @me Ship it?",
         ]
     );
+
+    // A step for a member says which work repository's issue its words may tell of, by which
+    // the plan check and the run keep it on managed machines.
+    let unnamed = "put issue=corp.ghe.com/acme/app#497 on the step that does its work";
+    for (issue, missing) in [("", true), ("issue=acme/app#497 ", false)] {
+        let plan = format!("track: off\nfix @ghost:app {issue}Rotate the corp keys");
+        let plan = format!("// Not tracked on GitHub: the owner mapped it to off\n{plan}");
+        let (drafted, prompts) = draft_for_issue(home.path(), &["--issue", ADDRESS], &plan);
+        assert_eq!(
+            drafted.stderr.contains(unnamed) || drafted.stdout.contains(unnamed),
+            missing,
+            "{}{}",
+            drafted.stdout,
+            drafted.stderr
+        );
+        let told = "corp.ghe.com/acme/app is a work repository, and any step's words may tell";
+        assert!(prompts.unwrap().contains(told));
+    }
 }
 
 #[test]

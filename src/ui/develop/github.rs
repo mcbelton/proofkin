@@ -145,7 +145,7 @@ pub(super) fn issue_repository(profile: &Profile, repo: Option<&str>) -> Option<
 /// The issue that `call`, as its turn's list keeps it, read with `read_issue`: the one its
 /// answer names first (see [`read_on_host`]), else the one its arguments name (see
 /// [`read_here`]). None for any other call, and for one that failed.
-pub(super) fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
+fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
     if call.name != "read_issue" || call.error {
         return None;
     }
@@ -160,6 +160,105 @@ pub(super) fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedI
         .iter()
         .find_map(|key| args.get(*key).filter(|value| !value.is_null()))?;
     read_here(profile, &named_issue(given, args).ok()?)
+}
+
+/// Under this, the answers of `board_items` and `draft_plan` name the issues whose text they give
+/// the lead, or a draft will: one of each repository, with its host. It comes first, so a long
+/// answer can't push it out of what the session keeps.
+const READ: &str = "read_from";
+
+/// `answer`, naming first the `issues` it is from (see [`READ`]).
+pub(super) fn read_from(issues: &[ResolvedIssue], answer: Value) -> Value {
+    let issues: Vec<String> = issues.iter().map(ToString::to_string).collect();
+    let mut said = serde_json::Map::from_iter([(READ.to_owned(), json!(issues))]);
+    if let Value::Object(answer) = answer {
+        said.extend(answer);
+    }
+    Value::Object(said)
+}
+
+/// The issues and pull requests whose titles `board`, `board_items`' answer, has, their
+/// sub-issues and needs among them: the first of each repository. One without an address is in
+/// `tracker`, or in the repository it names on its host.
+pub(super) fn on_board(tracker: Option<&RepoRef>, board: &Value) -> Vec<ResolvedIssue> {
+    let mut found = Vec::new();
+    let mut unseen = vec![board];
+    while let Some(value) = unseen.pop() {
+        match value {
+            Value::Array(values) => unseen.extend(values.iter().rev()),
+            Value::Object(fields) => {
+                if let Some(number) = fields.get("number").and_then(Value::as_u64)
+                    && fields.get("title").is_some_and(Value::is_string)
+                {
+                    let text = |key: &str| fields.get(key).and_then(Value::as_str);
+                    let repo = text("url").and_then(repo_of_address).or_else(|| {
+                        let tracker = tracker?;
+                        Some(RepoRef {
+                            host: tracker.host.clone(),
+                            slug: text("repo").unwrap_or(&tracker.slug).to_owned(),
+                        })
+                    });
+                    found.extend(repo.map(|repo| ResolvedIssue { repo, number }));
+                }
+                unseen.extend(fields.values().rev());
+            }
+            _ => {}
+        }
+    }
+    first_of_each(found)
+}
+
+/// The repository of the issue or pull request at `url`.
+fn repo_of_address(url: &str) -> Option<RepoRef> {
+    let (_, address) = url.split_once("://")?;
+    let mut parts = address.split('/').filter(|part| !part.is_empty());
+    let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(RepoRef {
+        host: host.to_ascii_lowercase(),
+        slug: format!("{owner}/{name}"),
+    })
+}
+
+/// The first of `issues` in each repository.
+fn first_of_each(issues: impl IntoIterator<Item = ResolvedIssue>) -> Vec<ResolvedIssue> {
+    let mut repos = HashSet::new();
+    issues
+        .into_iter()
+        .filter(|issue| repos.insert(issue.repo.to_string().to_ascii_lowercase()))
+        .collect()
+}
+
+/// The issues whose text session `session` was given by its lead tools, in an earlier turn or
+/// by `this_turn`'s calls: those it read with `read_issue`, saw on the board, or had a plan
+/// drafted for. The first of each repository.
+pub(super) fn session_read<'a>(
+    profile: &Profile,
+    session: Option<&'a Session>,
+    this_turn: impl IntoIterator<Item = &'a ToolCall>,
+) -> Vec<ResolvedIssue> {
+    let earlier = session.into_iter().flat_map(|session| &session.messages);
+    let calls = earlier.flat_map(|message| &message.tools).chain(this_turn);
+    first_of_each(calls.flat_map(|call| match call.name.as_str() {
+        "board_items" | "draft_plan" if !call.error => named_first(&call.result),
+        _ => issue_read(profile, call).into_iter().collect(),
+    }))
+}
+
+/// The issues `result`, as its turn's list keeps it, names under [`READ`]: those before the cut
+/// of one cut there.
+fn named_first(result: &str) -> Vec<ResolvedIssue> {
+    let list = result
+        .trim_start()
+        .strip_prefix('{')
+        .and_then(|fields| fields.trim_start().strip_prefix(&format!("\"{READ}\":")))
+        .and_then(|list| list.split(']').next());
+    let named = list.unwrap_or_default().split('"').skip(1).step_by(2);
+    named
+        .filter_map(|issue| {
+            let (repo, number) = issue.rsplit_once('#')?;
+            on_host(Some(repo), number.parse().ok()?)
+        })
+        .collect()
 }
 
 /// Refuses plan `text`, written in a session of `project`, when it has no `project:` line and an
@@ -399,6 +498,31 @@ async fn state_on_host(
     Ok((issue.repo.to_string(), state))
 }
 
+/// Whether pull request `number` of linked repository `repo` (none: `folder`'s) is open, merged
+/// or closed, as its repository's own host says, asked with the account connected to it there;
+/// with its repository as [`crate::tracker::repo_on`] names it.
+async fn pull_on_host(
+    profile: &Profile,
+    cli: &Cli,
+    folder: &str,
+    repo: Option<&str>,
+    number: u64,
+) -> Result<(String, after::ItemState)> {
+    let linked = linked(profile, folder, repo)?;
+    let at = RepoRef {
+        host: linked.host.to_ascii_lowercase(),
+        slug: linked.slug,
+    };
+    let api = crate::tracker::issues_api(profile, &at, cli).await?;
+    let pull = api
+        .rest("GET", &format!("repos/{}/pulls/{number}", at.slug), None)
+        .await
+        .with_context(|| format!("reading pull request {at}#{number}"))?;
+    let own = crate::tracker::own_host(profile);
+    let named = crate::tracker::repo_on(&own, &at.host, &at.slug);
+    Ok((named, pull_state(&pull).0))
+}
+
 /// [`mentions::kinds`] of `repo` on its host, with the account connected to it.
 async fn kinds_on_host(
     profile: &Profile,
@@ -459,7 +583,7 @@ pub(super) trait LeadGithub: Send + Sync {
     ) -> Result<Posted>;
     /// Whether issue or pull request `number` of `repo` is open or how it closed, with its
     /// repository. An issue's `repo` defaults to the tracker's; a pull request's must be a
-    /// linked repository (none: `folder`'s).
+    /// linked repository (none: `folder`'s), and is asked of that repository's own host.
     async fn item_state(
         &self,
         profile: &Profile,
@@ -625,7 +749,8 @@ fn pull_state(pull: &Value) -> (after::ItemState, Option<u64>) {
     }
 }
 
-/// Linked repository `repo` (none: `folder`'s): refused when this agent links none such.
+/// Linked repository `repo`, on its host if it names one (none: `folder`'s): refused when this
+/// agent links none such.
 pub(super) fn linked(
     profile: &Profile,
     folder: &str,
@@ -633,14 +758,40 @@ pub(super) fn linked(
 ) -> Result<crate::github::Repo> {
     let repos = crate::github::RepoStore::load(&profile.repos_path())?;
     let found = match repo {
-        Some(slug) => repos
-            .repos
-            .iter()
-            .find(|r| r.slug.eq_ignore_ascii_case(slug))
-            .with_context(|| format!("{slug} isn't a repository this agent links"))?,
+        Some(named) => {
+            let (host, slug) = crate::plan::split_tracker_host(named);
+            repos
+                .repos
+                .iter()
+                .find(|r| {
+                    r.slug.eq_ignore_ascii_case(slug)
+                        && host.is_none_or(|host| r.host.eq_ignore_ascii_case(host))
+                })
+                .with_context(|| format!("{named} isn't a repository this agent links"))?
+        }
         None => repos.get(folder)?,
     };
     Ok(found.clone())
+}
+
+/// `repo` as [`linked`] finds it on the first of `hosts` this agent links it on; as it is when it
+/// names its host, or is linked on none of them.
+pub(super) fn linked_on<'a>(
+    profile: &Profile,
+    repo: &str,
+    hosts: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    if crate::plan::split_tracker_host(repo).0.is_some() {
+        return Ok(repo.to_owned());
+    }
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?.repos;
+    let links = |host: &str| {
+        repos
+            .iter()
+            .any(|r| r.slug.eq_ignore_ascii_case(repo) && r.host.eq_ignore_ascii_case(host))
+    };
+    let found = hosts.into_iter().find(|host| links(host));
+    Ok(found.map_or_else(|| repo.to_owned(), |host| format!("{host}/{repo}")))
 }
 
 /// Linked repository `repo` (none: `folder`'s), with the profile's GitHub account: one this
@@ -864,36 +1015,29 @@ impl LeadGithub for LiveGithub {
     ) -> Result<(String, after::ItemState)> {
         use after::ItemKind;
 
-        if kind == ItemKind::Issue
-            && let Some(issue) = on_host(repo, number)
-        {
-            return state_on_host(profile, &Cli::gh(), &issue).await;
+        let cli = Cli::gh();
+        if kind == ItemKind::PullRequest {
+            return pull_on_host(profile, &cli, folder, repo, number).await;
         }
-        let (slug, creds) = match (kind, repo) {
-            (ItemKind::PullRequest, repo) => {
-                let (repo, creds) = linked_repo(profile, folder, repo)?;
-                (repo.slug, creds)
-            }
-            (ItemKind::Issue, Some(repo)) => (repo.to_owned(), profile.github()?),
-            (ItemKind::Issue, None) => {
-                let path = crate::tracker::Slot::Main.path(profile);
-                let config = crate::tracker::TrackerConfig::load(&path)?.context(
-                    "this agent has no tracker: give the issue's repository as owner/name",
-                )?;
-                (config.repo, profile.github()?)
-            }
+        if let Some(issue) = on_host(repo, number) {
+            return state_on_host(profile, &cli, &issue).await;
+        }
+        let Some(slug) = repo else {
+            let path = crate::tracker::Slot::Main.path(profile);
+            let config = crate::tracker::TrackerConfig::load(&path)?
+                .context("this agent has no tracker: give the issue's repository as owner/name")?;
+            let own = crate::tracker::own_host(profile);
+            let named = crate::tracker::repo_on(&own, &config.host, &config.repo);
+            let repo = RepoRef {
+                host: config.host,
+                slug: config.repo,
+            };
+            let issue = ResolvedIssue { repo, number };
+            let (_, state) = state_on_host(profile, &cli, &issue).await?;
+            return Ok((named, state));
         };
-        let api = crate::tracker::GhApi::new(creds);
-        let state = match kind {
-            ItemKind::Issue => issue_state(&api, &slug, number).await?,
-            ItemKind::PullRequest => {
-                let pull = api
-                    .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
-                    .await?;
-                pull_state(&pull).0
-            }
-        };
-        Ok((slug, state))
+        let api = crate::tracker::GhApi::new(profile.github()?);
+        Ok((slug.to_owned(), issue_state(&api, slug, number).await?))
     }
 
     async fn pull_request_state(
@@ -2255,6 +2399,9 @@ mod tests {
             assert!(repo.eq_ignore_ascii_case(CORP), "{args}: {got}");
             assert!(got.get("issue").is_none(), "{got}");
         }
+        // One outside the project is on the host its plans are tracked on, as in a plan of it.
+        let outside = rewritten(shop, "read_issue", json!({ "issue": "acme/lib#3" })).unwrap();
+        assert_eq!(outside["repo"], "corp.ghe.com/acme/lib");
         let after = json!({ "plan": "p", "issue": FORMS[0] });
         assert_eq!(
             rewritten(shop, "run_plan_after", after).unwrap(),
@@ -2352,6 +2499,68 @@ mod tests {
         for call in two_hosts_asked(dir.path()) {
             assert_eq!(call, ("corp.ghe.com".to_owned(), "corp-token".to_owned()));
         }
+    }
+
+    /// Issue #4430: whether a pull request merged is asked of its linked repository's own host,
+    /// with the account connected to it there: acme/app#12 merged on corp.ghe.com and is open on
+    /// github.com. Without an account on its host, no host is asked.
+    #[tokio::test]
+    async fn a_pull_requests_state_is_asked_of_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let profile = two_hosts_profile(dir.path());
+        let host = |login: &str, token: &str, merged: bool| {
+            json!({
+                "accounts": { login: token },
+                "repos": { "acme/app": {
+                    "visibility": "PRIVATE",
+                    "issues": {},
+                    "pulls": { "12": { "merged": merged } },
+                } },
+            })
+        };
+        let hosts = json!({
+            "github.com": host("alice", "gh-token", false),
+            "corp.ghe.com": host("alice_corp", "corp-token", true),
+        });
+        std::fs::write(dir.path().join("hosts.json"), hosts.to_string()).unwrap();
+        let linked = |name: &str, host: &str, slug: &str| crate::github::Repo {
+            name: name.to_owned(),
+            slug: slug.to_owned(),
+            host: host.to_owned(),
+            path: dir.path().join(name),
+            branch: "main".to_owned(),
+        };
+        crate::github::RepoStore {
+            repos: vec![
+                linked("app", "github.com", "acme/app"),
+                linked("corp", "corp.ghe.com", "acme/app"),
+                linked("web", "corp.ghe.com", "acme/web"),
+            ],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+
+        let (merged, open) = (after::ItemState::Merged, after::ItemState::Open);
+        for (folder, repo, named, state, asked) in [
+            (
+                "app",
+                Some(CORP),
+                CORP,
+                merged,
+                ("corp.ghe.com", "corp-token"),
+            ),
+            ("corp", None, CORP, merged, ("corp.ghe.com", "corp-token")),
+            ("app", None, "acme/app", open, ("github.com", "gh-token")),
+        ] {
+            let found = pull_on_host(&profile, &gh, folder, repo, 12).await.unwrap();
+            assert_eq!(found, (named.to_owned(), state), "{folder}");
+            let asked = (asked.0.to_owned(), asked.1.to_owned());
+            assert_eq!(two_hosts_asked(dir.path()), [asked], "{folder}");
+            std::fs::remove_file(dir.path().join("gh.log")).unwrap();
+        }
+        assert!(pull_on_host(&profile, &gh, "web", None, 12).await.is_err());
+        assert!(two_hosts_asked(dir.path()).is_empty());
     }
 
     /// Issue #4430: a project whose repository names no host is on the host the connected

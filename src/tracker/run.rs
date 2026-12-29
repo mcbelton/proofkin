@@ -539,7 +539,7 @@ impl Run {
             ops.push(op(
                 "addAssigneesToAssignable",
                 "AddAssigneesToAssignableInput",
-                json!({ "assignableId": issue.id, "assigneeIds": [tracker.viewer] }),
+                json!({ "assignableId": issue.id, "assigneeIds": [tracker.assignee(&issue.id)] }),
             ));
         }
         for step in &plan.steps {
@@ -2307,6 +2307,87 @@ mod tests {
         let last = last.finish(&record).await;
         assert!(!fake.open(10) && !fake.open(parent) && !fake.open(last.issue.unwrap().number));
         assert!(last.close_problems.is_empty(), "{:?}", last.close_problems);
+    }
+
+    /// GitHub as a run sees it whose tracker's account is `own`'s, with acme/docs connected to
+    /// `docs`'s.
+    struct TwoAccounts {
+        own: Arc<Fake>,
+        docs: Arc<Fake>,
+    }
+
+    #[async_trait]
+    impl Api for TwoAccounts {
+        async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
+            self.own.graphql(query, variables).await
+        }
+
+        fn working(&self) -> &WorkingIssues {
+            self.own.working()
+        }
+
+        async fn of_repo(&self, repo: &str) -> Result<Option<Arc<dyn Api>>> {
+            Ok((repo == "acme/docs").then(|| self.docs.clone() as Arc<dyn Api>))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_issue_of_another_account_is_read_changed_and_closed_with_that_account() {
+        let plan = Plan::parse(CROSS_REPO_PLAN).unwrap();
+        // The tracker's account can't see acme/docs: only the other one has its issue.
+        let (own, repo) = cross_repository_fake(true);
+        own.issues.lock().unwrap().remove(&90);
+        let docs = Arc::new(Fake {
+            issues: Mutex::new(BTreeMap::from([(
+                90,
+                FakeIssue {
+                    number: 90,
+                    title: "Document the API".into(),
+                    open: true,
+                    comments: vec![("Keep it short.".into(), true)],
+                    ..FakeIssue::default()
+                },
+            )])),
+            foreign: Some(("acme/docs", 10, 90)),
+            viewer: Some(("U2", "bob")),
+            ..Fake::default()
+        });
+        let api = Arc::new(TwoAccounts {
+            own: own.clone(),
+            docs: docs.clone(),
+        });
+        let tracking = start_with(api, repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let text = &tracking.texts.get("docs")[0].text;
+        assert!(text.starts_with("acme/docs#10 Document the API"), "{text}");
+        assert!(text.contains("Keep it short."), "{text}");
+
+        tracking.update("docs", &running("worker"));
+        let completed = done("worker", None);
+        tracking.update("docs", &completed);
+        let states = BTreeMap::from([("docs".to_owned(), completed)]);
+        let run = RunRecord::new("boss", "id", CROSS_REPO_PLAN, &plan, &states, 0);
+        tracking.finish(&run).await;
+
+        assert_eq!(
+            docs.calls("addAssigneesToAssignable"),
+            [json!({ "assignableId": "I90", "assigneeIds": ["U2"] })]
+        );
+        assert_eq!(docs.calls("stepStart").len(), 1);
+        assert!(!docs.calls("addComment").is_empty());
+        assert_eq!(docs.calls("closeIssue").len(), 1);
+        assert!(!docs.open(90));
+        // Nothing of the tracker's goes with that account, nor of the step's with the tracker's,
+        // but its link under the run's issue.
+        for (account, other) in [(&docs, "I10"), (&own, "I90")] {
+            for (field, input) in account.calls.lock().unwrap().iter() {
+                let on = ["subjectId", "issueId", "assignableId"].map(|key| &input[key]);
+                assert!(on.iter().all(|id| **id != other), "{field} {input}");
+            }
+        }
+        assert_eq!(own.calls("addSubIssue").len(), 1);
+        assert_eq!(own.calls("addAssigneesToAssignable").len(), 1);
     }
 
     #[tokio::test]

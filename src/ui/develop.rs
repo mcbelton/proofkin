@@ -434,9 +434,13 @@ pub(in crate::ui) mod tests {
         pub(super) filed: Mutex<Vec<IssueToFile>>,
         pub(super) reviews: Mutex<Vec<(Option<String>, Review)>>,
         pub(super) items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        /// The repository of each pull request item_state was asked about, as it was named.
+        pub(super) pulls_of: Mutex<Vec<Option<String>>>,
         pub(super) checks: Mutex<HashMap<u64, github::CheckRun>>,
         pub(super) reran: Mutex<Vec<github::CheckRun>>,
         pub(super) issues: Mutex<HashMap<u64, Value>>,
+        /// The items of its board, as board_items reads them.
+        pub(super) board: Mutex<Vec<Value>>,
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
         /// A pull still open at approval, but closed by the time the review runs.
@@ -805,6 +809,10 @@ pub(in crate::ui) mod tests {
             number: u64,
         ) -> Result<(String, after::ItemState)> {
             let state = self.items.lock().unwrap().get(&(kind, number)).copied();
+            if kind == after::ItemKind::PullRequest {
+                let named = repo.map(str::to_owned);
+                self.pulls_of.lock().unwrap().push(named);
+            }
             Ok((
                 repo.unwrap_or("acme/app").to_owned(),
                 state.unwrap_or(after::ItemState::Open),
@@ -854,7 +862,7 @@ pub(in crate::ui) mod tests {
         }
 
         async fn board_items(&self, _: &Profile) -> Result<Value> {
-            Ok(json!({ "items": [], "notes": [] }))
+            Ok(json!({ "items": *self.board.lock().unwrap(), "notes": [] }))
         }
 
         async fn main_runs(&self, _: &Profile) -> Result<Vec<github::MainRun>> {

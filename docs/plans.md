@@ -2521,7 +2521,10 @@ same issue, with its host when it isn't on your GitHub host.
 A plan for a private repository's issue is never tracked where more people can read it. When the
 tracker it would use can't have the issue's text, the draft names one that can, such as the
 issue's own repository. When you mapped that repository to no tracker, the draft says
-`track: off`, with a comment that says why.
+`track: off`, with a comment that says why. Its steps then say in their own words what they need
+of the issue. For a [work repository](work-repositories.md)'s issue, a draft with steps for other
+members keeps `issue=` on the step that does the work, by which the plan check and the run keep
+all of its steps on managed machines.
 
 **A draft is data.** Drafting runs, grants, sends and changes nothing. Running it is a
 separate action, through the usual check and tracking choice (a tracked run posts its steps
@@ -3337,7 +3340,7 @@ issue takes them too:
 | --- | --- | --- |
 | `host/owner/repo#N` | `corp.ghe.com/acme/app#497` | Issue 497 of `acme/app` on that host |
 | The issue's URL | `https://corp.ghe.com/acme/app/issues/497` | The same issue |
-| `owner/repo#N` | `acme/app#497` | Without a `project:`, issue 497 of `acme/app` on the profile's GitHub host. With one, and `acme/app` is a repository of it, the issue on that repository's own host, so `corp.ghe.com` here |
+| `owner/repo#N` | `acme/app#497` | Without a `project:`, issue 497 of `acme/app` on the profile's GitHub host. With one, and `acme/app` is a repository of it, the issue on that repository's own host, so `corp.ghe.com` here; any other repository is on the host the project's plans are tracked on |
 | `#N` | `#497` | Without a `project:`, an issue of the profile's tracker. With one, an issue of the project's tracker, or of its only repository when it has no tracker |
 
 - An issue is read with the account connected to its repository, on its host

@@ -64,8 +64,8 @@ pub(super) enum Upkeep {
     },
 }
 
-/// A pull request `close_issue` names: of `repo`, a linked repository (none: the session's
-/// folder's).
+/// A pull request `close_issue` names: of `repo`, a linked repository, with its host if it names
+/// one (none: the session's folder's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PullNamed {
     repo: Option<String>,
@@ -73,14 +73,14 @@ pub(super) struct PullNamed {
 }
 
 impl PullNamed {
-    /// `12`, `"#12"` or `"owner/name#12"`.
+    /// `12`, `"#12"`, `"owner/name#12"` or `"host/owner/name#12"`.
     fn parse(given: &Value) -> Option<Self> {
         if let Some(number) = number_value(given) {
             return Some(Self { repo: None, number });
         }
         let (repo, number) = given.as_str()?.trim().split_once('#')?;
         let number = number.parse().ok().filter(|n| *n > 0)?;
-        crate::github::valid_repo_slug(repo).then(|| Self {
+        crate::plan::valid_tracker_repo(repo).then(|| Self {
             repo: Some(repo.to_owned()),
             number,
         })
@@ -161,7 +161,8 @@ impl Upkeep {
                     .map(|pull| {
                         PullNamed::parse(pull).with_context(|| {
                             format!(
-                                "give each pull request as 12, #12 or owner/name#12, not {pull}"
+                                "give each pull request as 12, #12, owner/name#12 or \
+                                 host/owner/name#12, not {pull}"
                             )
                         })
                     })
@@ -588,8 +589,9 @@ fn change_reruns(profile: &Profile, change: impl FnOnce(&mut Reruns) -> bool) ->
 /// [`super::watch::of_runs`]) whose work a pull request step carried and merged, and `pulls`
 /// must name that pull request; one with sub-issues must have them all closed, be in its
 /// tracker or be one of those runs' issues, and `note` must say how its Done when is met. Each
-/// of `pulls` must have merged. Its repository, the comment that closes it, and the pull
-/// requests it names.
+/// of `pulls` must have merged, as its own host says: one named without a host is on the one
+/// those runs merged it on, else on the issue's, when this agent links its repository there.
+/// Its repository, the comment that closes it, and the pull requests it names.
 async fn closing(
     s: &Shared,
     origin: &Origin,
@@ -621,7 +623,8 @@ async fn closing(
             all - closed
         );
     }
-    let runs = super::watch::of_runs(&profile.runs_dir(), &slug, number)?;
+    let placed = on_its_host(&profile, repo, &slug);
+    let runs = super::watch::of_runs(&profile.runs_dir(), &placed, number)?;
     if all == 0 && !runs.merged {
         bail!(
             "issue {named} has no sub-issues, and isn't the issue of a step whose pull request \
@@ -630,7 +633,7 @@ async fn closing(
             super::watch::CLOSE_RUNS
         );
     }
-    if all > 0 && !(repo.is_none() || runs.tracked || in_tracker(&profile, &slug)) {
+    if all > 0 && !(repo.is_none() || runs.tracked || in_tracker(&profile, &placed)) {
         bail!(
             "issue {named} is neither in this agent's tracker nor an issue of its latest runs: a \
              lead closes only the issues this agent tracks, so tell the owner instead"
@@ -639,15 +642,35 @@ async fn closing(
     if all > 0 && note.is_none() {
         bail!("issue {named} has sub-issues: check its Done when, and say in note how it is met");
     }
+    let own = crate::tracker::own_host(&profile);
+    let (issue_host, _) = crate::plan::split_tracker_host(&placed);
+    let issue_host = issue_host.unwrap_or(&own);
     let mut merged = Vec::new();
+    let mut in_comment = Vec::new();
     let mut carries = runs.pulls.is_empty();
     for pull in pulls {
+        let hosts = runs
+            .pulls
+            .iter()
+            .filter(|ran| ran.number == pull.number)
+            .filter_map(|ran| ran.repo.as_ref())
+            .filter(|ran| {
+                let named = pull.repo.as_deref();
+                named.is_some_and(|named| named.eq_ignore_ascii_case(&ran.slug))
+            })
+            .map(|ran| ran.host.as_str())
+            .chain([issue_host]);
+        let at = pull
+            .repo
+            .as_deref()
+            .map(|repo| github::linked_on(&profile, repo, hosts))
+            .transpose()?;
         let (pull_repo, state) = github
             .item_state(
                 &profile,
                 &origin.folder,
                 after::ItemKind::PullRequest,
-                pull.repo.as_deref(),
+                at.as_deref(),
                 pull.number,
             )
             .await?;
@@ -655,11 +678,16 @@ async fn closing(
         if state != after::ItemState::Merged {
             bail!("pull request {name} hasn't merged: close issue {named} once its work merged");
         }
-        carries |= runs.pulls.iter().any(|p| p.is(&pull_repo, pull.number));
+        let ran = |ran: &super::watch::MergedPull| ran.is(&own, &pull_repo, pull.number);
+        carries |= runs.pulls.iter().any(ran);
+        // On the issue's own host, GitHub links owner/name#12.
+        let (host, of) = crate::plan::split_tracker_host(&pull_repo);
+        let of = crate::tracker::repo_on(issue_host, host.unwrap_or(&own), of);
+        in_comment.push(format!("{of}#{}", pull.number));
         merged.push(name);
     }
     if !carries {
-        let carried: Vec<String> = runs.pulls.iter().map(|p| p.named()).collect();
+        let carried: Vec<String> = runs.pulls.iter().map(|p| p.named(&own)).collect();
         bail!(
             "the work of issue {named}'s step merged in {}: name it among the pull requests",
             after::names(&carried)
@@ -667,12 +695,23 @@ async fn closing(
     }
     let mut comment = format!(
         "Its work merged in {}, so it is closed as completed.",
-        after::names(&merged)
+        after::names(&in_comment)
     );
     if let Some(note) = note {
         comment.push_str(&format!("\n\n{note}"));
     }
     Ok((slug, comment, merged))
+}
+
+/// `slug`, the repository of an issue its tool names in `repo`, as `host/owner/name` on the host
+/// it is read on (see [`super::github::issue_repository`]): a repository of the same name on
+/// another host is another one. As it is when that host isn't known here.
+fn on_its_host(profile: &Profile, repo: Option<&str>, slug: &str) -> String {
+    match crate::plan::split_tracker_host(slug) {
+        (None, slug) => super::github::issue_repository(profile, repo)
+            .map_or_else(|| slug.to_owned(), |read| format!("{}/{slug}", read.host)),
+        (Some(_), _) => slug.to_owned(),
+    }
 }
 
 /// Whether `repo` (`owner/name`, or `host/owner/name` for one on that host only) is the
@@ -842,7 +881,8 @@ pub(super) fn tools() -> Vec<Value> {
                         },
                         "description": "The pull requests its work merged in: 12 or #12 in this \
                                         session's folder's repository, owner/name#12 in another \
-                                        linked one.",
+                                        linked one (host/owner/name#12 when it is linked on \
+                                        several hosts).",
                     },
                     "note": text(
                         "How its Done when is met, as you checked it (needed for an issue with \
@@ -1220,6 +1260,11 @@ mod tests {
     /// is acme/app#43; pull request step `ship` carries `build`'s work (not `check`'s), and
     /// merged pull request #12.
     fn merged_run(s: &Shared) {
+        merged_run_on(s, "github.com");
+    }
+
+    /// [`merged_run`] with its issues and its pull request on `host`.
+    fn merged_run_on(s: &Shared, host: &str) {
         use crate::tracker::IssueRef;
 
         let text = "build @worker:app Build it\ncheck @worker:app Check it\n\
@@ -1236,17 +1281,17 @@ mod tests {
             pull: None,
             built_on: None,
         };
-        let merged = "Pull request #12 was merged: https://github.com/acme/app/pull/12";
+        let merged = format!("Pull request #12 was merged: https://{host}/acme/app/pull/12");
         let states = BTreeMap::from([
             ("build".to_owned(), done("Built it")),
             ("check".to_owned(), done("Checked it")),
-            ("ship".to_owned(), done(merged)),
+            ("ship".to_owned(), done(&merged)),
         ]);
         let mut run = crate::runs::RunRecord::new("boss", "boss-id", text, &plan, &states, 1);
         run.plan = Some(5);
         let issue = |number: u64| IssueRef {
             number,
-            url: format!("https://github.com/acme/app/issues/{number}"),
+            url: format!("https://{host}/acme/app/issues/{number}"),
         };
         run.tracked = Some(crate::tracker::TrackedRun {
             repo: Some("acme/app".to_owned()),
@@ -1454,6 +1499,119 @@ mod tests {
         let closed = f.github.closed.lock().unwrap().clone();
         let closed: Vec<_> = closed.iter().map(|(repo, n, _)| (&**repo, *n)).collect();
         assert_eq!(closed, [("github.com/acme/app", 41)]);
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: outside a project too, `acme/app` in close_issue is the repository on the
+    /// host it is read and closed on. Work that merged for github.com/acme/app#41 says nothing
+    /// of the acme/app#41 of an agent whose GitHub host is corp.ghe.com.
+    #[tokio::test]
+    async fn an_issue_named_without_its_host_is_closed_only_for_that_hosts_merged_work() {
+        let f = fixture(false).await;
+        let (id, _) = watching(&f).await;
+        merged_run(&f.shared());
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::PullRequest, 12), after::ItemState::Merged);
+        let issue = json!({
+            "repo": "acme/app",
+            "number": 41,
+            "state": "open",
+            "sub_issues": [0, 0],
+        });
+        f.github.issues.lock().unwrap().insert(41, issue);
+        let close = json!({ "number": 41, "repo": "acme/app", "pull_requests": [12] });
+        for (host, closes) in [("corp.ghe.com", false), ("github.com", true)] {
+            f.sign_in(|profile| {
+                profile.config.github = Some(crate::profile::GithubAuth::Gh {
+                    user: "alice".into(),
+                    host: host.into(),
+                });
+            });
+            let tools = tools_of(&f, &id, Mode::OnItsOwn);
+            let (failed, said) = use_tool(&f, &tools, "close_issue", close.clone()).await;
+            assert_eq!(!failed, closes, "{host}: {said}");
+            if !closes {
+                assert!(
+                    said.contains("issue acme/app#41 has no sub-issues"),
+                    "{said}"
+                );
+            }
+        }
+        assert_eq!(f.github.closed.lock().unwrap().len(), 1);
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: the pull request an issue's work merged in is asked of its own host. This
+    /// agent links acme/app on github.com and on corp.ghe.com, where a run's work for issue 41
+    /// merged in #12: acme/app#12 is that one, and the comment names it as GitHub links it
+    /// there. github.com's #12, merged too, doesn't carry it.
+    #[tokio::test]
+    async fn an_issues_merged_pull_request_is_asked_of_its_own_host() {
+        let f = fixture(false).await;
+        let (id, _) = watching(&f).await;
+        let s = f.shared();
+        merged_run_on(&s, "corp.ghe.com");
+        let profile = s.info.profile.clone();
+        let corp = crate::repo_account::RepoRef {
+            host: "corp.ghe.com".into(),
+            slug: "acme/app".into(),
+        };
+        crate::tracker::testing::connect(&profile, corp, "alice_corp");
+        let linked = |name: &str, host: &str| crate::github::Repo {
+            name: name.to_owned(),
+            slug: "acme/app".to_owned(),
+            host: host.to_owned(),
+            path: f._root.path().join(name),
+            branch: "main".to_owned(),
+        };
+        crate::github::RepoStore {
+            repos: vec![linked("app", "github.com"), linked("corp", "corp.ghe.com")],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::PullRequest, 12), after::ItemState::Merged);
+        let issue = json!({
+            "repo": "corp.ghe.com/acme/app",
+            "number": 41,
+            "state": "open",
+            "sub_issues": [0, 0],
+        });
+        f.github.issues.lock().unwrap().insert(41, issue);
+
+        let tools = tools_of(&f, &id, Mode::OnItsOwn);
+        let close =
+            |pull: &str| json!({ "number": "corp.ghe.com/acme/app#41", "pull_requests": [pull] });
+        let public = close("github.com/acme/app#12");
+        let (failed, said) = use_tool(&f, &tools, "close_issue", public).await;
+        assert!(failed, "{said}");
+        assert!(
+            said.contains("step merged in corp.ghe.com/acme/app#12: name it"),
+            "{said}"
+        );
+        let (failed, said) = use_tool(&f, &tools, "close_issue", close("acme/app#12")).await;
+        assert!(!failed, "{said}");
+        assert_eq!(
+            *f.github.pulls_of.lock().unwrap(),
+            [
+                Some("github.com/acme/app".to_owned()),
+                Some("corp.ghe.com/acme/app".to_owned()),
+            ]
+        );
+        assert_eq!(
+            *f.github.closed.lock().unwrap(),
+            [(
+                "corp.ghe.com/acme/app".to_owned(),
+                41,
+                "Its work merged in acme/app#12, so it is closed as completed.".to_owned(),
+            )]
+        );
         f.agent.shutdown().await;
     }
 

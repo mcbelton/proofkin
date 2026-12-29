@@ -184,7 +184,7 @@ pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_for_run, open_repo,
     plans_repository, prepare_link, run_repository, unlink, work_repo_warning,
 };
-pub(crate) use linking::{check_issue_destination, plans_tracker, run_tracker};
+pub(crate) use linking::{check_issue_destination, plans_tracker, run_tracker, unnamed_tracker};
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
     TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, project_tracked_in,
@@ -671,6 +671,17 @@ pub struct Tracker {
     pub board_problem: Option<String>,
     /// The scope the account's token lacks for the board, when that is the problem.
     pub board_scope: Option<String>,
+    /// The issues it read of other repositories, by node id, which say with which account they
+    /// are changed (see [`Tracker::other_api`]).
+    elsewhere: Arc<std::sync::Mutex<HashMap<String, Elsewhere>>>,
+}
+
+/// An issue of another repository than the tracker's.
+#[derive(Debug, Clone)]
+struct Elsewhere {
+    repo: String,
+    /// The node id of the account it was read with, when that isn't the tracker's.
+    viewer: Option<String>,
 }
 
 /// The account's token lacks the scope the board needs.

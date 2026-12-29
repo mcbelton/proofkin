@@ -1279,15 +1279,18 @@ pub(crate) async fn run_plan_reporting(
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
         let recipients = fresh_recipients(agent, ctx);
+        let squads = live.now();
         let own = super::own_peer::kept(plan, step);
+        let peers = agent.peers();
+        let untracked = super::managed::untracked_issue(plan, &peers, &squads, &recipients);
         let carries = super::managed::Carries {
             own,
             m365: own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
-            work: super::managed::work_given(plan, step, &agent.peers(), &recipients, |id| {
+            work: super::managed::work_given(plan, step, &peers, &recipients, |id| {
                 super::managed::work_issue(&ctx.issue_texts.get(id), &recipients)
+                    .or_else(|| untracked.clone())
             }),
         };
-        let squads = live.now();
         let pr_routes = PullRequestRoutes::new(plan, &squads);
         pick_peer(
             agent,
@@ -2106,6 +2109,13 @@ pub(crate) async fn run_plan_reporting(
                                             true => own_recipients(agent, ctx),
                                             false => fresh_recipients(agent, ctx),
                                         };
+                                        let peers = agent.peers();
+                                        let untracked = super::managed::untracked_issue(
+                                            plan,
+                                            &peers,
+                                            &live.now(),
+                                            &recipients,
+                                        );
                                         let carries = super::managed::Carries {
                                             own,
                                             m365: own
@@ -2114,13 +2124,14 @@ pub(crate) async fn run_plan_reporting(
                                             work: super::managed::work_given(
                                                 plan,
                                                 step,
-                                                &agent.peers(),
+                                                &peers,
                                                 &recipients,
                                                 |id| {
                                                     super::managed::work_issue(
                                                         &ctx.issue_texts.get(id),
                                                         &recipients,
                                                     )
+                                                    .or_else(|| untracked.clone())
                                                 },
                                             ),
                                         };

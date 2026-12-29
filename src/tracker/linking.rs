@@ -346,6 +346,20 @@ pub(crate) fn plans_tracker(
     }
 }
 
+/// Where a plan in `project` (none: in no project) that names no tracker is tracked, with
+/// `peers` connected, whatever its steps work in: what a draft and a message go by before there
+/// is a plan.
+pub(crate) fn unnamed_tracker(
+    profile: &Profile,
+    project: Option<&crate::project::Project>,
+    peers: &[PeerInfo],
+) -> Result<Option<RepoRef>> {
+    let mut plan = Plan::parse_lines("").0;
+    plan.project = project.map(|project| project.name.clone());
+    let repos = work_repositories(profile, &plan, peers, &SquadStore::default());
+    plans_tracker(profile, &plan, &repos)
+}
+
 /// The repository `plan`, whose run works in `repos`, names as its tracker, on the host it
 /// names, else the profile's. In a project, the issue `track:` names is where [`IssueResolver`]
 /// places it; a bare number names none in a project tracked in Azure Boards.

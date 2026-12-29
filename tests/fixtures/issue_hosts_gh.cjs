@@ -11,12 +11,13 @@
 // --hostname <host> --input -` answers, as `gh api --include` prints GitHub's answer, the queries
 // a tracker reads a repository, its issues and their comments with, and those Lead reads an issue
 // (LeadIssue) and what a number is (MentionKinds) with; `gh api --method GET
-// repos/<owner/repo>/issues/<N>` answers an issue's state. A token of another host gets
-// a 401, as GitHub gives, and a repository or an issue the host doesn't have gets a null (a 404
-// from the last). Any other call fails.
+// repos/<owner/repo>/issues/<N>` answers an issue's state, and `.../pulls/<N>` a pull request's. A
+// token of another host gets a 401, as GitHub gives, and a repository or an issue the host doesn't
+// have gets a null (a 404 from the last two calls). Any other call fails.
 //
 // hosts.json beside <log> replaces the table above: by host, its `accounts` (tokens, by login)
-// and `repos` (by owner/repo: `visibility`, null when GitHub doesn't say, and `issues`, by number:
+// and `repos` (by owner/repo: `visibility`, null when GitHub doesn't say, `pulls`, by number:
+// `merged`, and `issues`, by number:
 // `title`, `body`, `state`, `labels` (names), `parent` ({ number, repo }) and `comments` (each
 // { author, body, bot, hidden, created })).
 //
@@ -129,16 +130,22 @@ function signedIn() {
 function rest(endpoint) {
   record(null);
   if (!signedIn()) return;
-  const [, slug, number] = endpoint.match(/^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/) || [];
-  const issue = host.repos[slug]?.issues[number];
-  if (!issue) {
+  const [, slug, kind, number] =
+    endpoint.match(/^repos\/([^/]+\/[^/]+)\/(issues|pulls)\/(\d+)$/) || [];
+  const found = host.repos[slug]?.[kind]?.[number];
+  if (!found) {
     answer("404 Not Found", { message: "Not Found" });
     console.error("gh: Not Found (HTTP 404)");
     process.exitCode = 1;
     return;
   }
-  const state = (issue.state || "OPEN").toLowerCase();
-  answer("200 OK", { number: Number(number), title: issue.title, state, state_reason: null });
+  if (kind === "pulls") {
+    const merged = Boolean(found.merged);
+    answer("200 OK", { number: Number(number), state: merged ? "closed" : "open", merged });
+    return;
+  }
+  const state = (found.state || "OPEN").toLowerCase();
+  answer("200 OK", { number: Number(number), title: found.title, state, state_reason: null });
 }
 
 function graphql({ query, variables }) {

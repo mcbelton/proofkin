@@ -1162,11 +1162,19 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         "capacity" => super::connect::capacity_tool(s, args).map_err(anyhow::Error::msg),
         "board_items" => {
             let tracker = github::issue_repository(&profile, None);
-            if let (Some(tracker), Some(peer)) = (&tracker, &tools.peer) {
-                let peer = running_on(s, peer)?.id;
-                crate::tracker::issues_may_go_to_peer(&profile, tracker, &peer)?;
+            let peer = tools.peer.as_deref().map(|peer| running_on(s, peer));
+            let peer = peer.transpose()?.map(|peer| peer.id);
+            if let (Some(tracker), Some(peer)) = (&tracker, &peer) {
+                crate::tracker::issues_may_go_to_peer(&profile, tracker, peer)?;
             }
-            s.develop.github().board_items(&profile).await
+            let board = s.develop.github().board_items(&profile).await?;
+            let read = github::on_board(tracker.as_ref(), &board);
+            for issue in &read {
+                if let Some(peer) = &peer {
+                    issue.may_go_to_peer(&profile, peer)?;
+                }
+            }
+            Ok(github::read_from(&read, board))
         }
         "read_issue" => {
             let (args, issue) = named_issue(s, tools, &profile, name, args)?;

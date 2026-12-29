@@ -1029,7 +1029,9 @@ mod tests {
     use super::*;
     use crate::repo_account::{Connected, RepoAccount};
     use crate::tracker::guard::{Place, at_start, boards_place, problems_seen, run_place};
-    use crate::tracker::testing::{Fake, Seen, connect, known, linked_profile};
+    use crate::tracker::testing::{
+        Fake, Seen, connect, known, linked_profile, two_hosts_asked, two_hosts_gh,
+    };
     use crate::tracker::tracking::{start_seen, start_with};
 
     const GHE: &str = "corp.ghe.com";
@@ -1868,6 +1870,45 @@ api @dev:api Add the orders endpoint
                 "{work}'s tracker acts with {work}'s account"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_trackers_issues_of_other_repositories_are_read_with_their_own_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        connect(&profile, repo("github.com", "acme/docs"), "bob");
+        let issues = |title: &str| json!({ "visibility": "PRIVATE", "issues": { "10": { "title": title, "body": "" } } });
+        let hosts = json!({ "github.com": {
+            "accounts": { "alice": "gh-token", "bob": "bob-token" },
+            "repos": {
+                "acme/app": issues("App"),
+                "acme/docs": issues("Docs"),
+                "acme/site": issues("Site"),
+            },
+        } });
+        std::fs::write(dir.path().join("hosts.json"), hosts.to_string()).unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let mut config = TrackerConfig::load(&profile.tracker_path())
+            .unwrap()
+            .unwrap();
+        config.project = None;
+        let creds = config.credentials(&profile, &gh).await.unwrap();
+        let api = GhApi::with_cli(creds, gh).with_accounts_of(&profile);
+        let tracker = Tracker::connect(Arc::new(api), config).await.unwrap();
+        // acme/site is connected to none, so the profile's account reads it, as the tracker's.
+        for (slug, title) in [
+            ("acme/app", "App"),
+            ("acme/docs", "Docs"),
+            ("acme/site", "Site"),
+        ] {
+            let found = tracker.issues_in(slug, &[10]).await.unwrap();
+            assert_eq!(found[&10].title, title);
+        }
+        let tokens: Vec<String> = two_hosts_asked(dir.path())
+            .into_iter()
+            .map(|(_, token)| token)
+            .collect();
+        assert_eq!(tokens, ["gh-token", "gh-token", "bob-token", "gh-token"]);
     }
 
     #[tokio::test]

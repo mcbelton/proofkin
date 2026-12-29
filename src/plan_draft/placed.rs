@@ -10,7 +10,7 @@ use anyhow::Result;
 use super::related::OpenIssue;
 use super::{Ask, Available, Request, Subject, clip, one_line};
 use crate::agent::PeerInfo;
-use crate::plan::{NamedIssue, Plan, Problem, SquadStore, Track, step_text_at};
+use crate::plan::{NamedIssue, Plan, Problem, Target, Track, step_text_at};
 use crate::profile::Profile;
 use crate::project::Project;
 use crate::repo_account::{Cli, RepoRef};
@@ -18,6 +18,7 @@ use crate::tracker::{
     self, IssueForDraft, IssueRead, IssueResolver, RepoTrackers, ResolvedIssue, Slot,
     TrackerConfig, TrackerRef,
 };
+use crate::work_guard::WorkAccounts;
 
 /// The comment of a plan that isn't tracked because its issue's text may go to no tracker starts
 /// with this.
@@ -38,6 +39,9 @@ pub struct Placement {
     /// How the plan names it (see [`IssueResolver::name`]).
     pub(super) reference: NamedIssue,
     private: bool,
+    /// Whether its repository is a work repository, whose text stays on managed machines (see
+    /// [`crate::work_guard`]).
+    work: bool,
     /// The trackers a private issue's plan may be in, its own repository among them.
     allowed: Vec<RepoRef>,
     /// Where the plan goes when its own tracker may not track it, or why nowhere.
@@ -80,20 +84,6 @@ fn trackers_in(words: &str, own: &str) -> Vec<RepoRef> {
             }
         })
         .collect()
-}
-
-/// Where a plan for `issue` that names no tracker is tracked, in `project` if it has one.
-fn default_tracker(
-    profile: &Profile,
-    project: Option<&Project>,
-    peers: &[PeerInfo],
-) -> Option<RepoRef> {
-    let header = project.map_or_else(String::new, |p| format!("project: {}\n", p.name));
-    let plan = Plan::parse_lines(&header).0;
-    let repos = tracker::work_repositories(profile, &plan, peers, &SquadStore::default());
-    tracker::plans_tracker(profile, &plan, &repos)
-        .ok()
-        .flatten()
 }
 
 /// Whether the owner mapped `project`'s first repository to off, so that its runs aren't
@@ -166,7 +156,9 @@ impl Placement {
         let own_host = tracker::github_host(profile)
             .unwrap_or_else(|_| crate::profile::DEFAULT_GITHUB_HOST.to_owned());
         let trackers = RepoTrackers::load(profile)?;
-        let default = default_tracker(profile, project, peers);
+        let default = tracker::unnamed_tracker(profile, project, peers)
+            .ok()
+            .flatten();
         let mapped = match trackers.of_repo(&own) {
             Some(TrackerRef::Github { host, repo }) => Some(RepoRef {
                 host: host.clone(),
@@ -221,6 +213,9 @@ impl Placement {
         Ok(Self {
             reference: resolver.name(&issue),
             private: read.private(),
+            work: WorkAccounts::or_strict(profile)
+                .reason_of(&issue.repo)
+                .is_some(),
             allowed,
             tracked,
             default,
@@ -296,6 +291,12 @@ impl Placement {
                 )
             }
         };
+        if self.work && self.tracked.is_err() {
+            text += &format!(
+                " {repo} is a work repository, and any step's words may tell of its issue: send \
+                 the plan's steps only to members on managed machines."
+            );
+        }
         if self.private {
             text += &format!(
                 " {repo} is private: never track the plan in a repository more people can read, \
@@ -463,15 +464,28 @@ impl Placement {
     }
 
     /// Why drafted plan `text` doesn't name the issue; none when it does, or when it couldn't be
-    /// tracked and says which issue it is for.
+    /// tracked and says which issue it is for. A work repository's issue is named on a step even
+    /// then, unless the plan is all the owner's own sign-offs: by that the plan check and the run
+    /// keep the plan's words on managed machines (see [`crate::plan::preflight`]).
     pub(super) fn unnamed(&self, text: &str, available: &Available) -> Option<Problem> {
         let profile = available.profile.as_ref()?;
-        if !self.references(profile, text, available).is_empty()
-            || text.lines().any(|line| line.starts_with(NOT_TRACKED))
-        {
+        if !self.references(profile, text, available).is_empty() {
             return None;
         }
         let reference = &self.reference;
+        if text.lines().any(|line| line.starts_with(NOT_TRACKED)) {
+            let steps = Plan::parse_lines(text).0.steps;
+            let goes_out = steps
+                .iter()
+                .any(|step| !matches!(&step.target, Target::Peer(name) if name == "me"));
+            return (self.work && goes_out).then(|| {
+                error(format!(
+                    "the plan doesn't name the issue it is for, a work repository's, whose text \
+                     stays on managed machines: put issue={reference} on the step that does its \
+                     work"
+                ))
+            });
+        }
         Some(error(format!(
             "the plan doesn't name the issue it is for: put issue={reference} on the step that \
              does its work, or write track: {reference} when its sub-issues are the plan's steps"

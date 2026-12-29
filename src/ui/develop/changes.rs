@@ -615,19 +615,16 @@ async fn private_words(s: &Shared, tools: &ToolSession, change: &Change) -> Resu
     Ok(None)
 }
 
-/// The issues `tools`' session read with `read_issue`, in this turn or an earlier one: the first
-/// of each repository.
+/// The issues whose text `tools`' session was given, in this turn or an earlier one (see
+/// [`github::session_read`]).
 fn issues_read(tools: &ToolSession, profile: &Profile) -> Result<Vec<ResolvedIssue>> {
     let session = Sessions::of(profile).get(&tools.session)?;
-    let earlier = session.iter().flat_map(|session| &session.messages);
     let this_turn = tools.calls();
-    let mut repos = HashSet::new();
-    Ok(earlier
-        .flat_map(|message| &message.tools)
-        .chain(this_turn.so_far())
-        .filter_map(|call| github::issue_read(profile, call))
-        .filter(|issue| repos.insert(issue.repo.to_string().to_ascii_lowercase()))
-        .collect())
+    Ok(github::session_read(
+        profile,
+        session.as_ref(),
+        this_turn.so_far(),
+    ))
 }
 
 /// Where `change` posts the lead's words: the tracker a new issue goes to or its plan's run is
@@ -1407,6 +1404,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(switched["mode"], "ask_first");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: the board gives the lead the titles of private issues, a tracked issue's
+    /// sub-issues in other repositories too. After it, in a later turn as well, what the lead
+    /// writes to a tracker their text may not go to waits for the owner, even when it acts on
+    /// its own.
+    #[tokio::test]
+    async fn after_a_board_with_a_private_issue_a_lead_on_its_own_asks_before_it_files() {
+        let f = fixture(false).await;
+        crate::tracker::testing::link_app(&f.server.shared.info.profile);
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/app".to_owned());
+        let bug = json!({
+            "title": "The sign-in page fails",
+            "body": "Signing in shows an error.\n\nDone when: signing in works.",
+            "kind": "bug",
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![
+            vec![("board_items", json!({}))],
+            vec![("file_issue", bug)],
+        ]);
+        *f.github.board.lock().unwrap() = vec![json!({
+            "number": 7,
+            "title": "Ship the album page",
+            "url": "https://github.com/acme/app/issues/7",
+            "children": [{
+                "number": 3,
+                "title": "Rotate the vault keys",
+                "repo": "acme/vault",
+                "url": "https://github.com/acme/vault/issues/3",
+            }],
+        })];
+        let _ = f.ask(&id, "What is on the board?").await.unwrap();
+        f.messages(&id, 2).await;
+        let _ = f.ask(&id, "File the sign-in bug").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        let approval = &session["messages"][3]["approval"];
+        assert_eq!(approval["tool"], "file_issue", "{session}");
+        assert!(
+            approval["why"].as_str().unwrap().contains(
+                "whose text may not go to github.com/acme/app: github.com/acme/app is private"
+            ),
+            "{approval}"
+        );
+        assert!(f.github.filed.lock().unwrap().is_empty());
+
+        let read = github::session_read(
+            &f.server.shared.info.profile,
+            Sessions::of(&f.server.shared.info.profile)
+                .get(&id)
+                .unwrap()
+                .as_ref(),
+            [],
+        );
+        let read: Vec<String> = read.iter().map(ToString::to_string).collect();
+        assert_eq!(read, ["github.com/acme/app#7", "github.com/acme/vault#3"]);
         f.agent.shutdown().await;
     }
 

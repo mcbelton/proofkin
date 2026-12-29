@@ -1,6 +1,7 @@
 //! Work stays on company-managed machines (#2311, see [`crate::work_guard`]): a step in a work
 //! repository's folder, one given the results of such a step (directly or through others, see
-//! [`work_before`]) or the text of a work repository's issue (see [`work_issue`]), or one that
+//! [`work_before`]) or the text of a work repository's issue (see [`work_issue`]; in a run that
+//! isn't tracked, any of its steps, see [`untracked_issue`]), or one that
 //! carries Microsoft 365 content (a `workiq=` step, one given
 //! the results of a `@workiq` step, or work holding Microsoft 365 labels), never goes to a member
 //! whose machine is personal or not known to be managed, by what its hello last told (see
@@ -82,11 +83,42 @@ pub(super) fn work_issue_in(
     number: u64,
     recipients: &Recipients,
 ) -> Option<String> {
+    let reason = work_issue_named(repo, number, recipients)?;
+    Some(format!("the text of {reason}"))
+}
+
+/// Issue `number` of `repo`, if `repo` is a work repository, and why it is one, as `recipients`
+/// tell: "issue acme/app#12, a work repository's (…)".
+fn work_issue_named(repo: &RepoRef, number: u64, recipients: &Recipients) -> Option<String> {
     let reason = recipients.work.reason(&repo.host, &repo.slug)?;
     Some(format!(
-        "the text of issue {}#{number}, a work repository's ({reason})",
+        "issue {}#{number}, a work repository's ({reason})",
         repo.slug
     ))
+}
+
+/// What every step of `plan` may be given of a work repository's issue, in words, when its run
+/// isn't tracked and a step names one (`issue=`) (#4430): no step gets the issue's text then,
+/// so the plan's own words tell what they need of it (see [`crate::plan_draft`]), and nothing
+/// says which of them do. "words that may tell of issue acme/app#12, a work repository's (…)".
+/// None for a tracked run, whose steps are told apart (see [`work_issue`]), and without the
+/// owner's profile.
+pub(super) fn untracked_issue(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> Option<String> {
+    let owner = recipients.owner.as_ref().filter(|_| plan.names_issues())?;
+    let repos = crate::tracker::work_repositories(owner, plan, peers, squads);
+    if !matches!(crate::tracker::run_tracker(owner, plan, &repos), Ok(None)) {
+        return None;
+    }
+    let issues = crate::tracker::issues_of_plan(owner, plan, peers, squads);
+    let named = issues
+        .iter()
+        .find_map(|issue| work_issue_named(&issue.repo, issue.number, recipients))?;
+    Some(format!("words that may tell of {named}"))
 }
 
 /// The step in a work repository's folder whose results `step` is given, if any, in words
@@ -626,16 +658,40 @@ mod tests {
                  machines"
             ]
         );
-        // A managed member gets it, and an untracked run reads no issue.
-        for passes in [
-            format!("{fix}notes after fix #devs Sum up"),
-            "project: shop\ntrack: off\nfix @belton-devbox-ai:app issue=#497 Fix it".into(),
+        // A managed member gets it.
+        let managed = format!("{fix}notes after fix #devs Sum up");
+        assert_eq!(members.errors(&managed), Vec::<String>::new());
+
+        // An untracked run reads no issue, so what its steps need of it is in their words: none
+        // of them goes to a personal machine, one that doesn't name the issue neither.
+        let words = "words that may tell of issue acme/app#497, a work repository's (it is on \
+                     GitHub Enterprise, corp.ghe.com)";
+        let untracked = "project: shop\ntrack: off\nfix @devbox2:app issue=#497 Fix it\n";
+        for (steps, step) in [
+            (
+                "project: shop\ntrack: off\nfix @belton-devbox-ai:app issue=#497 Fix it".into(),
+                "fix",
+            ),
+            (
+                format!("{untracked}post @belton-devbox-ai:blog Write that the keys rotate"),
+                "post",
+            ),
+            (
+                format!("{untracked}ok approve @belton-devbox-ai Do the keys rotate?"),
+                "ok",
+            ),
         ] {
-            assert_eq!(members.errors(&passes), Vec::<String>::new(), "{passes}");
+            assert_eq!(members.errors(&steps), [refused(step, words)], "{steps}");
         }
+        let managed = format!("{untracked}post #devs:blog Write that the keys rotate");
+        assert_eq!(members.errors(&managed), Vec::<String>::new());
+
         project("github.com/acme/app");
-        let public = "project: shop\nfix @belton-devbox-ai:app issue=#497 Fix it";
-        assert_eq!(members.errors(public), Vec::<String>::new());
+        for track in ["", "track: off\n"] {
+            let public =
+                format!("project: shop\n{track}fix @belton-devbox-ai:app issue=#497 Fix it");
+            assert_eq!(members.errors(&public), Vec::<String>::new(), "{public}");
+        }
     }
 
     /// The plan check refuses a step that carries Microsoft 365 content pinned to a member whose
