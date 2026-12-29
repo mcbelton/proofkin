@@ -1854,6 +1854,7 @@
         <form class="plan-describe" id="plan-describe" novalidate aria-labelledby="plan-describe-h">
           <h3 id="plan-describe-h">Draft the plan with a model</h3>
           <p class="muted small">Your profile's own model writes the plan from what you say here, knowing the peers, folders, checks, squads and skills you may use. It reads no files and runs nothing: the plan goes into the editor, checked, for you to review and run.</p>
+          <p class="muted small" id="plan-draft-for-schedule" hidden>This plan is for a schedule: the model is told it runs with nobody there to sign it off. When it's ready, press Schedule….</p>
           <fieldset class="field draft-questions" id="plan-draft-questions" hidden>
             <legend>The model's questions</legend>
             <div class="draft-questions-list" id="plan-draft-questions-list"></div>
@@ -2136,6 +2137,7 @@
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
       <p class="muted small" id="schedule-desc">This agent saves each run under Evidence runs. It skips a run if the previous one is still going.</p>
+      <div id="schedule-draft-field"><button type="button" class="btn small" id="schedule-draft" data-icon="sparkle">Draft a plan for this schedule…</button></div>
       <label class="field">
         <span>Name</span>
         <input id="schedule-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. nightly-learn…">
@@ -2183,6 +2185,8 @@
       </label>
       <div class="warn-text small" id="schedule-warning" role="status"></div>
       <p class="form-error" id="schedule-error" role="alert"></p>
+      <div class="form-error warn-text" id="schedule-waits" role="alert"></div>
+      <div id="schedule-anyway-field" hidden><button type="button" class="btn" id="schedule-anyway" aria-describedby="schedule-waits">Schedule anyway</button></div>
       <div class="dialog-actions">
         <button type="button" class="btn" id="schedule-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="schedule-submit" data-icon="schedule">Schedule</button>

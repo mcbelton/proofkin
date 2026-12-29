@@ -163,7 +163,7 @@ pub use priority::{
 };
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
-pub(crate) use pull_requests::{applies, pr_ask, pr_branch_sources, pr_sources};
+pub(crate) use pull_requests::{applies, delegable, pr_ask, pr_branch_sources, pr_sources};
 pub use release_bump::ReleaseBump;
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;

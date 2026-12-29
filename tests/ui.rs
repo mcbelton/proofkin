@@ -6940,6 +6940,223 @@ async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
     boss.agent.shutdown().await;
 }
 
+/// Issue #4486: a plan with a sign-off of the owner's is saved only once that is confirmed,
+/// whether for a new schedule or a saved one. An edit that keeps the plan needs no
+/// confirmation.
+#[tokio::test]
+async fn a_schedule_that_waits_for_a_person_is_saved_only_once_confirmed() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    let plain = "note @worker Read README.md";
+    let waiting = format!("{plain}\nconfirm after note approve @me Is it right?");
+    let body = |name: &str, plan: &str, confirm: Option<bool>| {
+        let mut body = json!({ "name": name, "when": "every 1h", "plan": plan });
+        if let Some(confirm) = confirm {
+            body["confirm_waits"] = json!(confirm);
+        }
+        body
+    };
+    let schedules = async || boss.call("GET", "/api/schedules").await.json()["schedules"].clone();
+    let warning = "each run waits for your sign-off in step confirm, and the schedule skips its \
+                   slots meanwhile";
+    let refused_for_confirm = |refused: &Response| {
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        let refused = refused.json();
+        assert_eq!(
+            refused["waits"],
+            json!([{ "step": "confirm", "warning": warning }])
+        );
+        assert!(refused["error"].as_str().unwrap().contains(warning));
+        assert!(refused.get("delegated").is_none(), "{refused}");
+    };
+
+    for confirm in [None, Some(false)] {
+        let refused = boss
+            .send("POST", "/api/schedules", body("nightly", &waiting, confirm))
+            .await;
+        refused_for_confirm(&refused);
+        assert_eq!(schedules().await, json!([]));
+    }
+    // The plan check still runs first.
+    let bad = waiting.replace("@worker", "@no-such-peer");
+    let refused = boss
+        .send("POST", "/api/schedules", body("nightly", &bad, None))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "step note: no-such-peer is not connected"
+    );
+    assert!(refused.json().get("waits").is_none(), "{}", refused.body);
+
+    let saved = boss
+        .send(
+            "POST",
+            "/api/schedules",
+            body("nightly", &waiting, Some(true)),
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json()["schedules"][0]["plan"], waiting);
+    assert!(saved.json().get("waits").is_none(), "{}", saved.body);
+    let saved = boss
+        .send("POST", "/api/schedules", body("plain", plain, None))
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert!(saved.json().get("delegated").is_none(), "{}", saved.body);
+
+    let edit = json!({ "plan": waiting, "when": "every 2h" });
+    let refused = boss.send("PUT", "/api/schedules/plain", edit.clone()).await;
+    refused_for_confirm(&refused);
+    let kept = schedules().await;
+    let row = |name: &str| {
+        let rows = kept.as_array().unwrap();
+        rows.iter().find(|s| s["name"] == name).unwrap().clone()
+    };
+    assert_eq!(row("plain")["plan"], plain);
+    assert_eq!(row("plain")["when"], "every 1h");
+    let mut confirmed = edit;
+    confirmed["confirm_waits"] = json!(true);
+    for (name, edit) in [
+        ("plain", confirmed),
+        ("nightly", json!({ "when": "every 3h" })),
+        ("nightly", json!({ "when": "every 4h", "plan": waiting })),
+    ] {
+        let path = format!("/api/schedules/{name}");
+        let when = edit["when"].clone();
+        let saved = boss.send("PUT", &path, edit).await;
+        assert_eq!(saved.status, 200, "{name}: {}", saved.body);
+        let rows = schedules().await;
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(row["when"], when, "{name}");
+        assert_eq!(row["plan"], waiting, "{name}");
+    }
+    boss.agent.shutdown().await;
+}
+
+/// Issue #4486: a sign-off that the profile delegates to the boss's model needs no
+/// confirmation and is said apart. Someone else's sign-off, an owner merge and a sign-off kept
+/// for the owner still need it.
+#[tokio::test]
+async fn a_schedule_whose_sign_offs_are_delegated_is_saved_without_confirmation() {
+    use proofkin::profile::PlanMerge;
+
+    let rig = PauseRig::new(&[]).await;
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let boss = rig.boss_with_profile(profile.clone()).await;
+    boss.agent
+        .allow(pause_trust("carol", &SecretKey::generate(), false));
+    // Set while the agent runs: the profile's settings now decide, not those at its start.
+    profile.set_delegate_signoffs(true).unwrap();
+    profile.set_plan_merge(PlanMerge::Auto).unwrap();
+    let body = |plan: &str| json!({ "name": "nightly", "when": "every 1h", "plan": plan });
+    let note = "note @worker Read README.md\nconfirm after note approve @me";
+    let delegated = json!([{
+        "step": "confirm",
+        "warning": "the sign-off in step confirm goes to the boss's model",
+    }]);
+    let ship = "fix @carol:data Fix it\nship after fix pr @carol:data";
+
+    let refuse = async |plan: &str, step: &str| {
+        let refused = boss.send("POST", "/api/schedules", body(plan)).await;
+        assert_eq!(refused.status, 400, "{plan}: {}", refused.body);
+        let refused = refused.json();
+        let waits = refused["waits"].as_array().unwrap();
+        assert_eq!(waits.len(), 1, "{plan}: {refused}");
+        assert_eq!(waits[0]["step"], step, "{plan}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(&format!("step {step}")), "{plan}: {error}");
+        let saved = boss.call("GET", "/api/schedules").await.json();
+        assert_eq!(saved["schedules"], json!([]), "{plan}");
+        refused
+    };
+    refuse(&format!("{note} delegate=off Is it right?"), "confirm").await;
+    let theirs = note.replace("approve @me", "approve @carol");
+    let refused = refuse(&format!("{theirs} Is it right?"), "confirm").await;
+    assert!(
+        refused["waits"][0]["warning"]
+            .as_str()
+            .unwrap()
+            .contains("carol's sign-off"),
+        "{refused}"
+    );
+    let refused = refuse(&format!("{ship} merge=owner"), "ship").await;
+    assert!(refused.get("delegated").is_none(), "{refused}");
+    // The delegated sign-off is listed beside the merge that waits.
+    let both = format!("{note} Is it right?\n{ship} merge=owner");
+    assert_eq!(refuse(&both, "ship").await["delegated"], delegated);
+    profile.set_plan_merge(PlanMerge::Owner).unwrap();
+    refuse(ship, "ship").await;
+    profile.set_plan_merge(PlanMerge::Auto).unwrap();
+
+    let plan = format!("{note} Is it right?\n{ship}");
+    let saved = boss.send("POST", "/api/schedules", body(&plan)).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    assert_eq!(saved["schedules"][0]["plan"], plan);
+    assert_eq!(saved["delegated"], delegated);
+    assert!(saved.get("waits").is_none(), "{saved}");
+
+    // An edit of its time alone says nothing of the plan it keeps.
+    let edit = json!({ "when": "every 2h" });
+    let edited = boss.send("PUT", "/api/schedules/nightly", edit).await;
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    assert!(edited.json().get("delegated").is_none(), "{}", edited.body);
+    boss.agent.shutdown().await;
+}
+
+/// Issue #4486: `schedule add` says which steps wait for a person and refuses without
+/// `--confirm-waits`. A plan whose only sign-off is delegated is added without it.
+#[tokio::test]
+async fn schedule_add_refuses_a_plan_that_waits_for_a_person_without_confirm_waits() {
+    use proofkin::schedule::ScheduleStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(pause_trust("worker", &SecretKey::generate(), false));
+            Ok(())
+        })
+        .unwrap();
+    let file = home.path().join("nightly.plan");
+    let plan = "note @worker Read README.md\nconfirm after note approve @me Is it right?";
+    std::fs::write(&file, plan).unwrap();
+    let add = async |name: &str, flags: &[&str], success: bool| {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .args(["schedule", "add", name, "--profile", "boss"])
+            .args(["--when", "every 1h", "--plan"])
+            .arg(&file)
+            .args(flags)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), success, "{name}: {stderr}");
+        let saved = ScheduleStore::load(&profile.schedules_path()).unwrap();
+        assert_eq!(saved.get(name).is_some(), success, "{name}");
+        stderr
+    };
+    let warning = "Warning: each run waits for your sign-off in step confirm, and the schedule \
+                   skips its slots meanwhile";
+    let refused = add("nightly", &[], false).await;
+    assert!(refused.contains(warning), "{refused}");
+    assert!(refused.contains("--confirm-waits"), "{refused}");
+    let added = add("nightly", &["--confirm-waits"], true).await;
+    assert!(added.contains(warning), "{added}");
+
+    profile.set_delegate_signoffs(true).unwrap();
+    let added = add("delegated", &[], true).await;
+    assert!(
+        added.contains("Warning: the sign-off in step confirm goes to the boss's model"),
+        "{added}"
+    );
+    assert!(!added.contains("each run waits for your"), "{added}");
+}
+
 #[tokio::test]
 async fn preview_and_save_keep_an_hourly_schedules_slots_after_a_skip() {
     use proofkin::schedule::{ScheduleStore, SkippedRun};
@@ -11912,6 +12129,21 @@ fn the_schedule_dialog_names_its_fields_and_focuses_and_describes_invalid_input(
 #[test]
 fn the_schedule_dialog_keeps_refused_edits_and_shows_warnings_on_save() {
     plan_editor_case("tests/schedules.test.cjs", "check");
+}
+
+#[test]
+fn a_plan_that_waits_for_a_person_is_scheduled_only_once_its_warning_is_confirmed() {
+    plan_editor_case("tests/schedules.test.cjs", "waits");
+}
+
+#[test]
+fn a_plan_whose_sign_off_is_delegated_is_scheduled_at_once_with_its_warning() {
+    plan_editor_case("tests/schedules.test.cjs", "delegated");
+}
+
+#[test]
+fn a_draft_started_from_the_schedule_dialog_says_it_is_for_a_schedule() {
+    plan_editor_case("tests/schedules.test.cjs", "draft");
 }
 
 #[test]
