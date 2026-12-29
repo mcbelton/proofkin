@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-FOLDERS-FOLLOW-4327",
+      "area": "digital workers",
+      "claim": "Each of an owner's digital workers follows a change to a folder it has from its owner (issue #4327), made with a command or in the web UI: one it shares under the name and at the path its owner's share had before the change. A folder no longer shared goes from the worker, and one moved moves there too. When the most access is lowered, the worker gets the lower of its own and its owner's; raising it raises no worker's. Checks, worktrees and the task limit follow. An MCP server, or a tool of one, that the owner's folder no longer offers goes from the worker's copy, and one the owner adds isn't added. When the owner limits one more (who else may use it, the least access it needs, the rules on its arguments), the worker's copy is limited too, and it is never loosened. One the owner pauses, or whose plugin the owner turns off, is paused on the worker until the owner offers it again. A worker made while its owner stops sharing a folder doesn't get that folder. The copy's other settings, a same-named folder at another path, the worker's data folder and other owners' workers stay as they are. When a worker starts, whether its owner's agent starts it or it is started by hand, a copy with more access than its owner's folder of that name and path is lowered to the owner's before it connects, and the owner's feed names the worker and the folder. When a worker can't be updated, the others still are, and the command's output, the web UI's answer and the feed name it; the feed names the workers changed.",
+      "tests": [
+        "workers::a_folder_its_owner_stops_sharing_goes_from_the_workers_copy_alone",
+        "workers::a_folder_its_owner_moves_moves_on_the_worker_and_takes_the_lower_access",
+        "workers::a_worker_gets_the_lower_of_its_own_and_its_owners_access_when_that_is_lowered",
+        "workers::raising_the_owners_access_raises_no_workers",
+        "workers::a_workers_checks_and_worktrees_follow_its_owners",
+        "workers::a_workers_task_limit_follows_its_owners",
+        "workers::an_mcp_server_or_tool_the_owner_stops_offering_goes_from_the_workers_copy",
+        "workers::an_mcp_server_or_tool_the_owner_adds_is_not_added_to_the_worker",
+        "workers::an_mcp_server_its_owner_limits_more_is_limited_on_the_worker_and_never_less",
+        "workers::an_mcp_server_the_owner_pauses_is_paused_on_the_worker_until_it_is_resumed",
+        "workers::a_worker_made_while_its_owner_stops_sharing_a_folder_doesnt_get_it",
+        "workers::a_same_named_folder_at_another_path_stays_as_the_worker_has_it",
+        "workers::another_owners_worker_does_not_follow",
+        "workers::a_copy_wider_than_its_owners_folder_is_lowered_as_the_worker_starts",
+        "workers::workers_follow_a_change_made_with_a_command_and_the_owners_agent_says_so",
+        "workers::workers_follow_a_change_made_in_the_web_ui_and_the_answer_and_feed_say_so",
+        "workers::a_worker_that_cant_be_updated_is_named_and_the_others_follow"
+      ]
+    }
+  ]
+}

@@ -361,13 +361,18 @@ pub(super) async fn unlink_repo(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
-    let shares =
-        crate::github::unlink(&profile, &name, false).map_err(|e| bad_request(format!("{e:#}")))?;
+    let folder = name.clone();
+    let (shares, followed) =
+        tokio::task::spawn_blocking(move || crate::github::unlink(&profile, &folder, false))
+            .await
+            .map_err(internal)?
+            .map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.set_shares(shares);
     s.system("info", format!("Unlinked {name} (the clone stays on disk)"));
     s.repo_accounts.changed();
     s.start_changed();
-    Ok(Json(json!({ "unlinked": name })))
+    let answer = json!({ "unlinked": name });
+    Ok(super::tools::say_followed(&s, &followed, answer))
 }
 
 pub(super) fn linked(

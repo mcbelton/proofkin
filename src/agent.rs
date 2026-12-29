@@ -2325,6 +2325,12 @@ impl Agent {
                 )
             };
             let (mut seen, mut reported) = (versions(), None);
+            // They may have changed since the agent was given them, before the first look.
+            if let Ok(shares) = ShareStore::load(&path, data.clone())
+                && shares != agent.shares()
+            {
+                agent.set_shares(shares);
+            }
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(every) => {}

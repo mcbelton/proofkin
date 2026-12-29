@@ -640,6 +640,18 @@ only a loopback address such as `http://127.0.0.1:8080` and refuse anything else
 can go elsewhere. Each setting also works under its
 name from before the rename (`P2PAGENTS_HOME`, ...).
 
+`proofkin share remove`, `share add` again for the same name (a new path, access, checks or
+worktrees) and `share tasks` change the folder on each of your
+[digital workers](accounts-and-profiles.md#digital-workers) that has the folder: removing a
+folder takes it off them, moving it moves theirs, and lowering its most access lowers theirs,
+never above yours. Its checks, worktrees and task limit follow. An MCP server or tool the
+folder no longer offers goes from their copy, tighter limits on one (`mcp peers`, its least
+access and argument rules) apply there too, and one you pause is paused there until you resume
+it. One you add isn't added to it, and raising your access doesn't raise a worker's. The feed
+names the workers changed. A running worker applies the change within seconds, and one
+that isn't running has it when it next starts. As a worker starts, a copy that still has more
+access than your share drops to yours, and the feed says so.
+
 The [whole-page tests](web-ui.md) use `PROOFKIN_TEST_NOW=1738324800000` (Unix milliseconds,
 noon UTC on 31 January 2025) for the fixture, page and test agent. The command ignores this
 setting unless built with `test-peers` and running with stand-in peers, `--network local`

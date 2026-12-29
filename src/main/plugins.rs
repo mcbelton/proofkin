@@ -81,6 +81,7 @@ Private GitHub repositories use the profile's GitHub sign-in (proofkin github lo
 
 pub(super) async fn run_plugin(command: PluginCommand) -> Result<()> {
     use proofkin::plugins::{Inspection, Source, display_source, fetch, inspect};
+    use proofkin::workers::follow;
     let print_changes = |lines: &[String]| {
         for line in lines {
             println!("  {line}");
@@ -193,13 +194,14 @@ pub(super) async fn run_plugin(command: PluginCommand) -> Result<()> {
                 creds.as_ref(),
             )
             .await?;
-            let ((plugin, changes), _) =
-                profile.update_shares(|shares| store.update(&name, &fetched, shares))?;
+            let ((plugin, changes), _, followed) =
+                follow::update_shares(&profile, |shares| store.update(&name, &fetched, shares))?;
             println!(
                 "profile '{}': updated plugin '{}':",
                 profile.name, plugin.name
             );
             print_changes(&changes.lines);
+            print_followed(&profile, &followed);
         }
         PluginCommand::Enable { name, profile } => set_plugin_enabled(&name, &profile.name, true)?,
         PluginCommand::Disable { name, profile } => {
@@ -208,18 +210,22 @@ pub(super) async fn run_plugin(command: PluginCommand) -> Result<()> {
         PluginCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
             let store = profile.plugins();
-            let (changes, _) = profile.update_shares(|shares| store.remove(&name, shares))?;
+            let (changes, _, followed) =
+                follow::update_shares(&profile, |shares| store.remove(&name, shares))?;
             println!("profile '{}': removed plugin '{name}'", profile.name);
             print_changes(&changes.lines);
+            print_followed(&profile, &followed);
         }
     }
     Ok(())
 }
 
 fn set_plugin_enabled(name: &str, profile: &str, enabled: bool) -> Result<()> {
+    use proofkin::workers::follow;
     let profile = Profile::open(profile)?;
     let store = profile.plugins();
-    let (changes, _) = profile.update_shares(|shares| store.set_enabled(name, enabled, shares))?;
+    let (changes, _, followed) =
+        follow::update_shares(&profile, |shares| store.set_enabled(name, enabled, shares))?;
     println!(
         "profile '{}': plugin '{name}' is {}",
         profile.name,
@@ -232,6 +238,7 @@ fn set_plugin_enabled(name: &str, profile: &str, enabled: bool) -> Result<()> {
     for line in changes.lines {
         println!("  {line}");
     }
+    print_followed(&profile, &followed);
     Ok(())
 }
 

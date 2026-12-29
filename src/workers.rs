@@ -26,13 +26,17 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{Agent, Network};
+use crate::factory::deploy::folders_changed;
 use crate::factory::memory;
+use crate::factory::store::{FolderChange, FolderHow};
 use crate::llm::{Access, Provider};
-use crate::profile::{InstanceProcess, Profile, ProfileConfig, validate_name};
+use crate::profile::{InstanceProcess, Profile, ProfileConfig, same_folder, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::store::{FileLock, write_atomic_private};
 use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
+
+pub mod follow;
 
 /// Longest role, in characters (it goes into every task's prompt).
 pub const MAX_ROLE_CHARS: usize = 200;
@@ -106,6 +110,13 @@ pub fn create(
     let role = role_given(spec.role.as_deref())?;
     let providers = providers_given(owner, &spec.providers)?;
     check_workiq(owner, spec.workiq)?;
+    // Held until the worker has its copies: a change of the owner's folders reaches them before
+    // or after, not in between. (A deployment, which gives no folders here, holds it already.)
+    let _folders = if spec.folders.is_empty() {
+        None
+    } else {
+        Some(FileLock::acquire(&owner.shares_path())?)
+    };
     let folders = folders_given(owner, &spec.folders)?;
     let worker = owner.create_digital_worker(name, role)?;
     finish(
@@ -675,6 +686,61 @@ pub fn folders(worker: &Profile) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether the owner whose shared folders are `owners` shares `folder` of a worker's: one of
+/// them has its name and its path.
+pub fn shared_by_owner(owners: &ShareStore, folder: &Share) -> bool {
+    owners
+        .get(&folder.name)
+        .is_some_and(|theirs| same_folder(&theirs.path, &folder.path))
+}
+
+/// Takes `folder`, which `owner` doesn't share (see [`shared_by_owner`]), off its digital
+/// worker `name`, and out of what the worker's allowlist lets its owner give it tasks in. Its
+/// files stay. Unlike an [`edit`] of the folders, it is also for a worker that runs a factory
+/// agent's release: it only takes away what its owner no longer stands behind, and the
+/// deployment and its record lose the folder too.
+pub fn take_off(owner: &Profile, name: &str, folder: &str) -> Result<Edited> {
+    let found = worker_of(owner, name)?;
+    // Held from the first read to the last save, as an edit does: the owner's first, as when a
+    // worker follows a change of them.
+    let _owners = FileLock::acquire(&owner.shares_path())?;
+    let _shares = FileLock::acquire(&found.shares_path())?;
+    let worker = worker_of(owner, name)?;
+    ensure!(
+        folder != DATA_SHARE,
+        "'{DATA_SHARE}' is {name}'s own data folder, which stays"
+    );
+    let mut shares = worker.shares()?;
+    let taken = shares
+        .get(folder)
+        .with_context(|| format!("{name} has no folder '{folder}'"))?;
+    ensure!(
+        !shared_by_owner(&owner.shares()?, taken),
+        "you share folder '{folder}': to take it off {name}, change the folders {name} works in"
+    );
+    shares.remove(folder)?;
+    let change = FolderChanges {
+        added: Vec::new(),
+        removed: vec![folder.to_owned()],
+        shares,
+    };
+    let gone = FolderChange::new(folder, FolderHow::Removed, "taken off by its owner");
+    let before = Before::read(vec![worker.shares_path()])?;
+    worker
+        .update_trust(|trust| {
+            change.grant(trust, &owner.name);
+            change.shares.save(&worker.shares_path())?;
+            folders_changed(owner, &worker, &[gone], &owner.name)
+                .context("recording it on its deployment")
+        })
+        .map_err(|error| before.put_back(error))?;
+    Ok(Edited {
+        worker,
+        changes: vec![format!("folder {folder} removed")],
+        read_on_start: false,
+    })
 }
 
 /// Deletes `owner`'s digital worker `name`: its identity, provider homes and

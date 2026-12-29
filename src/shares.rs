@@ -483,11 +483,25 @@ impl ShareStore {
         data: PathBuf,
         change: impl FnOnce(&mut ShareStore) -> Result<T>,
     ) -> Result<(T, ShareStore)> {
+        let (out, store, ()) = Self::update_then(path, data, change, |_, _| ())?;
+        Ok((out, store))
+    }
+
+    /// [`ShareStore::update`], then `then` with the shares as they were and as they were saved,
+    /// still holding their lock, so what follows from two changes happens in their order.
+    pub(crate) fn update_then<T, U>(
+        path: &Path,
+        data: PathBuf,
+        change: impl FnOnce(&mut ShareStore) -> Result<T>,
+        then: impl FnOnce(&ShareStore, &ShareStore) -> U,
+    ) -> Result<(T, ShareStore, U)> {
         let _lock = crate::store::FileLock::acquire(path)?;
-        let mut store = Self::load(path, data)?;
+        let before = Self::load(path, data)?;
+        let mut store = before.clone();
         let out = change(&mut store)?;
         store.save(path)?;
-        Ok((out, store))
+        let followed = then(&before, &store);
+        Ok((out, store, followed))
     }
 
     /// Shares `path` (an existing folder) as `name`, replacing a share of that name

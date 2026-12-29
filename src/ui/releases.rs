@@ -107,6 +107,7 @@ pub(super) fn deployment_view(s: &Shared, d: &DeploymentRecord) -> Value {
         "previous_version": d.previous_version,
         "canary": d.canary,
         "folders": d.folders,
+        "followed": d.followed,
         "budgets": d.budgets,
         "note": d.note,
         "at": d.at,

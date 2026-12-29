@@ -3352,6 +3352,10 @@ async fn start_inner(
             "/api/workers/{name}",
             delete(workers::delete).patch(workers::edit),
         )
+        .route(
+            "/api/workers/{name}/folders/{folder}",
+            delete(workers::take_off),
+        )
         .route("/api/workers/{name}/start", post(workers::start))
         .route("/api/workers/{name}/stop", post(workers::stop))
         .route("/api/workers/{name}/pause", post(workers::pause))

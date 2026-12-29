@@ -1608,6 +1608,9 @@ textarea { resize: vertical; }
 .worker-signin-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .worker-signin-row select { min-width: 0; max-width: 100%; }
 .worker-restart { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; font-size: 12.5px; }
+.worker-unshared { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
+.worker-unshared > span { min-width: 0; }
+.worker-unshared > .form-error { flex-basis: 100%; }
 .worker-release { display: grid; justify-items: start; gap: 8px; }
 .worker-release > p { margin: 0; }
 .worker-memory { display: flex; flex-direction: column; gap: 12px; }

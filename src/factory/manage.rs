@@ -331,8 +331,8 @@ async fn host(
     ))
 }
 
-/// [`deploy::deploy`], its refusal of a release that names no folders saying the flag that
-/// names them (the web UI's words name none).
+/// [`deploy::deploy`], its refusal of a deployment without folders saying the flag that names
+/// them (the web UI's words name none).
 fn deploy_as_asked(
     profile: &Profile,
     addr: EndpointAddr,
@@ -341,7 +341,7 @@ fn deploy_as_asked(
     ask: &DeployAsk,
 ) -> Result<deploy::Placed> {
     deploy::deploy(profile, addr, allowlist, name, ask).map_err(|e| {
-        if e.to_string() == deploy::no_folders(name) {
+        if e.to_string().ends_with(deploy::PICK_A_FOLDER) {
             invalid(format!("{e} (--folders A,B)"))
         } else {
             e

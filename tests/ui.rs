@@ -27202,6 +27202,23 @@ fn a_digital_workers_row_says_what_it_has_and_its_more_menu_acts_on_it() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #4327: a digital worker's row and its Edit… warn of each folder its owner doesn't share,
+/// as text, and of no other. Take it off is busy while it runs, says beside the folder why it
+/// failed, and then both show the folders the worker has now, with the dialog's other edits kept.
+#[test]
+fn a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/worker_folders.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the web UI's worker tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #2565: the confirm dialog is an alertdialog with no "Are you sure?" or "OK" of its
 /// own, and a confirmation without its own title or action label throws; an irreversible one
 /// starts on Cancel, any other on its action. A changed form dialog asks "Discard …?" before

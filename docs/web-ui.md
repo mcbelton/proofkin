@@ -328,6 +328,19 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   - **The row's details line** names what the worker has, each part only when set, such as
     "Work IQ · MCP: workiq (desk) · memory: glossary (+lessons) · models: its own · squads:
     #a, #b", each with a tooltip.
+  - **Its folders follow yours.** Each worker that has a folder of yours follows your changes to
+    it, at no more access than yours: its checks and task limit (**Settings › Shared folders
+    and checks**), its MCP servers (**Tools**), unlinking its repository, and what you change
+    with [`proofkin share`](commands.md). An MCP server or tool the folder no longer
+    offers goes from the worker's copy, and one you pause is paused there until you resume it.
+    One you add isn't added to it, and raising your access doesn't raise a worker's. The feed
+    names the workers changed. A running worker applies it within seconds, and one that isn't
+    running has it when it next starts. As a worker starts, a copy that still has more access
+    than your share drops to yours, and the feed says so.
+  - **A folder you don't share** shows "you don't share desk: it shares it on its own
+    (path)" on the worker's row and in **Edit…**, with **Take it off**, which removes the
+    share and leaves the files. (A worker made before this, or given a folder from a
+    terminal with `--profile`, can have one.)
   - **More…** has **Chat with it**, **Give it a task** (**Run task**, set to run on it),
     **Open its log**, **Show its data folder's path** (with **Copy path**), **Open its audit
     log** and **Delete…** (once you type its name; it leaves your allowlist and squads).
@@ -1498,7 +1511,8 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/state` | The page snapshot, including task summaries, peer listings, feed, approvals and run links |
 | `GET /api/skills` | Skills with their sharing scopes and agent definitions |
 | `PATCH /api/workers/{name}` | Changes a digital worker's role, providers, folders, Work IQ use, memory or start with its owner, all that is asked or nothing ([what it takes and refuses](accounts-and-profiles.md)) |
-| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders, MCP servers by folder (names only), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs |
+| `GET /api/workers` | Digital workers, sign-ins and folders. Only the New worker and Edit… dialogs add `?accounts=true`, which waits up to 20 seconds for a refresh and looks up current GitHub CLI accounts when needed. Each worker has its role, providers, models, folders (`folder_shares` also has each one's path and whether its owner shares it), MCP servers by folder (names only), Work IQ use, memory, squads, data folder and, for a factory agent's worker, the agent and release it runs. A folder the worker shares that you don't is listed too |
+| `DELETE /api/workers/{name}/folders/{folder}` | Takes a folder its owner doesn't share off one digital worker; its files stay ([what it refuses](accounts-and-profiles.md)) |
 
 After authentication, `GET /api/state` and `GET /api/skills` serve published snapshots
 without waiting for a lock or a peer, even while plans run (#3688). The exceptions:

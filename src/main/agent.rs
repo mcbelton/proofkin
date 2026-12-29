@@ -163,6 +163,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         )
     };
     let local = TaskContext::new(args.access, std::path::absolute(&args.workspace)?);
+    // A digital worker takes no task with more access in a folder than its owner allows there
+    // now (#4327), however it is started.
+    let lowered = proofkin::workers::follow::at_start(&profile)
+        .context("could not check this digital worker's shared folders against its owner's")?;
     let shares = profile.shares()?;
     // Test only: the UX check's stand-in peers (e2e/), allowlisted before the agent loads its
     // allowlist. Only a build with the test-peers feature has them.
@@ -354,6 +358,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         profile.data_folder(),
         Duration::from_secs(2),
     );
+    for note in lowered {
+        agent.report_worker_control(note.warn, note.text);
+    }
     // What the factory publishes can change (the web UI, the command line): peers hear of it.
     agent.watch_catalog(Duration::from_secs(3));
     // Model settings changed while it runs (the CLI, the owner's) apply right away; so does
@@ -568,6 +575,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         _ => None,
     };
     agent.watch_peer_control_commands(profile.clone(), workers.clone());
+    if profile.config.owner.is_none() {
+        agent.watch_worker_folders(profile.clone(), Duration::from_secs(2));
+    }
     if let Some(workers) = &workers {
         for (name, started) in workers.start_all() {
             match started {

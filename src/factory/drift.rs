@@ -8,7 +8,8 @@
 //! A due run that can't start because another evaluation runs is tried again every two
 //! minutes for an hour, then counted as missed. One with nothing to evaluate (no deployment
 //! runs the active release, its worker isn't running, it would go over the deployment's
-//! tasks a day) is skipped: it counts neither as a pass nor as a failure.
+//! tasks a day, or its owner's folders no longer offer an MCP server or tool it asks for) is
+//! skipped: it counts neither as a pass nor as a failure.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,17 +17,19 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local};
 
+use crate::factory::blueprint::Blueprint;
 use crate::factory::deploy::{self, Host};
 use crate::factory::release;
 use crate::factory::report::{EvalState, Evaluation, Tally};
 use crate::factory::store::{
-    DeployState, DriftOutcome, DriftRun, DriftWatch, FactoryStore, Lifecycle, now,
+    DeployState, DeploymentRecord, DriftOutcome, DriftRun, DriftWatch, FactoryStore, Lifecycle, now,
 };
 use crate::factory::{conflict, invalid, not_found, runner};
 use crate::ops::{IncidentEvent, IncidentKind, OpsStore, Sample};
 use crate::profile::Profile;
 use crate::runs::unix_now;
 use crate::schedule::When;
+use crate::shares::ShareStore;
 use crate::workers::Process;
 
 /// The most failed runs in a row a watch may wait for before it opens an incident.
@@ -207,6 +210,48 @@ pub fn due(watch: &DriftWatch, now: &DateTime<Local>) -> bool {
             .is_none_or(|retry| retry <= *now)
 }
 
+/// Why a release (of blueprint `bp`, made at `made`) can't be compared with what passed its
+/// gate: its owner's `folders` no longer offer an MCP server or tool it asks for, which its
+/// `deployment` followed. Its cases would fail for that, not for a drift.
+fn not_offered(
+    bp: &Blueprint,
+    made: &str,
+    deployment: &DeploymentRecord,
+    folders: &ShareStore,
+) -> Option<String> {
+    bp.capabilities.mcp.iter().find_map(|ask| {
+        // As the evaluation's folder gets it (see `runner::folder`).
+        let offer = bp
+            .deploy
+            .folders
+            .iter()
+            .filter_map(|f| folders.get(f))
+            .find_map(|f| f.mcp.get(&ask.server));
+        let gone = match offer {
+            None => format!("MCP server {}", ask.server),
+            Some(offer) if offer.paused || offer.plugin_off => {
+                format!("MCP server {}", ask.server)
+            }
+            Some(offer) if ask.tools.iter().any(|t| t == "*") => {
+                let lost_tools = deployment.followed.iter().any(|c| {
+                    c.server.as_ref() == Some(&ask.server) && c.at.as_str() >= made
+                });
+                if offer.tools.is_empty() || !lost_tools {
+                    return None;
+                }
+                format!("some tools of MCP server {}", ask.server)
+            }
+            Some(offer) => {
+                let tool = ask.tools.iter().find(|t| !offer.allows_tool(t))?;
+                format!("tool {tool} of MCP server {}", ask.server)
+            }
+        };
+        Some(format!(
+            "its owner's folders no longer offer {gone}, which its release asks for: offer it again, or release a version without it"
+        ))
+    })
+}
+
 /// A run that didn't evaluate anything, and why.
 fn skipped(version: &str, worker: &str, why: String) -> DriftRun {
     DriftRun {
@@ -381,6 +426,10 @@ async fn evaluate(
     }
     let release = release::load(&store, name, &version)?;
     let bp = release::blueprint_of(&store, name, &version)?;
+    let folders = host.owner.shares()?;
+    if let Some(why) = not_offered(&bp, &release.manifest.created, deployment, &folders) {
+        return Ok(skipped(&version, &worker, why));
+    }
     let build = release::build_of(&store, name, &version)?;
     // Every case once, the built-in attacks too: what its tasks a day must still fit.
     let runs = runner::cases(&bp, &Default::default(), &store.evaluation_dir()).len() as u32;
@@ -405,7 +454,6 @@ async fn evaluate(
         host.supervisor.start(&worker)?;
     }
     let started = now();
-    let folders = host.owner.shares()?;
     let setup = runner::prepare_canary(
         &store,
         runner::CanaryRequest {
@@ -616,6 +664,7 @@ pub async fn drive(host: Arc<Host>, changed: Arc<dyn Fn(&str) + Send + Sync>, no
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::factory::store::{FolderChange, FolderHow};
 
     fn watch(when: &str, since: &str) -> DriftWatch {
         DriftWatch {
@@ -650,6 +699,62 @@ mod tests {
         w.retry = None;
         w.enabled = false;
         assert!(!due(&w, &now) && next_run(&w).is_none(), "paused");
+    }
+
+    #[test]
+    fn a_run_is_skipped_for_what_its_owners_folders_no_longer_offer_and_only_for_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = crate::factory::blueprint::tests::sample();
+        let mut deployment: DeploymentRecord = serde_json::from_value(serde_json::json!({
+            "worker": "fin-analyst", "version": "1.0.0", "state": "running", "folders": ["reports"]
+        }))
+        .unwrap();
+        let folders = |tools: Option<&[&str]>| {
+            let mut folders = ShareStore::default();
+            folders
+                .add("reports", dir.path(), crate::llm::Access::ReadOnly)
+                .unwrap();
+            if let Some(tools) = tools {
+                let mut pdf = crate::mcp::McpServer::local("pdf", Vec::new());
+                pdf.tools = tools.iter().map(|&t| t.to_owned()).collect();
+                folders.add_mcp("reports", "pdf", pdf).unwrap();
+            }
+            folders
+        };
+        let made = "2026-11-24T09:15:00Z";
+        let why = |value: &serde_json::Value, deployment: &DeploymentRecord, tools| {
+            let bp = crate::factory::blueprint::from_value(value).unwrap();
+            not_offered(&bp, made, deployment, &folders(tools))
+        };
+        // It asks for tool read_pdf.
+        for offered in [&["read_pdf"][..], &[]] {
+            assert_eq!(why(&value, &deployment, Some(offered)), None);
+        }
+        let tool = why(&value, &deployment, Some(&["search_pdf"])).unwrap();
+        assert!(tool.contains("no longer offer tool read_pdf of MCP server pdf"));
+        let server = why(&value, &deployment, None).unwrap();
+        assert!(server.contains("no longer offer MCP server pdf"));
+        let mut paused = folders(Some(&["read_pdf"]));
+        let pause = |pdf: &mut crate::mcp::McpServer| {
+            pdf.paused = true;
+            Ok(())
+        };
+        paused.edit_mcp("reports", "pdf", pause).unwrap();
+        let bp = crate::factory::blueprint::from_value(&value).unwrap();
+        assert_eq!(not_offered(&bp, made, &deployment, &paused), Some(server));
+
+        // It asks for every tool: some may have been all it had as it was evaluated.
+        value["capabilities"]["mcp"][0]["tools"] = serde_json::json!(["*"]);
+        assert_eq!(why(&value, &deployment, Some(&["read_pdf"])), None);
+        let mut change = FolderChange::new("reports", FolderHow::Narrowed, "fewer tools");
+        change.server = Some("pdf".into());
+        change.at = "2026-11-24T09:14:59Z".into();
+        deployment.followed = vec![change];
+        assert_eq!(why(&value, &deployment, Some(&["read_pdf"])), None);
+        deployment.followed[0].at = made.into();
+        let some = why(&value, &deployment, Some(&["read_pdf"])).unwrap();
+        assert!(some.contains("no longer offer some tools of MCP server pdf"));
+        assert_eq!(why(&value, &deployment, Some(&[])), None);
     }
 
     /// A failed run says what its gate missed once, without its one model before each reason.

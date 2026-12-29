@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::factory::build::Build;
 use crate::factory::report::{self, Evaluation};
-use crate::llm::Provider;
+use crate::llm::{Access, Provider};
 use crate::profile::{Profile, validate_name};
 use crate::store::{FileLock, write_atomic};
 
@@ -299,6 +299,10 @@ pub struct DeploymentRecord {
     /// The shared folders it works in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
+    /// How its folders followed its owner's since, oldest first (#4327): a later upgrade or
+    /// rollback gives back none of it. A folder given again starts over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<FolderChange>,
     /// Its budgets, where its owner changed the release's (see [`crate::factory::deploy`]).
     #[serde(
         default,
@@ -311,6 +315,86 @@ pub struct DeploymentRecord {
     /// When it last changed.
     #[serde(default)]
     pub at: String,
+}
+
+impl DeploymentRecord {
+    /// Whether `folder` went from it, and wasn't given again since.
+    pub fn lost(&self, folder: &str) -> bool {
+        !self.folders.iter().any(|f| f == folder)
+            && self
+                .followed
+                .iter()
+                .any(|c| c.folder == folder && c.how == FolderHow::Removed)
+    }
+
+    /// The most access it keeps in `folder` since its owner's was lowered there, if it was.
+    pub fn most_access(&self, folder: &str) -> Option<Access> {
+        self.followed
+            .iter()
+            .filter(|c| c.folder == folder)
+            .filter_map(|c| c.access)
+            .min()
+    }
+
+    /// Records `changes` of its folders, and returns those it took: not one of a folder it
+    /// doesn't have.
+    pub fn follow(&mut self, changes: &[FolderChange]) -> Vec<FolderChange> {
+        let mut made = Vec::new();
+        for change in changes {
+            if !self.folders.contains(&change.folder) {
+                continue;
+            }
+            if change.how == FolderHow::Removed {
+                self.folders.retain(|f| *f != change.folder);
+            }
+            self.at = change.at.clone();
+            self.followed.push(change.clone());
+            made.push(change.clone());
+        }
+        made
+    }
+}
+
+/// How a deployment's folder changed after its owner's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderHow {
+    /// It isn't the deployment's any more.
+    Removed,
+    /// It is at another path.
+    Moved,
+    /// Its tasks may do less there.
+    Narrowed,
+}
+
+/// A deployment's folder that changed after its owner's (see [`crate::workers::follow`]), or
+/// was taken off its worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderChange {
+    pub folder: String,
+    pub how: FolderHow,
+    /// What changed, in words. It never names a path.
+    pub what: String,
+    /// The most access its tasks have there since, when that was lowered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+    /// The MCP server its tasks lost there, or lost tools of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    pub at: String,
+}
+
+impl FolderChange {
+    pub fn new(folder: &str, how: FolderHow, what: impl Into<String>) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            how,
+            what: what.into(),
+            access: None,
+            server: None,
+            at: now(),
+        }
+    }
 }
 
 /// A change to an agent: who, when, what and why.

@@ -4,7 +4,9 @@
 //! pin changes, and every task it serves gets the release's instructions and skills first.
 //! Its model settings are the release's (the evaluated models only), its memory the
 //! blueprint's, and its folders are shared as its owner shares them, at no more access than
-//! the agent asks for, with only the MCP servers and tools it asks for.
+//! the agent asks for, with only the checks, MCP servers and tools it asks for. When its owner
+//! changes such a folder, the worker's follows (see [`crate::workers::follow`]) and the
+//! deployment's record says how; a later release doesn't give back what went.
 //!
 //! ```text
 //! <worker profile>/release/
@@ -36,13 +38,14 @@ use crate::factory::release::{self, Release, ReleaseState};
 use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::store::{
-    AgentState, Canary, DeployState, DeploymentRecord, FactoryStore, Lifecycle, now, read_json,
-    write_json,
+    AgentState, Canary, DeployState, DeploymentRecord, FactoryStore, FolderChange, FolderHow,
+    Lifecycle, now, read_json, write_json,
 };
 use crate::factory::{capabilities, conflict, invalid, not_found, routing, runner};
 use crate::llm::{Access, LlmTask, Provider};
 use crate::profile::Profile;
-use crate::shares::{DATA_SHARE, Share};
+use crate::shares::{DATA_SHARE, Share, ShareStore};
+use crate::store::FileLock;
 use crate::trust::{TrustStore, TrustedPeer};
 use crate::workers::{Process, Supervisor, WorkerSpec};
 
@@ -134,6 +137,95 @@ pub fn pin_of(worker: &Profile) -> Option<Pin> {
 pub fn saved_pin(worker: &Profile) -> Result<Option<Pin>> {
     read_json::<Pin>(&worker.dir.join(RELEASE_DIR).join(PIN_FILE))
         .context("the factory release it runs can't be read")
+}
+
+/// The checks of `theirs`, a folder of its owner's, that its copy `mine` on `worker` gets: all
+/// of them, or those its release asks for when it runs one. Of a release that can't be read,
+/// only the checks it has already.
+pub(crate) fn followed_checks(
+    worker: &Profile,
+    theirs: &Share,
+    mine: &Share,
+) -> BTreeMap<String, String> {
+    let release = match saved_pin(worker) {
+        Ok(None) => return theirs.checks.clone(),
+        Ok(Some(pin)) => {
+            super::reuse::blueprint_in(&worker.dir.join(RELEASE_DIR).join(pin.version))
+        }
+        Err(_) => None,
+    };
+    let asked = release.map_or_else(
+        || mine.checks.keys().cloned().collect(),
+        |bp| bp.capabilities.checks,
+    );
+    only_asked(&theirs.checks, &asked)
+}
+
+/// Those of `checks`, a folder's, that `asked` names.
+fn only_asked(checks: &BTreeMap<String, String>, asked: &[String]) -> BTreeMap<String, String> {
+    checks
+        .iter()
+        .filter(|(name, _)| asked.contains(name))
+        .map(|(name, command)| (name.clone(), command.clone()))
+        .collect()
+}
+
+/// Records `changes` of the folders of `owner`'s digital worker `worker` on the deployment it
+/// runs, in its agent's history and in the audit log, as made `by`. Nothing for a worker that
+/// runs no release, or whose deployment doesn't have the folder.
+pub(crate) fn folders_changed(
+    owner: &Profile,
+    worker: &Profile,
+    changes: &[FolderChange],
+    by: &str,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let agent = match saved_pin(worker) {
+        Ok(None) => return Ok(()),
+        Ok(Some(pin)) => pin.agent,
+        // A deployment's worker has its agent's name.
+        Err(_) => worker.name.clone(),
+    };
+    let has_it = |s: &AgentState| {
+        s.deployment(&worker.name)
+            .is_some_and(|d| changes.iter().any(|c| d.folders.contains(&c.folder)))
+    };
+    let store = FactoryStore::of(owner);
+    if !store.state(&agent)?.is_some_and(|s| has_it(&s)) {
+        return Ok(());
+    }
+    store.update_state(&agent, |s| {
+        let made = s
+            .deployment_mut(&worker.name)
+            .map(|d| d.follow(changes))
+            .unwrap_or_default();
+        for change in made {
+            s.changed(
+                by,
+                format!(
+                    "folder {} of its worker {}: {}",
+                    change.folder, worker.name, change.what
+                ),
+                None,
+            );
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Takes the folders their owner no longer shares, `shares` being all it does, from
+/// `deployment`: ones its worker couldn't follow at the time.
+fn drop_unshared(deployment: &mut DeploymentRecord, shares: &ShareStore) {
+    let gone: Vec<FolderChange> = deployment
+        .folders
+        .iter()
+        .filter(|folder| shares.get(folder).is_none())
+        .map(|folder| FolderChange::new(folder, FolderHow::Removed, "no longer shared"))
+        .collect();
+    deployment.follow(&gone);
 }
 
 /// The tasks a worker whose audit log is `audit` took today (UTC) as release `label`
@@ -390,10 +482,13 @@ pub struct DeployAsk {
     pub by: String,
 }
 
+/// How a refusal of a deployment without folders ends: the web UI's words, which name no flags.
+pub const PICK_A_FOLDER: &str = "pick at least one folder you share";
+
 /// Why agent `name` isn't deployed when neither the deployment nor its release names a folder
-/// it works in (its own data folder doesn't count): the web UI's words, which name no flags.
+/// it works in (its own data folder doesn't count).
 pub fn no_folders(name: &str) -> String {
-    format!("{name}'s release names no folders to work in: pick at least one folder you share")
+    format!("{name}'s release names no folders to work in: {PICK_A_FOLDER}")
 }
 
 /// A deployment made or changed: its record and its worker.
@@ -419,6 +514,9 @@ pub fn deploy(
     ask: &DeployAsk,
 ) -> Result<Placed> {
     let store = FactoryStore::of(owner);
+    // Held until the deployment is recorded: a change of the owner's folders reaches its worker
+    // before or after, not in between.
+    let _folders = FileLock::acquire(&owner.shares_path())?;
     let state = store
         .state(name)?
         .ok_or_else(|| not_found(format!("the factory has no agent '{name}'")))?;
@@ -445,9 +543,22 @@ pub fn deploy(
         )));
     }
     let bp = release::blueprint_of(&store, name, &version)?;
-    let folders = match &ask.folders {
+    let before = state.deployment(name).cloned();
+    // A folder that went from the deployment comes back only when it is named here.
+    let lost = |folder: &String| before.as_ref().is_some_and(|d| d.lost(folder));
+    let folders: Vec<String> = match &ask.folders {
         Some(folders) if !folders.is_empty() => folders.clone(),
-        _ => bp.deploy.folders.clone(),
+        _ => {
+            let (gone, kept): (Vec<String>, Vec<String>) =
+                bp.deploy.folders.iter().cloned().partition(lost);
+            if kept.is_empty() && !gone.is_empty() {
+                return Err(invalid(format!(
+                    "{name} no longer works in {}, which its release names: {PICK_A_FOLDER}",
+                    gone.join(", ")
+                )));
+            }
+            kept
+        }
     };
     if folders.is_empty() {
         return Err(invalid(no_folders(name)));
@@ -506,30 +617,23 @@ pub fn deploy(
         }
     };
     worker.config.start_with_owner = start_with_owner;
-    let before = state.deployment(name).cloned();
     let budgets = before
         .as_ref()
         .map(|d| d.budgets.clone())
         .unwrap_or_default();
-    let target = if ask.canary {
-        DeployState::Canary
-    } else {
-        DeployState::Running
-    };
-    place(
-        owner,
-        &mut worker,
-        &release,
-        &bp,
-        &folders,
-        &budgets,
-        target,
-    )
-    .map_err(|e| conflict(format!("{e:#}")))?;
+    let mut followed = before
+        .as_ref()
+        .map(|d| d.followed.clone())
+        .unwrap_or_default();
+    followed.retain(|c| !(lost(&c.folder) && folders.contains(&c.folder)));
     let record = DeploymentRecord {
         worker: name.to_owned(),
         version: version.clone(),
-        state: target,
+        state: if ask.canary {
+            DeployState::Canary
+        } else {
+            DeployState::Running
+        },
         previous_version: before
             .as_ref()
             .filter(|d| d.version != version)
@@ -537,10 +641,12 @@ pub fn deploy(
             .or_else(|| before.as_ref().and_then(|d| d.previous_version.clone())),
         canary: None,
         folders: folders.clone(),
+        followed,
         budgets,
         note: None,
         at: now(),
     };
+    place(owner, &mut worker, &release, &bp, &record).map_err(|e| conflict(format!("{e:#}")))?;
     let kept = record.clone();
     store.update_state(name, |s| {
         s.deployments.retain(|d| d.worker != kept.worker);
@@ -596,18 +702,19 @@ pub fn effective(release: &Budgets, changed: &Budgets) -> Budgets {
     }
 }
 
-/// Pins `release` (of blueprint `bp`) on `worker`, owned by `owner`, in `state`: its copy of
-/// the release, its pin, role, providers, model settings and memory, and its folders at no
-/// more access than the agent asks for, with only the MCP servers and tools it asks for.
+/// Pins `release` (of blueprint `bp`) on `worker`, owned by `owner`, as `deployment` says (its
+/// folders, budgets and state): its copy of the release, its pin, role, providers, model
+/// settings and memory, and its folders at no more access than the agent asks for or was left
+/// there, with only the checks, MCP servers and tools it asks for. The caller holds the lock of
+/// the owner's shares until the deployment is recorded.
 fn place(
     owner: &Profile,
     worker: &mut Profile,
     release: &Release,
     bp: &Blueprint,
-    folders: &[String],
-    budgets: &Budgets,
-    state: DeployState,
+    deployment: &DeploymentRecord,
 ) -> Result<()> {
+    let folders = &deployment.folders;
     let store = FactoryStore::of(owner);
     let (name, version) = (&release.manifest.agent, &release.manifest.version);
     worker.config.role = Some(role_of(bp));
@@ -638,15 +745,24 @@ fn place(
                             .filter(|t| offer.allows_tool(t))
                             .cloned()
                             .collect();
+                        // A server that lists no tools offers all it has.
+                        if offer.tools.is_empty() {
+                            continue;
+                        }
+                        let tools = &offer.tools;
+                        offer
+                            .arg_rules
+                            .retain(|rule| tools.iter().any(|t| t == rule.tool()));
                     }
                     mcp.insert(asked.server.clone(), offer);
                 }
             }
+            let most = deployment.most_access(folder).unwrap_or(access);
             mine.shares.push(Share {
                 name: theirs.name.clone(),
                 path: theirs.path.clone(),
-                max_access: theirs.max_access.min(access),
-                checks: theirs.checks.clone(),
+                max_access: theirs.max_access.min(access).min(most),
+                checks: only_asked(&theirs.checks, &bp.capabilities.checks),
                 worktrees: theirs.worktrees,
                 task_limit: theirs.task_limit,
                 mcp,
@@ -694,8 +810,8 @@ fn place(
             agent: name.clone(),
             version: version.clone(),
             manifest_sha256: release.manifest_sha256.clone(),
-            state,
-            budgets: effective(&bp.budgets, budgets),
+            state: deployment.state,
+            budgets: effective(&bp.budgets, &deployment.budgets),
         },
     )?;
     // The copies it no longer runs go, but the one before (a rollback goes back to it).
@@ -804,6 +920,9 @@ pub fn rollback(
         return Err(invalid("a reason is at most 500 characters"));
     }
     let store = FactoryStore::of(owner);
+    // As in [`deploy`].
+    let _folders = FileLock::acquire(&owner.shares_path())?;
+    let shares = owner.shares()?;
     let state = store
         .state(name)?
         .ok_or_else(|| not_found(format!("the factory has no agent '{name}'")))?;
@@ -848,15 +967,10 @@ pub fn rollback(
         let Ok(mut worker) = crate::workers::worker_of(owner, &deployment.worker) else {
             continue;
         };
-        place(
-            owner,
-            &mut worker,
-            &target,
-            &bp,
-            &deployment.folders,
-            &deployment.budgets,
-            DeployState::Running,
-        )?;
+        let mut now_in = deployment.clone();
+        now_in.state = DeployState::Running;
+        drop_unshared(&mut now_in, &shares);
+        place(owner, &mut worker, &target, &bp, &now_in)?;
         changed.push(deployment.worker.clone());
     }
     let state = store.update_state(name, |s| {
@@ -866,6 +980,7 @@ pub fn rollback(
             .iter_mut()
             .filter(|d| changed.contains(&d.worker))
         {
+            drop_unshared(d, &shares);
             d.previous_version = Some(d.version.clone());
             d.version = version.clone();
             d.state = DeployState::Running;
@@ -1106,6 +1221,9 @@ pub fn settle_canary(
     canary: Canary,
 ) -> Result<(DeploymentRecord, Settled)> {
     let store = FactoryStore::of(owner);
+    // As in [`deploy`].
+    let _folders = FileLock::acquire(&owner.shares_path())?;
+    let shares = owner.shares()?;
     let record = store
         .state(name)?
         .and_then(|s| s.deployment(worker).cloned())
@@ -1124,15 +1242,10 @@ pub fn settle_canary(
         match previous {
             Some(earlier) => {
                 let bp = release::blueprint_of(&store, name, &earlier.manifest.version)?;
-                place(
-                    owner,
-                    &mut profile,
-                    &earlier,
-                    &bp,
-                    &record.folders,
-                    &record.budgets,
-                    DeployState::Running,
-                )?;
+                let mut now_in = record.clone();
+                now_in.state = DeployState::Running;
+                drop_unshared(&mut now_in, &shares);
+                place(owner, &mut profile, &earlier, &bp, &now_in)?;
                 Settled::BackTo(earlier.manifest.version.clone())
             }
             None => {
@@ -1162,6 +1275,7 @@ pub fn settle_canary(
             match &settled {
                 Settled::Running => d.state = DeployState::Running,
                 Settled::BackTo(earlier) => {
+                    drop_unshared(d, &shares);
                     d.state = DeployState::RolledBack;
                     d.previous_version = Some(version.clone());
                     d.version = earlier.clone();
@@ -1416,6 +1530,18 @@ mod tests {
     /// alice (in a temporary home) with releases 1.0.0 and 1.0.1 of fin-analyst, and
     /// `workers` of hers pinned to 1.0.1 in its canary (1.0.0 before it, with `previous`).
     fn deployed(workers: &[&str], previous: bool) -> (tempfile::TempDir, Profile, Fixture) {
+        let canary = |worker: &str| DeploymentRecord {
+            worker: worker.into(),
+            version: "1.0.1".into(),
+            state: DeployState::Canary,
+            previous_version: previous.then(|| "1.0.0".into()),
+            canary: None,
+            folders: Vec::new(),
+            followed: Vec::new(),
+            budgets: Budgets::default(),
+            note: None,
+            at: now(),
+        };
         let home = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(home.path(), "alice").unwrap();
         owner.save().unwrap();
@@ -1458,16 +1584,7 @@ mod tests {
                 agents: Vec::new(),
             });
             trust.save(&worker.trust_path()).unwrap();
-            place(
-                &owner,
-                &mut worker,
-                &release,
-                &bp,
-                &[],
-                &Budgets::default(),
-                DeployState::Canary,
-            )
-            .unwrap();
+            place(&owner, &mut worker, &release, &bp, &canary(name)).unwrap();
             let pinned = Deployed::of(&worker, None).unwrap().current().unwrap();
             assert_eq!(
                 (pinned.label(), pinned.state),
@@ -1476,19 +1593,7 @@ mod tests {
         }
         store
             .update_state("fin-analyst", |s| {
-                for name in workers {
-                    s.deployments.push(DeploymentRecord {
-                        worker: (*name).into(),
-                        version: "1.0.1".into(),
-                        state: DeployState::Canary,
-                        previous_version: previous.then(|| "1.0.0".into()),
-                        canary: None,
-                        folders: Vec::new(),
-                        budgets: Budgets::default(),
-                        note: None,
-                        at: now(),
-                    });
-                }
+                s.deployments.extend(workers.iter().map(|w| canary(w)));
                 Ok(())
             })
             .unwrap();

@@ -817,7 +817,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         "the token is only in gh's environment: {sent}"
     );
 
-    let shares = unlink(&profile, "app", true).unwrap();
+    let (shares, _) = unlink(&profile, "app", true).unwrap();
     assert!(shares.get("app").is_none() && !repo.path.exists());
     assert!(
         RepoStore::load(&profile.repos_path())

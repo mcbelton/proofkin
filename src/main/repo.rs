@@ -719,7 +719,7 @@ pub(super) async fn add_detected_checks(
         return Ok(());
     }
     let added: Vec<String> = accepted.keys().cloned().collect();
-    let (checks, _) = profile.update_shares(|shares| {
+    let (checks, _, followed) = proofkin::workers::follow::update_shares(profile, |shares| {
         let mut checks = shares
             .get(name)
             .map(|s| s.checks.clone())
@@ -737,6 +737,7 @@ pub(super) async fn add_detected_checks(
         added.join(", "),
         checks.join(", ")
     );
+    print_followed(profile, &followed);
     Ok(())
 }
 
@@ -981,8 +982,9 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            unlink(&profile, &name, delete)?;
+            let (_, followed) = unlink(&profile, &name, delete)?;
             println!("profile '{}': unlinked {name}", profile.name);
+            print_followed(&profile, &followed);
         }
         RepoCommand::Lessons {
             setting,

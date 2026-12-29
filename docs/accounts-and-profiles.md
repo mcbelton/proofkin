@@ -659,6 +659,36 @@ What a digital worker is, and what it does:
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
   `--folder` ones, which the worker shares as the owner does: same path, most access and
   checks) and the worker on the owner (chat only). Widen either with `peers allow`.
+- **Its folders follow yours** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)). When
+  you change a folder you share, with a command or in the web UI, each of your workers that
+  shares it under the same name and at the same path changes too:
+  - You stop sharing it: it goes from the worker. You move it: it moves on the worker.
+  - You lower its most access: the worker gets the lower of its own and yours. Raising yours
+    never raises a worker's.
+  - Its checks, worktrees or task limit change: the worker's become the same. Worktrees off
+    also turns off the worker's pull request steps there.
+  - You remove an MCP server, or a tool of one: it goes from the worker's copy too. A server
+    replaced by a different one under its name counts as removed. One you add isn't added to
+    the worker.
+  - You limit an MCP server more: the worker's copy takes the limit. That is so for the other
+    people's peers that may use it as you, the least access it needs and the rules on its
+    arguments. Loosening yours never loosens a worker's.
+  - You pause an MCP server, or turn its plugin off: it is paused on the worker too, until you
+    resume it or turn the plugin on again.
+  - A worker that runs a factory agent's release gets only the checks its release asks for, and
+    [its deployment](agent-factory.md#9-deployments-canary-and-rollback) records what changed.
+
+  The copy's other settings stay, and so do the worker's data folder and a folder of the same
+  name at another path. The command's output, the web UI's answer and your agent's feed say
+  which workers changed. They also name a worker that couldn't be changed, and why: the
+  others still are. Fix what it says, then change that worker's own folders with
+  `proofkin share` or `proofkin mcp` and `--profile <worker>`.
+- **At each start**, however it is started, a worker compares its folders with yours of the
+  same name and path. One with more access than you allow there is lowered to yours before
+  the worker takes a task, and your agent's feed says so. A worker that runs a factory agent's
+  release also loses the MCP servers and tools your folder no longer offers, takes your
+  tighter limits on the others, and pauses those you paused. A folder you don't share stays as
+  it is. If the worker can't compare or lower them, it doesn't start, and says why.
 - **Run by its owner:** a worker that starts with its owner (`--start-with-owner`, or
   started from the web UI) runs as a background agent of the owner's agent, with the
   providers it was created with, and dials it. Its output is in `agent.log` in its
@@ -714,6 +744,24 @@ What a digital worker is, and what it does:
     role, providers, memory or a folder added.
   - The feed, and the worker's audit log (kind `worker_edit`), say what changed. The audit
     log also says who changed it.
+- **Folders only the worker shares** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)):
+  a worker can have a folder its owner doesn't share, such as one added on the worker's own
+  profile or one its owner stopped sharing. In `GET /api/workers`, each worker's
+  `folder_shares` gives the `name` and `path` of its folders, besides its data folder, and
+  `shared_by_owner`: whether one of the owner's shared folders has the same name and path.
+  - In the web UI, the worker's row and its **Edit…** warn "you don't share desk: it shares it on
+    its own (path)", with **Take it off**, which takes effect at once, without **Save**. What
+    else you changed in **Edit…** stays. If it can't be taken off, the reason shows beside the
+    folder.
+  - `DELETE /api/workers/{name}/folders/{folder}` takes such a folder off that worker only. Its
+    files stay where they are, and the worker's allowlist no longer lets its owner give it tasks
+    there. A running worker applies it within seconds. The answer, the feed and the audit log
+    are as for a change.
+  - It refuses a worker that isn't yours, a folder the worker doesn't have, its data folder
+    and a folder you share: for that one, change the worker's `folders`.
+  - It also works on a worker that runs a factory agent's release. The folder goes from its
+    [deployment](agent-factory.md#9-deployments-canary-and-rollback) too, whose record says so,
+    and a later upgrade or rollback doesn't bring it back.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its

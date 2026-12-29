@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "DEPLOYED-FOLDERS-FOLLOW-4327",
+      "area": "agent factory",
+      "claim": "A digital worker that runs a factory agent's release follows its owner's changes to the folders it works in, at no more than the agent's access, and its deployment records them (issue #4327). A folder no longer shared, or taken off the worker, goes from the deployment too, and a moved one moves; a folder never gets more access, or other checks and MCP servers, than its release asks for, nor more access than its owner's. The deployment's record says which folder changed, how (removed, moved or narrowed) and when, and the agent's history who made the change; the record names no path. A worker that starts with more access than its owner's folder, or with MCP servers or tools the folder no longer offers, is lowered first, and its deployment records that too; an MCP server its owner paused is paused on it. An upgrade or a rollback after it brings back no removed folder, old path or higher access, nor an MCP server or tool no longer offered; a removed folder comes back only when a deployment names it. A drift watch whose release asks for an MCP server or tool its owner's folders no longer offer, or have paused, skips its run and says why, instead of counting it as failed.",
+      "tests": [
+        "factory::a_folder_its_owner_stops_sharing_goes_from_a_factory_agents_deployment",
+        "factory::a_folder_its_owner_moves_moves_in_a_factory_agents_deployment_at_the_agents_access",
+        "factory::a_folder_its_owner_narrows_stays_narrowed_in_a_factory_agents_deployment",
+        "factory::a_factory_worker_lowered_as_it_starts_updates_its_deployment",
+        "factory::an_mcp_server_its_owner_stops_offering_stays_off_a_factory_agents_deployment",
+        "factory::a_factory_worker_gets_no_more_than_its_release_asks_when_its_owner_offers_more",
+        "factory::a_factory_workers_checks_follow_its_owners_only_where_its_release_asks_for_them",
+        "factory::a_folder_taken_off_a_factory_worker_goes_from_its_deployment_for_good",
+        "factory::an_upgrade_after_a_removal_brings_the_folder_back_only_when_it_is_named",
+        "factory::a_rollback_after_a_removal_brings_back_no_folder_path_or_access",
+        "lib::factory::drift::a_run_is_skipped_for_what_its_owners_folders_no_longer_offer_and_only_for_that"
+      ]
+    }
+  ]
+}

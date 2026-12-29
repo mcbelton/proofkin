@@ -547,7 +547,26 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   agent file and skills are copied into the worker's profile and verified by hash when it
   starts; every task it runs gets them first, so it works by its instructions, not only a
   200-character role. Its model settings follow the release's policy and its folders are
-  shared as the owner shares them. Peers see `[agent fin-analyst 1.2.0 of alice]`.
+  shared as the owner shares them, at the agent's access and never above the owner's, with at
+  most the access, checks and MCP tools the release asks for. Peers see
+  `[agent fin-analyst 1.2.0 of alice]`.
+- **Its folders follow the owner's**
+  ([#4327](https://github.com/mcbelton/proofkin/issues/4327)), as
+  [any digital worker's do](accounts-and-profiles.md#digital-workers), but never get more than
+  the release asks for:
+  - The deployment's record keeps each change that took something away or moved a folder: which
+    folder, how (`removed`, `moved` or `narrowed`), what and when. It names no path. The
+    agent's history and the audit log have the same line, with who changed it.
+  - It records a folder [taken off its worker](accounts-and-profiles.md#digital-workers) too,
+    and what the worker lost as it started: access its owner no longer allows, or an MCP
+    server or tool the owner's folder no longer offers.
+  - A later upgrade or rollback gives none of it back. A removed folder comes back only when a
+    deployment names it (`--folders`, or its folders in the web UI). A lowered access stays the
+    most the deployment gets in that folder, even when the owner raises theirs again, until the
+    folder is removed and named again.
+  - An upgrade is refused while its release asks for access, a check or an MCP tool that one of
+    its folders doesn't offer, as any deployment is. A rollback isn't: its worker gets what the
+    folders still offer.
 - If a provider fails during a task, the deployment falls back to another passing candidate
   in the release's order, without using an attempt or discarding work already done. The
   signed result and the audit name the requested route, its redacted error, and the route
@@ -790,7 +809,9 @@ and runs as it would have, with no message and no `agent=`.
   of monitor `factory:fin-analyst`; `fail_after` failed runs in a row open an ops incident
   that alerts the owner with the failing cases, and a run that passes closes it. A run its
   worker can't take (busy, stopped, nothing deployed) is tried again for an hour, then
-  skipped: it counts neither way.
+  skipped: it counts neither way. A run is also skipped, and says why, while the release asks
+  for an MCP server or tool the owner's folders no longer offer, or have paused: its cases
+  would fail for that, not for a drift.
 - **Failure monitoring** is off until the owner turns it on for an agent
   (`PUT /api/factory/agents/{name}/monitoring` with `{"enabled": true}`). The first call
   only answers `confirm_needed` with its **budget impact**: it makes no model calls; what it

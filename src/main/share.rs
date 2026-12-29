@@ -368,8 +368,24 @@ pub(super) fn share_extras(share: &proofkin::shares::Share) -> String {
     extras
 }
 
+/// Says what a change of `profile`'s shared folders came to on its digital workers: here, and
+/// in its agent's feed.
+pub(super) fn print_followed(profile: &Profile, followed: &proofkin::workers::follow::Followed) {
+    for note in followed.notes() {
+        if note.warn {
+            eprintln!("{}", note.text);
+        } else {
+            println!("{}", note.text);
+        }
+    }
+    if let Err(e) = followed.tell(profile) {
+        eprintln!("could not have your agent say it in its feed: {e:#}");
+    }
+}
+
 pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
     use proofkin::shares::{parse_checks, parse_task_limit};
+    use proofkin::workers::follow;
     match command {
         ShareCommand::Add {
             name,
@@ -383,7 +399,7 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let checks = parse_checks(&checks)?;
             let tasks = tasks.as_deref().map(parse_task_limit).transpose()?;
-            let (_, shares) = profile.update_shares(|shares| {
+            let (_, shares, followed) = follow::update_shares(&profile, |shares| {
                 shares.add_with(&name, &path, access, checks, worktrees)?;
                 if let Some(limit) = tasks {
                     shares.set_task_limit(&name, limit)?;
@@ -398,6 +414,7 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
                 share_extras(share),
                 profile.name
             );
+            print_followed(&profile, &followed);
             hint_detected_checks(&profile, &name)?;
         }
         ShareCommand::List { profile } => {
@@ -419,12 +436,14 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let limit = parse_task_limit(&tasks)?;
-            profile.update_shares(|shares| shares.set_task_limit(&name, limit))?;
+            let (_, _, followed) =
+                follow::update_shares(&profile, |shares| shares.set_task_limit(&name, limit))?;
             println!(
                 "profile '{}': '{name}' {}",
                 profile.name,
                 share_tasks_text(limit)
             );
+            print_followed(&profile, &followed);
         }
         ShareCommand::Team {
             name,
@@ -766,13 +785,14 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
         }
         ShareCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
-            profile.update_shares(|shares| {
+            let (_, _, followed) = follow::update_shares(&profile, |shares| {
                 if !shares.remove(&name)? {
                     bail!("profile '{}' shares no folder named '{name}'", profile.name);
                 }
                 Ok(())
             })?;
             println!("profile '{}': stopped sharing '{name}'", profile.name);
+            print_followed(&profile, &followed);
         }
     }
     Ok(())

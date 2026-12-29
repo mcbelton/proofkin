@@ -1142,7 +1142,8 @@ pub fn profiles_root() -> Result<PathBuf> {
     Ok(data_root()?.join("profiles"))
 }
 
-fn same_folder(path: &Path, other: &Path) -> bool {
+/// Whether two paths name one folder, however each is written.
+pub(crate) fn same_folder(path: &Path, other: &Path) -> bool {
     path == other
         || std::path::absolute(path)
             .is_ok_and(|path| std::path::absolute(other).is_ok_and(|other| path == other))

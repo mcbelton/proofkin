@@ -18,6 +18,8 @@ const workerState = {
   // By name, the workers saved with a change they read only when they start: when the process
   // that runs without it started, and whether it is being restarted.
   restarts: new Map(),
+  // By takeOffKey, the folders being taken off a worker (`busy`), and why one wasn't (`error`).
+  takeOffs: new Map(),
 };
 const WORKER_PROVIDERS = ["copilot", "claude", "codex"];
 const WORKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -97,11 +99,17 @@ function renderWorkers() {
     return;
   }
   const focused = list.contains(document.activeElement) ? document.activeElement.id : "";
+  const takenFrom = focused.startsWith("worker-take-off-")
+    ? document.activeElement.closest("li.worker").getAttribute("data-worker") : null;
   list.replaceChildren(...(workerState.list.length ? workerState.list.map(workerNode)
     : [el("li", { class: "empty" }, "Agents of yours that run on your sign-ins and take your tasks. ",
       el("strong", { text: "New worker" }), " creates one.")]));
-  // The row of a deleted worker takes its focused button with it.
-  if (focused) (document.getElementById(focused) ?? $("#add-worker-btn")).focus();
+  if (!focused) return;
+  // A folder taken off takes its button with it: the focus goes on to the row's next one, or its
+  // Edit…. The row of a deleted worker takes its focused button with it.
+  const edit = takenFrom === null ? null : document.getElementById(`worker-edit-${takenFrom}`);
+  (document.getElementById(focused) ?? edit?.closest("li").querySelector(".worker-unshared button")
+    ?? edit ?? $("#add-worker-btn")).focus();
 }
 
 /// What worker `w`'s memory does, in words; "" for one without.
@@ -135,6 +143,67 @@ function workerHasNode(w) {
   if (!parts.length) return null;
   return el("span", { class: "sub worker-has" },
     ...parts.flatMap(([text, title], i) => [...(i ? [" · "] : []), el("span", { text, title })]));
+}
+
+/// The folders worker `w` shares that its owner doesn't, each with its name and path.
+function workerUnshared(w) {
+  return (w.folder_shares ?? []).filter((f) => f.shared_by_owner === false);
+}
+
+function takeOffKey(name, folder) {
+  return `${name}/${folder}`;
+}
+
+/// The warning that worker `w` shares `folder` and its owner doesn't, with its Take it off, in
+/// the worker's row (`at`: "row") or its Edit… ("edit").
+function workerUnsharedNode(w, folder, at) {
+  const { busy = false, error = "" } = workerState.takeOffs.get(takeOffKey(w.name, folder.name)) ?? {};
+  const text = busy ? "Taking it off…" : "Take it off";
+  return el("div", { class: "note worker-unshared" },
+    el("span", {}, el("strong", { text: "Warning: " }),
+      `you don't share ${folder.name}: it shares it on its own (${folder.path})`),
+    el("button", {
+      type: "button", class: "btn small", id: `worker-take-off-${at}-${w.name}/${encodeURIComponent(folder.name)}`,
+      "aria-label": `${text}: ${folder.name}, from ${w.name}`, title: `${w.name} stops sharing it. Its files stay where they are`,
+      ...drawnBusy(busy), onclick: () => takeFolderOff(w.name, folder.name),
+    }, text),
+    error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
+}
+
+/// Takes `folder`, which its owner doesn't share, off worker `name`: its row and its Edit… show
+/// it going, then the folders the worker has now, or beside the folder why it wasn't taken off.
+async function takeFolderOff(name, folder) {
+  const key = takeOffKey(name, folder);
+  if (workerState.takeOffs.get(key)?.busy) return;
+  const show = () => {
+    renderWorkers();
+    renderEditedFolders(name);
+  };
+  workerState.takeOffs.set(key, { busy: true });
+  show();
+  let error = "";
+  try {
+    const route = `/api/workers/${encodeURIComponent(name)}/folders/${encodeURIComponent(folder)}`;
+    keepWorkerAnswer(name, await api(route, { method: "DELETE" }));
+  } catch (err) {
+    error = err.message;
+    // It may be off all the same (a lost reply, another tab), or shared by its owner by now.
+    await loadWorkers().catch(() => {});
+  }
+  const worker = workerState.list.find((w) => w.name === name);
+  const stays = Boolean(worker) && workerUnshared(worker).some((f) => f.name === folder);
+  if (error && stays) workerState.takeOffs.set(key, { error });
+  else workerState.takeOffs.delete(key);
+  show();
+  if (!error) toast(`Took ${folder} off ${name}. Its files stay where they are`);
+  else if (!stays) toast(error, "error");
+}
+
+/// Puts `worker`, as the agent answered a change to worker `name`, in the list.
+function keepWorkerAnswer(name, worker) {
+  workerState.list = workerState.list.map((w) => (w.name === name ? { ...w, ...worker } : w));
+  // A read of the workers that began before this change would put the old one back.
+  loadWorkers.applied = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
 }
 
 /// The first of worker `w`'s providers that it offers now; undefined while it is offline.
@@ -199,6 +268,7 @@ function workerNode(w) {
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
       workerHasNode(w),
+      ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "row")),
       restarting ? el("span", { class: "sub", text: `Starts again at ${stamp(p.restart_at_ms)}, unless you take it offline` }) : null,
       phase === "exited" ? el("details", { class: "worker-log" },
         el("summary", { text: p.code === null || p.code === undefined ? "Why it stopped" : `Why it stopped (exit code ${p.code})` }),
@@ -582,14 +652,19 @@ function shortPath(path, max = 36) {
 }
 
 /// One line for each folder. A shortened path's whole one is its tooltip, the checkbox's
-/// description, and shown under the line while the keyboard is on the checkbox.
-function renderWorkerFolders(picked = []) {
+/// description, and shown under the line while the keyboard is on the checkbox. `has`: the
+/// folders the edited worker has, whether `picked` or not.
+function renderWorkerFolders(picked = [], has = picked) {
   const shared = new Set(workerState.folders.map((f) => f.name));
+  // A release's worker has its warnings in renderWorkerRelease: these checkboxes are hidden.
+  const warned = workerEdit && !workerEdit.start.release ? workerUnshared(workerEdit.start) : [];
+  const unshared = new Map(warned.map((f) => [f.name, f]));
   const choice = (name, about, whole = null) => el("div", { class: "worker-folder" },
     el("label", { class: "check" },
       el("input", { type: "checkbox", value: name, checked: picked.includes(name) || undefined, "aria-describedby": whole?.id }),
       el("span", {}, el("strong", { text: name }), ...about)),
-    whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null);
+    whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null,
+    unshared.has(name) ? workerUnsharedNode(workerEdit.start, unshared.get(name), "edit") : null);
   const choices = [
     ...workerState.folders.map((f, i) => {
       const short = shortPath(f.path);
@@ -598,13 +673,34 @@ function renderWorkerFolders(picked = []) {
         el("span", { class: "mono", text: short, title: cut ? f.path : null, "aria-hidden": cut ? "true" : null })],
       cut ? { id: `worker-folder-path-${i}`, path: f.path } : null);
     }),
-    ...picked.filter((name) => !shared.has(name)).map((name) => choice(name, [el("span", { class: "muted small", text: " · you no longer share it" })])),
+    ...has.filter((name) => !shared.has(name)).map((name) => choice(name,
+      unshared.has(name) ? [] : [el("span", { class: "muted small", text: " · you no longer share it" })])),
   ];
   $("#worker-folders").replaceChildren(...(choices.length
     ? choices
     : [el("span", { class: "muted small" }, "You share no folders besides your data folder. Share one with ",
       el("span", { class: "mono", text: `proofkin share add NAME PATH --profile ${workerState.profile}` }),
       ", or link a repository under Settings › GitHub and the tracker.")]));
+}
+
+/// Shows the folders worker `name` has now in its Edit…, if that is open. What else is chosen
+/// there stays: the other folders' ticks, and every other field.
+function renderEditedFolders(name) {
+  if (workerEdit?.start.name !== name || !$("#worker-dialog").open) return;
+  const now = workerState.list.find((w) => w.name === name);
+  if (!now) return;
+  const { start } = workerEdit;
+  const picked = workerPicks("#worker-folders").filter((f) => now.folders.includes(f) || !start.folders.includes(f));
+  const added = now.folders.filter((f) => !start.folders.includes(f) && !picked.includes(f));
+  workerEdit.start = { ...start, folders: now.folders, folder_shares: now.folder_shares };
+  const box = $(start.release ? "#worker-release" : "#worker-folders");
+  const focused = box.contains(document.activeElement) ? document.activeElement : null;
+  if (start.release) renderWorkerRelease(workerEdit.start);
+  else renderWorkerFolders([...picked, ...added], now.folders);
+  if (!focused) return;
+  const same = focused.id ? document.getElementById(focused.id)
+    : [...box.querySelectorAll("input")].find((i) => i.value === focused.value);
+  (same ?? box.querySelector(".worker-unshared button") ?? box.querySelector("input, button") ?? $("#worker-folders-field")).focus();
 }
 
 /// The topics of the owner's knowledge the edited worker can read, its own (`picked`) first and
@@ -664,6 +760,7 @@ function renderWorkerRelease(w) {
       ["Folders", ["its data folder", ...w.folders].join(", ")],
       ["Memory", memory || "None"],
     ].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "edit")),
     el("button", {
       type: "button", class: "btn small", "aria-label": `Open agent ${release.agent}`,
       onclick: (e) => openFactoryAgent(release.agent, e.currentTarget, "deployments"),
@@ -849,10 +946,8 @@ async function saveWorker() {
       return;
     }
     const { applies_on_start: later, ...worker } = answer;
-    const saved = { ...(workerState.list.find((w) => w.name === name) ?? edit.start), ...worker };
-    workerState.list = workerState.list.map((w) => (w.name === name ? saved : w));
-    // A read of the workers that began before this save would put the old one back.
-    loadWorkers.applied = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
+    keepWorkerAnswer(name, worker);
+    const saved = workerState.list.find((w) => w.name === name) ?? { ...edit.start, ...worker };
     if (later) {
       workerState.restarts.set(name, {
         since: saved.process?.since_ms, restarting: workerState.restarts.get(name)?.restarting ?? false,

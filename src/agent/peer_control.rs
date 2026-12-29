@@ -252,8 +252,43 @@ impl Controls {
 impl Agent {
     /// Says in this agent's feed (and on its terminal) what happened to one of its
     /// digital workers; `warn` when it needs its owner's attention.
-    pub(crate) fn report_worker_control(&self, warn: bool, text: String) {
+    pub fn report_worker_control(&self, warn: bool, text: String) {
         let _ = self.inner.events.send(Event::PeerControl { warn, text });
+    }
+
+    /// Says in this agent's feed what the command line and `owner`'s digital workers note about
+    /// the workers' shared folders (see [`crate::workers::follow`]), looking every `every`.
+    pub fn watch_worker_folders(&self, owner: Profile, every: Duration) {
+        let agent = self.clone();
+        let since = crate::check_history::now_ms();
+        tokio::spawn(async move {
+            let mut shutdown = agent.inner.shutdown.subscribe();
+            let mut reported = false;
+            loop {
+                match crate::workers::follow::take_notes(&owner) {
+                    Ok(notes) => {
+                        reported = false;
+                        for note in notes {
+                            let text = if note.at_ms < since {
+                                format!("While this agent was stopped: {}", note.text)
+                            } else {
+                                note.text
+                            };
+                            agent.report_worker_control(note.warn, text);
+                        }
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut reported, true) {
+                            eprintln!("could not read what happened to workers' folders: {e:#}");
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(every) => {}
+                    _ = shutdown.wait_for(|stopped| *stopped) => return,
+                }
+            }
+        });
     }
 
     pub fn standby(&self) -> bool {
