@@ -3027,13 +3027,14 @@ async fn run_ready(
     peers: impl std::future::Future<Output = ()>,
 ) -> (proofkin::runs::RunRecord, Vec<String>) {
     let mut cards = Vec::new();
-    let resumed = ready.run(boss, |step, state| {
+    // Boxed: moved into the wait below, the run's future would take its size on the stack each time.
+    let resumed = Box::pin(ready.run(boss, |step, state| {
         if let StepState::WaitingForPeer { progress } = state
             && step == "ship"
         {
             cards.push(progress.text.clone());
         }
-    });
+    }));
     let (run, ()) = tokio::time::timeout(PEER_WAIT, async { tokio::join!(resumed, peers) })
         .await
         .expect("the resumed run ended");
@@ -3733,7 +3734,8 @@ async fn a_resumed_pull_request_step_waits_for_its_strictly_pinned_branchs_membe
 
     // Kept until the run ends: dropped before the boss reads its answer, it would be away again.
     let mut back = None;
-    let peers = async {
+    // Boxed: the run's future and the peers' are too large together for a test's stack.
+    let peers = Box::pin(async {
         let asked = other.next(|message| matches!(message, Message::TaskRequest { .. }));
         let asked = tokio::time::timeout(Duration::from_secs(2), asked).await;
         assert!(asked.is_err(), "the other member was asked: {asked:?}");
@@ -3744,8 +3746,8 @@ async fn a_resumed_pull_request_step_waits_for_its_strictly_pinned_branchs_membe
         worker
             .answer(task, true, "pull request #7 opened", None)
             .await;
-    };
-    let (second, cards) = run_ready(&boss, ready, peers).await;
+    });
+    let (second, cards) = Box::pin(run_ready(&boss, ready, peers)).await;
     assert_eq!(
         cards,
         ["waiting for worker to reconnect: it holds the branch from step review"]

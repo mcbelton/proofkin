@@ -268,6 +268,7 @@ const workiqInfo = {
   line: "ada@contoso.com", changes: false, notices_line: null, usage: { today: 3, per_day: 100, per_run: 10 },
 };
 answer("GET /api/plans/auto-resume", { enabled: false });
+answer("GET /api/plans/draft/defaults", { model: null, effort: "high", usual: [] });
 answer("PUT /api/plans/auto-resume", (body) => body);
 answer("GET /api/plans/delegate", { enabled: false });
 answer("GET /api/plans/delegate-knowledge", { enabled: false });
@@ -508,7 +509,7 @@ function confirmWith(yes) {
 async function loadAll() {
   go("#settings");
   S.renderMe();
-  const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers"];
+  const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers", "draft-defaults"];
   await Promise.all([S.loadWorkiq(), S.loadWorkers(), ...keys.map(sandbox.settingsRead)]);
   S.settingsRefresh();
 }
@@ -580,7 +581,7 @@ async function sectionsCases() {
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "delegate-knowledge": "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
-    "without-ci": "No shared repository without CI", models: "Copilot",
+    "without-ci": "No shared repository without CI", models: "Copilot", "draft-plans": "This agent's default model · high reasoning",
     github: "Default for new repositories: ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     "repo-accounts": "2 accounts on 1 host · 2 repositories", "repo-trackers": "No trackers · 1 repository mapped",
     "github-events": "1 of 2 repositories listening",

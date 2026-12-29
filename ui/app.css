@@ -3437,6 +3437,9 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .plan-describe h3 { font-size: 15px; margin: 0; }
 .plan-describe p { margin: 0; }
 .plan-describe textarea { resize: vertical; }
+/* How long the draft under way has run, with Stop (#4403). */
+.draft-running { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#plan-draft-elapsed { min-width: 0; font-variant-numeric: tabular-nums; }
 /* The questions a draft leaves open for the owner (#2277), each over the field for its answer. */
 .draft-questions-list { display: flex; flex-direction: column; gap: 10px; }
 .draft-questions-list label { overflow-wrap: break-word; }

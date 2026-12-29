@@ -2226,13 +2226,31 @@ lists those that make it wait first, then the shared docs, apart.
     and pick **Provider**, **Model** and **Reasoning** as in **Run task** on **This agent**.
     Choose a provider your profile is signed in to, then keep its defaults or pick an
     allowed model and reasoning level. Then press **Draft plan**.
+  - **Drafting has its own defaults** (issue #4403), separate from this agent's default for
+    tasks: *high (drafting default)* in **Reasoning**, and the same in **Model**. Set them
+    in **Settings › Models and providers › Drafting plans**. A model that doesn't support the
+    level takes the nearest it does, and the list says which. The model is saved for
+    the provider drafts run on, the first you are signed in to; another provider starts on
+    this agent's default model for it. They apply to [every draft that names no model or
+    effort](#drafting-defaults), the backlog's and the Lead's included, not only to
+    **Describe**'s.
   - The **+** under the text box attaches images, documents, knowledge topics and links for
     the model to read ([Attachments in a message](web-ui.md#attachments-in-a-message)).
   - **Model** lists what your profile's accounts offer. On an agent that only delegates,
     Copilot's list starts loading the first time you open **Describe**. You can draft
     with the default while it loads. If listing fails, opening **Describe** again retries it.
   - While the model writes, the view says so: *copilot's model (claude-opus-5.5) is
-    writing the plan*, then *try 2 of 3: fixing 2 problems*.
+    writing the plan*, then *try 2 of 3: fixing 2 problems*. Under it, *Drafting for 2 min
+    10 s · at high this usually takes 2 to 5 minutes* counts the time. The usual time comes
+    from this agent's recent drafts at that reasoning level, and is left out when there are
+    too few.
+  - **Stop** ends the draft and the model's run on the agent. The editor, the goal and your
+    note keep their text, and you can draft again at once. If the agent can't be asked to
+    stop, or doesn't have the draft yet, **Describe** says so and the draft goes on: press
+    **Stop** again.
+  - **Each try may take 20 minutes.** Past that the draft ends. If an earlier try wrote a plan,
+    you get that plan, and **Describe** says that the last try was stopped. Otherwise it says
+    that the draft ran too long and suggests lower reasoning or a smaller goal.
   - The plan goes into the editor's Builder and Text views, checked as usual, with the
     problems it still has. When the editor already holds a plan, it asks before replacing
     it.
@@ -2320,7 +2338,7 @@ lists those that make it wait first, then the shared docs, apart.
   ([Connect other agents](connect-other-agents.md)).
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
-- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, answers?, earlier_answers?, project?, images?, attachments?}`
+- **The API:** `POST /api/plans/draft` with `{goal, issue?, id?, provider?, model?, effort?, plan?, note?, answers?, earlier_answers?, project?, images?, attachments?}`
   answers `{plan, problems, questions, provider, model, effort, tries, untracked?, offers?}`.
   `questions` lists what the draft leaves open for you, a string each, at most 10 of one
   line: `[]` when nothing is open. `answers` are your answers to an earlier draft's
@@ -2333,13 +2351,61 @@ lists those that make it wait first, then the shared docs, apart.
   earlier answers don't stand for the `note`. They go into the prompt as decisions to keep
   ([decisions](#draft-decisions)). The server stores no answers. With no
   provider named, the first signed-in provider writes it. Omit model or effort to use the
-  profile's default.
+  profile's [drafting defaults](#drafting-defaults) (**Settings › Models and providers →
+  Drafting plans**; effort high unless changed), which `/api/plans/draft/defaults` answers.
+  With an `id` of your own, `POST /api/plans/draft/cancel` [stops the draft](#stopping-a-draft).
   Issue references can be a number or an `owner/repo#N` string, and an Azure Boards work
   item an `ado:organization/project#N` string.
   Invalid or disallowed model and reasoning choices, too many answers, and an answer
   without its question are refused with HTTP 400 before looking up an issue or asking a
   model. An issue or work item it can't read is refused with
   HTTP 400 and `"field": "issue"`, its `error` saying why. Progress goes out as events.
+
+<a id="stopping-a-draft"></a>
+**Stopping a draft, and how long it may take** (#4403):
+- `POST /api/plans/draft` takes an `id`, a string of your own of at most 200 characters, that
+  names the draft while it runs. An id in use is refused with HTTP 409. Without one, the agent
+  makes it.
+- `POST /api/plans/draft/cancel` with `{"id": "..."}` stops that draft, also while it still
+  reads its issue or attachments or starts its model's provider: the model's run ends on the
+  agent and no other try starts.
+  It answers `{"cancelled": true}`, or `{"cancelled": false}` when no such draft runs. The
+  draft's own request then answers HTTP 409 with
+  `{"error": "The draft was stopped.", "cancelled": true}`.
+- Each try may take 20 minutes, not counting time the machine sleeps, wherever the draft was
+  asked for. Past that the model's run ends and no other try starts. If an earlier try wrote a
+  plan, the draft is that plan, with its problems and a warning (`draft_cut_off`) that the last
+  try was stopped. With no plan written, the draft fails: the API answers HTTP 504, and its
+  `error` says to try lower reasoning or a smaller goal. For a shorter bound, set `try_secs`
+  under `plan_drafting` in the profile's `profile.json`, in seconds.
+
+<a id="drafting-defaults"></a>
+**The drafting defaults** (#4403): a draft that names no reasoning effort is written at
+**high**, and one that names no model by the agent's default model, until you save others
+for drafting. They are apart from the defaults tasks run at, which they don't change.
+- They apply to every draft on this agent, not only to **Describe**'s. The backlog, Fix main
+  first, the Inbox, Chat, the release flow and dependency updates name neither a model nor an
+  effort, so they draft at both defaults. The Lead names its session's provider, and its model
+  if it has one, and takes the default effort unless its `draft_plan` call names one.
+- What a request names wins: its `model` and `effort`, `--model` and `--effort`, or a lead
+  session's own model.
+- The profile's allowed models and efforts still apply. When high, or the saved effort, isn't
+  allowed, a draft takes the nearest allowed one. A saved model that is no longer allowed, or
+  was saved for another provider than the draft's, gives way to the agent's default.
+- A model that takes no reasoning effort is sent none.
+- `GET /api/plans/draft/defaults` answers `{model, effort, providers, usual}`, what a draft
+  takes now: `model` is null for the agent's default. `providers` says the same for each
+  provider the profile is signed in to, as `{provider, model, effort}`; a draft that names no
+  provider runs on the first. `POST` with
+  `{"model": string or null, "effort": string}` saves both and answers the same. An unknown
+  effort, or a model or effort the profile doesn't allow, is refused with HTTP 400 and
+  nothing is saved.
+- `usual` says how long drafts took here, from the request to the answer:
+  `[{"effort": "high", "from_secs": 95, "to_secs": 240, "drafts": 12}]`, one for each effort
+  with at least 3 finished drafts. It is the range most of the effort's last 20 fall in, so
+  one unusually long or short draft is left out. Drafts that were stopped, failed or had a try
+  run too long don't count, nor do those of `proofkin plan draft`. The profile keeps the efforts and
+  times in `draft-times.json`, and nothing of the goal or the plan.
 
 **What the model gets:**
 - The goal, at most 4,000 characters, with secrets redacted. With an issue, the issue's
@@ -2857,6 +2923,8 @@ Escape or **Cancel** (**Close**) closes it and puts the focus back on its button
   plan, as **Draft with a model…** does (`POST /api/plans/draft`), and the plan's text is
   replaced with it and shown as a graph to review, edit and run. Ctrl+Z puts back the plan
   you had. If the model can't draft one, its error shows in the form and your words stay.
+  This form has no **Stop**: closing it drops the draft, but the model finishes it on the
+  agent, each try within its 20 minutes.
 - **Improve this workflow…**: a model reads the plan and, if it ran, its last run's results
   and timings: each step's result, agent, how long after the start it finished, its checks
   with their times and its error. It never reads the steps' output. Then it suggests changes,
