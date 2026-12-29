@@ -1327,7 +1327,7 @@ impl<'a> Connector<'a> {
         let linked = self.linked(repo, request).await?;
         let mut lines = Vec::new();
         for (worker, clone) in &linked.clones {
-            let (all, _) = worker.update_shares(|shares| {
+            let (all, _, followed) = crate::workers::follow::update_shares(worker, |shares| {
                 let mut all = shares
                     .get(&clone.name)
                     .map(|s| s.checks.clone())
@@ -1336,6 +1336,7 @@ impl<'a> Connector<'a> {
                 shares.set_checks(&clone.name, all.clone())?;
                 Ok(all)
             })?;
+            lines.extend(followed.told(worker));
             if linked.reading {
                 continue;
             }

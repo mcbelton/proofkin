@@ -48,7 +48,7 @@ use crate::factory::store::FactoryStore;
 use crate::llm::{Access, Executor, LlmTask, Provider};
 use crate::models::Offers;
 use crate::plan::StepState;
-use crate::profile::Profile;
+use crate::profile::{Profile, same_folder};
 use crate::protocol::Origin;
 use crate::runs::RunRecord;
 use crate::shares::{DATA_SHARE, Share, ShareStore};
@@ -895,6 +895,13 @@ pub fn install(worker: &Profile, share: &Share) -> Result<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+/// Whether `folder`, which a digital worker of `owner`'s shares, is the one an evaluation or a
+/// canary runs in (see [`install`]): the factory gives it and takes it away.
+pub(crate) fn is_evaluation_folder(owner: &Profile, folder: &Share) -> bool {
+    let inside = FactoryStore::of(owner).evaluation_dir().join(FOLDER);
+    folder.name == SHARE && same_folder(&folder.path, &inside)
 }
 
 /// Leave the shared workspace alone if a CLI evaluation or canary has since used it.

@@ -105,7 +105,7 @@ use release::{ReleaseCommand, run_release};
 use repo::{RepoCommand, add_detected_checks, hint_detected_checks, run_repo, try_folder_checks};
 use runs::{PrCommand, RunsCommand, run_pr, run_runs, terminal_lines};
 use service::{ServiceCommand, run_service};
-use share::{ShareCommand, run_share, share_extras};
+use share::{ShareCommand, print_followed, run_share, share_extras};
 use skills::{
     AgentCommand, PlaybookCommand, SkillCommand, run_agent_command, run_playbook, run_skill,
 };

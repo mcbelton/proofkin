@@ -1543,7 +1543,7 @@ impl PluginStore {
             for (server, def) in share.mcp.iter_mut() {
                 if def.from.as_ref().is_some_and(|f| f.plugin == name) && def.plugin_off == enabled
                 {
-                    def.plugin_off = !enabled;
+                    def.set_plugin_off(!enabled);
                     changes.shares_changed = true;
                     changes.lines.push(format!(
                         "MCP server {server} in '{}' is {}",
@@ -1696,7 +1696,7 @@ pub fn refresh_offers(
                 match store.instantiate(&plugin.name, &origin.server, &folder, &origin.values) {
                     Ok(f) => f,
                     Err(e) => {
-                        def.paused = true;
+                        def.set_paused(true);
                         changes.shares_changed = true;
                         changes.lines.push(format!(
                             "MCP server {name} in '{}' is paused: {e:#}",
@@ -1708,13 +1708,12 @@ pub fn refresh_offers(
             fresh.access = def.access;
             fresh.tools = def.tools.clone();
             fresh.description = def.description.clone();
-            fresh.paused = def.paused;
-            fresh.plugin_off = def.plugin_off;
+            fresh.paused_as(def);
             fresh.given_from = def.given_from.clone();
             // The owner's rules stay, with any the updated plugin adds.
             fresh.add_rules(&def.arg_rules);
             if !fresh.same_connection(def) {
-                fresh.paused = true;
+                fresh.set_paused(true);
                 changes.lines.push(format!(
                     "MCP server {name} in '{}' starts differently now ({}): paused until you review and resume it",
                     share.name,

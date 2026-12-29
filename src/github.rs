@@ -20,6 +20,7 @@ use crate::profile::{DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, validate_na
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::{ChecksVerdict, ChecksWait, ci, reviews};
 use crate::tracker::{Api, GhApi, Reply};
+use crate::workers::follow::{self, Followed};
 
 mod batches;
 mod branches;
@@ -370,37 +371,42 @@ pub(crate) async fn link_url_unchecked(
 }
 
 /// Unlinks repository `name`: stops sharing it and forgets it; with `delete`, also
-/// removes the clone. Returns the profile's new shares.
+/// removes the clone. Returns the profile's new shares, and what that came to on its digital
+/// workers that share it too (the owner's agent is told of it when the clone can't be removed).
 pub fn unlink(
     profile: &crate::Profile,
     name: &str,
     delete: bool,
-) -> Result<crate::shares::ShareStore> {
+) -> Result<(crate::shares::ShareStore, Followed)> {
     let mut repos = RepoStore::load(&profile.repos_path())?;
     let repo = repos.get(name)?.clone();
     repos.repos.retain(|r| r.name != name);
     repos.save(&profile.repos_path())?;
     // A skill drafted for it goes too; its saved skill goes with its share.
     let _ = crate::repo_skill::remove_draft(&profile.dir, name);
-    let mut shares = profile.shares()?;
-    shares.remove(name)?;
-    shares.save(&profile.shares_path())?;
-    if delete {
-        // Linked paths are canonical, but the profile can be opened through a path alias.
-        let repos_dir = profile.repos_dir();
-        let root = repos_dir
-            .canonicalize()
-            .with_context(|| format!("resolving {}", repos_dir.display()))?;
-        let path = repo
-            .path
-            .canonicalize()
-            .with_context(|| format!("resolving {}", repo.path.display()))?;
-        if path != root && path.starts_with(&root) {
-            std::fs::remove_dir_all(&repo.path)
-                .with_context(|| format!("removing {}", repo.path.display()))?;
-        }
+    let (_, shares, followed) = follow::update_shares(profile, |shares| shares.remove(name))?;
+    if delete && let Err(e) = delete_clone(profile, &repo) {
+        let _ = followed.tell(profile);
+        return Err(e);
     }
-    Ok(shares)
+    Ok((shares, followed))
+}
+
+fn delete_clone(profile: &crate::Profile, repo: &Repo) -> Result<()> {
+    // Linked paths are canonical, but the profile can be opened through a path alias.
+    let repos_dir = profile.repos_dir();
+    let root = repos_dir
+        .canonicalize()
+        .with_context(|| format!("resolving {}", repos_dir.display()))?;
+    let path = repo
+        .path
+        .canonicalize()
+        .with_context(|| format!("resolving {}", repo.path.display()))?;
+    if path != root && path.starts_with(&root) {
+        std::fs::remove_dir_all(&repo.path)
+            .with_context(|| format!("removing {}", repo.path.display()))?;
+    }
+    Ok(())
 }
 
 /// The default host for repositories (github.com).

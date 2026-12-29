@@ -399,6 +399,7 @@ mod tests {
             previous_version: None,
             canary: None,
             folders: Vec::new(),
+            followed: Vec::new(),
             budgets: Default::default(),
             note: None,
             at: String::new(),

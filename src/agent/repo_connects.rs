@@ -80,10 +80,7 @@ impl Inner {
                 Ok(saved) => self.trust.lock().unwrap().adopt(&saved, &peer),
                 Err(e) => eprintln!("could not reload the allowlist: {e:#}"),
             }
-            match profile.shares() {
-                Ok(shares) => Agent { inner: self }.set_shares(shares),
-                Err(e) => eprintln!("could not reload the shared folders: {e:#}"),
-            }
+            Agent { inner: self }.publish_shares(&profile);
         }
         answer
     }

@@ -94,7 +94,7 @@ impl Inner {
                 .map_err(failed)?;
             return Ok(None);
         }
-        let (linked, shares) = crate::repo_new::link_for_peer(&profile, repo_access, &peer, ask)
+        let (linked, _) = crate::repo_new::link_for_peer(&profile, repo_access, &peer, ask)
             .await
             .map_err(failed)?;
         // The requester's entry as saved, then the folders, which tell it of its new one.
@@ -102,7 +102,7 @@ impl Inner {
             Ok(saved) => self.trust.lock().unwrap().adopt(&saved, &peer),
             Err(e) => eprintln!("could not reload the allowlist: {e:#}"),
         }
-        Agent { inner: self }.set_shares(shares);
+        Agent { inner: self }.publish_shares(&profile);
         Ok(Some(linked))
     }
 }

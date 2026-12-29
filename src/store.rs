@@ -145,6 +145,46 @@ impl Drop for FileLock {
     }
 }
 
+/// A [`FileLock`] for work that may take longer than a lock goes stale, such as changing many
+/// digital workers: a thread marks it as still held until it is dropped, so nobody takes it
+/// over from a holder that is alive.
+#[derive(Debug)]
+pub(crate) struct KeptLock {
+    held: Option<std::sync::mpsc::Sender<()>>,
+    keeper: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeptLock {
+    /// Waits for the lock on `target` as [`FileLock::acquire`] does.
+    pub(crate) fn acquire(target: &Path) -> Result<Self> {
+        let lock = FileLock::acquire(target)?;
+        let (held, dropped) = std::sync::mpsc::channel::<()>();
+        let keeper = std::thread::Builder::new()
+            .name("kept-lock".into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError::Timeout;
+                while dropped.recv_timeout(STALE / 15) == Err(Timeout) {
+                    lock.refresh();
+                }
+            })
+            .with_context(|| format!("keeping the lock on {}", target.display()))?;
+        Ok(Self {
+            held: Some(held),
+            keeper: Some(keeper),
+        })
+    }
+}
+
+impl Drop for KeptLock {
+    fn drop(&mut self) {
+        // Its thread ends, which releases the lock.
+        drop(self.held.take());
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.join();
+        }
+    }
+}
+
 /// Whether creating a lock file failed only because the last one is being deleted
 /// (Windows: access denied, a sharing violation or delete pending while its holder's
 /// delete is under way).
@@ -158,6 +198,30 @@ fn in_transition(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_lock_never_goes_stale_while_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shares.json");
+        let lock_file = dir.path().join("shares.json.lock");
+        let kept = KeptLock::acquire(&file).unwrap();
+        let old = SystemTime::now() - 2 * STALE;
+        let marked = std::fs::OpenOptions::new().write(true).open(&lock_file);
+        marked.unwrap().set_modified(old).unwrap();
+        let fresh = || {
+            let at = std::fs::metadata(&lock_file).unwrap().modified().unwrap();
+            at > old + STALE
+        };
+        for _ in 0..100 {
+            if fresh() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(fresh(), "its holder is alive, but it can be taken over");
+        drop(kept);
+        assert!(!lock_file.exists());
+    }
 
     #[test]
     fn writes_are_atomic_and_locks_exclusive() {

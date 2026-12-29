@@ -20,6 +20,10 @@ const workerState = {
   // By name, the workers saved with a change they read only when they start: when the process
   // that runs without it started, and whether it is being restarted.
   restarts: new Map(),
+  // By takeOffKey, the folders being taken off a worker (`busy`), and why one wasn't (`error`).
+  takeOffs: new Map(),
+  // By worker, the end of the last change asked for of it: see inWorkersTurn.
+  turns: new Map(),
 };
 const WORKER_PROVIDERS = ["copilot", "claude", "codex"];
 // Work IQ's tools that change Microsoft 365: a folder's offer lists them among the server's others.
@@ -37,6 +41,9 @@ async function loadWorkers(accounts = false) {
   }
   if (request < (loadWorkers.applied ?? 0)) return;
   loadWorkers.applied = request;
+  const edited = () => JSON.stringify([workerState.folders,
+    workerState.list.find((x) => x.name === workerEdit?.start.name)?.folder_shares]);
+  const before = edited();
   Object.assign(workerState, {
     loaded: true,
     canOwn: w.can_own,
@@ -49,6 +56,8 @@ async function loadWorkers(accounts = false) {
   });
   settleRestarts();
   renderWorkers();
+  // Its folders can follow the owner's, or be changed elsewhere, while its Edit… is open.
+  if (workerEdit && edited() !== before) renderEditedFolders(workerEdit.start.name);
   // Whether an agent is a digital worker gives its avatar's shape and mark: this agent's (a
   // boss's has digital workers), and the peers' and squad members' this agent owns.
   renderMeAvatar();
@@ -102,11 +111,17 @@ function renderWorkers() {
     return;
   }
   const focused = list.contains(document.activeElement) ? document.activeElement.id : "";
+  const takenFrom = focused.startsWith("worker-take-off-")
+    ? document.activeElement.closest("li.worker").getAttribute("data-worker") : null;
   list.replaceChildren(...(workerState.list.length ? workerState.list.map(workerNode)
     : [el("li", { class: "empty" }, "Agents of yours that run on your sign-ins and take your tasks. ",
       el("strong", { text: "New worker" }), " creates one.")]));
-  // The row of a deleted worker takes its focused button with it.
-  if (focused) (document.getElementById(focused) ?? $("#add-worker-btn")).focus();
+  if (!focused) return;
+  // A folder taken off takes its button with it: the focus goes on to the row's next one, or its
+  // Edit…. The row of a deleted worker takes its focused button with it.
+  const edit = takenFrom === null ? null : document.getElementById(`worker-edit-${takenFrom}`);
+  (document.getElementById(focused) ?? edit?.closest("li").querySelector(".worker-unshared button")
+    ?? edit ?? $("#add-worker-btn")).focus();
 }
 
 /// What worker `w`'s memory does, in words; "" for one without.
@@ -178,6 +193,84 @@ function workerHasNode(w) {
     ...parts.flatMap(([text, title], i) => [...(i ? [" · "] : []), el("span", { text, title })]));
 }
 
+/// The folders worker `w` shares that its owner doesn't, each with its name and path.
+function workerUnshared(w) {
+  return (w.folder_shares ?? []).filter((f) => f.shared_by_owner === false);
+}
+
+function takeOffKey(name, folder) {
+  return `${name}/${folder}`;
+}
+
+/// The warning that worker `w` shares `folder` and its owner doesn't, with its Take it off, in
+/// the worker's row (`at`: "row") or its Edit… ("edit").
+function workerUnsharedNode(w, folder, at) {
+  const { busy = false, error = "" } = workerState.takeOffs.get(takeOffKey(w.name, folder.name)) ?? {};
+  const text = busy ? "Taking it off…" : "Take it off";
+  return el("div", { class: "note worker-unshared" },
+    el("span", {}, el("strong", { text: "Warning: " }),
+      `you don't share ${folder.name}: it shares it on its own (${folder.path})`),
+    el("button", {
+      type: "button", class: "btn small", id: `worker-take-off-${at}-${w.name}/${encodeURIComponent(folder.name)}`,
+      "aria-label": `${text}: ${folder.name}, from ${w.name}`, title: `${w.name} stops sharing it. Its files stay where they are`,
+      ...drawnBusy(busy), onclick: () => takeFolderOff(w.name, folder.name),
+    }, text),
+    error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
+}
+
+/// Runs `change`, which changes worker `name` and shows the answer, once the changes of it asked
+/// for before have ended: each answer is all of the worker, so a late one would bring back what a
+/// later change took away.
+async function inWorkersTurn(name, change) {
+  const before = workerState.turns.get(name);
+  const turn = before ? before.then(change) : change();
+  const ended = turn.catch(() => {});
+  workerState.turns.set(name, ended);
+  try {
+    return await turn;
+  } finally {
+    if (workerState.turns.get(name) === ended) workerState.turns.delete(name);
+  }
+}
+
+/// Takes `folder`, which its owner doesn't share, off worker `name`: its row and its Edit… show
+/// it going, then the folders the worker has now, or beside the folder why it wasn't taken off.
+async function takeFolderOff(name, folder) {
+  const key = takeOffKey(name, folder);
+  if (workerState.takeOffs.get(key)?.busy) return;
+  const show = () => {
+    renderWorkers();
+    renderEditedFolders(name);
+  };
+  workerState.takeOffs.set(key, { busy: true });
+  show();
+  await inWorkersTurn(name, async () => {
+    let error = "";
+    try {
+      const route = `/api/workers/${encodeURIComponent(name)}/folders/${encodeURIComponent(folder)}`;
+      keepWorkerAnswer(name, await api(route, { method: "DELETE" }));
+    } catch (err) {
+      error = err.message;
+      // It may be off all the same (a lost reply, another tab), or shared by its owner by now.
+      await loadWorkers().catch(() => {});
+    }
+    const worker = workerState.list.find((w) => w.name === name);
+    const stays = Boolean(worker) && workerUnshared(worker).some((f) => f.name === folder);
+    if (error && stays) workerState.takeOffs.set(key, { error });
+    else workerState.takeOffs.delete(key);
+    show();
+    if (!error) toast(`Took ${folder} off ${name}. Its files stay where they are`);
+    else if (!stays) toast(error, "error");
+  });
+}
+
+/// Puts `worker`, as the agent answered a change to worker `name`, in the list.
+function keepWorkerAnswer(name, worker) {
+  workerState.list = workerState.list.map((w) => (w.name === name ? { ...w, ...worker } : w));
+  // A read of the workers that began before this change would put the old one back.
+  loadWorkers.applied = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
+}
+
 /// The first of worker `w`'s providers that it offers now; undefined while it is offline.
 function workerProvider(w) {
   return workerOnline(w) ? w.providers.find((p) => workerPeer(w).capabilities?.includes(p)) : undefined;
@@ -240,6 +333,7 @@ function workerNode(w) {
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
       workerHasNode(w),
+      ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "row")),
       restarting ? el("span", { class: "sub", text: `Starts again at ${stamp(p.restart_at_ms)}, unless you take it offline` }) : null,
       phase === "exited" ? el("details", { class: "worker-log" },
         el("summary", { text: p.code === null || p.code === undefined ? "Why it stopped" : `Why it stopped (exit code ${p.code})` }),
@@ -632,10 +726,14 @@ function shortPath(path, max = 36) {
 }
 
 /// One line for each folder. A shortened path's whole one is its tooltip, the checkbox's
-/// description, and shown under the line while the keyboard is on the checkbox. Under a ticked
-/// folder come the MCP servers it offers, with those of `given` (see workerGiven) ticked.
-function renderWorkerFolders(picked = [], given = []) {
+/// description, and shown under the line while the keyboard is on the checkbox. `has`: the
+/// folders the edited worker has, whether `picked` or not. Under a ticked folder come the MCP
+/// servers it offers, with those of `given` (see workerGiven) ticked.
+function renderWorkerFolders(picked = [], given = [], has = picked) {
   const shared = new Set(workerState.folders.map((f) => f.name));
+  // A release's worker has its warnings in renderWorkerRelease: these checkboxes are hidden.
+  const warned = workerEdit && !workerEdit.start.release ? workerUnshared(workerEdit.start) : [];
+  const unshared = new Map(warned.map((f) => [f.name, f]));
   let count = 0;
   const choice = (name, about, whole = null) => {
     const servers = el("fieldset", { class: "worker-mcp", id: `worker-mcp-${count++}`, "data-worker-mcp": name, tabindex: "-1" });
@@ -649,7 +747,8 @@ function renderWorkerFolders(picked = [], given = []) {
             onchange: (e) => renderWorkerServers(servers, e.currentTarget.checked, []),
           }),
           el("span", {}, el("strong", { text: name }), ...about)),
-        whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null),
+        whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null,
+        unshared.has(name) ? workerUnsharedNode(workerEdit.start, unshared.get(name), "edit") : null),
       servers,
     ];
   };
@@ -661,13 +760,39 @@ function renderWorkerFolders(picked = [], given = []) {
         el("span", { class: "mono", text: short, title: cut ? f.path : null, "aria-hidden": cut ? "true" : null })],
       cut ? { id: `worker-folder-path-${i}`, path: f.path } : null);
     }),
-    ...picked.filter((name) => !shared.has(name)).map((name) => choice(name, [el("span", { class: "muted small", text: " · you no longer share it" })])),
+    ...has.filter((name) => !shared.has(name)).map((name) => choice(name,
+      unshared.has(name) ? [] : [el("span", { class: "muted small", text: " · you no longer share it" })])),
   ];
   $("#worker-folders").replaceChildren(...(choices.length
     ? choices.flat()
     : [el("span", { class: "muted small" }, "You share no folders besides your data folder. Share one with ",
       el("span", { class: "mono", text: `proofkin share add NAME PATH --profile ${workerState.profile}` }),
       ", or link a repository under Settings › GitHub and the tracker.")]));
+}
+
+/// Shows the folders worker `name` has now in its Edit…, if that is open. What else is chosen
+/// there stays: the other folders' ticks, their servers and every other field. While it saves,
+/// they are those it had, which its changes are compared with.
+function renderEditedFolders(name) {
+  if (workerEdit?.start.name !== name || !$("#worker-dialog").open) return;
+  const now = workerEdit.saving ? workerEdit.start : workerState.list.find((w) => w.name === name);
+  if (!now) return;
+  const { start } = workerEdit;
+  workerEdit.start = { ...start, folders: now.folders, folder_shares: now.folder_shares, mcp: now.mcp, mcp_gone: now.mcp_gone };
+  const box = $(start.release ? "#worker-release" : "#worker-folders");
+  const focused = box.contains(document.activeElement) ? document.activeElement : null;
+  if (start.release) renderWorkerRelease(workerEdit.start);
+  else {
+    const picked = workerFolderPicks().filter((f) => now.folders.includes(f) || !start.folders.includes(f));
+    const added = now.folders.filter((f) => !start.folders.includes(f) && !picked.includes(f));
+    const given = workerGiven(now).filter(({ folder }) => added.includes(folder));
+    workerEdit.given = [...workerEdit.given.filter(({ folder }) => now.folders.includes(folder)), ...given];
+    renderWorkerFolders([...picked, ...added], [...workerServerPicks(), ...given], now.folders);
+  }
+  if (!focused) return;
+  const same = focused.id ? document.getElementById(focused.id)
+    : [...box.querySelectorAll("input")].find((i) => i.value === focused.value);
+  (same ?? box.querySelector(".worker-unshared button") ?? box.querySelector("input, button") ?? $("#worker-folders-field")).focus();
 }
 
 /// The MCP servers that `folder` offers (GET /api/workers).
@@ -946,6 +1071,7 @@ function renderWorkerRelease(w) {
       ...(workerSkills(w).length ? [["Skills", workerSkillsText(w)]] : []),
       ["Memory", memory || "None"],
     ].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "edit")),
     el("button", {
       type: "button", class: "btn small", "aria-label": `Open agent ${release.agent}`,
       onclick: (e) => openFactoryAgent(release.agent, e.currentTarget, "deployments"),
@@ -1145,37 +1271,57 @@ async function saveWorker() {
   error.textContent = "";
   edit.refused = null;
   if (!formReady(form, workerProblems)) return;
-  const changes = workerChanges();
+  const had = edit.start.folders;
+  let changes = workerChanges();
   if (!Object.keys(changes).length) {
     dialog.close();
     return;
   }
-  const body = JSON.stringify(changes);
+  let body = JSON.stringify(changes);
   // The fields can change while it saves: a refusal is of what they said now.
-  const said = workerSaid();
-  await busyButton(button, "Saving…", async () => {
+  let said = workerSaid();
+  const waits = workerState.turns.has(name);
+  await busyButton(button, "Saving…", () => inWorkersTurn(name, async () => {
+    if (waits && showing()) {
+      // What it waited for changed what the worker has, and what is left to save.
+      if (!formReady(form, workerProblems)) return;
+      changes = workerChanges();
+      if (!Object.keys(changes).length) {
+        dialog.close();
+        return;
+      }
+      said = workerSaid();
+    } else if (waits && (changes.folders || changes.mcp)) {
+      const now = workerState.list.find((w) => w.name === name)?.folders ?? [];
+      const kept = (f) => now.includes(f) || !had.includes(f);
+      if (changes.folders) changes.folders = changes.folders.filter(kept);
+      if (changes.mcp) changes.mcp = changes.mcp.filter(({ folder }) => kept(folder));
+    }
+    body = JSON.stringify(changes);
+    edit.saving = true;
     let answer;
     try {
       answer = await api(`/api/workers/${encodeURIComponent(name)}`, { method: "PATCH", body });
     } catch (err) {
+      edit.saving = false;
       if (!showing()) {
         toast(`${name} wasn't saved: ${err.message}`, "error");
         return;
       }
+      // Show changes that arrived while saving before placing a refusal under a folder.
+      renderEditedFolders(name);
       const refused = workerRefused(err.message);
       if (!refused) {
         error.textContent = err.message;
-        return;
+      } else {
+        edit.refused = { ...refused, value: said(refused.field) };
+        if (formReady(form, workerProblems)) error.textContent = "Not saved: what you chose was changed while it was saving. Save it again.";
       }
-      edit.refused = { ...refused, value: said(refused.field) };
-      if (formReady(form, workerProblems)) error.textContent = "Not saved: what you chose was changed while it was saving. Save it again.";
       return;
     }
     const { applies_on_start: later, ...worker } = answer;
-    const saved = { ...(workerState.list.find((w) => w.name === name) ?? edit.start), ...worker };
-    workerState.list = workerState.list.map((w) => (w.name === name ? saved : w));
-    // A read of the workers that began before this save would put the old one back.
-    loadWorkers.applied = loadWorkers.request = (loadWorkers.request ?? 0) + 1;
+    keepWorkerAnswer(name, worker);
+    const saved = workerState.list.find((w) => w.name === name) ?? { ...edit.start, ...worker };
     if (later) {
       workerState.restarts.set(name, {
         since: saved.process?.since_ms, restarting: workerState.restarts.get(name)?.restarting ?? false,
@@ -1183,13 +1329,18 @@ async function saveWorker() {
     }
     renderWorkers();
     toast(later ? `Saved ${name}. It applies when ${name} next starts` : `Saved ${name}`);
+    edit.saving = false;
     if (!showing()) return;
     const changedSince = JSON.stringify(workerChanges()) !== body;
-    edit.start = saved;
     edit.given = (changes.mcp ?? edit.given).filter(({ folder }) => saved.folders.includes(folder));
-    if (changedSince) error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
-    else dialog.close();
-  });
+    if (changedSince) {
+      // It may have fewer folders than were sent, or others, since its owner's changed meanwhile.
+      edit.start = { ...edit.start, folders: changes.folders ?? edit.start.folders };
+      renderEditedFolders(name);
+      edit.start = saved;
+      error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
+    } else dialog.close();
+  }));
 }
 
 async function submitWorker(e) {

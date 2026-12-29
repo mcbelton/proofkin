@@ -107,6 +107,7 @@ pub(super) fn deployment_view(s: &Shared, d: &DeploymentRecord) -> Value {
         "previous_version": d.previous_version,
         "canary": d.canary,
         "folders": d.folders,
+        "followed": d.followed,
         "budgets": d.budgets,
         "note": d.note,
         "at": d.at,
@@ -246,20 +247,20 @@ pub(super) async fn deploy_agent(
     })?;
     let start = body.start.unwrap_or(true);
     let canary = body.canary.unwrap_or(true);
-    let placed = deploy::deploy(
-        &profile,
-        s.agent.addr(),
-        &s.agent.trusted(),
-        &name,
-        &DeployAsk {
-            version: body.version,
-            folders: body.folders,
-            canary,
-            start_with_owner: start.then_some(true),
-            by: profile.name.clone(),
-        },
-    )
-    .map_err(refused)?;
+    let ask = DeployAsk {
+        version: body.version,
+        folders: body.folders,
+        canary,
+        start_with_owner: start.then_some(true),
+        by: profile.name.clone(),
+    };
+    let (addr, trusted, agent) = (s.agent.addr(), s.agent.trusted(), name.clone());
+    // Off the async threads: the shared folders may be locked a while.
+    let placed =
+        tokio::task::spawn_blocking(move || deploy::deploy(&profile, addr, &trusted, &agent, &ask))
+            .await
+            .map_err(internal)?
+            .map_err(refused)?;
     if let Some(entry) = &placed.entry {
         s.allow_saved_peer(entry.clone())?;
         s.broadcast_peers();
@@ -312,13 +313,14 @@ pub(super) async fn rollback_agent(
         .ok()
         .flatten()
         .and_then(|st| st.active_version);
-    let (state, workers) = deploy::rollback(
-        &profile,
-        &name,
-        body.to_version.as_deref(),
-        &body.reason,
-        &profile.name,
-    )
+    let (owner, agent, reason) = (profile.clone(), name.clone(), body.reason.clone());
+    // Off the async threads: the shared folders may be locked a while.
+    let (state, workers) = tokio::task::spawn_blocking(move || {
+        let to = body.to_version.as_deref();
+        deploy::rollback(&owner, &agent, to, &reason, &owner.name)
+    })
+    .await
+    .map_err(internal)?
     .map_err(refused)?;
     // Its workers take the earlier release within seconds; those running here start again,
     // for its memory and role too.

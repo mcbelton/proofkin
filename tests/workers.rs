@@ -13,6 +13,7 @@ mod common;
 mod factory_fixture;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,18 +21,20 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::wait;
-use proofkin::mcp::McpServer;
+use proofkin::mcp::{ArgRule, McpOrigin, McpServer};
 use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
 use proofkin::service::Retry;
+use proofkin::shares::{Share, ShareStore};
 use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
+use proofkin::workers::follow::{self, Changed, Followed};
 use proofkin::workers::{self, Launch, Process, Supervisor, Waits, WorkerSpec};
 use proofkin::{
     Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, Executor, ExecutorConfig, LlmTask,
     Network, Profile, Provider, Ran, SdkExecutor, SecretKey, TaskContext, Ticket,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -621,6 +624,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
                     previous_version: None,
                     canary: None,
                     folders: Vec::new(),
+                    followed: Vec::new(),
                     budgets: Default::default(),
                     note: None,
                     at: String::new(),
@@ -1461,6 +1465,13 @@ async fn editing_a_worker_changes_each_setting_alone_and_records_it() {
                 .call("PATCH", "/api/workers/edit-helper", body.clone())
                 .await;
             assert_eq!(status, 200, "{body}: {edited}");
+            if at == "/folders" {
+                let shares = edited["folder_shares"].as_array().unwrap();
+                let names: Vec<&Value> = shares.iter().map(|f| &f["name"]).collect();
+                assert_eq!(json!(names), edited["folders"]);
+                assert!(shares.iter().all(|f| f["shared_by_owner"] == true));
+                expected["folder_shares"] = edited["folder_shares"].clone();
+            }
             assert_eq!(edited, expected, "{body}");
         }
         recorded.push(words);
@@ -2044,6 +2055,590 @@ async fn an_edited_worker_keeps_its_key_squads_allowlists_and_folder_settings() 
     agent.shutdown().await;
 }
 
+/// A new digital worker `name` of `owner`, on its allowlist, with its folders `desk` and `lab`
+/// (see [`editing_owner`]).
+fn worker_in_folders(owner: &Profile, name: &str) -> Profile {
+    let created = workers::create(
+        owner,
+        EndpointAddr::new(owner.identity().unwrap().public()),
+        &owner.trust().unwrap(),
+        &WorkerSpec {
+            name: name.to_owned(),
+            folders: vec!["desk".to_owned(), "lab".to_owned()],
+            ..WorkerSpec::default()
+        },
+    )
+    .unwrap();
+    owner
+        .update_trust(|trust| {
+            trust.allow(created.entry);
+            Ok(())
+        })
+        .unwrap();
+    created.worker
+}
+
+/// Owner `name` with the folders of [`editing_owner`] in `folders`, and its new workers `names`.
+fn owner_with_workers<const N: usize>(
+    name: &str,
+    folders: &Path,
+    names: [&str; N],
+) -> (Profile, [Profile; N]) {
+    editing_owner(name, folders);
+    let owner = Profile::open(name).unwrap();
+    let made = names.map(|name| worker_in_folders(&owner, name));
+    (owner, made)
+}
+
+/// `profile`'s shared folder `name`.
+fn folder(profile: &Profile, name: &str) -> Option<Share> {
+    profile.shares().unwrap().get(name).cloned()
+}
+
+fn folder_mut<'a>(shares: &'a mut ShareStore, name: &str) -> &'a mut Share {
+    shares.shares.iter_mut().find(|s| s.name == name).unwrap()
+}
+
+/// Changes `profile`'s own shared folder `name`, and nothing else.
+fn set_folder(profile: &Profile, name: &str, change: impl FnOnce(&mut Share)) {
+    profile
+        .update_shares(|shares| {
+            change(folder_mut(shares, name));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Has `owner` change its folder `lab`, and says what that came to on its workers.
+fn owner_changes_lab(owner: &Profile, change: impl FnOnce(&mut Share)) -> Followed {
+    let changed = follow::update_shares(owner, |shares| {
+        change(folder_mut(shares, "lab"));
+        Ok(())
+    });
+    changed.unwrap().2
+}
+
+fn followed(worker: &Profile, folder: &str, changes: &[&str]) -> Changed {
+    Changed {
+        worker: worker.name.clone(),
+        folder: folder.to_owned(),
+        changes: changes.iter().map(|&c| c.to_owned()).collect(),
+    }
+}
+
+fn server(command: &str, tools: &[&str]) -> McpServer {
+    let mut server = McpServer::local(command.to_owned(), Vec::new());
+    server.tools = tools.iter().map(|&t| t.to_owned()).collect();
+    server
+}
+
+#[test]
+fn a_folder_its_owner_stops_sharing_goes_from_the_workers_copy_alone() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("gone-owner", folders.path(), ["gone-helper"]);
+    let data = folder(&worker, "data");
+    let desk = folder(&worker, "desk");
+    let (_, _, told) =
+        follow::update_shares(&owner, |shares| shares.remove("lab").map(drop)).unwrap();
+    assert_eq!(
+        told.changed,
+        [followed(&worker, "lab", &["no longer shared"])]
+    );
+    assert_eq!(told.failed, []);
+    assert_eq!(folder(&worker, "lab"), None);
+    assert_eq!(folder(&worker, "desk"), desk);
+    assert_eq!(folder(&worker, "data"), data);
+    assert_eq!(folder(&owner, "lab"), None);
+    // Another folder of that name, shared on the worker later, isn't its owner's to use.
+    let trust = worker.trust().unwrap();
+    let boss = trust.get_by_name("gone-owner").unwrap();
+    assert_eq!(boss.shares, ["data", "desk"]);
+    assert_eq!(boss.access, Access::ReadOnly);
+}
+
+/// The copy keeps the rest of its settings: here a check of its own and a limit of its own.
+#[test]
+fn a_folder_its_owner_moves_moves_on_the_worker_and_takes_the_lower_access() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("moved-owner", folders.path(), ["moved-helper"]);
+    set_folder(&worker, "lab", |lab| {
+        lab.task_limit = NonZeroU32::new(3);
+        lab.checks = BTreeMap::from([("own".to_owned(), "cargo test".to_owned())]);
+    });
+    let mut expected = folder(&worker, "lab").unwrap();
+    let new = folders.path().join("new-lab");
+    std::fs::create_dir(&new).unwrap();
+    let (_, shares, told) = follow::update_shares(&owner, |shares| {
+        shares
+            .add_with("lab", &new, Access::ReadOnly, BTreeMap::new(), false)
+            .map(drop)
+    })
+    .unwrap();
+    expected.path = shares.get("lab").unwrap().path.clone();
+    expected.max_access = Access::ReadOnly;
+    assert_eq!(folder(&worker, "lab"), Some(expected.clone()));
+    let moved = format!("moved to {}", expected.path.display());
+    let lowered = "most access lowered from workspace-write to read-only";
+    assert_eq!(told.changed, [followed(&worker, "lab", &[&moved, lowered])]);
+}
+
+#[test]
+fn a_worker_gets_the_lower_of_its_own_and_its_owners_access_when_that_is_lowered() {
+    let folders = tempfile::tempdir().unwrap();
+    let names = ["lowered-wide", "lowered-narrow"];
+    let (owner, [wide, narrow]) = owner_with_workers("lowered-owner", folders.path(), names);
+    set_folder(&owner, "lab", |lab| lab.max_access = Access::Full);
+    set_folder(&wide, "lab", |lab| lab.max_access = Access::Full);
+    set_folder(&narrow, "lab", |lab| lab.max_access = Access::ReadOnly);
+    let told = owner_changes_lab(&owner, |lab| lab.max_access = Access::WorkspaceWrite);
+    let lowered = "most access lowered from full to workspace-write";
+    assert_eq!(told.changed, [followed(&wide, "lab", &[lowered])]);
+    let access = |worker| folder(worker, "lab").unwrap().max_access;
+    assert_eq!(access(&wide), Access::WorkspaceWrite);
+    assert_eq!(access(&narrow), Access::ReadOnly);
+}
+
+#[test]
+fn raising_the_owners_access_raises_no_workers() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("raised-owner", folders.path(), ["raised-helper"]);
+    let before = saved(&worker);
+    let told = owner_changes_lab(&owner, |lab| lab.max_access = Access::Full);
+    assert_eq!(told, Followed::default());
+    assert_eq!(saved(&worker), before);
+}
+
+/// Without worktrees its tasks have no branches, so the copy takes no pull request steps either.
+#[test]
+fn a_workers_checks_and_worktrees_follow_its_owners() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("checks-owner", folders.path(), ["checks-helper"]);
+    let checks = BTreeMap::from([
+        ("lint".to_owned(), "cargo clippy".to_owned()),
+        ("test".to_owned(), "cargo test".to_owned()),
+    ]);
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.checks = checks.clone();
+        lab.worktrees = true;
+    });
+    let changes = ["worktrees on", "checks now lint, test"];
+    assert_eq!(told.changed, [followed(&worker, "lab", &changes)]);
+    let lab = folder(&worker, "lab").unwrap();
+    assert_eq!((lab.checks, lab.worktrees), (checks, true));
+
+    set_folder(&worker, "lab", |lab| lab.pull_requests = true);
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.checks.clear();
+        lab.worktrees = false;
+    });
+    let changes = ["worktrees off", "no checks"];
+    assert_eq!(told.changed, [followed(&worker, "lab", &changes)]);
+    let lab = folder(&worker, "lab").unwrap();
+    assert_eq!(lab.checks, BTreeMap::new());
+    assert!(!lab.worktrees && !lab.pull_requests);
+}
+
+#[test]
+fn a_workers_task_limit_follows_its_owners() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("limit-owner", folders.path(), ["limit-helper"]);
+    for (limit, said) in [
+        (NonZeroU32::new(2), "at most 2 editing at once"),
+        (None, "no limit of its own on tasks editing at once"),
+    ] {
+        let told = owner_changes_lab(&owner, |lab| lab.task_limit = limit);
+        assert_eq!(told.changed, [followed(&worker, "lab", &[said])]);
+        assert_eq!(folder(&worker, "lab").unwrap().task_limit, limit);
+    }
+}
+
+/// A server left with none of its listed tools goes: with no list, it would offer them all.
+#[test]
+fn an_mcp_server_or_tool_the_owner_stops_offering_goes_from_the_workers_copy() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("mcp-owner", folders.path(), ["mcp-helper"]);
+    let offered = |tickets: McpServer, wiki: McpServer| {
+        BTreeMap::from([
+            ("browser".to_owned(), server("browser", &[])),
+            ("docs".to_owned(), server("docs", &[])),
+            ("tickets".to_owned(), tickets),
+            ("wiki".to_owned(), wiki),
+        ])
+    };
+    let both = ["read", "write"];
+    set_folder(&owner, "lab", |lab| {
+        lab.mcp = offered(server("tickets", &both), server("wiki", &both));
+    });
+    let mut tickets = server("tickets", &both);
+    tickets.description = "The worker's words".to_owned();
+    tickets.arg_rules = vec![
+        ArgRule::parse_deny("read:all").unwrap(),
+        ArgRule::parse_deny("write:force").unwrap(),
+    ];
+    set_folder(&worker, "lab", |lab| {
+        lab.mcp = offered(tickets.clone(), server("wiki", &["write"]));
+        lab.mcp.insert("own".to_owned(), server("own", &[]));
+    });
+
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.mcp.remove("browser");
+        for (name, tools) in [("docs", "search"), ("tickets", "read"), ("wiki", "read")] {
+            lab.mcp.get_mut(name).unwrap().tools = vec![tools.to_owned()];
+        }
+    });
+    let changes = [
+        "MCP server browser removed",
+        "MCP server docs offers only search now",
+        "MCP server tickets offers only read now",
+        "MCP server wiki removed",
+    ];
+    assert_eq!(told.changed, [followed(&worker, "lab", &changes)]);
+    tickets.tools = vec!["read".to_owned()];
+    tickets.arg_rules.truncate(1);
+    assert_eq!(
+        folder(&worker, "lab").unwrap().mcp,
+        BTreeMap::from([
+            ("docs".to_owned(), server("docs", &["search"])),
+            ("own".to_owned(), server("own", &[])),
+            ("tickets".to_owned(), tickets),
+        ])
+    );
+}
+
+#[test]
+fn an_mcp_server_or_tool_the_owner_adds_is_not_added_to_the_worker() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("more-owner", folders.path(), ["more-helper"]);
+    for profile in [&owner, &worker] {
+        set_folder(profile, "lab", |lab| {
+            for name in ["docs", "tickets"] {
+                lab.mcp.insert(name.to_owned(), server(name, &["read"]));
+            }
+        });
+    }
+    let before = saved(&worker);
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.mcp.insert("browser".to_owned(), server("browser", &[]));
+        let tickets = lab.mcp.get_mut("tickets").unwrap();
+        tickets.tools.push("write".to_owned());
+        // All it has.
+        lab.mcp.get_mut("docs").unwrap().tools.clear();
+    });
+    assert_eq!(told, Followed::default());
+    assert_eq!(saved(&worker), before);
+}
+
+#[tokio::test]
+async fn an_mcp_server_its_owner_limits_more_is_limited_on_the_worker_and_never_less() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("tighter-owner", folders.path(), ["tighter-helper"]);
+    let mut docs = server("docs", &["read"]);
+    docs.access = Access::ReadOnly;
+    docs.peers = vec!["bob".to_owned(), "carol".to_owned()];
+    for profile in [&owner, &worker] {
+        set_folder(profile, "lab", |lab| {
+            lab.mcp.insert("docs".to_owned(), docs.clone());
+        });
+    }
+    let args = [
+        "mcp",
+        "peers",
+        "lab",
+        "docs",
+        "bob",
+        "--profile",
+        "tighter-owner",
+    ];
+    let (out, _) = command(&args).await;
+    let who = "MCP server docs takes its owner's tighter limits: who may use it";
+    assert!(out.contains(who), "{out}");
+    docs.peers.truncate(1);
+    assert_eq!(folder(&worker, "lab").unwrap().mcp["docs"], docs);
+
+    docs.access = Access::Full;
+    docs.arg_rules = vec![ArgRule::parse_deny("read:all").unwrap()];
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.mcp.insert("docs".to_owned(), docs.clone());
+    });
+    let change = "MCP server docs takes its owner's tighter limits: the least access it needs, the \
+                  rules on its arguments";
+    assert_eq!(told.changed, [followed(&worker, "lab", &[change])]);
+    assert_eq!(folder(&worker, "lab").unwrap().mcp["docs"], docs);
+
+    let before = saved(&worker);
+    let told = owner_changes_lab(&owner, |lab| {
+        let docs = lab.mcp.get_mut("docs").unwrap();
+        docs.access = Access::ReadOnly;
+        docs.peers.push("carol".to_owned());
+        docs.arg_rules.clear();
+    });
+    assert_eq!(told, Followed::default());
+    assert_eq!(saved(&worker), before);
+}
+
+/// Paused by itself or with its plugin, with a command or in the web UI. A server of the worker's
+/// own under the name of one of its owner's isn't the owner's to pause.
+#[tokio::test]
+async fn an_mcp_server_the_owner_pauses_is_paused_on_the_worker_until_it_is_resumed() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("mcp-pause-owner", folders.path(), ["mcp-pause-helper"]);
+    let plugin = folders.path().join("web-tools");
+    std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    let about = json!({ "name": "web-tools", "version": "1.0.0", "description": "Browse" });
+    std::fs::write(plugin.join(".claude-plugin/plugin.json"), about.to_string()).unwrap();
+    let servers = json!({ "mcpServers": { "browser": { "command": "node" } } });
+    std::fs::write(plugin.join(".mcp.json"), servers.to_string()).unwrap();
+    let to = ["--profile", "mcp-pause-owner"];
+    let [profile, name] = to;
+    command(&["plugin", "add", plugin.to_str().unwrap(), profile, name]).await;
+    let lab = folder(&owner, "lab").unwrap().path;
+    let browser = owner
+        .plugins()
+        .instantiate("web-tools", "browser", &lab, &BTreeMap::new())
+        .unwrap();
+    for (profile, tickets) in [(&owner, "tickets"), (&worker, "own-tickets")] {
+        set_folder(profile, "lab", |lab| {
+            lab.mcp.insert("browser".to_owned(), browser.clone());
+            lab.mcp.insert("docs".to_owned(), server("docs", &[]));
+            lab.mcp.insert("tickets".to_owned(), server(tickets, &[]));
+        });
+    }
+    let offered = || {
+        let mcp = folder(&worker, "lab").unwrap().mcp;
+        ["browser", "docs", "tickets"].map(|name| mcp[name].offered(Access::Full))
+    };
+    let (agent, _, ui) = owner_with_stand_ins("mcp-pause-owner", bin.path()).await;
+    agent.set_shares(owner.shares().unwrap());
+
+    let (docs, web_tools) = ("/api/mcp/lab/docs", "/api/plugins/web-tools");
+    let changes = [
+        (
+            "mcp pause lab docs",
+            docs,
+            json!({ "paused": true }),
+            "MCP server docs paused",
+            [true, false, true],
+        ),
+        (
+            "mcp resume lab docs",
+            docs,
+            json!({ "paused": false }),
+            "MCP server docs offered again",
+            [true; 3],
+        ),
+        (
+            "plugin disable web-tools",
+            web_tools,
+            json!({ "enabled": false }),
+            "MCP server browser off with its plugin",
+            [false, true, true],
+        ),
+        (
+            "plugin enable web-tools",
+            web_tools,
+            json!({ "enabled": true }),
+            "MCP server browser offered again",
+            [true; 3],
+        ),
+    ];
+    for (line, _, _, change, now) in &changes {
+        let args: Vec<&str> = line.split(' ').chain(to).collect();
+        let (out, _) = command(&args).await;
+        let said = format!("Digital worker mcp-pause-helper follows your folder lab: {change}");
+        assert!(out.contains(&said), "{line}: {out}");
+        assert_eq!(offered(), *now, "{line}");
+    }
+    for (_, path, body, change, now) in changes {
+        let (status, answer) = ui.call("PATCH", path, body).await;
+        assert_eq!(status, 200, "{answer}");
+        let changed = &answer["workers"]["changed"][0]["changes"];
+        assert_eq!(changed, &json!([change]), "{path}");
+        assert_eq!(offered(), now, "{path}");
+    }
+    let args = [
+        "mcp",
+        "pause",
+        "lab",
+        "tickets",
+        "--profile",
+        "mcp-pause-owner",
+    ];
+    let (out, _) = command(&args).await;
+    assert!(!out.contains("mcp-pause-helper"), "{out}");
+    assert_eq!(offered(), [true; 3]);
+    agent.shutdown().await;
+}
+
+/// An update of a plugin can change how its server starts, and pauses it until its owner has
+/// looked at it.
+#[test]
+fn a_workers_copy_of_a_plugins_server_starts_as_its_owners_does_after_an_update() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("mcp-update-owner", folders.path(), ["mcp-update-helper"]);
+    let mut browser = server("node", &["open"]);
+    browser.args = vec!["v1.js".to_owned()];
+    browser.from = Some(McpOrigin {
+        plugin: "web-tools".to_owned(),
+        server: "browser".to_owned(),
+        values: BTreeMap::new(),
+    });
+    for profile in [&owner, &worker] {
+        set_folder(profile, "lab", |lab| {
+            lab.mcp.insert("browser".to_owned(), browser.clone());
+        });
+    }
+    let copy = || folder(&worker, "lab").unwrap().mcp["browser"].clone();
+    let runs = |args: &str, paused: bool| {
+        assert_eq!(
+            (copy().args, copy().paused),
+            (vec![args.to_owned()], paused)
+        );
+    };
+    let changes = |change: fn(&mut McpServer)| {
+        let told = owner_changes_lab(&owner, |lab| change(lab.mcp.get_mut("browser").unwrap()));
+        assert_eq!(told.failed, []);
+        told.changed
+    };
+    let starts = "MCP server browser starts as its owner's does now";
+
+    let told = changes(|browser| {
+        browser.args = vec!["v2.js".to_owned()];
+        browser.set_paused(true);
+    });
+    let said = [starts, "MCP server browser paused"];
+    assert_eq!(told, [followed(&worker, "lab", &said)]);
+    runs("v2.js", true);
+
+    let told = changes(|browser| browser.args = vec!["v3.js".to_owned()]);
+    assert_eq!(told, [followed(&worker, "lab", &[starts])]);
+    runs("v3.js", true);
+
+    changes(|browser| browser.set_paused(false));
+    runs("v3.js", false);
+    assert_eq!(copy().tools, ["open"]);
+}
+
+/// A server the worker paused itself, and one of its own under the name of one of its owner's.
+#[test]
+fn a_workers_own_mcp_pause_and_server_stay_whatever_its_owner_does_with_theirs() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("ownmcp-owner", folders.path(), ["ownmcp-helper"]);
+    for (profile, tickets) in [(&owner, "tickets"), (&worker, "own-tickets")] {
+        set_folder(profile, "lab", |lab| {
+            for (name, command) in [("docs", "docs"), ("wiki", "wiki"), ("tickets", tickets)] {
+                lab.mcp.insert(name.to_owned(), server(command, &["read"]));
+            }
+        });
+    }
+    set_folder(&worker, "lab", |lab| {
+        lab.mcp.get_mut("docs").unwrap().set_paused(true);
+    });
+    let before = folder(&worker, "lab").unwrap().mcp;
+    let paused = || {
+        let mcp = folder(&worker, "lab").unwrap().mcp;
+        ["docs", "wiki", "tickets"].map(|name| mcp[name].paused)
+    };
+    let stays = "MCP server docs stays paused: it was paused on the worker itself";
+    let resumed = vec![stays, "MCP server wiki offered again"];
+    for (pause, expected, said) in [
+        (true, [true, true, false], vec!["MCP server wiki paused"]),
+        (false, [true, false, false], resumed),
+    ] {
+        let told = owner_changes_lab(&owner, |lab| {
+            for server in lab.mcp.values_mut() {
+                server.set_paused(pause);
+            }
+        });
+        assert_eq!(paused(), expected);
+        assert_eq!(told.changed, [followed(&worker, "lab", &said)]);
+    }
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
+
+    // Its plugin turned off and on again.
+    for (off, said) in [
+        (true, "MCP server docs off with its plugin"),
+        (false, stays),
+    ] {
+        let told = owner_changes_lab(&owner, |lab| {
+            lab.mcp.get_mut("docs").unwrap().set_plugin_off(off);
+        });
+        assert_eq!(told.changed, [followed(&worker, "lab", &[said])]);
+        let docs = folder(&worker, "lab").unwrap().mcp["docs"].clone();
+        assert_eq!((docs.paused, docs.plugin_off), (true, off));
+    }
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
+
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.mcp.remove("tickets");
+    });
+    assert_eq!(told, Followed::default());
+    assert_eq!(folder(&worker, "lab").unwrap().mcp, before);
+}
+
+#[test]
+fn a_worker_made_while_its_owner_stops_sharing_a_folder_doesnt_get_it() {
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("making-owner", folders.path());
+    let owner = Profile::open("making-owner").unwrap();
+    let (maker, trust) = (owner.clone(), owner.trust().unwrap());
+    let mut making = None;
+    follow::update_shares(&owner, |shares| {
+        making = Some(std::thread::spawn(move || {
+            let addr = EndpointAddr::new(maker.identity()?.public());
+            let spec = WorkerSpec {
+                name: "making-helper".to_owned(),
+                folders: vec!["lab".to_owned()],
+                ..WorkerSpec::default()
+            };
+            workers::create(&maker, addr, &trust, &spec).map(drop)
+        }));
+        // Long enough for it to copy the folder, were it not to wait for this change.
+        std::thread::sleep(Duration::from_millis(500));
+        shares.remove("lab").map(drop)
+    })
+    .unwrap();
+    let refused = making.unwrap().join().unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), "you share no folder 'lab'");
+    assert!(!owner.dir.with_file_name("making-helper").exists());
+}
+
+#[test]
+fn a_same_named_folder_at_another_path_stays_as_the_worker_has_it() {
+    let folders = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("other-owner", folders.path(), ["other-helper"]);
+    set_folder(&worker, "lab", |lab| lab.path = elsewhere.path().into());
+    let before = saved(&worker);
+    let told = owner_changes_lab(&owner, |lab| {
+        lab.max_access = Access::ReadOnly;
+        lab.worktrees = true;
+    });
+    assert_eq!(told, Followed::default());
+    let (_, _, told) =
+        follow::update_shares(&owner, |shares| shares.remove("lab").map(drop)).unwrap();
+    assert_eq!(told, Followed::default());
+    assert_eq!(saved(&worker), before);
+}
+
+/// Both owners share the same folders.
+#[test]
+fn another_owners_worker_does_not_follow() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [mine]) = owner_with_workers("mine-owner", folders.path(), ["mine-helper"]);
+    let (_, [theirs]) = owner_with_workers("theirs-owner", folders.path(), ["theirs-helper"]);
+    let before = saved(&theirs);
+    let (_, _, told) =
+        follow::update_shares(&owner, |shares| shares.remove("lab").map(drop)).unwrap();
+    assert_eq!(
+        told.changed,
+        [followed(&mine, "lab", &["no longer shared"])]
+    );
+    assert_eq!(saved(&theirs), before);
+}
+
 /// Has `owner`'s folder `folder` offer just the MCP servers `servers`.
 fn offer(owner: &Profile, folder: &str, servers: Value) {
     owner
@@ -2251,6 +2846,445 @@ impl Executor for Holding {
         }
         self.given.execute(task, ctx).await
     }
+}
+
+/// A worker its owner's agent starts, and one started by hand while a copy it has is wider than
+/// its owner's folder: each is lowered before the worker connects, and the owner's agent says
+/// so. A folder its owner doesn't share, or shares at another path, keeps its access.
+#[tokio::test]
+async fn a_copy_wider_than_its_owners_folder_is_lowered_as_the_worker_starts() {
+    let folders = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (owner, made) =
+        owner_with_workers("start-owner", folders.path(), ["start-run", "start-alone"]);
+    for worker in &made {
+        set_folder(worker, "lab", |lab| lab.max_access = Access::Full);
+        set_folder(worker, "desk", |desk| {
+            desk.path = elsewhere.path().into();
+            desk.max_access = Access::Full;
+        });
+        let own = json!({ "name": "own", "path": folders.path(), "max_access": Access::Full });
+        worker
+            .update_shares(|shares| {
+                shares.shares.push(serde_json::from_value(own)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let access = |worker: &Profile| {
+        ["lab", "desk", "own"].map(|name| folder(worker, name).unwrap().max_access)
+    };
+    let lowered = [Access::WorkspaceWrite, Access::Full, Access::Full];
+    let line = |worker: &Profile| {
+        format!(
+            "Digital worker {} had more access in folder lab than its owner allows there: most \
+             access lowered from full to workspace-write as it started",
+            worker.name
+        )
+    };
+
+    let [run, alone] = &made;
+    let (agent, mut events, supervisor) =
+        supervising("start-owner", EXE.into(), Waits::default()).await;
+    agent.watch_worker_folders(owner.clone(), Duration::from_millis(50));
+    let entry = owner.trust().unwrap().get_by_name("start-run").cloned();
+    let id = entry.as_ref().unwrap().id;
+    agent.allow(entry.unwrap());
+    supervisor.start("start-run").unwrap();
+    until("start-run connects", || {
+        agent.peers().iter().any(|peer| peer.id == id)
+    })
+    .await;
+    assert_eq!(access(run), lowered);
+    assert_eq!(
+        reported(&mut events, "start-run had").await,
+        (true, line(run))
+    );
+
+    let mut outside = run_by_hand("start-alone", None, Stdio::null());
+    assert_eq!(
+        reported(&mut events, "start-alone had").await,
+        (true, line(alone))
+    );
+    assert_eq!(access(alone), lowered);
+    outside.kill().await.unwrap();
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+/// Runs `proofkin` with `args` to its end: what it printed, and what it printed as errors.
+async fn command(args: &[&str]) -> (String, String) {
+    let done = tokio::process::Command::new(EXE)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let (out, err) = (text(&done.stdout), text(&done.stderr));
+    assert!(done.status.success(), "{args:?}: {out}{err}");
+    (out, err)
+}
+
+/// The commands print what their change came to on the workers, and the owner's agent, a real
+/// one started by hand, says it.
+#[tokio::test]
+async fn workers_follow_a_change_made_with_a_command_and_the_owners_agent_says_so() {
+    let folders = tempfile::tempdir().unwrap();
+    let (_, [worker]) = owner_with_workers("command-owner", folders.path(), ["command-helper"]);
+    let mut agent = tokio::process::Command::new(EXE)
+        .args(["--name", "command-owner", "--network", "local"])
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(agent.stdout.take().unwrap()).lines();
+    let new = folders.path().join("new-lab");
+    std::fs::create_dir(&new).unwrap();
+    let new = new.to_str().unwrap();
+    let to = ["--profile", "command-owner"];
+    for (args, change) in [
+        (
+            vec!["share", "add", "lab", new, "--access", "read-only"],
+            "most access lowered from workspace-write to read-only",
+        ),
+        (
+            vec!["share", "tasks", "lab", "2"],
+            "at most 2 editing at once",
+        ),
+        (vec!["share", "remove", "lab"], "no longer shared"),
+    ] {
+        let args = [args, to.to_vec()].concat();
+        let (out, _) = command(&args).await;
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("Digital worker command-helper follows your folder lab"))
+            .unwrap_or_else(|| panic!("{args:?}: {out}"));
+        assert!(line.contains(change), "{line}");
+        tokio::time::timeout(wait(), async {
+            while !said
+                .next_line()
+                .await
+                .unwrap()
+                .expect("command-owner's agent runs")
+                .contains(line)
+            {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the agent never said: {line}"));
+    }
+    assert_eq!(folder(&worker, "lab"), None);
+    agent.kill().await.unwrap();
+}
+
+/// The feed's lines about digital worker `name` and its folders, oldest first.
+async fn folders_in_feed(ui: &Ui, name: &str) -> Vec<String> {
+    let (_, state) = ui.call("GET", "/api/state", Value::Null).await;
+    let about = format!("Digital worker {name} ");
+    state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line["text"].as_str())
+        .filter(|text| text.starts_with(&about))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn workers_follow_a_change_made_in_the_web_ui_and_the_answer_and_feed_say_so() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) = owner_with_workers("page-owner", folders.path(), ["page-helper"]);
+    for profile in [&owner, &worker] {
+        set_folder(profile, "lab", |lab| {
+            for name in ["docs", "tickets"] {
+                lab.mcp.insert(name.to_owned(), server(name, &[]));
+            }
+        });
+    }
+    let (agent, _, ui) = owner_with_stand_ins("page-owner", bin.path()).await;
+    agent.set_shares(owner.shares().unwrap());
+    let new = folders.path().join("new-lab");
+    std::fs::create_dir(&new).unwrap();
+    let mut said = Vec::new();
+    for (method, path, body, change) in [
+        (
+            "PUT",
+            "/api/shares/lab/tasks",
+            json!({ "tasks": "2" }),
+            "at most 2 editing at once",
+        ),
+        (
+            "PUT",
+            "/api/shares/lab/checks",
+            json!({ "checks": { "test": "cargo test" } }),
+            "checks now test",
+        ),
+        (
+            "PATCH",
+            "/api/mcp/lab/docs",
+            json!({ "tools": ["search"] }),
+            "MCP server docs offers only search now",
+        ),
+        (
+            "DELETE",
+            "/api/mcp/lab/tickets",
+            Value::Null,
+            "MCP server tickets removed",
+        ),
+    ] {
+        let (status, answer) = ui.call(method, path, body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        assert_eq!(
+            answer["workers"],
+            json!({
+                "changed": [{ "worker": "page-helper", "folder": "lab", "changes": [change] }],
+                "failed": [],
+            }),
+            "{path}"
+        );
+        said.push(format!(
+            "Digital worker page-helper follows your folder lab: {change}"
+        ));
+        assert_eq!(folders_in_feed(&ui, "page-helper").await, said);
+    }
+    let lab = folder(&worker, "lab").unwrap();
+    assert_eq!(lab.task_limit, NonZeroU32::new(2));
+    assert_eq!(lab.checks["test"], "cargo test");
+    assert_eq!(
+        lab.mcp,
+        BTreeMap::from([("docs".to_owned(), server("docs", &["search"]))])
+    );
+
+    let body = json!({ "name": "lab", "path": new });
+    let (status, answer) = ui.call("POST", "/api/start/folder", body).await;
+    assert_eq!(status, 200, "{answer}");
+    let moved = folder(&owner, "lab").unwrap().path;
+    assert_eq!(folder(&worker, "lab").unwrap().path, moved);
+    agent.shutdown().await;
+}
+
+/// One worker's shared folders can't be read, and another's profile: the third follows all the
+/// same, and the command, the web UI's answer and the feed name the two.
+#[tokio::test]
+async fn a_worker_that_cant_be_updated_is_named_and_the_others_follow() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let names = ["fails-first", "fails-second", "follows-third"];
+    let (owner, [first, second, third]) = owner_with_workers("fails-owner", folders.path(), names);
+    std::fs::write(first.shares_path(), "not JSON").unwrap();
+    std::fs::write(second.dir.join("profile.json"), "not JSON").unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("fails-owner", bin.path()).await;
+    agent.set_shares(owner.shares().unwrap());
+    agent.watch_worker_folders(owner.clone(), Duration::from_millis(50));
+
+    let body = json!({ "tasks": "2" });
+    let (status, answer) = ui.call("PUT", "/api/shares/lab/tasks", body).await;
+    assert_eq!(status, 200, "{answer}");
+    let named = |list: &str| -> Vec<&str> {
+        let list = answer["workers"][list].as_array().unwrap();
+        list.iter().map(|w| w["worker"].as_str().unwrap()).collect()
+    };
+    let mut failed = named("failed");
+    failed.sort();
+    assert_eq!(failed, ["fails-first", "fails-second"]);
+    assert_eq!(named("changed"), ["follows-third"]);
+    assert_eq!(
+        folder(&third, "lab").unwrap().task_limit,
+        NonZeroU32::new(2)
+    );
+
+    let args = ["share", "remove", "lab", "--profile", "fails-owner"];
+    let (out, err) = command(&args).await;
+    assert!(
+        out.contains("Digital worker follows-third follows your folder lab: no longer shared"),
+        "{out}"
+    );
+    assert_eq!(folder(&third, "lab"), None);
+    assert_eq!(folder(&owner, "lab"), None);
+    for name in ["fails-first", "fails-second"] {
+        let couldnt = format!("Digital worker {name} couldn't follow the change to your shared");
+        assert!(err.contains(&couldnt), "{err}");
+        // Once from the web UI's change, once from the command's.
+        tokio::time::timeout(wait(), async {
+            loop {
+                let lines = folders_in_feed(&ui, name).await;
+                if lines.iter().filter(|l| l.starts_with(&couldnt)).count() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the feed didn't name {name} twice"));
+    }
+    agent.shutdown().await;
+}
+
+/// Shares `path` as `name` on `worker` alone, as `proofkin share add` on its profile does, and
+/// lets its owner give it tasks there.
+fn share_on_worker(worker: &Profile, name: &str, path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::write(path.join("notes.txt"), "keep me").unwrap();
+    let share = json!({ "name": name, "path": path, "max_access": Access::WorkspaceWrite });
+    worker
+        .update_shares(|mine| {
+            mine.shares.retain(|s| s.name != name);
+            mine.shares.push(serde_json::from_value(share)?);
+            Ok(())
+        })
+        .unwrap();
+    worker
+        .update_trust(|trust| {
+            let boss = trust.peers.iter_mut().find(|p| p.own).unwrap();
+            boss.access = Access::WorkspaceWrite;
+            if !boss.shares.iter().any(|s| s == name) {
+                boss.shares.push(name.into());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `GET /api/workers` says of each of a worker's folders, by name and path, whether its owner
+/// shares it: not one added to the worker alone, nor one named as the owner's but elsewhere.
+/// The data folder isn't listed.
+#[tokio::test]
+async fn the_workers_list_says_which_folders_their_owner_does_not_share() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("telling-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("telling-owner", bin.path()).await;
+    let spec = json!({ "name": "telling-helper", "folders": ["desk", "lab"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("telling-helper").unwrap();
+    let (attic, elsewhere) = (folders.path().join("attic"), folders.path().join("other"));
+    share_on_worker(&helper, "attic", &attic);
+    share_on_worker(&helper, "lab", &elsewhere);
+    assert!(helper.shares().unwrap().get("data").is_some());
+
+    let shown = ui
+        .until("telling-helper", "its folders", |w| {
+            w["folder_shares"].as_array().is_some_and(|f| f.len() == 3)
+                && w["folder_shares"].to_string().contains("other")
+        })
+        .await;
+    let told: BTreeMap<&str, (&str, bool)> = shown["folder_shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let text = |field: &str| f[field].as_str().unwrap();
+            let shared = f["shared_by_owner"].as_bool().unwrap();
+            (text("name"), (text("path"), shared))
+        })
+        .collect();
+    let shares = helper.shares().unwrap();
+    let desk = shares.get("desk").unwrap().path.display().to_string();
+    let expected = BTreeMap::from([
+        ("attic", (attic.to_str().unwrap(), false)),
+        ("desk", (desk.as_str(), true)),
+        ("lab", (elsewhere.to_str().unwrap(), false)),
+    ]);
+    assert_eq!(told, expected);
+    agent.shutdown().await;
+}
+
+/// The folder a factory evaluation has its worker work in is the owner's own doing: it isn't
+/// said to be the worker's alone, and can't be taken off while the evaluation runs.
+#[tokio::test]
+async fn the_folder_a_workers_evaluation_runs_in_is_neither_warned_of_nor_taken_off() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("evaluating-owner", folders.path(), ["evaluating-helper"]);
+    let evaluation = proofkin::factory::FactoryStore::of(&owner).evaluation_dir();
+    share_on_worker(&worker, "eval", &evaluation.join("folder"));
+    let (agent, _, ui) = owner_with_stand_ins("evaluating-owner", bin.path()).await;
+    let shown = ui
+        .until("evaluating-helper", "its folders", |w| {
+            w["folder_shares"].as_array().is_some_and(|f| f.len() == 3)
+        })
+        .await;
+    for folder in shown["folder_shares"].as_array().unwrap() {
+        assert_eq!(folder["shared_by_owner"], true, "{folder}");
+    }
+    let before = saved(&worker);
+    let path = "/api/workers/evaluating-helper/folders/eval";
+    let (status, refused) = ui.call("DELETE", path, Value::Null).await;
+    assert_eq!(status, 400, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("evaluation runs in"), "{error}");
+    assert!(saved(&worker) == before, "changed though refused");
+    agent.shutdown().await;
+}
+
+/// `DELETE /api/workers/{name}/folders/{folder}` takes a folder its owner doesn't share off
+/// that worker alone, also off what its owner may give it tasks in: its files, the worker's
+/// other folders and another worker's share of it stay. The feed and the audit log say so.
+#[tokio::test]
+async fn a_folder_its_owner_does_not_share_is_taken_off_that_worker_only() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("taking-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("taking-owner", bin.path()).await;
+    let (attic, elsewhere) = (folders.path().join("attic"), folders.path().join("other"));
+    for name in ["taking-helper", "taking-other"] {
+        let spec = json!({ "name": name, "folders": ["desk", "lab"] });
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+        let worker = Profile::open(name).unwrap();
+        share_on_worker(&worker, "attic", &attic);
+        share_on_worker(&worker, "lab", &elsewhere);
+    }
+    let helper = Profile::open("taking-helper").unwrap();
+    let other = Profile::open("taking-other").unwrap();
+    let other_was = saved(&other);
+    let owner = Profile::open("taking-owner").unwrap();
+    let owners_was = std::fs::read(owner.shares_path()).unwrap();
+
+    for (folder, left, access) in [
+        ("attic", vec!["desk", "lab"], Access::WorkspaceWrite),
+        ("lab", vec!["desk"], Access::ReadOnly),
+    ] {
+        let path = format!("/api/workers/taking-helper/folders/{folder}");
+        let (status, now) = ui.call("DELETE", &path, Value::Null).await;
+        assert_eq!(status, 200, "{now}");
+        assert_eq!(now["folders"], json!(left));
+        let trust = helper.trust().unwrap();
+        let boss = trust.get_by_name("taking-owner").unwrap();
+        let mut granted = vec!["data"];
+        granted.extend(&left);
+        assert_eq!(boss.shares, granted);
+        assert_eq!(boss.access, access);
+    }
+    assert_eq!(workers::folders(&helper), ["desk"]);
+    assert!(helper.shares().unwrap().get("data").is_some());
+    for kept in [&attic, &elsewhere] {
+        let notes = std::fs::read_to_string(kept.join("notes.txt")).unwrap();
+        assert_eq!(notes, "keep me");
+    }
+    assert!(saved(&other) == other_was, "the other worker changed");
+    assert!(std::fs::read(owner.shares_path()).unwrap() == owners_was);
+
+    let fed = edits_in_feed(&ui, "taking-helper").await;
+    let line =
+        |folder: &str| format!("Changed digital worker taking-helper: folder {folder} removed");
+    assert_eq!(fed, [line("attic"), line("lab")]);
+    let audited = edits_in_audit(&ui, "taking-helper", "taking-owner").await;
+    assert_eq!(
+        audited,
+        [
+            json!(["folder attic removed"]),
+            json!(["folder lab removed"])
+        ]
+    );
+    agent.shutdown().await;
 }
 
 /// A task that waits for a slot gets what its owner's folder offers once it has one, not what it
@@ -2917,6 +3951,59 @@ async fn a_worker_gets_work_iqs_server_for_reading_unless_changes_is_asked() {
         ]
     );
     agent.shutdown().await;
+}
+
+/// Taking a folder off is refused, with nothing changed or recorded, for a worker of another
+/// profile, a folder the worker doesn't have, its data folder and a folder its owner shares;
+/// and without the page's token.
+#[tokio::test]
+async fn taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("holding-owner", folders.path());
+    editing_owner("holding-stranger", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("holding-owner", bin.path()).await;
+    let (strange, _, theirs) = owner_with_stand_ins("holding-stranger", bin.path()).await;
+    for (ui, name) in [(&ui, "holding-helper"), (&theirs, "holding-foreign")] {
+        let spec = json!({ "name": name, "folders": ["desk"] });
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+        let worker = Profile::open(name).unwrap();
+        share_on_worker(&worker, "attic", &folders.path().join("attic"));
+    }
+    let helper = Profile::open("holding-helper").unwrap();
+    let foreign = Profile::open("holding-foreign").unwrap();
+    let before = (saved(&helper), saved(&foreign));
+
+    for (worker, folder, why) in [
+        ("holding-foreign", "attic", "isn't a digital worker of"),
+        ("holding-owner", "desk", "isn't a digital worker of"),
+        ("holding-helper", "cellar", "has no folder 'cellar'"),
+        ("holding-helper", "data", "own data folder"),
+        ("holding-helper", "desk", "you share folder 'desk'"),
+    ] {
+        let path = format!("/api/workers/{worker}/folders/{folder}");
+        let (status, refused) = ui.call("DELETE", &path, Value::Null).await;
+        assert_eq!(status, 400, "{path}: {refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{path}: {error}");
+    }
+    let nobody = Ui {
+        port: ui.port,
+        token: "wrong".into(),
+    };
+    let attic = "/api/workers/holding-helper/folders/attic";
+    let (status, refused) = nobody.call("DELETE", attic, Value::Null).await;
+    assert_eq!(status, 401, "{refused}");
+
+    assert!(
+        (saved(&helper), saved(&foreign)) == before,
+        "changed though refused"
+    );
+    let fed = edits_in_feed(&ui, "holding-helper").await;
+    assert!(fed.is_empty(), "{fed:?}");
+    agent.shutdown().await;
+    strange.shutdown().await;
 }
 
 /// `GET /api/workers` says what the page needs to offer them: the MCP servers each of the

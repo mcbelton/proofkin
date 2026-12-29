@@ -373,7 +373,7 @@ fn save_checks(
     if checks.is_empty() {
         bail!("there are no checks to save");
     }
-    let (share, _) = member.profile.update_shares(|shares| {
+    let (share, _, followed) = crate::workers::follow::update_shares(member.profile, |shares| {
         let mut all = shares
             .get(&clone.name)
             .map(|s| s.checks.clone())
@@ -390,6 +390,7 @@ fn save_checks(
         clone.name,
         share.checks.keys().cloned().collect::<Vec<_>>().join(", ")
     )];
+    lines.extend(followed.told(member.profile));
     let path = member
         .tool_path
         .map(OsStr::to_os_string)

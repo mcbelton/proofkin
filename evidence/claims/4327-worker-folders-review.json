@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-FOLDERS-MISSED-4327",
+      "area": "digital workers",
+      "claim": "A change of an owner's shared folders that a digital worker couldn't follow is kept (issue #4327). The worker takes no task until it has followed every change it missed, which its owner's agent has it try again, as does the worker when it starts and the owner's next change. A worker that starts while its owner's folders change waits for that change to end. The lock held while workers follow a change doesn't go stale while its holder is alive, and an agent never replaces its shared folders with ones read before a later change.",
+      "tests": [
+        "lib::workers::follow::a_worker_takes_no_task_until_it_followed_every_change_it_missed",
+        "lib::workers::follow::a_later_change_brings_what_a_worker_missed_before_with_it",
+        "lib::workers::follow::a_worker_starts_only_once_a_change_of_its_owners_folders_has_ended",
+        "lib::store::a_kept_lock_never_goes_stale_while_it_is_held",
+        "lib::agent::shared_folders_read_before_a_change_never_replace_those_read_after_it"
+      ]
+    },
+    {
+      "id": "WORKER-FOLDERS-OWN-4327",
+      "area": "digital workers",
+      "claim": "What a digital worker has of its own stays as its owner changes theirs (issue #4327): an MCP server paused on the worker stays paused, and is said to, when its owner resumes theirs or turns its plugin off and on again, and one of the worker's own under the name of one of its owner's isn't changed, paused or removed. A folder no longer shared also goes from what the worker's allowlist lets its owner give it tasks in. The folder a factory evaluation has the worker work in isn't reported as one its owner doesn't share, and can't be taken off.",
+      "tests": [
+        "workers::a_workers_own_mcp_pause_and_server_stay_whatever_its_owner_does_with_theirs",
+        "workers::a_folder_its_owner_stops_sharing_goes_from_the_workers_copy_alone",
+        "workers::the_folder_a_workers_evaluation_runs_in_is_neither_warned_of_nor_taken_off"
+      ]
+    },
+    {
+      "id": "DEPLOYED-FOLDERS-LOST-4327",
+      "area": "agent factory",
+      "claim": "An MCP server or tool that the owner's folder stopped offering stays off a factory agent's deployment in that folder after an upgrade or a rollback, even when the owner offers it again before it (issue #4327). A folder its owner lowers is lowered on the worker even while the deployment can't record it, which is reported and recorded as the worker starts or before a release is deployed, so the deployment doesn't raise it again. When the deployment can't record that a folder was taken off its worker, the worker's folders and its allowlist stay as they were.",
+      "tests": [
+        "factory::an_mcp_server_or_tool_offered_again_stays_off_a_factory_agents_deployment",
+        "factory::a_factory_workers_folder_is_lowered_while_its_deployment_cant_record_it_yet",
+        "factory::a_folder_isnt_taken_off_a_factory_worker_when_its_deployment_cant_record_it"
+      ]
+    },
+    {
+      "id": "WORKER-FOLDERS-TURNS-UI-4327",
+      "area": "digital workers",
+      "claim": "In the web UI, changes to one digital worker, folders taken off it and a save of its Edit…, are sent one after the other, so a late answer never brings back a folder a later change took off; one that fails doesn't hold up the next (issue #4327). An open Edit… shows the folders and warnings that changed meanwhile, and keeps what was typed and ticked.",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
+      ]
+    }
+  ]
+}

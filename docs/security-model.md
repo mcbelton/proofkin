@@ -254,6 +254,8 @@ A worker decides exactly what each peer can see:
 - Peers see shared folders **by name and access only**, never their paths, and only the ones
   granted to them (`/peers` lists them). Changing a connected peer's grant reaches it at once.
 - A task naming a folder that isn't shared with that peer is refused (and audited).
+- Your digital workers' copies of a folder follow it: stop sharing it, lower its most access or
+  remove an MCP server, and [the same goes for them](accounts-and-profiles.md#digital-workers).
 - Set how many editing tasks this agent may run at once in a folder with `share add --tasks N`,
   `share tasks <name> N`, or **This agent > Shared folders > Task limit?**. `N` is a whole
   number from 1 up; new folders default to `any` (no folder limit beyond the agent's slots).

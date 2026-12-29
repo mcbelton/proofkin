@@ -4722,6 +4722,49 @@
                 }
               }
             }
+          },
+          "followed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "folder",
+                "how",
+                "what",
+                "at"
+              ],
+              "properties": {
+                "folder": {
+                  "type": "string"
+                },
+                "how": {
+                  "type": "string",
+                  "enum": [
+                    "removed",
+                    "moved",
+                    "narrowed"
+                  ]
+                },
+                "what": {
+                  "type": "string"
+                },
+                "access": {
+                  "type": "string",
+                  "enum": [
+                    "read-only",
+                    "workspace-write",
+                    "full"
+                  ]
+                },
+                "server": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
           }
         }
       },

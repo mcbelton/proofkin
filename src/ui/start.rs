@@ -175,7 +175,6 @@ pub(super) async fn share_folder(
     State(s): State<AppState>,
     Json(body): Json<FolderBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(internal)?;
     let checks: Vec<String> = body
         .checks
         .into_iter()
@@ -184,22 +183,21 @@ pub(super) async fn share_folder(
     let checks = crate::shares::parse_checks(&checks).map_err(invalid)?;
     let name = body.name.trim().to_owned();
     let path = std::path::PathBuf::from(body.path.trim());
-    let (shared, shares) = profile
-        .update_shares(|shares| {
-            Ok(shares
-                .add_with(&name, &path, Access::WorkspaceWrite, checks, false)?
-                .path
-                .clone())
-        })
-        .map_err(invalid)?;
-    s.agent.set_shares(shares);
+    let folder = name.clone();
+    let (shared, followed) = super::tools::change_shares(&s, move |shares| {
+        Ok(shares
+            .add_with(&folder, &path, Access::WorkspaceWrite, checks, false)?
+            .path
+            .clone())
+    })
+    .await?;
+    s.agent.publish_shares(&s.info.profile);
     s.system(
         "info",
         format!("Shared {} as folder {name}", shared.display()),
     );
     s.broadcast_peers();
     s.start_changed();
-    Ok(Json(
-        json!({ "name": name, "path": shared.display().to_string() }),
-    ))
+    let answer = json!({ "name": name, "path": shared.display().to_string() });
+    Ok(super::tools::say_followed(&s, &followed, answer))
 }

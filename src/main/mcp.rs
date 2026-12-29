@@ -238,6 +238,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
     use proofkin::mcp_preset::McpPreset;
     use proofkin::mcp_preset::devbox::{Install, Npm};
     use proofkin::shares::McpOffer;
+    use proofkin::workers::follow;
     let tools_text = |tools: &[String]| {
         if tools.is_empty() {
             "all".to_owned()
@@ -310,8 +311,8 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             };
             // What installing a built-in server's package found, to tell with its preset.
             let mut installed = None;
-            let (server, _) = if workiq {
-                profile.update_shares(|shares| {
+            let (server, _, followed) = if workiq {
+                follow::update_shares(&profile, |shares| {
                     shares.offer_mcp(&offer, |_| {
                         let mut server = McpServer::workiq(Vec::new());
                         server.changes = changes;
@@ -324,7 +325,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                     cluster_uri.as_deref(),
                 )?;
                 let server = preset.server(&offer.tools)?;
-                profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
+                follow::update_shares(&profile, |shares| shares.offer_mcp(&offer, |_| Ok(server)))?
             } else if devbox {
                 let preset = McpPreset::devbox(preset_version.as_deref())?;
                 let server = preset.server(&offer.tools)?;
@@ -344,14 +345,14 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                     .await
                     .with_context(|| format!("MCP server '{name}' wasn't added"))?;
                 installed = Some(ensured.describe(&install));
-                profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
+                follow::update_shares(&profile, |shares| shares.offer_mcp(&offer, |_| Ok(server)))?
             } else if let Some(plugin) = plugin {
                 let store = profile.plugins();
                 let p = store.get(&plugin)?;
                 let template = p.pick_server(server.as_deref(), &name)?;
                 let mut values = parse_pairs(&set, "value")?;
                 values_from_env(&p.mcp[&template], &mut values);
-                profile.update_shares(|shares| {
+                follow::update_shares(&profile, |shares| {
                     shares.offer_mcp(&offer, |folder| {
                         store.instantiate(&plugin, &template, folder, &values)
                     })
@@ -369,7 +370,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                 };
                 server.env = parse_pairs(&env, "variable")?;
                 server.headers = parse_pairs(&headers, "header")?;
-                profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
+                follow::update_shares(&profile, |shares| shares.offer_mcp(&offer, |_| Ok(server)))?
             };
             println!(
                 "profile '{}': tasks in '{share}' with at least {access} access may use MCP server '{name}' ({}); tools: {}. {}",
@@ -400,6 +401,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                 }
                 println!("{}", preset.added_note());
             }
+            print_followed(&profile, &followed);
         }
         McpCommand::Import {
             file,
@@ -439,7 +441,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             for (_, template) in &chosen {
                 values_from_env(template, &mut values);
             }
-            let (offered, _) = profile.update_shares(|shares| {
+            let (offered, _, followed) = follow::update_shares(&profile, |shares| {
                 let mut offered = Vec::new();
                 for (original, template) in &chosen {
                     let offer = McpOffer {
@@ -475,6 +477,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                 );
                 print_rules(&format!("{share}/{name}"), &server);
             }
+            print_followed(&profile, &followed);
         }
         McpCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -559,7 +562,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             let as_you =
                 proofkin::shares::profile_mcp_as_you(&profile, &name, &named, &server.peers)?;
             confirm_as_you(&as_you, yes)?;
-            let (server, _) = profile.update_shares(|shares| {
+            let (server, _, followed) = follow::update_shares(&profile, |shares| {
                 shares.set_mcp_peers(&share, &name, &named)?;
                 Ok(shares.get(&share).and_then(|s| s.mcp.get(&name)).cloned())
             })?;
@@ -573,6 +576,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             for sentence in &as_you {
                 println!("  {sentence}");
             }
+            print_followed(&profile, &followed);
         }
         McpCommand::Remove {
             share,
@@ -580,7 +584,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            profile.update_shares(|shares| {
+            let (_, _, followed) = follow::update_shares(&profile, |shares| {
                 if !shares.remove_mcp(&share, &name)? {
                     bail!("folder '{share}' offers no MCP server named '{name}'");
                 }
@@ -590,6 +594,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                 "profile '{}': '{share}' no longer offers MCP server '{name}' (a running agent stops offering it within seconds)",
                 profile.name
             );
+            print_followed(&profile, &followed);
         }
     }
     Ok(())
@@ -647,10 +652,11 @@ fn values_from_env(
 }
 
 fn set_mcp_paused(share: &str, name: &str, profile: &str, paused: bool) -> Result<()> {
+    use proofkin::workers::follow;
     let profile = Profile::open(profile)?;
-    profile.update_shares(|shares| {
+    let (_, _, followed) = follow::update_shares(&profile, |shares| {
         shares.edit_mcp(share, name, |server| {
-            server.paused = paused;
+            server.set_paused(paused);
             Ok(())
         })
     })?;
@@ -663,5 +669,6 @@ fn set_mcp_paused(share: &str, name: &str, profile: &str, paused: bool) -> Resul
             "offered again"
         }
     );
+    print_followed(&profile, &followed);
     Ok(())
 }

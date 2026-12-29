@@ -338,21 +338,20 @@ pub(super) async fn save_checks(
     if s.agent.shares().get(&name).is_none() {
         return Err(no_share(&name));
     }
-    let (checks, shares) = s
-        .info
-        .profile
-        .update_shares(|shares| {
-            shares.set_checks(&name, body.checks)?;
-            Ok(shares
-                .get(&name)
-                .map(|f| f.checks.clone())
-                .unwrap_or_default())
-        })
-        .map_err(err400)?;
-    s.agent.set_shares(shares);
+    let folder = name.clone();
+    let (checks, followed) = super::tools::change_shares(&s, move |shares| {
+        shares.set_checks(&folder, body.checks)?;
+        Ok(shares
+            .get(&folder)
+            .map(|f| f.checks.clone())
+            .unwrap_or_default())
+    })
+    .await?;
+    s.agent.publish_shares(&s.info.profile);
     s.start.changed();
     s.broadcast_me();
-    Ok(Json(json!({ "name": name, "checks": checks })))
+    let answer = json!({ "name": name, "checks": checks });
+    Ok(super::tools::say_followed(&s, &followed, answer))
 }
 
 fn no_run(id: &str) -> ApiError {

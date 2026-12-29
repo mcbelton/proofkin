@@ -668,7 +668,7 @@ fn newest(versions: &[String]) -> Option<String> {
 }
 
 /// A release's blueprint, as kept in its folder `dir` (a release's or an import's).
-fn blueprint_in(dir: &Path) -> Option<Blueprint> {
+pub(crate) fn blueprint_in(dir: &Path) -> Option<Blueprint> {
     let text = std::fs::read_to_string(dir.join(release::FILES_DIR).join(BLUEPRINT_FILE)).ok()?;
     blueprint::parse(&text).ok()
 }

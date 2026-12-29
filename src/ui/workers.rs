@@ -19,6 +19,7 @@ use crate::agent::PeerInfo;
 use crate::audit::{AuditLog, WorkerEditRecord};
 use crate::auth::{LoginMethod, ProviderTools};
 use crate::factory::deploy;
+use crate::factory::runner::is_evaluation_folder;
 use crate::llm::Provider;
 use crate::plan::SquadStore;
 use crate::profile::{CopilotAuth, Profile};
@@ -26,7 +27,7 @@ use crate::protocol::ControlStatus;
 use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::skills::Skills;
 use crate::trust::TrustStore;
-use crate::workers::{self, Process, Supervisor, WorkerEdit, WorkerSkills, WorkerSpec};
+use crate::workers::{self, Edited, Process, Supervisor, WorkerEdit, WorkerSkills, WorkerSpec};
 
 fn supervisor(s: &Shared) -> Result<Arc<Supervisor>, ApiError> {
     s.info.workers.clone().ok_or_else(|| {
@@ -66,11 +67,30 @@ fn offers_json(folder: &Share) -> Vec<Value> {
         .collect()
 }
 
+/// The folders `worker` works in besides its data folder, each with whether its owner, whose
+/// shared folders are `owners`, shares it too. The one its evaluation runs in counts as shared:
+/// the owner's factory gives it, and takes it away when that ends.
+fn folders_json(owner: &Profile, worker: &Profile, owners: &ShareStore) -> Vec<Value> {
+    let shares = worker.shares().map(|s| s.shares).unwrap_or_default();
+    shares
+        .iter()
+        .filter(|f| f.name != DATA_SHARE)
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "path": f.path.display().to_string(),
+                "shared_by_owner": workers::shared_by_owner(owners, f)
+                    || is_evaluation_folder(owner, f),
+            })
+        })
+        .collect()
+}
+
 /// `worker` as the API shows it; `offers` (the owner's folders) and `skills` are its owner's.
 fn worker_json(
     sup: &Supervisor,
+    (owner, offers): (&Profile, &ShareStore),
     worker: &Profile,
-    offers: &ShareStore,
     skills: &Skills,
     trusted: &TrustStore,
     peers: &[PeerInfo],
@@ -102,6 +122,7 @@ fn worker_json(
         // Its own model settings (for the providers it sets nothing for: its owner's).
         "models": worker.config.models,
         "folders": workers::folders(worker),
+        "folder_shares": folders_json(owner, worker, offers),
         // In the form creating and editing it take.
         "mcp": workers::servers(worker),
         // What it has of them that its owner's folders don't offer now: its tasks go without.
@@ -171,7 +192,7 @@ fn workers_json(s: &Shared) -> anyhow::Result<Value> {
             let skills = me.skills();
             workers::workers_of(&me)?
                 .iter()
-                .map(|w| worker_json(sup, w, &offers, &skills, &trusted, &peers, &squads))
+                .map(|w| worker_json(sup, (&me, &offers), w, &skills, &trusted, &peers, &squads))
                 .collect()
         }
         None => Vec::new(),
@@ -239,8 +260,12 @@ pub(super) async fn create(
 ) -> Result<Json<Value>, ApiError> {
     let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
-    let created =
-        workers::create(&me, s.agent.addr(), &s.agent.trusted(), &spec).map_err(refused)?;
+    let (addr, trusted, asked) = (s.agent.addr(), s.agent.trusted(), spec.clone());
+    // Off the async threads: the shared folders may be locked a while.
+    let created = tokio::task::spawn_blocking(move || workers::create(&me, addr, &trusted, &asked))
+        .await
+        .map_err(internal)?
+        .map_err(refused)?;
     let name = created.worker.name.clone();
     s.allow_saved_peer(created.entry)?;
     let started = spec.start_with_owner.then(|| sup.start(&name));
@@ -329,12 +354,32 @@ pub(super) async fn edit(
     Path(name): Path<String>,
     Json(body): Json<WorkerEdit>,
 ) -> Result<Json<Value>, ApiError> {
-    let sup = supervisor(&s)?;
+    changed(&s, move |me| workers::edit(me, &name, &body)).await
+}
+
+/// Takes a folder its owner doesn't share off a worker (see [`workers::take_off`]), and
+/// answers with the worker as it is now.
+pub(super) async fn take_off(
+    State(s): State<AppState>,
+    Path((name, folder)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    changed(&s, move |me| workers::take_off(me, &name, &folder)).await
+}
+
+/// Has `change` change one of this profile's workers, records what it changed in the worker's
+/// audit log and the feed, and answers with the worker.
+async fn changed(
+    s: &Shared,
+    change: impl FnOnce(&Profile) -> anyhow::Result<Edited> + Send + 'static,
+) -> Result<Json<Value>, ApiError> {
+    let sup = supervisor(s)?;
     let me = s.info.profile.reload().map_err(internal)?;
     let skills = me.skills();
     let offers = me.shares().map_err(internal)?;
-    let edited = tokio::task::spawn_blocking(move || {
-        let edited = workers::edit(&me, &name, &body)?;
+    let (edited, offers) = tokio::task::spawn_blocking(move || {
+        let edited = change(&me)?;
+        // They can have changed while it waited for its turn to change the worker.
+        let offers = me.shares().unwrap_or(offers);
         if !edited.changes.is_empty() {
             AuditLog::new(edited.worker.audit_path()).record_worker_edit(WorkerEditRecord {
                 ts_ms: 0,
@@ -342,7 +387,7 @@ pub(super) async fn edit(
                 by: me.name,
             });
         }
-        anyhow::Ok(edited)
+        anyhow::Ok((edited, offers))
     })
     .await
     .map_err(internal)?
@@ -371,7 +416,8 @@ pub(super) async fn edit(
     s.send(json!({ "type": "workers" }));
     let squads = s.squads.lock().unwrap().clone();
     let (trusted, peers) = (s.agent.trusted(), s.agent.peers());
-    let mut answer = worker_json(&sup, worker, &offers, &skills, &trusted, &peers, &squads);
+    let owner = (&s.info.profile, &offers);
+    let mut answer = worker_json(&sup, owner, worker, &skills, &trusted, &peers, &squads);
     if on_start {
         answer["applies_on_start"] = true.into();
     }

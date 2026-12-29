@@ -259,7 +259,7 @@ impl Inner {
         task: &LlmTask,
         run: &mut TaskRun,
     ) -> Result<(TaskContext, Share)> {
-        let (entry_id, name, can_delegate, per_hour, grant, granted_shares) = {
+        let (entry_id, name, can_delegate, per_hour, mut grant, mut granted_shares) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
@@ -280,11 +280,28 @@ impl Inner {
                 self.name
             );
         }
+        if let Some(profile) = &self.key_profile {
+            crate::workers::follow::admits(profile)?;
+        }
+        // A digital worker's folders follow its owner's as saved: this agent loads them only a
+        // moment later, and what they no longer let its owner do, not until it starts again.
+        let worker = self
+            .key_profile
+            .as_ref()
+            .filter(|p| p.config.owner.is_some());
+        let shares = match worker {
+            Some(worker) => {
+                let shares = worker.shares()?;
+                if let Some(saved) = worker.trust()?.get(&entry_id) {
+                    granted_shares.retain(|name| saved.shares.contains(name));
+                    grant = grant.min(saved.access);
+                }
+                shares
+            }
+            None => self.shares.lock().unwrap().clone(),
+        };
         let share_name = task.share.as_deref().unwrap_or(DATA_SHARE);
-        let share = self
-            .shares
-            .lock()
-            .unwrap()
+        let share = shares
             .get(share_name)
             .filter(|_| granted_shares.iter().any(|s| s == share_name))
             .cloned()
@@ -3366,6 +3383,70 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running digital worker reads its folders and its allowlist a while after they changed.
+    #[tokio::test]
+    async fn a_digital_workers_task_gets_only_what_its_saved_folders_and_allowlist_give() {
+        use crate::agent::tests::{grant, local_peer};
+
+        let root = tempfile::tempdir().unwrap();
+        let desk = root.path().join("desk");
+        std::fs::create_dir(&desk).unwrap();
+        let owner = crate::profile::Profile::open_in(root.path(), "boss").unwrap();
+        owner.save().unwrap();
+        let worker = owner.create_digital_worker("worker", None).unwrap();
+        worker
+            .update_shares(|shares| shares.add("desk", &desk, Access::WorkspaceWrite).map(drop))
+            .unwrap();
+        let boss = iroh::SecretKey::generate().public();
+        worker
+            .update_trust(|trust| {
+                let mut entry = grant("boss", boss, "desk");
+                entry.access = Access::WorkspaceWrite;
+                trust.allow(entry);
+                Ok(())
+            })
+            .unwrap();
+        let mut config = local_peer("worker");
+        config.shares = worker.shares().unwrap();
+        config.trust = worker.trust().unwrap();
+        config.key_profile = Some(worker.clone());
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        let admitted = || {
+            let mut run = TaskRun {
+                granted: None,
+                leftovers: crate::agent::workspace::Leftovers::new(),
+                counted: None,
+                sessions: None,
+                step: None,
+            };
+            let task = LlmTask::new(crate::llm::Provider::Copilot, "edit").in_share("desk");
+            let (context, _) = agent.inner.admit_task(&boss, &task, &mut run)?;
+            Ok::<_, anyhow::Error>(context.access)
+        };
+        let set_access = |access| {
+            worker
+                .update_shares(|shares| {
+                    let desk = shares.shares.iter_mut().find(|s| s.name == "desk");
+                    desk.unwrap().max_access = access;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        assert_eq!(admitted().unwrap(), Access::WorkspaceWrite);
+        set_access(Access::ReadOnly);
+        assert_eq!(admitted().unwrap(), Access::ReadOnly);
+        set_access(Access::WorkspaceWrite);
+        worker
+            .update_trust(|trust| {
+                trust.peers[0].shares.clear();
+                Ok(())
+            })
+            .unwrap();
+        let refused = admitted().unwrap_err().to_string();
+        assert!(refused.contains("has not shared a folder"), "{refused}");
+        agent.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_step_reuses_fmt_and_clippy_only_on_the_tree_the_tool_checked() {

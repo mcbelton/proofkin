@@ -722,6 +722,43 @@ What a digital worker is, and what it does:
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
   `--folder` ones, which the worker shares as the owner does: same path, most access and
   checks) and the worker on the owner (chat only). Widen either with `peers allow`.
+- **Its folders follow yours** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)). When
+  you change a folder you share, with a command or in the web UI, each of your workers that
+  shares it under the same name and at the same path changes too:
+  - You stop sharing it: it goes from the worker. You move it: it moves on the worker.
+  - You lower its most access: the worker gets the lower of its own and yours. Raising yours
+    never raises a worker's.
+  - Its checks, worktrees or task limit change: the worker's become the same. Worktrees off
+    also turns off the worker's pull request steps there.
+  - You remove an MCP server, or a tool of one: it goes from the worker's copy too. A server
+    replaced by a different one under its name counts as removed. One you add isn't added to
+    the worker.
+  - You limit an MCP server more: the worker's copy takes the limit. That is so for the other
+    people's peers that may use it as you, the least access it needs and the rules on its
+    arguments. Loosening yours never loosens a worker's.
+  - You pause an MCP server, or turn its plugin off: it is paused on the worker too, until you
+    resume it or turn the plugin on again. One paused on the worker itself stays paused when
+    you resume yours or turn the plugin on again, and your agent's feed says so.
+  - An update of a plugin changes how its MCP server starts: the worker's copy starts the same
+    way.
+  - A worker that runs a factory agent's release gets only the checks its release asks for, and
+    [its deployment](agent-factory.md#9-deployments-canary-and-rollback) records what changed.
+
+  The copy's other settings stay, and so do the worker's data folder, a folder of the same
+  name at another path and an MCP server of the worker's own under the name of one of yours. A
+  folder that goes from the worker also goes from what its allowlist lets you give it tasks in.
+  The command's output, the web UI's answer and your agent's feed say which workers changed.
+  They also name a worker that couldn't be changed, and why: the others still are. That worker
+  takes no task until it has followed. Fix what it says: the change is tried again about every
+  30 seconds while your agent runs, and when the worker starts. Your own folders stay as they
+  were, and you are told why, when Proofkin can't tell which workers have to follow a change, or
+  can't keep what they have to follow.
+- **At each start**, however it is started, a worker compares its folders with yours of the
+  same name and path. One with more access than you allow there is lowered to yours before
+  the worker takes a task, and your agent's feed says so. A worker that runs a factory agent's
+  release also loses the MCP servers and tools your folder no longer offers, takes your
+  tighter limits on the others, and pauses those you paused. A folder you don't share stays as
+  it is. If the worker can't compare or lower them, it doesn't start, and says why.
 - **Run by its owner:** a worker that starts with its owner (`--start-with-owner`, or
   started from the web UI) runs as a background agent of the owner's agent, with the
   providers it was created with, and dials it. Its output is in `agent.log` in its
@@ -781,6 +818,27 @@ What a digital worker is, and what it does:
     role, providers, memory or a folder added.
   - The feed, and the worker's audit log (kind `worker_edit`), say what changed. The audit
     log also says who changed it.
+- **Folders only the worker shares** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)):
+  a worker can have a folder its owner doesn't share, such as one added on the worker's own
+  profile or one its owner stopped sharing. In `GET /api/workers`, each worker's
+  `folder_shares` gives the `name` and `path` of its folders, besides its data folder, and
+  `shared_by_owner`: whether one of the owner's shared folders has the same name and path. It is
+  true too for the folder a factory agent's evaluation has the worker work in, which goes when
+  the evaluation ends.
+  - In the web UI, the worker's row and its **Edit…** warn "you don't share desk: it shares it on
+    its own (path)", with **Take it off**, which takes effect at once, without **Save**. What
+    else you changed in **Edit…** stays. If it can't be taken off, the reason shows beside the
+    folder.
+  - `DELETE /api/workers/{name}/folders/{folder}` takes such a folder off that worker only. Its
+    files stay where they are, and the worker's allowlist no longer lets its owner give it tasks
+    there. A running worker applies it within seconds. The answer, the feed and the audit log
+    are as for a change.
+  - It refuses a worker that isn't yours, a folder the worker doesn't have, its data folder,
+    the folder its evaluation runs in, and a folder you share: for that one, change the
+    worker's `folders`.
+  - It also works on a worker that runs a factory agent's release. The folder goes from its
+    [deployment](agent-factory.md#9-deployments-canary-and-rollback) too, whose record says so,
+    and a later upgrade or rollback doesn't bring it back.
 - **MCP servers** ([#4326](https://github.com/mcbelton/proofkin/issues/4326)): a worker has
   none of its folders'
   [MCP servers](security-model.md#mcp-servers-owner-controlled-tools-for-peers-tasks) until its
@@ -798,14 +856,16 @@ What a digital worker is, and what it does:
     would have the server without it is refused, also when only `workiq` is turned off.
   - Also refused: a folder that isn't the worker's, a server, tool or changes its owner's folder
     doesn't offer, an empty `tools` list, and Work IQ's server while the owner isn't signed in.
-  - `mcp` replaces all the servers the worker has. One it got from a terminal that your folder
-    doesn't offer, or one your folder stopped offering, stays while `mcp` is left out, and has to
-    be left out of the list once you send it. The dialog shows it as *not offered now*.
+  - `mcp` replaces all the servers the worker has. Leaving `mcp` out of an edit keeps the
+    servers it still has. If your folder doesn't offer one of them now, the dialog shows it
+    as *not offered now* and you must leave it out of the list once you send it.
   - A server given from your folder stays held to what that folder offers. Each task gets only
     the tools, and Work IQ's changes, that the folder offers when the task starts (after any
     wait for a slot), at the stricter access and with the argument rules of both. A task that
     asks for a server you have paused or removed since, whose plugin you turned off or whose
-    folder you no longer share is refused; offer it again and it works again. So is a task from
+    folder you no longer share is refused. Resuming a paused server lets the worker use it
+    again, but once a removal reaches the worker's copy, offering it again doesn't give it
+    back. A task is also refused if it comes from
     [another person's peer](security-model.md#other-peoples-peers-use-a-server-as-you) that your
     folder's offer no longer names, by your allowlist and squads, even if the worker's copy of
     the offer still does. How the server is started or reached (its

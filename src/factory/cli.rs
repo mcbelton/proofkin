@@ -20,6 +20,7 @@ use crate::factory::{
     capabilities, code, draft, improve, manage, reuse, routing, telemetry, templates,
 };
 use crate::llm::{ExecutorConfig, Provider, SdkExecutor};
+use crate::plan::on_heap;
 use crate::profile::Profile;
 use crate::workers::{Launch, Supervisor};
 
@@ -806,16 +807,12 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             profile,
             bridge,
         } => {
-            manage::deploy(
-                &Profile::open(&profile.name)?,
-                &name,
-                version,
-                (!folders.is_empty()).then_some(folders),
-                no_canary,
-                start,
-                bridge,
-            )
-            .await?
+            let profile = Profile::open(&profile.name)?;
+            let folders = (!folders.is_empty()).then_some(folders);
+            // It starts an agent below this frame, which in a debug build on Windows leaves too
+            // little of the main thread's stack for that with this future in it.
+            on_heap(|| manage::deploy(&profile, &name, version, folders, no_canary, start, bridge))
+                .await?
         }
         FactoryCommand::Rollback {
             name,
@@ -939,18 +936,15 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             profile,
             bridge,
         } => {
-            manage::watch(
-                &Profile::open(&profile.name)?,
-                &name,
-                manage::WatchChange {
-                    when,
-                    fail_after,
-                    off,
-                    now,
-                },
-                bridge,
-            )
-            .await?
+            let profile = Profile::open(&profile.name)?;
+            let change = manage::WatchChange {
+                when,
+                fail_after,
+                off,
+                now,
+            };
+            // On the heap for the same reason as a deployment's.
+            on_heap(|| manage::watch(&profile, &name, change, bridge)).await?
         }
         FactoryCommand::Telemetry {
             endpoint,

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-UNSHARED-FOLDERS-4327",
+      "area": "digital workers",
+      "claim": "GET /api/workers says of each folder a digital worker works in, by name and path, whether its owner shares it (issue #4327): one of the owner's shared folders has the same name and path. A folder added to the worker alone, and one named as the owner's but at another path, are reported as not shared; the worker's data folder isn't listed. DELETE /api/workers/{name}/folders/{folder} takes a folder its owner doesn't share off that worker only, also off what the worker's allowlist lets its owner give it tasks in, and leaves the folder's files where they are. The feed and the worker's audit log say what was taken off. It is refused, with nothing changed, for a worker this profile doesn't own, a folder the worker doesn't have, its data folder and a folder its owner shares, and without the page's token.",
+      "tests": [
+        "workers::the_workers_list_says_which_folders_their_owner_does_not_share",
+        "workers::a_folder_its_owner_does_not_share_is_taken_off_that_worker_only",
+        "workers::taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared"
+      ]
+    },
+    {
+      "id": "WORKER-UNSHARED-FOLDERS-UI-4327",
+      "area": "digital workers",
+      "claim": "In the web UI, a digital worker's row and its Edit… warn of each folder its owner doesn't share, with the folder's name and path as text, and of no folder its owner shares (issue #4327). Take it off, which names its folder and worker to a screen reader, takes the folder off from either place. It is busy while it runs, also when the row is drawn again meanwhile. A failure shows beside the folder. Afterwards the row and the dialog show the folders the worker has now, and the dialog's other unsaved edits stay.",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
+      ]
+    }
+  ]
+}

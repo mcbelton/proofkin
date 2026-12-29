@@ -362,6 +362,7 @@ pub(crate) fn set_held(
         });
     }
 
+    record_moved(&everyone, &done, &mut notes);
     for copied in done.iter().filter(|moved| moved.how == How::Copied) {
         if let Err(error) = remove(&copied.from) {
             notes.push(format!(
@@ -771,8 +772,44 @@ fn put_back(profiles: &[&Profile], done: &[Done]) -> Vec<String> {
     stuck
 }
 
+/// Has the deployment of each digital worker among `profiles` record which of its owner's folders
+/// `done` moved on it, and its owner's agent say so (see [`crate::workers::follow`]). What
+/// couldn't be goes to `notes`.
+fn record_moved(profiles: &[&Profile], done: &[Done], notes: &mut Vec<String>) {
+    for worker in profiles {
+        let Some(owner) = &worker.config.owner else {
+            continue;
+        };
+        let recorded = (|| -> Result<()> {
+            let root = worker
+                .dir
+                .parent()
+                .context("profile has no parent folder")?;
+            let owner = Profile::open_in(root, owner)?;
+            let theirs = owner.shares()?;
+            let mut moved = worker.shares()?.shares;
+            moved.retain(|share| {
+                share.name != DATA_SHARE
+                    && done.iter().any(|done| within(&share.path, &done.to_real))
+                    && crate::workers::shared_by_owner(&theirs, share)
+            });
+            if moved.is_empty() {
+                return Ok(());
+            }
+            crate::workers::follow::moved_with_owner(&owner, worker, &moved)
+        })();
+        if let Err(error) = recorded {
+            notes.push(format!(
+                "digital worker {}'s folders moved, but that couldn't be recorded: {error:#}",
+                worker.name
+            ));
+        }
+    }
+}
+
 /// Points the records of folders in `from` that each of `profiles` keeps (its shared folders,
-/// its linked repositories) at the same folders in `to`, where they are now.
+/// its linked repositories, and what its digital workers have to follow) at the same folders in
+/// `to`, where they are now.
 fn retarget(profiles: &[&Profile], from: &Path, to: &Path) -> Result<()> {
     profiles
         .iter()
@@ -798,6 +835,9 @@ fn retarget_one(profile: &Profile, from: &Path, to: &Path) -> Result<()> {
             }
             Ok(())
         })?;
+    }
+    if profile.config.owner.is_none() {
+        crate::workers::follow::retarget_missed(profile, moves)?;
     }
     let path = profile.repos_path();
     let mut repos = RepoStore::load(&path)?;
@@ -1571,6 +1611,43 @@ mod tests {
         assert_eq!(path_of(&owner.reload().unwrap()), moved);
         assert!(!clone.exists());
         assert_eq!(git(&left, &["status", "--porcelain"]), "");
+    }
+
+    /// A change of the owner's folder that its worker couldn't follow yet (#4327) goes with the
+    /// folder to its new path, where the worker follows it, and the owner's agent hears it moved.
+    #[test]
+    fn what_a_worker_has_yet_to_follow_moves_with_its_owners_clone() {
+        use crate::workers::follow;
+
+        let home = tempfile::tempdir().unwrap();
+        let (owner, _) = linked(home.path());
+        let worker = owner.create_digital_worker("w", None).unwrap();
+        let shared = owner.shares().unwrap().get("app").unwrap().path.clone();
+        worker
+            .update_shares(|shares| shares.add("app", &shared, Access::Full).map(drop))
+            .unwrap();
+        let good = fs::read(worker.shares_path()).unwrap();
+        fs::write(worker.shares_path(), "not JSON").unwrap();
+        let (_, _, told) = follow::update_shares(&owner, |shares| {
+            let app = shares.shares.iter_mut().find(|s| s.name == "app");
+            app.unwrap().max_access = Access::ReadOnly;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(told.failed.len(), 1);
+        fs::write(worker.shares_path(), good).unwrap();
+
+        let work = home.path().join("work");
+        set_with(&owner, Some(&work), None, relocate).unwrap();
+        let app = || worker.shares().unwrap().get("app").unwrap().clone();
+        assert_ne!(app().path, shared);
+        let notes = follow::take_notes(&owner).unwrap();
+        let moved = format!("your folder app: moved to {}", app().path.display());
+        assert!(notes.iter().any(|n| n.text.ends_with(&moved)), "{notes:?}");
+        assert!(follow::admits(&worker).is_err());
+        follow::retry(&owner).unwrap();
+        assert!(follow::admits(&worker).is_ok());
+        assert_eq!(app().max_access, Access::ReadOnly);
     }
 
     /// #2268: on another drive, a folder is copied whole beside its new place first, keeping
