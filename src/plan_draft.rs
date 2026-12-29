@@ -1053,7 +1053,8 @@ pub struct Drafted {
     /// for the owner to answer (#2277): the questions the model asked after the plan, and those
     /// of the placeholders it left, taken out of the plan. Empty when nothing is open.
     pub questions: Vec<String>,
-    /// It was drafted for a schedule, without claims and sign-offs (#4486, see [`scheduled`]).
+    /// Its request said that it is for a schedule, so the claims and sign-offs it leaves out are
+    /// no loss (#4486, see [`scheduled`]). False when only the owner's words were read so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub for_schedule: bool,
     /// The proven factory agents its model steps could act as, and the steps whose `agent=`
@@ -2155,7 +2156,8 @@ pub(crate) async fn write(
         _ => Default::default(),
     };
     if let Some(change) = &request.change {
-        let previous = kept_parts::previous_plan(&change.plan, scheduled);
+        // The owner's words may have been read wrong, so what the plan lost to that still shows.
+        let previous = kept_parts::previous_plan(&change.plan, request.for_schedule);
         let asked = kept_parts::asked_for(&change.note, &request.answers);
         let compare = |revised: &Plan| dropped_parts(&previous, revised, &asked);
         warning.extend(match &parsed {
@@ -2179,6 +2181,9 @@ pub(crate) async fn write(
     problems.extend(available.clones.problems());
     if let Some(change) = &request.change {
         problems.extend(decisions::dropped(&change.plan, &plan));
+    }
+    if scheduled && !request.for_schedule {
+        problems.push(scheduled::notice());
     }
     if !scheduled && !tidy::has_claims(&plan) {
         problems.push(Problem {
@@ -2206,7 +2211,7 @@ pub(crate) async fn write(
         goal_chars: request.goal.trim().chars().count(),
         images: Vec::new(),
         questions,
-        for_schedule: scheduled,
+        for_schedule: request.for_schedule,
         agents,
     })
 }
@@ -4658,19 +4663,30 @@ mod tests {
             }),
             ..goal("")
         };
-        for ask in [ask, change] {
+        let flagged = Request {
+            for_schedule: true,
+            ..change.clone()
+        };
+        // Only words made the last one for a schedule: it says so, and what it lost still shows.
+        let lost = [
+            "The redraft dropped step ok.",
+            "The redraft dropped claim C-1.",
+        ];
+        let notice = scheduled::notice().message;
+        let read_so = [lost[0], lost[1], notice.as_str()];
+        for (ask, said) in [(ask, &[][..]), (flagged, &[]), (change, &read_so)] {
             let model = Scripted::new(&[fenced(bare)]);
             let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
                 .await
                 .unwrap();
             assert_eq!((drafted.tries, model.asked().len()), (1, 1));
-            assert!(
-                !(drafted.problems.iter())
-                    .any(|p| matches!(p.code, Some("no_claims" | "dropped_part"))),
-                "{:?}",
-                drafted.problems
-            );
-            assert!(drafted.for_schedule);
+            let codes = ["no_claims", "dropped_part", scheduled::READ_AS];
+            let found: Vec<_> = (drafted.problems.iter())
+                .filter(|p| p.code.is_some_and(|code| codes.contains(&code)))
+                .map(|p| p.message.as_str())
+                .collect();
+            assert_eq!(found, said);
+            assert_eq!(drafted.for_schedule, ask.for_schedule);
             let prompt = &model.asked()[0].0.prompt;
             assert!(prompt.contains(known), "{prompt}");
             assert_eq!(prompt.contains(scheduled::REDRAFT), ask.change.is_some());

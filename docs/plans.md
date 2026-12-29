@@ -2656,7 +2656,7 @@ missing, as in “Drop step docs and keep step fix and step review.” If the ch
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
 `dropped_part` warning stays until you restore that step, claim, `wait:` or `project:`
 line, or limit. What you remove yourself adds none, nor do the claims and sign-offs a redraft
-[for a schedule](#scheduled-plans) leaves out. A team plan shows them in the approval request. They don't cause
+from [**Schedule…**](#scheduled-plans) leaves out. A team plan shows them in the approval request. They don't cause
 a retry or block **Run plan**. The separate `// decision:` check above still reports
 changed decisions, even ones you asked to change.
 
@@ -3624,9 +3624,13 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   needs the flag. A delegated sign-off needs no confirmation: a warning says that it goes to
   the boss's model. Schedules you already have keep running, and changing only their times
   asks nothing.
-- **A plan drafted for a schedule has no sign-off and no claims.** When the goal says the
-  plan is for a schedule, or you draft it from **Schedule…**, the drafter adds neither, except
-  your sign-off that an `@workiq apply=` step needs.
+- **A plan drafted for a schedule has no sign-off and no claims.** When you draft it from
+  **Schedule…**, or your words say it of the plan itself ("a plan for a schedule", "this plan
+  runs every hour"), the drafter adds neither, except
+  your sign-off that an `@workiq apply=` step needs. When only your words said so, the draft has
+  a warning that its sign-offs and claims were left out, and a redraft still names each one the
+  plan before it had. A goal about something else that runs every hour, or about a release
+  schedule, keeps them.
   Claims are optional in a plan: the plan check doesn't require them.
 - After a [restart](#a-scheduled-run-that-was-going-when-the-agent-restarted), a recovered
   run still holds its schedule. **Run now** is refused and due times are skipped until it

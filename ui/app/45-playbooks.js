@@ -1608,11 +1608,12 @@ function planDecisionLines(text) {
 
 /// Keeps what the editor's check needs to say what a redraft (`drafted`, asked for with `body`)
 /// dropped from the plan before it: the problems for its `// decision:` lines, and the revision
-/// itself when it dropped other parts (#4030).
+/// itself when it dropped other parts (#4030). Also that the draft was read as one for a
+/// schedule, and so has no sign-offs and claims (#4486).
 function planDraftFlag(drafted, body) {
   const problems = drafted.problems ?? [];
   planDraftFlag.kept = {
-    problems: problems.filter((p) => p.code === "dropped_decision"),
+    problems: problems.filter((p) => p.code === "dropped_decision" || p.code === "read_as_for_schedule"),
     revision: body.plan && problems.some((p) => p.code === "dropped_part")
       ? {
         previous: body.plan, drafted: drafted.plan, note: body.note ?? "", answers: body.answers ?? [],
@@ -1629,7 +1630,8 @@ function planDraftRevision(input) {
 }
 
 /// The plan editor's check `res` of `text`, with the last draft's problem for each
-/// `// decision:` line it dropped (#2728) that `text` still lacks: { ok, problems }.
+/// `// decision:` line it dropped (#2728) that `text` still lacks, and its notice that it was
+/// read as one for a schedule: { ok, problems }.
 function planDraftProblems(text, res) {
   const now = planDecisionLines(text);
   const added = (planDraftFlag.kept?.problems ?? []).filter((p) => !now.includes(String(p.details?.[0] ?? "").trim()));

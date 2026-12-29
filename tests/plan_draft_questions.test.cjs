@@ -429,6 +429,14 @@ async function sessionCases() {
     await checked();
     assert.deepEqual(requests.at(-1).body, { text: OPEN_ONLY });
 
+    // Only the words of the request made the draft one for a schedule: every check says so.
+    const read = { step: null, code: "read_as_for_schedule", error: false, message: "Drafted as a plan for a schedule" };
+    $("#plan-draft-note").value = "Write it for a schedule";
+    page.answer = () => ({ body: { ...drafted(OPEN_ONLY, []), problems: [read] } });
+    await draft();
+    page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
+    assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${read.message}`]]);
+
     // The editor kept its work in the browser's storage all along, but never an answer.
     assert.ok(written.some((w) => w.startsWith("localStorage p2pagents-plan-draft=")));
     for (const answer of ANSWERS) assert.ok(!written.some((w) => w.includes(answer)), `${answer} was never stored`);

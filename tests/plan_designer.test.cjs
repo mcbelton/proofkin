@@ -484,6 +484,15 @@ async function describeCase() {
   await fire(document.activeElement, "keydown", { key: "z", ctrlKey: true });
   assert.equal(page.text, text);
 
+  // Read as a plan for a schedule, which loses its sign-offs (#4486): said with the draft.
+  drafted.problems = [{ code: "read_as_for_schedule", error: false, message: "Drafted as a plan for a schedule" }];
+  await fire(button, "click");
+  form().querySelector("textarea").value = "Triage the issues, for a schedule";
+  await fire(form(), "submit");
+  assert.match(page.box.querySelector('[role="status"]').textContent, /Drafted the workflow .*\. Drafted as a plan for a schedule\.$/);
+  await fire(document.activeElement, "keydown", { key: "z", ctrlKey: true });
+  assert.equal(page.text, text);
+
   // Escape closes the form; its button takes the focus.
   await fire(button, "click");
   const esc = await fire(form().querySelector("textarea"), "keydown", { key: "Escape" });

@@ -462,8 +462,10 @@ pub(super) async fn edit_schedule(
     let plan = body.plan.map(|plan| s.shown_names().real_targets(&plan));
     let answer = checked_plan(&s, plan.as_deref().unwrap_or(&current.plan)).await?;
     let answer = match &plan {
-        Some(plan) => with_person_waits(&s, plan, answer, !body.confirm_waits)?,
-        None => answer,
+        Some(plan) if *plan != current.plan => {
+            with_person_waits(&s, plan, answer, !body.confirm_waits)?
+        }
+        _ => answer,
     };
     change_schedules(&s, |store| {
         let schedule = store

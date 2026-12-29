@@ -265,13 +265,13 @@ pub(crate) struct Revision {
     /// The owner's answers to the questions of that plan's draft, which went with the note.
     #[serde(default)]
     pub(crate) answers: Vec<Answer>,
-    /// The redraft was for a schedule, as [`super::Drafted::for_schedule`] says.
+    /// The redraft was asked for a schedule, as [`super::Drafted::for_schedule`] says.
     #[serde(default)]
     pub(crate) for_schedule: bool,
 }
 
-/// The plan `text` a redraft is compared with, redacted. A redraft for a schedule leaves out
-/// its claims and sign-offs on purpose (#4486), so they are no loss.
+/// The plan `text` a redraft is compared with, redacted. A redraft asked for a schedule leaves
+/// out its claims and sign-offs on purpose (#4486), so they are no loss.
 pub(super) fn previous_plan(text: &str, for_schedule: bool) -> Plan {
     let text = super::redacted(text);
     let text = if for_schedule {

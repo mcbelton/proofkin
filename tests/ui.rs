@@ -7020,10 +7020,17 @@ async fn a_schedule_that_waits_for_a_person_is_saved_only_once_confirmed() {
     for (name, edit) in [
         ("plain", confirmed),
         ("nightly", json!({ "when": "every 3h" })),
+        ("nightly", json!({ "when": "every 4h", "plan": waiting })),
     ] {
         let path = format!("/api/schedules/{name}");
+        let when = edit["when"].clone();
         let saved = boss.send("PUT", &path, edit).await;
         assert_eq!(saved.status, 200, "{name}: {}", saved.body);
+        let rows = schedules().await;
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(row["when"], when, "{name}");
+        assert_eq!(row["plan"], waiting, "{name}");
     }
     boss.agent.shutdown().await;
 }
