@@ -2025,7 +2025,7 @@ impl Inner {
                 {
                     match check.rerun(&repo, &creds).await? {
                         Rerun::Started => {
-                            let job = check.reran(format!("for GitHub's reasons ({why})"));
+                            let job = check.reran_for_github(why);
                             return Ok(CiWork::Reran(vec![job]));
                         }
                         Rerun::Waiting(_) => return Ok(waiting_to_rerun(job)),
@@ -2257,7 +2257,7 @@ impl Inner {
                 // Each check it read now that failed for GitHub's reasons, and why: when every
                 // check that fails did, or failed only because those did, the first one's jobs
                 // run again once instead.
-                let github: Vec<(&FailedCheck, String)> = failures
+                let github: Vec<(&FailedCheck, _)> = failures
                     .iter()
                     .enumerate()
                     .filter(|(at, (failed, _))| {
@@ -2284,9 +2284,7 @@ impl Inner {
                             let mut jobs: Vec<_> = github
                                 .iter()
                                 .filter(|(failed, _)| failed.same_run(first))
-                                .map(|(failed, why)| {
-                                    failed.reran(format!("for GitHub's reasons ({why})"))
-                                })
+                                .map(|(failed, why)| failed.reran_for_github(why))
                                 .collect();
                             jobs.extend(
                                 following

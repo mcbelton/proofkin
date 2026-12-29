@@ -61,9 +61,11 @@ time and ask a person (issues #1096, #1267 and #2968):
   [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
 - **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
   runner that lost contact with GitHub or shut down, a job that exceeded its maximum execution
-  time, or an action or tool download that failed. The first `##[error]` of the log decides.
-  If the log is missing (404), the step looks for the same signs in the check run's annotations
-  and quotes a match on its card (issue #3674). Otherwise it keeps trying for the log. GitHub can't
+  time, a step that GitHub stopped at its own time limit (issue #4492), or an action or tool
+  download that failed. The first `##[error]` of the log decides.
+  If the log is missing (404), the step looks for the same signs, except a step's own time limit,
+  in the check run's annotations and quotes a match on its card (issue #3674). Otherwise it keeps
+  trying for the log. GitHub can't
   re-run failed jobs while their run goes on, so once it completes, the step re-runs the failed
   jobs once. It uses no model round,
   counts no CI round and asks no person. When the re-run passes, the step goes on to be merged;
