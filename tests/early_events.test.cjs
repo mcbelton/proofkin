@@ -78,7 +78,7 @@ function earlyPage() {
     // tests/chat_workiq.test.cjs), the private chat and the skills aren't on this page.
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
-    redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
+    redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop, liveScheduleSettings: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadLessonsPulls: noop, loadDepsPulls: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop,

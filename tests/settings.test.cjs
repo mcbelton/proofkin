@@ -14,6 +14,10 @@
 // routes:   #settings and #settings/<section> open the page at that section (an unknown one at
 //   the first), the search box finds settings by name and says how many, Escape clears it, and
 //   leaving the page brings focus back to the Settings link.
+// setting-links: #settings/<section>/<setting> (#4552) opens that setting's card: it scrolls into
+//   view, its heading takes the focus and it is marked for a moment, once per navigation, also
+//   for a link opened as the page loads whose card shows later; an unknown setting and the
+//   section's own link open the section's top, a peer's and a message's address stay theirs.
 // main:     the main page keeps the peers, the conversation and the tasks and no configuration
 //   card, and each of its links to a setting opens a section that exists.
 // link:     Link repo and Get started offer Connect with the URL filled in for another host (#4046).
@@ -127,7 +131,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "link", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "releases", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
+const PARTS = ["sections", "routes", "setting-links", "main", "link", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "releases", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -937,6 +941,144 @@ async function routesCases() {
   assert.equal(document.activeElement, opener);
 }
 
+// ---------- links to one setting ----------
+async function settingLinksCases() {
+  const scrolled = [];
+  Element.prototype.scrollIntoView = function scrollIntoView() {
+    scrolled.push(this.getAttribute("data-setting") ?? this.id);
+  };
+  // The mark's timer, which this case ends itself, and the history, which the page leaves alone.
+  const timers = new Map();
+  win.setTimeout = (fn) => {
+    timers.set(timers.size + 1, fn);
+    return timers.size;
+  };
+  win.clearTimeout = (id) => timers.set(id, () => assert.fail("a cleared timer doesn't run"));
+  const wrote = [];
+  win.history = { pushState: (...entry) => wrote.push(entry), replaceState: (...entry) => wrote.push(entry) };
+  sandbox.history = win.history;
+  const cardOf = (id) => $(`[data-setting="${id}"]`);
+  const heading = (id) => document.getElementById(cardOf(id).getAttribute("aria-labelledby"));
+  const marked = () => document.querySelectorAll("[data-linked]").map((n) => n.getAttribute("data-setting"));
+  const search = $("#settings-search") ?? $("#settings-template").content.querySelector("#settings-search");
+  /// What the page does on its own while it is open: none of it moves the reader again.
+  const redraw = async () => {
+    S.settingsRefresh();
+    sandbox.settingsLoaded();
+    sandbox.settingsShow();
+    sandbox.settingsTick();
+    S.renderMe();
+    await tick();
+  };
+  /// Asserts the page arrived at `id`'s card, once: moved elsewhere, the reader stays there.
+  const arrived = async (id, section) => {
+    assert.ok(shown(cardOf(id)) && !$(`#settings-${section}`).hidden, `${id} shows in ${section}`);
+    assert.deepEqual(scrolled.splice(0), [id], `the page scrolls to ${id} once`);
+    assert.equal(document.activeElement, heading(id), `${id}'s heading has the focus`);
+    assert.equal(heading(id).getAttribute("tabindex"), "-1", "it takes the focus without joining the tab order");
+    assert.deepEqual(marked(), [id], `only ${id} is marked`);
+    $("#settings-close").focus();
+    await redraw();
+    assert.deepEqual(scrolled, [], "a refresh doesn't scroll");
+    assert.equal(document.activeElement, $("#settings-close"), "a refresh doesn't take the focus");
+  };
+  /// Asserts the page is at `section`'s top, with no setting picked out.
+  const atTop = async (section) => {
+    assert.ok(!$(`#settings-${section}`).hidden, `${section} shows`);
+    assert.equal(document.activeElement, $(`#settings-${section}-h`), `${section}'s heading has the focus`);
+    assert.deepEqual([scrolled, marked()], [[], []]);
+    await redraw();
+    assert.deepEqual([scrolled, marked()], [[], []]);
+  };
+
+  // A link opened as the page loads, whose card shows only later: the reader gets there once it
+  // does, and only then.
+  const late = $("#settings-template").content.querySelector('[data-setting="auto-resume"]');
+  const box = document.createElement("div");
+  box.hidden = true;
+  late.replaceWith(box);
+  box.append(late);
+  win.location.hash = "#settings/agent/auto-resume";
+  S.initSettings(win);
+  assert.ok(!$("#settings-agent").hidden, "its section shows meanwhile");
+  assert.deepEqual([scrolled, marked()], [[], []]);
+  box.hidden = false;
+  sandbox.settingsShow();
+  await arrived("auto-resume", "agent");
+  await loadAll();
+  scrolled.length = 0;
+
+  // The mark goes after a moment, and the next link's takes its place.
+  go("#settings/agent/auto-resume");
+  await arrived("auto-resume", "agent");
+  timers.get(timers.size)();
+  assert.deepEqual(marked(), [], "the mark is brief");
+  go("#settings/agent/delegate");
+  await arrived("delegate", "agent");
+  go("#settings/agent/auto-resume");
+  await arrived("auto-resume", "agent");
+
+  // A search that hides the card is cleared.
+  search.value = "budget";
+  await fire(search, "input");
+  assert.ok(!shown(cardOf("delegate")));
+  go("#settings/agent/delegate");
+  assert.equal(search.value, "");
+  await arrived("delegate", "agent");
+
+  // Every setting has its link, and one under another section's name is unknown there.
+  for (const { id, section } of S.SETTINGS) {
+    assert.deepEqual(plain(S.settingsRoute(`#settings/${section}/${id}`)), { open: true, section, setting: id });
+  }
+  assert.deepEqual(plain(S.settingsRoute("#settings/github/delegate")), { open: true, section: "github" });
+
+  // An unknown setting, and the section's own link, open the section's top.
+  go("#settings/agent/nonsense");
+  await atTop("agent");
+  go("#settings/agent/delegate");
+  await arrived("delegate", "agent");
+  go("#settings/agent");
+  await atTop("agent");
+
+  // A peer's address goes to its entry, as before, and the allowlist's own card has a link.
+  run(statement("const peerPausePending ="), "app.js");
+  sandbox.drawTrustList();
+  assert.deepEqual(plain(S.settingsRoute("#settings/peers/a1")), { open: true, section: "peers", peer: "a1" });
+  go("#settings/peers/a1");
+  assert.equal(document.activeElement, $("#trust-peer-a1"));
+  assert.deepEqual([scrolled, marked()], [[], []]);
+  go("#settings/peers/allowlist");
+  await arrived("allowlist", "peers");
+
+  // So does a stand-in message's: its section opens, and no setting is picked out.
+  const standinFollow = sandbox.standinFollow;
+  const followed = [];
+  sandbox.standinFollow = (hash) => followed.push(hash);
+  assert.deepEqual(plain(S.settingsRoute("#settings/standin/message/a1")), { open: true, section: "standin" });
+  go("#settings/standin/message/a1");
+  await atTop("standin");
+  assert.deepEqual(followed, ["#settings/standin/message/a1"]);
+  // Moving between messages keeps the focus, but its settings' links and its top take it.
+  $("#settings-close").focus();
+  go("#settings/standin/nonsense");
+  await atTop("standin");
+  go("#settings/standin/standin");
+  await arrived("standin", "standin");
+  go("#settings/standin");
+  await atTop("standin");
+  sandbox.standinFollow = standinFollow;
+
+  // The browser's own entry for the link is the only one, so Back leaves for the page before.
+  go("#");
+  go("#settings/agent/delegate");
+  await arrived("delegate", "agent");
+  assert.equal(win.location.hash, "#settings/agent/delegate");
+  assert.deepEqual(wrote, [], "the page adds and replaces no history entry");
+  go("#");
+  assert.ok($("#settings").hidden && !$(".layout").hidden);
+  assert.deepEqual(marked(), [], "the mark goes with the page");
+}
+
 // ---------- main ----------
 async function mainCases() {
   S.initSettings(win);
@@ -966,18 +1108,20 @@ async function mainCases() {
   assert.equal(index.split('id="facts"').length, 2, "each moved control is on the page once");
 
   // Each of the main page's links to a setting opens a section that exists, the one it names.
-  const named = (href) => /^#settings(?:\/([\w-]+))?$/.exec(href);
+  const named = (href) => /^#settings(?:\/([\w-]+)(?:\/([\w-]+))?)?$/.exec(href);
   const links = main.querySelectorAll("a[href]").filter((a) => a.getAttribute("href").startsWith("#settings"));
   const targets = links.map((a) => {
     const href = a.getAttribute("href");
     const m = named(href);
     assert.ok(m && m[1], `${href} names a section`);
     assert.ok(S.SETTINGS_SECTIONS.some((s) => s.id === m[1]), `${href} names a section that exists`);
+    if (m[2]) assert.ok(S.SETTINGS.some((s) => s.id === m[2] && s.section === m[1]), `${href} names a setting of that section`);
     assert.ok(words(a).length > 3, `${href} says where it goes`);
     return m[1];
   });
   for (const section of ["peers", "tools", "agent", "github"]) assert.ok(targets.includes(section), `the main page links to #settings/${section}`);
-  for (const a of links) {
+  // A link to one setting opens its card, not its section's heading.
+  for (const a of links.filter((link) => !named(link.getAttribute("href"))[2])) {
     go(a.getAttribute("href"));
     const section = named(a.getAttribute("href"))[1];
     assert.ok(!$("#settings").hidden && !$(`#settings-${section}`).hidden, `${a.getAttribute("href")} opens its section`);
@@ -4590,7 +4734,7 @@ async function upgradesCases() {
 }
 
 const cases = {
-  sections: sectionsCases, routes: routesCases, main: mainCases, link: linkCases, limits: limitsCases, reviews: reviewsCases,
+  sections: sectionsCases, routes: routesCases, "setting-links": settingLinksCases, main: mainCases, link: linkCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
   lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, releases: releasesCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,

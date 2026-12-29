@@ -106,6 +106,28 @@ function scheduleRefresh() {
   };
 }
 
+/** Says in the panel what the two plan settings are now. The page's own links stay, so a
+ * focused one keeps the focus, and nothing is said of a setting that isn't known. */
+function renderScheduleSettings() {
+  const say = (selector, value, on, off) => {
+    const node = $(selector);
+    const text = value === undefined ? "not known yet" : value ? on : off;
+    if (node && node.textContent !== text) node.textContent = text;
+  };
+  say("#schedule-resume-now", autoResumeEnabled, "on", "off");
+  say("#schedule-signoffs-now", delegateSetting, "answered by the boss's model", "answered by you");
+  const skips = $("#schedule-signoffs-skip");
+  if (skips) skips.hidden = delegateSetting !== false;
+}
+
+/** The plan settings, read once the panel is first in view and followed from then on. */
+function liveScheduleSettings() {
+  return readShown("schedule-settings", $("#schedules-h")?.closest("section"), () => {
+    const known = autoResumeEnabled !== undefined && delegateSetting !== undefined;
+    settingWanted("plans", loadPlanSettings, known ? true : undefined);
+  }, true);
+}
+
 /** Only share a pending read within the same load. loadChanged replaces its reads,
  * and a standalone refresh also needs a fresh list. */
 async function loadSchedules() {

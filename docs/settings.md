@@ -12,6 +12,12 @@ who changed it and lets you take a change back. This page describes three parts:
 They follow guidelines 5.3, 5.7 and 5.8 of the
 [Settings guidelines](ux-guidelines.md#settings).
 
+A link can open one setting: `#settings/<section>/<setting>`, such as
+`#settings/agent/auto-resume` or `#settings/agent/delegate`. It opens the section, scrolls to
+that setting's card, moves focus to its heading and marks the card briefly. An unknown
+setting opens the section's top, as `#settings/<section>` does. Leaving Settings returns the
+focus to the main page's link that opened it, or to the gear.
+
 ## Inherited, Modified and Reset
 
 Wherever a value can be overridden (a repository's Inbox policies, a peer's allowlist, a

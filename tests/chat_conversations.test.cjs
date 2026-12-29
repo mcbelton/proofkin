@@ -244,7 +244,7 @@ function layoutCases() {
   assert.deepEqual(search.children.map((c) => c.localName), ["label", "input", "p"]);
   assert.equal(search.getAttribute("role"), "search");
   // Its retention is a setting, on the Settings page, which the list links to.
-  assert.equal(list.querySelector('a[href="#settings/data"]').textContent, "Change how long conversations are kept");
+  assert.equal(list.querySelector('a[href="#settings/data/chat-retention"]').textContent, "Change how long conversations are kept");
   // The list shows in Chat only, and the page's updateComposer says so.
   const composer = take("updateComposer");
   assert.ok(composer.includes('$("#chat-list").hidden = !chatting || authLost;'));

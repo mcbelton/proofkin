@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-SCHEDULE-SETTINGS-4552",
+      "area": "web ui",
+      "claim": "The Schedules panel says whether failed runs resume on their own and who answers the owner's sign-offs, each part a link to that setting's own address whose words make sense alone. With delegated sign-offs off it also says that a scheduled plan waiting for a sign-off skips its next runs until the owner answers. Until a setting has been read the panel claims nothing of it, and a failed read keeps what it last knew. The page reads the plan settings for the panel only once it is in view. From then on a change made in Settings on this page, or elsewhere, shows within one refresh, and a focused link keeps the focus (#4552).",
+      "tests": [
+        "ui::the_schedules_panel_says_how_runs_resume_and_who_answers_sign_offs_linked_to_each_setting",
+        "ui::live_schedule_reads_coalesce_and_late_replies_preserve_pauses_and_finished_runs",
+        "ui::the_main_page_has_no_configuration_cards_and_its_links_open_their_settings"
+      ]
+    }
+  ]
+}

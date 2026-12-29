@@ -1,5 +1,6 @@
-// Proofkin web UI: the Settings page (#settings, #settings/<section>). Every setting of the
-// page is here, in sections; the main page keeps the peers, the conversation and the tasks,
+// Proofkin web UI: the Settings page (#settings, #settings/<section>, and one setting of it at
+// #settings/<section>/<setting>, its card's data-setting). Every setting of the page is here,
+// in sections; the main page keeps the peers, the conversation and the tasks,
 // and links to the settings they need. The controls themselves are the ones app.js and the
 // other scripts drive (same element ids, same API calls); this file opens the page and its
 // sections from the address, filters the settings by name, shows each setting's current
@@ -424,12 +425,17 @@ function githubEventsValue(r) {
 }
 
 /// What the address asks for: the Settings page (open) and its section, or the main page.
-/// `#settings` opens the first section; an unknown section opens the first one too. The
+/// `#settings` opens the first section; an unknown section opens the first one too. A setting
+/// after its section (#4552) is in the answer; an unknown one opens the section alone. The
 /// stand-in's section takes the message it shows after it (#3801, standinFollow).
 function settingsRoute(hash) {
+  const card = /^#?settings\/([\w-]+)\/([\w-]+)$/.exec(hash ?? "");
+  if (card && SETTINGS.some((s) => s.section === card[1] && s.id === card[2])) {
+    return { open: true, section: card[1], setting: card[2] };
+  }
   const peer = /^#?settings\/peers\/([a-z0-9]+)$/i.exec(hash ?? "");
   if (peer) return { open: true, section: "peers", peer: peer[1] };
-  const m = /^#?settings(?:\/([\w-]*)|\/(standin)\/message\/[^/]+)?$/.exec(hash ?? "");
+  const m = /^#?settings(?:\/([\w-]*)(?:\/[^/]+)?|\/(standin)\/message\/[^/]+)?$/.exec(hash ?? "");
   if (!m) return { open: false, section: null };
   const id = m[2] ?? m[1];
   const known = SETTINGS_SECTIONS.some((s) => s.id === id);
@@ -517,7 +523,15 @@ function settingsValue(id, snapshot) {
   return value === null || value === undefined || value === "" ? "Loading…" : String(value);
 }
 
-const settingsPage = { route: { open: false, section: null }, timer: null, win: null, reads: new Map(), cards: [] };
+/// `arriving`: the setting a link asked for, until its card shows. `marked` and `markTimer`: the
+/// card a link opened, while it is marked. `from`: the main page's link that opened the page.
+const settingsPage = {
+  route: { open: false, section: null }, timer: null, win: null, reads: new Map(), cards: [],
+  arriving: null, marked: null, markTimer: null, from: null,
+};
+
+/// How long the card a link opened stays marked.
+const SETTINGS_MARK_MS = 2500;
 
 /// A section shown by its address, or a search result in view, needs live changes now.
 function settingsUses(key) {
@@ -555,6 +569,7 @@ function settingsRead(key) {
 function settingsLoaded() {
   settingsRefresh();
   if (document.getElementById("settings-modified")?.checked) settingsShow();
+  else settingsArrive();
 }
 
 /// While the page shows, every 2 seconds: each value now, and the settings history again once a
@@ -665,17 +680,64 @@ function settingsShow() {
         : `No ${modifiedOnly ? "modified " : ""}setting matches “${query}”. Try another word, or clear the search.`;
   // A list in a section shown now reads what waited while it was hidden (#3182).
   if (typeof readsShown === "function") readsShown();
+  settingsArrive();
 }
 
-/// Opens or closes the page as the address says, and moves focus to the section shown (or
-/// back to the Settings link once it closes).
+/// Brings the reader to the setting a link asked for (#4552), once per navigation: its card
+/// scrolls into view, its heading takes the focus and the card is marked for a moment. A card
+/// not shown yet is tried again as the page draws. Says whether it arrived now.
+function settingsArrive() {
+  if (!settingsPage.arriving) return false;
+  const card = document.querySelector(`#settings [data-setting="${settingsPage.arriving}"]`);
+  if (!card || card.closest("[hidden]")) return false;
+  settingsPage.arriving = null;
+  const heading = document.getElementById(card.getAttribute("aria-labelledby"));
+  if (heading && !heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+  heading?.focus({ preventScroll: true });
+  card.scrollIntoView?.({ block: "start" });
+  settingsUnmark();
+  card.setAttribute("data-linked", "");
+  settingsPage.marked = card;
+  settingsPage.markTimer = settingsPage.win?.setTimeout?.(settingsUnmark, SETTINGS_MARK_MS) ?? null;
+  return true;
+}
+
+/// The card a link opened is no longer marked.
+function settingsUnmark() {
+  if (settingsPage.markTimer !== null) settingsPage.win?.clearTimeout?.(settingsPage.markTimer);
+  settingsPage.marked?.removeAttribute("data-linked");
+  settingsPage.marked = null;
+  settingsPage.markTimer = null;
+}
+
+/// Gives the focus back as the page closes: to the main page's link that opened it (#4552), so
+/// the reader is where they left, or to the Settings link when it opened another way or that
+/// link no longer shows.
+function settingsFocusBack() {
+  const { from } = settingsPage;
+  if (from?.isConnected && !from.closest("[hidden]")) {
+    from.focus();
+    // A link in a folded pane doesn't take the focus.
+    if (document.activeElement === from) return;
+  }
+  document.getElementById("settings-open")?.focus();
+}
+
+/// Opens or closes the page as the address says, and moves focus to the setting or the section
+/// shown (or back to the link that opened it once it closes).
 function settingsApply(hash, focus = true) {
   const before = settingsPage.route;
   const route = settingsRoute(hash);
   settingsPage.route = route;
+  settingsPage.arriving = null;
+  settingsUnmark();
   const page = document.getElementById("settings");
   const main = document.querySelector(".layout");
   const opener = document.getElementById("settings-open");
+  if (route.open && !before.open) {
+    const link = document.activeElement;
+    settingsPage.from = main?.contains(link) && link.getAttribute("href") === hash ? link : null;
+  }
   if (route.open) settingsBuild();
   page.hidden = !route.open;
   // The Inbox's page (#3523) hides the panes too.
@@ -691,22 +753,24 @@ function settingsApply(hash, focus = true) {
   }
   if (!route.open) {
     settingsPage.reads.clear();
-    if (before.open && focus && (page.contains(document.activeElement) || document.activeElement === document.body)) opener?.focus();
+    if (before.open && focus && (page.contains(document.activeElement) || document.activeElement === document.body)) settingsFocusBack();
+    settingsPage.from = null;
     // The panes show again: their lists read what waited while Settings hid them (#3182).
     if (before.open && typeof readsShown === "function") readsShown();
     return route;
   }
   const search = document.getElementById("settings-search");
   const modified = document.getElementById("settings-modified");
-  if (before.section !== route.section || route.peer) {
+  if (before.section !== route.section || route.peer || route.setting || before.setting) {
     search.value = "";
     if (modified) modified.checked = false;
   }
   settingsShow();
   settingsRefresh();
   const entry = route.peer && document.getElementById(`trust-peer-${route.peer}`);
+  settingsPage.arriving = route.setting ?? null;
   if (entry) entry.focus();
-  else if (focus) document.getElementById(`settings-${route.section}-h`)?.focus();
+  else if (!settingsArrive() && focus) document.getElementById(`settings-${route.section}-h`)?.focus();
   return route;
 }
 
@@ -732,11 +796,14 @@ function settingsBuild() {
     document.getElementById(`settings-${link.dataset.section}-h`)?.focus();
   });
   const search = document.getElementById("settings-search");
+  // A reader who filters the settings has moved on from the one a link asked for.
   search.addEventListener("input", () => {
+    settingsPage.arriving = null;
     settingsShow();
     settingsRefresh();
   });
   document.getElementById("settings-modified")?.addEventListener("change", () => {
+    settingsPage.arriving = null;
     settingsShow();
     settingsRefresh();
   });
@@ -750,16 +817,17 @@ function settingsBuild() {
   settingsDecorate();
 }
 
-/// Follow the address, including a direct link to a section on first load. Within the
-/// stand-in's section, only the message it names changes (#3801): focus stays, unless the
-/// section's own link was pressed.
+/// Follow the address, including a direct link to a section or a setting on first load. Within
+/// the stand-in's section, only the message it names changes (#3801): focus stays, unless the
+/// section's own link was pressed or the address goes from one of its settings to its top.
 function initSettings(win) {
   settingsPage.win = win;
   const follow = () => (typeof standinFollow === "function" ? standinFollow(win.location.hash) : undefined);
   win.addEventListener("hashchange", () => {
     const { hash } = win.location;
-    const { open, section } = settingsPage.route;
-    const within = open && section === "standin" && settingsRoute(hash).section === "standin"
+    const { open, section, setting } = settingsPage.route;
+    const within = open && section === "standin" && /^#settings\/standin(?:\/message\/[^/]+)?$/.test(hash)
+      && !(setting && hash === "#settings/standin")
       && !document.getElementById("settings-nav")?.contains(document.activeElement);
     settingsApply(hash, !within);
     return follow();
