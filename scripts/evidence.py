@@ -28,6 +28,8 @@ file.
   python scripts/evidence.py --no-gates --test-list LIST --test-output A --test-output B  # exact split
   python scripts/evidence.py --no-gates --partition count:1/2  # half the tests, no claims
   python scripts/evidence.py --no-gates --partition time:1/5 --times FILE  # a fifth, by time
+  python scripts/evidence.py --split 5 --archive DIR --times FILE  # share a build's tests
+  python scripts/evidence.py --no-gates --partition time:1/5 --archive DIR  # run a fifth of them
   python scripts/evidence.py --no-gates --test-output A --save-times FILE  # record test times
   python scripts/evidence.py --cargo-test  # run the tests with `cargo test` even with nextest
   python scripts/evidence.py --what-failed --report FILE --part-log A --part-log B  # for an issue
@@ -49,7 +51,17 @@ the tests (`cargo nextest list`), gives a test without a recorded time the media
 recorded ones, assigns the longest first, each to the part with the least time so far, and
 runs part K with a copy of .config/nextest.toml whose evidence profile's default-filter is
 that part's tests. Without any recorded time for the tests, it splits them by name, as
-count:K/N. --save-times FILE, with --test-output, writes the per-test times of the nextest
+count:K/N.
+
+--archive DIR runs a part from tests built once, in another job, so that a part's time limit
+covers only its tests (#4567). After `cargo nextest archive --archive-file DIR/tests.tar.zst`,
+--split N --archive DIR --times FILE lists the tests once, splits them as time:K/N does and
+writes each part's nextest config to DIR/part-K-of-N.toml (none without recorded times), with
+debug information a test needs, which the archive leaves out, in DIR/symbols. --partition time:K/N
+--archive DIR then unpacks both into the repository and runs part K, by its config or else as
+count:K/N, without compiling or listing anything.
+
+--save-times FILE, with --test-output, writes the per-test times of the nextest
 JUnit files read to FILE, for --times; it writes nothing when one can't be read. --part-time
 FILE, with --test-output, once for each part in order, reads how long that part's test step took
 and its timeout ({"seconds": S, "timeout_minutes": M}, as CI's parts write it), and lists every
@@ -83,6 +95,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -97,6 +110,9 @@ LOGS = os.path.join(OUT, "logs")
 # The nextest profile in .config/nextest.toml that writes the JUnit file.
 NEXTEST_PROFILE = "evidence"
 SLOWEST = 10
+# The test binaries that need their debug information in a part of an --archive, as their tests
+# read a backtrace's files and lines. Not every binary's: on Windows they take 10 GiB together.
+NEED_SYMBOLS = {"proofkin::build_profiles"}
 # The share of its step timeout a part of a run on main may take before the summary says so.
 PART_MARGIN = 0.8
 MAIN_REF = "refs/heads/main"
@@ -477,6 +493,12 @@ def listed_tests(listing):
                   if ((case or {}).get("filter-match") or {}).get("status", "matches") == "matches")
 
 
+def listed_binaries(listing):
+    """{binary id: path} of the test binaries in `cargo nextest list --message-format json`'s output."""
+    suites = (json.loads(listing).get("rust-suites") or {}).values()
+    return {suite.get("binary-id", ""): suite["binary-path"] for suite in suites if suite.get("binary-path")}
+
+
 def filterset(tests):
     """A nextest filterset that matches exactly `tests` [(binary id, test name)]."""
     def text(value):
@@ -506,9 +528,9 @@ def part_config(config, tests):
 
 
 def list_tests(env):
-    """[(binary id, test name)] of every test nextest runs, built as `cargo nextest run` builds
-    them, or None when they couldn't be listed (as when they don't build): its log is
-    logs/list.log."""
+    """([(binary id, test name)] of every test nextest runs, {binary id: path} of their binaries), built as
+    `cargo nextest run` builds them, or None when they couldn't be listed (as when they don't
+    build): its log is logs/list.log."""
     cmd = [cargo(), "nextest", "list", "--locked", "--profile", NEXTEST_PROFILE, "--color", "never",
            "--message-format", "json"]
     print(f"== list: {' '.join(cmd)}", flush=True)
@@ -518,11 +540,11 @@ def list_tests(env):
                               stderr=log_file)
     listing = proc.stdout.decode("utf-8", errors="replace")
     try:
-        tests = listed_tests(listing) if proc.returncode == 0 else None
+        listed = (listed_tests(listing), listed_binaries(listing)) if proc.returncode == 0 else None
     except (ValueError, AttributeError):
-        tests = None
-    print(f"   {'ok' if tests is not None else 'FAILED'} (log: target/evidence/logs/list.log)", flush=True)
-    return tests
+        listed = None
+    print(f"   {'ok' if listed is not None else 'FAILED'} (log: target/evidence/logs/list.log)", flush=True)
+    return listed
 
 
 def time_partition(part, parts, times_file, env):
@@ -539,14 +561,31 @@ def time_partition(part, parts, times_file, env):
     # Listing builds the tests: a part stopped meanwhile leaves this log, not none, for --what-failed.
     with open(os.path.join(LOGS, "test.log"), "w", encoding="utf-8") as log:
         log.write("Listing the tests to split them by time: none has started.\n")
-    tests = list_tests(env)
-    if tests is None:
+    listed = list_tests(env)
+    if listed is None:
         return None
+    configs = part_configs(listed[0], times, parts, f"count:{part}/{parts}")
+    if configs is None:
+        return by_name
+    path = os.path.join(OUT, f"nextest-{part_file(part, parts)}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(configs[part - 1])
+    return ["--config-file", path]
+
+
+def part_file(part, parts):
+    """The name of the nextest config that runs part `part` of `parts`."""
+    return f"part-{part}-of-{parts}.toml"
+
+
+def part_configs(tests, times, parts, by_name):
+    """The nextest config of each of `parts` parts of `tests`, split by their recorded `times`
+    (split_by_time), or None when none of them has one: they split `by_name`."""
     split = split_by_time(tests, times, parts)
     if split is None:
         print(f"   none of the {len(tests)} tests has a recorded time: splitting them by name "
-              f"(count:{part}/{parts})", flush=True)
-        return by_name
+              f"({by_name})", flush=True)
+        return None
     groups, loads = split
     timed = sum(test in times for test in tests)
     print(f"   {len(tests)} tests split by time ({timed} with a recorded time, the others count the median): "
@@ -557,10 +596,57 @@ def time_partition(part, parts, times_file, env):
             config = f.read()
     except OSError:
         config = ""
-    path = os.path.join(OUT, f"nextest-part-{part}-of-{parts}.toml")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(part_config(config, groups[part - 1]))
-    return ["--config-file", path]
+    return [part_config(config, group) for group in groups]
+
+
+def split_archive(parts, times_file, archive, env):
+    """Writes what the parts need besides the test archive in folder `archive` (--split): each
+    part's nextest config, unless the tests split by name, and the debug information (Windows'
+    .pdb file) of the binaries in NEED_SYMBOLS, by its path in the repository. False when the
+    tests couldn't be listed."""
+    listed = list_tests(env)
+    if listed is None:
+        print("  The tests couldn't be listed; end of the log:")
+        with open(os.path.join(LOGS, "list.log"), encoding="utf-8", errors="replace") as f:
+            for line in f.read().splitlines()[-40:]:
+                print(f"    {line}")
+        return False
+    tests, binaries = listed
+    os.makedirs(archive, exist_ok=True)
+    # An earlier split's configs would have the parts run its tests, not these.
+    for name in os.listdir(archive):
+        if re.fullmatch(r"part-\d+-of-\d+\.toml", name):
+            os.remove(os.path.join(archive, name))
+    configs = part_configs(tests, read_times(times_file) if times_file else {}, parts, f"count:K/{parts}")
+    for part, config in enumerate(configs or [], 1):
+        with open(os.path.join(archive, part_file(part, parts)), "w", encoding="utf-8") as f:
+            f.write(config)
+    inside = os.path.normcase(os.path.join(REPO, ""))
+    symbols = [path for path in (os.path.abspath(os.path.splitext(binary)[0] + ".pdb")
+                                 for name, binary in sorted(binaries.items()) if name in NEED_SYMBOLS)
+               if os.path.normcase(path).startswith(inside) and os.path.isfile(path)]
+    for path in symbols:
+        to = os.path.join(archive, "symbols", os.path.relpath(path, REPO))
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        shutil.copyfile(path, to)
+    print(f"   {len(tests)} tests in {len(binaries)} binaries, {len(symbols)} with debug information "
+          "to share", flush=True)
+    return True
+
+
+def archived_partition(part, parts, archive):
+    """The arguments that make `cargo nextest run` run part `part` of `parts` from the tests built
+    in folder `archive` (split_archive), unpacked into the repository, whose paths the tests were
+    built with. The folder alone says whether the parts split by time or by name, so they always
+    split alike."""
+    symbols = os.path.join(archive, "symbols")
+    if os.path.isdir(symbols):
+        shutil.copytree(symbols, REPO, dirs_exist_ok=True)
+    config = os.path.join(archive, part_file(part, parts))
+    split = ["--config-file", config] if os.path.isfile(config) else ["--partition", f"count:{part}/{parts}"]
+    # Overwrite: target/ is there already, with this script's logs.
+    return ["--archive-file", os.path.join(archive, "tests.tar.zst"), "--extract-to", REPO,
+            "--extract-overwrite", *split]
 
 
 def part_progress(output):
@@ -752,6 +838,13 @@ def main():
     parser.add_argument("--times", metavar="FILE",
                         help="with --partition time:K/N: the per-test times to split the tests by, as "
                              "--save-times writes them; without any, they split by name, as count:K/N")
+    parser.add_argument("--archive", metavar="DIR",
+                        help="with --partition time:K/N: run the part from the tests built and split in DIR "
+                             "(its tests.tar.zst, from `cargo nextest archive`, and what --split wrote) "
+                             "instead of building and listing them")
+    parser.add_argument("--split", metavar="N", type=int,
+                        help="only list the tests and write their split in N parts, by --times, to "
+                             "--archive's folder, for its --partition runs")
     parser.add_argument("--save-times", metavar="FILE",
                         help="with --test-output: write the per-test times of the nextest JUnit files "
                              "read to FILE, for --times")
@@ -788,8 +881,16 @@ def main():
         if not found or not 1 <= int(found.group(1)) <= int(found.group(2)):
             parser.error(f"--partition {args.partition}: expected time:K/N, with K from 1 to N")
         time_part = (int(found.group(1)), int(found.group(2)))
-    if args.times and not time_part:
-        parser.error("--times goes with --partition time:K/N")
+    if args.split is not None and (args.split < 1 or not args.archive or args.partition or args.test_output):
+        parser.error("--split N, with N from 1, goes with --archive, not with --partition or --test-output")
+    if args.archive and not (time_part or args.split):
+        parser.error("--archive goes with --split N or --partition time:K/N")
+    if args.archive:
+        # nextest runs in the repository, wherever this script was started.
+        args.archive = os.path.abspath(args.archive)
+    if args.times and not (args.split or (time_part and not args.archive)):
+        parser.error("--times goes with --split N or --partition time:K/N, not with a part of an --archive, "
+                     "which is split already")
     if args.save_times and not args.test_output:
         parser.error("--save-times goes with --test-output")
     if args.part_time and not args.test_output:
@@ -826,12 +927,13 @@ def main():
     os.makedirs(LOGS, exist_ok=True)
 
     gates = []
-    if not args.no_gates:
+    if not (args.no_gates or args.split):
         gates.append(("fmt", *run("fmt", [cargo(), "fmt", "--check"])[:1]))
         gates.append(("clippy", *run("clippy", [cargo(), "clippy", "--all-targets", "--locked", "--", "-D", "warnings"])[:1]))
     gates += [(name, result == "success") for name, result in elsewhere.items()]
     test_env = {}
-    if os.name == "nt" and "CARGO_TARGET_DIR" not in os.environ:
+    # An archive's tests keep the target/ `cargo nextest archive` built them in.
+    if os.name == "nt" and "CARGO_TARGET_DIR" not in os.environ and not args.archive:
         # A running debug agent can hold proofkin.exe open on Windows. Separate
         # test executables from it without moving Cargo's cached intermediates.
         test_env.update({
@@ -843,6 +945,10 @@ def main():
     # processors, and a CI runner's disk is small (see "Resource floors" in
     # docs/accounts-and-profiles.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
+    if args.split:
+        with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
+            test_env["PROOFKIN_HOME"] = home
+            return 0 if split_archive(args.split, args.times, args.archive, test_env) else 1
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
     part_times = read_part_times(args.part_time)
     if args.test_output:
@@ -866,14 +972,18 @@ def main():
                     if os.path.exists(junit):
                         os.remove(junit)
                 partition = ["--partition", args.partition] if args.partition else []
-                if time_part:
+                # nextest takes no Cargo options, as --locked, with an archive.
+                locked = [] if args.archive else ["--locked"]
+                if args.archive:
+                    partition = archived_partition(*time_part, args.archive)
+                elif time_part:
                     partition = time_partition(*time_part, args.times, test_env)
                 tests, sections = {}, {}
                 if partition is None:
                     with open(os.path.join(LOGS, "list.log"), encoding="utf-8", errors="replace") as f:
                         tests_ok, test_out = False, f.read()
                 else:
-                    tests_ok, test_out = run("test", [cargo(), "nextest", "run", "--locked", "--no-fail-fast",
+                    tests_ok, test_out = run("test", [cargo(), "nextest", "run", *locked, "--no-fail-fast",
                                                       "--profile", NEXTEST_PROFILE, "--color", "never",
                                                       *partition],
                                              env=test_env)
