@@ -109,7 +109,9 @@ repository instead of a worker's: it is cloned once, with the repository's accou
 profile (`repo-connect/reading`), and shared with no one. A [work
 repository](work-repositories.md)'s is read only when your machine is company-managed: on
 another, those stages are refused, saying why. The first plan runs on the first
-peer's folder.
+peer's folder. Plans in a [project](plans.md#projects-an-app-of-several-repositories) that has
+the repository read its
+[plan conventions](plan-conventions.md#where-the-drafter-finds-them) from this copy too.
 
 ### What each peer needs
 

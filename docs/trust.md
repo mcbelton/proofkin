@@ -195,6 +195,17 @@ section is the source.
   It keeps no diffs and no full output, only one line per event, and at most each attempt's
   newest 200 lines, with a count of the lines left out
   ([the activity log](plan-view-data.md#a-steps-activity-log)).
+- **A draft for a project, and the check of its plan, hold nothing from the conventions of a
+  repository outside that project**
+  ([#4421](https://github.com/mcbelton/proofkin/issues/4421)). Conventions are trusted for
+  the repository they live in, so a repository's squad, checks, claims, waits and pull request
+  rules never reach a plan for a project that doesn't name it: not its prompt, its header, its
+  steps or its plan check warnings. A project's repositories that only peers hold are read
+  from the copy Connect reads, or the draft says their conventions weren't read
+  ([plan conventions in a project](plan-conventions.md#in-a-project)). The exception is a draft
+  asked for in no project that the model puts in one itself: its prompt had every linked
+  repository's conventions, but its header, the rules applied to its steps and its plan check
+  are the project's only.
 - **What a task may change in `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#2795](https://github.com/mcbelton/proofkin/issues/2795),

@@ -6,7 +6,8 @@
 //! moves only when a task starts in it, so a boss whose steps all run on peers would read a
 //! copy days old. So the boss brings the clones those read up to date before it drafts a
 //! plan ([`Clones::update_all`]), checks one or starts a run ([`Clones::update_plan`]), and
-//! every [`EVERY`] while it runs ([`keep_current`]): with
+//! every [`EVERY`] while it runs ([`keep_current`]), as it does the copies it reads the
+//! conventions of its projects' other repositories from ([`Linked::repos_of`]): with
 //! [`super::GithubCredentials::update_clone`] and the account of the repository's host,
 //! fetching at most [`MAX_AGE`] after the last fetch, as a task does before it starts. That
 //! never moves a clone with local changes the update would overwrite, another branch checked
@@ -22,15 +23,18 @@ use std::time::Duration;
 use super::{CloneUpdate, GithubCredentials, Repo, RepoStore, local_git};
 use crate::agent::{Agent, PeerInfo};
 use crate::azure_repos::AzureRepos;
+use crate::plan::conventions::Linked;
 use crate::plan::{Plan, Problem, SquadStore};
 use crate::profile::Profile;
+use crate::project::{Project, ProjectStore};
 use crate::repo_account::{Cli, RepoHost};
 
 /// How long after a clone's last fetch the boss fetches again before it reads the clone: as
 /// a task does before it starts.
 pub const MAX_AGE: Duration = super::FETCH_AGE;
 
-/// How often the boss brings its linked clones up to date while it runs.
+/// How often the boss brings its linked clones, and its projects' copies, up to date while it
+/// runs.
 pub const EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// The plan check's code for its warning about a clone read as it is.
@@ -181,31 +185,38 @@ impl Clones {
     }
 
     /// Brings every linked repository's clone up to date before a plan is drafted: the
-    /// drafter reads all their plan conventions, and the skills of those its plan uses. A
-    /// clone a task works in is read as it is.
-    pub async fn update_all(&self) -> Updated {
-        let repos = self.repos();
+    /// drafter reads all their plan conventions, and the skills of those its plan uses. For a
+    /// draft in `project`, so are the copies Connect a repository reads of its repositories
+    /// that only peers hold (#4421). A clone a task works in is read as it is.
+    pub async fn update_all(&self, project: Option<&Project>) -> Updated {
+        let repos = self.repos_with_copies(project);
         self.update(repos.iter().collect(), true).await
     }
 
     /// Brings the clones of the linked repositories `plan`'s steps' folders use up to date
     /// (see [`of_plan`]), before the plan check reads their plan conventions and skills or a
-    /// run's start looks its skills up in them. A clone a task works in is read as it is.
+    /// run's start looks its skills up in them. For a plan in a project, so are the clones and
+    /// copies of all its repositories, as the check reads them whatever its folders are named
+    /// (#4421). A clone a task works in is read as it is.
     pub async fn update_plan(
         &self,
         plan: &Plan,
         peers: &[PeerInfo],
         squads: &SquadStore,
     ) -> Updated {
-        let repos = self.repos();
-        self.update(of_plan(&repos, plan, peers, squads), true)
-            .await
+        let project = crate::project::named_by(&self.profile, plan);
+        let repos = self.repos_with_copies(project.as_ref());
+        let used = of_plan(&repos, plan, project.as_ref(), peers, squads);
+        self.update(used, true).await
     }
 
-    /// Brings every linked repository's clone up to date but those a task works in now,
-    /// which are left for the next time.
+    /// Brings every linked repository's clone up to date, and the copies the conventions of any
+    /// project's other repositories are read from, as a scheduled or resumed run in a project
+    /// reads them with no update of its own (#4421): but those a task works in now, which are
+    /// left for the next time.
     pub async fn update_idle(&self) -> Updated {
-        let repos = self.repos();
+        let projects = ProjectStore::load(&self.profile.projects_path()).unwrap_or_default();
+        let repos = self.repos_with_copies(&projects.projects);
         self.update(repos.iter().collect(), false).await
     }
 
@@ -215,6 +226,20 @@ impl Clones {
         RepoStore::load(&self.profile.repos_path())
             .map(|store| store.repos)
             .unwrap_or_default()
+    }
+
+    /// [`Self::repos`], then the copies the conventions of `projects`' other repositories are
+    /// read from (see [`Linked::repos_of`]), each once.
+    fn repos_with_copies<'a>(&self, projects: impl IntoIterator<Item = &'a Project>) -> Vec<Repo> {
+        let mut repos = self.repos();
+        for project in projects {
+            for repo in Linked::repos_of(&self.profile, Some(project)).0.repos {
+                if !repos.iter().any(|r| r.path == repo.path) {
+                    repos.push(repo);
+                }
+            }
+        }
+        repos
     }
 
     fn in_use(&self, repo: &Repo) -> bool {
@@ -294,10 +319,10 @@ impl Clones {
     }
 }
 
-/// Brings `agent`'s linked clones up to date every [`EVERY`] while it runs, with the
-/// profile `profile` gives each time (none stops it), but never one its tasks work in, which
-/// waits for the next time ([`Clones::update_idle`]): so what the boss reads of them doesn't
-/// fall behind while all the steps run on peers. `tell` hears what each update did.
+/// Brings `agent`'s linked clones, and its projects' copies, up to date every [`EVERY`] while it
+/// runs, with the profile `profile` gives each time (none stops it), but never one its tasks
+/// work in, which waits for the next time ([`Clones::update_idle`]): so what the boss reads of
+/// them doesn't fall behind while all the steps run on peers. `tell` hears what each update did.
 pub fn keep_current(
     agent: &Agent,
     profile: impl Fn() -> Option<Profile> + Send + 'static,
@@ -342,10 +367,12 @@ async fn kept(repo: &Repo, head: Option<String>, why: String) -> Kept {
 /// The repositories of `repos` whose clones `plan` reads, each once: those its steps'
 /// folders are linked as, whose skills the steps may name, and those the peers its steps run
 /// on share the folders of (see [`crate::project::step_repo`]), whose plan conventions they
-/// follow.
+/// follow; then those of its `project`, which a folder of another name may be of while no peer
+/// says so.
 fn of_plan<'a>(
     repos: &'a [Repo],
     plan: &Plan,
+    project: Option<&Project>,
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Vec<&'a Repo> {
@@ -361,6 +388,13 @@ fn of_plan<'a>(
                     .as_ref()
                     .is_some_and(|shared| shared.slug.eq_ignore_ascii_case(&repo.slug));
             if reads && !used.iter().any(|u| u.path == repo.path) {
+                used.push(repo);
+            }
+        }
+    }
+    if let Some(project) = project {
+        for repo in repos {
+            if project.links(&repo.host, &repo.slug) && !used.iter().any(|u| u.path == repo.path) {
                 used.push(repo);
             }
         }
@@ -466,7 +500,7 @@ mod tests {
         .save(&profile.repos_path())
         .unwrap();
 
-        let updated = Clones::of(&profile).update_all().await;
+        let updated = Clones::of(&profile).update_all(None).await;
         assert!(updated.current.is_empty(), "{updated:?}");
         let [kept] = updated.kept.as_slice() else {
             panic!("{updated:?}")

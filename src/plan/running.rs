@@ -1338,7 +1338,7 @@ pub(crate) async fn run_plan_reporting(
             .owner_profile
             .as_ref()
             .filter(|_| plan.steps.iter().any(super::away::follows_squad))
-            .map(Linked::of);
+            .map(|profile| Linked::of_plan(profile, plan));
         let peers = agent.peers();
         let squads = live.now();
         Box::new(super::away::fallbacks(plan, |step| {
@@ -2969,7 +2969,7 @@ pub(crate) async fn run_plan_reporting(
                     if !task.checks.is_empty() {
                         task.skips_unaffected = true;
                         task.forced = match &ctx.owner_profile {
-                            Some(profile) => Linked::of(profile).forced(
+                            Some(profile) => Linked::of_plan(profile, plan).forced(
                                 step,
                                 std::slice::from_ref(&*peer),
                                 squads,
@@ -3286,7 +3286,7 @@ pub(crate) async fn run_plan_reporting(
                                 // over keeps them: the boss waits for the checks they start,
                                 // and a failed one gets a CI-fix round (#1646).
                                 if let Some(profile) = &ctx.owner_profile {
-                                    ask.labels = Linked::of(profile).pr_labels(
+                                    ask.labels = Linked::of_plan(profile, plan).pr_labels(
                                         step,
                                         std::slice::from_ref(&*peer),
                                         squads,

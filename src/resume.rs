@@ -1636,7 +1636,7 @@ impl Resumed {
             ended,
             &self.models,
             &self.finished,
-            || Linked::of(profile),
+            || Linked::of_plan(profile, &self.plan),
         ))
     }
 

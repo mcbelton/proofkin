@@ -44,6 +44,7 @@
 //! repositories or permissions the owner didn't ask for, and the plan's description says that it
 //! came from the Inbox.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -56,7 +57,6 @@ use crate::agent::{Network, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap, wrap_limited};
 use crate::factory::draft::{DraftModel, EmptyFolder, Reading, ask_until};
-use crate::github::RepoStore;
 use crate::github::clones::{Clones, Updated};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, Ran, SdkExecutor, TaskContext};
@@ -107,6 +107,10 @@ const HEADER: &str = "// Drafted by ";
 /// The lines after it that name the commit each linked repository's plan conventions were read
 /// at start with this (#2277).
 const CONVENTIONS_HEADER: &str = "// Drafted with the plan conventions of ";
+
+/// The lines after those that name each repository of the draft's project whose plan
+/// conventions weren't read, and why, start with this (#4421).
+const UNREAD_HEADER: &str = "// Drafted without the plan conventions of ";
 
 /// What the owner is taken to ask for when they give a plan to change with answers to its
 /// questions: after their note, or alone without one.
@@ -322,6 +326,22 @@ impl Ask {
         Ok(Some(projects.find(name)?.clone()))
     }
 
+    /// The project whose repositories' plan conventions the draft follows: `project`, as
+    /// [`Self::project`] found it, else the one the plan to change names, unless the note asks
+    /// to drop it. None for every linked repository's.
+    pub(crate) fn planned_in(
+        &self,
+        profile: &Profile,
+        project: Option<&Project>,
+    ) -> Option<Project> {
+        project.cloned().or_else(|| {
+            let mut plan = Plan::parse_lines(self.plan()).0;
+            let asked = kept_parts::asked_for(self.note(), &questions::answered(&self.answers));
+            plan.project = kept_parts::kept_project(&plan, &asked);
+            crate::project::named_by(profile, &plan)
+        })
+    }
+
     /// The request this asks for, with what [`read_issue`] found: an issue is named as the plan
     /// names it (see [`Placement`]).
     pub(crate) fn request_found(&self, found: Option<Found>) -> Request {
@@ -514,13 +534,16 @@ pub struct Available {
 impl Available {
     /// What `profile` may use with `peers` connected, its `squads`, and `recipients` (see
     /// [`Recipients::of`]), once `clones` brought the clones of its linked repositories up
-    /// to date.
+    /// to date. With a `project` (see [`Ask::planned_in`]), the plan conventions and the
+    /// repository maps are those of its repositories only, with those that only peers hold read
+    /// from the copies Connect a repository reads (#4421).
     pub async fn of(
         profile: &Profile,
         peers: Vec<PeerInfo>,
         squads: SquadStore,
         recipients: Recipients,
         clones: &Clones,
+        project: Option<&Project>,
     ) -> Self {
         async fn destination(profile: &Profile, slot: Slot) -> Option<Destination> {
             let config = TrackerConfig::load(&slot.path(profile)).ok().flatten()?;
@@ -529,17 +552,11 @@ impl Available {
         let (tracker, tasks_tracker, updated) = tokio::join!(
             destination(profile, Slot::Main),
             destination(profile, Slot::Tasks),
-            clones.update_all(),
+            clones.update_all(project),
         );
         // Read at each repository's branch as the clone just fetched it, not its working copy
         // (#2277).
-        let conventions = match RepoStore::load(&profile.repos_path()) {
-            Ok(store) => Linked::load_for_draft(&store, &peers).await,
-            Err(e) => Linked {
-                left_out: vec![format!("the linked repositories: {e:#}")],
-                ..Linked::default()
-            },
-        };
+        let conventions = Linked::for_draft(profile, project, &peers).await;
         Self {
             peers,
             squads,
@@ -596,13 +613,23 @@ impl Available {
         tracker::plans_repository(profile, plan, &repos)
     }
 
+    /// The plan conventions plan `text` follows: of the repositories of the project it names,
+    /// which the model may have written unasked, else all of [`Self::conventions`].
+    fn conventions_for(&self, text: &str) -> Cow<'_, Linked> {
+        match Plan::parse_lines(text).0.project {
+            Some(name) => Cow::Owned(self.conventions.within(&self.projects.named(&name))),
+            None => Cow::Borrowed(&self.conventions),
+        }
+    }
+
     /// Plan `text` with the plan conventions of its folders applied (see
     /// [`Linked::apply`]), and what couldn't be applied, as warnings.
     fn with_conventions(&self, text: String, request: &Request) -> (String, Vec<Problem>) {
         let tracker = Plan::parse(&text)
             .ok()
             .and_then(|plan| self.plans_tracker(&plan));
-        let applied = self.conventions.apply(
+        let conventions = self.conventions_for(&text);
+        let applied = conventions.apply(
             &text,
             &owner_words(request),
             &self.peers,
@@ -610,8 +637,8 @@ impl Available {
             tracker.as_deref(),
         );
         let mut notes = applied.notes;
-        for why in &self.conventions.left_out {
-            notes.push(format!("Plan conventions left out: {why}"));
+        for left in &conventions.left_out {
+            notes.push(format!("Plan conventions left out: {}", left.why));
         }
         let warnings = notes
             .into_iter()
@@ -645,7 +672,7 @@ impl Available {
         if let Some(change) = &request.change {
             asked += &format!("\n{}", change.note);
         }
-        self.conventions
+        self.conventions_for(text)
             .missing_docs(&plan, &asked, &self.peers, &self.squads)
     }
 
@@ -1722,14 +1749,17 @@ fn offered_in(text: &str, offers: &[Offer]) -> Vec<Offer> {
         .collect()
 }
 
-/// `text` without the lines a draft starts with (see [`HEADER`] and [`CONVENTIONS_HEADER`]).
+/// `text` without the lines a draft starts with (see [`HEADER`], [`CONVENTIONS_HEADER`] and
+/// [`UNREAD_HEADER`]).
 fn without_header(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines
         .iter()
         .take_while(|l| {
             let line = l.trim();
-            line.starts_with(HEADER.trim_end()) || line.starts_with(CONVENTIONS_HEADER)
+            [HEADER.trim_end(), CONVENTIONS_HEADER, UNREAD_HEADER]
+                .iter()
+                .any(|header| line.starts_with(header))
         })
         .count();
     lines[skip..].join("\n").trim().to_owned()
@@ -1745,7 +1775,7 @@ fn subject_of(text: &str) -> Option<String> {
 
 /// Plan `plan` drafted in `project`: with its `project:` line first if the model left it
 /// out.
-fn in_project(plan: String, project: Option<&Project>) -> String {
+fn in_project(plan: String, project: Option<&str>) -> String {
     match project {
         Some(project)
             if !plan.is_empty()
@@ -1753,7 +1783,7 @@ fn in_project(plan: String, project: Option<&Project>) -> String {
                     .lines()
                     .any(|line| line.trim_start().starts_with("project:")) =>
         {
-            format!("project: {}\n{plan}", project.name)
+            format!("project: {project}\n{plan}")
         }
         _ => plan,
     }
@@ -1763,7 +1793,9 @@ fn in_project(plan: String, project: Option<&Project>) -> String {
 /// `// Drafted by copilot (claude-opus-5.5): <the goal's first line>`, with `from the Inbox: `
 /// before it for a request in the owner's Inbox, whose goal is Proofkin's own words (#2384), then,
 /// for each linked repository whose plan conventions `conventions` read at a commit, a line that
-/// names it (#2277): `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+/// names it (#2277): `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`,
+/// and in a project, one for each of its repositories whose conventions weren't read (#4421):
+/// `// Drafted without the plan conventions of acme/web, which weren't read: <why>`.
 fn header(
     provider: Provider,
     model: Option<&str>,
@@ -1802,6 +1834,10 @@ fn header(
             "\n{CONVENTIONS_HEADER}{} at {} ({})",
             read.repo, read.commit, read.branch
         );
+    }
+    let unread = conventions.unread.iter();
+    for unread in unread.filter(|_| conventions.in_project) {
+        header += &format!("\n{UNREAD_HEADER}{}", unread.text());
     }
     header
 }
@@ -1882,16 +1918,22 @@ pub(crate) async fn write(
             &redacted(&note),
         );
     }
+    // A plan written again stays in its project, unless the owner asks to drop it (#4421).
+    let project = match (&request.project, &request.change) {
+        (Some(project), _) => Some(project.name.clone()),
+        (None, Some(change)) => kept_parts::kept_project(
+            &Plan::parse_lines(&change.plan).0,
+            &kept_parts::asked_for(&change.note, &request.answers),
+        ),
+        (None, None) => None,
+    };
     // Whether the prompt that asks again after each answer names the plan's gaps: they go back
     // once.
     let named: Mutex<Vec<bool>> = Mutex::new(Vec::new());
     let read = |output: &str| {
         let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
         let (output, asked) = questions::split(output);
-        let plan = in_project(
-            without_header(&written_plan(&output)),
-            request.project.as_ref(),
-        );
+        let plan = in_project(without_header(&written_plan(&output)), project.as_deref());
         let plan = available.with_conventions(plan, request).0;
         let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // Its review steps get a second attempt before it is checked (#2490).
@@ -1998,7 +2040,7 @@ pub(crate) async fn write(
             provider,
             tried.model.as_deref(),
             request,
-            &available.conventions
+            &available.conventions_for(&plan)
         )
     );
     let plan = with_label_priority(plan, request);
@@ -2290,7 +2332,16 @@ pub async fn draft_offline(
     let found = read_issue(profile, ask, project.as_ref(), &peers, None).await?;
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let clones = Clones::of(profile);
-    let mut available = Available::of(profile, peers, squads, recipients, &clones).await;
+    let planned_in = ask.planned_in(profile, project.as_ref());
+    let mut available = Available::of(
+        profile,
+        peers,
+        squads,
+        recipients,
+        &clones,
+        planned_in.as_ref(),
+    )
+    .await;
     // This agent isn't running, so no plan runs here to overlap with.
     available.read_overlaps(Vec::new()).await;
     let executor = SdkExecutor::start(ExecutorConfig {
@@ -2321,6 +2372,7 @@ mod tests {
 
     use super::*;
     use crate::factory::draft::tests::Scripted;
+    use crate::github::RepoStore;
     use crate::models::ModelChoice;
     use crate::plan::{Squad, StepState};
     use crate::shares::ShareInfo;
@@ -3100,6 +3152,119 @@ mod tests {
              a plan to change.\n",
         ] {
             assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+    }
+
+    /// Issue #4421: a draft asked for in no project, which the model puts in one itself, gets
+    /// the plan conventions of that project's repositories only: acme/app's `verify:` in shop,
+    /// and none in site, of acme/docs. Its first lines name only theirs: a repository the draft
+    /// didn't look in as not read, and one it found none in, acme/bare, not at all. A plan in no
+    /// project names none as not read, as before. Its warnings give the error of acme/broken's
+    /// file only in that repository's project and in no project, and always that a list of
+    /// repositories couldn't be read.
+    #[tokio::test]
+    async fn a_draft_the_model_puts_in_a_project_follows_that_projects_conventions_only() {
+        use crate::plan::conventions::{Conventions, LeftOut, ReadAt, RepoConventions, Unread};
+
+        const APP: &str =
+            "// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)\n";
+        for (project, header, step) in [
+            ("project: shop\n", APP, "verify=lint "),
+            (
+                "project: site\n",
+                "// Drafted without the plan conventions of acme/docs, which weren't read: the \
+                 draft wasn't asked for in its project\n",
+                "",
+            ),
+            ("project: bare\n", "", ""),
+            (
+                "project: broken\n",
+                "// Drafted without the plan conventions of acme/broken, which weren't read: its \
+                 file can't be used\n",
+                "",
+            ),
+            ("", APP, "verify=lint "),
+        ] {
+            let mut f = checked();
+            for (name, repo) in [
+                ("shop", "acme/app"),
+                ("site", "acme/docs"),
+                ("bare", "acme/bare"),
+                ("broken", "acme/broken"),
+            ] {
+                let project = Project::new(name, &[repo.to_owned()], &[], None).unwrap();
+                f.available.projects.set(project);
+            }
+            let looked = ["app", "bare", "broken"].map(|name| crate::github::Repo {
+                name: name.into(),
+                slug: format!("acme/{name}"),
+                host: "github.com".into(),
+                path: f.dir.path().join(name),
+                branch: "main".into(),
+            });
+            f.available.conventions = Linked {
+                repos: vec![RepoConventions {
+                    folder: "app".into(),
+                    repo: "acme/app".into(),
+                    host: "github.com".into(),
+                    conventions: Conventions::parse("---\nverify: lint\n---\n").unwrap(),
+                    missing_docs: Vec::new(),
+                }],
+                read_at: vec![ReadAt {
+                    host: "github.com".into(),
+                    repo: "acme/app".into(),
+                    branch: "origin/main".into(),
+                    commit: "1a2b3c4".into(),
+                }],
+                unread: vec![Unread {
+                    host: Some("github.com".into()),
+                    repo: "acme/broken".into(),
+                    why: "its file can't be used".into(),
+                }],
+                left_out: vec![
+                    LeftOut {
+                        repo: None,
+                        why: "a list".into(),
+                    },
+                    LeftOut {
+                        repo: Some(crate::project::StepRepo {
+                            host: Some("github.com".into()),
+                            slug: "acme/broken".into(),
+                        }),
+                        why: "broken (acme/broken)".into(),
+                    },
+                ],
+                looked_in: Some(looked.to_vec()),
+                ..Linked::default()
+            };
+            let model = Scripted::new(&[fenced(&format!("{project}{GOOD}"))]);
+            let drafted = write(
+                &model,
+                default_model(),
+                &goal("Fix the parser"),
+                &f.available,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            let step = format!("\nfix @alice:app {step}Fix the parser\n");
+            assert!(drafted.plan.contains(&step), "{project}{}", drafted.plan);
+            let (_, rest) = drafted.plan.split_once('\n').unwrap();
+            let named: String = rest
+                .split_inclusive('\n')
+                .take_while(|line| line.starts_with("// Drafted with"))
+                .collect();
+            assert_eq!(named, header, "{project}{}", drafted.plan);
+            let left_out: Vec<&str> = drafted
+                .problems
+                .iter()
+                .filter_map(|p| p.message.strip_prefix("Plan conventions left out: "))
+                .collect();
+            let told: &[&str] = match project {
+                "" | "project: broken\n" => &["a list", "broken (acme/broken)"],
+                _ => &["a list"],
+            };
+            assert_eq!(left_out, told, "{project}{:?}", drafted.problems);
         }
     }
 
@@ -4651,6 +4816,7 @@ mod tests {
             f.available.squads.clone(),
             Recipients::default(),
             &Clones::of(&profile),
+            None,
         )
         .await;
         assert!(
@@ -4669,6 +4835,7 @@ mod tests {
         assert_eq!(
             read.conventions.read_at,
             [ReadAt {
+                host: "github.com".into(),
                 repo: "acme/app".into(),
                 branch: "origin/main".into(),
                 commit: commit.into(),
@@ -5303,6 +5470,43 @@ mod tests {
                 .collect();
             assert_eq!(warned(note).iter().collect::<Vec<_>>(), left, "{note}");
         }
+    }
+
+    /// Issue #4421: a redraft that lost its plan's `project:` line warns of it, unless the note
+    /// asks for that, in words that name the project or its line and nothing else.
+    #[test]
+    fn a_redraft_without_its_project_warns_unless_the_note_drops_it() {
+        let parsed = |text: &str| Plan::parse_lines(text).0;
+        let previous = parsed("project: site\nfix @alice:app Fix the parser");
+        let revised = parsed("fix @alice:app Fix the parser");
+        let warned = |note: &str| -> Vec<String> {
+            let problems = dropped_parts(&previous, &revised, note);
+            problems.into_iter().map(|p| p.message).collect()
+        };
+        for note in [
+            "Say it shorter",
+            "Drop the project docs",
+            "Drop project shop",
+            "Don't take it out of the project",
+            "Drop step docs but keep the project",
+        ] {
+            assert_eq!(
+                warned(note),
+                ["The redraft dropped `project: site`."],
+                "{note}"
+            );
+        }
+        for note in [
+            "Drop the project",
+            "Remove the `project:` line",
+            "Drop step docs and the Project line",
+            "Drop step docs and `project: site`.",
+            "Take it out of project site",
+            "Please move it out of the site project",
+        ] {
+            assert!(warned(note).is_empty(), "{note}");
+        }
+        assert!(dropped_parts(&revised, &previous, "").is_empty());
     }
 
     #[test]
