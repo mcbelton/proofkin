@@ -103,6 +103,7 @@ model**, **which models tasks may ask for** (one or more, or any the account off
 only from those. In the web UI, **Models…** on the This agent card does it: the models the
 account offers, by vendor, with their cost multiplier and the reasoning levels each
 supports, to tick (Claude and Codex don't list theirs: name them), and the levels to tick.
+Drafting a plan has [its own default model and reasoning](plans.md#drafting-a-plan-with-a-model).
 Each digital worker has its own **Models…** in the Digital workers list, except one that runs a
 factory agent's release, which sets them. Or from the CLI
 (context windows only from the CLI: **Models…** keeps them as they are):

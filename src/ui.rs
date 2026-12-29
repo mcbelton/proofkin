@@ -156,8 +156,9 @@ use github::{
 use kept_tasks::{first_task_id, keep_tasks, load_tasks};
 use live::{events_stream, live_stream, page_keep_alive, page_stream, state};
 use ops::{
-    add_monitor, apply_plan_conventions, check_plan, delete_monitor, draft_plan, draft_plan_route,
-    improve_plan, ops_state, plan_check, plan_draft_options,
+    add_monitor, apply_plan_conventions, cancel_plan_draft, check_plan, delete_monitor, draft_plan,
+    draft_plan_route, improve_plan, ops_state, plan_check, plan_draft_defaults, plan_draft_options,
+    set_plan_draft_defaults,
 };
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
@@ -1065,6 +1066,8 @@ struct Shared {
     /// The linked repositories' clones the feed was told this boss reads as they are (#1576,
     /// see [`tell_kept_clones`]).
     kept_clones: crate::github::clones::Notices,
+    /// The plan drafts running for a page, which it can stop by their ids (#4403).
+    drafts: crate::plan_draft::running::Drafts,
     /// Add existing issues running on the tracker's board, or the last one (#2814).
     board_adds: crate::tracker::BoardAdds,
     /// What `GET /api/github` found with the GitHub CLI and git last (#3180, see [`github`]).
@@ -2400,6 +2403,7 @@ async fn start_inner(
         ideas,
         capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
+        drafts: crate::plan_draft::running::Drafts::default(),
         board_adds: crate::tracker::BoardAdds::default(),
         github_state: github_kept,
         github_asked: Mutex::default(),
@@ -3187,6 +3191,11 @@ async fn start_inner(
             get(plan_draft_options)
                 .post(draft_plan_route)
                 .layer(attached_limit()),
+        )
+        .route("/api/plans/draft/cancel", post(cancel_plan_draft))
+        .route(
+            "/api/plans/draft/defaults",
+            get(plan_draft_defaults).post(set_plan_draft_defaults),
         )
         .route("/api/plans/improve", post(improve_plan))
         .route("/api/github", get(github_state))
