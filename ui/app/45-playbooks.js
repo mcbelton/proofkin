@@ -670,7 +670,7 @@ function trackChoice(box, input, changed, shown) {
   const named = (value) => {
     const typed = value.trim();
     if (planText.namesBoards(typed)) return planText.namedWorkItem(typed);
-    const issue = planText.namedIssue(typed);
+    const issue = planText.namedIssue(typed) ?? planText.hostedIssue(typed);
     const project = planText.boardsProject(planText.trackerForPlan(input.value, tracker)?.repo);
     return project && issue && !issue.repo
       ? planText.namedWorkItem(`ado:${project.organization}/${project.project}#${issue.number}`) : issue;
@@ -715,23 +715,26 @@ function trackChoice(box, input, changed, shown) {
     existingOption.textContent = boards ? "Existing work item…" : "Existing issue…";
     numberName.textContent = track.kind === "workitem" ? "Work item" : "Issue";
     number.setAttribute("placeholder", boards ? "#12 or ado:organization/project#12" : "#12 or owner/repo#12");
-    if (document.activeElement !== repo) repo.value = name;
+    // Where the issue is is the agent's to say (#4430): never the linked tracker's of that number.
+    const placed = boards ? null : planText.placedNote(text);
+    if (document.activeElement !== repo) repo.value = placed ? track.repo ?? "" : name;
     const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
     const active = !box.hidden && track.kind !== "off";
-    const valid = boards ? planText.boardsProject(name) !== null : planText.validTrackerRepo(name);
+    const valid = placed || (boards ? planText.boardsProject(name) !== null : planText.validTrackerRepo(name));
     const linked = destination && (destination === tracker?.tracker || destination === tracker?.tasks);
-    const details = active && valid && !boards && !linked;
+    const details = active && valid && !placed && !boards && !linked;
     const checked = lookupRepo(details ? `${name}${slot}` : null,
       `/api/tracker/repo?name=${encodeURIComponent(name)}${slot}`);
-    const conflict = track.repo && !planText.sameTrackerRepo(track.repo, name);
-    const lookup = active && valid && !boards && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
+    const conflict = !placed && track.repo && !planText.sameTrackerRepo(track.repo, name);
+    const lookup = active && valid && !placed && !boards && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
     const found = lookupIssue(lookup,
       `/api/tracker/issues/${track.number}?repo=${encodeURIComponent(name)}${slot}`);
     if (box.hidden) return;
-    const needed = asked && existing && (!(track.number ?? track.id) || !name);
+    const needed = !placed && asked && existing && (!(track.number ?? track.id) || !name);
     const differs = track.kind === "workitem" ? `The work item is in ${track.repo}, not ${name}. Use its project in both fields.`
       : `The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`;
     const { parts, warn } = !active ? planText.trackNote(track, destination)
+      : placed ? { parts: placed }
       : conflict ? { parts: [differs], warn: true }
         : name && !valid ? { parts: [boards ? "Enter an Azure DevOps project as ado:organization/project." : "Enter a GitHub repository as owner/repo."], warn: true }
           : checked?.error ? { parts: [`Couldn't look up ${name}: ${checked.error}`], warn: true }
@@ -750,7 +753,8 @@ function trackChoice(box, input, changed, shown) {
   const ready = () => {
     const track = planText.trackOf(input.value);
     const destination = planText.trackerForPlan(input.value, tracker);
-    if (box.hidden || !(picking && track.kind === "new" || track.kind === "issue" && !destination?.repo)) return true;
+    if (box.hidden || planText.placedNote(input.value)
+      || !(picking && track.kind === "new" || track.kind === "issue" && !destination?.repo)) return true;
     asked = true;
     sync();
     // An incomplete tracking choice can block Run or Schedule after its popover closed.
@@ -1074,8 +1078,8 @@ function showPlanDraftIssueHint() {
   const how = !options.github_signed_in
     ? "Use ado:organization/project#N for a work item in Azure Boards. Sign in to GitHub to name an issue."
     : options.tracker
-      ? `Use #N in ${options.tracker}, owner/repo#N for another repository, or ado:organization/project#N for a work item in Azure Boards.`
-      : "Use owner/repo#N, or ado:organization/project#N for a work item in Azure Boards.";
+      ? `Use #N in ${options.tracker}, owner/repo#N or its address for another repository, or ado:organization/project#N for a work item in Azure Boards.`
+      : "Use owner/repo#N or the issue's address, or ado:organization/project#N for a work item in Azure Boards.";
   const item = planText.namedWorkItem(typed);
   const workItem = "The model gets the work item's title, description, acceptance criteria and discussion";
   const gets = item
@@ -1114,7 +1118,7 @@ async function submitPlanDraft(e) {
   const issue = issueInput.value.trim();
   // An issue on GitHub, or a work item in Azure Boards (#1891), which needs no GitHub sign-in.
   const item = planText.namedWorkItem(issue);
-  const reference = planText.namedIssue(issue);
+  const reference = planText.namedIssue(issue) ?? planText.hostedIssue(issue);
   const refuse = (message) => {
     issueInput.setAttribute("aria-invalid", "true");
     error.textContent = message;
@@ -1125,7 +1129,7 @@ async function submitPlanDraft(e) {
     return;
   }
   if (issue && !item && !reference) {
-    refuse("Name the issue as #N or owner/repo#N, or a work item in Azure Boards as ado:organization/project#N.");
+    refuse("Name the issue as #N, owner/repo#N or its address, or a work item in Azure Boards as ado:organization/project#N.");
     return;
   }
   if (reference && !draftListState?.options?.github_signed_in) {
@@ -1319,13 +1323,14 @@ function planDraftOwner() {
 }
 
 /// The issue or work item `typed` names, as a draft sends it ("#1", "owner/repo#1",
-/// "ado:organization/project#1"); "" for nothing typed, null for what names none.
+/// "host/owner/repo#1", "ado:organization/project#1"); "" for nothing typed, null for what
+/// names none.
 function planDraftIssueKey(typed) {
   const text = String(typed ?? "").trim();
   if (!text) return "";
   const item = planText.namedWorkItem(text);
   if (item) return planText.workItemRef(item);
-  const reference = planText.namedIssue(text);
+  const reference = planText.namedIssue(text) ?? planText.hostedIssue(text);
   return reference ? planText.issueRef(reference) : null;
 }
 

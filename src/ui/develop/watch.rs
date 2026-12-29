@@ -629,10 +629,17 @@ pub(super) struct OfRuns {
 }
 
 /// What the latest [`CLOSE_RUNS`] saved runs in `dir` say of issue `number` of `repo`
-/// (`owner/name`, in any case): whether one was tracked on it, and whether its step's work
-/// merged, in which pull requests (see [`carried`]). Only the runs that name the issue are
-/// read whole.
+/// (`owner/name`, or `host/owner/name` for one on that host only, in any case): whether one was
+/// tracked on it, and whether its step's work merged, in which pull requests (see [`carried`]).
+/// Only the runs that name the issue are read whole.
 pub(super) fn of_runs(dir: &std::path::Path, repo: &str, number: u64) -> Result<OfRuns> {
+    let (host, repo) = crate::plan::split_tracker_host(repo);
+    let on_host = |url: &str| {
+        let own = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next());
+        host.is_none_or(|host| own.is_some_and(|own| own.eq_ignore_ascii_case(host)))
+    };
     let mut found = OfRuns::default();
     let named = format!("/issues/{number}");
     for id in run_ids(dir)?.iter().take(CLOSE_RUNS) {
@@ -650,10 +657,9 @@ pub(super) fn of_runs(dir: &std::path::Path, repo: &str, number: u64) -> Result<
         };
         let is_it = |issue: &crate::tracker::IssueRef| {
             issue.number == number
-                && tracked
-                    .repo
-                    .clone()
-                    .or_else(|| follow::repo_of(&issue.url))
+                && on_host(&issue.url)
+                && follow::repo_of(&issue.url)
+                    .or_else(|| tracked.repo.clone())
                     .is_some_and(|own| own.eq_ignore_ascii_case(repo))
         };
         let steps: BTreeSet<&String> = tracked
@@ -705,7 +711,8 @@ fn carried(run: &RunRecord, step: &str) -> BTreeSet<String> {
 /// aren't asked about again).
 async fn left_open(s: &AppState, now_ms: u64) -> Result<(Vec<Finding>, bool)> {
     let profile = s.profile_now();
-    let candidates = merged_step_issues(&profile.runs_dir(), now_ms)?;
+    let own = crate::tracker::own_host(&profile);
+    let candidates = merged_step_issues(&profile.runs_dir(), &own, now_ms)?;
     let github = s.develop.github();
     let mut found = Vec::new();
     let mut asked = 0;
@@ -767,10 +774,12 @@ async fn left_open(s: &AppState, now_ms: u64) -> Result<(Vec<Finding>, bool)> {
 
 /// The GitHub step issues of the latest tracked runs saved in `dir` (of the last
 /// [`RECENT_RUN_SECS`] as of `now_ms`) whose step's work a pull request step of the run merged,
-/// by repository and number: those [`left_open`] asks GitHub about. A run tracked in Azure
-/// Boards (#1891) has none: its Tasks are work items there, which its tracking closes.
+/// by repository (with its host unless that is `own`, the profile's) and number: those
+/// [`left_open`] asks GitHub about. A run tracked in Azure Boards (#1891) has none: its Tasks
+/// are work items there, which its tracking closes.
 fn merged_step_issues(
     dir: &std::path::Path,
+    own: &str,
     now_ms: u64,
 ) -> Result<BTreeMap<(String, u64), LeftOpen>> {
     let ids = run_ids(dir)?;
@@ -799,7 +808,8 @@ fn merged_step_issues(
                 let Some(issue) = tracked.steps.get(&step) else {
                     continue;
                 };
-                let Some(repo) = tracked.repo.clone().or_else(|| follow::repo_of(&issue.url))
+                let Some(repo) =
+                    crate::tracker::repo_of_issue(own, issue).or_else(|| tracked.repo.clone())
                 else {
                     continue;
                 };
@@ -1241,6 +1251,8 @@ mod tests {
                 "ado:acme/app",
                 "https://dev.azure.com/acme/app/_workitems/edit/",
             ),
+            // The same repository and numbers on another host than the profile's (#4430).
+            ("r3", "acme/app", "https://corp.ghe.com/acme/app/issues/"),
         ] {
             let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
             run.id = id.to_owned();
@@ -1256,13 +1268,18 @@ mod tests {
             run.save(dir.path()).unwrap();
         }
 
-        let asked: Vec<(String, u64)> = merged_step_issues(dir.path(), now())
+        let asked: Vec<(String, u64)> = merged_step_issues(dir.path(), "github.com", now())
             .unwrap()
             .into_keys()
             .collect();
         assert_eq!(
             asked,
-            [("acme/app".to_owned(), 11), ("acme/app".to_owned(), 12)]
+            [
+                ("acme/app".to_owned(), 11),
+                ("acme/app".to_owned(), 12),
+                ("corp.ghe.com/acme/app".to_owned(), 11),
+                ("corp.ghe.com/acme/app".to_owned(), 12),
+            ]
         );
     }
 }

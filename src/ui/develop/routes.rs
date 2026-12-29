@@ -193,26 +193,23 @@ fn start_item(result: &Value, unresolved: &[&Value]) -> Option<String> {
     let trigger: after::Trigger = serde_json::from_value(result.get("after")?.clone()).ok()?;
     let repo = trigger.repo.filter(|r| !r.is_empty())?.to_ascii_lowercase();
     let number = trigger.number;
-    let (key, item) = match trigger.kind {
-        after::ItemKind::Issue => (
-            "issue",
-            format!("issue {repo}#{number} closed as completed."),
-        ),
-        after::ItemKind::PullRequest => (
-            "pull_request",
-            format!("pull request {repo}#{number} merged."),
-        ),
+    let item = match trigger.kind {
+        after::ItemKind::Issue => format!("issue {repo}#{number} closed as completed."),
+        after::ItemKind::PullRequest => format!("pull request {repo}#{number} merged."),
     };
     // At the message limit, Session::decide can save approval without its answer.
     // A long `about:` can cut the result of a lead's own wait before its trigger, and one its
     // model stopped waiting for can be kept all the same. Any of their starts would be
     // indistinguishable from this one, even after a cancellation.
-    if unresolved.iter().any(|args| {
-        changes::number_value(&args[key]) == Some(number)
-            && changes::repo_arg(args)
-                .ok()
-                .flatten()
-                .is_none_or(|r| r.eq_ignore_ascii_case(&repo))
+    if unresolved.iter().any(|args| match trigger.kind {
+        after::ItemKind::Issue => github::may_be_issue(args, &repo, number),
+        after::ItemKind::PullRequest => {
+            changes::number_value(&args["pull_request"]) == Some(number)
+                && changes::repo_arg(args)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|r| r.eq_ignore_ascii_case(&repo))
+        }
     }) {
         return None;
     }

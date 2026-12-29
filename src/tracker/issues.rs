@@ -372,6 +372,11 @@ impl Tracker {
             .await?
             .remove(&number)
             .ok_or_else(|| anyhow!("there is no issue #{number} in {}", self.config.repo))?;
+        Ok(self.for_draft(issue))
+    }
+
+    /// What a drafter reads of `issue` of the tracker repository.
+    pub(super) fn for_draft(&self, issue: Issue) -> IssueForDraft {
         let parent = issue.parent.map(|number| match &issue.parent_repo {
             Some(repo) if !repo.eq_ignore_ascii_case(&issue.repo) => NamedIssue::Qualified {
                 repo: repo.clone(),
@@ -379,11 +384,11 @@ impl Tracker {
             },
             _ => NamedIssue::Local(number),
         });
-        Ok(IssueForDraft {
+        IssueForDraft {
             text: issue_text(&self.config.repo, &issue),
             parent,
             labels: issue.labels,
-        })
+        }
     }
 
     /// Runs `ops` (in order, `BATCH` to a request); each one's result by position.

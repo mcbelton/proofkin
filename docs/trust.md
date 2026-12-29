@@ -646,6 +646,16 @@ owner turns the flow on for that repository
   [in Internet P2P](internet-p2p.md#company-managed-machines-and-work-repositories)). What makes a
   repository a work repository is in
   [what makes a repository a work repository](work-repositories.md#what-makes-a-repository-a-work-repository).
+- <a id="issue-text-of-a-private-repository"></a>**Issue text of a private repository.** The
+  text of an issue, such as `corp.ghe.com/acme/app#497`, goes only where that repository's work
+  may go: a draft or a plan's `issue=` of it is held to the
+  [work repository](work-repositories.md#what-stays-on-managed-members) rules, and its text is
+  never sent to a public tracker or into a public repository's issue. It is read with the
+  account connected to its repository, and one with no connected account isn't read
+  ([issues and their accounts](repository-accounts.md#issues-and-their-accounts)). A bare `#N`
+  in a plan with a `project:` never means a repository outside the project, so a project's
+  issue text can't come from an unrelated public tracker
+  ([which issue `issue=` and `track:` mean](plans.md#projects-an-app-of-several-repositories)).
 - **Connected accounts.** A connected repository is reached with its own account, on its own
   host ([after it is connected](repository-accounts.md#after-it-is-connected)); an account's
   work mark decides whether its repositories are work repositories

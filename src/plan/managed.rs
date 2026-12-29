@@ -17,6 +17,7 @@ use super::placement::{Choice, PausedSquad, pause_wait, waits_for_member};
 use super::{IssueText, Plan, Recipients, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
 use crate::device::Management;
+use crate::repo_account::RepoRef;
 use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, WorkReason, not_managed};
 
 /// What a step carries that stays on company-managed machines, beside its own folder (#2311).
@@ -32,16 +33,31 @@ pub(super) struct Carries {
 }
 
 /// What `step` is given of a work repository beside its own folder, if anything, in words: the
-/// results of a step in one's folder (see [`work_before`]), else the text of one's issue among
-/// `issues`, those its task gets (see [`work_issue`]).
+/// results of a step in one's folder (see [`work_before`]), else the text of one's issue, else
+/// the results of a step given such a text, which may tell it (#4430): "the results of step
+/// 'fix', which gets the text of issue acme/app#12, a work repository's (…)". `issue` says, by
+/// step, which text its task gets (see [`work_issue`]).
 pub(super) fn work_given(
     plan: &Plan,
     step: &Step,
     peers: &[PeerInfo],
     recipients: &Recipients,
-    issues: &[IssueText],
+    issue: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    work_before(plan, step, peers, recipients).or_else(|| work_issue(issues, recipients))
+    let before = || {
+        let earlier = ancestors(plan, &step.id);
+        let mut earlier = plan.steps.iter().filter(|s| earlier.contains(&s.id));
+        earlier.find_map(|before| {
+            let text = issue(&before.id)?;
+            Some(format!(
+                "the results of step '{}', which gets {text}",
+                before.id
+            ))
+        })
+    };
+    work_before(plan, step, peers, recipients)
+        .or_else(|| issue(&step.id))
+        .or_else(before)
 }
 
 /// The issue of a work repository among `issues` (the text of the plan's issues a step gets,
@@ -50,13 +66,27 @@ pub(super) fn work_given(
 /// work repository's (it is on GitHub Enterprise, contoso.ghe.com)".
 pub(super) fn work_issue(issues: &[IssueText], recipients: &Recipients) -> Option<String> {
     issues.iter().find_map(|issue| {
-        let (slug, _) = issue.issue.rsplit_once('#')?;
-        let reason = recipients.work.reason(&issue.host, slug)?;
-        Some(format!(
-            "the text of issue {}, a work repository's ({reason})",
-            issue.issue
-        ))
+        let (slug, number) = issue.issue.rsplit_once('#')?;
+        let repo = RepoRef {
+            host: issue.host.clone(),
+            slug: slug.to_owned(),
+        };
+        work_issue_in(&repo, number.parse().ok()?, recipients)
     })
+}
+
+/// Issue `number` of `repo` as [`work_issue`] words it, if `repo` is a work repository, as
+/// `recipients` tell.
+pub(super) fn work_issue_in(
+    repo: &RepoRef,
+    number: u64,
+    recipients: &Recipients,
+) -> Option<String> {
+    let reason = recipients.work.reason(&repo.host, &repo.slug)?;
+    Some(format!(
+        "the text of issue {}#{number}, a work repository's ({reason})",
+        repo.slug
+    ))
 }
 
 /// The step in a work repository's folder whose results `step` is given, if any, in words
@@ -542,6 +572,70 @@ mod tests {
             let passes = format!("{personal}{later}");
             assert_eq!(members.errors(&passes), Vec::<String>::new(), "{passes}");
         }
+    }
+
+    /// Issue #4430: the plan check says before the run starts that a step can't have the text of a
+    /// work repository's issue on the member it is pinned to: the issue it works on or its words
+    /// name, as the plan's project says which host it is on, and the results of a step given one.
+    /// github.com's issue of the same name and number goes to any member.
+    #[test]
+    fn plan_check_refuses_a_work_issues_text_pinned_to_personal_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::tracker::testing::two_hosts_profile(dir.path());
+        let mut members = members("acme/app");
+        members.recipients.owner = Some(profile.clone());
+        let project = |repo: &str| crate::project::tests::save_shop(&profile, &[repo], None);
+        let text = "the text of issue acme/app#497, a work repository's (it is on GitHub \
+                    Enterprise, corp.ghe.com)";
+        let refused = |step: &str, given: &str| {
+            format!(
+                "{step}: belton-devbox-ai is a personal machine, and the step is given {given}: \
+                 work repositories stay on managed machines. Pin the step to a member on a managed \
+                 machine."
+            )
+        };
+        let results = format!("the results of step 'fix', which gets {text}");
+        let fix = "project: shop\nfix @devbox2:app issue=#497 Fix it\n";
+
+        project("corp.ghe.com/acme/app");
+        for form in ["#497", "acme/app#497", "corp.ghe.com/acme/app#497"] {
+            let plan = format!("project: shop\nfix @belton-devbox-ai:app issue={form} Fix it");
+            assert_eq!(members.errors(&plan), [refused("fix", text)], "{form}");
+        }
+        for (later, step, given) in [
+            ("look @belton-devbox-ai Look at #497", "look", text),
+            (
+                "notes after fix @belton-devbox-ai Sum up",
+                "notes",
+                &results,
+            ),
+            (
+                "ok after fix approve @belton-devbox-ai Is it right?",
+                "ok",
+                &results,
+            ),
+        ] {
+            let plan = format!("{fix}{later}");
+            assert_eq!(members.errors(&plan), [refused(step, given)], "{later}");
+        }
+        assert_eq!(
+            members.errors("project: shop\nfix #home:app issue=#497 Fix it"),
+            [
+                "fix: no online member of #home that can run it is on a managed machine: \
+                 belton-devbox-ai skipped: a personal machine; work repositories stay on managed \
+                 machines"
+            ]
+        );
+        // A managed member gets it, and an untracked run reads no issue.
+        for passes in [
+            format!("{fix}notes after fix #devs Sum up"),
+            "project: shop\ntrack: off\nfix @belton-devbox-ai:app issue=#497 Fix it".into(),
+        ] {
+            assert_eq!(members.errors(&passes), Vec::<String>::new(), "{passes}");
+        }
+        project("github.com/acme/app");
+        let public = "project: shop\nfix @belton-devbox-ai:app issue=#497 Fix it";
+        assert_eq!(members.errors(public), Vec::<String>::new());
     }
 
     /// The plan check refuses a step that carries Microsoft 365 content pinned to a member whose

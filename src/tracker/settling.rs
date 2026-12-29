@@ -370,6 +370,9 @@ pub struct SyncResult {
 #[derive(Debug, Serialize)]
 pub struct RepositoryRuns {
     pub repo: String,
+    /// The host `repo` is on.
+    #[serde(skip)]
+    pub host: String,
     #[serde(flatten)]
     pub runs: Synced,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,6 +478,7 @@ async fn other_runs(
         .await;
         repos.push(RepositoryRuns {
             repo: saved.repo,
+            host: saved.host,
             runs,
             error: result.err().map(|err| format!("{err:#}")),
         });

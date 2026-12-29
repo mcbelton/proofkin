@@ -1,0 +1,212 @@
+// A fake gh for the tests of issues on two GitHub hosts (#4430): node issue_hosts_gh.cjs <log>
+// <gh arguments>. github.com and corp.ghe.com both have the repository acme/app with an issue
+// 497, each under its own title, body and comment, and each host knows only its own account, so
+// a read on the wrong host, or with the other host's account, shows:
+//
+//   host          account     token         acme/app   issue 497
+//   github.com    alice       gh-token      public     Cache the public pages
+//   corp.ghe.com  alice_corp  corp-token    private    Rotate the corp signing keys
+//
+// `gh auth token --hostname <host> --user <login>` prints that account's token. `gh api graphql
+// --hostname <host> --input -` answers, as `gh api --include` prints GitHub's answer, the queries
+// a tracker reads a repository, its issues and their comments with, and those Lead reads an issue
+// (LeadIssue) and what a number is (MentionKinds) with; `gh api --method GET
+// repos/<owner/repo>/issues/<N>` answers an issue's state. A token of another host gets
+// a 401, as GitHub gives, and a repository or an issue the host doesn't have gets a null (a 404
+// from the last). Any other call fails.
+//
+// hosts.json beside <log> replaces the table above: by host, its `accounts` (tokens, by login)
+// and `repos` (by owner/repo: `visibility`, null when GitHub doesn't say, and `issues`, by number:
+// `title`, `body`, `state`, `labels` (names), `parent` ({ number, repo }) and `comments` (each
+// { author, body, bot, hidden, created })).
+//
+// Each call adds a line to <log>: its arguments, the host it asked, the token it asked with, and
+// the name of the query it sent. A host with no line got no request.
+const fs = require("node:fs");
+const path = require("node:path");
+
+const HOSTS = {
+  "github.com": {
+    accounts: { alice: "gh-token" },
+    repos: {
+      "acme/app": {
+        visibility: "PUBLIC",
+        issues: {
+          497: {
+            title: "Cache the public pages",
+            body: "The front page is slow for visitors.",
+            comments: [{ author: "hubot-fan", body: "The github.com comment." }],
+          },
+        },
+      },
+    },
+  },
+  "corp.ghe.com": {
+    accounts: { alice_corp: "corp-token" },
+    repos: {
+      "acme/app": {
+        visibility: "PRIVATE",
+        issues: {
+          497: {
+            title: "Rotate the corp signing keys",
+            body: "The keys are a year old.",
+            comments: [{ author: "carol_corp", body: "The corp.ghe.com comment." }],
+          },
+        },
+      },
+    },
+  },
+};
+
+const [log, ...args] = process.argv.slice(2);
+const own = path.join(path.dirname(log), "hosts.json");
+const hosts = fs.existsSync(own) ? JSON.parse(fs.readFileSync(own, "utf8")) : HOSTS;
+
+const flag = (name) => {
+  const at = args.indexOf(name);
+  return at < 0 ? undefined : args[at + 1];
+};
+const hostname = flag("--hostname") || process.env.GH_HOST || "github.com";
+const token = process.env.GH_TOKEN || null;
+const host = hosts[hostname] || { accounts: {}, repos: {} };
+
+function record(query) {
+  const call = { args, host: hostname, token, query };
+  fs.appendFileSync(log, `${JSON.stringify(call)}\n`);
+}
+
+function answer(status, body) {
+  const head = [`HTTP/2.0 ${status}`, "Content-Type: application/json; charset=utf-8", "", ""];
+  process.stdout.write(head.join("\r\n") + JSON.stringify(body));
+}
+
+function comments(issue) {
+  const all = issue.comments || [];
+  return {
+    totalCount: all.length,
+    nodes: all.map((comment) => ({
+      body: comment.body,
+      createdAt: comment.created || "2026-01-02T03:04:05Z",
+      isMinimized: Boolean(comment.hidden),
+      author: { __typename: comment.bot ? "Bot" : "User", login: comment.author },
+    })),
+  };
+}
+
+function shown(slug, number, issue) {
+  const parent = issue.parent && {
+    number: issue.parent.number,
+    repository: { nameWithOwner: issue.parent.repo || slug },
+  };
+  return {
+    id: `I_${hostname}_${slug}_${number}`,
+    number,
+    title: issue.title,
+    url: `https://${hostname}/${slug}/issues/${number}`,
+    state: issue.state || "OPEN",
+    stateReason: null,
+    body: issue.body || "",
+    labels: { nodes: (issue.labels || []).map((name) => ({ name })) },
+    parent: parent || null,
+    subIssuesSummary: { total: 0, completed: 0 },
+    subIssues: { nodes: [] },
+    timelineItems: { nodes: [] },
+    projectItems: { nodes: [] },
+    comments: comments(issue),
+  };
+}
+
+function signedIn() {
+  const account = Object.entries(host.accounts).find(([, given]) => given === token);
+  if (!account) {
+    answer("401 Unauthorized", { message: "Bad credentials" });
+    console.error("gh: Bad credentials (HTTP 401)");
+    process.exitCode = 1;
+  }
+  return account;
+}
+
+function rest(endpoint) {
+  record(null);
+  if (!signedIn()) return;
+  const [, slug, number] = endpoint.match(/^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/) || [];
+  const issue = host.repos[slug]?.issues[number];
+  if (!issue) {
+    answer("404 Not Found", { message: "Not Found" });
+    console.error("gh: Not Found (HTTP 404)");
+    process.exitCode = 1;
+    return;
+  }
+  const state = (issue.state || "OPEN").toLowerCase();
+  answer("200 OK", { number: Number(number), title: issue.title, state, state_reason: null });
+}
+
+function graphql({ query, variables }) {
+  record(query.match(/^\s*(?:query|mutation)\s+(\w+)/)?.[1] || null);
+  const account = signedIn();
+  if (!account) return;
+  const slug = `${variables.owner}/${variables.name}`;
+  const repo = host.repos[slug];
+  if (/^\s*query Repo\(/.test(query)) {
+    const repository = repo
+      ? { id: `R_${hostname}_${slug}`, url: `https://${hostname}/${slug}`, visibility: repo.visibility }
+      : null;
+    answer("200 OK", { data: { viewer: { id: "U_1", login: account[0] }, repository } });
+    return;
+  }
+  if (/^\s*query LeadIssue\(/.test(query)) {
+    const issue = repo?.issues[variables.number];
+    const found = issue ? shown(slug, variables.number, issue) : null;
+    answer("200 OK", { data: { repository: repo ? { issue: found } : null } });
+    return;
+  }
+  if (/^\s*query MentionKinds\(/.test(query)) {
+    const numbers = [...query.matchAll(/\bn(\d+): issueOrPullRequest\(/g)].map(([, n]) => n);
+    const kinds = numbers.map((n) => [`n${n}`, repo?.issues[n] ? { __typename: "Issue" } : null]);
+    answer("200 OK", { data: { repository: repo ? Object.fromEntries(kinds) : null } });
+    return;
+  }
+  const asked = [...query.matchAll(/\bn(\d+): issue\(number: \d+\)/g)].map(([, n]) => Number(n));
+  if (!asked.length) {
+    console.error(`unexpected query: ${query}`);
+    process.exitCode = 2;
+    return;
+  }
+  const errors = [];
+  const missing = (at, what) => {
+    errors.push({ type: "NOT_FOUND", path: at, message: `Could not resolve to ${what}.` });
+    return null;
+  };
+  const repository = repo
+    ? Object.fromEntries(
+        asked.map((n) => {
+          const issue = repo.issues[n];
+          const found = issue
+            ? shown(slug, n, issue)
+            : missing(["repository", `n${n}`], `an Issue with the number of ${n}`);
+          return [`n${n}`, found];
+        }),
+      )
+    : missing(["repository"], `a Repository with the name '${slug}'`);
+  answer("200 OK", errors.length ? { data: { repository }, errors } : { data: { repository } });
+}
+
+if (args[0] === "auth" && args[1] === "token") {
+  record(null);
+  const user = flag("--user");
+  const given = host.accounts[user];
+  if (given) {
+    console.log(given);
+  } else {
+    console.error(`no oauth token found for ${hostname} account ${user}`);
+    process.exitCode = 1;
+  }
+} else if (args[0] === "api" && args[1] === "graphql") {
+  graphql(JSON.parse(fs.readFileSync(0, "utf8")));
+} else if (args[0] === "api" && args[1] === "--method" && args[2] === "GET") {
+  rest(args[3]);
+} else {
+  record(null);
+  console.error(`unexpected call: ${args.join(" ")}`);
+  process.exitCode = 2;
+}

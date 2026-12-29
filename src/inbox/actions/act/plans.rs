@@ -251,13 +251,14 @@ impl Action for Plan {
             On::Named {
                 named: Ref::Issue { repo, number },
             } => {
-                let slug = repo.split_once('/').map_or("", |(_, slug)| slug);
-                if RepoHost::of_host(repo.split('/').next().unwrap_or_default()) != RepoHost::Github
+                let (host, slug) = repo.split_once('/').unwrap_or_default();
+                if RepoHost::of_host(host) != RepoHost::Github
                     || !crate::github::valid_repo_slug(slug)
                 {
                     return Err(not_for(proposal.action, proposal));
                 }
-                (repo.as_str(), Some(format!("{slug}#{number}")))
+                let named = crate::tracker::named_on(acting.profile, host, slug, *number);
+                (repo.as_str(), Some(named.to_string()))
             }
             On::Named {
                 named: Ref::WorkItem { id, .. },

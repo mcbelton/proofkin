@@ -511,7 +511,7 @@ pub struct FollowedRun {
 /// An issue a session follows: one it filed, or one its runs are tracked on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowedIssue {
-    /// `owner/repo`.
+    /// `owner/repo`, or `host/owner/repo` for one on another host than the profile's.
     pub repo: String,
     pub number: u64,
 }

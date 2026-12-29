@@ -2299,8 +2299,12 @@ lists those that make it wait first, then the shared docs, apart.
   ([decisions](#draft-decisions)). The server stores no answers. With no
   provider named, the first signed-in provider writes it. Omit model or effort to use the
   profile's default.
-  Issue references can be a number or an `owner/repo#N` string, and an Azure Boards work
-  item an `ado:organization/project#N` string.
+  Issue references can be a number, an `owner/repo#N` or `host/owner/repo#N` string such as
+  `corp.ghe.com/acme/app#497`, an issue's URL, or for an Azure Boards work item
+  `ado:organization/project#N`. With a `project`, they mean what they do in a plan of it
+  ([which issue `issue=` and `track:` mean](plans.md#projects-an-app-of-several-repositories)):
+  a bare number is the project's tracker or its only repository, and the draft asks which
+  repository when that isn't one ([which issue a draft is for](#draft-issue)).
   Invalid or disallowed model and reasoning choices, too many answers, and an answer
   without its question are refused with HTTP 400 before looking up an issue or asking a
   model. An issue or work item it can't read is refused with
@@ -2312,8 +2316,8 @@ lists those that make it wait first, then the shared docs, apart.
   in it aren't taken as yours. For a plan that does one issue's work, the model is told
   to put `issue=#N` on the step that does the work, so its pull request closes the issue
   on merge, and to use `track:` for a known parent. It uses `track: #N` for work split
-  into sub-issues, leaving #N open. Both forms take `#N` or `owner/repo#N`, but don't
-  name the same issue both ways. With a work item in Azure Boards
+  into sub-issues, leaving #N open. Both forms take `#N`, `owner/repo#N` or
+  `host/owner/repo#N`, but don't name the same issue both ways. With a work item in Azure Boards
   (`ado:organization/project#N`), its title, description, acceptance criteria and
   discussion, as external content, and the model is told to name it with `track:`
   ([Drafting a plan for a work item](azure-devops.md#drafting-a-plan-for-a-work-item)).
@@ -2496,6 +2500,20 @@ unless you've chosen another destination. `kind: task` is for work that isn't a 
 to a repository, such as a brief or research. It defaults to the tasks tracker when one
 is linked. Without a linked tracker, an explicit repository still works; a plan with no
 tracking repository stays untracked.
+
+<a id="draft-issue"></a>
+**Which issue a draft is for.** However a draft is asked for, its issue is found by the same
+rules as a plan's (#4430): with a `project`, as [the project's plans](#projects-an-app-of-several-repositories)
+name issues; without one, `#N` is in the linked tracker. `host/owner/repo#N` and the issue's
+address are on the host they name. The issue is read on that host with the account connected
+there. When it could be in several of the project's repositories, the draft is refused before a
+model runs, with each issue you could mean as the reference to write. The drafted plan names that
+same issue, with its host when it isn't on your GitHub host.
+
+A plan for a private repository's issue is never tracked where more people can read it. When the
+tracker it would use can't have the issue's text, the draft names one that can, such as the
+issue's own repository. When you mapped that repository to no tracker, the draft says
+`track: off`, with a comment that says why.
 
 **A draft is data.** Drafting runs, grants, sends and changes nothing. Running it is a
 separate action, through the usual check and tracking choice (a tracked run posts its steps
@@ -3264,6 +3282,20 @@ ship-web after web pr @bob:web
   tracked where its first repository's runs are, on that repository's host and with its
   account. Its `wait: #N` lines name issues there, read on the tracker's host with its account.
   Started at the terminal, it is tracked too.
+- The issues its `track:` and `issue=` name are the project's (#4430). `#N` is in the project's
+  tracker, or, when the project names none, in its only repository. The plan's own `tracker:`
+  can choose one of the project's repositories for `#N`, never one outside the project.
+  `owner/repo#N` that names a repository of the project, in any case, is on that repository's
+  host. `host/owner/repo#N` and the issue's address (`https://host/owner/repo/issues/N`, with or
+  without what follows it) are on the host they name. When a project names no tracker and has
+  several repositories, or has one name on two hosts, the plan check doesn't guess: it lists
+  each issue you could mean, as the reference to write. It also says to connect a repository
+  that has no account on its host, and asks that host for nothing until you do. All issues of a
+  tracked run are on its tracker's host. A step gets its issue's text and comments from that
+  host, and the run comments on, links and closes that issue there, never the one of the same
+  `owner/repo#N` on another host. A private repository's issue goes only where
+  [the privacy guard](lifecycle.md#the-trackers-privacy-guard) and
+  [work repositories](work-repositories.md) let it.
 - With [automatic merges](#what-the-boss-does-by-itself) on, its pull requests merge in the
   project's order. A ready pull request in a repository that lands later waits, out of its
   [merge queue](#the-merge-queue), until the plan's pull requests in the repositories that
@@ -3289,6 +3321,29 @@ ship-web after web pr @bob:web
   `track: off` unless the plan has `wait:` lines.
 - Its card in Tasks groups its pull requests by repository, in the order they merge: each
   with its step, how it stands, its pull request and, while it waits, its turn.
+
+**Which issue `issue=` and `track:` mean.** Both take an issue in these forms, and a draft's
+issue takes them too:
+
+| Form | Example | Means |
+| --- | --- | --- |
+| `host/owner/repo#N` | `corp.ghe.com/acme/app#497` | Issue 497 of `acme/app` on that host |
+| The issue's URL | `https://corp.ghe.com/acme/app/issues/497` | The same issue |
+| `owner/repo#N` | `acme/app#497` | Without a `project:`, issue 497 of `acme/app` on the profile's GitHub host. With one, and `acme/app` is a repository of it, the issue on that repository's own host, so `corp.ghe.com` here |
+| `#N` | `#497` | Without a `project:`, an issue of the profile's tracker. With one, an issue of the project's tracker, or of its only repository when it has no tracker |
+
+- An issue is read with the account connected to its repository, on its host
+  ([repository accounts](repository-accounts.md#issues-and-their-accounts)); `acme/app#497`
+  on `corp.ghe.com` and the same `owner/repo` and number on github.com are different issues,
+  each read on its own host. A repository with no connected account isn't read.
+- With a `project:`, a bare `#N` never means a repository outside the project: not the
+  profile's tracker when the project has another, and not a public repository the profile
+  tracks in. When the project has no tracker and several repositories, `#N` doesn't say which
+  one. The plan check, and a draft, then ask which repository, so write `owner/repo#N` or
+  `host/owner/repo#N`. Nothing is drafted from a guess.
+- An issue of a private repository goes only where that repository's work may go, and never to
+  a public tracker ([trust](trust.md#issue-text-of-a-private-repository)).
+- [Lead](lead-sessions.md#issues-in-a-project) reads and names a project's issues the same way.
 
 **Planning a project.** Start a [lead session](lead-sessions.md#the-lead-tab) with its **Project**, or
 [draft a plan](#drafting-a-plan-with-a-model) with `--project shop`. The model learns the

@@ -91,7 +91,7 @@ const planText = (() => {
       agent: "acts as that agent: its instructions first, its skills and MCP servers added",
       levels: "how many levels down the lead's team may hand the work",
       timeout: "the longest the step may run once it starts (30m, 2h, 1d); then it is cancelled",
-      issue: "the issue the step works on (#N or owner/repo#N): it gets the issue's text",
+      issue: "the issue the step works on (#N, owner/repo#N or its address): it gets the issue's text",
       model: "the model the step's task runs (the peer must allow it)",
       effort: "how hard the step's model reasons (the peer must allow it)",
       changes: "how many times the person signing off may ask for changes",
@@ -879,6 +879,16 @@ const planText = (() => {
     return null;
   }
 
+  /// The issue `value` names with its host (#4430), as `host/owner/repo#N` or its address, for
+  /// Plan › Draft: `repo` has the host. The agent reads it there, or says why it can't.
+  function hostedIssue(value) {
+    const named = value.match(/^https?:[/][/]([^/?#\s]+)[/]([^/?#\s]+[/][^/?#\s]+)[/]issues[/]([0-9]+)[/]?(?:[?#]\S*)?$/i)
+      ?? value.match(/^([^/?#\s]+)[/]([^/?#\s]+[/][^/?#\s]+)#([0-9]+)$/);
+    const number = Number(named?.[3]);
+    if (!Number.isSafeInteger(number) || number <= 0 || !validTrackerRepo(named[2])) return null;
+    return { kind: "issue", number, repo: `${named[1].toLowerCase()}/${named[2]}` };
+  }
+
   /// The existing work item in Azure Boards `value` names (#1891), as src/plan.rs
   /// NamedWorkItem::parse reads `ado:<organization>/<project>#N`: workItemOf's; null for
   /// anything else.
@@ -909,7 +919,22 @@ const planText = (() => {
       const project = boardsProject(value.replace(/#[^#]*$/, ""));
       return namedWorkItem(value) ?? (project ? workItemOf(project, null) : { kind: "workitem", id: null });
     }
-    return namedIssue(value) ?? { kind: "new", title: value };
+    return namedIssue(value) ?? hostedIssue(value) ?? { kind: "new", title: value };
+  }
+
+  /// What running the plan does with an existing issue only the agent can place (#4430), for the
+  /// line under the tracking choice: one that names its host, or one of a plan in a project that
+  /// names no tracker: of its own. Null for any other: it is in trackerForPlan's repository.
+  function placedNote(text) {
+    const track = trackOf(text);
+    if (track.kind !== "issue") return null;
+    const works = `Running it works on ${issueRef(track)}`;
+    if (track.repo?.split("/").length === 3) {
+      return [`${works}, on the host it names: its repository needs a connected GitHub account there.`];
+    }
+    const project = headerOf(text, "project");
+    if (!project || trackerOf(text) != null) return null;
+    return [`${works}, in the repository project ${project} has it in. The plan check asks which when the project doesn't say.`];
   }
 
   function headerOf(text, key) {
@@ -1235,7 +1260,7 @@ const planText = (() => {
     const value = line.slice(from, end);
     if (!value) return out;
     // The issue, or work item in Azure Boards (#1891), the run works on.
-    const named = kind === "track" && Boolean(namedIssue(value) || namedWorkItem(value));
+    const named = kind === "track" && Boolean(namedIssue(value) || hostedIssue(value) || namedWorkItem(value));
     if (kind === "claim") {
       const id = value.match(/^\S+/)[0];
       out.push({ type: "claim", from: start + from, to: start + from + id.length, ...(NAME.test(id) ? {} : { invalid: true }) });
@@ -1437,7 +1462,7 @@ const planText = (() => {
     parsePlan, formatPlan, valuesOf, setValues, renameStep, removeStep, renameClaim, removeClaim,
     dependents, needs, isTodo: (text) => blank(text, TODO), isTodoClaim: (text) => blank(text, TODO_CLAIM),
     taskOf, setTask, lineKinds: (text) => linesOf(text).map((l) => ({ kind: l.kind, head: l.head })),
-    trackOf, setTrack, namedIssue, issueRef, namedWorkItem, workItemRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
+    trackOf, placedNote, setTrack, namedIssue, hostedIssue, issueRef, namedWorkItem, workItemRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
     namesBoards, boardsProject, isWorkItem, withArticle,
     defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,

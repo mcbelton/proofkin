@@ -3025,6 +3025,7 @@ async fn work_issue_text_not_sent_to_personal_member() {
     let dir = tempfile::tempdir().unwrap();
     let squad = squad_on_two_machines(dir.path(), "github.com", "acme/app").await;
     let issue = |host: &str| IssueText {
+        public: false,
         issue: "acme/app#12".into(),
         host: host.into(),
         works_on: false,

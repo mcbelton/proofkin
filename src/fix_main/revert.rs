@@ -13,7 +13,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{Intake, Members, NamedIssue, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
+use super::{Intake, Members, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
 use crate::audit::FixMainEvent;
 use crate::plan::{Plan, StepState};
 use crate::pulls::retry::{self, PullRef};
@@ -191,17 +191,24 @@ fn replacement_pulls(
     (repo, number): (&str, u64),
     since: u64,
 ) -> Result<Option<Vec<PullRef>>> {
+    let own = crate::tracker::own_host(profile);
     let works_on = |text: &str, tracked: Option<&TrackedRun>| {
         let Ok(plan) = Plan::parse(text) else {
             return false;
         };
-        let issues = match tracked.and_then(|t| t.repo.as_deref()) {
-            Some(on) => super::plan_issues(&plan, Some(on)),
-            None => super::live_issues(profile, &plan, &members.peers, &members.squads),
+        // Where a tracked run's issues are is saved with it.
+        let saved = tracked.and_then(|t| crate::tracker::saved_issues(&plan, Some(t)));
+        let Some(saved) = saved else {
+            let issues = super::live_issues(profile, &plan, &members.peers, &members.squads);
+            return issues
+                .iter()
+                .any(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo));
         };
-        issues
-            .iter()
-            .any(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
+        saved.iter().any(|(host, on, n)| {
+            *n == number
+                && on.eq_ignore_ascii_case(repo)
+                && host.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(&own))
+        })
     };
     // A run is saved before its progress goes, so the saved runs are read last.
     if crate::ui::plans_going(&profile.runs_in_progress_dir())
@@ -570,7 +577,7 @@ impl Intake<'_> {
         {
             return Ok(());
         }
-        let issue = format!("{repo}#{number}");
+        let issue = self.draft_issue(repo, number);
         let goal = format!(
             "Revert pull request #{pull} of {repo}: it broke main, as issue {issue} says, and no \
              fix merged in time. Its owner approved the revert. In one step, revert the merge of \
@@ -581,10 +588,7 @@ impl Intake<'_> {
         );
         let ask = crate::plan_draft::Ask {
             goal: Some(goal),
-            issue: Some(crate::plan_draft::Subject::Issue(NamedIssue::Qualified {
-                repo: repo.to_owned(),
-                number,
-            })),
+            issue: Some(crate::plan_draft::Subject::Issue(issue.clone())),
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {

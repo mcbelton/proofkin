@@ -960,7 +960,8 @@ fn report_closed(shared: &AppState, slot: Slot, numbers: &[u64]) {
         return;
     }
     if let Ok(Some(tracker)) = tracker::TrackerConfig::load(&slot.path(&shared.profile_now())) {
-        develop::follow::issues_closed(shared, &tracker.repo, numbers, ": all its sub-issues are");
+        let why = ": all its sub-issues are";
+        develop::follow::issues_closed(shared, &tracker.host, &tracker.repo, numbers, why);
     }
 }
 
@@ -999,6 +1000,7 @@ fn report_repository_runs(shared: &AppState, repo: &tracker::RepositoryRuns) {
     }
     develop::follow::issues_closed(
         shared,
+        &repo.host,
         &repo.repo,
         &repo.runs.closed,
         ": all its sub-issues are",
@@ -1156,7 +1158,8 @@ pub(super) async fn tracker_close(
                 "info",
                 format!("Issue {repo}#{number} is closed from the board: all its sub-issues are"),
             );
-            develop::follow::issues_closed(&s, &repo, &[number], ": all its sub-issues are");
+            let (host, why) = (&tracker.config.host, ": all its sub-issues are");
+            develop::follow::issues_closed(&s, host, &repo, &[number], why);
             Ok(Json(json!({
                 "closed": true,
                 "repo": repo,

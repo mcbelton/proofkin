@@ -241,7 +241,7 @@ pub(super) fn of_repo(profile: &Profile, work: &RepoRef) -> Result<Option<Mapped
 
 /// The host of a tracker named without one: the profile's GitHub host, else github.com. Without
 /// a sign-in, a tracker there has no account to act with: its credentials say so.
-pub(super) fn own_host(profile: &Profile) -> String {
+pub(crate) fn own_host(profile: &Profile) -> String {
     github_host(profile).unwrap_or_else(|_| DEFAULT_HOST.to_owned())
 }
 
@@ -450,7 +450,7 @@ pub(crate) async fn wait_credentials(
 
 /// The credentials the issues of `repo` on `host` are reached with (see [`tracker_account`]),
 /// their token from gh (`cli`) or the OS credential store.
-async fn issues_credentials(
+pub(super) async fn issues_credentials(
     profile: &Profile,
     host: &str,
     repo: &str,
@@ -467,7 +467,7 @@ async fn issues_credentials(
                 token,
             })
         }
-        TrackerAccount::Profile => profile.github(),
+        TrackerAccount::Profile => crate::repo_account::profile_github(profile, cli).await,
     }
 }
 
@@ -485,6 +485,12 @@ pub struct WorkRepos {
     /// [`Slot::for_run`]): as linked folders report it, else as the profile's accounts and
     /// tracker mappings name it, else the one host of all the repositories the run works in.
     pub project_hosts: Vec<String>,
+    /// For each repository of the plan's project that names no host, by its slug, the hosts it
+    /// is known to be on, as [`Self::project_hosts`] says them of the first: what tells which
+    /// repository an issue reference of the plan names (see [`super::IssueResolver`]).
+    pub repo_hosts: Vec<(String, Vec<String>)>,
+    /// Which repository the issue each step of the plan names is in (see [`IssuePlaces`]).
+    pub issues: IssuePlaces,
 }
 
 impl WorkRepos {
@@ -518,7 +524,28 @@ pub fn work_repositories(
 ) -> WorkRepos {
     let mut repos = folder_repositories(profile, plan, peers, squads);
     repos.project_hosts = project_hosts(profile, plan, peers, &repos.known);
+    if plan.names_issues() {
+        if let Ok(Some(project)) = crate::project::of_plan(profile, plan) {
+            repos.repo_hosts = repo_hosts(profile, &project, peers, &repos.known);
+        }
+        repos.issues = IssuePlaces::of(profile, plan, &repos);
+    }
     repos
+}
+
+/// [`WorkRepos::repo_hosts`] of `project`, for a run that works in the repositories `known`.
+pub(super) fn repo_hosts(
+    profile: &Profile,
+    project: &crate::project::Project,
+    peers: &[PeerInfo],
+    known: &[RepoRef],
+) -> Vec<(String, Vec<String>)> {
+    project
+        .repos
+        .iter()
+        .filter(|repo| crate::github::valid_repo_slug(repo))
+        .map(|slug| (slug.clone(), first_hosts(profile, slug, peers, known)))
+        .collect()
 }
 
 /// [`work_repositories`] without the hosts of its project's first repository.
@@ -540,6 +567,8 @@ fn folder_repositories(
             .collect(),
         unknown: Vec::new(),
         project_hosts: Vec::new(),
+        repo_hosts: Vec::new(),
+        issues: IssuePlaces::default(),
     };
     if reported.unreported.is_empty() {
         return repos;
@@ -590,7 +619,7 @@ fn project_hosts(
 /// `profile` recorded, else those its accounts and tracker mappings name it on, else the one
 /// host of all the repositories `known` that the run works in, which also settles several
 /// accounts and mappings.
-fn first_hosts(
+pub(super) fn first_hosts(
     profile: &Profile,
     slug: &str,
     peers: &[PeerInfo],
@@ -1000,7 +1029,7 @@ mod tests {
     use super::*;
     use crate::repo_account::{Connected, RepoAccount};
     use crate::tracker::guard::{Place, at_start, boards_place, problems_seen, run_place};
-    use crate::tracker::testing::{Fake, Seen, config, known};
+    use crate::tracker::testing::{Fake, Seen, connect, known, linked_profile};
     use crate::tracker::tracking::{start_seen, start_with};
 
     const GHE: &str = "corp.ghe.com";
@@ -1010,31 +1039,6 @@ mod tests {
             host: host.into(),
             slug: slug.into(),
         }
-    }
-
-    /// A profile signed in to github.com as alice, linked to acme/app there (the existing link).
-    fn linked_profile(dir: &Path) -> Profile {
-        let mut profile = Profile::open_in(dir, "boss").unwrap();
-        profile.config.github = Some(GithubAuth::Gh {
-            user: "alice".into(),
-            host: "github.com".into(),
-        });
-        profile.save().unwrap();
-        config().save(&profile.tracker_path()).unwrap();
-        profile
-    }
-
-    fn connect(profile: &Profile, repo: RepoRef, user: &str) {
-        let mut accounts = RepoAccounts::load(&profile.dir).unwrap();
-        accounts.accounts.push(Connected {
-            repo,
-            account: RepoAccount::GhAuth { user: user.into() },
-        });
-        write_atomic(
-            &RepoAccounts::path(&profile.dir),
-            &serde_json::to_vec_pretty(&accounts).unwrap(),
-        )
-        .unwrap();
     }
 
     fn map(profile: &Profile, work: RepoRef, tracker: TrackerRef, project: Option<ProjectRef>) {
@@ -1401,7 +1405,8 @@ api @dev:api Add the orders endpoint
             ("corp.ghe.com/acme/web", Readers::Private),
             ("corp.ghe.com/acme/api", Readers::Private),
         ]);
-        let plan = Plan::parse(SHOP).unwrap();
+        // A bare number could be in either repository (see issue_refs.rs).
+        let plan = Plan::parse(&SHOP.replace("#7", "acme/web#7")).unwrap();
         let squads = SquadStore::default();
         // Named with their host, or as their linked folders report it.
         for repos in [
@@ -1595,9 +1600,13 @@ api @dev:api Add the orders endpoint
         connect(&profile, repo(GHE, "acme/tasks"), "carol");
         connect(&profile, repo(GHE, "acme/web"), "bob");
         let repos = ["corp.ghe.com/acme/web", "corp.ghe.com/acme/api"];
-        let of = |header: &str| {
+        let read = |header: &str| {
             let plan = Plan::parse(&format!("{header}{SHOP}")).unwrap();
             let works = work_repositories(&profile, &plan, &[dev()], &SquadStore::default());
+            (plan, works)
+        };
+        let of = |header: &str| {
+            let (plan, works) = read(header);
             check_plan(&profile, &plan, &works).unwrap();
             (tracked_in(&profile, &plan, &works), plan, works)
         };
@@ -1617,9 +1626,19 @@ api @dev:api Add the orders endpoint
             of("tracker: corp.ghe.com/acme/web\n").0,
             on(GHE, "acme/web")
         );
+        let (plan, works) = read("track: acme/other#3\n");
         assert_eq!(
-            of("track: acme/other#3\n").0,
+            tracked_in(&profile, &plan, &works),
             on("github.com", "acme/other")
+        );
+        // The step's bare #7 stays the project's tracker's, on a host that run can't reach.
+        let err = check_plan(&profile, &plan, &works).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(
+                "issue=#7 is corp.ghe.com/acme/tasks#7, but the run is tracked in \
+                 github.com/acme/other"
+            ),
+            "{err:#}"
         );
         // A bare tracker stays on the profile's host.
         crate::project::tests::save_shop(&profile, &repos, Some("acme/tasks"));

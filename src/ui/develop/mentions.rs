@@ -2,7 +2,8 @@
 //! repository's issues and pull requests in one sequence, so `#2325` may be either. The page
 //! links each `#N` of a message to the tracker's repository (`ui/markdown.js`), and names it by
 //! what this agent learned it is: a session's view says which repository its numbers are of
-//! (`mentions_repo`, the tracker's; null without a GitHub tracker, when the page links none),
+//! (`mentions_repo`, the tracker's, or in a project's session the project's, see
+//! [`numbered_in`]; null when there is none, when the page links none),
 //! and lists on each message the pull requests among the numbers it mentions
 //! (`pull_requests`, see [`develop::mentions`]); the others are issues, or not known yet.
 //!
@@ -136,11 +137,11 @@ impl State {
 /// the page shows as plain text), the pull requests among them (`pull_requests`), when it
 /// mentions one. The numbers not known yet are asked about in the background (see [`watch`]).
 pub(super) fn name(s: &Shared, session: &Session, view: &mut Value) {
-    let path = crate::tracker::Slot::Main.path(&s.info.profile);
-    let repo = crate::tracker::TrackerConfig::load(&path)
-        .ok()
-        .flatten()
-        .map(|tracker| tracker.repo);
+    let repo = numbered_in(
+        &s.info.profile,
+        session.project.as_deref(),
+        &s.agent.peers(),
+    );
     view["mentions_repo"] = json!(repo);
     let Some(repo) = repo.map(|repo| repo.to_ascii_lowercase()) else {
         return;
@@ -178,6 +179,31 @@ pub(super) fn name(s: &Shared, session: &Session, view: &mut Value) {
             }
         }
     }
+}
+
+/// The repository a bare `#N` of a session of `project` is a number of: the tracker's
+/// (`owner/repo`), or in a project the one the project says ([`IssueResolver`], #4430), as
+/// `host/owner/repo` unless it is that tracker's. None when nothing settles it: a number is
+/// never named after a guess.
+///
+/// [`IssueResolver`]: crate::tracker::IssueResolver
+fn numbered_in(profile: &Profile, project: Option<&str>, peers: &[PeerInfo]) -> Option<String> {
+    let path = crate::tracker::Slot::Main.path(profile);
+    let tracker = crate::tracker::TrackerConfig::load(&path).ok().flatten();
+    let Some(project) = project else {
+        return tracker.map(|tracker| tracker.repo);
+    };
+    let store = crate::project::ProjectStore::load(&profile.projects_path()).ok()?;
+    let project = store.find(project).ok()?;
+    let repo = crate::tracker::IssueResolver::new(profile, Some(project), peers)
+        .and_then(|resolver| resolver.place(&crate::plan::NamedIssue::Local(1)))
+        .ok()?
+        .repo;
+    let own = tracker.filter(|tracker| {
+        tracker.host.eq_ignore_ascii_case(&repo.host)
+            && tracker.repo.eq_ignore_ascii_case(&repo.slug)
+    });
+    Some(own.map_or_else(|| repo.to_string(), |tracker| tracker.repo))
 }
 
 /// Asks GitHub what the numbers the sessions mention are, as their views want them (see
@@ -432,6 +458,32 @@ mod tests {
         }
         .save(&path)
         .unwrap();
+    }
+
+    /// Issue #4430: a `#N` in a project's session is a number of the project's repository, named
+    /// with its host unless it is the tracker's own, and of none when the project doesn't settle
+    /// which or isn't there any more: never the tracker's by a guess. Without a project it is the
+    /// tracker's.
+    #[test]
+    fn a_projects_numbers_are_its_repositorys_or_none() {
+        use crate::project::tests::save_shop;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::tracker::testing::two_hosts_profile(dir.path());
+        let shop = |repos: &[&str], tracker: Option<&str>| {
+            save_shop(&profile, repos, tracker);
+            numbered_in(&profile, Some("shop"), &[])
+        };
+        let (corp, public) = ("corp.ghe.com/acme/app", "github.com/acme/app");
+        assert_eq!(shop(&[corp], None).as_deref(), Some(corp));
+        assert_eq!(shop(&[public], None).as_deref(), Some("acme/app"));
+        assert_eq!(shop(&[corp, "corp.ghe.com/acme/web"], None), None);
+        assert_eq!(shop(&[corp, public], Some(corp)).as_deref(), Some(corp));
+        assert_eq!(numbered_in(&profile, Some("gone"), &[]), None);
+        assert_eq!(
+            numbered_in(&profile, None, &[]).as_deref(),
+            Some("acme/app")
+        );
     }
 
     /// Issue #2332: once a GitHub tracker is linked, a session's view names the pull requests

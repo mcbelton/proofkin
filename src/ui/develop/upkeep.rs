@@ -174,7 +174,7 @@ impl Upkeep {
                     bail!("the note has more than {MAX_NOTE} characters: make it shorter");
                 }
                 Ok(Self::Close {
-                    repo: repo_arg(args)?.map(str::to_owned),
+                    repo: github::issue_repo_arg(args)?.map(str::to_owned),
                     number: number_arg(args)?,
                     pulls,
                     note,
@@ -675,14 +675,19 @@ async fn closing(
     Ok((slug, comment, merged))
 }
 
-/// Whether `slug` is the repository of one of `profile`'s trackers.
-fn in_tracker(profile: &Profile, slug: &str) -> bool {
+/// Whether `repo` (`owner/name`, or `host/owner/name` for one on that host only) is the
+/// repository of one of `profile`'s trackers.
+fn in_tracker(profile: &Profile, repo: &str) -> bool {
     use crate::tracker::{Slot, TrackerConfig};
 
+    let (host, slug) = crate::plan::split_tracker_host(repo);
     [Slot::Main, Slot::Tasks]
         .into_iter()
         .filter_map(|slot| TrackerConfig::load(&slot.path(profile)).ok().flatten())
-        .any(|config| config.repo.eq_ignore_ascii_case(slug))
+        .any(|config| {
+            config.repo.eq_ignore_ascii_case(slug)
+                && host.is_none_or(|host| config.host.eq_ignore_ascii_case(host))
+        })
 }
 
 /// Closes issue `number` of `repo` (none: the tracker's) as completed, with a comment naming
@@ -821,9 +826,14 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "number": number("issue"),
+                    "number": {
+                        "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }],
+                        "description": "The issue: its number, or #N, owner/repo#N, \
+                                        host/owner/repo#N or its address.",
+                    },
                     "repo": text(
-                        "The issue's repository as owner/name; leave it out for the tracker's.",
+                        "The issue's repository as owner/name or host/owner/name, for a number; \
+                         leave it out for the project's or the tracker's.",
                     ),
                     "pull_requests": {
                         "type": "array",
@@ -1381,6 +1391,69 @@ mod tests {
                 ),
             ]
         );
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: this agent's records of an issue are its own host's. A run's step issue
+    /// github.com/acme/app#41 whose work merged, and the tracker there, say nothing of
+    /// corp.ghe.com/acme/app#41, which close_issue leaves open in a project that means it; it
+    /// closes the one on github.com, named with its host.
+    #[tokio::test]
+    async fn an_issues_merged_work_and_tracker_are_its_own_hosts() {
+        let f = fixture(false).await;
+        let (id, _) = watching(&f).await;
+        let s = f.shared();
+        merged_run(&s);
+        let profile = s.info.profile.clone();
+        let app = |host: &str| crate::repo_account::RepoRef {
+            host: host.into(),
+            slug: "acme/app".into(),
+        };
+        for (host, user) in [("corp.ghe.com", "alice_corp"), ("github.com", "alice")] {
+            crate::tracker::testing::connect(&profile, app(host), user);
+        }
+        crate::tracker::testing::link_app(&profile);
+        assert!(in_tracker(&profile, "acme/app"));
+        assert!(in_tracker(&profile, "github.com/acme/app"));
+        assert!(!in_tracker(&profile, "corp.ghe.com/acme/app"));
+
+        f.github
+            .items
+            .lock()
+            .unwrap()
+            .insert((after::ItemKind::PullRequest, 12), after::ItemState::Merged);
+        let close = json!({ "number": "#41", "pull_requests": [12] });
+        for (repo, closes) in [
+            ("corp.ghe.com/acme/app", false),
+            ("github.com/acme/app", true),
+        ] {
+            crate::project::tests::save_shop(&profile, &[repo], None);
+            Sessions::of(&profile)
+                .update(&id, |session| {
+                    session.project = Some("shop".to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            let issue = json!({
+                "repo": repo,
+                "number": 41,
+                "state": "open",
+                "sub_issues": [0, 0],
+            });
+            f.github.issues.lock().unwrap().insert(41, issue);
+            let tools = tools_of(&f, &id, Mode::OnItsOwn);
+            let (failed, said) = use_tool(&f, &tools, "close_issue", close.clone()).await;
+            assert_eq!(!failed, closes, "{said}");
+            if !closes {
+                assert!(
+                    said.contains("issue corp.ghe.com/acme/app#41 has no sub-issues"),
+                    "{said}"
+                );
+            }
+        }
+        let closed = f.github.closed.lock().unwrap().clone();
+        let closed: Vec<_> = closed.iter().map(|(repo, n, _)| (&**repo, *n)).collect();
+        assert_eq!(closed, [("github.com/acme/app", 41)]);
         f.agent.shutdown().await;
     }
 

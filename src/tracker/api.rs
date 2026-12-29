@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::github::{RAW_API, secondary_rate_limit};
+use crate::repo_account::Cli;
 
 /// GitHub's GraphQL API (the GitHub CLI; a fake in tests).
 #[async_trait]
@@ -170,11 +171,33 @@ impl GqlError {
 /// [`Api`] through the GitHub CLI with an account's token.
 pub struct GhApi {
     creds: GithubCredentials,
+    /// The CLI to run instead of the one [`crate::github::gh_program`] finds.
+    cli: Option<Cli>,
 }
 
 impl GhApi {
     pub fn new(creds: GithubCredentials) -> Self {
-        Self { creds }
+        Self { creds, cli: None }
+    }
+
+    /// [`Self::new`] through `cli`, the GitHub CLI its token came from.
+    pub(crate) fn with_cli(creds: GithubCredentials, cli: Cli) -> Self {
+        Self {
+            creds,
+            cli: Some(cli),
+        }
+    }
+
+    /// The GitHub CLI with only this account's credentials in its environment.
+    fn gh_command(&self) -> tokio::process::Command {
+        let Some(cli) = &self.cli else {
+            return self.creds.gh_command();
+        };
+        let mut cmd = cli.command(&[]);
+        cmd.env("GH_TOKEN", &self.creds.token)
+            .env("GH_ENTERPRISE_TOKEN", &self.creds.token)
+            .env("GH_HOST", &self.creds.host);
+        cmd
     }
 }
 
@@ -357,7 +380,7 @@ impl GhApi {
         args: &[&str],
         wait: Duration,
     ) -> Result<std::process::Output> {
-        let mut cmd = self.creds.gh_command();
+        let mut cmd = self.gh_command();
         cmd.arg("api")
             .args(args)
             .stdin(Stdio::null())
@@ -389,7 +412,7 @@ impl GhApi {
     /// Calls `gh api` with `body` as its input; the output starts with the status line and
     /// headers of GitHub's answer (`--include`).
     async fn run_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
-        let mut cmd = self.creds.gh_command();
+        let mut cmd = self.gh_command();
         cmd.arg("api")
             .args(args)
             .args(["--hostname", &self.creds.host, "--input", "-", "--include"])

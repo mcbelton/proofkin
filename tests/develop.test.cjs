@@ -1551,6 +1551,18 @@ async function mentionCases() {
   assert.deepEqual(links(), [[pull(2325), issue(12)], [pull(2325), issue(12)]]);
   D.developShow(view({ id: "m1", messages: named, mentions_repo: "acme/web" }));
   assert.deepEqual(links(), [[issue(2325), issue(12)], [issue(2325), issue(12)]], "numbers of another repository");
+  // In a project's session a #N is the project's, linked to its repository on its own host, the
+  // tracker's or not; when nothing says whose it is, none is linked (#4430).
+  const project = (mentions_repo) => D.developShow(view({ id: "m1", messages: named, project: "shop", mentions_repo }));
+  project("corp.ghe.com/acme/api");
+  const there = [pull(2325), issue(12)].map((link) => link.replace("https://github.com/", "https://corp.ghe.com/"));
+  assert.deepEqual(links(), [there, there], "the project's repository, on its host");
+  for (const none of [null, "acme/web", "corp.ghe.com/acme/api/x"]) {
+    project(none);
+    assert.deepEqual(links(), [[], []], `numbers of ${none}`);
+  }
+  project("acme/api");
+  assert.deepEqual(links(), [[pull(2325), issue(12)], [pull(2325), issue(12)]]);
   sandbox.markdownShown.chat = fake;
 }
 

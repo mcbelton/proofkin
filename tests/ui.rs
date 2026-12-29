@@ -29301,7 +29301,7 @@ async fn plan_draft_refuses_a_work_item_it_cant_read_by_its_field_saying_why() {
         ),
         (
             serde_json::json!(42),
-            "profile 'owner' has no tracker; give the issue as owner/repo#N",
+            "#42 names no repository, and no tracker says which: write ",
         ),
     ] {
         let body = serde_json::json!({ "goal": "Export", "issue": issue, "model": "planner-1" });

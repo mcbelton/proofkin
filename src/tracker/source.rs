@@ -45,8 +45,17 @@ impl IssueSource {
 }
 
 impl Tracker {
-    pub(crate) async fn issue_source(&self, number: u64) -> Result<IssueSource> {
-        let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+    /// Who wrote `issue`, read in its own repository: an error when that isn't on this
+    /// tracker's host, as the issue of the same name and number here is another one.
+    pub(crate) async fn issue_source(&self, issue: &ResolvedIssue) -> Result<IssueSource> {
+        let ResolvedIssue { repo, number } = issue;
+        if !repo.host.eq_ignore_ascii_case(&self.config.host) {
+            bail!(
+                "{issue} isn't on {}, so it isn't read there",
+                self.config.host
+            );
+        }
+        let (owner, name) = repo.slug.split_once('/').unwrap_or_default();
         let mut source = IssueSource {
             sha256: String::new(),
             authors: Vec::new(),
@@ -66,7 +75,7 @@ impl Tracker {
             let issue = data
                 .pointer("/repository/issue")
                 .filter(|issue| !issue.is_null())
-                .with_context(|| format!("there is no issue #{number} in {}", self.config.repo))?;
+                .with_context(|| format!("there is no issue #{number} in {repo}"))?;
             source.add_written(issue, &self.login)?;
             let renames = issue["timelineItems"]["nodes"]
                 .as_array()
@@ -105,5 +114,28 @@ impl Tracker {
         }
         source.sha256 = crate::evidence::sha256_hex(text.as_bytes());
         Ok(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::testing::{config, two_hosts_fakes};
+
+    #[tokio::test]
+    async fn who_wrote_an_issue_on_another_host_isnt_read_on_the_trackers() {
+        let [github, _] = two_hosts_fakes();
+        let tracker = Tracker::connect(github, config()).await.unwrap();
+        let issue = ResolvedIssue {
+            repo: crate::repo_account::RepoRef {
+                host: "corp.ghe.com".into(),
+                slug: "acme/app".into(),
+            },
+            number: 497,
+        };
+        // The fake panics when it is asked who wrote one.
+        let err = tracker.issue_source(&issue).await.err().unwrap();
+        let text = err.to_string();
+        assert!(text.contains("isn't on github.com"), "{text}");
     }
 }

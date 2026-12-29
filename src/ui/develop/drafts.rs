@@ -13,6 +13,7 @@
 use super::*;
 use crate::develop::{Drafting, EventKind};
 use crate::plan_draft::{Ask, Drafted, Subject};
+use crate::tracker::IssueResolver;
 
 /// Why the plans a session was drafting when the agent started weren't drafted.
 pub(super) const STOPPED: &str = "the agent stopped while it was being drafted";
@@ -121,9 +122,19 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
         serde_json::from_value(ask).map_err(|e| anyhow!("the arguments don't fit: {e}"))?;
     ask.validate()?;
     // What the draft checks first without asking anyone is checked now, so that the lead hears
-    // of it in this turn: the project, the provider's sign-in and the model.
+    // of it in this turn: the project, which issue it means there, the provider's sign-in and
+    // the model. A turn on a peer wakes with the plan of no issue it may not read.
     let profile = s.profile_now();
-    ask.project(&profile)?;
+    let project = ask.project(&profile)?;
+    if let Some(Subject::Issue(issue)) = &ask.issue
+        && (project.is_some() || tools.peer.is_some())
+    {
+        let resolver = IssueResolver::new(&profile, project.as_ref(), &s.agent.peers())?;
+        let issue = resolver.resolve(issue)?;
+        if let Some(peer) = &tools.peer {
+            issue.may_go_to_peer(&profile, &super::tools::running_on(s, peer)?.id)?;
+        }
+    }
     let provider = crate::plan_draft::provider_for(&profile, ask.provider)?;
     ask.pick_model(&profile, provider)?;
     let work = crate::ui::new_work(&s.agent, crate::agent::WorkKind::PlanDraft).map_err(

@@ -1009,6 +1009,35 @@ enum When<'a> {
     },
 }
 
+/// The issue of a work repository whose text each step of `plan` will get, by step, in words
+/// (see [`super::managed::work_issue`]), as `recipients` tell (#4430): the run reads it once it
+/// has started, so what the plan says of its issues tells it before. None without the owner's
+/// profile, or for a run that isn't tracked: it reads no issue.
+fn work_issues(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> HashMap<String, String> {
+    let Some(owner) = recipients.owner.as_ref().filter(|_| plan.names_issues()) else {
+        return HashMap::new();
+    };
+    let repos = crate::tracker::work_repositories(owner, plan, peers, squads);
+    let Ok(Some(tracker)) = crate::tracker::run_tracker(owner, plan, &repos) else {
+        return HashMap::new();
+    };
+    let given = crate::tracker::issues_given(plan, &repos, &tracker);
+    given
+        .into_iter()
+        .filter_map(|(step, issues)| {
+            let work = issues.iter().find_map(|issue| {
+                super::managed::work_issue_in(&issue.repo, issue.number, recipients)
+            })?;
+            Some((step, work))
+        })
+        .collect()
+}
+
 fn preflight_when(
     plan: &Plan,
     peers: &[PeerInfo],
@@ -1040,6 +1069,7 @@ fn preflight_when(
         fixes: Vec::new(),
     };
     let mut holder_notes: Vec<Problem> = Vec::new();
+    let work_issues = work_issues(plan, peers, squads, recipients);
     let marked = plan.marked(kb);
     let routes = PullRequestRoutes::new(&marked, squads);
     // A scheduled step goes to the peer it is pinned to once that peer connects.
@@ -1551,13 +1581,15 @@ fn preflight_when(
             }
         }
         // Work stays on company-managed machines (#2311): never pinned to a member whose
-        // machine isn't, for Microsoft 365 content, a work repository's folder there or the
-        // results of a step in one, with a fallback squad or not.
+        // machine isn't, for Microsoft 365 content, a work repository's folder there, the
+        // results of a step in one or the text of its issue, with a fallback squad or not.
         let kept_own = super::own_peer::kept(plan, step);
         let carries = super::managed::Carries {
             own: kept_own,
             m365: holds_m365 || kept_own,
-            work: super::managed::work_before(plan, step, peers, recipients),
+            work: super::managed::work_given(plan, step, peers, recipients, |id| {
+                work_issues.get(id).cloned()
+            }),
         };
         if matches!(step.target, Target::Peer(_)) {
             for peer in &candidates {
@@ -2017,8 +2049,7 @@ pub(super) fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> 
     let made = plan.steps.iter().find(|s| &s.id == source)?;
     if let Some(issue) = &step.issue {
         let prior = made.issue.as_ref()?;
-        let repo = plan.tracking_repo();
-        if issue.identity(repo) != prior.identity(repo) {
+        if !issue.same(prior, plan.tracking_repo(), plan.tracking_host()) {
             return None;
         }
     }

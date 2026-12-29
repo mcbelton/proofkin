@@ -1,6 +1,6 @@
 //! Linking and opening a profile's trackers, and where a plan's run is tracked.
 
-use super::mapping::{Mapped, of_project, own_host};
+use super::mapping::{Mapped, of_project, own_host, same_repo};
 use super::*;
 use crate::repo_account::RepoRef;
 
@@ -127,13 +127,8 @@ pub async fn open(profile: &Profile, slot: Slot) -> Result<Option<Tracker>> {
 /// The tracker for issues of `kind`, as a plan of that kind's run would use it: the tasks
 /// tracker for tasks, if it is linked, else the tracker; none if it isn't linked.
 pub async fn open_for(profile: &Profile, kind: Kind) -> Result<Option<Tracker>> {
-    let slots: &[Slot] = if kind == Kind::Task {
-        &[Slot::Tasks, Slot::Main]
-    } else {
-        &[Slot::Main]
-    };
-    match Slot::find(profile, slots, |_| true)? {
-        Some((_, config)) => config.connect(profile).await.map(Some),
+    match TrackerConfig::for_kind(profile, kind)? {
+        Some(config) => config.connect(profile).await.map(Some),
         None => Ok(None),
     }
 }
@@ -182,6 +177,11 @@ impl TrackerConfig {
         }
         let (_, config) = Slot::for_repo(profile, repo, &github_host(profile)?, preferred)?;
         Ok(config)
+    }
+
+    /// The linked tracker [`open_for`] opens for issues of `kind`.
+    pub(crate) fn for_kind(profile: &Profile, kind: Kind) -> Result<Option<Self>> {
+        Ok(Slot::find(profile, Slot::defaults(Some(kind)), |_| true)?.map(|(_, config)| config))
     }
 
     pub async fn destination(self, profile: &Profile) -> Destination {
@@ -331,7 +331,7 @@ pub(crate) fn plans_tracker(
     if plan.boards_tracker().is_some() {
         return Ok(None);
     }
-    if let Some(named) = named_tracker(profile, plan) {
+    if let Some(named) = named_tracker(profile, plan, repos)? {
         return Ok(Some(named));
     }
     match of_project(profile, plan, repos)? {
@@ -346,14 +346,35 @@ pub(crate) fn plans_tracker(
     }
 }
 
-/// The repository `plan` names as its tracker, on the host it names, else the profile's.
-fn named_tracker(profile: &Profile, plan: &Plan) -> Option<RepoRef> {
-    Some(RepoRef {
-        slug: plan.tracking_repo()?.to_owned(),
+/// The repository `plan`, whose run works in `repos`, names as its tracker, on the host it
+/// names, else the profile's. In a project, the issue `track:` names is where [`IssueResolver`]
+/// places it; a bare number names none in a project tracked in Azure Boards.
+pub(super) fn named_tracker(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+) -> Result<Option<RepoRef>> {
+    if plan.tracker.is_none()
+        && plan.project.is_some()
+        && let Some(issue) = plan.run_issue()
+    {
+        if issue.repo().is_none()
+            && matches!(
+                of_project(profile, plan, repos)?,
+                Some(Mapped::Boards { .. })
+            )
+        {
+            return Ok(None);
+        }
+        let resolver = IssueResolver::for_run_issue(profile, plan, repos)?;
+        return Ok(Some(resolver.place(issue)?.repo));
+    }
+    Ok(plan.tracking_repo().map(|slug| RepoRef {
+        slug: slug.to_owned(),
         host: plan
             .tracking_host()
             .map_or_else(|| own_host(profile), str::to_ascii_lowercase),
-    })
+    }))
 }
 
 /// The repository whose issues the bare numbers of a run of `plan` that works in `repos` name:
@@ -369,7 +390,7 @@ pub(crate) fn run_tracker(
     plan: &Plan,
     repos: &WorkRepos,
 ) -> Result<Option<RepoRef>> {
-    if let Some(named) = named_tracker(profile, plan) {
+    if let Some(named) = named_tracker(profile, plan, repos)? {
         return Ok(Some(named));
     }
     Ok(
@@ -383,11 +404,18 @@ pub(crate) fn run_tracker(
 /// Checks issue references without needing to connect to GitHub, and that the project the
 /// plan names (`project:`) is one of the profile's, whose tracker is on one host for a run that
 /// works in `repos` (see [`Slot::for_run`]). A run its project or the profile's link tracks in
-/// Azure Boards names no GitHub issue.
+/// Azure Boards names no GitHub issue. Each issue the plan names is the one [`IssueResolver`]
+/// says, whose repository has an account connected on its host, and the run's own is no step's.
 pub fn check_plan(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<()> {
-    crate::project::of_plan(profile, plan)?;
+    let in_project = crate::project::of_plan(profile, plan)?.is_some();
     if plan.track == Some(Track::Off) {
-        return check_issue_destination(plan, None);
+        check_issue_destination(plan, None)?;
+        if in_project && plan.names_issues() {
+            // Nothing reads them, so none needs an account.
+            let steps = IssueResolver::for_steps(profile, plan, repos)?;
+            return plan.check_own_issues(|issue| Ok(steps.place(issue)?.key()), None);
+        }
+        return Ok(());
     }
     let project = of_project(profile, plan, repos)?;
     if !plan.names_issues() {
@@ -404,8 +432,45 @@ pub fn check_plan(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Result<(
              GitHub issues: leave them out, or track the run on GitHub with tracker: owner/repo"
         );
     }
-    let default = plans_repository(profile, plan, repos)?;
-    check_issue_destination(plan, default.as_deref())
+    let tracker = match run_tracker(profile, plan, repos)? {
+        Some(tracker) => Some(tracker),
+        None => plans_tracker(profile, plan, repos)?,
+    };
+    check_issue_destination(plan, tracker.as_ref().map(|t| t.slug.as_str()))?;
+    let Some(tracker) = tracker else {
+        return Ok(());
+    };
+    let run = match plan.run_issue() {
+        Some(issue) => {
+            let run = IssueResolver::for_run_issue(profile, plan, repos)?.resolve(issue)?;
+            if let Some(named) = &plan.tracker
+                && !same_repo(&run.repo, &tracker)
+            {
+                bail!(
+                    "tracker: {named} conflicts with track: {issue}, which is {run}; they must \
+                     name the same repository"
+                );
+            }
+            Some(run.key())
+        }
+        None => None,
+    };
+    let steps = IssueResolver::for_steps(profile, plan, repos)?;
+    plan.check_own_issues(
+        |issue| {
+            let found = steps.resolve(issue)?;
+            // A run reads and links its steps' issues on its tracker's host.
+            if !found.repo.host.eq_ignore_ascii_case(&tracker.host) {
+                bail!(
+                    "issue={issue} is {found}, but the run is tracked in {tracker}, and a run's \
+                     issues are all on one host: track it on {} with tracker:, or add track: off",
+                    found.repo.host
+                );
+            }
+            Ok(found.key())
+        },
+        run,
+    )
 }
 
 /// The plan check's tracker problems of `plan`: its issue references (see [`check_plan`]), and

@@ -2,8 +2,10 @@
 //! the other issues of the plan its own words name, each with the comments people wrote on
 //! it. A task's sandbox can't reach GitHub, so this is all it gets of them.
 
+use super::mapping::same_repo;
 use super::*;
 use crate::plan::IssueText;
+use crate::repo_account::RepoRef;
 
 /// The most comments read of an issue: the newest, one GitHub page.
 const MAX_COMMENTS: usize = 100;
@@ -73,7 +75,7 @@ fn tracking_made(body: &str) -> bool {
 
 /// An issue's comments as read: the newest [`MAX_COMMENTS`], and how many it has in all.
 #[derive(Debug, Clone, Default)]
-struct Discussion {
+pub(super) struct Discussion {
     comments: Vec<Comment>,
     total: usize,
 }
@@ -99,7 +101,7 @@ impl Discussion {
     /// newest first, each redacted, until they reach [`MAX_COMMENTS_TEXT`] characters, where
     /// the last is cut; then how many older ones are left out, and where the whole issue is
     /// (`url`). Empty when people wrote none.
-    fn text(&self, url: &str) -> String {
+    pub(super) fn text(&self, url: &str) -> String {
         let mut people: Vec<&Comment> = self.comments.iter().filter(|c| c.by_people()).collect();
         people.sort_by_key(|&c| std::cmp::Reverse(c.created.as_str()));
         let unread = self.total.saturating_sub(self.comments.len());
@@ -146,7 +148,11 @@ impl Discussion {
 impl Tracker {
     /// The comments on issues `numbers` of `repo` (see [`Discussion`]), by number: none for an
     /// issue GitHub found none of.
-    async fn discussions(&self, repo: &str, numbers: &[u64]) -> Result<HashMap<u64, Discussion>> {
+    pub(super) async fn discussions(
+        &self,
+        repo: &str,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, Discussion>> {
         let (owner, name) = repo.split_once('/').unwrap_or_default();
         let wanted: std::collections::BTreeSet<u64> = numbers.iter().copied().collect();
         let query = format!(
@@ -173,17 +179,30 @@ impl Tracker {
     }
 }
 
-/// Whether `text` names issue `number` of `repo`: as `repo#N`, by its address
-/// (`…/repo/issues/N`), or as `#N` when `repo` is the tracker's (`local`), as `issue=#N`
-/// names one there. Neither `#120` nor `other/repo#12` names `#12`.
-fn names_issue(text: &str, repo: &str, number: u64, local: &str) -> bool {
+/// Whether `text` names issue `number` of `repo`: as `owner/repo#N` or by its address
+/// (`…/owner/repo/issues/N`), each with or without its host in front, or as `#N` when `repo` is
+/// where a bare number is (`bare`, see [`IssuePlaces::bare`]). Neither `#120`, `other/repo#12`
+/// nor `other.host/owner/repo#12` names `#12`.
+fn names_issue(text: &str, repo: &RepoRef, number: u64, bare: Option<&RepoRef>) -> bool {
     let text = text.to_ascii_lowercase();
-    let repo = repo.to_ascii_lowercase();
+    let local = bare.is_some_and(|bare| same_repo(bare, repo));
+    let host = repo.host.to_ascii_lowercase();
+    let repo = repo.slug.to_ascii_lowercase();
     let n = number.to_string();
     // A character that goes on a repository's name or a number.
     let joined = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     let ends = |at: usize| !text[at..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
     let after = |before: &str| before.chars().next_back().is_none_or(|c| !joined(c));
+    // Whether what comes before the repository's name leaves it the one on `host`.
+    let here = |before: &str| {
+        let Some(before) = before.strip_suffix('/') else {
+            return after(before);
+        };
+        after(before)
+            || before
+                .strip_suffix(host.as_str())
+                .is_some_and(|start| after(start) || start.ends_with("//"))
+    };
     let hash = format!("#{n}");
     let named = text.match_indices(&hash).any(|(at, _)| {
         if !ends(at + hash.len()) {
@@ -191,15 +210,55 @@ fn names_issue(text: &str, repo: &str, number: u64, local: &str) -> bool {
         }
         let before = &text[..at];
         match before.strip_suffix(repo.as_str()) {
-            Some(rest) if after(rest) => true,
-            _ => after(before) && repo.eq_ignore_ascii_case(local),
+            Some(rest) if here(rest) => true,
+            _ => local && after(before),
         }
     });
-    let address = format!("/{repo}/issues/{n}");
+    let address = format!("{repo}/issues/{n}");
     named
         || text
             .match_indices(&address)
-            .any(|(at, _)| ends(at + address.len()))
+            .any(|(at, _)| here(&text[..at]) && ends(at + address.len()))
+}
+
+/// The issues whose text each step's task gets when `plan`'s run, which works in `repos`, is
+/// tracked in `tracker`, by step: its own (`issue=`), then those of other steps its words name
+/// (see [`PlanIssues::texts`]).
+pub(crate) fn issues_given(
+    plan: &Plan,
+    repos: &WorkRepos,
+    tracker: &RepoRef,
+) -> HashMap<String, Vec<ResolvedIssue>> {
+    let mut own = HashMap::new();
+    let mut issues: Vec<ResolvedIssue> = Vec::new();
+    for step in &plan.steps {
+        if let Some(issue) = &step.issue
+            && let Some(repo) = repos.issues.step(step, tracker)
+        {
+            let issue = ResolvedIssue {
+                repo,
+                number: issue.number(),
+            };
+            own.insert(step.id.as_str(), issue.clone());
+            if !issues.iter().any(|known| known.same(&issue)) {
+                issues.push(issue);
+            }
+        }
+    }
+    let bare = repos.issues.bare(tracker);
+    let mut given = HashMap::new();
+    for step in &plan.steps {
+        let own = own.get(step.id.as_str());
+        let named = issues.iter().filter(|issue| {
+            !own.is_some_and(|own| own.same(issue))
+                && names_issue(step.own_text(), &issue.repo, issue.number, bare.as_ref())
+        });
+        let got: Vec<ResolvedIssue> = own.into_iter().chain(named).cloned().collect();
+        if !got.is_empty() {
+            given.insert(step.id.clone(), got);
+        }
+    }
+    given
 }
 
 /// The text of a plan's issues each step's task gets, by step (see
@@ -257,22 +316,33 @@ pub(super) struct PlanIssues {
     /// Each step's own issue, by step.
     steps: BTreeMap<String, Issue>,
     issues: Vec<Issue>,
+    /// The repository a bare number names in a step's words.
+    bare: Option<RepoRef>,
+    /// Whether everyone can read the tracker's repository.
+    public: bool,
     /// The comments read of each, by `(owner/name, number)`: none while they couldn't be read.
     read: HashMap<(String, u64), Discussion>,
 }
 
 impl PlanIssues {
-    /// Those of `plan`, whose steps' issues are `steps`, with their comments read (see
+    /// Those of `plan`, whose steps' issues are `steps`, in the repositories `places` says, with
+    /// their comments read (see
     /// [`PlanIssues::read`]), and the subscriptions to their comments (see
     /// [`PlanIssues::subscribe`]), made before the read so a comment added meanwhile isn't
     /// missed.
     pub(super) async fn of(
         tracker: &Tracker,
         plan: &Plan,
+        places: &IssuePlaces,
         steps: &BTreeMap<String, Issue>,
         problems: &mut Vec<String>,
     ) -> (Self, Vec<Commented>) {
-        let mut found = Self::default();
+        let mut found = Self {
+            bare: places.bare(&tracker.config.repository()),
+            public: tracker.visibility.as_deref().and_then(Readers::of_github)
+                == Some(Readers::Public),
+            ..Self::default()
+        };
         for step in plan.steps.iter().filter(|s| s.issue.is_some()) {
             if let Some(issue) = steps.get(&step.id) {
                 found.steps.insert(step.id.clone(), issue.clone());
@@ -333,8 +403,7 @@ impl PlanIssues {
     /// then each other issue a step of the plan works on that its own words name (see
     /// [`names_issue`]), each once. Each has its title and body (see [`issue_text`]), then the
     /// comments people wrote on it, newest first (see [`Discussion::text`]). When its comments
-    /// couldn't be read, its text says so. `config` is the tracker's, whose repository a bare
-    /// `#N` names.
+    /// couldn't be read, its text says so. `config` is the tracker's, whose host they are on.
     pub(super) fn texts(
         &self,
         config: &TrackerConfig,
@@ -364,12 +433,12 @@ impl PlanIssues {
                         issue: reference,
                         host: config.host.clone(),
                         works_on: false,
+                        public: self.public && issue.repo.eq_ignore_ascii_case(&config.repo),
                         text,
                     },
                 )
             })
             .collect();
-        let local = config.repo.as_str();
         let mut by_step = HashMap::new();
         for step in &plan.steps {
             let own = step.issue.as_ref().and_then(|_| self.steps.get(&step.id));
@@ -386,7 +455,11 @@ impl PlanIssues {
                 if own.is_some_and(|own| same_issue(own, issue)) {
                     continue;
                 }
-                if names_issue(step.own_text(), &issue.repo, issue.number, local) {
+                let repo = RepoRef {
+                    host: config.host.clone(),
+                    slug: issue.repo.clone(),
+                };
+                if names_issue(step.own_text(), &repo, issue.number, self.bare.as_ref()) {
                     got.push(text.clone());
                 }
             }
@@ -760,13 +833,21 @@ mod tests {
     /// or its address, but not as another number or another repository's issue.
     #[test]
     fn a_step_names_an_issue_by_its_reference_or_address_only() {
-        let names = |text: &str, repo: &str| names_issue(text, repo, 12, "acme/app");
+        let repo = |host: &str, slug: &str| RepoRef {
+            host: host.into(),
+            slug: slug.into(),
+        };
+        let app = repo("github.com", "acme/app");
+        let names =
+            |text: &str, slug: &str| names_issue(text, &repo("github.com", slug), 12, Some(&app));
         for text in [
             "Fix #12.",
             "(#12)",
             "as acme/app#12 says",
             "as Acme/App#12 says",
             "see https://github.com/acme/app/issues/12#issuecomment-1",
+            "as github.com/acme/app#12 says",
+            "see /acme/app/issues/12",
         ] {
             assert!(names(text, "acme/app"), "{text}");
         }
@@ -777,10 +858,31 @@ mod tests {
             "Fix xacme/app#12",
             "see https://github.com/acme/app/issues/123",
             "issue 12",
+            "see https://corp.ghe.com/acme/app/issues/12",
+            "as corp.ghe.com/acme/app#12 says",
+            "as xgithub.com/acme/app#12 says",
         ] {
             assert!(!names(text, "acme/app"), "{text}");
         }
         assert!(names("Fix acme/other#12.", "acme/other"));
         assert!(!names("Fix #12.", "acme/other"));
+
+        // The same repository and number on another host is another issue.
+        let corp = repo("corp.ghe.com", "acme/app");
+        assert!(names_issue(
+            "as corp.ghe.com/acme/app#12 says",
+            &corp,
+            12,
+            Some(&app)
+        ));
+        assert!(!names_issue(
+            "as github.com/acme/app#12 says",
+            &corp,
+            12,
+            Some(&app)
+        ));
+        assert!(!names_issue("Fix #12.", &corp, 12, Some(&app)));
+        assert!(names_issue("Fix #12.", &corp, 12, Some(&corp)));
+        assert!(!names_issue("Fix #12.", &corp, 12, None));
     }
 }

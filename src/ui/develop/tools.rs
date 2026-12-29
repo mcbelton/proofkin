@@ -263,11 +263,31 @@ pub(super) fn tools_list() -> Vec<Value> {
         json!({
             "name": "read_issue",
             "description": "An issue: its title, text, state, sub-issues and the issues it \
-                            needs.",
-            "inputSchema": number(
-                "issue",
-                "The issue's repository as owner/name; leave it out for the tracker's.",
-            ),
+                            needs. Give issue, or number. In a project's session it is read on \
+                            its own host with its repository's account, and the answer has its \
+                            comments, the full name to give it (issue) and, for a private one, \
+                            the trackers its text stays out of (keep_its_text_out_of). When the \
+                            call says the project doesn't settle which repository an issue is \
+                            in, ask the owner which: never guess.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue": text(
+                        "The issue as it was written: #N, owner/repo#N, host/owner/repo#N or \
+                         its address. In a project's session #N and owner/repo#N are the \
+                         project's; otherwise #N is the tracker's.",
+                    ),
+                    "number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The issue's number, instead of issue.",
+                    },
+                    "repo": text(
+                        "The repository of number, as owner/name or host/owner/name; leave it \
+                         out for the project's or the tracker's.",
+                    ),
+                },
+            },
         }),
         json!({
             "name": "read_pull_request",
@@ -408,8 +428,9 @@ pub(super) fn tools_list() -> Vec<Value> {
                     "goal": text("What the plan should do, including code findings not in the issue."),
                     "issue": {
                         "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }],
-                        "description": "The issue the plan is for (#N in the tracker or \
-                                        owner/repo#N), or a work item in an Azure DevOps \
+                        "description": "The issue the plan is for (#N, owner/repo#N, \
+                                        host/owner/repo#N or its address; in a project, as \
+                                        read_issue names it), or a work item in an Azure DevOps \
                                         project's Azure Boards (ado:organization/project#N).",
                     },
                     "plan": text("A plan to change; give note too."),
@@ -481,9 +502,9 @@ pub(super) fn tools_list() -> Vec<Value> {
                 "properties": {
                     "plan": text("The plan text."),
                     "issue": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "The issue whose closing as completed starts it.",
+                        "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }],
+                        "description": "The issue whose closing as completed starts it: its \
+                                        number, or any form read_issue takes.",
                     },
                     "pull_request": {
                         "type": "integer",
@@ -491,8 +512,9 @@ pub(super) fn tools_list() -> Vec<Value> {
                         "description": "The pull request whose merge starts it.",
                     },
                     "repo": text(
-                        "Its repository as owner/name; leave it out for the tracker's (an \
-                         issue) or this session's folder's (a pull request).",
+                        "Its repository as owner/name (an issue's also as host/owner/name); \
+                         leave it out for the project's or the tracker's (an issue) or this \
+                         session's folder's (a pull request).",
                     ),
                     "note": text(NOTE),
                 },
@@ -854,6 +876,11 @@ impl Calls {
         called.state = CallState::Ended;
     }
 
+    /// The turn's calls so far.
+    pub(super) fn so_far(&self) -> impl Iterator<Item = &ToolCall> {
+        self.made.iter().map(|called| &called.call)
+    }
+
     /// The turn's calls as it ends: one still running is listed as not answered. Nothing is
     /// kept from now on.
     pub(super) fn close(&mut self) -> Vec<ToolCall> {
@@ -1086,6 +1113,10 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("get_step", _) => "Reading a plan step's output".to_owned(),
         ("capacity", _) => "Reading the agents' capacity".to_owned(),
         ("board_items", _) => "Reading the board".to_owned(),
+        ("read_issue", _) if arguments.get("issue").is_some_and(Value::is_string) => {
+            let issue = arguments["issue"].as_str().unwrap_or_default();
+            format!("Reading issue {}", develop::cut(issue.trim(), 200))
+        }
         ("read_issue", Some(n)) => format!("Reading issue #{n}"),
         ("read_pull_request", Some(n)) => format!("Reading pull request #{n}"),
         (github::READ_FILE, Some(n))
@@ -1129,9 +1160,20 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         "get_plan" => get_plan(s, args),
         "get_step" => get_step(s, args),
         "capacity" => super::connect::capacity_tool(s, args).map_err(anyhow::Error::msg),
-        "board_items" => s.develop.github().board_items(&profile).await,
+        "board_items" => {
+            let tracker = github::issue_repository(&profile, None);
+            if let (Some(tracker), Some(peer)) = (&tracker, &tools.peer) {
+                let peer = running_on(s, peer)?.id;
+                crate::tracker::issues_may_go_to_peer(&profile, tracker, &peer)?;
+            }
+            s.develop.github().board_items(&profile).await
+        }
         "read_issue" => {
-            let (repo, number) = (repo_arg(args)?, number_arg(args)?);
+            let (args, issue) = named_issue(s, tools, &profile, name, args)?;
+            if let (Some(issue), Some(peer)) = (&issue, &tools.peer) {
+                issue.may_go_to_peer(&profile, &running_on(s, peer)?.id)?;
+            }
+            let (repo, number) = (github::issue_repo_arg(&args)?, number_arg(&args)?);
             s.develop.github().read_issue(&profile, repo, number).await
         }
         "read_pull_request" => {
@@ -1153,10 +1195,12 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         develop::READ_ATTACHMENT => read_attachment(s, tools, &profile, args),
         "check_plan" => {
             let plan = text_arg(args, "plan")?;
-            s.agent.settle_peers().await;
-            Ok(super::plan_check(s, &plan).await)
+            super::changes::checked_plan(s, tools, &plan).await
         }
-        "draft_plan" => drafts::start(s, tools, args),
+        "draft_plan" => {
+            s.agent.settle_peers().await;
+            drafts::start(s, tools, args)
+        }
         // Before the other change tools: a proposal is made from the owner's own words only.
         name if remember::TOOLS.contains(&name) => {
             let proposal = remember::propose(s, tools, name, args)?;
@@ -1166,11 +1210,35 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         name if CHANGE_TOOLS.contains(&name) => {
             // The words it posts, as the owner is asked to approve them and as they go out.
             let args = &super::changes::outbound_args(name, args);
+            // Kept with the request: its approval changes the issue the owner was shown.
+            let (args, _) = &named_issue(s, tools, &profile, name, args)?;
             let change = Change::parse(name, args)?;
             change_or_ask(s, tools, change, args).await
         }
         other => bail!("the lead tools have no tool {other:?}"),
     }
+}
+
+/// The arguments of tool `name`'s call in `tools`' turn, with their issue as its session means it
+/// (see [`github::issue_args`]).
+fn named_issue(
+    s: &Shared,
+    tools: &ToolSession,
+    profile: &Profile,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, Option<crate::tracker::ResolvedIssue>)> {
+    let project = tools.origin.project.as_deref();
+    github::issue_args(profile, project, &s.agent.peers(), name, args)
+}
+
+/// The connected peer `peer`, which runs a turn.
+pub(super) fn running_on(s: &Shared, peer: &str) -> Result<PeerInfo> {
+    s.agent
+        .peers()
+        .into_iter()
+        .find(|info| info.name == peer)
+        .with_context(|| format!("{peer}, which runs this turn, isn't connected"))
 }
 
 /// The `read_attachment` tool: the text of an attachment of one of the owner's messages in
@@ -1206,12 +1274,7 @@ fn read_attachment(
         .find(|attached| attached.name == name)
         .with_context(|| format!("{name} isn't kept with its message any more"))?;
     if let Some(peer) = &tools.peer {
-        let info = s
-            .agent
-            .peers()
-            .into_iter()
-            .find(|info| &info.name == peer)
-            .with_context(|| format!("{peer}, which runs this turn, isn't connected"))?;
+        let info = running_on(s, peer)?;
         let recipients = crate::plan::Recipients::of(&s.agent, profile);
         let squads = s.squads.lock().unwrap().clone();
         let runner = crate::attachments::Runner {
@@ -1332,6 +1395,73 @@ mod tests {
 
         // The turn has ended: its token reaches nothing any more.
         assert_eq!(refused_after(&f.lead).await, 404);
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: in a session of project shop, whose acme/app is on corp.ghe.com, a tool's
+    /// `#497` is that repository's, not the tracker's (github.com/acme/app): Lead reads it
+    /// there, and the plan it asks to keep for it names it whole, in the owner's request too. A
+    /// turn on a member's machine not known to be managed doesn't get a work repository's
+    /// issue: it isn't read.
+    #[tokio::test]
+    async fn a_projects_session_reads_and_waits_for_the_projects_issue() {
+        use crate::project::tests::save_shop;
+        use crate::repo_account::RepoRef;
+
+        const CORP: &str = "corp.ghe.com/acme/app";
+        let f = fixture(false).await;
+        let profile = f.shared().info.profile.clone();
+        let corp = RepoRef {
+            host: "corp.ghe.com".into(),
+            slug: "acme/app".into(),
+        };
+        crate::tracker::testing::connect(&profile, corp, "alice_corp");
+        save_shop(&profile, &[CORP], None);
+        let id = f.session().await;
+        Sessions::of(&profile)
+            .update(&id, |session| {
+                session.project = Some("shop".to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        for issue in [
+            "https://corp.ghe.com/acme/app/issues/497",
+            "corp.ghe.com/acme/app#497",
+            "acme/app#497",
+            "#497",
+        ] {
+            let (failed, said) =
+                use_tool(&f, &tools, "read_issue", json!({ "issue": issue })).await;
+            assert!(!failed, "{issue}: {said}");
+            assert!(said.contains(&format!("\"repo\": \"{CORP}\"")), "{said}");
+        }
+        let wait = json!({ "plan": "ok approve @me Approve the release", "issue": "#497" });
+        let (failed, said) = use_tool(&f, &tools, "run_plan_after", wait).await;
+        assert!(!failed, "{said}");
+        assert!(
+            said.contains("once issue corp.ghe.com/acme/app#497 closes as completed"),
+            "{said}"
+        );
+        let asked = tools.pending.lock().unwrap().take().unwrap();
+        assert_eq!(
+            (&asked.arguments["issue"], &asked.arguments["repo"]),
+            (&json!(497), &json!(CORP))
+        );
+
+        let worker = f.worker(false).await;
+        let mut on_worker = tools_of(&f, &id, Mode::AskFirst);
+        on_worker.peer = Some("worker".to_owned());
+        let (failed, said) =
+            use_tool(&f, &on_worker, "read_issue", json!({ "issue": "#497" })).await;
+        assert!(failed, "{said}");
+        assert!(
+            said.contains("corp.ghe.com/acme/app is a work repository")
+                && said.contains(crate::work_guard::WORK_REPOS_STAY),
+            "{said}"
+        );
+        worker.agent.shutdown().await;
         f.agent.shutdown().await;
     }
 

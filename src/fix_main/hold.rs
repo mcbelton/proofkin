@@ -99,17 +99,17 @@ pub fn holding_run(
 }
 
 /// The issue plan `plan`, whose run works in `repos`, tracks its run on (`track: #N`),
-/// as `owner/repo#N`, if it names one: its pull requests fix it, though their Closes name the
-/// run's step issues instead (#3851).
+/// as `owner/repo#N`, if it names one on the profile's own host, where Fix main first takes
+/// issues: its pull requests fix it, though their Closes name the run's step issues instead
+/// (#3851).
 pub fn tracked(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<String> {
     let issue = plan.run_issue()?;
-    let repo = match issue.repo() {
-        Some(repo) => repo.to_owned(),
-        None => crate::tracker::run_repository(profile, plan, repos)
-            .ok()
-            .flatten()?,
-    };
-    Some(format!("{repo}#{}", issue.number()))
+    let on = crate::tracker::run_tracker(profile, plan, repos)
+        .ok()
+        .flatten()?;
+    on.host
+        .eq_ignore_ascii_case(&crate::tracker::own_host(profile))
+        .then(|| format!("{}#{}", on.slug, issue.number()))
 }
 
 /// A line of the Health card about a repository's main (see [`health`]).
@@ -213,13 +213,20 @@ pub struct PlanIssue {
     pub verdict: Option<Verdict>,
 }
 
-/// The `P0` issue the boss took that plan `plan`, whose run works in `repos`, works on (see
-/// [`super::plan_issue`]), if it works on one.
+/// The `P0` issue the boss took that plan `plan`, whose run works in `repos`, works on, if it
+/// works on one: the first issue it names (see [`crate::tracker::issues_in_run`]), when that is
+/// on the profile's own host.
 pub fn issue_of_plan(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<PlanIssue> {
-    let tracker = crate::tracker::plans_repository(profile, plan, repos)
+    let tracker = crate::tracker::plans_tracker(profile, plan, repos)
         .ok()
         .flatten();
-    let (repo, number) = super::plan_issue(plan, tracker.as_deref())?;
+    let named = crate::tracker::issues_in_run(profile, plan, repos, tracker.as_ref(), |_| None);
+    let own = crate::tracker::own_host(profile);
+    let first = named.into_iter().next()?;
+    if !first.repo.host.eq_ignore_ascii_case(&own) {
+        return None;
+    }
+    let (repo, number) = (first.repo.slug, first.number);
     let state = State::load(profile).ok()?;
     let taken = state.repos.get(&key(&repo))?.issues.get(&number)?;
     Some(PlanIssue {

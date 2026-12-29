@@ -103,6 +103,18 @@ read than a repository the run works in, or one on another host than the reposit
 isn't mapped to: at the plan check, as an error with its fixes, and again, with who can read
 both read again, when the run starts, resumes or goes on after a restart.
 
+## Issues and their accounts
+
+An issue that a draft, a plan's `issue=` or `track:`, or [Lead](lead-sessions.md#issues-in-a-project)
+names is read with the account connected to its repository, on that repository's host. For
+`corp.ghe.com/acme/app#497`, or its URL `https://corp.ghe.com/acme/app/issues/497`, that is the
+account `acme/app` was connected to on `corp.ghe.com`, not the profile's GitHub account on
+github.com. `owner/repo#N` that names a repository of the plan's `project:` is read the same
+way, on that repository's host, and the same `owner/repo` and number on another host is another
+issue. An issue of a repository with no connected account on its host isn't read: the draft
+or the plan check says to connect it, and nothing is taken from another host instead. See
+[which issue `issue=` and `track:` mean](plans.md#projects-an-app-of-several-repositories).
+
 ## In Settings
 
 **Settings › GitHub and the tracker** has two cards for this. **Repository accounts** shows your

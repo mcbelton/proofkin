@@ -158,6 +158,8 @@ impl Tracking {
 #[derive(Debug, Clone, Default)]
 pub struct IssueRefs {
     refs: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// The host the run is tracked on, whose issues they all name.
+    host: Arc<std::sync::OnceLock<String>>,
     /// Where a run tracked in Azure Boards is tracked: its work item and its Tasks.
     boards: Option<Arc<TrackedRun>>,
 }
@@ -168,6 +170,7 @@ impl IssueRefs {
     pub fn in_boards(tracked: &TrackedRun) -> Self {
         Self {
             refs: Arc::default(),
+            host: Arc::default(),
             boards: tracked.in_boards().then(|| Arc::new(tracked.clone())),
         }
     }
@@ -180,6 +183,19 @@ impl IssueRefs {
     /// Puts `refs` in their place: the tasks sent from then on carry them.
     pub fn set(&self, refs: HashMap<String, Vec<String>>) {
         *self.lock() = refs;
+    }
+
+    /// Says they name issues on `host`. A run's tracker never changes, so the first call holds.
+    pub fn on_host(&self, host: &str) {
+        let _ = self.host.set(host.to_ascii_lowercase());
+    }
+
+    /// Whether what is in a repository on `host` may name them as `owner/repo#N`: on another
+    /// host than theirs, that is another issue, or none. True while their host is unknown.
+    pub fn named_on(&self, host: &str) -> bool {
+        self.host
+            .get()
+            .is_none_or(|own| own.eq_ignore_ascii_case(host))
     }
 
     /// The work item pull request step `step`'s pull request links, for a run tracked in
@@ -205,6 +221,7 @@ impl FromIterator<(String, Vec<String>)> for IssueRefs {
     fn from_iter<I: IntoIterator<Item = (String, Vec<String>)>>(refs: I) -> Self {
         Self {
             refs: Arc::new(std::sync::Mutex::new(refs.into_iter().collect())),
+            host: Arc::default(),
             boards: None,
         }
     }
@@ -629,20 +646,31 @@ async fn taken_up(
     let tracker = Tracker::connect(api, config).await?;
     let repo = &tracker.config.repo;
     let run_location = issue.location();
-    let wanted = tracked
-        .steps
-        .iter()
-        .map(|(step, reference)| {
-            let name = reference
-                .location()
-                .filter(|(host, name)| {
-                    *host == tracker.config.host
-                        && !run_location.is_some_and(|(_, local)| local.eq_ignore_ascii_case(name))
-                })
-                .map_or(repo.as_str(), |(_, name)| name);
-            (step, (name, reference.number))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut problems = tracked.problems.clone();
+    let mut wanted = BTreeMap::new();
+    for (step, reference) in &tracked.steps {
+        let name = match reference.location() {
+            // The issue of its name and number on the tracker's host is another one.
+            Some((host, _)) if !host.eq_ignore_ascii_case(&tracker.config.host) => {
+                let problem = format!(
+                    "step {step}'s issue {} isn't on {}, where the run is tracked, so it isn't \
+                     updated",
+                    reference.url, tracker.config.host
+                );
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+                continue;
+            }
+            Some((_, name))
+                if !run_location.is_some_and(|(_, local)| local.eq_ignore_ascii_case(name)) =>
+            {
+                name
+            }
+            _ => repo.as_str(),
+        };
+        wanted.insert(step, (name, reference.number));
+    }
     let existing = tracker
         .issues_by_repo(
             std::iter::once((repo.as_str(), issue.number)).chain(wanted.values().copied()),
@@ -656,9 +684,9 @@ async fn taken_up(
         claim.register(issue, true);
         steps.insert(step.clone(), issue.clone());
     }
-    let mut problems = tracked.problems.clone();
+    let places = &info.repos.issues;
     let (plan_issues, comments) =
-        texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+        texts::PlanIssues::of(&tracker, plan, places, &steps, &mut problems).await;
     let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
     // Where its issue was before it set it In progress, as kept: it is In progress now.
     let before = match &tracked.status_before {

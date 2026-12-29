@@ -2,8 +2,15 @@
 //! profile is signed in to Claude, with a stand-in bridge (tests/fixtures/plan_bridge.mjs)
 //! as its model.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use proofkin::Profile;
+use proofkin::profile::GithubAuth;
+use proofkin::project::{Project, ProjectStore};
+use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
+use proofkin::tracker::{RepoTrackers, TrackerConfig, TrackerRef};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
 
@@ -15,11 +22,17 @@ struct Drafted {
 
 /// `proofkin plan draft <args>` for profile planner in `home`, on Claude.
 fn draft(home: &Path, args: &[&str]) -> Drafted {
+    draft_with(home, args, &[])
+}
+
+/// [`draft`] with the environment variables `env` too.
+fn draft_with(home: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Drafted {
     let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_bridge.mjs");
     let out = Command::new(EXE)
         .env("PROOFKIN_HOME", home)
         .env("PROOFKIN_SECRET_STORE", "file")
         .env("PROOFKIN_BRIDGE", bridge)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .args(["plan", "draft"])
         .args(args)
@@ -154,6 +167,284 @@ fn plan_draft_prints_the_untracked_notice_without_changing_the_plan() {
         out.stderr.lines().any(|line| line == notice),
         "{}",
         out.stderr
+    );
+}
+
+/// The address of corp.ghe.com's issue 497.
+const ADDRESS: &str = "https://corp.ghe.com/acme/app/issues/497";
+/// The titles of issue 497 of acme/app on each host (tests/fixtures/issue_hosts_gh.cjs).
+const PUBLIC: &str = "Cache the public pages";
+const CORP: &str = "Rotate the corp signing keys";
+
+fn corp_app() -> RepoRef {
+    RepoRef {
+        host: "corp.ghe.com".into(),
+        slug: "acme/app".into(),
+    }
+}
+
+/// Profile planner, signed in to github.com as alice, whose tracker is the public acme/app
+/// there, and with corp.ghe.com's private acme/app connected as alice_corp.
+fn two_hosts_profile(home: &Path) -> Profile {
+    planner_profile(home);
+    let mut profile = Profile::open_in(&home.join("profiles"), "planner").unwrap();
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "alice".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    let tracker = serde_json::json!({ "repo": "acme/app", "host": "github.com" });
+    let tracker: TrackerConfig = serde_json::from_value(tracker).unwrap();
+    tracker.save(&profile.tracker_path()).unwrap();
+    let accounts = RepoAccounts {
+        accounts: vec![Connected {
+            repo: corp_app(),
+            account: RepoAccount::GhAuth {
+                user: "alice_corp".into(),
+            },
+        }],
+    };
+    let accounts = serde_json::to_vec(&accounts).unwrap();
+    std::fs::write(RepoAccounts::path(&profile.dir), accounts).unwrap();
+    profile
+}
+
+/// Saves project `name` of `repos`, which names no tracker.
+fn save_project(profile: &Profile, name: &str, repos: &[&str]) {
+    let repos: Vec<String> = repos.iter().map(|repo| (*repo).to_owned()).collect();
+    let project = Project::new(name, &repos, &[], None).unwrap();
+    ProjectStore::update(&profile.projects_path(), |store| {
+        store.set(project);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A program in `home` that runs tests/fixtures/issue_hosts_gh.cjs as gh.
+fn two_hosts_gh(home: &Path) -> PathBuf {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/issue_hosts_gh.cjs");
+    let (script, log) = (script.display(), home.join("gh.log"));
+    let log = log.display();
+    if cfg!(windows) {
+        let launcher = home.join("gh.cmd");
+        std::fs::write(&launcher, format!("@node \"{script}\" \"{log}\" %*\r\n")).unwrap();
+        return launcher;
+    }
+    let launcher = home.join("gh");
+    let body = format!("#!/bin/sh\nexec node \"{script}\" \"{log}\" \"$@\"\n");
+    std::fs::write(&launcher, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    launcher
+}
+
+/// Drafts with `args` in `home` of [`two_hosts_profile`], where the model writes `plan`. Gives
+/// what the drafter printed and every prompt it gave a model, if any.
+fn draft_for_issue(home: &Path, args: &[&str], plan: &str) -> (Drafted, Option<String>) {
+    let (gh, prompts) = (two_hosts_gh(home), home.join("prompts.txt"));
+    let _ = std::fs::remove_file(&prompts);
+    let env = [
+        ("PROOFKIN_GH", gh.as_os_str()),
+        ("PLAN_BRIDGE_PLAN", OsStr::new(plan)),
+        ("PLAN_BRIDGE_PROMPTS", prompts.as_os_str()),
+    ];
+    let drafted = draft_with(home, args, &env);
+    (drafted, std::fs::read_to_string(prompts).ok())
+}
+
+/// A drafted plan's lines without the one that says who drafted it.
+fn plan_lines(drafted: &Drafted) -> Vec<&str> {
+    drafted
+        .stdout
+        .lines()
+        .filter(|line| !line.starts_with("// Drafted by"))
+        .collect()
+}
+
+/// The requests the hosts got: each one's host and the token it was asked with.
+fn requests(home: &Path) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(home.join("gh.log")).unwrap_or_default();
+    log.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|call| !call["query"].is_null())
+        .map(|call| (call["host"].clone(), call["token"].clone()))
+        .map(|(host, token)| {
+            (
+                host.as_str().unwrap().into(),
+                token.as_str().unwrap().into(),
+            )
+        })
+        .collect()
+}
+
+/// However the issue is named, with or without a project, the model reads the one of that host
+/// (never the other host's of the same repository and number), and the plan names that same one
+/// in `track:` or `issue=`, whichever way the model wrote it. Each host is asked with its own
+/// account.
+#[test]
+fn a_draft_reads_its_issue_where_it_is_and_its_plan_names_that_one() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = two_hosts_profile(home.path());
+    save_project(&profile, "shop", &["corp.ghe.com/acme/app"]);
+    let short = "corp.ghe.com/acme/app#497";
+    for (issue, in_shop, corp) in [
+        (ADDRESS, false, true),
+        (short, false, true),
+        (ADDRESS, true, true),
+        (short, true, true),
+        ("acme/app#497", true, true),
+        ("#497", true, true),
+        ("acme/app#497", false, false),
+        ("#497", false, false),
+    ] {
+        let mut args = vec!["--issue", issue];
+        let mut project = Vec::new();
+        if in_shop {
+            args.extend(["--project", "shop"]);
+            project.push("project: shop".to_owned());
+        }
+        let (title, other) = if corp { (CORP, PUBLIC) } else { (PUBLIC, CORP) };
+        let check = |body: &str, code: i32, lines: &[String]| {
+            let plan = [&project[..], &[body.to_owned()]].concat().join("\n");
+            let (drafted, prompts) = draft_for_issue(home.path(), &args, &plan);
+            let at = format!("{issue} {in_shop} {body}\n{}", drafted.stderr);
+            assert_eq!(drafted.code, Some(code), "{at}");
+            assert_eq!(plan_lines(&drafted), [&project[..], lines].concat(), "{at}");
+            let prompts = prompts.expect("a model ran");
+            assert!(prompts.contains(title), "{at}");
+            assert!(!prompts.contains(other), "{at}");
+        };
+
+        let named = if corp { short } else { "acme/app#497" };
+        let sign_off = "ok approve @me Ship it?";
+        check(
+            &format!("track: acme/app#497\n{sign_off}"),
+            0,
+            &[format!("track: {named}"), sign_off.to_owned()],
+        );
+        for written in ["acme/app#497", "#497"] {
+            // The tracker without a project is github.com's acme/app, where both name its issue.
+            let named = if corp { short } else { written };
+            let tracker = (corp && !in_shop).then(|| "tracker: corp.ghe.com/acme/app".to_owned());
+            let step = format!("fix @ghost:app issue={named} Fix it");
+            let lines: Vec<String> = tracker.into_iter().chain([step]).collect();
+            // ghost isn't connected: the plan's only error a draft can't fix.
+            check(&format!("fix @ghost:app issue={written} Fix it"), 1, &lines);
+        }
+    }
+    let asked = requests(home.path());
+    assert!(!asked.is_empty());
+    for (host, token) in asked {
+        let own = match host.as_str() {
+            "corp.ghe.com" => "corp-token",
+            _ => "gh-token",
+        };
+        assert_eq!(token, own, "{host}");
+    }
+}
+
+/// An issue that could be in several of the project's repositories is asked about, each one
+/// listed as the reference to write, before a model runs or a host is asked.
+#[test]
+fn a_draft_asks_which_issue_when_its_project_doesnt_settle_it() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = two_hosts_profile(home.path());
+    save_project(&profile, "pair", &["corp.ghe.com/acme/app", "acme/site"]);
+    let both = ["corp.ghe.com/acme/app", "github.com/acme/app"];
+    save_project(&profile, "twins", &both);
+    let hosts = ["corp.ghe.com/acme/app#497", "github.com/acme/app#497"];
+    for (project, issue, options) in [
+        (
+            "pair",
+            "#497",
+            ["corp.ghe.com/acme/app#497", "acme/site#497"],
+        ),
+        ("twins", "#497", hosts),
+        ("twins", "acme/app#497", hosts),
+    ] {
+        let args = ["--issue", issue, "--project", project];
+        let (drafted, prompts) = draft_for_issue(home.path(), &args, "ok approve @me Ship it?");
+        let said = &drafted.stderr;
+        assert_ne!(drafted.code, Some(0), "{project} {issue}: {said}");
+        assert_eq!(drafted.stdout, "", "{project} {issue}");
+        assert!(said.contains("write which issue you mean"), "{said}");
+        for option in options {
+            assert!(said.contains(option), "{project} {issue}: {said}");
+        }
+        assert_eq!(prompts, None, "{project} {issue}: a model ran");
+    }
+    assert_eq!(requests(home.path()), []);
+}
+
+/// The plan for a private issue isn't tracked in the profile's public tracker, though the model
+/// says so: it goes to the issue's own repository, on another host or on the tracker's.
+#[test]
+fn a_private_issues_plan_is_never_tracked_in_a_public_repository() {
+    let home = tempfile::tempdir().unwrap();
+    two_hosts_profile(home.path());
+    let hosts = serde_json::json!({
+        "github.com": { "accounts": { "alice": "gh-token" }, "repos": {
+            "acme/app": { "visibility": "PUBLIC", "issues": {} },
+            "acme/secret": { "visibility": "PRIVATE", "issues": {
+                "497": { "title": "Move the vault" },
+            } },
+        } },
+        "corp.ghe.com": { "accounts": { "alice_corp": "corp-token" }, "repos": {
+            "acme/app": { "visibility": "PRIVATE", "issues": { "497": { "title": CORP } } },
+        } },
+    });
+    std::fs::write(home.path().join("hosts.json"), hosts.to_string()).unwrap();
+    for repo in ["corp.ghe.com/acme/app", "acme/secret"] {
+        let issue = format!("{repo}#497");
+        let args = ["--issue", issue.as_str()];
+        let run = format!("tracker: acme/app\ntrack: {issue}\nok approve @me Ship it?");
+        let (drafted, _) = draft_for_issue(home.path(), &args, &run);
+        assert_eq!(drafted.code, Some(0), "{issue}: {}", drafted.stderr);
+        assert_eq!(
+            plan_lines(&drafted),
+            [
+                format!("track: {issue}").as_str(),
+                "ok approve @me Ship it?"
+            ]
+        );
+
+        let step = format!("fix @ghost:app issue={issue} Fix it");
+        let plan = format!("tracker: acme/app\n{step}");
+        let (drafted, _) = draft_for_issue(home.path(), &args, &plan);
+        assert_eq!(
+            plan_lines(&drafted),
+            [format!("tracker: {repo}"), step],
+            "{}",
+            drafted.stderr
+        );
+    }
+}
+
+/// When the owner mapped the private issue's repository to no tracker, its plan isn't tracked,
+/// and says which issue it is for and why.
+#[test]
+fn a_private_issues_plan_that_no_tracker_may_have_says_why_it_isnt_tracked() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = two_hosts_profile(home.path());
+    RepoTrackers::update(&profile, |trackers| {
+        trackers.map(corp_app(), TrackerRef::Off, None);
+        Ok(())
+    })
+    .unwrap();
+    let plan = "tracker: acme/app\ntrack: acme/app#497\nok approve @me Ship it?";
+    let (drafted, _) = draft_for_issue(home.path(), &["--issue", ADDRESS], plan);
+    assert_eq!(drafted.code, Some(0), "{}", drafted.stderr);
+    assert_eq!(
+        plan_lines(&drafted),
+        [
+            "// Not tracked on GitHub: the plan is for corp.ghe.com/acme/app#497, and the owner \
+             mapped corp.ghe.com/acme/app to no tracker (off)",
+            "track: off",
+            "ok approve @me Ship it?",
+        ]
     );
 }
 

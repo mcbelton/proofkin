@@ -216,6 +216,7 @@ impl Run {
     /// the tasks sent from now on carry (see [`IssueRefs`]), and its issues as kept for a
     /// restart (see [`Tracking::set_keep`]).
     pub(super) fn share(&self, plan: &Plan) {
+        self.refs.on_host(&self.tracker.config.host);
         self.refs.set(issue_refs(plan, self));
         self.kept.github(self);
     }
@@ -258,20 +259,10 @@ impl Run {
         let plan_id = info.plan;
         let hide = tracker.config.hide_plan_details;
         let repo = &tracker.config.repo;
-        let issue_repo = |issue: &NamedIssue| {
-            issue
-                .repo()
-                .filter(|name| !name.eq_ignore_ascii_case(repo))
-                .unwrap_or(repo)
-                .to_owned()
-        };
-        let wanted = plan
-            .steps
-            .iter()
-            .filter_map(|step| step.issue.as_ref())
-            .chain(plan.run_issue())
-            .map(|issue| (issue_repo(issue), issue.number()))
-            .collect::<Vec<_>>();
+        let places = &info.repos.issues;
+        let named = places.on_host_of(plan, &tracker.config.repository())?;
+        let run_issue = plan.run_issue().map(|issue| (repo.clone(), issue.number()));
+        let wanted: Vec<(String, u64)> = named.values().cloned().chain(run_issue).collect();
         let existing = tracker
             .issues_by_repo(wanted.iter().map(|(repo, number)| (repo.as_str(), *number)))
             .await?;
@@ -324,8 +315,8 @@ impl Run {
         let mut taken = Vec::new();
         let run_name = run_name_first(plan_id, run_id);
         for step in &plan.steps {
-            if let Some(named) = &step.issue {
-                let issue = &existing[issue_repo(named).as_str()][&named.number()];
+            if let Some((slug, number)) = named.get(&step.id) {
+                let issue = &existing[slug.as_str()][number];
                 claim.register(issue, true);
                 let parent_repo = issue.parent_repo.as_deref().unwrap_or(&issue.repo);
                 match issue.parent {
@@ -566,7 +557,7 @@ impl Run {
             }
         }
         let (plan_issues, comments) =
-            texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+            texts::PlanIssues::of(&tracker, plan, places, &steps, &mut problems).await;
         let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
         // Found In progress with no run here working on it, it had none (#2523).
         let before = run_issue
@@ -1984,9 +1975,9 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{
         CROSS_REPO_PLAN, Fake, FakeIssue, PLAN, config, cross_repository_fake, done, evidence,
-        problems, running, said_by_tracking,
+        problems, running, said_by_tracking, two_hosts_fakes, two_hosts_profile,
     };
-    use crate::tracker::tracking::start_with;
+    use crate::tracker::tracking::{start_planned, start_with, take_up_with};
     use std::sync::Mutex;
 
     fn merged() -> StepState {
@@ -2034,6 +2025,7 @@ mod tests {
             "worker",
             Some("acme/app"),
             &tracking.refs,
+            None,
         );
         let body =
             crate::pulls::description(&refs, "acme/app", &crate::pulls::Asked::default(), &[]);
@@ -2112,6 +2104,162 @@ mod tests {
             assert!(saved.close_problems.iter().any(|p| p.contains(why)));
             assert!(saved.warnings(0).any(|p| p.contains(why)));
             assert!(report.contains(why), "{report}");
+        }
+    }
+
+    const CORP: &str = "corp.ghe.com/acme/app";
+
+    /// What `plan`'s run by `profile` tells its tracking.
+    fn info_of(profile: &Profile, plan: &Plan) -> PlanInfo {
+        PlanInfo {
+            repos: work_repositories(profile, plan, &[], &SquadStore::default()),
+            ..PlanInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_reads_updates_and_closes_its_steps_issue_on_its_own_host_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        crate::project::tests::save_shop(&profile, &[CORP], None);
+        for form in ["#497", "acme/app#497", "corp.ghe.com/acme/app#497"] {
+            let [github, corp] = two_hosts_fakes();
+            let text = format!(
+                "project: shop\nfix @worker:app issue={form} Fix it\nship after fix pr @worker:app"
+            );
+            let plan = Plan::parse(&text).unwrap();
+            let info = info_of(&profile, &plan);
+            let (_, own) = Slot::for_run(&profile, &plan, &info.repos)
+                .unwrap()
+                .unwrap();
+            let api = match own.host.as_str() {
+                "corp.ghe.com" => corp.clone(),
+                _ => github.clone(),
+            };
+            let tracking = start_planned(api, own, &plan, "r1", "boss", None, &info)
+                .await
+                .unwrap();
+
+            let told = crate::plan::issue_section(&plan.steps[0], &tracking.texts.get("fix"));
+            for part in ["Rotate the corp signing keys", "The corp.ghe.com comment."] {
+                assert!(told.contains(part), "{form}: {told}");
+            }
+            assert!(!told.contains("Cache the public pages"), "{form}: {told}");
+            let issue = &tracking.tracked.steps["fix"];
+            assert_eq!(issue.url, "https://corp.ghe.com/acme/app/issues/497");
+            assert_eq!(corp.calls("addSubIssue")[0]["subIssueId"], "I497");
+
+            // A pull request names it, and the run's other issues, on their host only.
+            let fixed = done("worker", Some(evidence(Some("abc"))));
+            let states = BTreeMap::from([("fix".to_owned(), fixed.clone())]);
+            let (ship, refs) = (&plan.steps[1], &tracking.refs);
+            let places = Some(&info.repos.issues);
+            let pull = |repo| {
+                crate::plan::pr_task_issues(&plan, ship, &states, "worker", repo, refs, places)
+            };
+            assert!(pull(Some(CORP)).contains(&"acme/app#497".to_owned()));
+            assert_eq!(pull(Some("acme/app")), Vec::<String>::new(), "{form}");
+
+            tracking.update("fix", &fixed);
+            tracking.update("ship", &merged());
+            let states = BTreeMap::from([("fix".into(), fixed), ("ship".into(), merged())]);
+            let mut record = RunRecord::new("boss", "id", &text, &plan, &states, 0);
+            record.id = "r1".into();
+            tracking.finish(&record).await;
+            let comments = corp.calls("addComment");
+            assert!(comments.iter().any(|c| c["subjectId"] == "I497"), "{form}");
+            assert!(!corp.open(497), "{form}");
+            assert!(github.open(497));
+            assert_eq!(github.calls.lock().unwrap().len(), 0, "{form}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_on_one_host_never_writes_to_the_issue_of_the_same_name_on_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        let [github, _] = two_hosts_fakes();
+        let plan = Plan::parse("fix @worker:app issue=corp.ghe.com/acme/app#497 Fix it").unwrap();
+        let info = info_of(&profile, &plan);
+        // With no board, which connecting would set up.
+        let unboarded = TrackerConfig {
+            project: None,
+            ..config()
+        };
+        let own = unboarded.clone();
+        let begun = start_planned(github.clone(), own, &plan, "r1", "boss", None, &info);
+        let err = begun.await.err().unwrap();
+        let text = format!("{err:#}");
+        assert!(text.contains("is in corp.ghe.com/acme/app"), "{text}");
+        assert_eq!(github.calls.lock().unwrap().len(), 0);
+
+        // One a stopped run kept isn't updated either, and the run says so.
+        let on = |host: &str| IssueRef {
+            number: 497,
+            url: format!("https://{host}/acme/app/issues/497"),
+        };
+        let made = FakeIssue {
+            number: 5,
+            open: true,
+            ..FakeIssue::default()
+        };
+        github.issues.lock().unwrap().insert(5, made);
+        let tracked = TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(IssueRef {
+                number: 5,
+                url: "https://github.com/acme/app/issues/5".into(),
+            }),
+            steps: BTreeMap::from([("fix".to_owned(), on("corp.ghe.com"))]),
+            ..TrackedRun::default()
+        };
+        let api = github.clone();
+        let taken = take_up_with(api, unboarded, &plan, "r2", "boss", None, &tracked, &info);
+        let tracking = taken.await.unwrap();
+        tracking.update("fix", &done("worker", None));
+        let states = BTreeMap::from([("fix".to_owned(), done("worker", None))]);
+        let run = RunRecord::new("boss", "id", "", &plan, &states, 0);
+        let after = tracking.finish(&run).await;
+        let said = "step fix's issue https://corp.ghe.com/acme/app/issues/497 isn't on github.com";
+        assert!(
+            after.problems.iter().any(|p| p.starts_with(said)),
+            "{after:?}"
+        );
+        assert!(github.open(497));
+        let calls = github.calls.lock().unwrap();
+        let touched = calls.iter().any(|(_, v)| v.to_string().contains("I497"));
+        assert!(!touched, "{calls:?}");
+    }
+
+    #[test]
+    fn an_untracked_pull_request_closes_its_steps_issue_only_on_that_issues_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        let states = BTreeMap::from([(
+            "fix".to_owned(),
+            done("worker", Some(evidence(Some("abc")))),
+        )]);
+        let closes = |form: &str, repo: &str| {
+            let text = format!(
+                "project: shop\ntrack: off\nfix @worker:app issue={form} Fix it\n\
+                 ship after fix pr @worker:app"
+            );
+            let plan = Plan::parse(&text).unwrap();
+            let places = info_of(&profile, &plan).repos.issues;
+            let (ship, refs) = (&plan.steps[1], IssueRefs::default());
+            let (repo, places) = (Some(repo), Some(&places));
+            crate::plan::pr_task_issues(&plan, ship, &states, "worker", repo, &refs, places)
+        };
+        // The project says where a short form is, wherever the folder is.
+        crate::project::tests::save_shop(&profile, &[CORP], None);
+        for form in ["#497", "acme/app#497", "corp.ghe.com/acme/app#497"] {
+            assert_eq!(closes(form, CORP), ["acme/app#497"], "{form}");
+            assert!(closes(form, "acme/app").is_empty(), "{form}");
+        }
+        // One that could be in several repositories closes none.
+        crate::project::tests::save_shop(&profile, &[CORP, "github.com/acme/app"], None);
+        for repo in [CORP, "acme/app"] {
+            assert!(closes("#497", repo).is_empty(), "{repo}");
         }
     }
 

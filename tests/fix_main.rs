@@ -398,7 +398,7 @@ impl Boss for FakeBoss {
             plan: id,
             run: run.clone(),
             priority: plan.priority(),
-            issues: fix_main::plan_issues(&plan, None),
+            issues: named_issues(&plan),
         });
         Ok((id, run))
     }
@@ -1546,8 +1546,17 @@ fn other_plan(text: &str) -> LivePlan {
         plan: 9,
         run: "run-9".into(),
         priority: plan.priority(),
-        issues: fix_main::plan_issues(&plan, Some("acme/app")),
+        issues: named_issues(&plan),
     }
+}
+
+/// The issues `plan` names, as the boss gives them: a bare number is of acme/app.
+fn named_issues(plan: &Plan) -> Vec<(String, u64)> {
+    let steps = plan.steps.iter().filter_map(|step| step.issue.as_ref());
+    let named = plan.run_issue().into_iter().chain(steps);
+    named
+        .map(|issue| (issue.repo().unwrap_or("acme/app").into(), issue.number()))
+        .collect()
 }
 
 /// What issue #7 says once, when plan 9 works on it already.

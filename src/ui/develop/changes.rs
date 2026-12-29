@@ -2,6 +2,7 @@
 //! unless the lead may act on its own, and carrying it out and recording it.
 
 use super::*;
+use crate::tracker::{ResolvedIssue, TrackerConfig, TrackerRef};
 
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_LABELS: usize = 10;
@@ -257,7 +258,11 @@ impl Change {
                     ),
                 };
                 let number = number_value(number).context("give its number, as in 12")?;
-                let repo = repo_arg(args)?.map(str::to_owned);
+                let repo = match kind {
+                    after::ItemKind::Issue => github::issue_repo_arg(args)?,
+                    after::ItemKind::PullRequest => repo_arg(args)?,
+                }
+                .map(str::to_owned);
                 Ok(Self::RunPlanAfter(
                     text,
                     after::Trigger { kind, repo, number },
@@ -447,8 +452,9 @@ fn run_arg(args: &Value) -> Result<String> {
 /// A change tool's call: refused first when the session keeps watch and the change is one it
 /// never makes (see [`never`]), whatever its mode; a plan is checked (refused with its errors).
 /// Then it is made at once when the session lets the lead act on its own (never a release
-/// tool's, a change to the owner's decisions, nor a plan that runs on another person's peers:
-/// those always ask); else the owner is asked, which ends the turn. A review of a pull request
+/// tool's, a change to the owner's decisions, a plan that runs on another person's peers, nor
+/// words that go where a private issue the session read may not, see [`private_words`]: those
+/// always ask); else the owner is asked, which ends the turn. A review of a pull request
 /// that merged or closed meanwhile isn't posted: the owner is offered to file its findings as
 /// an issue instead, which always asks (#2339, see [`holds::offer`]).
 pub(super) async fn change_or_ask(
@@ -471,8 +477,7 @@ pub(super) async fn change_or_ask(
         _ => None,
     };
     let warnings = if let Some(text) = plan {
-        s.agent.settle_peers().await;
-        refuse_errors(&super::plan_check(s, text).await)?
+        refuse_errors(&checked_plan(s, tools, text).await?)?
     } else {
         Vec::new()
     };
@@ -487,7 +492,8 @@ pub(super) async fn change_or_ask(
     } else {
         Vec::new()
     };
-    if on_its_own && others.is_empty() {
+    let private = private_words(s, tools, &change).await?;
+    if on_its_own && others.is_empty() && private.is_none() {
         let done = match carry_out(s, &tools.origin, &change, args).await {
             Ok(done) => done,
             // It merged or closed after it was read above.
@@ -515,12 +521,14 @@ pub(super) async fn change_or_ask(
         .map(|name| format!("@{name}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut why = (!others.is_empty()).then(|| {
-        format!(
+    let mut reasons = Vec::new();
+    if !others.is_empty() {
+        reasons.push(format!(
             "It runs on another person's peer ({named}): a plan the lead makes or changes for \
              other people's peers waits for you, even in a session that acts on its own."
-        )
-    });
+        ));
+    }
+    reasons.extend(private.clone());
     // Keep check text on the card, out of the summary repeated in the owner's answer.
     let mut notice = String::new();
     if !releases && !warnings.is_empty() {
@@ -530,10 +538,7 @@ pub(super) async fn change_or_ask(
             list = format!("{list}\n\nWhy the lead kept them: {note}");
         }
         notice = format!("\n{}", crate::boundary::wrap("plan check", &list));
-        why = Some(match why {
-            Some(reason) => format!("{reason}\n\n{list}"),
-            None => list,
-        });
+        reasons.push(list);
     }
     ask_owner(
         tools,
@@ -543,7 +548,7 @@ pub(super) async fn change_or_ask(
             arguments: args.clone(),
             summary: summary.clone(),
             state: Decision::Waiting,
-            why,
+            why: (!reasons.is_empty()).then(|| reasons.join("\n\n")),
             note: None,
             outcome: None,
             decided_ms: None,
@@ -561,6 +566,10 @@ pub(super) async fn change_or_ask(
             " A plan that runs on another person's peer ({named}) always asks first, even when \
              you act on your own."
         )
+    } else if private.is_some() && tools.mode == Mode::OnItsOwn {
+        " What goes to a tracker that the text of a private issue this session read stays out \
+         of always asks first, even when you act on your own."
+            .to_owned()
     } else {
         String::new()
     };
@@ -568,6 +577,95 @@ pub(super) async fn change_or_ask(
         "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
          answer will be your next message.{notice}"
     )))
+}
+
+/// The plan check of `text`, a plan of `tools`' session. An error when an issue it names isn't
+/// the session's (see [`github::check_plans_issues`]).
+pub(super) async fn checked_plan(
+    s: &Arc<Shared>,
+    tools: &ToolSession,
+    text: &str,
+) -> Result<Value> {
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let project = tools.origin.project.as_deref();
+    github::check_plans_issues(&s.profile_now(), project, &s.agent.peers(), &squads, text)?;
+    Ok(super::plan_check(s, text).await)
+}
+
+/// Why the owner sees `change` before it is made, even in a session that acts on its own: its
+/// words go to a tracker that the text of a private issue the session read may not go to
+/// (#4430, see [`ResolvedIssue::kept_out_of`]). None for other changes. Whether they tell of
+/// the issue is the owner's to judge.
+async fn private_words(s: &Shared, tools: &ToolSession, change: &Change) -> Result<Option<String>> {
+    let profile = s.profile_now();
+    let Some(tracker) = writes_in(s, tools, &profile, change) else {
+        return Ok(None);
+    };
+    let github = s.develop.github();
+    for issue in issues_read(tools, &profile)? {
+        if let Some(why) = github.kept_out_of(&profile, &issue, &tracker).await {
+            return Ok(Some(format!(
+                "This session read {issue}, whose text may not go to {tracker}: {why}. Approve \
+                 this only if it says nothing of that issue; it waits for you even in a session \
+                 that acts on its own."
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The issues `tools`' session read with `read_issue`, in this turn or an earlier one: the first
+/// of each repository.
+fn issues_read(tools: &ToolSession, profile: &Profile) -> Result<Vec<ResolvedIssue>> {
+    let session = Sessions::of(profile).get(&tools.session)?;
+    let earlier = session.iter().flat_map(|session| &session.messages);
+    let this_turn = tools.calls();
+    let mut repos = HashSet::new();
+    Ok(earlier
+        .flat_map(|message| &message.tools)
+        .chain(this_turn.so_far())
+        .filter_map(|call| github::issue_read(profile, call))
+        .filter(|issue| repos.insert(issue.repo.to_string().to_ascii_lowercase()))
+        .collect())
+}
+
+/// Where `change` posts the lead's words: the tracker a new issue goes to or its plan's run is
+/// tracked in, or the repository of the issue it closes with a note or of the pull request it
+/// reviews. None when it posts none, or that isn't known.
+fn writes_in(
+    s: &Shared,
+    tools: &ToolSession,
+    profile: &Profile,
+    change: &Change,
+) -> Option<TrackerRef> {
+    let (host, repo) = match change {
+        Change::FileIssue(issue) => {
+            let config = TrackerConfig::for_kind(profile, issue.kind).ok()??;
+            (config.host, config.repo)
+        }
+        Change::RunPlan(text) | Change::RunPlanAfter(text, _) => {
+            let plan = Plan::parse(text).ok()?;
+            let squads = s.squads.lock().unwrap().clone();
+            let peers = s.agent.peers();
+            let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
+            return crate::tracker::tracked_in(profile, &plan, &repos).ok()?;
+        }
+        Change::ReviewPullRequest { repo, .. } => {
+            let repo = github::linked(profile, &tools.folder, repo.as_deref()).ok()?;
+            (repo.host, repo.slug)
+        }
+        Change::Upkeep(upkeep::Upkeep::Close {
+            repo,
+            note: Some(_),
+            ..
+        }) => {
+            let repo = github::issue_repository(profile, repo.as_deref())?;
+            (repo.host, repo.slug)
+        }
+        _ => return None,
+    };
+    Some(TrackerRef::Github { host, repo })
 }
 
 /// Makes `approval` the change `tools`' turn asks the owner to approve: refused when it asked

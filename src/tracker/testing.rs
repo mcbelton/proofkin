@@ -175,6 +175,8 @@ pub(super) struct Fake {
     /// What the agent's hub publishes as issues' comments are next read, as a comment added
     /// meanwhile.
     pub(super) comment_during_read: Mutex<Option<crate::github_events::GithubEvent>>,
+    /// The host it is (none: github.com).
+    pub(super) host: Option<&'static str>,
 }
 
 /// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
@@ -633,6 +635,26 @@ impl Fake {
 #[async_trait]
 impl Api for Fake {
     async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
+        let mut reply = self.answer(query, variables)?;
+        if let Some(host) = self.host {
+            let data = reply.data.to_string();
+            let own = data.replace("https://github.com/", &format!("https://{host}/"));
+            reply.data = serde_json::from_str(&own)?;
+        }
+        Ok(reply)
+    }
+
+    fn pacer(&self) -> Option<Arc<Pacer>> {
+        self.pacer.clone()
+    }
+
+    fn working(&self) -> &WorkingIssues {
+        &self.working
+    }
+}
+
+impl Fake {
+    fn answer(&self, query: &str, variables: Value) -> Result<Reply> {
         let name = query
             .split(['(', '{'])
             .next()
@@ -1042,14 +1064,6 @@ impl Api for Fake {
             retry_after: None,
         })
     }
-
-    fn pacer(&self) -> Option<Arc<Pacer>> {
-        self.pacer.clone()
-    }
-
-    fn working(&self) -> &WorkingIssues {
-        &self.working
-    }
 }
 
 pub(super) fn config() -> TrackerConfig {
@@ -1065,6 +1079,109 @@ pub(super) fn config() -> TrackerConfig {
         hide_plan_details: false,
         new_issues: NewIssues::default(),
     }
+}
+
+/// The fake gh of two GitHub hosts that both have acme/app#497
+/// (tests/fixtures/issue_hosts_gh.cjs, whose top says what each host has), its calls and its
+/// own hosts.json in `dir`.
+pub(crate) fn two_hosts_gh(dir: &Path) -> crate::repo_account::Cli {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("issue_hosts_gh.cjs");
+    let log = dir.join("gh.log");
+    crate::repo_account::Cli::with_program(
+        "node",
+        vec![script.display().to_string(), log.display().to_string()],
+    )
+}
+
+/// The host and the account's token of each call [`two_hosts_gh`] got in `dir`, but the ones
+/// that read a token: a host that isn't here got no request.
+pub(crate) fn two_hosts_asked(dir: &Path) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(dir.join("gh.log")).unwrap_or_default();
+    let text = |call: &Value, field: &str| call[field].as_str().unwrap_or_default().to_owned();
+    log.lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| call["args"][0] != "auth")
+        .map(|call| (text(&call, "host"), text(&call, "token")))
+        .collect()
+}
+
+/// Profile boss of [`linked_profile`], whose corp.ghe.com/acme/app is connected as alice_corp:
+/// both of [`two_hosts_gh`]'s accounts.
+pub(crate) fn two_hosts_profile(dir: &Path) -> Profile {
+    let profile = linked_profile(dir);
+    let app = crate::repo_account::RepoRef {
+        host: "corp.ghe.com".into(),
+        slug: "acme/app".into(),
+    };
+    connect(&profile, app, "alice_corp");
+    profile
+}
+
+/// A profile signed in to github.com as alice, linked to acme/app there (the existing link).
+pub(crate) fn linked_profile(dir: &Path) -> Profile {
+    let mut profile = Profile::open_in(dir, "boss").unwrap();
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "alice".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    link_app(&profile);
+    profile
+}
+
+/// Links `profile`'s tracker to github.com/acme/app.
+pub(crate) fn link_app(profile: &Profile) {
+    config().save(&profile.tracker_path()).unwrap();
+}
+
+/// Issue 497 of acme/app on each host of [`two_hosts_gh`], for runs that write to it:
+/// github.com's, then corp.ghe.com's.
+pub(super) fn two_hosts_fakes() -> [Arc<Fake>; 2] {
+    let on = |host, title: &str, comment: &str| {
+        let issue = FakeIssue {
+            number: 497,
+            title: title.into(),
+            open: true,
+            comments: vec![(comment.into(), true)],
+            ..FakeIssue::default()
+        };
+        Arc::new(Fake {
+            issues: Mutex::new(BTreeMap::from([(497, issue)])),
+            host: Some(host),
+            ..Fake::default()
+        })
+    };
+    [
+        on(
+            "github.com",
+            "Cache the public pages",
+            "The github.com comment.",
+        ),
+        on(
+            "corp.ghe.com",
+            "Rotate the corp signing keys",
+            "The corp.ghe.com comment.",
+        ),
+    ]
+}
+
+/// Connects `repo` to `profile` with gh's account `user` on its host.
+pub(crate) fn connect(profile: &Profile, repo: crate::repo_account::RepoRef, user: &str) {
+    use crate::repo_account::{Connected, RepoAccount, RepoAccounts};
+
+    let mut accounts = RepoAccounts::load(&profile.dir).unwrap();
+    accounts.accounts.push(Connected {
+        repo,
+        account: RepoAccount::GhAuth { user: user.into() },
+    });
+    write_atomic(
+        &RepoAccounts::path(&profile.dir),
+        &serde_json::to_vec_pretty(&accounts).unwrap(),
+    )
+    .unwrap();
 }
 
 /// `body` as a run's tracking comments it, marked as its own (see [`tracking_comment`]).

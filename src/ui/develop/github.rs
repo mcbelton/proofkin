@@ -4,11 +4,21 @@
 //! listed even when its diff is cut (the first page of their list, when it is long), and one
 //! at a time, a page at a time, with [`READ_FILE`], which lists them all too and reads their
 //! whole diff a page at a time (issue #2406).
+//!
+//! In a project's session, the issue a tool names is the one the project says (#4430, see
+//! [`issue_args`]), read and closed on its own host with the account connected to its
+//! repository.
 
 use std::num::NonZeroU64;
 
 use super::*;
 use crate::attachments::links::Reader;
+use crate::plan::{NamedIssue, SquadStore, Wait};
+use crate::project::ProjectStore;
+use crate::repo_account::{Cli, RepoRef};
+use crate::tracker::{
+    ISSUE_FORMS, IssueRead, IssueResolver, ResolvedIssue, Slot, TrackerConfig, TrackerRef,
+};
 
 /// How much of a pull request's diff and body the model reads, in characters: the diff less
 /// when the rest of `read_pull_request`'s answer leaves it less room in a tool's result.
@@ -41,7 +51,368 @@ const CUT_MARK: &str = "[... cut here: diff_note says where, and how to read the
 /// redacted.
 const ROOM_KEPT: usize = MAX_LEFT_OUT_CHARS + 2_000;
 
-/// What the lead tools read of GitHub: the tracker's board and issues, and pull requests.
+/// The arguments of tool `tool`'s call with `args` in a session of `project`, their issue
+/// written as its number and its repository (`repo`), with the issue they name, unless nothing
+/// here says where it is (#4430). The model may write it in any of [`ISSUE_FORMS`].
+///
+/// In a project it is the issue [`IssueResolver`] says, and its repository is written with its
+/// host. So is one whose reference names its host, in any session. An error when the project
+/// doesn't settle which repository it is in, or no account can read it: GitHub isn't asked.
+/// Without a project, `#N` stays the tracker's, and `owner/repo#N` that repository's on the
+/// profile's GitHub host.
+pub(super) fn issue_args(
+    profile: &Profile,
+    project: Option<&str>,
+    peers: &[PeerInfo],
+    tool: &str,
+    args: &Value,
+) -> Result<(Value, Option<ResolvedIssue>)> {
+    let keys: &[&str] = match tool {
+        "read_issue" => &["issue", "number"],
+        "close_issue" => &["number"],
+        "run_plan_after" => &["issue"],
+        _ => &[],
+    };
+    let mut given = keys
+        .iter()
+        .filter_map(|key| args.get(*key).filter(|value| !value.is_null()));
+    let Some(first) = given.next() else {
+        // The tool says what is missing.
+        return Ok((args.clone(), None));
+    };
+    let named = named_issue(first, args)?;
+    if let Some(second) = given.next()
+        && named_issue(second, args)? != named
+    {
+        bail!("give the issue once: issue says {first}, and number says {second}");
+    }
+    let resolved = if project.is_some() || named.host().is_some() {
+        let project = project
+            .map(|name| {
+                let store = ProjectStore::load(&profile.projects_path())?;
+                store.find(name).cloned()
+            })
+            .transpose()?;
+        let resolver = IssueResolver::new(profile, project.as_ref(), peers)?;
+        resolver.place(&named).with_context(|| {
+            format!("{named} doesn't say which repository: unless the owner said, ask them which")
+        })?;
+        Some(resolver.resolve(&named)?)
+    } else {
+        None
+    };
+    let repo = match &resolved {
+        Some(issue) => Some(issue.repo.to_string()),
+        None => named.repo().map(str::to_owned),
+    };
+    let mut args = args.clone();
+    if let Some(fields) = args.as_object_mut() {
+        let key = if tool == "run_plan_after" {
+            "issue"
+        } else {
+            fields.remove("issue");
+            "number"
+        };
+        fields.insert(key.to_owned(), json!(named.number()));
+        if let Some(repo) = repo {
+            fields.insert("repo".to_owned(), json!(repo));
+        }
+    }
+    let (args, issue) = (args, resolved.or_else(|| read_here(profile, &named)));
+    Ok((args, issue))
+}
+
+/// The issue `read_issue` reads for `named`, which names no host, in a session without a
+/// project: see [`issue_repository`].
+fn read_here(profile: &Profile, named: &NamedIssue) -> Option<ResolvedIssue> {
+    Some(ResolvedIssue {
+        repo: issue_repository(profile, named.repo())?,
+        number: named.number(),
+    })
+}
+
+/// The repository of an issue whose tool names it `repo`, as [`issue_args`] writes it: on the
+/// host it names, else on the profile's GitHub host; without one, this agent's tracker. None
+/// when that isn't known here.
+pub(super) fn issue_repository(profile: &Profile, repo: Option<&str>) -> Option<RepoRef> {
+    if let Some(issue) = on_host(repo, 0) {
+        return Some(issue.repo);
+    }
+    let config = TrackerConfig::for_board(profile, repo, Slot::Main).ok()?;
+    Some(config.repository())
+}
+
+/// The issue that `call`, as its turn's list keeps it, read with `read_issue`: the one its
+/// answer names first (see [`read_on_host`]), else the one its arguments name (see
+/// [`read_here`]). None for any other call, and for one that failed.
+pub(super) fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
+    if call.name != "read_issue" || call.error {
+        return None;
+    }
+    let first = call.result.trim_start().strip_prefix('{')?.trim_start();
+    if let Some(issue) = first.strip_prefix("\"issue\":") {
+        let issue = String::deserialize(&mut serde_json::Deserializer::from_str(issue)).ok()?;
+        let (repo, number) = issue.rsplit_once('#')?;
+        return on_host(Some(repo), number.parse().ok()?);
+    }
+    let args = &call.arguments;
+    let given = ["issue", "number"]
+        .iter()
+        .find_map(|key| args.get(*key).filter(|value| !value.is_null()))?;
+    read_here(profile, &named_issue(given, args).ok()?)
+}
+
+/// Refuses plan `text`, written in a session of `project`, when it has no `project:` line and an
+/// issue it names without a host is another one than with it (#4430): `#N` would be in this
+/// agent's own tracker, while the session means its project's. A plan that doesn't parse has
+/// its own error.
+pub(super) fn check_plans_issues(
+    profile: &Profile,
+    project: Option<&str>,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    text: &str,
+) -> Result<()> {
+    let (Some(name), Ok(plan)) = (project, Plan::parse(text)) else {
+        return Ok(());
+    };
+    if plan.project.is_some() {
+        return Ok(());
+    }
+    let in_project = Plan {
+        project: Some(name.to_owned()),
+        ..plan.clone()
+    };
+    let written = issues_without_host(profile, &plan, peers, squads);
+    let meant = issues_without_host(profile, &in_project, peers, squads);
+    for ((issue, written), (_, meant)) in written.into_iter().zip(meant) {
+        let meant = meant.with_context(|| {
+            format!("the plan names {issue}, and this session plans in project {name}")
+        })?;
+        if !written.is_ok_and(|written| written.same(&meant)) {
+            bail!(
+                "in this session {issue} is {meant}, but not in a plan that names no project: \
+                 start the plan with `project: {name}`, or write the issue with its host"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Each reference of `plan` to an issue that names no host (its `track:`, its steps' `issue=`
+/// and its `wait:` lines, in that order), with the issue it names in the plan.
+fn issues_without_host<'a>(
+    profile: &Profile,
+    plan: &'a Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> Vec<(&'a NamedIssue, Result<ResolvedIssue>)> {
+    let repos = crate::tracker::work_repositories(profile, plan, peers, squads);
+    let waited = |issue: &NamedIssue| -> Result<ResolvedIssue> {
+        let tracker = crate::tracker::plans_tracker(profile, plan, &repos)?
+            .context("no tracker says which repository it is in")?;
+        Ok(ResolvedIssue {
+            repo: RepoRef {
+                slug: issue.repo().unwrap_or(&tracker.slug).to_owned(),
+                host: tracker.host,
+            },
+            number: issue.number(),
+        })
+    };
+    let mut named = Vec::new();
+    if let Some(issue) = plan.run_issue() {
+        let resolver = IssueResolver::for_run_issue(profile, plan, &repos);
+        named.push((issue, resolver.and_then(|resolver| resolver.place(issue))));
+    }
+    for issue in plan.steps.iter().filter_map(|step| step.issue.as_ref()) {
+        let resolver = IssueResolver::for_steps(profile, plan, &repos);
+        named.push((issue, resolver.and_then(|resolver| resolver.place(issue))));
+    }
+    for wait in &plan.waits {
+        if let Wait::Issue(issue) = wait {
+            named.push((issue, waited(issue)));
+        }
+    }
+    named.retain(|(issue, _)| issue.host().is_none());
+    named
+}
+
+/// The issue `value` names, with the repository `args` give beside it (`repo`), if they do.
+fn named_issue(value: &Value, args: &Value) -> Result<NamedIssue> {
+    let repo = issue_repo_arg(args)?;
+    let parse = |text: &str| {
+        crate::tracker::parse_issue_ref(text)?
+            .with_context(|| format!("{text:?} names no issue: write {ISSUE_FORMS}"))
+    };
+    let named = match (changes::number_value(value), value.as_str()) {
+        (Some(number), _) => NamedIssue::Local(number),
+        (None, Some(text)) => parse(text)?,
+        (None, None) => bail!("give the issue as {ISSUE_FORMS}, not {value}"),
+    };
+    let Some(repo) = repo else {
+        return Ok(named);
+    };
+    let (host, slug) = crate::plan::split_tracker_host(repo);
+    let other = |ours: Option<&str>, theirs: Option<&str>| {
+        ours.zip(theirs)
+            .is_some_and(|(ours, theirs)| !ours.eq_ignore_ascii_case(theirs))
+    };
+    if other(named.repo(), Some(slug)) || other(named.host(), host) {
+        bail!("give the issue's repository once: {named} isn't in {repo}");
+    }
+    if named.host().is_some() {
+        return Ok(named);
+    }
+    parse(&format!("{repo}#{}", named.number()))
+}
+
+/// Whether the issue a `run_plan_after` call's `args` name, as the model wrote them, could be
+/// issue `number` of `repo` (`owner/repo`, or `host/owner/repo`): what they leave out could be
+/// its own.
+pub(super) fn may_be_issue(args: &Value, repo: &str, number: u64) -> bool {
+    let value = &args["issue"];
+    let Ok(named) = named_issue(value, args) else {
+        return changes::number_value(value) == Some(number);
+    };
+    let (host, slug) = crate::plan::split_tracker_host(repo);
+    let same = |named: Option<&str>, own: Option<&str>| {
+        named
+            .zip(own)
+            .is_none_or(|(named, own)| named.eq_ignore_ascii_case(own))
+    };
+    named.number() == number && same(named.repo(), Some(slug)) && same(named.host(), host)
+}
+
+/// The repository of an issue a tool's `args` give: `owner/repo`, or `host/owner/repo` for one
+/// on that host.
+pub(super) fn issue_repo_arg(args: &Value) -> Result<Option<&str>> {
+    match args.get("repo").and_then(Value::as_str).map(str::trim) {
+        Some(repo) if crate::plan::valid_tracker_repo(repo) => Ok(Some(repo)),
+        _ => repo_arg(args),
+    }
+}
+
+/// Issue `number` of `repo`, when `repo` names its host (`host/owner/repo`), as [`issue_args`]
+/// writes the issues it resolved.
+fn on_host(repo: Option<&str>, number: u64) -> Option<ResolvedIssue> {
+    let (host, slug) = crate::plan::split_tracker_host(repo?);
+    Some(ResolvedIssue {
+        repo: RepoRef {
+            host: host?.to_owned(),
+            slug: slug.to_owned(),
+        },
+        number,
+    })
+}
+
+/// `read_issue`'s answer of `issue`, read on its host with the account connected to its
+/// repository. How to name it, and where its text may not go, come first: a long text can't push
+/// them out of a tool's result.
+async fn read_on_host(profile: &Profile, cli: &Cli, issue: &ResolvedIssue) -> Result<Value> {
+    let (read, detail) = issue.read_with_detail(profile, cli).await?;
+    let (host, repo) = (&issue.repo.host, &issue.repo);
+    let mut answer = json!({
+        "issue": issue.to_string(),
+        "naming": format!(
+            "Name it {issue}, in your answers and in plans. In its text, #N is {repo}#N, and \
+             owner/repo#N is {host}/owner/repo#N."
+        ),
+        "private": read.private(),
+    });
+    if read.private() {
+        let kept_from = kept_from(profile, cli, &read).await;
+        if !kept_from.is_empty() {
+            answer["keep_its_text_out_of"] = json!(kept_from);
+        }
+    }
+    let Value::Object(mut detail) = serde_json::to_value(detail)? else {
+        bail!("{issue} couldn't be shown");
+    };
+    detail.insert("repo".to_owned(), json!(repo.to_string()));
+    detail.insert(
+        "parent".to_owned(),
+        json!(read.parent.as_ref().map(ToString::to_string)),
+    );
+    detail.insert("comments".to_owned(), json!(read.comments));
+    if let Some(answer) = answer.as_object_mut() {
+        answer.extend(detail);
+    }
+    Ok(answer)
+}
+
+/// The trackers this agent files issues in that the text of private issue `read` may not go to
+/// (see [`IssueRead::may_go_to_tracker`]), each as its repository, a colon and why.
+async fn kept_from(profile: &Profile, cli: &Cli, read: &IssueRead) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for slot in [Slot::Main, Slot::Tasks] {
+        let Ok(Some(config)) = TrackerConfig::load(&slot.path(profile)) else {
+            continue;
+        };
+        let tracker = TrackerRef::Github {
+            host: config.host.clone(),
+            repo: config.repo.clone(),
+        };
+        if let Err(why) = read.may_go_to_tracker(profile, &tracker, cli).await {
+            let line = format!("{}/{}: {why:#}", config.host, config.repo);
+            if !kept.contains(&line) {
+                kept.push(line);
+            }
+        }
+    }
+    kept
+}
+
+/// Whether issue `number` of `slug` is open or how it closed, as `api` says.
+async fn issue_state(
+    api: &crate::tracker::GhApi,
+    slug: &str,
+    number: u64,
+) -> Result<after::ItemState> {
+    use after::ItemState;
+
+    let issue = api
+        .rest("GET", &format!("repos/{slug}/issues/{number}"), None)
+        .await?;
+    if issue.get("pull_request").is_some_and(|p| !p.is_null()) {
+        bail!("{slug}#{number} is a pull request: give it as pull_request");
+    }
+    Ok(
+        match (issue["state"].as_str(), issue["state_reason"].as_str()) {
+            (Some("closed"), Some("not_planned" | "duplicate")) => ItemState::NotPlanned,
+            // An issue closed before GitHub kept reasons has none.
+            (Some("closed"), _) => ItemState::Completed,
+            _ => ItemState::Open,
+        },
+    )
+}
+
+/// [`issue_state`] of `issue` on its host, with its repository as `host/owner/repo`.
+async fn state_on_host(
+    profile: &Profile,
+    cli: &Cli,
+    issue: &ResolvedIssue,
+) -> Result<(String, after::ItemState)> {
+    let api = crate::tracker::issues_api(profile, &issue.repo, cli).await?;
+    let state = issue_state(&api, &issue.repo.slug, issue.number)
+        .await
+        .with_context(|| format!("reading {issue}"))?;
+    Ok((issue.repo.to_string(), state))
+}
+
+/// [`mentions::kinds`] of `repo` on its host, with the account connected to it.
+async fn kinds_on_host(
+    profile: &Profile,
+    cli: &Cli,
+    repo: &RepoRef,
+    numbers: &[u64],
+) -> Result<Vec<(u64, Option<after::ItemKind>)>> {
+    let api = crate::tracker::issues_api(profile, repo, cli).await?;
+    super::mentions::kinds(&api, &repo.slug, numbers).await
+}
+
+/// What the lead tools read of GitHub: the tracker's board and issues, and pull requests. An
+/// issue's `repo` is `owner/name`, or `host/owner/name` for one read on that host with the
+/// account connected to it.
 #[async_trait]
 pub(super) trait LeadGithub: Send + Sync {
     /// The board's items, as `GET /api/tracker/items` gives them.
@@ -49,6 +420,14 @@ pub(super) trait LeadGithub: Send + Sync {
     /// Issue `number` of `repo` (none: the tracker's).
     async fn read_issue(&self, profile: &Profile, repo: Option<&str>, number: u64)
     -> Result<Value>;
+    /// Why the text of `issue`, which the lead read, may not go to `tracker`, if it may not (see
+    /// [`ResolvedIssue::kept_out_of`]).
+    async fn kept_out_of(
+        &self,
+        profile: &Profile,
+        issue: &ResolvedIssue,
+        tracker: &TrackerRef,
+    ) -> Option<String>;
     /// Pull request `number` of `repo`, a linked repository (none: `folder`'s).
     async fn read_pull_request(
         &self,
@@ -132,7 +511,8 @@ pub(super) trait LeadGithub: Send + Sync {
         number: u64,
         comment: &str,
     ) -> Result<String>;
-    /// What each of `numbers` is in `repo`, the tracker's repository (see [`super::mentions`]):
+    /// What each of `numbers` is in `repo`, the tracker's repository or a project's
+    /// (`host/owner/name`, see [`super::mentions`]):
     /// an issue or a pull request, or neither (none), as GitHub says to the profile's GitHub
     /// account. A number GitHub didn't answer for is left out.
     async fn kinds(
@@ -311,6 +691,15 @@ impl LeadGithub for LiveGithub {
             .await
     }
 
+    async fn kept_out_of(
+        &self,
+        profile: &Profile,
+        issue: &ResolvedIssue,
+        tracker: &TrackerRef,
+    ) -> Option<String> {
+        issue.kept_out_of(profile, tracker, &Cli::gh()).await
+    }
+
     async fn board_items(&self, profile: &Profile) -> Result<Value> {
         let tracker = crate::tracker::open(profile, crate::tracker::Slot::Main)
             .await?
@@ -330,6 +719,9 @@ impl LeadGithub for LiveGithub {
         repo: Option<&str>,
         number: u64,
     ) -> Result<Value> {
+        if let Some(issue) = on_host(repo, number) {
+            return read_on_host(profile, &Cli::gh(), &issue).await;
+        }
         let tracker = match repo {
             Some(repo) => {
                 crate::tracker::open_repo(profile, repo, crate::tracker::Slot::Main).await?
@@ -470,8 +862,13 @@ impl LeadGithub for LiveGithub {
         repo: Option<&str>,
         number: u64,
     ) -> Result<(String, after::ItemState)> {
-        use after::{ItemKind, ItemState};
+        use after::ItemKind;
 
+        if kind == ItemKind::Issue
+            && let Some(issue) = on_host(repo, number)
+        {
+            return state_on_host(profile, &Cli::gh(), &issue).await;
+        }
         let (slug, creds) = match (kind, repo) {
             (ItemKind::PullRequest, repo) => {
                 let (repo, creds) = linked_repo(profile, folder, repo)?;
@@ -488,20 +885,7 @@ impl LeadGithub for LiveGithub {
         };
         let api = crate::tracker::GhApi::new(creds);
         let state = match kind {
-            ItemKind::Issue => {
-                let issue = api
-                    .rest("GET", &format!("repos/{slug}/issues/{number}"), None)
-                    .await?;
-                if issue.get("pull_request").is_some_and(|p| !p.is_null()) {
-                    bail!("{slug}#{number} is a pull request: give it as pull_request");
-                }
-                match (issue["state"].as_str(), issue["state_reason"].as_str()) {
-                    (Some("closed"), Some("not_planned" | "duplicate")) => ItemState::NotPlanned,
-                    // An issue closed before GitHub kept reasons has none.
-                    (Some("closed"), _) => ItemState::Completed,
-                    _ => ItemState::Open,
-                }
-            }
+            ItemKind::Issue => issue_state(&api, &slug, number).await?,
             ItemKind::PullRequest => {
                 let pull = api
                     .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
@@ -667,6 +1051,9 @@ impl LeadGithub for LiveGithub {
         number: u64,
         comment: &str,
     ) -> Result<String> {
+        if let Some(issue) = on_host(repo, number) {
+            return issue.close_completed(profile, &Cli::gh(), comment).await;
+        }
         let tracker = match repo {
             Some(repo) => {
                 crate::tracker::open_repo(profile, repo, crate::tracker::Slot::Main).await?
@@ -684,6 +1071,9 @@ impl LeadGithub for LiveGithub {
         repo: &str,
         numbers: &[u64],
     ) -> Result<Vec<(u64, Option<after::ItemKind>)>> {
+        if let Some(any) = on_host(Some(repo), 1) {
+            return kinds_on_host(profile, &Cli::gh(), &any.repo, numbers).await;
+        }
         let path = crate::tracker::Slot::Main.path(profile);
         let tracker = crate::tracker::TrackerConfig::load(&path)?
             .filter(|tracker| tracker.repo.eq_ignore_ascii_case(repo))
@@ -1697,6 +2087,293 @@ fn url_path(path: &str) -> String {
 mod tests {
     use super::super::tests::{FakeRest, PULL_HEAD, files_page, late_lines};
     use super::*;
+    use crate::project::tests::{peer, save_shop};
+    use crate::tracker::testing::{
+        connect, linked_profile, two_hosts_asked, two_hosts_gh, two_hosts_profile,
+    };
+
+    const CORP: &str = "corp.ghe.com/acme/app";
+    const PUBLIC: &str = "github.com/acme/app";
+    /// The four forms of issue 497 (#4430).
+    const FORMS: [&str; 4] = [
+        "https://corp.ghe.com/acme/app/issues/497",
+        "corp.ghe.com/acme/app#497",
+        "acme/app#497",
+        "#497",
+    ];
+
+    /// What `read_issue` answers Lead in a session of `project` for `args`, through `gh`.
+    async fn lead_reads(
+        profile: &Profile,
+        project: Option<&str>,
+        gh: &Cli,
+        args: Value,
+    ) -> Result<Value> {
+        let (args, issue) = issue_args(profile, project, &[], "read_issue", &args)?;
+        let number = args["number"].as_u64().unwrap();
+        let named = on_host(issue_repo_arg(&args)?, number).context("it names no host")?;
+        assert_eq!(Some(&named), issue.as_ref());
+        read_on_host(profile, gh, &named).await
+    }
+
+    /// Issue #4430: in project shop, whose acme/app is on corp.ghe.com, Lead reads issue 497
+    /// there in each of its forms, with that host's account only, though the profile's own
+    /// tracker is github.com/acme/app, which has an issue 497 too. The answer names the issue
+    /// with its host. A form that names its host means it, whatever the project has.
+    #[tokio::test]
+    async fn lead_reads_each_form_of_a_projects_issue_on_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let profile = two_hosts_profile(dir.path());
+        let corp_only = |asked: Vec<(String, String)>| {
+            let corp = ("corp.ghe.com".to_owned(), "corp-token".to_owned());
+            !asked.is_empty() && asked.iter().all(|call| *call == corp)
+        };
+        save_shop(&profile, &[CORP], None);
+        for form in FORMS {
+            let read = lead_reads(&profile, Some("shop"), &gh, json!({ "issue": form }))
+                .await
+                .unwrap();
+            assert_eq!(read["issue"], "corp.ghe.com/acme/app#497", "{form}");
+            assert_eq!(read["repo"], CORP, "{form}");
+            assert_eq!(read["title"], "Rotate the corp signing keys", "{form}");
+            assert_eq!(read["private"], true, "{form}");
+            let said = read["comments"].as_str().unwrap();
+            assert!(said.contains("The corp.ghe.com comment."), "{said}");
+            let naming = read["naming"].as_str().unwrap();
+            assert!(naming.contains("#N is corp.ghe.com/acme/app#N"), "{naming}");
+        }
+        assert!(corp_only(two_hosts_asked(dir.path())));
+
+        save_shop(&profile, &[PUBLIC], None);
+        for (form, repo) in FORMS.iter().zip([CORP, CORP, PUBLIC, PUBLIC]) {
+            let read = lead_reads(&profile, Some("shop"), &gh, json!({ "issue": form }))
+                .await
+                .unwrap();
+            assert_eq!(read["issue"], format!("{repo}#497"), "{form}");
+        }
+        // Without a project too.
+        let read = lead_reads(&profile, None, &gh, json!({ "number": 497, "repo": CORP })).await;
+        assert_eq!(read.unwrap()["title"], "Rotate the corp signing keys");
+    }
+
+    /// Issue #4430: a private issue's answer says which of this agent's trackers its text may
+    /// not go to; a public one's says nothing.
+    #[tokio::test]
+    async fn a_private_issue_says_which_trackers_its_text_stays_out_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let profile = two_hosts_profile(dir.path());
+        save_shop(&profile, &[CORP], None);
+        let read = |form: &'static str| {
+            let args = json!({ "issue": form });
+            lead_reads(&profile, Some("shop"), &gh, args)
+        };
+        let private = read("#497").await.unwrap();
+        let kept = private["keep_its_text_out_of"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let kept = kept[0].as_str().unwrap();
+        assert!(
+            kept.starts_with("github.com/acme/app: ") && kept.contains("its text stays on its"),
+            "{kept}"
+        );
+        let public = read("github.com/acme/app#497").await.unwrap();
+        assert_eq!(public["private"], false);
+        assert!(public.get("keep_its_text_out_of").is_none(), "{public}");
+    }
+
+    /// Issue #4430: when the project doesn't settle which repository an issue is in, Lead is
+    /// told to ask the owner, with the references to choose from; an issue on a host with no
+    /// account isn't read either. GitHub isn't asked, nor is an account's token read.
+    #[test]
+    fn an_issue_a_project_doesnt_settle_is_asked_about_never_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        connect(
+            &profile,
+            RepoRef {
+                host: "corp.ghe.com".into(),
+                slug: "acme/web".into(),
+            },
+            "alice_corp",
+        );
+        save_shop(&profile, &[CORP, "corp.ghe.com/acme/web"], None);
+        for tool in ["read_issue", "close_issue", "run_plan_after"] {
+            let key = if tool == "close_issue" {
+                "number"
+            } else {
+                "issue"
+            };
+            for given in [json!("#497"), json!(497)] {
+                let args = json!({ key: given });
+                let err = issue_args(&profile, Some("shop"), &[], tool, &args).unwrap_err();
+                let err = format!("{err:#}");
+                for part in [
+                    "ask them which",
+                    "corp.ghe.com/acme/app#497",
+                    "corp.ghe.com/acme/web#497",
+                ] {
+                    assert!(err.contains(part), "{tool}: {part}: {err}");
+                }
+                assert!(!err.contains("github.com/acme/app"), "{err}");
+            }
+        }
+
+        let bare = tempfile::tempdir().unwrap();
+        let profile = linked_profile(bare.path());
+        save_shop(&profile, &[CORP], None);
+        for form in FORMS {
+            let args = json!({ "issue": form });
+            let read = issue_args(&profile, Some("shop"), &[], "read_issue", &args);
+            assert!(read.is_err(), "{form}");
+        }
+        assert!(!bare.path().join("gh.log").exists());
+    }
+
+    /// Issue #4430: a tool's issue is written as its number and `host/owner/repo`, so the
+    /// request the owner approves names the very issue. Without a project it stays the
+    /// tracker's or its repository's, as before. An issue named twice, differently, is refused.
+    #[test]
+    fn a_tools_issue_is_rewritten_to_the_repository_its_session_means() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        save_shop(&profile, &[CORP], None);
+        let rewritten = |project, tool, args: Value| {
+            issue_args(&profile, project, &[], tool, &args).map(|(args, _)| args)
+        };
+        let shop = Some("shop");
+        let whole = json!({ "number": 497, "repo": CORP });
+        for (args, tool) in [
+            (json!({ "number": "#497" }), "close_issue"),
+            (json!({ "number": 497, "repo": "ACME/app" }), "read_issue"),
+            (json!({ "number": 497, "repo": CORP }), "close_issue"),
+            (json!({ "issue": "#497", "number": 497 }), "read_issue"),
+        ] {
+            let got = rewritten(shop, tool, args.clone()).unwrap();
+            assert_eq!(got["number"], whole["number"], "{args}");
+            let repo = got["repo"].as_str().unwrap();
+            assert!(repo.eq_ignore_ascii_case(CORP), "{args}: {got}");
+            assert!(got.get("issue").is_none(), "{got}");
+        }
+        let after = json!({ "plan": "p", "issue": FORMS[0] });
+        assert_eq!(
+            rewritten(shop, "run_plan_after", after).unwrap(),
+            json!({ "plan": "p", "issue": 497, "repo": CORP })
+        );
+        // A pull request, and what names no issue, are left to the tool.
+        for args in [json!({ "plan": "p", "pull_request": 12 }), json!({})] {
+            let got = rewritten(shop, "run_plan_after", args.clone()).unwrap();
+            assert_eq!(got, args);
+        }
+
+        let (none, read) = (None, "read_issue");
+        for (args, expected) in [
+            (json!({ "number": 7 }), json!({ "number": 7 })),
+            (json!({ "issue": "#7" }), json!({ "number": 7 })),
+            (
+                json!({ "issue": "acme/web#7" }),
+                json!({ "number": 7, "repo": "acme/web" }),
+            ),
+        ] {
+            assert_eq!(rewritten(none, read, args).unwrap(), expected);
+        }
+        for args in [
+            json!({ "issue": "#7", "number": 8 }),
+            json!({ "issue": "acme/web#7", "repo": "acme/app" }),
+            json!({ "issue": "corp.ghe.com/acme/app#7", "repo": PUBLIC }),
+            json!({ "issue": "the login bug" }),
+        ] {
+            for project in [none, shop] {
+                assert!(rewritten(project, read, args.clone()).is_err(), "{args}");
+            }
+        }
+        assert!(rewritten(Some("gone"), read, json!({ "number": 7 })).is_err());
+    }
+
+    /// Issue #4430: a wait the model named in any form counts as one for the issue it may be, so
+    /// the page never links another wait's start to it.
+    #[test]
+    fn a_wait_named_in_any_form_may_be_the_issue_it_names_only() {
+        for form in FORMS {
+            let args = json!({ "issue": form });
+            assert!(may_be_issue(&args, CORP, 497), "{form}");
+            assert!(!may_be_issue(&args, CORP, 498), "{form}");
+            let named = form.contains("corp");
+            assert_eq!(may_be_issue(&args, PUBLIC, 497), !named, "{form}");
+        }
+        let web = json!({ "issue": 497, "repo": "acme/web" });
+        assert!(!may_be_issue(&web, CORP, 497));
+    }
+
+    /// Issue #4430: how an issue closed, what a number is and closing an issue go to the
+    /// issue's own host, with its account: issue 497 is closed on corp.ghe.com and open on
+    /// github.com.
+    #[tokio::test]
+    async fn an_issues_state_and_kind_and_its_closing_are_asked_of_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let profile = two_hosts_profile(dir.path());
+        let repos = |visibility: &str, state: &str| {
+            json!({ "acme/app": {
+                "visibility": visibility,
+                "issues": { "497": { "title": "Rotate the keys", "state": state } },
+            } })
+        };
+        let hosts = json!({
+            "github.com": {
+                "accounts": { "alice": "gh-token" },
+                "repos": repos("PUBLIC", "OPEN"),
+            },
+            "corp.ghe.com": {
+                "accounts": { "alice_corp": "corp-token" },
+                "repos": repos("PRIVATE", "CLOSED"),
+            },
+        });
+        std::fs::write(dir.path().join("hosts.json"), hosts.to_string()).unwrap();
+        for (repo, state) in [
+            (CORP, after::ItemState::Completed),
+            (PUBLIC, after::ItemState::Open),
+        ] {
+            let issue = on_host(Some(repo), 497).unwrap();
+            let found = state_on_host(&profile, &gh, &issue).await.unwrap();
+            assert_eq!(found, (repo.to_owned(), state));
+        }
+        std::fs::remove_file(dir.path().join("gh.log")).unwrap();
+
+        let corp = on_host(Some(CORP), 497).unwrap();
+        let kinds = kinds_on_host(&profile, &gh, &corp.repo, &[497, 8]).await;
+        assert_eq!(
+            kinds.unwrap(),
+            [(497, Some(after::ItemKind::Issue)), (8, None)]
+        );
+        let closed = corp.close_completed(&profile, &gh, "Done.").await;
+        let why = format!("{:#}", closed.unwrap_err());
+        assert!(why.contains("acme/app#497 is closed already"), "{why}");
+        for call in two_hosts_asked(dir.path()) {
+            assert_eq!(call, ("corp.ghe.com".to_owned(), "corp-token".to_owned()));
+        }
+    }
+
+    /// Issue #4430: a project whose repository names no host is on the host the connected
+    /// members' folders say, as the plan check has it.
+    #[test]
+    fn a_projects_repository_is_on_the_host_its_members_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        save_shop(&profile, &["acme/web"], None);
+        let worker = peer("worker", &[("web", "corp.ghe.com/acme/web")]);
+        connect(
+            &profile,
+            RepoRef {
+                host: "corp.ghe.com".into(),
+                slug: "acme/web".into(),
+            },
+            "alice_corp",
+        );
+        let args = json!({ "issue": "#497" });
+        let (args, _) = issue_args(&profile, Some("shop"), &[worker], "read_issue", &args).unwrap();
+        assert_eq!(args["repo"], "corp.ghe.com/acme/web");
+    }
 
     /// A read_pull_request_file call, as the answers of [`read_file`] give it: reading `path`
     /// of acme/app's pull request #12 in `mode`, and `page` (as `, "page": 2`, or nothing).

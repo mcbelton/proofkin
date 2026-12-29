@@ -88,7 +88,8 @@ impl Slot {
     }
 
     /// The GitHub tracker of `plan`'s run, which works in `repos`: the repository its `tracker:`
-    /// or `track:` names (on the host `tracker:` names, else the profile's), else its project's
+    /// or `track:` names (on the host it names, else the profile's; the issue `track:` names in
+    /// a project is where [`super::IssueResolver`] places it), else its project's
     /// tracker (see [`super::mapping::of_project`]), else the tracker the one repository it works
     /// in maps to (see [`super::mapping`]), else the linked tracker, for a run that works in no
     /// one repository or in one on that tracker's host. None when Azure Boards track it, or
@@ -101,7 +102,12 @@ impl Slot {
         if plan.track == Some(Track::Off) || plan.boards_tracker().is_some() {
             return Ok(None);
         }
-        if let Some(repo) = plan.tracking_repo() {
+        if plan.project.is_some() && plan.tracker.is_none() && plan.run_issue().is_some() {
+            if let Some(named) = super::linking::named_tracker(profile, plan, repos)? {
+                let preferred = Self::preferred(plan.kind);
+                return Self::for_repo(profile, &named.slug, &named.host, preferred).map(Some);
+            }
+        } else if let Some(repo) = plan.tracking_repo() {
             let host = match plan.tracking_host() {
                 Some(host) => host.to_ascii_lowercase(),
                 None => github_host(profile)?,
@@ -316,6 +322,14 @@ pub struct ProjectRef {
 }
 
 impl TrackerConfig {
+    /// The repository whose issues they are, on its host.
+    pub(crate) fn repository(&self) -> crate::repo_account::RepoRef {
+        crate::repo_account::RepoRef {
+            host: self.host.to_ascii_lowercase(),
+            slug: self.repo.clone(),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>> {
         if !path.is_file() {
             return Ok(None);
