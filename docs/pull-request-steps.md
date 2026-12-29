@@ -1073,13 +1073,16 @@ ship after ok pr @alice:shop
   whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
   marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
   Server Error"), a runner that lost contact with GitHub or shut down, a job that exceeded
-  its maximum execution time, an action or tool download that failed, or the runner's own
+  its maximum execution time, a step GitHub stopped at its own time limit (its
+  `timeout-minutes`: the first marked error says "The action '<step>' has timed out after N
+  minutes"; [#4492](https://github.com/mcbelton/proofkin/issues/4492)), an action or tool
+  download that failed, or the runner's own
   words that the failure isn't the code's: "bash startup failure" or "resolved by
   re-running", as `taiki-e/install-action` says when the runner image's bash didn't start
   ([#4364](https://github.com/mcbelton/proofkin/issues/4364)). When the job's log
-  is missing (for example, a 404), the step looks for the same signs in its check run's
-  annotations and quotes the matching message on the card. Without a match it keeps trying
-  for the log.
+  is missing (for example, a 404), the step looks for the same signs, except a step's own time
+  limit, in its check run's annotations and quotes the matching message on the card. Without a
+  match it keeps trying for the log.
   A job whose first failed step is a setup action, before any build or test step,
   is GitHub's failure too, once per head, even if its message names none of these signs:
   no test ran, so no change can fix it. GitHub's job data doesn't say which steps are actions,
@@ -1090,7 +1093,9 @@ ship after ok pr @alice:shop
   A second failure of such a job on the same head is the
   code's and asks for a CI fix, as for any other re-run that fails.
   A failed build or test step's marked error is its exit code, so such a
-  failure goes to the model at once, even if its output names a server error. For GitHub's
+  failure goes to the model at once, even if its output names a server error or only
+  mentions a timeout. A test step GitHub stopped at its time limit is the exception, as its
+  first marked error is the timeout itself. For GitHub's
   reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
   the run goes on, then re-runs the run's failed jobs once instead (GitHub's "re-run failed
   jobs"), without a model, without counting a CI round and without asking a person, and its
@@ -1103,6 +1108,14 @@ ship after ok pr @alice:shop
   failure only the first time, since a test that hangs times out too: when the re-run times out
   again, the CI fix gets its log without waiting for the rest of the run. If GitHub has no log
   of it and the evidence report names no failed test, the model gets the check run's annotation.
+  A step that GitHub stopped at its own time limit is re-run once for each head the same way,
+  once its run completes, with no CI fix and no model, and its card names the step and its
+  minutes, e.g. "`test-windows (part 2)`: Tests (part 2 of 5) timed out after 50 minutes, so
+  it runs once more". A runner that was slow, not the code, leaves the tests too little time
+  after a long build. A second timeout of the same job on the same head is the code's and asks
+  for a CI fix, with the re-run's log. A failed test whose output only mentions a timeout isn't
+  one: it goes to the model. This rule reads a step's timeout only in the job's log, not in
+  the check run's annotations (the main-branch CI check reads those, in `fix_main`).
   A CI fix that waited for a free slot reads the head's checks again
   once it has one, by the latest attempt of each check run, and fixes the checks failing then.
   It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
