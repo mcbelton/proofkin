@@ -1949,6 +1949,12 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.plan_wait_text }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: a plan or a step was paused or resumed, and from where (#4359).
+  if (e.plan_pause) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.plan_pause_text }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   if (e.plan_priority) {
     return el("li", { class: "audit-item" },
       el("span", { class: "task-title", text: e.plan_priority_text ?? `Plan ${e.plan}'s priority set to ${e.plan_priority}` }),

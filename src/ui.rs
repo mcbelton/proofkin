@@ -161,13 +161,13 @@ use ops::{
 };
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
-    add_wait_route, audit_waits_left, change_merge_freeze_setting, hold_pull_request,
-    hold_step_route, mark_kept_overlaps, merge_anyway_pull_request, merge_as_owner_route,
-    merge_freeze_setting, merge_pull_request, move_peer_steps_route, move_plan_steps_route,
-    move_step_route, moved_target, not_overlap_route, pause_plan, pause_plan_route,
-    pause_step_route, pull_request_approvals, release_pull_request, release_step_route,
-    resume_plan_route, resume_step_route, show_moves, show_pauses, step_so_far_route,
-    stop_waiting_route,
+    add_wait_route, audit_changes_left, audit_pauses_at_end, change_merge_freeze_setting,
+    hold_pull_request, hold_step_route, mark_kept_overlaps, merge_anyway_pull_request,
+    merge_as_owner_route, merge_freeze_setting, merge_pull_request, move_peer_steps_route,
+    move_plan_steps_route, move_step_route, moved_target, not_overlap_route, pause_plan,
+    pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
+    release_step_route, resume_plan_route, resume_step_route, show_moves, show_pauses,
+    step_so_far_route, stop_waiting_route,
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
@@ -607,6 +607,11 @@ struct StepPauses {
 struct PauseView {
     by: String,
     at_ms: u128,
+    /// Where a plan's or a step's pause came from, in words ready to show, such as "from the web
+    /// UI, Tasks page" (#4359); none for a lead session, which `by` names already, for a merge
+    /// hold, and for a pause kept without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
 }
 
 impl From<&crate::plan::Pause> for PauseView {
@@ -614,6 +619,21 @@ impl From<&crate::plan::Pause> for PauseView {
         Self {
             by: pause.by.clone(),
             at_ms: u128::from(pause.at) * 1000,
+            from: None,
+        }
+    }
+}
+
+impl PauseView {
+    /// A plan's or a step's pause, with where it came from.
+    fn with_source(pause: &crate::plan::Pause) -> Self {
+        Self {
+            from: pause
+                .from
+                .map(|from| crate::audit::pause_source(from, pause.place.as_ref(), &pause.by))
+                .filter(|source| *source != pause.by)
+                .map(|source| format!("from {source}")),
+            ..Self::from(pause)
         }
     }
 }
@@ -621,8 +641,8 @@ impl From<&crate::plan::Pause> for PauseView {
 impl StepPauses {
     fn of(paused: &crate::plan::Paused, step: &str) -> Self {
         Self {
-            plan: paused.plan.as_ref().map(PauseView::from),
-            step: paused.steps.get(step).map(PauseView::from),
+            plan: paused.plan.as_ref().map(PauseView::with_source),
+            step: paused.steps.get(step).map(PauseView::with_source),
             merge: paused.merge_holds.get(step).map(PauseView::from),
             waits: paused
                 .waits

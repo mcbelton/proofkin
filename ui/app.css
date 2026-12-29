@@ -2538,6 +2538,7 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 /* A step its owner paused (#1035): the plan's warn tone, and "Paused" on it. */
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.paused .chip-review { color: var(--warn); }
+.plan-paused { overflow-wrap: anywhere; }
 .plan-paused .badge.paused { margin-right: 6px; }
 /* What a plan waits for, and the plans and pull requests that change the same files (#1094):
    one short line, whose View shared files lists each with Run after it (#1171) and its files
