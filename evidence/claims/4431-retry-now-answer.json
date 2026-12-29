@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RETRY-NOW-ANSWER-4431",
+      "area": "plans",
+      "claim": "POST /api/runs/{id}/steps/{step}/retry-now is answered within a few seconds even while the run is busy for longer than the page waits (issue #4431). When the run takes the ask in that time, the answer is what the step is tried again with; otherwise it is 202 with {\"asked\": true, \"message\": \"Asked: the run takes it at its next look\"}, and the ask stays with the run, which tries the step again once at its next look and keeps that. An ask for a step already asked for joins the waiting one, so the step is tried again once. What the boss can refuse from the run's files is refused at once without asking the run: 400 not_timed_out or no_progress, 409 run_ended, and 404 for a run there isn't. The boss logs one line for each ask once its outcome is known: the run and step, when the ask came, when the run took it (or that it never did) and the answer; an ask that joins one the run took already is logged as taken when it came, never before. A late refusal, a run that ended first and an ask refused without asking the run each get their line too.",
+      "tests": [
+        "lib::plan::retry_now::an_ask_a_busy_run_takes_late_is_told_so_in_time_and_retried_once",
+        "lib::plan::retry_now::asks_for_a_step_already_asked_for_join_it_and_retry_it_once",
+        "lib::plan::retry_now::each_ask_is_logged_with_when_it_came_when_it_was_taken_and_its_answer",
+        "lib::ui::queued_resume::try_again_now_answers_what_the_run_did_when_it_takes_it_at_once",
+        "lib::ui::queued_resume::try_again_now_answers_202_while_the_run_is_busy_and_the_run_retries_once",
+        "lib::ui::queued_resume::try_again_now_refuses_at_once_without_asking_the_run"
+      ]
+    }
+  ]
+}
