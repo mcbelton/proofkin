@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RETRY-NOW-HELD-4431",
+      "area": "plans",
+      "claim": "When a run takes an ask to try a step again now more than 10 seconds after it came (issue #4431), the boss's log line for that ask ends with what the run spent the most time on while the ask waited, and for how long, such as \"; the run was starting step b for 38s\" or \"; the run was saving the run for 12s\". An ask taken sooner doesn't say so.",
+      "tests": [
+        "lib::plan::retry_now::an_ask_taken_late_is_logged_with_what_held_the_run",
+        "lib::plan::running::a_run_held_by_a_slow_save_says_so_when_it_takes_an_ask_late"
+      ]
+    }
+  ]
+}
