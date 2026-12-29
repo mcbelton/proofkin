@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::BoxFuture;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
@@ -1625,16 +1626,22 @@ pub struct Agent {
 type Bound = (Agent, mpsc::UnboundedReceiver<Event>);
 
 impl Agent {
-    pub async fn bind(config: AgentConfig) -> Result<Bound> {
-        Self::bind_accepting(config, None, context::TIMEOUT).await
+    /// Boxed, as is [`Agent::bind_with_invites`]: the future holds the whole [`AgentConfig`],
+    /// which would otherwise be on the stack of every caller that awaits it (#4477).
+    pub fn bind(config: AgentConfig) -> BoxFuture<'static, Result<Bound>> {
+        Box::pin(Self::bind_accepting(config, None, context::TIMEOUT))
     }
 
     /// Also listens for single-use machine invites, apart from ordinary peer connections.
-    pub async fn bind_with_invites(
+    pub fn bind_with_invites(
         config: AgentConfig,
         invites: crate::invite::Acceptor,
-    ) -> Result<Bound> {
-        Self::bind_accepting(config, Some(invites), context::TIMEOUT).await
+    ) -> BoxFuture<'static, Result<Bound>> {
+        Box::pin(Self::bind_accepting(
+            config,
+            Some(invites),
+            context::TIMEOUT,
+        ))
     }
 
     async fn bind_accepting(
