@@ -1199,7 +1199,8 @@ function planDraftStopped(run, had = true) {
 }
 
 /** Stop: cancels the draft under way on the agent, then ends its request. When the agent can't
- * be asked, the draft goes on and stays shown as running. Resolves with whether it stopped. */
+ * be asked, or doesn't have the draft and hasn't answered it, the draft goes on and stays shown
+ * as running, to stop again. Resolves with whether it stopped. */
 function stopPlanDraft() {
   const run = planDraftRun();
   const button = $("#plan-draft-stop");
@@ -1210,6 +1211,11 @@ function stopPlanDraft() {
   run.stopping = (async () => {
     try {
       const { cancelled } = await api("/api/plans/draft/cancel", { method: "POST", body: JSON.stringify({ id: run.id }) });
+      // Stop can reach the agent before the draft does, which would then still start.
+      if (cancelled === false && !run.answered) {
+        if (planDraftRun() === run) error.textContent = "The agent doesn't have this draft yet, so it isn't stopped. Press Stop again.";
+        return false;
+      }
       planDraftStopped(run, cancelled !== false);
       return true;
     } catch (err) {
@@ -1367,7 +1373,9 @@ async function submitPlanDraft(e) {
       : inBoards
         ? " The draft doesn't track the run in Azure Boards (track: off): no work items, and no results there. To track it, pick New work item under Track in Azure Boards."
         : " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub.";
-    toast(result + tracking, errors ? "error" : "");
+    // The agent ended the last try at its bound: the plan is the one from before it (#4403).
+    const cutOff = drafted.problems.find((p) => p.code === "draft_cut_off");
+    toast(`${result}${cutOff ? `. ${cutOff.message}.` : ""}${tracking}`, errors ? "error" : "");
     images?.sent();
     showPlanDraftOffers(drafted.offers ?? [], attached);
     if (questions.length) {

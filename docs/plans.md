@@ -2196,8 +2196,9 @@ lists those that make it wait first, then the shared docs, apart.
     in **Settings › Models and providers › Drafting plans**. A model that doesn't support the
     level takes the nearest it does, and the list says which. The model is saved for
     the provider drafts run on, the first you are signed in to; another provider starts on
-    this agent's default model for it. A request that names its own effort keeps it, as the
-    autopilot's `draft_effort` does.
+    this agent's default model for it. They apply to [every draft that names no model or
+    effort](#drafting-defaults), the backlog's and the Lead's included, not only to
+    **Describe**'s.
   - The **+** under the text box attaches images, documents, knowledge topics and links for
     the model to read ([Attachments in a message](web-ui.md#attachments-in-a-message)).
   - **Model** lists what your profile's accounts offer. On an agent that only delegates,
@@ -2210,9 +2211,11 @@ lists those that make it wait first, then the shared docs, apart.
     too few.
   - **Stop** ends the draft and the model's run on the agent. The editor, the goal and your
     note keep their text, and you can draft again at once. If the agent can't be asked to
-    stop, **Describe** says so and the draft goes on.
-  - **Each try may take 20 minutes.** Past that the draft ends, and **Describe** says so and
-    suggests lower reasoning or a smaller goal.
+    stop, or doesn't have the draft yet, **Describe** says so and the draft goes on: press
+    **Stop** again.
+  - **Each try may take 20 minutes.** Past that the draft ends. If an earlier try wrote a plan,
+    you get that plan, and **Describe** says that the last try was stopped. Otherwise it says
+    that the draft ran too long and suggests lower reasoning or a smaller goal.
   - The plan goes into the editor's Builder and Text views, checked as usual, with the
     problems it still has. When the editor already holds a plan, it asks before replacing
     it.
@@ -2329,20 +2332,26 @@ lists those that make it wait first, then the shared docs, apart.
   names the draft while it runs. An id in use is refused with HTTP 409. Without one, the agent
   makes it.
 - `POST /api/plans/draft/cancel` with `{"id": "..."}` stops that draft, also while it still
-  reads its issue or attachments: the model's run ends on the agent and no other try starts.
+  reads its issue or attachments or starts its model's provider: the model's run ends on the
+  agent and no other try starts.
   It answers `{"cancelled": true}`, or `{"cancelled": false}` when no such draft runs. The
   draft's own request then answers HTTP 409 with
   `{"error": "The draft was stopped.", "cancelled": true}`.
 - Each try may take 20 minutes, not counting time the machine sleeps, wherever the draft was
-  asked for. Past that the model's run ends, no other try starts, and the draft fails: the API
-  answers HTTP 504, and its `error` says to try lower reasoning or a smaller goal. For a
-  shorter bound, set `try_secs` under `plan_drafting` in the profile's `profile.json`, in
-  seconds.
+  asked for. Past that the model's run ends and no other try starts. If an earlier try wrote a
+  plan, the draft is that plan, with its problems and a warning (`draft_cut_off`) that the last
+  try was stopped. With no plan written, the draft fails: the API answers HTTP 504, and its
+  `error` says to try lower reasoning or a smaller goal. For a shorter bound, set `try_secs`
+  under `plan_drafting` in the profile's `profile.json`, in seconds.
 
 <a id="drafting-defaults"></a>
 **The drafting defaults** (#4403): a draft that names no reasoning effort is written at
 **high**, and one that names no model by the agent's default model, until you save others
 for drafting. They are apart from the defaults tasks run at, which they don't change.
+- They apply to every draft on this agent, not only to **Describe**'s. The backlog, Fix main
+  first, the Inbox, Chat, the release flow and dependency updates name neither a model nor an
+  effort, so they draft at both defaults. The Lead names its session's provider, and its model
+  if it has one, and takes the default effort unless its `draft_plan` call names one.
 - What a request names wins: its `model` and `effort`, `--model` and `--effort`, or a lead
   session's own model.
 - The profile's allowed models and efforts still apply. When high, or the saved effort, isn't
@@ -2359,8 +2368,8 @@ for drafting. They are apart from the defaults tasks run at, which they don't ch
 - `usual` says how long drafts took here, from the request to the answer:
   `[{"effort": "high", "from_secs": 95, "to_secs": 240, "drafts": 12}]`, one for each effort
   with at least 3 finished drafts. It is the range most of the effort's last 20 fall in, so
-  one unusually long or short draft is left out. Drafts that were stopped, failed or ran too
-  long don't count, nor do those of `proofkin plan draft`. The profile keeps the efforts and
+  one unusually long or short draft is left out. Drafts that were stopped, failed or had a try
+  run too long don't count, nor do those of `proofkin plan draft`. The profile keeps the efforts and
   times in `draft-times.json`, and nothing of the goal or the plan.
 
 **What the model gets:**

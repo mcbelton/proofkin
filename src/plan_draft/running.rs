@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
 
+use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
+
 /// Whether each running draft was stopped.
 type Running = HashMap<String, Arc<watch::Sender<bool>>>;
 
@@ -93,6 +95,32 @@ impl Draft {
 impl Drop for Draft {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// The executor `of`, which starts no more runs once `draft` is stopped (none: nothing stops
+/// it). A draft checks an answer and asks again without a pause, so [`Draft::unless_stopped`]
+/// around the whole draft alone sees a stop only once the next run has started.
+pub(crate) struct Stoppable<'a> {
+    pub(crate) of: &'a dyn Executor,
+    pub(crate) draft: Option<&'a Draft>,
+}
+
+#[async_trait::async_trait]
+impl Executor for Stoppable<'_> {
+    fn providers(&self) -> Vec<Provider> {
+        self.of.providers()
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let run = self.of.execute(task, ctx);
+        match self.draft {
+            Some(draft) => draft
+                .unless_stopped(run)
+                .await
+                .unwrap_or_else(|Stopped| Err(anyhow::anyhow!("the draft was stopped"))),
+            None => run.await,
+        }
     }
 }
 

@@ -1435,8 +1435,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   for [drafting a plan](plans.md#drafting-a-plan-with-a-model). **Model** lists the models of
   the provider drafts run on: the first your profile is signed in to of Copilot, Claude and
   Codex. A draft on another takes that provider's default model. Reasoning is **high**
-  unless you change it. They are kept in the profile's settings, apart from the agent's
-  default for tasks, which stays as it is.
+  unless you change it. They apply to every draft that names no model or reasoning, the
+  backlog's and the Lead's included. They are kept in the profile's settings, apart from the
+  agent's default for tasks, which stays as it is.
   **Search settings** filters them by name or by
   word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
   the search, and so does choosing a section. A value you can override (Where CI's checks run

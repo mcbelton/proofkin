@@ -173,7 +173,7 @@ const SETTINGS = [
   },
   {
     id: "draft-plans", section: "models", name: "Drafting plans",
-    what: "The model and reasoning level that draft your plans unless you pick others in Describe, separate from this agent's default for tasks.",
+    what: "The model and reasoning level of every plan draft that names none, the backlog's and the Lead's included, separate from this agent's default for tasks.",
     words: "draft default defaults describe plan plans model reasoning effort level 4403",
     value: ({ draftDefaults: d }) => d && draftDefaultsValue(d),
   },

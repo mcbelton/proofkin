@@ -1,6 +1,6 @@
 use super::cached::{Cached, Refresh};
 use super::*;
-use crate::plan_draft::running::{Draft, Stopped};
+use crate::plan_draft::running::{Draft, Stoppable, Stopped};
 
 /// How long the health dashboard's state is answered before a request works it out again: the
 /// page asks on each `ops` event, and every 5 minutes while it shows (#3181).
@@ -786,15 +786,17 @@ async fn draft_plan_attached(
         request,
         available,
     } = unless_stopped(draft, gathering).await??;
-    // Not dropped halfway, so an executor started for this draft is always stopped below.
-    let (executor, own) = factory::executor_for(s, model.provider).await?;
+    // Stopped while an executor starts for it, the draft ends at once, and `executor_for` stops
+    // that executor; one that has started is stopped below.
+    let starting = Box::pin(factory::executor_for(s, model.provider));
+    let (executor, own) = unless_stopped(draft, starting).await??;
+    let stoppable = Stoppable {
+        of: executor.as_ref(),
+        draft,
+    };
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
     let writing = Box::pin(plan_draft::write(
-        executor.as_ref(),
-        model,
-        &request,
-        &available,
-        &progress,
+        &stoppable, model, &request, &available, &progress,
     ));
     let drafted = unless_stopped(draft, writing).await;
     if let Some(own) = own {
@@ -819,13 +821,17 @@ async fn draft_plan_attached(
 }
 
 /// Keeps how long `drafted`, asked for at `started`, took at its effort (see
-/// [`crate::plan_draft::times`]); nothing for a model that takes no effort.
+/// [`crate::plan_draft::times`]); nothing for a model that takes no effort, or for a draft whose
+/// last try ran past its bound.
 async fn keep_draft_time(
     s: &Shared,
     profile: &crate::profile::Profile,
     drafted: &crate::plan_draft::Drafted,
     started: SystemTime,
 ) {
+    if drafted.cut_off() {
+        return;
+    }
     let (Some(effort), Ok(took)) = (drafted.effort.clone(), started.elapsed()) else {
         return;
     };

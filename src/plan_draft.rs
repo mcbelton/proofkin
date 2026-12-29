@@ -973,6 +973,11 @@ impl Drafted {
     pub fn errors(&self) -> usize {
         self.problems.iter().filter(|p| p.error).count()
     }
+
+    /// Whether its last try was ended at the bound, so the plan is an earlier try's (#4403).
+    pub(crate) fn cut_off(&self) -> bool {
+        self.problems.iter().any(|p| p.code == Some(limit::CUT_OFF))
+    }
 }
 
 fn redacted(text: &str) -> String {
@@ -1804,8 +1809,9 @@ async fn once(executor: &dyn Executor, model: DraftModel, prompt: String) -> Res
 /// backticks, and the placeholders left are taken out of its text: each but those in **Not
 /// included** is asked of the owner, with the questions the model asked after the plan.
 ///
-/// A try that takes over [`TRY_LIMIT`] is ended, no other starts, and the draft fails with
-/// [`TooLong`].
+/// A try that takes over [`TRY_LIMIT`] is ended and no other starts. The draft is then the plan
+/// an earlier try wrote, with its problems and a warning that says so; with none written, it
+/// fails with [`TooLong`].
 pub(crate) async fn write(
     executor: &dyn Executor,
     model: DraftModel,
@@ -1814,7 +1820,6 @@ pub(crate) async fn write(
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Drafted> {
     let provider = model.provider;
-    let model = model.fitted(executor).await;
     let limited = limit::Limited {
         of: executor,
         limit: available
@@ -1910,7 +1915,8 @@ pub(crate) async fn write(
         let named = named.lock().unwrap_or_else(PoisonError::into_inner);
         named[..named.len().saturating_sub(1)].contains(&true)
     };
-    if let Some(last) = tried.written.as_ref().filter(|_| !gone_back) {
+    let done = gone_back || tried.cut_off.is_some();
+    if let Some(last) = tried.written.as_ref().filter(|_| !done) {
         let gaps = tidy::gaps(&last.plan);
         if !gaps.is_empty() {
             let wrong: Vec<String> = last.errors.iter().cloned().chain(gaps).collect();
@@ -1927,15 +1933,23 @@ pub(crate) async fn write(
                 model,
                 again(&base, &last.plan, &wrong, &last.questions),
             )
-            .await?;
+            .await;
             tried.tries += 1;
-            tried.model = ran.model.clone().or(tried.model);
-            tried.effort = ran.effort.clone().or(tried.effort);
-            let reading = read(&ran.output);
-            if let Some(fixed) = reading.written
-                && fixed.errors.len() <= last.errors.len()
-            {
-                tried.written = Some(fixed);
+            match ran {
+                Ok(ran) => {
+                    tried.model = ran.model.clone().or(tried.model);
+                    tried.effort = ran.effort.clone();
+                    let reading = read(&ran.output);
+                    if let Some(fixed) = reading.written
+                        && fixed.errors.len() <= last.errors.len()
+                    {
+                        tried.written = Some(fixed);
+                    }
+                }
+                Err(e) => match e.downcast_ref::<TooLong>() {
+                    Some(late) => tried.cut_off = Some(*late),
+                    None => return Err(e),
+                },
             }
         }
     }
@@ -2024,6 +2038,7 @@ pub(crate) async fn write(
             fixes: Vec::new(),
         });
     }
+    problems.extend(tried.cut_off.map(|late| late.warning()));
     Ok(Drafted {
         offers: offered_in(&plan, &request.offers),
         problems,
@@ -5922,9 +5937,21 @@ mod tests {
         );
     }
 
-    /// A fake model whose first try takes 19 minutes and has an error, and whose next never
+    /// A fake model that takes 19 minutes for each of these answers, and whose next run never
     /// ends.
-    struct Slow(Mutex<u32>);
+    struct Slow {
+        answers: Vec<String>,
+        runs: Mutex<usize>,
+    }
+
+    impl Slow {
+        fn new(answers: &[String]) -> Self {
+            Self {
+                answers: answers.to_vec(),
+                runs: Mutex::default(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl Executor for Slow {
@@ -5934,34 +5961,110 @@ mod tests {
 
         async fn execute(&self, _: &crate::llm::LlmTask, _: &TaskContext) -> Result<Ran> {
             let run = {
-                let mut runs = self.0.lock().unwrap();
+                let mut runs = self.runs.lock().unwrap();
                 *runs += 1;
                 *runs
             };
-            if run > 1 {
-                std::future::pending::<()>().await;
-            }
+            let Some(answer) = self.answers.get(run - 1) else {
+                return std::future::pending().await;
+            };
             tokio::time::sleep(Duration::from_secs(19 * 60)).await;
-            Ok(Ran::new(fenced(BAD), None))
+            Ok(Ran::new(answer.clone(), None))
         }
     }
 
-    /// #4403: each try has 20 minutes of its own, whoever asks for the draft.
+    /// #4403: each try has 20 minutes of its own, whoever asks for the draft. One that runs past
+    /// them before any plan was written fails the draft.
     #[tokio::test(start_paused = true)]
     async fn every_try_is_bound_at_20_minutes_and_none_follows_one_that_ran_past_it() {
         let f = fixture();
-        let model = Slow(Mutex::default());
-        let start = tokio::time::Instant::now();
-        let request = goal("Fix the parser");
-        let late = write(&model, default_model(), &request, &f.available, &|_| {})
-            .await
-            .expect_err("the draft ran too long");
-        assert_eq!(start.elapsed().as_secs() / 60, 39);
-        assert_eq!(*model.0.lock().unwrap(), 2);
-        assert_eq!(
-            late.downcast_ref::<TooLong>().unwrap().to_string(),
-            "The draft ran past its 20 minutes and was stopped. Try lower reasoning or a \
-             smaller goal."
-        );
+        let no_plan = "```plan\n```".to_owned();
+        for (answers, minutes) in [(vec![], 20), (vec![no_plan], 39)] {
+            let model = Slow::new(&answers);
+            let start = tokio::time::Instant::now();
+            let request = goal("Fix the parser");
+            let late = write(&model, default_model(), &request, &f.available, &|_| {})
+                .await
+                .expect_err("the draft ran too long");
+            assert_eq!(start.elapsed().as_secs() / 60, minutes);
+            assert_eq!(*model.runs.lock().unwrap(), answers.len() + 1);
+            assert_eq!(
+                late.downcast_ref::<TooLong>().unwrap().to_string(),
+                "The draft ran past its 20 minutes and was stopped. Try lower reasoning or a \
+                 smaller goal."
+            );
+        }
+    }
+
+    /// #4403: a try that runs past its bound after another wrote a plan leaves that plan, with
+    /// its problems and a warning, and no other try starts: here the try that fixes the plan's
+    /// errors, and the one that only adds the claims a plan without errors lacks.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_past_its_bound_keeps_the_plan_an_earlier_try_wrote() {
+        let f = checked();
+        let bare = "fix @alice:app verify=test Fix the parser";
+        for (plan, has_errors) in [(BAD, true), (bare, false)] {
+            let model = Slow::new(&[fenced(plan)]);
+            let start = tokio::time::Instant::now();
+            let request = goal("Fix the parser");
+            let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(start.elapsed().as_secs() / 60, 39, "{plan}");
+            assert_eq!((*model.runs.lock().unwrap(), drafted.tries), (2, 2));
+            assert!(drafted.plan.ends_with(&format!("\n{plan}\n")), "{plan}");
+            assert_eq!(drafted.errors() > 0, has_errors, "{:?}", drafted.problems);
+            assert!(drafted.cut_off());
+            let warning = drafted.problems.last().unwrap();
+            assert!(!warning.error);
+            assert_eq!(
+                warning.message,
+                "The draft's last try, to fix this plan's problems, ran past its 20 minutes and \
+                 was stopped: this is the plan from before that try"
+            );
+        }
+    }
+
+    /// A fake model that stops draft `a` in the very moment it answers.
+    struct StopsAsItAnswers {
+        script: Scripted,
+        drafts: running::Drafts,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for StopsAsItAnswers {
+        fn providers(&self) -> Vec<Provider> {
+            self.script.providers()
+        }
+
+        async fn execute(&self, task: &crate::llm::LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let ran = self.script.execute(task, ctx).await;
+            assert!(self.drafts.cancel("a"));
+            ran
+        }
+    }
+
+    /// #4403: a draft stopped while its model's answer is checked asks the model no more,
+    /// neither to fix the answer's errors nor, in the try after those, to add its claims.
+    #[tokio::test]
+    async fn a_draft_stopped_as_its_answer_is_checked_starts_no_other_run() {
+        let f = checked();
+        for first in [BAD, "fix @alice:app verify=test Fix the parser"] {
+            let model = StopsAsItAnswers {
+                script: Scripted::new(&[fenced(first), fenced(GOOD)]),
+                drafts: running::Drafts::default(),
+            };
+            let draft = model.drafts.begin("a").unwrap();
+            let stoppable = running::Stoppable {
+                of: &model,
+                draft: Some(&draft),
+            };
+            let request = goal("Fix the parser");
+            let writing = write(&stoppable, default_model(), &request, &f.available, &|_| {});
+            let drafted = draft.unless_stopped(writing).await;
+            assert!(!matches!(drafted, Ok(Ok(_))), "{first}");
+            assert_eq!(model.script.asked().len(), 1, "{first}");
+            assert!(draft.finish(), "{first}");
+        }
     }
 }

@@ -1,4 +1,5 @@
-//! How long each try of a draft may take (#4403). A try past it is ended, and with it the draft.
+//! How long each try of a draft may take (#4403). A try past it is ended, and no other starts: the
+//! draft is the plan an earlier try wrote, if any, with a warning, else it fails.
 
 use std::fmt;
 use std::time::Duration;
@@ -6,6 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
+use crate::plan::Problem;
 
 /// The longest a try of a draft may take, in awake time.
 pub const TRY_LIMIT: Duration = Duration::from_secs(20 * 60);
@@ -14,8 +16,12 @@ pub const TRY_LIMIT: Duration = Duration::from_secs(20 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TooLong(pub(crate) Duration);
 
-impl fmt::Display for TooLong {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// The code of [`TooLong::warning`].
+pub(super) const CUT_OFF: &str = "draft_cut_off";
+
+impl TooLong {
+    /// The bound, in words.
+    fn bound(&self) -> String {
         let secs = self.0.as_secs();
         let (n, unit) = if secs >= 60 && secs % 60 == 0 {
             (secs / 60, "minute")
@@ -23,10 +29,34 @@ impl fmt::Display for TooLong {
             (secs, "second")
         };
         let s = if n == 1 { "" } else { "s" };
+        format!("{n} {unit}{s}")
+    }
+
+    /// What a draft says whose last try ran past the bound after an earlier one wrote its plan.
+    pub(super) fn warning(&self) -> Problem {
+        Problem {
+            step: None,
+            claim: None,
+            code: Some(CUT_OFF),
+            error: false,
+            info: false,
+            details: Vec::new(),
+            message: format!(
+                "The draft's last try, to fix this plan's problems, ran past its {} and was \
+                 stopped: this is the plan from before that try",
+                self.bound()
+            ),
+            fixes: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "The draft ran past its {n} {unit}{s} and was stopped. Try lower reasoning or a \
-             smaller goal."
+            "The draft ran past its {} and was stopped. Try lower reasoning or a smaller goal.",
+            self.bound()
         )
     }
 }

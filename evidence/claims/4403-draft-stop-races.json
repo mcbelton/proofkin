@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-STOP-RACES",
+      "area": "plans",
+      "claim": "A plan draft stopped in the moment its model answers asks the model no more, neither to fix the answer's errors nor to fill its gaps (#4403). An executor given up on while it starts, as when the draft it starts for is stopped, is stopped once it has started; one waited for is left running for its caller. In the web UI, a Stop that the agent answers with cancelled: false before it answered the draft keeps the draft shown as running, and Stop can be pressed again.",
+      "tests": [
+        "lib::plan_draft::a_draft_stopped_as_its_answer_is_checked_starts_no_other_run",
+        "lib::ui::factory::an_executor_given_up_on_while_it_starts_is_stopped_once_it_started",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-EFFORT-FITTED",
+      "area": "plans",
+      "claim": "A plan draft asks for an effort the profile allows, also when its model takes none of those (#4403): the executor checks that effort against the profile's, the model runs at the nearest one it takes, and the draft's answer names the effort it ran at.",
+      "tests": [
+        "plan_draft::a_draft_whose_model_takes_no_allowed_effort_runs_at_the_nearest_it_takes"
+      ]
+    }
+  ]
+}

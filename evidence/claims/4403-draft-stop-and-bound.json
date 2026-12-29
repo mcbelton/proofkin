@@ -13,16 +13,18 @@
     {
       "id": "PLAN-DRAFT-BOUND",
       "area": "plans",
-      "claim": "Each try of a plan draft, whoever asks for it, may take 20 minutes of awake time (#4403). A try past that is ended, no other starts, and the draft fails saying that it ran past its bound and to try lower reasoning or a smaller goal, which the web UI's API answers with 504. The profile's plan_drafting.try_secs can only shorten the bound, and saving the drafting defaults keeps it.",
+      "claim": "Each try of a plan draft, whoever asks for it, may take 20 minutes of awake time (#4403). A try past that is ended and no other starts. The draft is then the plan an earlier try wrote, with its problems and a warning that its last try was stopped at the bound, which Describe shows too; with no plan written, it fails saying that it ran past its bound and to try lower reasoning or a smaller goal, which the web UI's API answers with 504. The profile's plan_drafting.try_secs can only shorten the bound, and saving the drafting defaults keeps it.",
       "tests": [
         "plan_draft::a_try_past_its_bound_is_ended_and_the_draft_answers_that_it_ran_too_long",
-        "lib::plan_draft::every_try_is_bound_at_20_minutes_and_none_follows_one_that_ran_past_it"
+        "lib::plan_draft::every_try_is_bound_at_20_minutes_and_none_follows_one_that_ran_past_it",
+        "lib::plan_draft::a_try_past_its_bound_keeps_the_plan_an_earlier_try_wrote",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
       ]
     },
     {
       "id": "PLAN-DRAFT-USUAL-TIME",
       "area": "plans",
-      "claim": "GET /api/plans/draft/defaults says how long drafts usually take at each reasoning effort with at least 3 finished ones (#4403): the shortest range that holds four fifths of its last 20, measured from request to answer, so an outlier is left out. Drafts that were stopped, failed or ran too long don't count. The profile keeps the efforts and times in draft-times.json, nothing of the goal or the plan, so they survive a restart.",
+      "claim": "GET /api/plans/draft/defaults says how long drafts usually take at each reasoning effort with at least 3 finished ones (#4403): the shortest range that holds four fifths of its last 20, measured from request to answer, so an outlier is left out. Drafts that were stopped, failed or had a try run too long don't count. The profile keeps the efforts and times in draft-times.json, nothing of the goal or the plan, so they survive a restart.",
       "tests": [
         "plan_draft::the_usual_draft_time_counts_only_finished_drafts_and_survives_a_restart",
         "lib::plan_draft::times::the_usual_time_is_the_range_of_most_of_an_efforts_last_drafts"

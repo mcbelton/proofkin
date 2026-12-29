@@ -10,8 +10,9 @@
 //   take when the agent knows, outside any live region; it ends with the draft;
 // - `stop`: Stop cancels the draft by its id and ends its request; the editor and the form keep
 //   their text, and a late answer changes nothing, not even while the next draft runs;
-// - `failures`: a Stop that fails keeps the draft running; the agent's 504 shows as it is; a draft
-//   stopped elsewhere (409, cancelled) is no error.
+// - `failures`: a Stop that fails, or that reaches the agent before the draft does, keeps the draft
+//   running; the agent's 504 shows as it is, and so does its warning on a plan whose last try it
+//   ended; a draft stopped elsewhere (409, cancelled) is no error.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -294,15 +295,39 @@ async function failuresCases() {
   assertRunning(false);
   assert.deepEqual([page.editor.value, error()], [PLAN, ""]);
 
-  // The agent's own bound: its words, as they are.
+  // Stop reaches the agent before the draft does: the draft may still start, so it stays shown
+  // as running, and Stop works again.
   page.editor.value = MINE;
   note.value = "Add tests";
+  page.cancel = async () => ({ cancelled: false });
+  draft = await page.draft();
+  await page.stop();
+  assertRunning(true);
+  assert.equal(draft.signal.aborted, false);
+  assert.match(error(), /isn't stopped\. Press Stop again\.$/);
+  assert.equal($("#plan-draft-stop").textContent, "Stop");
+  page.cancel = async () => ({ cancelled: true });
+  await page.stop();
+  assertRunning(false);
+  assert.deepEqual([page.cancels.slice(-2), draft.signal.aborted, error()], [[draft.id, draft.id], true, ""]);
+  assert.deepEqual([page.editor.value, note.value], [MINE, "Add tests"]);
+
+  // The agent's own bound: its words, as they are.
   const bound = "The model didn't finish within 20 minutes at high reasoning. Try a lower reasoning level, or a shorter goal.";
   draft = await page.draft();
   page.clock.pass(20 * 60_000);
   await draft.reply(504, { error: bound });
   assertRunning(false);
   assert.deepEqual([error(), page.editor.value, note.value, page.clock.timers.size], [bound, MINE, "Add tests", 0]);
+
+  // A try past the bound after another wrote a plan: the plan, and the agent's warning.
+  const message = "The draft's last try ran past its 20 minutes and was stopped";
+  draft = await page.draft();
+  await draft.reply(200, { ...DRAFTED, tries: 2, problems: [{ step: null, code: "draft_cut_off", error: false, message }] });
+  assert.equal(page.editor.value, PLAN);
+  assert.equal(page.toasts.at(-1), `Drafted in 2 tries: review the plan, then run it. ${message}.`);
+  page.editor.value = MINE;
+  note.value = "Add tests";
 
   // Stopped from another page.
   draft = await page.draft();

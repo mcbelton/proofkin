@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use proofkin::models::Offered;
+use proofkin::models::{self, Models, Offered};
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -30,7 +30,7 @@ const DEFAULTS: &str = "/api/plans/draft/defaults";
 /// The route that stops a draft.
 const CANCEL: &str = "/api/plans/draft/cancel";
 
-/// What a draft asked a model for.
+/// What a draft ran at.
 type Asked = (Provider, Option<String>, Option<String>);
 
 /// How a run of [`FakeModel`] goes, other than writing its plan.
@@ -44,9 +44,13 @@ enum Goes {
 }
 
 /// A fake model that writes the same plan each time, unless `next` says otherwise, and keeps
-/// what it was asked for. Copilot lists its models, of which `plain` takes no reasoning effort.
+/// what it ran at. As the real executor does, it refuses an effort the profile doesn't allow,
+/// then fits the allowed one to its model. Copilot lists its models, of which `plain` takes no
+/// reasoning effort, and `small` none over medium.
 #[derive(Default)]
 struct FakeModel {
+    /// The profile's models, as it started with them.
+    allowed: Models,
     asked: Mutex<Vec<Asked>>,
     /// How its next runs go, one each.
     next: Mutex<VecDeque<Goes>>,
@@ -113,13 +117,21 @@ impl Executor for FakeModel {
                 model("tasks", &["low", "medium", "high", "max"]),
                 model("deep", &["low", "medium", "high", "max"]),
                 model("plain", &[]),
+                model("small", &["low", "medium"]),
             ],
             _ => Vec::new(),
         })
     }
 
     async fn execute(&self, task: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
-        let asked = (task.provider, task.model.clone(), task.effort.clone());
+        let allowed = models::choice(&self.allowed, task.provider);
+        let mut effort = allowed.pick_effort(task.effort.as_deref())?;
+        let listed = self.list_models(task.provider).await?;
+        let model = listed.iter().find(|m| Some(&m.id) == task.model.as_ref());
+        if let (Some(allowed), Some(model)) = (&effort, model) {
+            effort = models::fit_effort(allowed, &model.efforts);
+        }
+        let asked = (task.provider, task.model.clone(), effort.clone());
         self.asked.lock().unwrap().push(asked);
         let goes = self.next.lock().unwrap().pop_front();
         let plan = match goes {
@@ -133,7 +145,7 @@ impl Executor for FakeModel {
             }
         };
         let ran = Ran::new(format!("```plan\n{plan}\n```"), task.model.clone());
-        Ok(ran.with_effort(task.effort.clone()))
+        Ok(ran.with_effort(effort))
     }
 }
 
@@ -152,6 +164,10 @@ impl DraftUi {
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
         config.models = profile.models();
+        let model = Arc::new(FakeModel {
+            allowed: profile.models(),
+            ..Default::default()
+        });
         let (agent, events) = Agent::bind(config).await.unwrap();
         let info = UiInfo {
             profile,
@@ -163,7 +179,6 @@ impl DraftUi {
             accounts: Vec::new(),
             workers: None,
         };
-        let model = Arc::new(FakeModel::default());
         let address = "127.0.0.1:0".parse().unwrap();
         let server = ui::start(agent.clone(), events, info, Some(model.clone()), address)
             .await
@@ -228,8 +243,8 @@ impl DraftUi {
         (status, serde_json::from_str(&body).unwrap())
     }
 
-    /// The provider, model and effort each try of a draft with `choice` was asked at, which
-    /// the answer names too.
+    /// The provider, model and effort each try of a draft with `choice` ran at, which the
+    /// answer names too.
     async fn draft(&self, choice: Value) -> Asked {
         self.model.asked.lock().unwrap().clear();
         let (status, drafted) = self.ask(choice).await;
@@ -411,6 +426,23 @@ async fn drafting_defaults_fit_the_model_the_provider_and_the_allowed_choices() 
     ui.agent.shutdown().await;
 }
 
+/// #4403: a model that takes none of the efforts the profile allows still drafts: the draft asks
+/// for the allowed effort, runs at the nearest its model takes, and says so.
+#[tokio::test]
+async fn a_draft_whose_model_takes_no_allowed_effort_runs_at_the_nearest_it_takes() {
+    let home = tempfile::tempdir().unwrap();
+    let copilot = json!({ "default": "small", "efforts": ["high"] });
+    drafting_profile(home.path(), copilot);
+    let ui = DraftUi::start(home.path()).await;
+    for choice in [json!({}), json!({ "effort": "high" })] {
+        assert_eq!(
+            ui.draft(choice).await,
+            on(Provider::Copilot, Some("small"), Some("medium"))
+        );
+    }
+    ui.agent.shutdown().await;
+}
+
 /// What a draft that was stopped answers.
 fn stopped() -> (u16, Value) {
     let answer = json!({ "error": "The draft was stopped.", "cancelled": true });
@@ -486,7 +518,8 @@ async fn a_draft_stopped_while_its_context_is_gathered_never_asks_the_model() {
 }
 
 /// #4403: a try past its bound is ended, no other starts, and the draft answers 504, saying what
-/// to try instead. Each try has the whole bound, and saving the drafting defaults keeps it.
+/// to try instead, or, once an earlier try wrote a plan, that plan with a warning. Saving the
+/// drafting defaults keeps the bound.
 #[tokio::test]
 async fn a_try_past_its_bound_is_ended_and_the_draft_answers_that_it_ran_too_long() {
     let home = tempfile::tempdir().unwrap();
@@ -497,25 +530,31 @@ async fn a_try_past_its_bound_is_ended_and_the_draft_answers_that_it_ran_too_lon
     assert_eq!(status, 200, "{saved}");
     let error = "The draft ran past its 1 second and was stopped. Try lower reasoning or a \
                  smaller goal.";
-    for (goes, tries) in [
-        (&[Goes::Hangs][..], 1),
-        (&[Goes::Wrong, Goes::Hangs][..], 2),
-    ] {
-        ui.model.goes(goes);
-        assert_eq!(
-            ui.ask(json!({ "id": "slow" })).await,
-            (504, json!({ "error": error }))
-        );
-        assert_eq!(ui.model.runs().await, (tries, 1));
-    }
+    ui.model.goes(&[Goes::Hangs]);
+    assert_eq!(
+        ui.ask(json!({ "id": "slow" })).await,
+        (504, json!({ "error": error }))
+    );
+    assert_eq!(ui.model.runs().await, (1, 1));
+
+    ui.model.goes(&[Goes::Wrong, Goes::Hangs]);
+    let (status, drafted) = ui.ask(json!({ "id": "slow" })).await;
+    assert_eq!((status, &drafted["tries"]), (200, &json!(2)), "{drafted}");
+    let plan = drafted["plan"].as_str().unwrap();
+    assert!(plan.contains("fix @ghost:app"), "{plan}");
+    let problems = drafted["problems"].as_array().unwrap();
+    assert!(problems.iter().any(|p| p["error"] == true), "{drafted}");
+    let warned = |p: &Value| p["code"] == "draft_cut_off" && p["error"] == false;
+    assert!(problems.iter().any(warned), "{drafted}");
+    assert_eq!(ui.model.runs().await, (2, 1));
     let gone = ui.cancel(json!({ "id": "slow" })).await;
     assert_eq!(gone, (200, json!({ "cancelled": false })));
     ui.agent.shutdown().await;
 }
 
 /// #4403: the usual time of an effort comes from its finished drafts only, not from ones that
-/// were stopped, failed or ran too long, and survives a restart. The profile keeps the efforts
-/// and times, nothing of the goal or the plan.
+/// were stopped, failed or had a try run too long, and survives a restart. The profile keeps the
+/// efforts and times, nothing of the goal or the plan.
 #[tokio::test]
 async fn the_usual_draft_time_counts_only_finished_drafts_and_survives_a_restart() {
     let home = tempfile::tempdir().unwrap();
@@ -537,6 +576,8 @@ async fn the_usual_draft_time_counts_only_finished_drafts_and_survives_a_restart
     bound_tries(home.path(), 1);
     ui.model.goes(&[Goes::Hangs]);
     assert_eq!(ui.ask(json!({})).await.0, 504);
+    ui.model.goes(&[Goes::Wrong, Goes::Hangs]);
+    assert_eq!(ui.ask(json!({})).await.0, 200);
     assert_eq!(ui.defaults().await["usual"], json!([]));
 
     ui.draft(json!({})).await;
