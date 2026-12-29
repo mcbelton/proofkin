@@ -376,8 +376,10 @@ async fn changed(
     let me = s.info.profile.reload().map_err(internal)?;
     let skills = me.skills();
     let offers = me.shares().map_err(internal)?;
-    let edited = tokio::task::spawn_blocking(move || {
+    let (edited, offers) = tokio::task::spawn_blocking(move || {
         let edited = change(&me)?;
+        // They can have changed while it waited for its turn to change the worker.
+        let offers = me.shares().unwrap_or(offers);
         if !edited.changes.is_empty() {
             AuditLog::new(edited.worker.audit_path()).record_worker_edit(WorkerEditRecord {
                 ts_ms: 0,
@@ -385,7 +387,7 @@ async fn changed(
                 by: me.name,
             });
         }
-        anyhow::Ok(edited)
+        anyhow::Ok((edited, offers))
     })
     .await
     .map_err(internal)?

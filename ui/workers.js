@@ -1332,10 +1332,14 @@ async function saveWorker() {
     edit.saving = false;
     if (!showing()) return;
     const changedSince = JSON.stringify(workerChanges()) !== body;
-    edit.start = saved;
     edit.given = (changes.mcp ?? edit.given).filter(({ folder }) => saved.folders.includes(folder));
-    if (changedSince) error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
-    else dialog.close();
+    if (changedSince) {
+      // It may have fewer folders than were sent, or others, since its owner's changed meanwhile.
+      edit.start = { ...edit.start, folders: changes.folders ?? edit.start.folders };
+      renderEditedFolders(name);
+      edit.start = saved;
+      error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
+    } else dialog.close();
   }));
 }
 

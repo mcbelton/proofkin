@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::wait;
-use proofkin::mcp::{ArgRule, McpServer};
+use proofkin::mcp::{ArgRule, McpOrigin, McpServer};
 use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
 use proofkin::service::Retry;
 use proofkin::shares::{Share, ShareStore};
@@ -2469,6 +2469,56 @@ async fn an_mcp_server_the_owner_pauses_is_paused_on_the_worker_until_it_is_resu
     assert!(!out.contains("mcp-pause-helper"), "{out}");
     assert_eq!(offered(), [true; 3]);
     agent.shutdown().await;
+}
+
+/// An update of a plugin can change how its server starts, and pauses it until its owner has
+/// looked at it.
+#[test]
+fn a_workers_copy_of_a_plugins_server_starts_as_its_owners_does_after_an_update() {
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("mcp-update-owner", folders.path(), ["mcp-update-helper"]);
+    let mut browser = server("node", &["open"]);
+    browser.args = vec!["v1.js".to_owned()];
+    browser.from = Some(McpOrigin {
+        plugin: "web-tools".to_owned(),
+        server: "browser".to_owned(),
+        values: BTreeMap::new(),
+    });
+    for profile in [&owner, &worker] {
+        set_folder(profile, "lab", |lab| {
+            lab.mcp.insert("browser".to_owned(), browser.clone());
+        });
+    }
+    let copy = || folder(&worker, "lab").unwrap().mcp["browser"].clone();
+    let runs = |args: &str, paused: bool| {
+        assert_eq!(
+            (copy().args, copy().paused),
+            (vec![args.to_owned()], paused)
+        );
+    };
+    let changes = |change: fn(&mut McpServer)| {
+        let told = owner_changes_lab(&owner, |lab| change(lab.mcp.get_mut("browser").unwrap()));
+        assert_eq!(told.failed, []);
+        told.changed
+    };
+    let starts = "MCP server browser starts as its owner's does now";
+
+    let told = changes(|browser| {
+        browser.args = vec!["v2.js".to_owned()];
+        browser.set_paused(true);
+    });
+    let said = [starts, "MCP server browser paused"];
+    assert_eq!(told, [followed(&worker, "lab", &said)]);
+    runs("v2.js", true);
+
+    let told = changes(|browser| browser.args = vec!["v3.js".to_owned()]);
+    assert_eq!(told, [followed(&worker, "lab", &[starts])]);
+    runs("v3.js", true);
+
+    changes(|browser| browser.set_paused(false));
+    runs("v3.js", false);
+    assert_eq!(copy().tools, ["open"]);
 }
 
 /// A server the worker paused itself, and one of its own under the name of one of its owner's.

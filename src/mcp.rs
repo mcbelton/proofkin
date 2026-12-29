@@ -635,6 +635,21 @@ impl McpServer {
         )
     }
 
+    /// Has it start or reach the server as `other`, the same one, does (see
+    /// [`McpServer::same_connection`]), with the values and secrets of `other`.
+    pub(crate) fn connect_as(&mut self, other: &McpServer) {
+        self.command.clone_from(&other.command);
+        self.args.clone_from(&other.args);
+        self.env.clone_from(&other.env);
+        self.url.clone_from(&other.url);
+        self.headers.clone_from(&other.headers);
+        self.sse = other.sse;
+        self.workiq = other.workiq;
+        self.from.clone_from(&other.from);
+        self.secret_args.clone_from(&other.secret_args);
+        self.secret_url = other.secret_url;
+    }
+
     /// Whether `other` is the same server: made from the same plugin template, or
     /// (both defined by hand) with the same connection.
     pub fn same_server(&self, other: &McpServer) -> bool {

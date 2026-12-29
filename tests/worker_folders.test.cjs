@@ -48,7 +48,7 @@ const HTML = "<img src=x onerror=alert(1)>";
 const at = (name, where, shared) => ({ name, path: where, shared_by_owner: shared });
 /// A worker that works in `shares`.
 const worker = (shares, rest = {}) => ({
-  name: "reader", id: "w1", role: "reads", providers: ["copilot"], models: {}, mcp: {}, workiq: false,
+  name: "reader", id: "w1", role: "reads", providers: ["copilot"], models: {}, mcp: [], workiq: false,
   memory: { context: [], lessons: null, retention_days: 90 }, squads: [], start_with_owner: false, paused: false,
   release: null, process: null, online: false, data_folder: "/data/reader",
   folders: shares.map((f) => f.name), folder_shares: shares, ...rest,
@@ -327,8 +327,41 @@ async function refreshed() {
   assert.equal($("#worker-role").value, "typed");
 }
 
+async function whileSaving() {
+  // Its owner stops sharing one that is saved, and another is ticked, before the answer comes.
+  await edit(worker([SITE]));
+  await tick("docs", true);
+  const reply = held();
+  answers["PATCH /api/workers/reader"] = reply.answer;
+  const save = fire($("#worker-form"), "submit");
+  await settle();
+  await type("#worker-role", "typed");
+  reply.resolve(worker([at("docs", "/src/docs", true)]));
+  await save;
+  assert.ok($("#worker-dialog").open);
+  assert.match($("#worker-error").textContent, /^Saved, but not what you changed/);
+  assert.deepEqual(folders(), ["site", "*docs"], "the folder it lost isn't ticked");
+  requests.length = 0;
+  answers["PATCH /api/workers/reader"] = worker([at("docs", "/src/docs", true)], { role: "typed" });
+  await fire($("#worker-form"), "submit");
+  assert.deepEqual(requests, [["PATCH", "/api/workers/reader", { role: "typed" }]], "nor asked for again");
+
+  // What is ticked or unticked meanwhile stays, to save next.
+  await edit(worker([SITE, LAB]));
+  await type("#worker-role", "typed");
+  const next = held();
+  answers["PATCH /api/workers/reader"] = next.answer;
+  const saving = fire($("#worker-form"), "submit");
+  await settle();
+  await tick("docs", true);
+  await tick("site", false);
+  next.resolve(worker([SITE], { role: "typed" }));
+  await saving;
+  assert.deepEqual(folders(), ["site", "*docs"]);
+}
+
 (async () => {
-  for (const cases of [warned, asText, fromTheRow, fromEdit, refused, deployed, inTurn, refreshed]) await cases();
+  for (const cases of [warned, asText, fromTheRow, fromEdit, refused, deployed, inTurn, refreshed, whileSaving]) await cases();
   console.log("ok: a folder only the worker shares is warned of on its row and in Edit…, and Take it off takes it off from both");
 })().catch((err) => {
   console.error(err);

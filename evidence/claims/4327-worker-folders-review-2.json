@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-FOLDERS-KEPT-FIRST-4327",
+      "area": "digital workers",
+      "claim": "What digital workers have to follow of a change of their owner's shared folders is kept before the change is saved, so they take no task in between even when the program ends there, and is forgotten when the change wasn't saved (issue #4327). When it can't be kept, the owner's folders stay as they were, and a profiles folder that can't be listed isn't taken for one with no workers. A change a worker couldn't follow yet moves with the folder when the owner's work folder changes.",
+      "tests": [
+        "lib::workers::follow::a_worker_takes_no_task_from_before_its_owners_folders_are_saved",
+        "lib::workers::follow::an_owners_folders_stay_as_they_were_when_what_workers_follow_cant_be_kept",
+        "lib::workers::a_profiles_folder_that_cant_be_listed_isnt_one_with_no_profiles",
+        "lib::work_dir::what_a_worker_has_yet_to_follow_moves_with_its_owners_clone"
+      ]
+    },
+    {
+      "id": "WORKER-FOLDERS-GRANT-4327",
+      "area": "digital workers",
+      "claim": "A running digital worker's task gets only what the worker's saved folders and saved allowlist give its owner, before the worker has read them again (issue #4327). Undoing a change of a worker's folders keeps what another command took from its owner's access since. The worker's copy of a plugin's MCP server starts as its owner's does after the plugin is updated, and stays paused until its owner resumes theirs.",
+      "tests": [
+        "lib::agent::tasks::a_digital_workers_task_gets_only_what_its_saved_folders_and_allowlist_give",
+        "lib::workers::undoing_a_change_of_a_workers_folders_keeps_what_another_command_took_since",
+        "workers::a_workers_copy_of_a_plugins_server_starts_as_its_owners_does_after_an_update"
+      ]
+    },
+    {
+      "id": "DEPLOYED-FOLDERS-MISSED-4327",
+      "area": "agent factory",
+      "claim": "A release is placed on a factory agent's worker only once the worker followed what it missed of its owner's shared folders, so a folder no longer shared doesn't come back under its name at another path (issue #4327). A folder that goes from the worker leaves the access its release has. A drift run is skipped when Work IQ no longer offers the tools that change something which the release asks for. In the web UI, a deployment's lost folders aren't ticked in its deploy form.",
+      "tests": [
+        "factory::a_release_is_placed_only_once_its_factory_worker_followed_what_it_missed",
+        "factory::a_factory_worker_keeps_its_releases_access_when_a_folder_goes",
+        "lib::factory::drift::a_run_is_skipped_when_work_iq_no_longer_offers_the_tools_that_change_something",
+        "ui::the_deploy_form_says_why_it_cant_deploy_before_it_sends"
+      ]
+    },
+    {
+      "id": "WORKER-EDIT-WHILE-SAVING-UI-4327",
+      "area": "digital workers",
+      "claim": "In the web UI, when a worker's folders are ticked while a save of its Edit… is under way, the form then shows the worker as saved with those ticks kept (issue #4327).",
+      "tests": [
+        "ui::a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit"
+      ]
+    }
+  ]
+}

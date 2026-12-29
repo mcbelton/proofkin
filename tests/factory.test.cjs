@@ -658,6 +658,17 @@ async function deploymentCases() {
   assert.strictEqual($("#factory-deploy-btn").textContent, "Deploy");
   assert.strictEqual(document.activeElement, $("#factory-deploy-btn"));
 
+  // An upgrade doesn't tick a folder its deployment lost, unless it got it back since; what the
+  // draft adds is ticked.
+  const removed = (folder) => ({ folder, how: "removed", what: "no longer shared", at: "2025-05-02T10:00:00Z" });
+  const deployment = { worker: NAME, version: "1.0.0", state: "running", folders: ["ledger"], followed: [removed("reports"), removed("ledger")] };
+  const three = [...SHARED, { ...SHARED[0], name: "papers" }];
+  open(agentWith({ choices: { folders: three }, deployments: [deployment] }), { blueprint: { deploy: { folders: ["reports", "ledger", "papers"] } } });
+  F.renderFactoryDeployments();
+  routes[`POST ${AGENT}/deployments`] = { version: "1.0.0", worker: NAME };
+  await fire($("#factory-deploy-btn").closest("form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => c.body.folders), [["ledger", "papers"]]);
+
   // The hint names the folders the picked release names, and follows another pick.
   open(agentWith({ releases: [release("1.1.0", []), release("1.0.0", ["reports", "ledger"])], choices: { folders: [] } }));
   F.renderFactoryDeployments();

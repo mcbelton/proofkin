@@ -7,14 +7,16 @@
 //! A worker has its owner's folder when its folder has the same name and path. A folder of that
 //! name at another path is the worker's own, and so is its data folder.
 //!
-//! What a worker couldn't follow is kept and tried again, by its owner's agent (see [`retry`])
-//! and as the worker starts. Until it has followed, it takes no task (see [`admits`]).
+//! What a worker has to follow is kept before its owner's folders are saved, until it has
+//! followed. What it couldn't is tried again, by its owner's agent (see [`retry`]), as the worker
+//! starts and before a release is placed on it (see [`record_missed`]). Until it has followed, it
+//! takes no task (see [`admits`]).
 //!
 //! A worker that runs a factory agent's release gets only the checks its release asks for, and
 //! what it lost, or where its folder moved, is in its deployment's record too (see
 //! [`crate::factory::store::DeploymentRecord::followed`]). Its folders follow even while that
-//! can't be recorded: what isn't is kept and tried again, and recorded before a release is
-//! placed again (see [`record_missed`]).
+//! can't be recorded: what isn't is kept, before they do, and tried again, and recorded before a
+//! release is placed again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,18 +24,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{listed, save_folders, workers_of};
+use super::{listed, profile_names, save_folders};
 use crate::check_history::now_ms;
 use crate::factory::deploy::{folders_changed, followed_checks, saved_pin};
 use crate::factory::store::{FolderChange, FolderHow, ToolsLost};
 use crate::mcp::{ArgRule, McpServer};
-use crate::profile::{Profile, same_folder, validate_name};
+use crate::profile::{Profile, same_folder};
 use crate::shares::{DATA_SHARE, Share, ShareStore};
 use crate::store::{FileLock, KeptLock, write_atomic, write_atomic_private};
 
 /// What is said about workers' folders where no agent hears it, until the owner's agent says it.
 const NOTES: &str = "worker-folder-notes.json";
-/// The changes of an owner's shared folders that its workers couldn't follow yet, and those
+/// The changes of an owner's shared folders that its workers haven't followed yet, and those
 /// their deployments don't record yet.
 const PENDING: &str = "worker-folders-pending.json";
 /// The most notes kept for an owner's agent that doesn't run: the oldest go first.
@@ -141,9 +143,10 @@ fn unrecorded_note(worker: &Failed) -> Note {
 }
 
 /// Changes `owner`'s shared folders with `change`, as [`Profile::update_shares`] does, and has
-/// its digital workers follow. Fails only when the owner's own folders couldn't be changed: a
-/// worker that can't be updated is named in the answer and tried again later, and the others are
-/// updated all the same.
+/// its digital workers follow. Fails only when the owner's own folders weren't changed, as when
+/// it can't tell which workers follow them or keep what those have to follow: a worker that can't
+/// be updated is named in the answer and tried again later, and the others are updated all the
+/// same.
 pub fn update_shares<T>(
     owner: &Profile,
     change: impl FnOnce(&mut ShareStore) -> Result<T>,
@@ -153,7 +156,7 @@ pub fn update_shares<T>(
         &owner.shares_path(),
         owner.data_folder(),
         change,
-        |before, after| follow(owner, before, after),
+        |before, after, save| follow(owner, before, after, save),
     )
 }
 
@@ -163,21 +166,50 @@ struct Change {
     before: Share,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<Share>,
+    /// Kept before the owner's folders were saved with it: whether they were isn't known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsaved: bool,
 }
 
-fn follow(owner: &Profile, before: &ShareStore, after: &ShareStore) -> Followed {
+/// Those of `changes` that were made, by the owner's shared folders `now`: not one kept for
+/// folders that were never saved with it, as when the program ended before.
+fn made(changes: &[Change], now: &ShareStore) -> Vec<Change> {
+    let never = |change: &Change| {
+        change.unsaved
+            && now
+                .get(&change.before.name)
+                .is_some_and(|now| !differs(now, &change.before))
+    };
+    changes
+        .iter()
+        .filter(|change| !never(change))
+        .map(|change| Change {
+            unsaved: false,
+            ..change.clone()
+        })
+        .collect()
+}
+
+/// Has `owner`'s workers follow as its folders go from `before` to `after`, which `save` saves.
+/// What they have to follow is kept first, so none takes a task between the two, whatever fails.
+fn follow(
+    owner: &Profile,
+    before: &ShareStore,
+    after: &ShareStore,
+    save: &dyn Fn() -> Result<()>,
+) -> Result<Followed> {
+    const NOT_KEPT: &str = "your shared folders stay as they were: what your digital workers have \
+                            to follow couldn't be kept";
     let mut followed = Followed::default();
-    // A digital worker has no workers.
-    if owner.config.owner.is_some() {
-        return followed;
-    }
     let changes: Vec<Change> = before
         .shares
         .iter()
-        .filter(|share| share.name != DATA_SHARE)
+        // A digital worker has no workers.
+        .filter(|share| owner.config.owner.is_none() && share.name != DATA_SHARE)
         .map(|share| Change {
             before: share.clone(),
             after: after.get(&share.name).cloned(),
+            unsaved: true,
         })
         .filter(|c| {
             c.after
@@ -186,21 +218,59 @@ fn follow(owner: &Profile, before: &ShareStore, after: &ShareStore) -> Followed 
         })
         .collect();
     if changes.is_empty() {
-        return followed;
+        save()?;
+        return Ok(followed);
     }
-    let (workers, mut failed) = workers_and_unread(owner);
-    let pending = read_pending(owner).unwrap_or_else(|e| {
-        // None of them takes a task until it can be read.
-        failed.push(Failed {
-            worker: "(all)".to_owned(),
-            error: format!("{e:#}"),
-        });
-        Pending::new()
-    });
+    let (workers, mut failed) = workers_and_unread(owner).context(
+        "your shared folders stay as they were: which digital workers follow them can't be read",
+    )?;
+    if workers.is_empty() && failed.is_empty() {
+        save()?;
+        return Ok(followed);
+    }
+    let pending = read_pending(owner).context(NOT_KEPT)?;
     let missed = |worker: &str| -> Vec<Change> {
-        let before = pending.get(worker).into_iter().flat_map(|m| &m.changes);
-        before.chain(&changes).cloned().collect()
+        let earlier = pending.get(worker).map(|m| made(&m.changes, before));
+        let earlier = earlier.unwrap_or_default().into_iter();
+        earlier.chain(changes.iter().cloned()).collect()
     };
+    // One that nothing changes for goes on taking tasks.
+    let workers: Vec<Profile> = workers
+        .into_iter()
+        .filter(|worker| {
+            pending.contains_key(&worker.name)
+                || planned(worker, &missed(&worker.name)).map_or(true, |p| !p.changed.is_empty())
+        })
+        .collect();
+    let names: Vec<String> = workers
+        .iter()
+        .map(|worker| worker.name.clone())
+        .chain(failed.iter().map(|worker| worker.worker.clone()))
+        .collect();
+    change_pending(owner, |pending| {
+        for name in &names {
+            pending.entry(name.clone()).or_default().changes = missed(name);
+        }
+    })
+    .context(NOT_KEPT)?;
+    if let Err(error) = save() {
+        let undone = owner.shares().and_then(|now| {
+            change_pending(owner, |pending| {
+                for name in &names {
+                    if let Some(missed) = pending.get_mut(name) {
+                        missed.changes = made(&missed.changes, &now);
+                    }
+                }
+            })
+        });
+        return Err(match undone {
+            Ok(()) => error,
+            Err(e) => error.context(format!(
+                "{} take no task until your agent runs and settles it ({e:#})",
+                listed(&names)
+            )),
+        });
+    }
     let mut settled = Vec::new();
     for worker in workers {
         match follow_on(owner, &worker, &missed(&worker.name)) {
@@ -216,21 +286,22 @@ fn follow(owner: &Profile, before: &ShareStore, after: &ShareStore) -> Followed 
     }
     let kept = change_pending(owner, |pending| {
         clear_changes(pending, &settled);
-        for worker in failed.iter().filter(|f| validate_name(&f.worker).is_ok()) {
-            pending
-                .entry(worker.worker.clone())
-                .or_default()
-                .changes
-                .extend(changes.iter().cloned());
+        for name in &names {
+            if let Some(missed) = pending.get_mut(name) {
+                for change in &mut missed.changes {
+                    change.unsaved = false;
+                }
+            }
         }
     });
     if let Err(e) = kept {
-        for worker in &mut failed {
-            worker.error += &format!("; and it couldn't be kept to try again: {e:#}");
-        }
+        failed.extend(settled.into_iter().map(|worker| Failed {
+            worker,
+            error: format!("its folders did, but that couldn't be saved: {e:#}"),
+        }));
     }
     followed.failed = failed;
-    followed
+    Ok(followed)
 }
 
 /// What is still to be done for a worker, oldest first.
@@ -292,16 +363,63 @@ fn change_pending(owner: &Profile, change: impl FnOnce(&mut Pending)) -> Result<
     write_atomic_private(&path, &serde_json::to_vec_pretty(&pending)?)
 }
 
-/// Has the deployment `worker` runs record `changes` of its folders, made `by`, after those it
-/// doesn't record yet. What it can't record is kept and tried again, and said: the folders stay
-/// as they are, since undoing them would give back what they lost. The caller holds the lock of
-/// the owner's shares.
-fn record(
+/// Saves `shares` as `worker`'s (see [`save_folders`]), with `changes`, how its folders change by
+/// `by`, kept first for its deployment to record (see [`record`]): what it lost is never only in
+/// its folders, where a release placed again would give it back. The caller holds the locks of
+/// the owner's shares and the worker's.
+fn save_recorded(
+    owner: &Profile,
+    worker: &Profile,
+    shares: ShareStore,
+    removed: Vec<String>,
+    changes: Vec<FolderChange>,
+    by: &str,
+) -> Result<()> {
+    let keeps = keep_records(owner, worker, changes, by)?;
+    let Err(error) = save_folders(owner, worker, shares, removed) else {
+        return Ok(());
+    };
+    if keeps {
+        let undone = change_pending(owner, |pending| {
+            if let Some(missed) = pending.get_mut(&worker.name) {
+                missed.records.pop();
+            }
+        });
+        if let Err(e) = undone {
+            return Err(error.context(format!(
+                "its deployment will record a change that wasn't made: {e:#}"
+            )));
+        }
+    }
+    Err(error)
+}
+
+/// Keeps `changes` of `worker`'s folders, made `by`, for its deployment to record, and says
+/// whether it did: not for a worker that runs no release, which has no record.
+fn keep_records(
     owner: &Profile,
     worker: &Profile,
     changes: Vec<FolderChange>,
     by: &str,
-) -> Option<Failed> {
+) -> Result<bool> {
+    if changes.is_empty() || matches!(saved_pin(worker), Ok(None)) {
+        return Ok(false);
+    }
+    change_pending(owner, |pending| {
+        let missed = pending.entry(worker.name.clone()).or_default();
+        missed.records.push(Unrecorded {
+            by: by.to_owned(),
+            changes,
+        });
+    })
+    .context("keeping what its deployment has to record")?;
+    Ok(true)
+}
+
+/// Has the deployment `worker` runs record what it doesn't yet of how its folders changed. What
+/// it can't stays kept and is tried again, and said: the folders stay as they are, since undoing
+/// them would give back what they lost. The caller holds the lock of the owner's shares.
+fn record(owner: &Profile, worker: &Profile) -> Option<Failed> {
     let mut error = None;
     let earlier = match read_pending(owner) {
         Ok(mut pending) => pending.remove(&worker.name).unwrap_or_default().records,
@@ -311,12 +429,6 @@ fn record(
         }
     };
     let mut left = earlier.clone();
-    if !changes.is_empty() {
-        left.push(Unrecorded {
-            by: by.to_owned(),
-            changes,
-        });
-    }
     while let Some(next) = left.first() {
         if let Err(e) = folders_changed(owner, worker, &next.changes, &next.by) {
             error = Some(format!("{e:#}"));
@@ -342,11 +454,74 @@ fn record(
     })
 }
 
-/// Has the deployment `worker` runs record what it doesn't yet of how its folders changed, or
-/// fails: a release placed on it goes by that record. The caller holds the lock of the owner's
-/// shares.
+/// Has `worker` follow the `changes` kept for it, and forgets them. The caller holds the lock of
+/// the owner's shares.
+fn follow_missed(owner: &Profile, worker: &Profile, changes: &[Change]) -> Result<Followed> {
+    let followed = follow_on(owner, worker, &made(changes, &owner.shares()?))?;
+    change_pending(owner, |pending| {
+        clear_changes(pending, std::slice::from_ref(&worker.name));
+    })?;
+    Ok(followed)
+}
+
+/// Points what is kept for `owner`'s workers to follow at the new paths of folders that moved,
+/// with their owner's and the workers' records of them (see [`crate::work_dir`]): `moved` gives
+/// the path of one that did.
+pub(crate) fn retarget_missed(
+    owner: &Profile,
+    moved: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<()> {
+    if !owner.dir.join(PENDING).exists() {
+        return Ok(());
+    }
+    change_pending(owner, |pending| {
+        for change in pending.values_mut().flat_map(|m| &mut m.changes) {
+            for share in std::iter::once(&mut change.before).chain(&mut change.after) {
+                if let Some(path) = moved(&share.path) {
+                    share.path = path;
+                }
+            }
+        }
+    })
+}
+
+/// Has the deployment `worker` runs record that its owner's `folders` moved on it, and the
+/// owner's agent say so, once both have them at their new paths (see [`crate::work_dir`]).
+pub(crate) fn moved_with_owner(owner: &Profile, worker: &Profile, folders: &[Share]) -> Result<()> {
+    let _owners = KeptLock::acquire(&owner.shares_path())?;
+    let mut followed = Followed::default();
+    let mut records = Vec::new();
+    for folder in folders {
+        let step = moved_to(folder);
+        records.extend(step.record);
+        followed.changed.push(Changed {
+            worker: worker.name.clone(),
+            folder: folder.name.clone(),
+            changes: vec![step.said],
+        });
+    }
+    if keep_records(owner, worker, records, &owner.name)? {
+        followed.unrecorded.extend(record(owner, worker));
+    }
+    followed.tell(owner)
+}
+
+/// Has `worker` follow what it couldn't yet of its owner's changes, and its deployment record
+/// what it doesn't yet of how its folders changed, or fails: a release placed on it goes by that
+/// record, and one placed over a folder that didn't follow would hide what it missed. The caller
+/// holds the lock of the owner's shares.
 pub(crate) fn record_missed(owner: &Profile, worker: &Profile) -> Result<()> {
-    if let Some(failed) = record(owner, worker, Vec::new(), &owner.name) {
+    let missed = read_pending(owner)?.remove(&worker.name);
+    let changes = missed.map(|missed| missed.changes).unwrap_or_default();
+    let failed = if changes.is_empty() {
+        record(owner, worker)
+    } else {
+        let mut followed = follow_missed(owner, worker, &changes)
+            .with_context(|| format!("{} can't follow your shared folders yet", worker.name))?;
+        followed.told(owner);
+        followed.unrecorded.pop()
+    };
+    if let Some(failed) = failed {
         bail!(
             "{}'s deployment couldn't record how its folders changed: {}",
             failed.worker,
@@ -401,6 +576,7 @@ pub(crate) fn retry(owner: &Profile) -> Result<Followed> {
         return Ok(followed);
     }
     let _owners = KeptLock::acquire(&owner.shares_path())?;
+    let shares = owner.shares()?;
     let root = owner.dir.parent().context("profile has no parent folder")?;
     let (mut settled, mut ended) = (Vec::new(), Vec::new());
     for (name, missed) in read_pending(owner)? {
@@ -415,7 +591,7 @@ pub(crate) fn retry(owner: &Profile) -> Result<Followed> {
             ended.push(name);
             continue;
         };
-        let Ok(mut now) = follow_on(owner, &worker, &missed.changes) else {
+        let Ok(mut now) = follow_on(owner, &worker, &made(&missed.changes, &shares)) else {
             continue;
         };
         if now.changed.is_empty() {
@@ -443,30 +619,30 @@ fn differs(before: &Share, after: &Share) -> bool {
 }
 
 /// `owner`'s digital workers, and those whose profile can't be read, which only the owner's
-/// allowlist still says are its own.
-fn workers_and_unread(owner: &Profile) -> (Vec<Profile>, Vec<Failed>) {
-    let failed = |worker: &str, error: anyhow::Error| Failed {
-        worker: worker.to_owned(),
-        error: format!("{error:#}"),
-    };
-    let workers = match workers_of(owner) {
-        Ok(workers) => workers,
-        Err(e) => return (Vec::new(), vec![failed("(all)", e)]),
-    };
-    let Some(root) = owner.dir.parent() else {
-        return (workers, Vec::new());
-    };
-    let peers = owner.trust().map(|trust| trust.peers).unwrap_or_default();
-    let unread = peers
-        .iter()
-        .filter(|peer| peer.own && validate_name(&peer.name).is_ok())
-        .filter(|peer| root.join(&peer.name).join("profile.json").exists())
-        .filter_map(|peer| {
-            let error = Profile::open_in(root, &peer.name).err()?;
-            Some(failed(&peer.name, error))
-        })
-        .collect();
-    (workers, unread)
+/// allowlist still says are its own. Fails when it can't tell which they are.
+fn workers_and_unread(owner: &Profile) -> Result<(Vec<Profile>, Vec<Failed>)> {
+    let root = owner.dir.parent().context("profile has no parent folder")?;
+    let names = profile_names(std::fs::read_dir(root))
+        .with_context(|| format!("listing the profiles in {}", root.display()))?;
+    let (mut workers, mut unread) = (Vec::new(), Vec::new());
+    for name in names {
+        let saved = root.join(&name).join("profile.json");
+        match Profile::open_in(root, &name) {
+            Ok(p) if p.config.owner.as_ref() == Some(&owner.name) && saved.is_file() => {
+                workers.push(p);
+            }
+            Err(e) if saved.exists() => unread.push(Failed {
+                worker: name,
+                error: format!("{e:#}"),
+            }),
+            _ => {}
+        }
+    }
+    if !unread.is_empty() {
+        let trust = owner.trust()?;
+        unread.retain(|f| trust.get_by_name(&f.worker).is_some_and(|peer| peer.own));
+    }
+    Ok((workers, unread))
 }
 
 /// A change made to a worker's folder: in words, and as its deployment records it when it takes
@@ -487,10 +663,17 @@ impl Step {
     }
 }
 
-/// Has `worker`'s copies of its owner's folders follow `changes`: all of them, or none if one
-/// can't. Then has its deployment record what changed (see [`record`]).
-fn follow_on(owner: &Profile, worker: &Profile, changes: &[Change]) -> Result<Followed> {
-    let lock = FileLock::acquire(&worker.shares_path())?;
+/// What following its owner's changes makes of a worker's folders.
+struct Planned {
+    shares: ShareStore,
+    changed: Vec<Changed>,
+    records: Vec<FolderChange>,
+    removed: Vec<String>,
+}
+
+/// What `worker`'s folders come to once its copies of its owner's follow `changes`. Fails if one
+/// can't.
+fn planned(worker: &Profile, changes: &[Change]) -> Result<Planned> {
     let mut shares = worker.shares()?;
     let mut changed = Vec::new();
     let mut records = Vec::new();
@@ -522,15 +705,32 @@ fn follow_on(owner: &Profile, worker: &Profile, changes: &[Change]) -> Result<Fo
             changes,
         });
     }
+    Ok(Planned {
+        shares,
+        changed,
+        records,
+        removed,
+    })
+}
+
+/// Has `worker`'s copies of its owner's folders follow `changes`: all of them, or none if one
+/// can't. Then has its deployment record what changed (see [`record`]).
+fn follow_on(owner: &Profile, worker: &Profile, changes: &[Change]) -> Result<Followed> {
+    let lock = FileLock::acquire(&worker.shares_path())?;
+    let Planned {
+        shares,
+        changed,
+        records,
+        removed,
+    } = planned(worker, changes)?;
     if !changed.is_empty() {
-        save_folders(owner, worker, shares, removed)?;
+        save_recorded(owner, worker, shares, removed, records, &owner.name)?;
     }
     drop(lock);
-    let unrecorded = record(owner, worker, records, &owner.name);
     Ok(Followed {
         changed,
         failed: Vec::new(),
-        unrecorded: unrecorded.into_iter().collect(),
+        unrecorded: record(owner, worker).into_iter().collect(),
     })
 }
 
@@ -555,14 +755,7 @@ fn follow_folder(worker: &Profile, shares: &mut ShareStore, change: &Change) -> 
     let was = mine.clone();
     if before.path != after.path && was.path != after.path {
         mine.path = after.path.clone();
-        steps.push(Step {
-            said: format!("moved to {}", after.path.display()),
-            record: Some(FolderChange::new(
-                name,
-                FolderHow::Moved,
-                "moved to where its owner shares it now",
-            )),
-        });
+        steps.push(moved_to(after));
     }
     steps.extend(lower(mine, after));
     if before.worktrees != after.worktrees && was.worktrees != after.worktrees {
@@ -611,6 +804,18 @@ fn follow_folder(worker: &Profile, shares: &mut ShareStore, change: &Change) -> 
         }
     }
     Ok(steps)
+}
+
+/// That a worker's copy moved to where its owner shares the folder now, `theirs`.
+fn moved_to(theirs: &Share) -> Step {
+    Step {
+        said: format!("moved to {}", theirs.path.display()),
+        record: Some(FolderChange::new(
+            &theirs.name,
+            FolderHow::Moved,
+            "moved to where its owner shares it now",
+        )),
+    }
 }
 
 /// Lowers `mine` to the access of its owner's folder when it has more, and says so.
@@ -666,6 +871,20 @@ fn follow_server(
         };
         let said = format!("MCP server {name} offers only {tools} now");
         steps.push(step(said, Some(tools_lost(copy, &kept))));
+    }
+    // One set up on the worker, from the same plugin with values of its own, isn't its owner's.
+    let given = copy.given_from.is_some() || copy.from == before.from;
+    if given && !kept.same_connection(after) {
+        kept.connect_as(after);
+        // Paused already, so no pause of its owner's comes with this change (see [`follow_pause`]).
+        if before.paused && after.paused && !kept.paused {
+            kept.paused = true;
+            kept.paused_by_owner = true;
+        }
+        // Its deployment records nothing: a release placed again takes its owner's.
+        steps.push(Step::said(format!(
+            "MCP server {name} starts as its owner's does now"
+        )));
     }
     let limits = limit(&mut kept, before, after);
     if !limits.is_empty() {
@@ -867,11 +1086,8 @@ fn lower_wider(worker: &Profile, owner: &Profile) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
     let missed = read_pending(owner)?.remove(&worker.name);
     if let Some(missed) = missed.filter(|missed| !missed.changes.is_empty()) {
-        let mut followed = follow_on(owner, worker, &missed.changes)
+        let mut followed = follow_missed(owner, worker, &missed.changes)
             .context("following the changes of its owner's shared folders it missed")?;
-        change_pending(owner, |pending| {
-            clear_changes(pending, std::slice::from_ref(&worker.name));
-        })?;
         // Tried again, and said, in [`lower_copies`].
         followed.unrecorded.clear();
         notes.extend(followed.notes());
@@ -943,10 +1159,10 @@ fn lower_copies(worker: &Profile, owner: &Profile) -> Result<Vec<Note>> {
         }
     }
     if !notes.is_empty() {
-        save_folders(owner, worker, mine, Vec::new())?;
+        save_recorded(owner, worker, mine, Vec::new(), records, &worker.name)?;
     }
     drop(lock);
-    let unrecorded = record(owner, worker, records, &worker.name);
+    let unrecorded = record(owner, worker);
     notes.extend(unrecorded.as_ref().map(unrecorded_note));
     Ok(notes)
 }
@@ -1073,6 +1289,59 @@ mod tests {
         assert_eq!((told.changed.len(), told.failed.len()), (2, 0));
         assert!(has_followed(&worker));
         assert!(admits(&worker).is_ok());
+    }
+
+    /// What the worker has to follow is kept before its owner's folders are saved, so it takes no
+    /// task in between, and is forgotten when they weren't.
+    #[test]
+    fn a_worker_takes_no_task_from_before_its_owners_folders_are_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let (owner, worker) = owner_and_worker(root.path());
+        let before = owner.shares().unwrap();
+        let mut after = before.clone();
+        lower_desk(&mut after).unwrap();
+        after.remove("lab").unwrap();
+        let fails = || {
+            assert!(admits(&worker).is_err());
+            bail!("the disk is full")
+        };
+        let error = follow(&owner, &before, &after, &fails).unwrap_err();
+        assert_eq!(error.to_string(), "the disk is full");
+        assert!(admits(&worker).is_ok());
+        assert!(!owner.dir.join(PENDING).exists());
+
+        // The program ends just before the folders are saved, or just after.
+        for saved in [false, true] {
+            let ends = || {
+                if saved {
+                    after.save(&owner.shares_path())?;
+                }
+                panic!("ended")
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                follow(&owner, &before, &after, &ends)
+            }));
+            assert!(ended.is_err());
+            assert!(admits(&worker).is_err(), "saved: {saved}");
+            retry(&owner).unwrap();
+            assert!(admits(&worker).is_ok(), "saved: {saved}");
+            assert_eq!(worker.shares().unwrap().get("lab").is_none(), saved);
+        }
+        assert!(has_followed(&worker));
+    }
+
+    #[test]
+    fn an_owners_folders_stay_as_they_were_when_what_workers_follow_cant_be_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (owner, worker) = owner_and_worker(root.path());
+        let before = (owner.shares().unwrap(), worker.shares().unwrap());
+        std::fs::write(owner.dir.join(PENDING), "not JSON").unwrap();
+        let error = update_shares(&owner, lower_desk).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("your shared folders stay as they were"),
+            "{error:#}"
+        );
+        assert_eq!((owner.shares().unwrap(), worker.shares().unwrap()), before);
     }
 
     #[test]

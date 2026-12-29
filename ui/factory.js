@@ -1740,9 +1740,12 @@ function factoryDeployForm(agent, released) {
   const named = () => released.find((r) => r.version === version.value)?.folders ?? [];
   // The folders you share (not known while its draft doesn't parse).
   const shared = agent.choices?.folders;
+  // One its deployment lost comes back only when it is ticked here.
+  const now = agent.deployments?.find((d) => d.worker === agent.name);
+  const lost = (name) => !now?.folders.includes(name) && Boolean(now?.followed?.some((c) => c.folder === name && c.how === "removed"));
   const folders = factoryChips("dep-folders", "Folders it works in",
     (shared ?? []).map((f) => [f.name, f.name, `${ACCESS_SHORT[f.access] ?? f.access} at most`]),
-    factoryState.draft?.blueprint?.deploy?.folders ?? [], factoryDeployHint(named()));
+    (factoryState.draft?.blueprint?.deploy?.folders ?? []).filter((name) => !lost(name)), factoryDeployHint(named()));
   const hint = folders.querySelector("#fcfg-dep-folders-hint");
   const none = el("p", { class: "small warn-text", id: "factory-dep-none", hidden: true },
     "You share no folders yet, and a deployment works in at least one: share one with ",

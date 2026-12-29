@@ -739,6 +739,8 @@ What a digital worker is, and what it does:
   - You pause an MCP server, or turn its plugin off: it is paused on the worker too, until you
     resume it or turn the plugin on again. One paused on the worker itself stays paused when
     you resume yours or turn the plugin on again, and your agent's feed says so.
+  - An update of a plugin changes how its MCP server starts: the worker's copy starts the same
+    way.
   - A worker that runs a factory agent's release gets only the checks its release asks for, and
     [its deployment](agent-factory.md#9-deployments-canary-and-rollback) records what changed.
 
@@ -748,7 +750,9 @@ What a digital worker is, and what it does:
   The command's output, the web UI's answer and your agent's feed say which workers changed.
   They also name a worker that couldn't be changed, and why: the others still are. That worker
   takes no task until it has followed. Fix what it says: the change is tried again about every
-  30 seconds while your agent runs, and when the worker starts.
+  30 seconds while your agent runs, and when the worker starts. Your own folders stay as they
+  were, and you are told why, when Proofkin can't tell which workers have to follow a change, or
+  can't keep what they have to follow.
 - **At each start**, however it is started, a worker compares its folders with yours of the
   same name and path. One with more access than you allow there is lowered to yours before
   the worker takes a task, and your agent's feed says so. A worker that runs a factory agent's

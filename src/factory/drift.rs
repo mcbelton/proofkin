@@ -22,7 +22,8 @@ use crate::factory::deploy::{self, Host};
 use crate::factory::release;
 use crate::factory::report::{EvalState, Evaluation, Tally};
 use crate::factory::store::{
-    DeployState, DeploymentRecord, DriftOutcome, DriftRun, DriftWatch, FactoryStore, Lifecycle, now,
+    DeployState, DeploymentRecord, DriftOutcome, DriftRun, DriftWatch, FactoryStore, Lifecycle,
+    ToolsLost, now,
 };
 use crate::factory::{conflict, invalid, not_found, runner};
 use crate::ops::{IncidentEvent, IncidentKind, OpsStore, Sample};
@@ -31,6 +32,7 @@ use crate::runs::unix_now;
 use crate::schedule::When;
 use crate::shares::ShareStore;
 use crate::workers::Process;
+use crate::workiq::changes::TOOLS as CHANGE_TOOLS;
 
 /// The most failed runs in a row a watch may wait for before it opens an incident.
 pub const MAX_FAIL_AFTER: u32 = 10;
@@ -233,19 +235,28 @@ fn not_offered(
                 format!("MCP server {}", ask.server)
             }
             Some((folder, offer)) if ask.tools.iter().any(|t| t == "*") => {
+                // Work IQ's change tools can go while it lists none.
+                let changes_gone = |lost: &ToolsLost| {
+                    let changing = |tool: &String| CHANGE_TOOLS.contains(&tool.as_str());
+                    offer.workiq && !offer.changes && lost.lost.iter().any(changing)
+                };
                 // Lost in another folder, the evaluation has it all the same.
                 let lost_tools = deployment.followed.iter().any(|c| {
                     c.folder == *folder
                         && c.server.as_ref() == Some(&ask.server)
                         && c.at.as_str() >= made
+                        && (!offer.tools.is_empty() || c.tools.as_ref().is_some_and(changes_gone))
                 });
-                if offer.tools.is_empty() || !lost_tools {
+                if !lost_tools {
                     return None;
                 }
                 format!("some tools of MCP server {}", ask.server)
             }
             Some((_, offer)) => {
-                let tool = ask.tools.iter().find(|t| !offer.allows_tool(t))?;
+                // None known means every tool.
+                let known = offer.known_tools();
+                let gone = |tool: &&String| !known.is_empty() && !known.contains(tool);
+                let tool = ask.tools.iter().find(gone)?;
                 format!("tool {tool} of MCP server {}", ask.server)
             }
         };
@@ -761,6 +772,48 @@ mod tests {
         // Another folder's server of that name lost some: the evaluation doesn't use that one.
         deployment.followed[0].folder = "papers".into();
         assert_eq!(why(&value, &deployment, Some(&["read_pdf"])), None);
+    }
+
+    /// A Work IQ server that lists no tools offers those it is known to have, and the ones that
+    /// change something only while its owner lets it.
+    #[test]
+    fn a_run_is_skipped_when_work_iq_no_longer_offers_the_tools_that_change_something() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = "2026-11-24T09:15:00Z";
+        let mut deployment: DeploymentRecord = serde_json::from_value(serde_json::json!({
+            "worker": "fin-analyst", "version": "1.0.0", "state": "running", "folders": ["reports"]
+        }))
+        .unwrap();
+        let why = |tool: &str, changes: bool, deployment: &DeploymentRecord| {
+            let mut value = crate::factory::blueprint::tests::sample();
+            value["capabilities"]["mcp"][0]["server"] = serde_json::json!("workiq");
+            value["capabilities"]["mcp"][0]["tools"] = serde_json::json!([tool]);
+            let bp = crate::factory::blueprint::from_value(&value).unwrap();
+            let mut folders = ShareStore::default();
+            folders
+                .add("reports", dir.path(), crate::llm::Access::ReadOnly)
+                .unwrap();
+            let mut server = crate::mcp::McpServer::workiq(Vec::new());
+            server.changes = changes;
+            folders.add_mcp("reports", "workiq", server).unwrap();
+            not_offered(&bp, made, deployment, &folders)
+        };
+        assert_eq!(why("create_entity", true, &deployment), None);
+        let gone = why("create_entity", false, &deployment).unwrap();
+        assert!(gone.contains("tool create_entity"), "{gone}");
+
+        assert_eq!(why("*", false, &deployment), None);
+        let mut change = FolderChange::new("reports", FolderHow::Narrowed, "changes nothing");
+        change.server = Some("workiq".into());
+        change.at = made.into();
+        change.tools = Some(ToolsLost {
+            lost: vec!["create_entity".into()],
+            left: Vec::new(),
+        });
+        deployment.followed = vec![change];
+        let gone = why("*", false, &deployment).unwrap();
+        assert!(gone.contains("some tools"), "{gone}");
+        assert_eq!(why("*", true, &deployment), None);
     }
 
     /// A failed run says what its gate missed once, without its one model before each reason.

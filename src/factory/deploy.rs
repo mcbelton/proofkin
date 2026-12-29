@@ -216,9 +216,10 @@ pub(crate) fn folders_changed(
     Ok(())
 }
 
-/// The state of `owner`'s agent `name`, once its deployments record all that their workers'
-/// folders lost (see [`crate::workers::follow::record_missed`]): a release placed without that
-/// would give it back. The caller holds the lock of the owner's shares.
+/// The state of `owner`'s agent `name`, once its deployments' workers followed what they missed
+/// of its shared folders, and their deployments record all that those lost (see
+/// [`crate::workers::follow::record_missed`]): a release placed without that would give it back.
+/// The caller holds the lock of the owner's shares.
 fn recorded_state(owner: &Profile, name: &str) -> Result<AgentState> {
     let store = FactoryStore::of(owner);
     let read = || {

@@ -561,6 +561,7 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
     folders change all the same, and the owner's feed says that the record doesn't have it yet.
     It is tried again about every 30 seconds while the owner's agent runs, when the worker
     starts, and before a release is deployed or rolled back, which is refused until it is there.
+    So is one whose worker hasn't followed a change of the owner's folders yet, until it has.
   - It records a folder [taken off its worker](accounts-and-profiles.md#digital-workers) too,
     and what the worker lost as it started: access its owner no longer allows, or an MCP
     server or tool the owner's folder no longer offers.

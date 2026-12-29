@@ -26,7 +26,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{Agent, Network};
-use crate::factory::deploy::folders_changed;
+use crate::factory::deploy::{folders_changed, saved_pin};
 use crate::factory::memory;
 use crate::factory::runner::is_evaluation_folder;
 use crate::factory::store::{FolderChange, FolderHow};
@@ -473,7 +473,7 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
         // records its change only once the rest is there.
         Some(folders) => worker
             .update_trust(|trust| {
-                folders.grant(trust, &owner.name, &shares);
+                folders.grant(trust, &owner.name, &shares, false);
                 save()
             })
             .map(|_| ()),
@@ -499,7 +499,7 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
 /// models, folders, MCP servers, skills and memory) while it runs one, also when its release
 /// can't be read.
 pub fn not_set_by_release(worker: &Profile) -> Result<()> {
-    if let Some(pin) = crate::factory::deploy::saved_pin(worker)? {
+    if let Some(pin) = saved_pin(worker)? {
         bail!(
             "Set by release {} of factory agent {}: change them there",
             pin.version,
@@ -559,8 +559,9 @@ struct FolderChanges {
 
 impl FolderChanges {
     /// Has `owner` give the worker tasks in the folders it shares then, `shares`, with the most
-    /// access its owner had and one of them allows.
-    fn grant(&self, trust: &mut TrustStore, owner: &str, shares: &ShareStore) {
+    /// access its owner had and one of them allows; or, with `access_stays`, the access they had:
+    /// a release set it, and each folder's own most access holds all the same.
+    fn grant(&self, trust: &mut TrustStore, owner: &str, shares: &ShareStore, access_stays: bool) {
         let most = |folders: &[Share]| {
             folders
                 .iter()
@@ -578,10 +579,12 @@ impl FolderChanges {
                 entry.shares.push(folder.name.clone());
             }
         }
-        entry.access = entry
-            .access
-            .max(most(&self.added))
-            .min(most(&shares.shares));
+        if !access_stays {
+            entry.access = entry
+                .access
+                .max(most(&self.added))
+                .min(most(&shares.shares));
+        }
     }
 }
 
@@ -693,6 +696,25 @@ pub fn worker_of(owner: &Profile, name: &str) -> Result<Profile> {
     Ok(worker)
 }
 
+/// The names of the profiles among `entries`, those of a profiles folder, in order; none when it
+/// isn't there.
+fn profile_names(entries: io::Result<std::fs::ReadDir>) -> io::Result<Vec<String>> {
+    let entries = match entries {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string()
+            && validate_name(&name).is_ok()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// `owner`'s digital workers, by name.
 pub fn workers_of(owner: &Profile) -> Result<Vec<Profile>> {
     let root = owner.dir.parent().context("profile has no parent folder")?;
@@ -746,21 +768,27 @@ pub fn shared_by_owner(owners: &ShareStore, folder: &Share) -> bool {
 /// A worker's folders as they were before [`save_folders`], to undo it.
 struct SavedFolders {
     shares: Before,
-    /// Its owner's entry on its allowlist, when that changed.
-    entry: Option<TrustedPeer>,
+    /// Its owner's entry on its allowlist, as it was and as it was saved, when that changed.
+    entry: Option<(TrustedPeer, TrustedPeer)>,
 }
 
 impl SavedFolders {
     /// Puts `worker`'s folders back as they were, after `error`: the error to answer with, which
-    /// also names what couldn't be put back.
+    /// also names what couldn't be put back. What another command changed since of what its owner
+    /// may do stays.
     fn undo(self, worker: &Profile, error: anyhow::Error) -> anyhow::Error {
         let error = self.shares.put_back(error);
-        let Some(was) = self.entry else {
+        let Some((was, saved)) = self.entry else {
             return error;
         };
         let undone = worker.update_trust(|trust| {
             if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == was.name) {
-                (entry.shares, entry.access) = (was.shares, was.access);
+                if entry.shares == saved.shares {
+                    entry.shares = was.shares;
+                }
+                if entry.access == saved.access {
+                    entry.access = was.access;
+                }
             }
             Ok(())
         });
@@ -788,14 +816,16 @@ fn save_folders(
         added: Vec::new(),
         removed,
     };
+    let runs_release = !matches!(saved_pin(worker), Ok(None));
     let mut entry = None;
     let saved = shares.save(&worker.shares_path()).and_then(|()| {
         if change.removed.is_empty() {
             return Ok(());
         }
         worker.update_trust(|trust| {
-            entry = trust.get_by_name(&owner.name).cloned();
-            change.grant(trust, &owner.name, &shares);
+            let was = trust.get_by_name(&owner.name).cloned();
+            change.grant(trust, &owner.name, &shares, runs_release);
+            entry = was.zip(trust.get_by_name(&owner.name).cloned());
             Ok(())
         })?;
         Ok(())
@@ -1995,6 +2025,89 @@ mod tests {
             ["aide"]
         );
         assert!(worker_of(&owner, "boss").is_err(), "not a worker of boss");
+    }
+
+    #[test]
+    fn a_profiles_folder_that_cant_be_listed_isnt_one_with_no_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        owner_in(root.path(), ProfileConfig::default());
+        assert_eq!(
+            profile_names(std::fs::read_dir(root.path())).unwrap(),
+            ["boss"]
+        );
+        let none = std::fs::read_dir(root.path().join("none"));
+        assert!(profile_names(none).unwrap().is_empty());
+        let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(profile_names(denied).is_err());
+    }
+
+    /// Another command takes the folders from what the worker's owner may do between the change
+    /// and its undoing, or lowers the access.
+    #[test]
+    fn undoing_a_change_of_a_workers_folders_keeps_what_another_command_took_since() {
+        for lowers in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let owner = owner_in(root.path(), ProfileConfig::default());
+            let worker = owner.create_digital_worker("helper", None).unwrap();
+            worker
+                .update_shares(|shares| {
+                    for name in ["desk", "lab"] {
+                        let path = root.path().join(name);
+                        std::fs::create_dir(&path)?;
+                        shares.add(name, &path, Access::WorkspaceWrite)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            worker
+                .update_trust(|trust| {
+                    trust.allow(TrustedPeer {
+                        name: "boss".into(),
+                        id: iroh::SecretKey::generate().public(),
+                        addrs: Default::default(),
+                        can_delegate: true,
+                        can_upgrade: false,
+                        can_control: false,
+                        paused: false,
+                        tasks_per_hour: 1,
+                        access: Access::WorkspaceWrite,
+                        shares: vec!["desk".into(), "lab".into()],
+                        m365: None,
+                        own: true,
+                        github: None,
+                        agents: Vec::new(),
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            let before = worker.shares().unwrap();
+            let mut shares = before.clone();
+            shares.remove("desk").unwrap();
+            let saved = save_folders(&owner, &worker, shares, vec!["desk".into()]).unwrap();
+            worker
+                .update_trust(|trust| {
+                    let entry = trust.peers.iter_mut().find(|p| p.name == "boss").unwrap();
+                    if lowers {
+                        entry.access = Access::ReadOnly;
+                    } else {
+                        entry.shares.clear();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let error = saved.undo(&worker, anyhow!("not recorded"));
+            assert_eq!(error.to_string(), "not recorded");
+            assert_eq!(worker.shares().unwrap(), before);
+            let trust = worker.trust().unwrap();
+            let entry = trust.get_by_name("boss").unwrap();
+            if lowers {
+                assert_eq!(entry.access, Access::ReadOnly);
+                assert_eq!(entry.shares, ["desk", "lab"]);
+            } else {
+                assert_eq!(entry.access, Access::WorkspaceWrite);
+                assert!(entry.shares.is_empty());
+            }
+        }
     }
 
     #[test]

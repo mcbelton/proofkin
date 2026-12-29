@@ -2411,6 +2411,49 @@ fn a_factory_workers_folder_is_lowered_while_its_deployment_cant_record_it_yet()
     assert_eq!(said.collect::<Vec<_>>(), [reports, notes]);
 }
 
+/// Its worker misses that a folder is no longer shared, and its owner shares another under the
+/// name before the upgrade.
+#[test]
+fn a_release_is_placed_only_once_its_factory_worker_followed_what_it_missed() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let file = rep.worker().shares_path();
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "not JSON").unwrap();
+    let removed = follow::update_shares(&rep.alice, |shares| shares.remove("notes"));
+    assert_eq!(removed.unwrap().2.failed.len(), 1);
+    std::fs::write(&file, good).unwrap();
+    let other = rep.folder("other-notes");
+    rep.change(|shares| {
+        shares.add("notes", &other, Access::WorkspaceWrite).unwrap();
+    });
+    assert!(rep.share("notes").is_some());
+
+    rep.release_again();
+    rep.deploy(&[]);
+    assert_eq!(rep.record().version, "1.0.1");
+    assert_eq!(rep.share("notes"), None);
+    assert_eq!(rep.record().folders, ["reports"]);
+    rep.recorded(
+        "alice",
+        &[("notes", FolderHow::Removed, "no longer shared")],
+    );
+}
+
+/// The access its allowlist gives its owner is its release's: a folder that goes takes none.
+#[test]
+fn a_factory_worker_keeps_its_releases_access_when_a_folder_goes() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let granted = || {
+        let trust = rep.worker().trust().unwrap();
+        trust.get_by_name("alice").unwrap().clone()
+    };
+    assert_eq!(granted().access, Access::WorkspaceWrite);
+    rep.change(|shares| set_access(shares, "reports", Access::ReadOnly));
+    rep.change(|shares| assert!(shares.remove("notes").unwrap()));
+    assert!(!granted().shares.contains(&"notes".to_owned()));
+    assert_eq!(granted().access, Access::WorkspaceWrite);
+}
+
 /// Its deployment's record can't be changed, so neither its folders nor its allowlist are.
 #[test]
 fn a_folder_isnt_taken_off_a_factory_worker_when_its_deployment_cant_record_it() {
