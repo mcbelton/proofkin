@@ -1636,7 +1636,7 @@ impl Resumed {
             ended,
             &self.models,
             &self.finished,
-            || Linked::of(profile),
+            || Linked::of_plan(profile, &self.plan),
         ))
     }
 
@@ -3105,21 +3105,25 @@ mod tests {
             by: "you".into(),
             at: 1_765_000_000,
             from: Some(crate::audit::MergeHoldFrom::WebUi),
+            place: None,
         };
         let step = plan::Pause {
             by: "lead".into(),
             at: 1_765_000_100,
             from: Some(crate::audit::MergeHoldFrom::Lead),
+            place: None,
         };
         let reused = plan::Pause {
             by: "you".into(),
             at: 1_765_000_050,
             from: None,
+            place: None,
         };
         let paused = plan::Pause {
             by: "you".into(),
             at: 1_765_000_200,
             from: None,
+            place: None,
         };
         let holds = plan::RunHolds {
             merges: BTreeMap::from([("ship".into(), merge.clone())]),
@@ -3190,11 +3194,13 @@ mod tests {
             by: "you".into(),
             at: 1_765_000_000,
             from: None,
+            place: None,
         };
         let step = plan::Pause {
             by: "you".into(),
             at: 1_765_000_100,
             from: None,
+            place: None,
         };
         let holds = plan::RunHolds {
             merges: BTreeMap::from([("gone".into(), gone)]),
@@ -3233,6 +3239,7 @@ mod tests {
             by: by.into(),
             at: 1_765_000_000,
             from: None,
+            place: None,
         };
         let runs = tempfile::tempdir().unwrap();
         let planned = plan::RunHolds {

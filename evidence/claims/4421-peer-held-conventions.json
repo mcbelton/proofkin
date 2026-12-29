@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "PEER-HELD-CONVENTIONS-READ-4421",
+      "area": "plans",
+      "claim": "When the profile links no clone of a repository of a draft's project, as only peers hold it, the draft follows the plan conventions of the copy Connect a repository reads, as origin's branch has them, and its first lines name their commit. That copy is brought up to date before a draft for the project or a check of its plan. A draft for no project neither reads nor updates it (issue #4421).",
+      "tests": [
+        "plan_draft::a_draft_for_a_repository_only_peers_hold_follows_the_conventions_of_connects_copy",
+        "linked_clones::a_draft_for_a_project_brings_connects_copy_of_its_repository_up_to_date"
+      ]
+    },
+    {
+      "id": "PEER-HELD-CONVENTIONS-CHECK-4421",
+      "area": "plans",
+      "claim": "The check of a plan in a project whose repository only peers hold warns of a step that changes a shared doc that repository doesn't have, read from the copy Connect a repository reads (issue #4421).",
+      "tests": [
+        "plan_draft::the_check_of_a_plan_warns_of_shared_docs_a_repository_only_peers_hold_doesnt_have"
+      ]
+    },
+    {
+      "id": "PEER-HELD-CONVENTIONS-UNREAD-4421",
+      "area": "plans",
+      "claim": "A draft for a project whose repository only peers hold goes on when that repository's plan conventions weren't read, and its first lines name the repository and why: there is no copy of it, its conventions can't be used, or it is a work repository on a machine that isn't company-managed. A repository whose copy was read and has no conventions gets no such line, nor another linked repository's conventions (issue #4421).",
+      "tests": [
+        "plan_draft::a_draft_for_a_repository_only_peers_hold_says_when_there_was_no_copy_to_read",
+        "plan_draft::a_draft_says_when_connects_copy_of_a_repository_only_peers_hold_couldnt_be_read",
+        "plan_draft::a_draft_for_a_repository_only_peers_hold_that_has_no_conventions_says_nothing_of_them"
+      ]
+    }
+  ]
+}

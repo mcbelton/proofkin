@@ -323,6 +323,11 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
                 _ => bail!("give the plan to run: --plan FILE or --playbook NAME (with --set)"),
             };
             let mut schedule = Schedule::new(&name, &at, &text, &source)?;
+            // The check of a project's plan may read the copy of a work repository, which it
+            // does only on a managed machine.
+            if Plan::parse(&schedule.plan).is_ok_and(|plan| plan.project.is_some()) {
+                super::device::find_out(&profile).await;
+            }
             let messages = proofkin::ui::check_schedule_plan(&profile, &schedule).await?;
             for warning in messages.warnings {
                 eprintln!("Warning: {warning}");

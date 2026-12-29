@@ -556,12 +556,14 @@ proofkin plan resume 12 --profile boss               # or --step review
 - **A paused plan** starts no step that hasn't started. Steps already running finish (stop
   one with its own **Stop step**). A pull request step makes no review, conflict or CI
   round and doesn't merge: it still follows the pull request, and goes on with its rounds
-  once resumed. Its card says **Paused**, who paused it and when, and offers **Resume
-  plan**, which goes on where the plan left off: the waiting steps start once their
-  dependencies allow.
+  once resumed. Its card says **Paused**, who paused it, where the pause came from if the
+  agent recorded it, and when ("Paused by you, from the web UI · 10:52 PM"). It offers
+  **Resume plan**, which goes on where the plan left off: the waiting steps start once
+  their dependencies allow. A paused step's card says the same about its own pause.
 - **A paused step**: **Hold step** on a waiting step keeps it from starting; the rest of
   the plan goes on, but the steps after it wait. **Stop step** stops a running step (its
-  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. **Pause
+  peer is told to stop, as for **Cancel**); its chip and card say **Paused**. A step that
+  makes Microsoft 365 changes (`@workiq apply=`) finishes those it is making. **Pause
   step** on a running pull request step pauses its rounds, as for a paused plan. A round
   in progress stops at once: its peer drops it, with its model and checks and what it
   changed and hadn't committed, and its card says which round it stopped. While a round
@@ -574,12 +576,35 @@ proofkin plan resume 12 --profile boss               # or --step review
   [automatic resumes](#what-the-boss-does-by-itself), which only resume ended runs. The
   run's [plan record](lifecycle.md#tracked-work) says *paused by* who and since when, and names the
   paused steps.
+- **Records** (#4359). Each pause and resume that takes effect, of a plan or of a step, writes
+  one line in the activity and one in the [audit log](commands.md#audit-log), as a merge hold
+  does, with what it held and where the request came from: `Paused plan 12 (from the CLI): no
+  step starts until you resume it.` A refused one, such as a pause of what is already paused,
+  writes neither. The source is the web UI, with its page when it names one (Tasks or Lead),
+  the CLI, the API, a lead session by its title, or an Idea by its ID (`from idea-3`) when
+  pausing or resuming the Idea takes its running plan along. Another GitHub account you
+  [let use the web UI](web-ui.md) is named too: `Paused plan 12 (by peer bob, from the web UI)`.
+  Each is kept with the run (`paused.unaudited_pauses`) until it is in the audit log: if the
+  agent stops in between, its next start writes both lines, the audit log's only once. If the
+  audit log can't be written, the activity warns so, and the agent tries again at the run's
+  next pause or resume, when the run ends and at the agent's next start.
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
   running here or an unknown step, and 409 when it is already so or the step has ended.
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
-  with who paused it (`by`) and when (`at_ms`).
+  with who paused it (`by`), when (`at_ms`) and, in words, where that came from (`from`,
+  such as `from the web UI, Tasks page` or `from the CLI`). A lead session's pause has no
+  `from`, since `by` names the session, and neither has one kept from before Proofkin recorded
+  it. `by` is `you` for a tab signed in on this computer or with your own GitHub account,
+  `peer LOGIN` for another GitHub account you allow, and `a token` for a request with the
+  agent's own link, which the CLI uses too.
+- A request with a session, as a signed-in browser tab has, is recorded as the web UI's,
+  whatever header it sends. It can name its page in the body, `{"page": "tasks"}` or
+  `{"page": "lead"}`. A request with the agent's own link is the CLI's with the header
+  `X-Proofkin-From: cli`, which `proofkin plan pause|resume` sends, and any other is the API's;
+  a page it names is ignored. The source is what the request says, not proof of it: a script
+  with the agent's link can get a session, or send that header, too.
 
 <a id="plans-that-wait-and-plans-that-touch-the-same-files"></a>
 
@@ -2416,6 +2441,8 @@ for drafting. They are apart from the defaults tasks run at, which they don't ch
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](plan-conventions.md)).
+  A plan in a project gets only those of that project's repositories, including those only
+  peers hold when Connect a repository has a copy of them.
 - **Repository maps** for step folders: one per linked repository, even when several
   folders share it. Each map lists tracked paths, never file contents, at the
   [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
@@ -2518,21 +2545,23 @@ answers need too. This applies in the editor, in `proofkin plan draft --from FIL
 for changes to a team plan.
 
 Before approval, the draft check compares the result with the last plan you read. It
-names each missing step, claim or `wait:` line and shows both values for each step's
-lower `attempts=` or shorter `timeout=`. It counts default attempts too: one, or two for
-a model joining several steps. A step without a `timeout=` has no time limit, so giving
+names each missing step, claim, `wait:` line or `project:` line and shows both values for
+each step's lower `attempts=` or shorter `timeout=`. It counts default attempts too: one,
+or two for a model joining several steps. A step without a `timeout=` has no time limit, so giving
 it one counts as shortening it, and removing one doesn't. Copilot's own limit doesn't
 count: it is on each attempt, not the whole step.
 
 To ask for one of these changes, name it directly, for example: “Drop step docs,
 claim C-2 and `wait: plan 42`. Set fix attempts=2. Lower review's timeout to 45m.”
-Those changes alone add no warning. Your answers to the model's questions count as your
-note does, and a plain “Yes” asks for the one change its question proposes, as in “Should
-I drop step docs?” Parts you say to keep still warn if they are
+Those changes alone add no warning. A redraft stays in the plan's
+[project](#projects-an-app-of-several-repositories): Proofkin puts back a `project:` line the
+model left out, unless you ask to drop it (“Drop the project line”, “Take it out of project
+shop”). Your answers to the model's questions count as your note does, and a plain “Yes”
+asks for the one change its question proposes, as in “Should I drop step docs?” Parts you say to keep still warn if they are
 missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
-`dropped_part` warning stays until you restore that step, claim, `wait:` line or limit.
-What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
+`dropped_part` warning stays until you restore that step, claim, `wait:` or `project:`
+line, or limit. What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
 a retry or block **Run plan**. The separate `// decision:` check above still reports
 changed decisions, even ones you asked to change.
 
@@ -2543,7 +2572,11 @@ them and writes the whole plan again, at most 3 tries in all.
 Warnings are kept and shown. The plan starts with a comment naming the model and the
 goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`. Under it, a
 line for each linked repository whose plan conventions the drafter read names the commit it
-read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`. For a
+[project](#projects-an-app-of-several-repositories) it reads those of the project's
+repositories only ([docs/plan-conventions.md](plan-conventions.md#in-a-project)). In a project,
+a line names each of its repositories whose conventions
+[weren't read](plan-conventions.md#where-the-drafter-finds-them), and why.
 
 Before a draft is returned, Proofkin tidies it (issue #2277). A draft with no claims, or
 with a placeholder, goes back to the model once more with what is missing named, and if what

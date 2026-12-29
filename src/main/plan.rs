@@ -635,6 +635,8 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 bridge,
             } = *args;
             let profile = Profile::open(&profile.name)?;
+            // The copy of a work repository is read only on a managed machine.
+            super::device::find_out(&profile).await;
             let plan = match &from {
                 Some(file) => Some(
                     std::fs::read_to_string(file)

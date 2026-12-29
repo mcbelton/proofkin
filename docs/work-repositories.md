@@ -28,7 +28,10 @@ until its owner says what it is. A Microsoft Dev Box or Windows 365 Cloud PC joi
 as they usually are, is found managed with nothing set. An unknown machine tells its bosses
 nothing of it, and counts as not managed for the work below. The commands that clone a
 repository (`proofkin repo link`, `proofkin start`, `proofkin join`, `proofkin repo create` and
-`proofkin repo connect`) find it out the same way when nothing is set.
+`proofkin repo connect`) find it out the same way when nothing is set. So do
+`proofkin plan draft`, `proofkin schedule add` for a plan in a project and the backlog's plan
+check when no UI runs, which may read the boss's
+[copy of one](plan-conventions.md#where-the-drafter-finds-them).
 
 **Its owner can say.** What the owner sets wins over what the agent finds out, both ways:
 

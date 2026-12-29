@@ -760,7 +760,7 @@ async fn watch_waits(
     let mut open: HashMap<String, bool> = HashMap::new();
     // The conventions of its steps' folders: the shared docs they name make it wait for
     // nothing, so its waits don't name them (#2034).
-    let linked = crate::plan::conventions::Linked::of(&shared.profile_now());
+    let linked = crate::plan::conventions::Linked::of_plan(&shared.profile_now(), &plan);
     loop {
         // Made before looking, so a change while it looks wakes it.
         let changed_tasks = shared.changed.notified();
@@ -1147,7 +1147,7 @@ async fn settle_waits(
         let profile = shared.profile_now();
         let peers = shared.agent.peers();
         let squads = shared.squads.lock().unwrap().clone();
-        let mut linked = crate::plan::conventions::Linked::of(&profile);
+        let mut linked = crate::plan::conventions::Linked::of_plan(&profile, plan);
         if linked.waits_on_overlap(plan, &peers, &squads) {
             linked.read_pulls(&profile).await;
             check = Some((linked, peers, squads));
@@ -1927,6 +1927,7 @@ async fn run_plan_here(
     });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
+    audit_pauses_at_end(&shared, &pauses);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
@@ -2163,7 +2164,7 @@ pub(super) fn resume_plans(shared: &AppState) -> Resumed {
             continue;
         };
         // First, as a run that can't go on isn't kept any longer.
-        audit_waits_left(shared, &mut progress, &dir);
+        audit_changes_left(shared, &mut progress, &dir);
         mark_kept_overlaps(shared, &mut progress, &dir);
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());

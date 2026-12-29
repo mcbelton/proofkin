@@ -195,6 +195,17 @@ section is the source.
   It keeps no diffs and no full output, only one line per event, and at most each attempt's
   newest 200 lines, with a count of the lines left out
   ([the activity log](plan-view-data.md#a-steps-activity-log)).
+- **A draft for a project, and the check of its plan, hold nothing from the conventions of a
+  repository outside that project**
+  ([#4421](https://github.com/mcbelton/proofkin/issues/4421)). Conventions are trusted for
+  the repository they live in, so a repository's squad, checks, claims, waits and pull request
+  rules never reach a plan for a project that doesn't name it: not its prompt, its header, its
+  steps or its plan check warnings. A project's repositories that only peers hold are read
+  from the copy Connect reads, or the draft says their conventions weren't read
+  ([plan conventions in a project](plan-conventions.md#in-a-project)). The exception is a draft
+  asked for in no project that the model puts in one itself: its prompt had every linked
+  repository's conventions, but its header, the rules applied to its steps and its plan check
+  are the project's only.
 - **What a task may change in `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#2795](https://github.com/mcbelton/proofkin/issues/2795),
@@ -665,7 +676,9 @@ owner turns the flow on for that repository
   endpoint ([audit log](commands.md#audit-log),
   [sending the audit log to one place](commands.md#sending-the-audit-log-to-one-place)). It
   also records who released or added a plan's waits, and from where, as `plan_wait`
-  ([a plan's waits](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)), and the feed's line names them too. The
+  ([a plan's waits](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)), and the feed's line names them too.
+  Each pause and resume of a plan or a step is recorded the same way, as `plan_pause`
+  ([pausing a plan](plans.md#plan-pause)). The
   Work IQ audit file has one line per call, without the query's text
   ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets),
   [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched

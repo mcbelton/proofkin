@@ -89,10 +89,13 @@ impl RunCancellation {
 pub struct Pause {
     pub by: String,
     pub at: u64,
-    /// Where a merge hold came from (#1198), kept so that a run resuming this one says it as
-    /// this one did (#2454); none where it isn't known.
+    /// Where a merge hold (#1198) or a pause (#4359) came from, kept so that a run resuming
+    /// this one says it as this one did (#2454); none where it isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<crate::audit::MergeHoldFrom>,
+    /// The web UI page or Idea a pause came from, when that is known (#4359).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<crate::audit::PausePlace>,
 }
 
 impl Pause {
@@ -104,6 +107,7 @@ impl Pause {
             by: by.to_owned(),
             at,
             from: None,
+            place: None,
         }
     }
 
@@ -160,7 +164,7 @@ impl RunHolds {
     /// `merge=hold` held. A record of run `run` counts, and so does one of no run (the web
     /// UI's, a lead's, `proofkin pr`'s or the API's before #2454) of a step whose pull request
     /// `pulls` (step to URL, from the run's receipts) says. Holds a resume carried over
-    /// don't count, and step holds aren't audited: none of them.
+    /// don't count. Step holds weren't audited then (they are since #4359): none of them.
     pub fn audited(
         audit: &std::path::Path,
         run: &str,
@@ -206,6 +210,7 @@ impl RunHolds {
                         by: record.by,
                         at: record.ts_ms / 1000,
                         from: record.from,
+                        place: None,
                     };
                     holds.merges.insert(step, pause);
                 }
@@ -264,6 +269,9 @@ pub struct Paused {
     /// order: kept in the same write as the change, so a restart records those left.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unaudited_waits: Vec<crate::audit::PlanWaitRecord>,
+    /// Its pauses and resumes that aren't known to be in the audit log yet, kept as those are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unaudited_pauses: Vec<crate::audit::PlanPauseRecord>,
     /// The running plans and open pull requests that touch the files its steps name (#1094):
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -369,6 +377,7 @@ impl Paused {
             && self.not_overlaps.is_empty()
             && self.released_waits.is_empty()
             && self.unaudited_waits.is_empty()
+            && self.unaudited_pauses.is_empty()
     }
 
     /// Whether its owner cleared a wait for what `on` waits for as not a real overlap
@@ -422,6 +431,8 @@ type KeepPauses = Arc<dyn Fn(&Paused) + Send + Sync>;
 pub struct RunPauses {
     tx: Arc<tokio::sync::watch::Sender<Paused>>,
     changing: Arc<Mutex<()>>,
+    /// See [`RunPauses::in_turn`].
+    turn: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepPauses>>>,
 }
 
@@ -442,8 +453,15 @@ impl RunPauses {
         Self {
             tx: Arc::new(tokio::sync::watch::Sender::new(paused)),
             changing: Arc::default(),
+            turn: Arc::default(),
             keep: Arc::default(),
         }
+    }
+
+    /// Held by who pauses or resumes until that is audited and said, so the records of a run's
+    /// pauses are in the order they were made.
+    pub(crate) fn in_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap()
     }
 
     /// What is paused now.
@@ -477,34 +495,90 @@ impl RunPauses {
 
     /// Pauses the plan; false if it already was.
     pub fn pause_plan(&self, by: &str) -> bool {
+        self.pause_plan_as(Pause::now(by), None)
+    }
+
+    /// [`Self::pause_plan`], keeping `pause`: who asked, and from where (#4359), and `record`
+    /// with it until that is audited (see [`Self::pause_audited`]).
+    pub(crate) fn pause_plan_as(
+        &self,
+        pause: Pause,
+        record: Option<&crate::audit::PlanPauseRecord>,
+    ) -> bool {
         self.change(|p| {
             if p.plan.is_some() {
                 return false;
             }
-            p.plan = Some(Pause::now(by));
+            p.plan = Some(pause);
+            p.unaudited_pauses.extend(record.cloned());
             true
         })
     }
 
     /// Resumes the plan; false if it wasn't paused.
     pub fn resume_plan(&self) -> bool {
-        self.change(|p| p.plan.take().is_some())
+        self.resume_plan_as(None)
+    }
+
+    /// [`Self::resume_plan`], keeping `record` until it is audited.
+    pub(crate) fn resume_plan_as(&self, record: Option<&crate::audit::PlanPauseRecord>) -> bool {
+        self.change(|p| {
+            if p.plan.take().is_none() {
+                return false;
+            }
+            p.unaudited_pauses.extend(record.cloned());
+            true
+        })
     }
 
     /// Pauses step `id`; false if it already was.
     pub fn pause_step(&self, id: &str, by: &str) -> bool {
+        self.pause_step_as(id, Pause::now(by), None)
+    }
+
+    /// [`Self::pause_step`], keeping `pause` and `record` as [`Self::pause_plan_as`] does.
+    pub(crate) fn pause_step_as(
+        &self,
+        id: &str,
+        pause: Pause,
+        record: Option<&crate::audit::PlanPauseRecord>,
+    ) -> bool {
         self.change(|p| {
             if p.steps.contains_key(id) {
                 return false;
             }
-            p.steps.insert(id.to_owned(), Pause::now(by));
+            p.steps.insert(id.to_owned(), pause);
+            p.unaudited_pauses.extend(record.cloned());
             true
         })
     }
 
     /// Resumes step `id`; false if it wasn't paused.
     pub fn resume_step(&self, id: &str) -> bool {
-        self.change(|p| p.steps.remove(id).is_some())
+        self.resume_step_as(id, None)
+    }
+
+    /// [`Self::resume_step`], keeping `record` until it is audited.
+    pub(crate) fn resume_step_as(
+        &self,
+        id: &str,
+        record: Option<&crate::audit::PlanPauseRecord>,
+    ) -> bool {
+        self.change(|p| {
+            if p.steps.remove(id).is_none() {
+                return false;
+            }
+            p.unaudited_pauses.extend(record.cloned());
+            true
+        })
+    }
+
+    /// Notes that `record`, kept with the pause or resume it is of, was audited.
+    pub(crate) fn pause_audited(&self, record: &crate::audit::PlanPauseRecord) {
+        self.change(|p| {
+            let at = p.unaudited_pauses.iter().position(|kept| kept == record);
+            at.map(|at| p.unaudited_pauses.remove(at)).is_some()
+        });
     }
 
     /// Holds step `id`'s merge (#1125); false if it already was.
@@ -1647,6 +1721,7 @@ mod tests {
             by: by.into(),
             at,
             from,
+            place: None,
         };
         assert_eq!(
             RunHolds::audited(&path, "run-1", &pulls),

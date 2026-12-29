@@ -36,8 +36,8 @@ pub(super) async fn machine_facts(profile: Profile) -> Facts {
 }
 
 /// Finds out whether this machine is company-managed, as the agent does when it starts, for a
-/// command that may clone a work repository for `profile` or its digital workers (#2311): only
-/// when `profile` and its owner set nothing of it (see
+/// command that may clone a work repository for `profile` or its digital workers, or read the
+/// boss's copy of one (#2311, #4421): only when `profile` and its owner set nothing of it (see
 /// [`proofkin::device::management_of`]). When the command that tells fails, the machine is
 /// unknown, and why is said on stderr.
 pub(super) async fn find_out(profile: &Profile) {

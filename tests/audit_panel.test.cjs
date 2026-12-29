@@ -152,6 +152,11 @@ async function check() {
   entries = [{ ts_ms: 14, worker_edit: ["role cleared", "folder desk added"], worker_edit_text: edited }];
   await page.loadAudit();
   assert.deepEqual(items()[0].children.map((n) => n.textContent), [edited, "at 14"]);
+  // A plan or a step paused or resumed (#4359): with where it came from, in the agent's words.
+  const paused = "Paused plan 4477 (from the web UI, Tasks page): no step starts until you resume it.";
+  entries = [{ ts_ms: 15, plan_pause: "pause", by: "you", from: "web_ui", plan: 4477, run: "run-1", plan_pause_text: paused }];
+  await page.loadAudit();
+  assert.deepEqual(items()[0].children.map((n) => n.textContent), [paused, "at 15"]);
   console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, chat conversations and chat actions in words, and carried holds with the run they came from");
 }
 check().catch((error) => { console.error(error); process.exit(1); });
