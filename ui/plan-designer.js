@@ -683,6 +683,9 @@ const planDesigner = (() => {
       closeForm(d, false);
       const tries = drafted.tries > 1 ? ` in ${drafted.tries} tries` : "";
       run(d, { text: drafted.plan, select: null, said: `Drafted the workflow${tries}: review its steps on the graph; Ctrl+Z undoes it` });
+      // The words were read as asking for a plan for a schedule, which has no sign-offs (#4486).
+      const read = drafted.problems?.find((p) => p.code === "read_as_for_schedule");
+      if (read) say(d, `${d.status.textContent}. ${read.message}.`);
       if (!planGraph.focusFirst(d.graph)) d.add.focus();
     });
     return form;

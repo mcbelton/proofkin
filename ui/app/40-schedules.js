@@ -579,13 +579,61 @@ function previewWhen() {
   whenTimer = timer;
 }
 
+/// Whether the dialog saves the plan in the composer, not the one its schedule has.
+function scheduleFromEditor() {
+  return !scheduleEditing || $("#schedule-replan").checked;
+}
+
+/// The plan the dialog's schedule would run.
+function schedulePlanText() {
+  return scheduleFromEditor() ? $("#composer-input").value : scheduleEditing.plan;
+}
+
+/// Shows why a save of `plan` was held: its `waits`, steps that wait for a person in every run,
+/// each with its warning, and Schedule anyway, which saves that plan only. The `delegated`
+/// sign-offs beside them wait for nobody. Without `waits`, there is nothing to confirm.
+function showScheduleWaits({ waits, delegated } = {}, plan = null) {
+  const held = Boolean(waits?.length);
+  if (!held && document.activeElement === $("#schedule-anyway")) $("#schedule-submit").focus();
+  $("#schedule-anyway-field").hidden = !held;
+  $("#schedule-dialog").waitsPlan = held ? plan : null;
+  const list = (items) => el("ul", {}, ...items.map(({ warning }) => el("li", { text: warning })));
+  $("#schedule-waits").replaceChildren(...(held ? [
+    el("p", { text: `${scheduleEditing ? "Your changes aren't saved" : "This plan isn't scheduled"} yet: its runs would wait for a person.` }),
+    list(waits),
+    ...(delegated?.length ? [
+      el("p", { class: "muted", text: "For your information, these don't wait for a person:" }), list(delegated),
+    ] : []),
+  ] : []));
+}
+
+/// Schedule anyway: sends the form again, confirming the waits it shows. It goes through the
+/// form's submit, so the dialog knows what was typed was sent (guardDialog).
+function confirmScheduleWaits() {
+  const form = $("#schedule-form");
+  form.confirming = true;
+  try {
+    form.requestSubmit();
+  } finally {
+    form.confirming = false;
+  }
+}
+
+/// Draft a plan for this schedule…: opens the plan editor on Describe, whose drafts are then for
+/// a schedule. The name and the time picked stay for when Schedule… opens again.
+function draftForSchedule() {
+  $("#schedule-dialog").close();
+  openPlanDraft($("#schedule-open"), { forSchedule: true });
+}
+
 /// The preview is advisory. Saving checks again, and its answer takes precedence.
 async function checkSchedulePlan() {
   const dialog = $("#schedule-dialog");
-  const fromEditor = !scheduleEditing || $("#schedule-replan").checked;
-  const text = fromEditor ? $("#composer-input").value : scheduleEditing.plan;
+  const fromEditor = scheduleFromEditor();
+  const text = schedulePlanText();
   const check = {};
   dialog.planCheck = check;
+  showScheduleWaits();
   scheduleProblem($("#schedule-error"));
   $("#schedule-warning").textContent = "";
   try {
@@ -622,6 +670,8 @@ function openScheduleDialog(edit = null) {
   $("#when-zone").textContent = scheduleZoneLabel(state.scheduleZone);
   $("#schedule-h").textContent = edit ? `Edit schedule ${edit.name}` : "Schedule this plan";
   $("#schedule-submit").textContent = edit ? "Save changes" : "Schedule";
+  $("#schedule-anyway").textContent = edit ? "Save anyway" : "Schedule anyway";
+  $("#schedule-draft-field").hidden = Boolean(edit);
   const name = $("#schedule-name");
   name.addEventListener("input", clearScheduleNameError);
   if (edit) {
@@ -645,12 +695,19 @@ function openScheduleDialog(edit = null) {
   checkSchedulePlan();
 }
 
+/// Saves the dialog's schedule. A plan that waits for a person is held until Schedule anyway
+/// confirms it (confirmScheduleWaits).
 async function submitSchedule(e) {
   e.preventDefault();
   const dialog = $("#schedule-dialog");
   const form = $("#schedule-form");
-  const button = $("#schedule-submit");
-  if (form.dataset.saved || buttonBusy(button)) return;
+  const submit = $("#schedule-submit");
+  const anyway = $("#schedule-anyway");
+  if (form.dataset.saved || buttonBusy(submit) || buttonBusy(anyway)) return;
+  const button = form.confirming ? anyway : submit;
+  const planned = schedulePlanText();
+  // The confirmation is for the plan its warnings are about: a changed one is asked about again.
+  const confirmed = Boolean(form.confirming) && dialog.waitsPlan === planned;
   dialog.planCheck = null;
   const error = $("#schedule-error");
   const name = $("#schedule-name").value.trim();
@@ -667,8 +724,10 @@ async function submitSchedule(e) {
   scheduleProblem(error);
   const warning = $("#schedule-warning");
   warning.textContent = "";
+  if (!form.confirming) showScheduleWaits();
   const plan = $("#composer-input").value;
   const restore = markBusy(button, "Saving…");
+  const release = holdButtons([button === submit ? anyway : submit, $("#schedule-draft")]);
   const saving = { saving: true };
   dialog.planCheck = saving;
   const current = () => dialog.planCheck === saving && dialog.open;
@@ -685,15 +744,19 @@ async function submitSchedule(e) {
     if (editing) {
       const body = { when: at };
       if ($("#schedule-replan").checked) body.plan = plan;
+      if (confirmed) body.confirm_waits = true;
       res = await scheduleRequest(`/api/schedules/${encodeURIComponent(editing.name)}`, { method: "PUT", body: JSON.stringify(body) });
     } else {
       const book = state.playbook;
       res = await scheduleRequest("/api/schedules", {
         method: "POST",
-        body: JSON.stringify({ name, when: at, plan, source: book ? `playbook ${book}` : "" }),
+        body: JSON.stringify({
+          name, when: at, plan, source: book ? `playbook ${book}` : "", ...(confirmed ? { confirm_waits: true } : {}),
+        }),
       });
     }
-    const warnings = (res.warnings ?? []).join("\n");
+    const delegated = (res.delegated ?? []).map((d) => d.warning);
+    const warnings = [...new Set([...(res.warnings ?? []), ...delegated])].join("\n");
     if (res.error) {
       if (!current()) {
         toast(res.error, "error");
@@ -712,6 +775,7 @@ async function submitSchedule(e) {
     if (!current()) {
       toast([message, warnings].filter(Boolean).join("\n"));
     } else if (warnings) {
+      showScheduleWaits();
       warning.textContent = warnings;
       form.dataset.saved = "1";
       $("#schedule-h").textContent = message;
@@ -726,10 +790,20 @@ async function submitSchedule(e) {
       toast(err.message, "error");
       return;
     }
-    refused(err.message, err.body?.field);
-    warning.textContent = (err.body?.warnings ?? []).join("\n");
+    const { waits, delegated, warnings = [], field } = err.body ?? {};
+    if (waits?.length) {
+      showScheduleWaits({ waits, delegated }, planned);
+      const told = [...waits, ...(delegated ?? [])].map((w) => w.warning);
+      warning.textContent = warnings.filter((w) => !told.includes(w)).join("\n");
+    } else {
+      // Another refusal leaves the warnings about this same plan, and Schedule anyway, standing.
+      if (dialog.waitsPlan !== planned) showScheduleWaits();
+      refused(err.message, field);
+      warning.textContent = warnings.join("\n");
+    }
   } finally {
     saving.saving = false;
+    release();
     restore();
   }
 }

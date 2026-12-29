@@ -832,7 +832,7 @@ the claims and steps, at most one of each. They set defaults for the steps a mod
 give each step its own `model=`. Model names use letters, digits and -._:/@+.
 - `claim: ID what must be true`: a claim the plan proves (ID: letters, digits, '-', '_' or \
 '.'). Only passing checks (`verify=` on a step with `claims=ID`) or a sign-off (`approve` \
-with `claims=ID`) prove it.
+with `claims=ID`) prove it. Optional: the plan check passes a plan without claims.
 - `tracker: owner/repo` (or `tracker: host/owner/repo` for a repository on another host the \
 owner has an account on, such as a GHE.com one): the repository the run and its new step \
 issues are tracked in, with the account mapped to it on its host, at most one. A bare #N in \

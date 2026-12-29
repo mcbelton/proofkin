@@ -1158,6 +1158,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Schedules** heading when none remain. Times use your browser's format (for example,
   **9:00 AM**) in the agent's zone, named beside the times if yours differs.
   The dialog checks the plan before saving it and focuses the field that needs correcting.
+  If the plan has a step that waits for a person (a sign-off by someone, or a merge held or
+  left to the owner), the dialog warns that each run waits and the schedule skips its slots
+  meanwhile, and saving needs a confirmation. A sign-off delegated to the boss's model
+  shows a warning that says so, with no confirmation. `POST /api/schedules`, and
+  `PUT /api/schedules/{name}` with a new plan, take
+  `confirm_waits: true` to confirm. Without it, such a plan gets a 400 with `error` and
+  `waits`, a list of `{step, warning}`. The 400 and the answer to a saved schedule both
+  carry `delegated`, a list of the same form for sign-offs that go to the boss's model.
   **Custom (as text)** accepts day lists with or without spaces, like `mon, wed 17:00`.
   See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
   While the card is in view or **Get started** is open, the list refreshes when a run
@@ -3303,6 +3311,16 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
   page sends `?since=` and the last `ETag`. It merges added and changed summaries and
   removes tasks by numeric ID. An unchanged state answers `304 Not Modified`
   ([above](#changes-drive-the-updates-not-a-timer)).
+- **A failed command's line in a step's Activity says why**
+  ([#4447](https://github.com/mcbelton/proofkin/issues/4447)). A shell call that failed or
+  was refused keeps the first lines of the tool's error. A command that exited non-zero keeps
+  its exit code and the last 30 lines of its output, at most 4 KB. Both keep the whole command,
+  at most 4 KB, which shows in a tooltip on the line. In the **Activity…** dialog, open the
+  failed line to read the command and its error or last output. All of it is redacted as the
+  activity log is, and bounded at 32 KB per attempt, which its newest failed commands keep: an
+  older failed line then shows only its text, as a line from an older peer does. The state's
+  summaries leave all of this out: the dialog reads it with the task. The whole output stays in
+  the session log on the peer's machine, and the dialog doesn't read it.
 - **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
   head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
   so the page doesn't have to read the list. A request waiting for both an answer and an

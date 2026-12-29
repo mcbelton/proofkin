@@ -6,11 +6,13 @@ pub(super) enum ScheduleCommand {
     #[command(after_help = "\
 when (agent's local time): 'every 30m', 'every 2h', 'daily 09:00', 'weekdays 08:30', 'mon,fri 17:00'
 examples:
-  proofkin schedule add nightly-learn --when \"daily 02:00\" --playbook learn --set peer=alice --set folder=app --profile boss
+  proofkin schedule add nightly-learn --when \"daily 02:00\" --playbook learn --set peer=alice --set folder=app --confirm-waits --profile boss
   proofkin schedule add smoke --when \"every 1h\" --plan smoke.plan --profile boss
 The plan is checked before saving and again before each run. Unknown peers are
 refused; an offline peer on the allowlist gives a warning. Without a running web
 UI the check uses the saved profile. A run that can't start retries for an hour.
+A plan with a step that waits for a person, like the sign-off learn ends with, needs
+--confirm-waits, unless the profile delegates that sign-off to the boss's model.
 If the clock skips a time, it runs at the first valid minute after the gap.
 A repeated time runs only at its first occurrence.
 Schedules run while the profile's agent runs (with or without --ui). Each run is saved
@@ -33,6 +35,10 @@ at startup.")]
         /// A value for a playbook placeholder: NAME=VALUE (repeatable).
         #[arg(long = "set", value_name = "NAME=VALUE", requires = "playbook")]
         set: Vec<String>,
+        /// Schedule a plan even though a step waits for a person in each run, such as a
+        /// sign-off or a merge left to you. The schedule skips its slots meanwhile.
+        #[arg(long)]
+        confirm_waits: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -307,6 +313,7 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
             plan,
             playbook,
             set,
+            confirm_waits,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -337,6 +344,20 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
             }
             if let Some(error) = messages.error {
                 bail!("{error}");
+            }
+            let found = proofkin::schedule::person_waits(
+                &Plan::parse(&schedule.plan)?,
+                &profile.reload()?.config,
+            );
+            for wait in found.waits.iter().chain(&found.delegated) {
+                eprintln!("Warning: {}", wait.warning);
+            }
+            if !found.waits.is_empty() && !confirm_waits {
+                let steps: Vec<&str> = found.waits.iter().map(|w| w.step.as_str()).collect();
+                bail!(
+                    "not scheduled: the plan waits for a person ({}). Add --confirm-waits to schedule it anyway.",
+                    steps.join(", ")
+                );
             }
             let next = if let Some(start) = messages.start {
                 schedule.created_unix = start.created_unix;
