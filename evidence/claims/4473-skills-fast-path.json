@@ -3,11 +3,12 @@
     {
       "id": "CI-SKILLS-FAST-PATH-4473-1",
       "area": "evidence",
-      "claim": "A pull request that changes only files under .proofkin/skills/ takes a fast path in CI: ci.yml runs its changes and skill-tests jobs and the required test job, and skips its build, test, fmt, clippy, latency, image and wait-for jobs. With the `windows` label, windows.yml does the same by both its entry points, its own run for the label and ci.yml's windows job; without the label no Windows test runs. A docs-only pull request, one with a skill and a .rs file, a push to main, a merge-queue branch, a failed changes job, even one that chose the fast path before it failed, and an empty output get the full CI, each job under the conditions it had. So does a cancelled changes job in ci.yml; in windows.yml, where a newer run cancels it, the parts don't run and test-windows fails. The changes job of each workflow decides, with dorny/paths-filter in a step of its own (`predicate-quantifier: every`): no file outside the folder and at least one inside. It may only read pull requests, also where ci.yml calls windows.yml (issue #4473).",
+      "claim": "A pull request into the default branch that changes only files under .proofkin/skills/ takes a fast path in CI: ci.yml runs its changes and skill-tests jobs and the required test job, and skips its build, test, fmt, clippy, latency, image and wait-for jobs. With the `windows` label, windows.yml does the same by both its entry points, its own run for the label and ci.yml's windows job; without the label no Windows test runs. A docs-only pull request, one with a skill and a .rs file, one into another branch (changing its base starts no run, so its checks stay), a push to main, a merge-queue branch, a failed changes job, even one that chose the fast path before it failed, and an empty output get the full CI, each job under the conditions it had. So does a cancelled changes job in ci.yml; in windows.yml, where a newer run cancels it, the parts don't run and test-windows fails. The changes job of each workflow decides from the merge commit the run tests, against its first parent: no file outside the folder, a renamed one counted by both its paths, and at least one inside, however many files change (GitHub's own list stops at 3,000). It may only read (issue #4473).",
       "tests": [
         "ci_fast_path::ci_runs_only_the_skill_tests_for_a_skills_only_pull_request_and_everything_for_any_other",
         "ci_fast_path::both_windows_entry_points_run_only_the_skill_tests_for_a_skills_only_pull_request",
-        "ci_fast_path::the_changes_jobs_decide_alike_with_only_the_permission_to_list_the_files"
+        "ci_fast_path::the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read",
+        "ci_fast_path::the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_size"
       ]
     },
     {

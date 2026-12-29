@@ -41,6 +41,7 @@ fn pull_request(action: &'static str, labels: &[&'static str], files: &[&str]) -
     Event {
         name: "pull_request",
         git_ref: "refs/pull/5/merge",
+        base: "main",
         action: Some(action),
         labels: labels.to_vec(),
         files: files.iter().map(|&file| file.to_owned()).collect(),
@@ -136,6 +137,12 @@ fn ci_runs_only_the_skill_tests_for_a_skills_only_pull_request_and_everything_fo
             "{what}"
         );
     }
+    // Into another branch, as its base may become main without a new run.
+    let stacked = Event {
+        base: "x",
+        ..pull_request("synchronize", &[], &[SKILL])
+    };
+    assert_eq!(ran(&stacked), with(&CI_FULL, &["changes", "wait-for-test"]));
     // The image's decision is as it was.
     assert_eq!(
         ran(&pull_request("synchronize", &[], &["Dockerfile", SKILL])),
@@ -201,10 +208,15 @@ fn both_windows_entry_points_run_only_the_skill_tests_for_a_skills_only_pull_req
             no_outputs: true,
             ..event(&[SKILL])
         };
+        let stacked = Event {
+            base: "x",
+            ..event(&[SKILL])
+        };
         for unsure in [
             ending(event(&[SKILL]), "changes", "failure"),
             ending(silent.clone(), "changes", "failure"),
             silent,
+            stacked,
         ] {
             assert_eq!(
                 ran(&unsure),
@@ -364,29 +376,31 @@ fn no_job_polls_for_another_on_the_fast_path() {
     }
 }
 
-/// The two changes jobs decide alike, in a step of its own for the fast path, with the actions
-/// pinned as elsewhere and only the permission to list a pull request's files, which ci's call
-/// of windows.yml grants. Each job needs the jobs it reads.
+/// The two changes jobs decide alike, from the merge commit and its first parent, and may only
+/// read: the repository, and in ci.yml the pull request's files, for the image's filter. Each
+/// job needs the jobs it reads.
 #[test]
-fn the_changes_jobs_decide_alike_with_only_the_permission_to_list_the_files() {
+fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
     let ci = workflow_file("ci.yml");
     let windows = workflow_file("windows.yml");
     let decision = |workflow: &Value| {
         let job = &workflow["jobs"]["changes"];
         let steps = job["steps"].as_array().unwrap();
-        let step = steps.iter().find(|step| step["id"] == "skills").unwrap();
-        assert_eq!(step["uses"], "dorny/paths-filter@v3");
-        assert_eq!(step["with"]["predicate-quantifier"], "every");
-        assert_eq!(
-            job["permissions"],
-            serde_json::json!({"pull-requests": "read"})
-        );
-        (step.clone(), job["outputs"]["skills-only"].clone())
+        assert_eq!(steps[0]["uses"], "actions/checkout@v7");
+        assert_eq!(steps[0]["with"]["fetch-depth"], "2");
+        // The event's own commit, also on a rerun.
+        assert_eq!(steps[0]["with"]["ref"], Value::Null);
+        assert_eq!(steps[1]["id"], "skills");
+        (steps[..2].to_vec(), job["outputs"]["skills-only"].clone())
     };
     assert_eq!(decision(&ci), decision(&windows));
     assert_eq!(
-        ci["jobs"]["windows"]["permissions"]["pull-requests"],
-        "read"
+        ci["jobs"]["changes"]["permissions"],
+        serde_json::json!({"contents": "read", "pull-requests": "read"})
+    );
+    assert_eq!(
+        windows["jobs"]["changes"]["permissions"],
+        serde_json::json!({"contents": "read"})
     );
     let steps = ci["jobs"]["changes"]["steps"].as_array().unwrap();
     let image = steps.iter().find(|step| step["id"] == "filter").unwrap();
@@ -406,6 +420,108 @@ fn the_changes_jobs_decide_alike_with_only_the_permission_to_list_the_files() {
             }
         }
     }
+}
+
+/// Runs the changes jobs' script on merge commits, as the runner does: it says `only` for a pull
+/// request that changes skills and nothing else, whatever main changed since the branch left it,
+/// and finds the one other file among more than the 3,000 GitHub lists. Without the base commit
+/// it fails, which gets the full CI.
+#[test]
+fn the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_size() {
+    let ci = workflow_file("ci.yml");
+    let script = ci["jobs"]["changes"]["steps"][1]["run"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let script_file = dir.path().join("script.sh");
+    std::fs::write(&script_file, script).unwrap();
+    let output = dir.path().join("output");
+    let config = dir.path().join("gitconfig");
+    std::fs::write(&config, "").unwrap();
+    let shell_path = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
+            // Git's own shell finds bash on Windows too.
+            .args(["-c", "alias.decide=!bash -e \"$SCRIPT\""])
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("SCRIPT", shell_path(&script_file))
+            .env("GITHUB_OUTPUT", shell_path(&output))
+            .output()
+            .unwrap()
+    };
+    let must = |args: &[&str]| {
+        let done = git(args);
+        let error = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "git {args:?}: {error}");
+    };
+    let write = |file: &str, text: &str| {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let commit = || {
+        must(&["add", "-A"]);
+        must(&["commit", "-qm", "c"]);
+    };
+    let decide = || {
+        std::fs::write(&output, "").unwrap();
+        let passed = git(&["decide"]).status.success();
+        (passed, std::fs::read_to_string(&output).unwrap())
+    };
+
+    must(&["init", "-q", "-b", "main"]);
+    write(SKILL, "one\ntwo\nthree\n");
+    write("src/lib.rs", "one\n");
+    commit();
+    assert_eq!(decide(), (false, String::new()), "no base commit");
+    must(&["branch", "start"]);
+    write("build.rs", "main moved on\n");
+    commit();
+
+    let decision = |change: &dyn Fn()| {
+        must(&["checkout", "-qB", "pull", "start"]);
+        change();
+        commit();
+        must(&["checkout", "-q", "--detach", "main"]);
+        must(&["merge", "-q", "--no-ff", "-m", "m", "pull"]);
+        decide()
+    };
+    let only = (true, "only=true\n".to_owned());
+    let not_only = (true, String::new());
+    assert_eq!(decision(&|| write(SKILL, "one\ntwo\nfour\n")), only);
+    assert_eq!(
+        decision(&|| write(".proofkin/skills/deep/er.md", "a\n")),
+        only
+    );
+    for (what, files) in NOT_ONLY_SKILLS {
+        let change = || files.iter().for_each(|file| write(file, "changed\n"));
+        assert_eq!(decision(&change), not_only, "{what}");
+    }
+    let moved_out = || {
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::rename(repo.join(SKILL), repo.join("docs/moved.md")).unwrap();
+    };
+    assert_eq!(decision(&moved_out), not_only, "moved out");
+    let moved_in = || {
+        std::fs::rename(
+            repo.join("src/lib.rs"),
+            repo.join(".proofkin/skills/lib.md"),
+        )
+        .unwrap()
+    };
+    assert_eq!(decision(&moved_in), not_only, "moved in");
+    let many = || {
+        for n in 0..3001 {
+            write(&format!(".proofkin/skills/pad/{n}.txt"), "");
+        }
+        write("src/lib.rs", "two\n");
+    };
+    assert_eq!(decision(&many), not_only, "more files than GitHub lists");
 }
 
 /// Both skill-tests jobs run the listed tests, all of them by their full names, and the part of

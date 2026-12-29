@@ -752,7 +752,7 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     let changes = job(&windows, "changes");
     assert_eq!(
         job_block(changes, "permissions"),
-        ["pull-requests: read"],
+        ["contents: read"],
         "{changes}"
     );
     assert_eq!(concurrency_group(changes), format!("{run}-changes"));

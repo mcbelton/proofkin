@@ -719,16 +719,20 @@ jobs:
 
   # Whether the pull request changes what the image is built from, and whether it changes only
   # skills: files under .proofkin/skills/ and none outside it (a renamed file counts as both its
-  # paths). Only a pull request can take the fast path: on a push this job is skipped.
+  # paths). Only a pull request into the default branch can take the fast path: on a push this
+  # job is skipped, and one into another branch keeps its checks when its base changes, which
+  # starts no run, so they must be the full CI's.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       image: ${{ steps.filter.outputs.image }}
       skills-only: >-
-        ${{ steps.skills.outputs.outside == 'false' && steps.skills.outputs.inside == 'true' }}
+        ${{ github.base_ref == github.event.repository.default_branch
+        && steps.skills.outputs.only == 'true' }}
       # The tests of tests/agents.rs the fast path runs: those that read this repository's own
       # skills. windows.yml has the same list, and tests/ci_fast_path.rs fails when the two
       # differ or a test that reads the skills isn't in it.
@@ -737,19 +741,23 @@ jobs:
         a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists
         a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it
     steps:
-      # A step of its own: with `every`, a file must match all of a filter's patterns, in every
-      # filter of the step. A filter is true when any one file matches it, hence the two.
-      - uses: dorny/paths-filter@v3
-        id: skills
-        timeout-minutes: 5
+      # From the merge commit this run tests, against its first parent, the base. GitHub's list
+      # of a pull request's files stops at 3,000, and a rerun would get it for the base of then.
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
         with:
-          predicate-quantifier: every
-          filters: |
-            outside:
-              - '**'
-              - '!.proofkin/skills/**'
-            inside:
-              - '.proofkin/skills/**'
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Does it change only skills?
+        id: skills
+        timeout-minutes: 2
+        run: |
+          changed() { git diff --name-only --no-renames HEAD^1 HEAD -- "$@"; }
+          outside=$(changed . ':(exclude).proofkin/skills/')
+          inside=$(changed .proofkin/skills/)
+          if [ -z "$outside" ] && [ -n "$inside" ]; then
+            echo "only=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -812,13 +820,12 @@ jobs:
     # What windows.yml's jobs ask for: issues: write for its failure report on main, and
     # actions: read for wait-for-test-windows, which lists the run's jobs; checks: read and
     # contents: read for the report's scripts/ci_cancelled.py and scripts/evidence.py, which
-    # read their annotations; pull-requests: read for its changes job, which lists the files.
+    # read their annotations.
     permissions:
       actions: read
       checks: read
       contents: read
       issues: write
-      pull-requests: read
 
   # A failure of the tests or the image on main, never on a pull request (refs/pull/<n>/merge):
   # opens the issue, labeled P0, with the failing tests, or comments on it if it is open, as

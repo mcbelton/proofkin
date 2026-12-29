@@ -333,6 +333,8 @@ fn value(entry: &Value, context: &Context) -> Value {
 pub struct Event {
     pub name: &'static str,
     pub git_ref: &'static str,
+    /// The branch the pull request goes into.
+    pub base: &'static str,
     pub action: Option<&'static str>,
     /// The label a `labeled` event adds.
     pub label: Option<&'static str>,
@@ -415,6 +417,13 @@ fn filter_outputs(step: &Value, files: &[String]) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// Whether the changes jobs' own step finds only skills among `files`, as its script does, which
+/// `the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_size` runs.
+fn only_skills(files: &[String]) -> bool {
+    let skill = |file: &String| file.starts_with(".proofkin/skills/");
+    !files.is_empty() && files.iter().all(skill)
+}
+
 /// Whether a step of a summary job fails: a script that ends with `exit 1`, or one that checks
 /// a result it has in a variable, as a gate or by itself, when that isn't success.
 fn step_fails(step: &Value, context: &Context) -> bool {
@@ -468,6 +477,10 @@ fn run_job(
         };
         let outcome_name = format!("steps.{id}.outcome");
         context.values.insert(outcome_name, outcome.into());
+        if id == "skills" && context.checked_out && !event.no_outputs && only_skills(&event.files) {
+            let only = "steps.skills.outputs.only".to_owned();
+            context.values.insert(only, "true".into());
+        }
         let filter = text(&step["uses"]).starts_with("dorny/paths-filter@");
         if filter && outcome == "success" && !event.no_outputs {
             for (name, value) in filter_outputs(step, &event.files) {
@@ -491,6 +504,11 @@ pub fn run(workflow: &Value, event: &Event) -> Run {
     let mut values: HashMap<String, Value> = HashMap::from([
         ("github.event_name".to_owned(), event.name.into()),
         ("github.ref".to_owned(), event.git_ref.into()),
+        ("github.base_ref".to_owned(), event.base.into()),
+        (
+            "github.event.repository.default_branch".to_owned(),
+            "main".into(),
+        ),
         ("github.run_attempt".to_owned(), "1".into()),
         ("github.event.action".to_owned(), option(event.action)),
         ("github.event.label.name".to_owned(), option(event.label)),
