@@ -490,11 +490,10 @@ impl Github {
                 format!("GitHub didn't list the annotations of check run {run} of {repo}")
             })?;
             for step in &mut job.failed_steps {
-                let start = format!("The action '{}' has timed out after ", step.name);
                 step.timed_out |= rows
                     .iter()
-                    .filter_map(|row| row["message"].as_str())
-                    .any(|message| message.starts_with(&start));
+                    .filter_map(|row| stopped_step(row["message"].as_str()?))
+                    .any(|(name, _)| name == step.name);
             }
             if rows.len() < 100 || job.failed_steps.iter().all(|step| step.timed_out) {
                 break;
@@ -698,6 +697,19 @@ fn comment_of(v: &Value) -> Option<Comment> {
 /// another status, is a refusal of its own.
 pub(crate) fn already_running(said: &str) -> bool {
     said.contains("(HTTP 403)") && said.to_ascii_lowercase().contains("already running")
+}
+
+/// The step that GitHub's `message` says it stopped at the step's own `timeout-minutes`, and those
+/// minutes: "The action 'Tests (part 1 of 5)' has timed out after 50 minutes." Nothing may follow,
+/// as it does where a failed test prints those words in a quoted string.
+pub(crate) fn stopped_step(message: &str) -> Option<(&str, u64)> {
+    let (step, limit) = message
+        .trim_end()
+        .strip_prefix("The action '")?
+        .rsplit_once("' has timed out after ")?;
+    let (minutes, unit) = limit.split_once(' ')?;
+    let minutes = minutes.parse().ok()?;
+    matches!(unit, "minutes." | "minutes" | "minute." | "minute").then_some((step, minutes))
 }
 
 /// The pull request a commit's message says it merged: `Merge pull request #12 from …`, or a
