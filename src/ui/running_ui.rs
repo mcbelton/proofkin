@@ -123,6 +123,7 @@ pub async fn pause_plan_in_running_ui(
     let reply = client
         .post(format!("{base}{path}"))
         .bearer_auth(token)
+        .header("X-Proofkin-From", "cli")
         .send()
         .await?;
     let status = reply.status();

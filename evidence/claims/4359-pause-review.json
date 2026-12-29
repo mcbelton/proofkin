@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PAUSE-AUDIT-RESTART-4359",
+      "area": "plans",
+      "claim": "A pause or resume of a running plan or step is kept with its audit record in one write until that is audited, so a restart audits one the agent stopped before auditing,       in order and once, with who asked for it and from where, and says it in the activity, also when it was audited already. One that can't be written to the audit log stays kept, and is written, in order, at the run's next pause or resume, when the run ends or at a restart.",
+      "tests": [
+              "lib::ui::plan_controls::pauses_around_a_restart_are_kept_and_audited_once_in_order",
+              "lib::ui::plan_controls::a_pause_that_cant_be_audited_is_kept_until_it_is"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-APPLY-STEP-4359",
+      "area": "plans",
+      "claim": "A pause of a step that makes Microsoft 365 changes (`@workiq apply=`) says, in its answer and its audit record, that it doesn't start until resumed and that changes already being made finish, not that it doesn't run.",
+      "tests": [
+        "lib::ui::plan_controls::a_pause_of_a_step_that_applies_changes_says_those_being_made_finish"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-CARRIED-WHO-4359",
+      "area": "plans",
+      "claim": "A step's pause carried over by a resume of its run is still by who asked for it: the audit search (`by`) finds it under another GitHub account, a token or a lead session, and the audit export gives the owner as its requester only for their own or their lead session's.",
+      "tests": [
+        "lib::audit::search::a_plan_pause_is_by_who_asked_for_it",
+        "lib::audit_export::a_plan_pause_by_another_account_or_a_token_isnt_the_owners"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-AUDIT-CHIPS-4359",
+      "area": "web-ui",
+      "claim": "The web UI's audit log has chips for plan pauses and for those an Idea made, which ask the server for `kind=plan_pause` and `from=idea`, apart from the chip for the agent's own pauses.",
+      "tests": [
+        "ui::the_runs_and_audit_sections_search_on_the_server_and_load_older_pages"
+      ]
+    }
+  ]
+}

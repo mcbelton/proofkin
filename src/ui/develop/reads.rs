@@ -1463,6 +1463,7 @@ mod tests {
                 by: "you".to_owned(),
                 at: NINE - 30 * 60,
                 from: None,
+                place: None,
             };
             let paused = Paused {
                 plan: Some(by_owner.clone()),

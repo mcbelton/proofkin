@@ -385,6 +385,13 @@ async function auditCases() {
   await loading;
   assert.equal($("#audit-error").textContent, "The agent is busy.");
   assert.equal(list.children.length, 51);
+
+  // A plan's pauses, those an Idea made among them, have chips apart from the agent's own.
+  query = "";
+  const chip = (value) => $(`#audit-filter [data-chip="${value}"]`);
+  assert.match(chip("pause").textContent, /Agent pauses/);
+  for (const value of ["you", "merge", "plan_pause", "idea"]) await fire(chip(value), "click");
+  assert.equal(server.last().url, "/api/audit?from=idea&kind=plan_pause&limit=50");
 }
 
 // ---------- the find and the page ----------

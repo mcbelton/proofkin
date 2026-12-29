@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PAUSE-WHO-4359",
+      "area": "plans",
+      "claim": "A pause or resume of a plan or a step is recorded as by who asked for it, also through an Idea: `you` for a tab signed in on this computer or with the owner's own GitHub account, `peer LOGIN` for another GitHub account the owner lets use the web UI, and `a token` for a request with the agent's link, as the CLI's. The audit line and its words, the activity, the audit search (`by`) and the step's card name another account, and the audit export doesn't give the owner as the requester of its pause or a token's.",
+      "tests": [
+        "ui::a_plan_paused_by_another_allowed_github_account_names_it_not_the_owner",
+        "ui::each_pause_and_resume_of_a_plan_or_step_is_recorded_once_with_where_it_came_from",
+        "ui::an_ideas_pause_and_resume_of_its_plan_are_recorded_as_from_that_idea",
+        "lib::audit::a_plan_pause_record_keeps_where_it_came_from_and_says_it_in_words",
+        "lib::audit::search::a_plan_pause_is_by_who_asked_for_it",
+        "lib::audit_export::a_plan_pause_by_another_account_or_a_token_isnt_the_owners"
+      ]
+    },
+    {
+      "id": "PLAN-PAUSE-ORDER-4359",
+      "area": "plans",
+      "claim": "When pauses and resumes of a running plan overlap, the audit log and the activity have them in the order they took effect, and the last one says how the plan was left.",
+      "tests": [
+        "lib::ui::plan_controls::overlapping_pauses_and_resumes_are_recorded_in_the_order_they_were_made"
+      ]
+    }
+  ]
+}
