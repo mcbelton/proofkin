@@ -7102,7 +7102,11 @@ impl Executor for ActivityModel {
         ctx: &TaskContext,
         activity: Option<&ActivityReporter>,
     ) -> anyhow::Result<Ran> {
-        assert_eq!(task.provider, Provider::Copilot);
+        // Claude's and Codex's runs have a reporter too, but don't report what their model does
+        // (#4360).
+        if task.provider != Provider::Copilot {
+            return self.execute(task, ctx).await;
+        }
         activity
             .unwrap()
             .record(Some("Reading the workspace"), |summary| {
