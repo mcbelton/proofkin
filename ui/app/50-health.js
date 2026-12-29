@@ -1117,6 +1117,8 @@ function focusKbEdit() {
   const { editor, guide } = kbEdit();
   // Focusing the box puts it back from its preview, for a guide too.
   editor.input.focus();
+  // Only now that it shows can the lines its text wraps to be measured.
+  editor.size();
   editor.input.setSelectionRange(0, 0);
   editor.input.scrollTop = 0;
   if (guide) $("#kb-edit-monitor").focus();

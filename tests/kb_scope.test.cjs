@@ -219,8 +219,13 @@ async function run() {
   assert.deepEqual(said(), [PICK_ONE]);
   assert.equal(alice.getAttribute("aria-invalid"), "true");
   assert.equal(alice.getAttribute("aria-describedby"), "run-sharing-error");
+  // It describes the chosen scope too, which gets the focus when there is none to pick; the
+  // others keep saying what they do.
+  const describes = () => Object.fromEntries(radios().map((r) => [r.value, $(`#${r.getAttribute("aria-describedby")}`).textContent]));
+  assert.deepEqual(describes(), { ...HINTS, peers: PICK_ONE });
   await choose("own");
   assert.deepEqual(said(), [HINTS.own]);
+  assert.deepEqual(describes(), HINTS);
   assert.equal(alice.getAttribute("aria-invalid"), null);
   await choose("peers");
   assert.deepEqual(said(), [HINTS.peers], "not said again before it is checked again");
@@ -365,6 +370,7 @@ async function run() {
   assert.equal(missing.status, 404);
   assert.equal(error().textContent, missing.body.error);
   assert.deepEqual(said(), [missing.body.error], "in the hint's place");
+  assert.deepEqual(describes(), { ...HINTS, own: missing.body.error });
   assert.deepEqual(checkedScope(), ["own"], "the choice is kept");
   assert.ok(!save().disabled, "it can be sent again");
   await fire($("#run-close"), "click");

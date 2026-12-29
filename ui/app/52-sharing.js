@@ -204,7 +204,8 @@ function sharingFields(kind, id) {
     const said = words && !matches ? "No peer or squad matches." : "";
     if (noMatch.textContent !== said) noMatch.textContent = said;
   };
-  /** Says `text` under the row, in place of the hint; `asks`: it says what is missing. */
+  /** Says `text` under the row, in place of the chosen scope's hint, as that scope's description
+   * too; `asks`: it says what is missing. */
   const tell = (text, asks) => {
     asking = asks;
     if (error.textContent !== text) error.textContent = text;
@@ -220,7 +221,11 @@ function sharingFields(kind, id) {
     }
     const now = chosen();
     named.hidden = now.scope !== "peers";
-    for (const c of choices) c.hint.hidden = Boolean(text) || c.scope !== now.scope;
+    for (const c of choices) {
+      const replaced = Boolean(text) && c.scope === now.scope;
+      c.hint.hidden = Boolean(text) || c.scope !== now.scope;
+      c.input.setAttribute("aria-describedby", replaced ? error.id : c.hint.id);
+    }
     const names = sharingTargets(now);
     pickedNames.textContent = names.length ? `Picked: ${names.join(", ")}` : "None picked yet";
   };

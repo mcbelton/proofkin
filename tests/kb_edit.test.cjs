@@ -224,6 +224,25 @@ async function textCases() {
   assert.deepEqual(["writer", "origin", "guide", "reload"].map((key) => field(key).hidden), [true, true, true, true]);
   assert.equal(said("#kb-edit-text-size"), "Size: 13 characters");
 
+  // Without field-sizing, the lines the text wraps to are measured once the box shows: as Edit
+  // opens, and as a reload brings the box back from its preview.
+  const box = field("text");
+  const shows = () => dialog.open && !box.hidden;
+  let wrapped = 10;
+  sandbox.getComputedStyle = () => ({ lineHeight: "20px" });
+  Object.defineProperty(box, "clientHeight", { configurable: true, get: () => (shows() ? 20 * Math.max(8, box.rows) : 0) });
+  Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => (shows() ? Math.max(20 * wrapped, box.clientHeight) : 0) });
+  dialog.close();
+  await pressEdit();
+  assert.equal(box.rows, 10, "opened, a line that wraps to ten gets ten");
+  await fire(box, "keydown", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true });
+  assert.ok(box.hidden);
+  wrapped = 12;
+  await sandbox.reloadKbEdit();
+  assert.ok(!box.hidden);
+  assert.equal(box.rows, 12, "reloaded, it is measured again");
+  for (const k of ["clientHeight", "scrollHeight"]) Object.defineProperty(box, k, { value: 0, writable: true });
+
   // Unchanged, Escape closes it at once, back on Edit; changed, it asks first.
   await fire(dialog, "keydown", { key: "Escape" });
   assert.ok(!dialog.open && !confirm.open);
