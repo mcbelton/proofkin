@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::wait;
+use futures_util::future::BoxFuture;
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::github_policy::{GhAnswer, GithubPolicy, RepoCheck, RepoProbe, check_repo};
 use proofkin::keys::{self, KeySuccessor, Revocation};
@@ -616,14 +617,16 @@ impl Node {
             .join(format!("{}-{}", self.name, self.key.public().fmt_short()))
     }
 
-    async fn start(self) -> (Agent, UnboundedReceiver<Event>) {
-        self.start_with(|_| {}).await
+    fn start(self) -> BoxFuture<'static, (Agent, UnboundedReceiver<Event>)> {
+        self.start_with(|_| {})
     }
 
-    async fn start_with(
+    /// Boxed, with the config built before it: a test that starts several agents would otherwise
+    /// hold each one's node and config in its own future, on its thread's 2 MiB stack.
+    fn start_with(
         self,
         configure: impl FnOnce(&mut AgentConfig),
-    ) -> (Agent, UnboundedReceiver<Event>) {
+    ) -> BoxFuture<'static, (Agent, UnboundedReceiver<Event>)> {
         let mut config = AgentConfig::new(self.name, self.key.clone());
         config.worktrees_dir = self.worktrees_dir();
         config.network = Network::Local;
@@ -644,7 +647,7 @@ impl Node {
         // The real program serves a task's checks to its model.
         config.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into());
         configure(&mut config);
-        Agent::bind(config).await.unwrap()
+        Box::pin(async move { Agent::bind(config).await.unwrap() })
     }
 
     /// Sets what `peer` may do here: its access and the folders it may use.
@@ -16503,6 +16506,8 @@ async fn a_plans_sign_off_is_also_told_by_mail_once_and_never_what_it_signs_off(
 
 #[tokio::test]
 async fn a_later_peer_step_is_refused_when_the_answer_exceeds_its_grant_or_has_no_labels() {
+    // Guards that only an answer whose labels are all in the partner's grant reaches it, and that
+    // starting three groups of agents in one test fits its thread's 2 MiB stack (#4477).
     let plan = Plan::parse("a @workiq What changed?\nb after a @partner Write it up").unwrap();
 
     // Cited General, granted General: sent.
