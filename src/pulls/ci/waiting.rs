@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{FailedCheck, check_run_conclusion, github_failure_of};
+use super::{FailedCheck, GithubFailure, check_run_conclusion, github_failure_of};
 use crate::github::jobs::job_timeouts;
 use crate::github::{Repeat, retry_transient};
 use crate::tracker::GhApi;
@@ -250,7 +250,7 @@ pub(super) fn while_running(
 ) -> WhileRunning {
     let github = own
         .and_then(|log| github_failure_of(log, rerun))
-        .or_else(|| named.map(str::to_owned));
+        .or_else(|| named.map(|why| GithubFailure::Said(why.to_owned())));
     if own.is_some() && github.is_none() {
         return WhileRunning::ReadNow;
     }
@@ -265,18 +265,25 @@ pub(super) fn while_running(
         None
     };
     match (github, stopped) {
-        (Some(why), Some(stopped)) => WhileRunning::GiveUp {
-            why: format!(
-                "`{check}` failed for GitHub's reasons ({why}), but its run {stopped}, so it \
-                 couldn't be re-run"
-            ),
-            github: true,
-        },
+        (Some(failure), Some(stopped)) => {
+            let failed = match failure {
+                GithubFailure::Said(why) => format!(" failed for GitHub's reasons ({why})"),
+                GithubFailure::StepTimeout(why) => format!(": {why}"),
+            };
+            WhileRunning::GiveUp {
+                why: format!("`{check}`{failed}, but its run {stopped}, so it couldn't be re-run"),
+                github: true,
+            }
+        }
         (None, Some(stopped)) => WhileRunning::GiveUp {
             why: format!("the failed job's run {stopped}, and GitHub didn't provide the job's log"),
             github: false,
         },
-        (Some(why), None) => WhileRunning::Wait(format!(
+        (Some(GithubFailure::StepTimeout(why)), None) => WhileRunning::Wait(format!(
+            "`{check}`: {why}, so it runs once more, once its run's other jobs finish (up to the \
+             workflow's timeout, {timeout})"
+        )),
+        (Some(GithubFailure::Said(why)), None) => WhileRunning::Wait(format!(
             "`{check}` failed for GitHub's reasons ({why}): waiting for its run's other jobs to \
              finish before re-running it (up to the workflow's timeout, {timeout})"
         )),

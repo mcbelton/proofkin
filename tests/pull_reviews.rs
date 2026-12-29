@@ -16586,6 +16586,54 @@ fn a_new_head_gets_its_own_one_rerun_of_a_failed_setup_action() {
     );
 }
 
+/// Issue #4492: GitHub stops a step of the job at the step's own time limit, twice on one head
+/// and once on the next. Each head's first timeout is re-run once its run completes, with no
+/// model, and the second on a head gets the CI fix. The log alone says so: no steps are read.
+#[test]
+fn a_step_that_times_out_is_rerun_once_per_head_and_a_second_timeout_gets_a_ci_fix() {
+    with_fake_gh(
+        "a_step_that_times_out_is_rerun_once_per_head_and_a_second_timeout_gets_a_ci_fix",
+        async |gh| {
+            let error = "##[error]The action 'Tests (part 2 of 5)' has timed out after 50 minutes.";
+            let (mut f, run) = setup_fails_twice(gh, error).await;
+            let fixed = f.head();
+            assert_ne!(fixed, f.signed);
+            // The step times out on the CI fix's head too, in that head's own first run.
+            f.state["checkLogs"] = json!({"713": f.state["jobLog"]});
+            f.state["rerun"] = Value::Null;
+            f.state["runAttempt"] = json!(1);
+            f.fail_ci_here();
+            wait_for("the new head's re-run", || {
+                f.calls("RerunFailedJobs").len() == 2
+            })
+            .await;
+            assert_eq!(
+                f.calls("RerunFailedJobs")[1],
+                json!({"id": 42, "head": fixed})
+            );
+            f.wait_polls(2).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 2);
+            assert!(f.calls("JobSteps").is_empty());
+            assert_eq!(f.ci_comments().len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let progress = f.finish(run, true).await;
+            let why = format!(
+                "`{JOB}`: Tests (part 2 of 5) timed out after 50 minutes, so it runs once more"
+            );
+            assert!(
+                progress.iter().any(|p| p.rerun.as_deref() == Some(&*why)),
+                "{progress:?}"
+            );
+            let waits = format!("{why}, once its run's other jobs finish");
+            assert!(
+                progress.iter().any(|p| p.text.contains(&waits)),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_failed_test_step_or_a_setup_action_after_a_build_goes_to_the_model_at_once() {
     with_fake_gh(

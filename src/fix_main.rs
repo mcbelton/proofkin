@@ -116,8 +116,8 @@ mod takers;
 mod timed_out;
 mod wakes;
 
-pub(crate) use github::already_running;
 use github::{Github, OpenIssue, Rerun, Run};
+pub(crate) use github::{already_running, stopped_step};
 use merged_fix::Awaited;
 pub use merged_fix::MergedFix;
 pub use placing::Members;

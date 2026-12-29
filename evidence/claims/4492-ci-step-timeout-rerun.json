@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CI-STEP-TIMEOUT-RERUN-4492",
+      "area": "pull-requests",
+      "claim": "A pull request step takes a failed job whose log's first marked error is `The action '<step>' has timed out after N minutes`, GitHub's words for a step it stopped at the step's own time limit, as failed for GitHub's reasons. It re-runs the run's failed jobs once per head, once the run has completed, with no CI fix and no model, and its card and progress name the step and its minutes: `test-windows (part 2)`: Tests (part 2 of 5) timed out after 50 minutes, so it runs once more. A second timeout of the job on that head gets a CI fix, and a new head gets its own re-run. A failed test whose output only mentions a timeout, in those words too but not as the first marked error, goes to the model at once.",
+      "tests": [
+        "lib::pulls::ci::a_step_stopped_at_its_time_limit_is_rerun_once_its_run_completes_and_the_card_says_why",
+        "lib::pulls::ci::a_step_that_times_out_again_on_its_head_gets_a_ci_fix_and_a_new_head_its_own_rerun",
+        "lib::pulls::ci::a_failed_test_whose_output_only_mentions_a_timeout_goes_to_the_model",
+        "pull_reviews::a_step_that_times_out_is_rerun_once_per_head_and_a_second_timeout_gets_a_ci_fix"
+      ]
+    }
+  ]
+}
