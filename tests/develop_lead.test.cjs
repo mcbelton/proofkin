@@ -398,6 +398,18 @@ async function theOwnersChoiceStaysUntilTheyUseIt() {
   assert.deepEqual([runs(), beside()], [["worker-1", "docs"], ["docs isn't linked to acme's repositories: worker-1 has app.", true]]);
   await useIt();
 
+  // What they took with Use it is theirs too: another project offers its own, and moves nothing.
+  const shop = { name: "shop", repos: [repo("acme/shop")] };
+  await newForm([...peers, peer("worker-2", { shop: "acme/shop" })], [acme, shop]);
+  await pick("#develop-where", "worker-x");
+  await pick("#develop-project", "acme");
+  await useIt();
+  await pick("#develop-project", "shop");
+  const offered = [["worker-1", "app"], ["worker-1 has no folder linked to shop's repositories: worker-2 has shop.", true]];
+  assert.deepEqual([runs(), beside()], offered);
+  D.developComposer(true);
+  assert.deepEqual([runs(), beside()], offered, "still, as the page draws the form again");
+
   // Their agent, without a folder of their own choosing: its linked one.
   await newForm(peers);
   await pick("#develop-where", "worker-1");

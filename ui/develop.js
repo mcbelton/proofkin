@@ -3131,7 +3131,12 @@ function initDevelop() {
     if (typeof updateComposer === "function") updateComposer();
   });
   $("#develop-project-use")?.addEventListener("click", () => {
-    if (developState.offer) developRunLeadIn(developState.offer);
+    const { offer } = developState;
+    if (offer) {
+      developRunLeadIn(offer);
+      // Taking the offer is the owner's choice: another project doesn't replace it.
+      developState.chose = { where: offer.where, folder: offer.folder };
+    }
     if (typeof updateComposer === "function") updateComposer();
   });
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
