@@ -3,8 +3,8 @@
 // It says it runs the step with twice its time, and POSTs /api/runs/ID/steps/STEP/retry-now;
 // the agent's refusal shows on the card, in its words. A step that failed its check doesn't
 // offer it. The page waits as long as the boss may take (#4431); when the run hasn't taken the
-// ask yet (202), or the page stopped waiting, the card says so, without the button, until the
-// step's state changes. app.js's taskNode runs on the small fake page of tests/fake-page.cjs,
+// ask yet (202), or the page stopped waiting or lost the connection, the card says so, without
+// the button, until the step's state changes. app.js's taskNode runs on the small fake page of tests/fake-page.cjs,
 // with the agent's answers played by a fake fetch and the time by a fake clock. tests/ui.rs
 // runs this with node.
 "use strict";
@@ -217,9 +217,10 @@ const MAY_STILL = "The boss may still try step close again: its card changes whe
 const said = (id = 2) => card(id).querySelector(".step-retry-asked");
 
 /** Plays the boss from here on: Try again now waits for `reply(status, body)`, and fails once
- * the page cancels it, as fetch does; a read of step close answers `reads.step`. */
+ * the page cancels it, as fetch does, or on `drop()`, as when the connection drops; a read of
+ * step close answers `reads.step`, or fails too when that is null. */
 function slowBoss() {
-  const boss = { reads: { step: null }, signal: null, reply: null };
+  const boss = { reads: { step: null }, signal: null, reply: null, drop: null };
   requests.length = 0;
   sandbox.stepRetryErrors.clear();
   sandbox.fetch = (p, options = {}) => {
@@ -228,11 +229,13 @@ function slowBoss() {
     const answered = (status, body) => ({ ok: status < 400, status, statusText: "", json: async () => body });
     if (method === "GET") {
       assert.equal(p, "/api/tasks/2");
+      if (!boss.reads.step) return Promise.reject(new TypeError("Failed to fetch"));
       return Promise.resolve(answered(200, structuredClone(boss.reads.step)));
     }
     return new Promise((resolve, reject) => {
       boss.signal = options.signal;
       boss.reply = (status, body) => resolve(answered(status, body));
+      boss.drop = () => reject(new TypeError("Failed to fetch"));
       options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
     });
   };
@@ -340,6 +343,26 @@ async function abandonedThenReadCases() {
   assert.equal(nowButton().textContent, "Try again now, with twice the time");
 }
 
+async function droppedCases() {
+  // The connection drops before the answer: the boss may have got the request. The page reads
+  // the step again, which fails too while the boss can't be reached.
+  for (const reachable of [true, false]) {
+    const boss = slowBoss();
+    plan(retry("offer", { now: true }));
+    if (reachable) boss.reads.step = structuredClone(sandbox.state.tasks[1]);
+    const asking = fire(nowButton(), "click");
+    await advance(1000);
+    boss.drop();
+    await asking;
+    assert.equal(said()?.textContent, MAY_STILL);
+    assert.equal(error(), "", "not an error");
+    assert.equal(nowButton(), null, "no Try again now while the boss may still do it");
+    assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH], ["GET", "/api/tasks/2"]]);
+    await liveUpdate(again);
+    shownRunning();
+  }
+}
+
 async function askedCase() {
   const boss = slowBoss();
   plan(retry("offer", { now: true }));
@@ -393,6 +416,7 @@ async function lateBossCases() {
   await answeredLateCase();
   await abandonedCase();
   await abandonedThenReadCases();
+  await droppedCases();
   await askedCase();
   await refusedLateCase();
 }

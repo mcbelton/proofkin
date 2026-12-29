@@ -675,8 +675,8 @@ function stepRetryNowButton(t, choice) {
 
 /** Tries failed step `t` again now, in its run going on (#2962), with Try again now busy
  * meanwhile; the agent's refusal, which says why, shows on the card. When its run hasn't taken
- * it yet, or the page stopped waiting for the answer, the card says so instead (#4431), without
- * the button, until the step's state changes. */
+ * it yet, or no answer came (the page stopped waiting, or the connection dropped), the card says
+ * so instead (#4431), without the button, until the step's state changes. */
 async function retryStepNow(t, choice) {
   const run = choice.run ?? stepRetryRun(t);
   const key = `now:${run}:${t.step}`;
@@ -698,7 +698,7 @@ async function retryStepNow(t, choice) {
   const asked = choice.retry;
   const askedIn = stepRetryState(t);
   const mayStill = (text) => stepRetryAsked().set(t.id, { text, state: askedIn });
-  let late = false;
+  let unsure = false;
   stepRetryRequests.add(key);
   stepRetryErrors.delete(t.id);
   renderTasks();
@@ -716,8 +716,8 @@ async function retryStepNow(t, choice) {
     }
     toast(result?.message ?? `Trying step ${t.step} again now, with twice its time.`);
   } catch (err) {
-    late = err.late === true;
-    if (late) mayStill(`The boss may still try step ${t.step} again: its card changes when it does`);
+    unsure = err.late === true || err.unanswered === true;
+    if (unsure) mayStill(`The boss may still try step ${t.step} again: its card changes when it does`);
     else stepRetryErrors.set(t.id, err.message);
   } finally {
     stepRetryRequests.delete(key);
@@ -725,7 +725,7 @@ async function retryStepNow(t, choice) {
     renderTasks();
     if (back) refocus();
   }
-  if (late) await rereadStep(t.id);
+  if (unsure) await rereadStep(t.id);
 }
 
 /** Reads task `id` again and draws it. A newer word on it that came meanwhile stays, and paused

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use super::step_clock::TimedOut;
 use super::{Plan, StepState, timeout_text};
@@ -232,6 +233,57 @@ type Outcome = Result<Retried, NotEligible>;
 /// A step asked to be tried again now, with where its run answers.
 pub(super) type Asked = (String, Answer);
 
+/// How long a run may take to take an ask before the ask's log line says what the run was
+/// doing meanwhile (#4431).
+const SLOW_TAKE: Duration = Duration::from_secs(10);
+
+/// What a run is doing, for the log line of an ask it takes late (#4431).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Doing {
+    what: &'static str,
+    /// The step it does it for, if one.
+    step: Option<String>,
+}
+
+impl std::fmt::Display for Doing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.step {
+            Some(step) => write!(f, "{} step {step}", self.what),
+            None => f.write_str(self.what),
+        }
+    }
+}
+
+/// An ask to try a step again now.
+struct Ask {
+    came: SystemTime,
+    since: Instant,
+    /// How long its run did each thing while the ask waited to be taken.
+    waited: Vec<(Doing, Duration)>,
+    /// What its run did the longest meanwhile, once taken, if that took it long.
+    held: Option<String>,
+    answer: tokio::sync::oneshot::Sender<Outcome>,
+}
+
+impl Ask {
+    /// Its run did `doing` from `from` until `now`.
+    fn waited_for(&mut self, doing: &Doing, from: Instant, now: Instant) {
+        let time = now.saturating_duration_since(from.max(self.since));
+        match self.waited.iter_mut().find(|(did, _)| did == doing) {
+            Some((_, total)) => *total += time,
+            None => self.waited.push((doing.clone(), time)),
+        }
+    }
+
+    /// Its run takes it at `now`: keeps what held the run if that took longer than `slow`.
+    fn taken(&mut self, now: Instant, slow: Duration) {
+        if now.saturating_duration_since(self.since) > slow {
+            let longest = self.waited.iter().max_by_key(|(_, time)| *time);
+            self.held = longest.map(|(did, time)| format!("{did} for {}s", time.as_secs()));
+        }
+    }
+}
+
 /// A step asked to be tried again now, until its run answers. Each ask for it meanwhile joins
 /// it, so its run tries it again once.
 struct Waiting {
@@ -239,8 +291,8 @@ struct Waiting {
     step: String,
     /// When its run took it.
     taken: Option<SystemTime>,
-    /// When each ask came, with where it is answered. One whose request ended stays.
-    asks: Vec<(SystemTime, tokio::sync::oneshot::Sender<Outcome>)>,
+    /// Each ask for it. One whose request ended stays.
+    asks: Vec<Ask>,
 }
 
 /// Where a run answers the asks for a step it took. Dropped unanswered, they are refused: its
@@ -332,6 +384,10 @@ pub struct RunRetries {
     /// The steps asked to be tried again now, not answered yet; none once its run takes no
     /// more.
     asks: Arc<Mutex<Option<Vec<Waiting>>>>,
+    /// What its run is doing, and since when. Where both are locked, `asks` is first.
+    doing: Arc<Mutex<(Doing, Instant)>>,
+    /// [`SLOW_TAKE`], shorter in tests.
+    slow: Duration,
     log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -355,6 +411,14 @@ impl RunRetries {
             changing: Arc::default(),
             keep: Arc::default(),
             asks: Arc::new(Mutex::new(Some(Vec::new()))),
+            doing: Arc::new(Mutex::new((
+                Doing {
+                    what: "starting the run",
+                    step: None,
+                },
+                Instant::now(),
+            ))),
+            slow: SLOW_TAKE,
             log: Arc::new(|line| eprintln!("{line}")),
         }
     }
@@ -386,15 +450,22 @@ impl RunRetries {
     ) -> Result<Option<Retried>, NotEligible> {
         let came = SystemTime::now();
         let (answer, answered) = tokio::sync::oneshot::channel();
+        let ask = Ask {
+            came,
+            since: Instant::now(),
+            waited: Vec::new(),
+            held: None,
+            answer,
+        };
         let open = match self.asks.lock().unwrap().as_mut() {
             Some(asks) => {
                 match asks.iter_mut().find(|waiting| waiting.step == id) {
-                    Some(waiting) => waiting.asks.push((came, answer)),
+                    Some(waiting) => waiting.asks.push(ask),
                     None => asks.push(Waiting {
                         run: run.to_owned(),
                         step: id.to_owned(),
                         taken: None,
-                        asks: vec![(came, answer)],
+                        asks: vec![ask],
                     }),
                 }
                 true
@@ -411,6 +482,18 @@ impl RunRetries {
             Ok(outcome) => outcome.unwrap_or(Err(NotEligible::RunEnded)).map(Some),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Retries that say what held their run once it takes longer than `slow` to take an ask,
+    /// with the lines they log.
+    #[cfg(test)]
+    pub(super) fn logged(retries: Retries, slow: Duration) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = lines.clone();
+        let mut retries = Self::new(retries);
+        retries.slow = slow;
+        retries.log = Arc::new(move |line| log.lock().unwrap().push(line.to_owned()));
+        (retries, lines)
     }
 
     /// [`RunRetries::ask_within`], for as long as the run takes.
@@ -436,15 +519,50 @@ impl RunRetries {
         tried
     }
 
+    /// Its run does `what` from now on, for `step` if given: what it did until now.
+    pub(super) fn doing(&self, what: &'static str, step: Option<&str>) -> Doing {
+        self.goes_on_with(Doing {
+            what,
+            step: step.map(str::to_owned),
+        })
+    }
+
+    /// Its run does `next` from now on: what it did until now.
+    pub(super) fn goes_on_with(&self, next: Doing) -> Doing {
+        let mut asks = self.asks.lock().unwrap();
+        self.count_waits(asks.as_deref_mut().unwrap_or_default());
+        std::mem::replace(&mut self.doing.lock().unwrap().0, next)
+    }
+
+    /// Counts what its run did until now for each of `asks` it hasn't taken yet: the time now.
+    fn count_waits(&self, asks: &mut [Waiting]) -> Instant {
+        let now = Instant::now();
+        let mut doing = self.doing.lock().unwrap();
+        let (did, from) = &mut *doing;
+        for ask in asks
+            .iter_mut()
+            .filter(|waiting| waiting.taken.is_none())
+            .flat_map(|waiting| &mut waiting.asks)
+        {
+            ask.waited_for(did, *from, now);
+        }
+        *from = now;
+        now
+    }
+
     /// The steps asked to be tried again now, once.
     pub(super) fn take_asks(&self) -> Vec<Asked> {
         let now = SystemTime::now();
         let mut asks = self.asks.lock().unwrap();
+        let at = self.count_waits(asks.as_deref_mut().unwrap_or_default());
         asks.iter_mut()
             .flatten()
             .filter(|waiting| waiting.taken.is_none())
             .map(|waiting| {
                 waiting.taken = Some(now);
+                for ask in &mut waiting.asks {
+                    ask.taken(at, self.slow);
+                }
                 let answer = Answer {
                     retries: self.clone(),
                     step: Some(waiting.step.clone()),
@@ -459,10 +577,15 @@ impl RunRetries {
     fn settle(&self, waiting: Waiting, outcome: &Outcome) -> bool {
         let mut heard = false;
         let said = answer_text(outcome);
-        for (came, answer) in waiting.asks {
+        for ask in waiting.asks {
             let (run, step) = (&waiting.run, &waiting.step);
-            (self.log)(&log_line(run, step, came, waiting.taken, &said));
-            heard |= answer.send(outcome.clone()).is_ok();
+            let mut line = log_line(run, step, ask.came, waiting.taken, &said);
+            if let Some(held) = &ask.held {
+                line.push_str("; the run was ");
+                line.push_str(held);
+            }
+            (self.log)(&line);
+            heard |= ask.answer.send(outcome.clone()).is_ok();
         }
         heard
     }
@@ -602,13 +725,11 @@ mod tests {
                 edits: 3,
                 files: Vec::new(),
             };
-            let mut retries = RunRetries::new(Retries {
+            let cut = Retries {
                 cut: BTreeMap::from([("a".to_owned(), work)]),
                 ..Retries::default()
-            });
-            let lines: Arc<Mutex<Vec<String>>> = Arc::default();
-            let log = lines.clone();
-            retries.log = Arc::new(move |line| log.lock().unwrap().push(line.to_owned()));
+            };
+            let (retries, lines) = RunRetries::logged(cut, SLOW_TAKE);
             let kept: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
             let keep = kept.clone();
             retries.set_keep(move |_, again| keep.lock().unwrap().push(again.to_vec()));
@@ -740,5 +861,44 @@ mod tests {
         assert_eq!(ask().await, Err(NotEligible::RunEnded));
         let late = run.line();
         assert!(late.contains(never), "{late}");
+    }
+
+    /// Issue #4431: an ask the run takes after more than 10 seconds has in its log line what
+    /// the run did the longest while that ask waited; one taken sooner doesn't, though it
+    /// joined one that waited long.
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_taken_late_is_logged_with_what_held_the_run() {
+        let advance = |secs| tokio::time::advance(Duration::from_secs(secs));
+        let mut run = FakeRun::new();
+        let retries = run.retries.clone();
+        // The run did this the longest, but before the ask came.
+        retries.doing("waiting for its steps", None);
+        advance(60).await;
+        let first = asking(&retries, "a").await;
+        advance(1).await;
+        retries.doing("starting", Some("b"));
+        advance(12).await;
+        let before = retries.doing("saving the run", None);
+        advance(15).await;
+        // It counts with what the run did of it before.
+        retries.goes_on_with(before);
+        advance(6).await;
+        let joined = tokio::spawn({
+            let retries = retries.clone();
+            async move { retries.ask("a").await }
+        });
+        tokio::task::yield_now().await;
+        advance(2).await;
+        retries.doing("moving steps", None);
+        assert_eq!(run.look(), 1);
+        first.await.unwrap().unwrap();
+        joined.await.unwrap().unwrap();
+        let lines = std::mem::take(&mut *run.lines.lock().unwrap());
+        let [late, soon] = <[String; 2]>::try_from(lines).unwrap();
+        assert!(
+            late.ends_with("timeout=2h; the run was starting step b for 20s"),
+            "{late}"
+        );
+        assert!(soon.ends_with("timeout=2h"), "{soon}");
     }
 }

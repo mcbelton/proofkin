@@ -1331,7 +1331,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the steps skipped behind it go back to waiting. A step that failed for another reason,
   such as a check that found a problem, doesn't offer it, and the action refuses it with
   the reason. The retry survives a restart of the boss. If the run hasn't taken it yet, the card
-  says *Asked: the run takes it at its next look*; if the page stops waiting for the answer, *The
+  says *Asked: the run takes it at its next look*; if the page stops waiting for the answer,
+  or the connection drops before it, *The
   boss may still try step `add` again: its card changes when it does* (#4431). The button stays
   away until the step's state changes. Once resumed, the step says **Resumed in plan N** (or **run**, when
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646

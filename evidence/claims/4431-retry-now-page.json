@@ -3,7 +3,7 @@
     {
       "id": "RETRY-NOW-PAGE-WAITS-FOR-THE-BOSS-4431",
       "area": "plans",
-      "claim": "The page waits up to 10 minutes for the boss's answer to Try again now. When the run hasn't taken it yet, the step's card says it was asked; when the page stops waiting, the card says the boss may still try the step again, and the page reads the step again. Neither shows as an error, and Try again now stays away until the step's state changes. A refusal shows on the card, however late.",
+      "claim": "The page waits up to 10 minutes for the boss's answer to Try again now. When the run hasn't taken it yet, the step's card says it was asked; when the page stops waiting, or the connection drops before the answer, the card says the boss may still try the step again, and the page reads the step again. Neither shows as an error, and Try again now stays away until the step's state changes. A refusal shows on the card, however late.",
       "tests": [
         "ui::try_again_now_shows_for_a_timed_out_step_asks_the_agent_and_shows_its_refusal"
       ]

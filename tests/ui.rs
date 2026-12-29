@@ -26184,9 +26184,9 @@ fn a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you(
 /// again when the run stops; it POSTs /api/runs/ID/steps/STEP/retry-now, busy meanwhile, and
 /// shows the agent's refusal on the card in its words. A step that failed its check doesn't
 /// offer it. The page waits for a late answer (#4431); when the run hasn't taken the ask yet,
-/// or the page stopped waiting, the card says so, without the button, until the step's state
-/// changes. The cases (tests/retry_now.test.cjs) run in node on the small fake page of
-/// tests/fake-page.cjs, with a fake clock.
+/// or the page stopped waiting or lost the connection, the card says so, without the button,
+/// until the step's state changes. The cases (tests/retry_now.test.cjs) run in node on the small
+/// fake page of tests/fake-page.cjs, with a fake clock.
 #[test]
 fn try_again_now_shows_for_a_timed_out_step_asks_the_agent_and_shows_its_refusal() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/retry_now.test.cjs");

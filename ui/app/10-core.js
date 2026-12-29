@@ -1312,7 +1312,8 @@ function requestTimeoutMessage(path, limit) {
  * none) it is cancelled, so the browser never sends it later, and reports what waited and for
  * how long. A factory job may already be running independently of the request, so the report
  * never blames a connection (#3496), and its error is marked `late`. One no answer came back to
- * fails with UNREACHABLE, and one the page cancelled (options.signal) stays cancelled. */
+ * fails with UNREACHABLE, marked `unanswered`, as the agent may have got it before the
+ * connection dropped; and one the page cancelled (options.signal) stays cancelled. */
 async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   const { signal, ...rest } = options;
   const controller = new AbortController();
@@ -1326,7 +1327,7 @@ async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   } catch (err) {
     if (late) throw Object.assign(new Error(requestTimeoutMessage(path, limit)), { late: true });
     if (err?.name === "AbortError") throw err;
-    throw new Error(UNREACHABLE);
+    throw Object.assign(new Error(UNREACHABLE), { unanswered: true });
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
