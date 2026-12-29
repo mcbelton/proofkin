@@ -585,7 +585,9 @@ proofkin plan resume 12 --profile boss               # or --step review
   pausing or resuming the Idea takes its running plan along. Another GitHub account you
   [let use the web UI](web-ui.md) is named too: `Paused plan 12 (by peer bob, from the web UI)`.
   Each is kept with the run (`paused.unaudited_pauses`) until it is in the audit log: if the
-  agent stops in between, its next start writes both lines.
+  agent stops in between, its next start writes both lines, the audit log's only once. If the
+  audit log can't be written, the activity warns so, and the agent tries again at the run's
+  next pause or resume, when the run ends and at the agent's next start.
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not

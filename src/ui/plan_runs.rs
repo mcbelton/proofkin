@@ -1927,6 +1927,7 @@ async fn run_plan_here(
     });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
+    audit_pauses_at_end(&shared, &pauses);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());

@@ -3,9 +3,10 @@
     {
       "id": "PLAN-PAUSE-AUDIT-RESTART-4359",
       "area": "plans",
-      "claim": "A pause or resume of a running plan or step is kept with its audit record in one write until that is audited, so a restart audits one the agent stopped before auditing, in order and once, with who asked for it and from where.",
+      "claim": "A pause or resume of a running plan or step is kept with its audit record in one write until that is audited, so a restart audits one the agent stopped before auditing,       in order and once, with who asked for it and from where, and says it in the activity, also when it was audited already. One that can't be written to the audit log stays kept, and is written, in order, at the run's next pause or resume, when the run ends or at a restart.",
       "tests": [
-        "lib::ui::plan_controls::pauses_around_a_restart_are_kept_and_audited_once_in_order"
+              "lib::ui::plan_controls::pauses_around_a_restart_are_kept_and_audited_once_in_order",
+              "lib::ui::plan_controls::a_pause_that_cant_be_audited_is_kept_until_it_is"
       ]
     },
     {

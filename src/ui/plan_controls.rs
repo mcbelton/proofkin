@@ -160,8 +160,8 @@ pub(super) fn pause_plan(
         held: held.to_owned(),
     };
     let report = |record: &PlanPauseRecord| {
-        publish_pause(shared, record);
-        pauses.pause_audited(record);
+        shared.system("info", record.text());
+        audit_pauses(shared, pauses);
     };
     let Some(step) = step else {
         return if resume {
@@ -1785,17 +1785,49 @@ fn publish_wait(s: &Shared, record: &PlanWaitRecord) {
     s.system("info", record.describe());
 }
 
-fn publish_pause(s: &Shared, record: &PlanPauseRecord) {
-    AuditLog::new(s.info.profile.audit_path()).record_plan_pause(record);
-    s.send(json!({ "type": "audit" }));
-    s.system("info", record.text());
+/// Audits, in order, the pauses and resumes of a run that aren't yet, for a caller that holds
+/// [`crate::plan::RunPauses::in_turn`]. Those that can't be written stay kept.
+fn audit_pauses(s: &Shared, pauses: &crate::plan::RunPauses) {
+    let left = pauses.now().unaudited_pauses;
+    for record in &left[..append_pauses(s, &left)] {
+        pauses.pause_audited(record);
+    }
+}
+
+/// Tries once more to audit the pauses and resumes of a run that ended, which keeps them no
+/// longer.
+pub(super) fn audit_pauses_at_end(s: &Shared, pauses: &crate::plan::RunPauses) {
+    let _turn = pauses.in_turn();
+    audit_pauses(s, pauses);
+}
+
+/// Writes `records` to the audit log up to the first that can't be, so they stay in order: how
+/// many it wrote.
+fn append_pauses(s: &Shared, records: &[PlanPauseRecord]) -> usize {
+    let log = AuditLog::new(s.info.profile.audit_path());
+    for (written, record) in records.iter().enumerate() {
+        if let Err(e) = log.try_append(record) {
+            s.system(
+                "warn",
+                format!(
+                    "Could not write a pause or resume of plan {} to the audit log: {e}",
+                    record.plan
+                ),
+            );
+            return written;
+        }
+        s.send(json!({ "type": "audit" }));
+    }
+    records.len()
 }
 
 /// Audits the changes to the waits, and the pauses and resumes, of a run kept for a restart that
-/// the agent stopped before auditing, skipping any it had written but not noted as audited.
+/// the agent stopped before auditing, skipping any it had written but not noted as audited. The
+/// activity starts empty, so it says each of those pauses and resumes again, and one that can't
+/// be written stays kept.
 pub(super) fn audit_changes_left(s: &Shared, progress: &mut PlanProgress, dir: &std::path::Path) {
     let waits = std::mem::take(&mut progress.paused.unaudited_waits);
-    let pauses = std::mem::take(&mut progress.paused.unaudited_pauses);
+    let mut pauses = std::mem::take(&mut progress.paused.unaudited_pauses);
     if waits.is_empty() && pauses.is_empty() {
         return;
     }
@@ -1811,13 +1843,15 @@ pub(super) fn audit_changes_left(s: &Shared, progress: &mut PlanProgress, dir: &
         }
     }
     for record in &pauses {
-        let written = audited
-            .iter()
-            .any(|kept| matches!(kept, AuditRecord::PlanPause(kept) if kept == record));
-        if !written {
-            publish_pause(s, record);
-        }
+        s.system("info", record.text());
     }
+    pauses.retain(|record| {
+        !audited
+            .iter()
+            .any(|kept| matches!(kept, AuditRecord::PlanPause(kept) if kept == record))
+    });
+    pauses.drain(..append_pauses(s, &pauses));
+    progress.paused.unaudited_pauses = pauses;
     progress.save(dir);
 }
 
@@ -2336,7 +2370,8 @@ mod tests {
 
     /// Issue #4359: each pause and resume is kept in one write with its record, which stays until
     /// it is audited. A run that goes on after a restart first audits those left, in order, with
-    /// who asked and from where, but not one it had written already.
+    /// who asked and from where, but not one it had written already; the activity, which starts
+    /// empty, says them all. One that couldn't be written is audited when its run ends.
     #[tokio::test]
     async fn pauses_around_a_restart_are_kept_and_audited_once_in_order() {
         let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
@@ -2416,12 +2451,113 @@ mod tests {
         .unwrap();
 
         assert_eq!(resume_plans(&s).tasks, 1);
-        assert_eq!(audited()[4..], [paused, resumed]);
+        assert_eq!(audited()[4..], [paused.clone(), resumed.clone()]);
+        for record in [&paused, &resumed] {
+            assert_eq!(times_said(&s, record), 1, "{}", record.text());
+        }
         let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
         let kept: PlanProgress = serde_json::from_slice(&bytes).unwrap();
         assert!(kept.paused.unaudited_pauses.is_empty());
 
+        let unblock = block_audit_log(&profile);
+        pause_plan(&s, 4, None, false, &caller).unwrap();
+        unblock();
+        assert_eq!(audited().len(), 6);
         assert_eq!(cancel_running(&s, 6, "boss", None).await, Ok(true));
+        let log = audited();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[6].plan, 4);
+        assert_eq!(log[6].plan_pause, PlanPauseEvent::Pause);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// How often the activity says `record`.
+    fn times_said(s: &Shared, record: &PlanPauseRecord) -> usize {
+        let text = record.text();
+        let feed = s.feed.lock().unwrap();
+        feed.iter().filter(|item| item["text"] == text).count()
+    }
+
+    /// Makes the audit log unwritable, with a folder in its place, until the answer is called.
+    fn block_audit_log(profile: &Profile) -> impl FnOnce() + use<> {
+        let path = profile.audit_path();
+        let aside = path.with_extension("aside");
+        let kept = path.exists();
+        if kept {
+            std::fs::rename(&path, &aside).unwrap();
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        move || {
+            std::fs::remove_dir(&path).unwrap();
+            if kept {
+                std::fs::rename(&aside, &path).unwrap();
+            }
+        }
+    }
+
+    /// Issue #4359: a pause that can't be written to the audit log is still said in the
+    /// activity, and stays kept until it is written: before the run's next pause or resume, or
+    /// at a restart, which keeps it too while the log still can't be written.
+    #[tokio::test]
+    async fn a_pause_that_cant_be_audited_is_kept_until_it_is() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let audited = || -> Vec<PlanPauseRecord> {
+            AuditLog::read_records(&profile.audit_path(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    AuditRecord::PlanPause(record) => Some(record),
+                    _ => None,
+                })
+                .collect()
+        };
+        let caller = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+
+        let unblock = block_audit_log(&profile);
+        pause_plan(&s, 5, None, false, &caller).unwrap();
+        let left = pauses.now().unaudited_pauses;
+        assert_eq!(left.len(), 1);
+        assert_eq!(times_said(&s, &left[0]), 1);
+
+        let dir = profile.runs_in_progress_dir();
+        let mut progress = PlanProgress {
+            run_id: "run-5".to_owned(),
+            plan: 5,
+            paused: pauses.now(),
+            ..PlanProgress::default()
+        };
+        progress.keep(&dir).unwrap();
+        let kept = || -> Vec<PlanPauseRecord> {
+            let bytes = std::fs::read(PlanProgress::path(&dir, 5)).unwrap();
+            let kept: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+            kept.paused.unaudited_pauses
+        };
+        audit_changes_left(&s, &mut progress, &dir);
+        assert_eq!(progress.paused.unaudited_pauses, left);
+        assert_eq!(kept(), left);
+
+        unblock();
+        pause_plan(&s, 5, None, true, &caller).unwrap();
+        let log = audited();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], left[0]);
+        assert_eq!(log[1].plan_pause, PlanPauseEvent::Resume);
+        assert!(pauses.now().unaudited_pauses.is_empty());
+
+        let other = PlanPauseRecord {
+            run: "run-6".to_owned(),
+            ..left[0].clone()
+        };
+        progress.paused.unaudited_pauses = vec![other.clone()];
+        audit_changes_left(&s, &mut progress, &dir);
+        assert_eq!(audited()[2..], [other]);
+        assert!(kept().is_empty());
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
