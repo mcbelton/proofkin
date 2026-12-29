@@ -3,7 +3,10 @@
     {
       "id": "UI-DIALOG-SCROLL-LOCK-4551",
       "area": "web ui",
-      "claim": "The page behind an open modal dialog stays where it is (#4551). With the page scrolled down at 961 × 600, the wheel or a swipe over the backdrop of a digital worker's Edit… or an inbox handler's Change…, and Page Down, Page Up, End and Home in it, don't scroll the page, while the wheel over the dialog's content scrolls that content. The page is where it was once the dialog closes, and scrolls again. Closing a dialog over another keeps the page still until the last one closes. An open menu doesn't hold the page. In a 600 px wide window, the wheel doesn't scroll the Documents reader's own page behind a diagram's Open large, and does once that closes. Opening a dialog changes neither the page's width nor where its content sits, on a page that scrolls, one shorter than its window and a wide window.",
+      "claim": "The page behind an open modal dialog stays where it is (#4551). With the page scrolled down at 961 × 600, the wheel or a swipe over the backdrop of a digital worker's Edit… or an inbox handler's Change…, and Page Down, Page Up, End and Home in it, don't scroll the page, while the wheel over the dialog's content scrolls that content. The page is where it was once the dialog closes, and scrolls again. Closing a dialog over another keeps the page still until the last one closes. A worker's Edit… partly above the window, clicked where it shows, has the focus again once its dialog closes, and the page moves neither as the dialog opens nor as it closes: the list drawn again and the dialog's close both focus it without scrolling. On a scrolled page the update banner, stuck to the window's top, and a toast, fixed at its bottom, keep their place and size before, during and after a dialog. An open menu doesn't hold the page. In a 600 px wide window, the wheel doesn't scroll the Documents reader's own page behind a diagram's Open large, and does once that closes. Opening a dialog changes neither the page's width nor where its content sits, on a page that scrolls, one shorter than its window and a wide window.",
+      "tests": [
+        "ui::a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field"
+      ],
       "live": [
         {
           "check": "e2e/tests/page-scroll.spec.mjs behind a modal dialog*",

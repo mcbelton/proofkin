@@ -352,6 +352,64 @@ test.describe("behind a modal dialog", () => {
     await expectPageScrolls(page, at);
   });
 
+  test("a partly clipped opener has the focus again once its dialog closes, and the page never moves", async ({ signedIn: page }) => {
+    const opener = await WORKER_DIALOG.ready(page);
+    await scrollDownTo(page, opener);
+    await opener.evaluate((el) => {
+      const { top, height } = el.getBoundingClientRect();
+      window.scrollBy(0, top + height / 2);
+    });
+    const { page: at } = await settled(page);
+    const { x, y, width, height } = await opener.boundingBox();
+    expect(y, "the opener's top is above the window").toBeLessThan(0);
+    expect(y + height, "the opener's bottom shows").toBeGreaterThan(4);
+
+    // By the mouse, on the part that shows: opener.click() would scroll all of it into view first.
+    await page.mouse.click(x + width / 2, (y + height) / 2);
+    const box = page.locator("#worker-dialog");
+    await expect(box).toBeVisible();
+    expect((await settled(page)).page, "once the dialog opened").toBe(at);
+    await box.locator(WORKER_DIALOG.cancel).click();
+    await expect(box).toBeHidden();
+    await expect(opener).toBeFocused();
+    expect((await settled(page)).page, "once the dialog closed").toBe(at);
+  });
+
+  test("what sticks to the window or is fixed in it stays put as a dialog opens and closes on a scrolled page", async ({ signedIn: page }) => {
+    const opener = await WORKER_DIALOG.ready(page);
+    // The page's own: the update banner sticks to the window's top, a toast is fixed at its bottom.
+    // Put there by hand, as toast() takes its own away after a few seconds.
+    await page.evaluate(() => {
+      document.querySelector("#update-message").textContent = "Proofkin was updated.";
+      document.querySelector("#update-banner").hidden = false;
+      const toast = document.createElement("div");
+      toast.className = "toast";
+      toast.textContent = "Saved";
+      document.querySelector("#toasts").append(toast);
+    });
+    await scrollDownTo(page, opener);
+    await opener.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().top - 150));
+    const { page: at } = await settled(page);
+    const bounds = () => page.evaluate(() => Object.fromEntries(["#update-banner", "#toasts .toast"].map((selector) => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return [selector, { x, y, width, height }];
+    })));
+    const before = await bounds();
+    // The top bar follows the banner: with its top above the window, so would the banner be.
+    expect(await page.locator(".topbar").evaluate((el) => el.getBoundingClientRect().top), "the page scrolled past the banner's own place").toBeLessThan(0);
+    expect(before["#update-banner"].y, "the banner is stuck to the window's top").toBe(0);
+    await expect(page.locator("#toasts .toast")).toBeInViewport({ ratio: 1 });
+
+    await opener.click();
+    await expect(page.locator("#worker-dialog")).toBeVisible();
+    expect((await settled(page)).page, "once the dialog opened").toBe(at);
+    expect(await bounds(), "with the dialog open").toEqual(before);
+    await page.locator("#worker-cancel").click();
+    await expect(page.locator("#worker-dialog")).toBeHidden();
+    expect((await settled(page)).page, "once the dialog closed").toBe(at);
+    expect(await bounds(), "with the dialog closed").toEqual(before);
+  });
+
   test("an open menu, which isn't a modal dialog, leaves the page free to scroll", async ({ signedIn: page }) => {
     await WORKER_DIALOG.ready(page);
     const more = page.locator(`#worker-more-${WORKER}`);

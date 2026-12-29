@@ -893,7 +893,9 @@ risk is a queue that hides what matters or looks emptier than it is.
   page of its own, with the same rule in `ui/docs-reader.css`. Nothing moves sideways: where the
   page scrolls (1180 px wide or less, 640 px in the reader), its scrollbar's space is always
   kept (`scrollbar-gutter: stable`), even on a short page. Menus, popovers and dialogs that
-  aren't modal leave the page free to scroll.
+  aren't modal leave the page free to scroll. A script that gives the focus back to a dialog's
+  opener does it with `focus({ preventScroll: true })`: a plain `focus()` scrolls the page to an
+  opener partly out of view.
 - **A form dialog never discards edits silently.** Escape, Close or Cancel on a dialog whose form
   has **changed** asks "Discard …?" ("Discard this schedule?") with **Keep editing**
   focused, and **Discard** beside it. A dialog with **no changes** closes at once, with no
