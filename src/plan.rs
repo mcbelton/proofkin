@@ -177,9 +177,9 @@ pub(crate) use routing::check_resume_members;
 pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
 #[cfg(test)]
 pub(crate) use running::pr_task_issues;
-pub(crate) use running::run_plan_reporting;
 pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
+pub(crate) use running::{on_heap, run_plan_reporting};
 pub use step_clock::TimedOut;
 pub use waits::{Overlap, Wait, WaitOn};
 
