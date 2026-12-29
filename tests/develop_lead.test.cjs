@@ -1,7 +1,8 @@
 // Cases for the Develop tab's lead settings (ui/develop.js), run by tests/ui.rs: New session
 // starts with the settings the last session started with (Provider, Runs on, Model,
 // Reasoning, Folder and Changes), kept in the browser; Runs on marks the peers paused or
-// offline, and never chooses one, even the one the last session ran on. The page is
+// offline, and never chooses one, even the one the last session ran on. Pausing and resuming a
+// plan or a step while Lead shows name the Lead page (#4359). The page is
 // ui/index.html's markup, app.js's own helpers and ui/models.js's model picker on the small
 // fake page of tests/fake-page.cjs, with the agent played by a fake fetch.
 const assert = require("node:assert/strict");
@@ -213,10 +214,61 @@ async function runsOnMarksPausedPeersAndNeverChoosesOne() {
   assert.match(D.developComposer(true), /the peers that run it are paused or offline\. Choose another provider\./);
 }
 
+async function pausingNamesTheLeadPageWhileItShows() {
+  let phone = false;
+  Object.assign(sandbox, {
+    pauseRequests: new Map(), CSS: { escape: (s) => s }, ICONS: {}, icon: () => null, renderTasks() {},
+    confirmDialog: async () => true,
+    matchMedia: () => ({ matches: phone }),
+  });
+  vm.runInContext(fs.readFileSync(path.join(ui, "layout.js"), "utf8"), sandbox, { filename: "layout.js" });
+  const layout = (change) => vm.runInContext(`paneLayout = { ...layoutDefault(), ...${JSON.stringify(change)} };`, sandbox);
+  // The buttons a plan's card has beside the Lead view: a plan's, and a running step's, which
+  // asks first.
+  const buttons = [
+    [null, { pause: true, label: "Pause plan", busy: "Pausing…" }, "/api/plans/7/pause"],
+    [null, { pause: false, label: "Resume plan", busy: "Resuming…" }, "/api/plans/7/resume"],
+    ["build", { pause: true, label: "Stop step", busy: "Stopping…", stop: true }, "/api/plans/7/steps/build/pause"],
+    ["build", { pause: false, label: "Resume step", busy: "Resuming…" }, "/api/plans/7/steps/build/resume"],
+  ];
+  const pagesSent = async () => {
+    const pages = [];
+    for (const [step, how, url] of buttons) {
+      routes[`POST ${url}`] = () => ({ body: {} });
+      requests.length = 0;
+      await fire(sandbox.pauseButton(7, step, how), "click");
+      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(requests.map((r) => `${r.method} ${r.path}`), [`POST ${url}`]);
+      assert.deepEqual(Object.keys(requests[0].body), ["page"]);
+      pages.push(requests[0].body.page);
+    }
+    return pages;
+  };
+  const all = (page) => buttons.map(() => page);
+  sandbox.state.mode = "develop";
+  layout({});
+  assert.deepEqual(await pagesSent(), all("lead"));
+  // Tasks fills the page: Lead doesn't show.
+  layout({ maximized: "right" });
+  assert.deepEqual(await pagesSent(), all("tasks"));
+  // A phone shows one tab at a time, whatever was maximized on a wider window.
+  phone = true;
+  layout({ tab: "right" });
+  assert.deepEqual(await pagesSent(), all("tasks"));
+  layout({ tab: "main", maximized: "right" });
+  assert.deepEqual(await pagesSent(), all("lead"));
+  // Another mode of the composer: Lead doesn't show.
+  phone = false;
+  layout({});
+  sandbox.state.mode = "chat";
+  assert.deepEqual(await pagesSent(), all("tasks"));
+}
+
 (async () => {
   await newSessionKeepsTheLastLeadSettings();
   await runsOnMarksPausedPeersAndNeverChoosesOne();
-  console.log("ok: New session starts with the last session's lead settings, and Runs on marks paused and offline peers and never chooses one");
+  await pausingNamesTheLeadPageWhileItShows();
+  console.log("ok: New session starts with the last session's lead settings, Runs on marks paused and offline peers and never chooses one, and pausing beside Lead names the Lead page");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

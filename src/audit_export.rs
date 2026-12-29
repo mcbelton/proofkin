@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-use crate::audit::AuditRecord;
+use crate::audit::search::By;
+use crate::audit::{AuditRecord, MergeHoldEvent};
 use crate::profile::Profile;
 use crate::store::FileLock;
 use crate::trust::{ProvenGithub, TrustStore};
@@ -188,6 +189,15 @@ enum Asker<'a> {
     Nobody,
 }
 
+/// Who paused or resumed a plan or a step (#4359): the owner, or their lead session. Another
+/// GitHub login or a link token isn't an allowlist identity.
+fn pauser(record: &AuditRecord) -> Asker<'_> {
+    match record.by() {
+        By::You | By::Lead => Asker::Owner,
+        _ => Asker::Nobody,
+    }
+}
+
 fn asker(record: &AuditRecord) -> Asker<'_> {
     match record {
         AuditRecord::Task(task) => Asker::Peer(&task.peer, task.peer_id.parse().ok()),
@@ -203,7 +213,10 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::PeerApproval(approval) => Asker::Peer(&approval.requester, None),
         // The peer whose GitHub account this agent checked (#1204): its proof, or its pause.
         AuditRecord::PeerAccount(account) => Asker::Peer(&account.peer, Some(account.peer_id)),
+        // A step's pause, carried over by a resume of its run, is as its caller's own (#2454).
+        AuditRecord::MergeHold(r) if r.merge_hold == MergeHoldEvent::StepHold => pauser(record),
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
+        AuditRecord::PlanPause(_) => pauser(record),
         // The owner's own plan shared it, with the peer the record names.
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
         // The owner's own conversation: they archived or deleted it, or their settings did.
@@ -870,8 +883,8 @@ mod tests {
 
     use super::*;
     use crate::audit::{
-        AuditEntry, AuditLog, LimitsRecord, MergeHoldEvent, MergeHoldRecord, PeerAccountEvent,
-        PeerAccountRecord,
+        AuditEntry, AuditLog, HoldCarried, LimitsRecord, MergeHoldRecord, PeerAccountEvent,
+        PeerAccountRecord, PlanActionFrom, PlanPauseEvent, PlanPauseRecord,
     };
     use crate::llm::{Access, LlmTask, Provider};
     use crate::trust::TrustedPeer;
@@ -934,6 +947,52 @@ mod tests {
             SystemTime::now(),
         );
         log.record(&entry);
+    }
+
+    /// #4359: a plan's pause goes with the owner as its requester only when they, or their lead
+    /// session, asked for it: another GitHub account or a token has none. So does a step's pause
+    /// a resumed run carries over.
+    #[test]
+    fn a_plan_pause_by_another_account_or_a_token_isnt_the_owners() {
+        for (by, from, owners) in [
+            ("you", PlanActionFrom::WebUi, true),
+            ("lead session \"Fix\"", PlanActionFrom::Lead, true),
+            ("peer bob", PlanActionFrom::WebUi, false),
+            ("peer bob", PlanActionFrom::Idea, false),
+            ("a token", PlanActionFrom::CommandLine, false),
+        ] {
+            let pause = AuditRecord::PlanPause(PlanPauseRecord {
+                ts_ms: 1,
+                plan_pause: PlanPauseEvent::Pause,
+                by: by.into(),
+                from,
+                place: None,
+                plan: 12,
+                run: "run-1".into(),
+                step: None,
+                held: "no step starts until you resume it".into(),
+            });
+            let carried = AuditRecord::MergeHold(MergeHoldRecord {
+                ts_ms: 2,
+                merge_hold: MergeHoldEvent::StepHold,
+                by: by.into(),
+                from: Some(from),
+                run: Some("run-2".into()),
+                step: Some("build".into()),
+                pull: None,
+                carried: Some(HoldCarried {
+                    run: "run-1".into(),
+                    plan: Some(12),
+                }),
+            });
+            for record in [pause, carried] {
+                match asker(&record) {
+                    Asker::Owner => assert!(owners, "{record:?}"),
+                    Asker::Nobody => assert!(!owners, "{record:?}"),
+                    Asker::Peer(..) => panic!("{by}: a GitHub login isn't an allowlist identity"),
+                }
+            }
+        }
     }
 
     #[tokio::test]

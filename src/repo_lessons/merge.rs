@@ -2334,6 +2334,7 @@ mod tests {
             by: "alice".into(),
             at: 1,
             from: None,
+            place: None,
         });
         frozen.save().unwrap();
         tend(&g, &github, MergeMode::Ask, now + 60).await;
@@ -2764,6 +2765,7 @@ mod tests {
             by: "alice".into(),
             at: 1,
             from: None,
+            place: None,
         });
         frozen.save().unwrap();
         assert!(

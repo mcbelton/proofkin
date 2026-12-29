@@ -434,7 +434,7 @@ pub enum MergeHoldEvent {
     StepHold,
 }
 
-/// Where a merge hold, release or change to a plan's waits came from.
+/// Where a merge hold, release, pause, resume or change to a plan's waits came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanActionFrom {
@@ -442,19 +442,107 @@ pub enum PlanActionFrom {
     CommandLine,
     Api,
     Lead,
+    /// An Idea whose pause or resume took its running plan along (#4359).
+    Idea,
 }
 
 pub use PlanActionFrom as MergeHoldFrom;
 
 impl PlanActionFrom {
-    /// In words: "the web UI", "the command line", "the API" or "the lead tools".
+    /// In words: "the web UI", "the command line", "the API", "the lead tools" or "an Idea".
     pub fn words(self) -> &'static str {
         match self {
             Self::WebUi => "the web UI",
             Self::CommandLine => "the command line",
             Self::Api => "the API",
             Self::Lead => "the lead tools",
+            Self::Idea => "an Idea",
         }
+    }
+}
+
+/// A page of the web UI that pauses and resumes plans, as its requests name it (#4359).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPage {
+    Tasks,
+    Lead,
+}
+
+/// Which web UI page or Idea a pause or resume came from, when that is known (#4359).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PausePlace {
+    Page(UiPage),
+    /// By its ID.
+    Idea(String),
+}
+
+/// Where a pause or resume by `by` came from, in words: "the web UI, Tasks page", "the CLI",
+/// "the API", an Idea by its ID ("idea-3"), or the lead session as `by` names it.
+pub fn pause_source(from: PlanActionFrom, place: Option<&PausePlace>, by: &str) -> String {
+    match (from, place) {
+        (PlanActionFrom::WebUi, Some(PausePlace::Page(page))) => {
+            let page = match page {
+                UiPage::Tasks => "Tasks",
+                UiPage::Lead => "Lead",
+            };
+            format!("the web UI, {page} page")
+        }
+        (PlanActionFrom::CommandLine, _) => "the CLI".to_owned(),
+        (PlanActionFrom::Lead, _) => by.to_owned(),
+        (PlanActionFrom::Idea, Some(PausePlace::Idea(id))) => id.clone(),
+        _ => from.words().to_owned(),
+    }
+}
+
+/// What happened to a plan's or a step's pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPauseEvent {
+    Pause,
+    Resume,
+}
+
+/// That a running plan, or one of its steps, was paused or resumed, by whom, and where (#4359).
+/// A request that was refused, such as one to pause a paused plan, has no record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPauseRecord {
+    pub ts_ms: u64,
+    pub plan_pause: PlanPauseEvent,
+    pub by: String,
+    pub from: PlanActionFrom,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PausePlace>,
+    pub plan: u64,
+    pub run: String,
+    /// The step, when not the whole plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// What the pause holds until a resume, or what the resume lets go on, in words.
+    pub held: String,
+}
+
+impl PlanPauseRecord {
+    /// The record in words, as the feed and `proofkin audit` say it: "Paused plan 12 (from the
+    /// web UI): no step starts until you resume it." It names another GitHub account the owner
+    /// lets use the web UI: "(by peer bob, from the web UI)".
+    pub fn text(&self) -> String {
+        let did = match self.plan_pause {
+            PlanPauseEvent::Pause => "Paused",
+            PlanPauseEvent::Resume => "Resumed",
+        };
+        let what = match &self.step {
+            Some(step) => format!("step {step} of plan {}", self.plan),
+            None => format!("plan {}", self.plan),
+        };
+        let from = pause_source(self.from, self.place.as_ref(), &self.by);
+        let by = if self.by.starts_with("peer ") {
+            format!("by {}, ", self.by)
+        } else {
+            String::new()
+        };
+        format!("{did} {what} ({by}from {from}): {}.", self.held)
     }
 }
 
@@ -595,6 +683,7 @@ pub enum AuditRecord {
     ChatAction(Box<ChatActionRecord>),
     PlanPriority(PlanPriorityRecord),
     PlanWait(PlanWaitRecord),
+    PlanPause(PlanPauseRecord),
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
@@ -1432,6 +1521,7 @@ impl PlanWaitAction {
             PlanActionFrom::CommandLine => "CLI",
             PlanActionFrom::Lead => "lead",
             PlanActionFrom::Api => "API",
+            PlanActionFrom::Idea => "Idea",
         };
         let who = format!("(by {by}, {from})");
         match self {
@@ -1751,6 +1841,11 @@ impl AuditLog {
 
     /// Notes a merge hold or release (see [`MergeHoldRecord`]).
     pub fn record_merge_hold(&self, record: &MergeHoldRecord) {
+        self.append(record);
+    }
+
+    /// Notes a pause or resume of a plan or a step (see [`PlanPauseRecord`]).
+    pub fn record_plan_pause(&self, record: &PlanPauseRecord) {
         self.append(record);
     }
 
@@ -2327,6 +2422,87 @@ mod tests {
                  (https://github.com/o/r/pull/1190)",
                 "Merge hold released by you from the API: step ship \
                  (https://github.com/o/r/pull/1190)",
+            ]
+        );
+    }
+
+    /// Issue #4359: a pause or resume of a plan or a step is read back as it was written, and
+    /// said in words with what it holds and where it came from: the web UI's page, when it
+    /// named one, the CLI, the API, a lead session by its title, or an Idea by its ID. Another
+    /// GitHub account that asked is named.
+    #[test]
+    fn a_plan_pause_record_keeps_where_it_came_from_and_says_it_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let record = |plan_pause, by: &str, from, place, step: Option<&str>| PlanPauseRecord {
+            ts_ms: 1,
+            plan_pause,
+            by: by.into(),
+            from,
+            place,
+            plan: 12,
+            run: "r1".into(),
+            step: step.map(Into::into),
+            held: "what it holds".into(),
+        };
+        let (pause, resume) = (PlanPauseEvent::Pause, PlanPauseEvent::Resume);
+        let page = |page| Some(PausePlace::Page(page));
+        let lead = "lead session \"Fix the build\"";
+        let idea = Some(PausePlace::Idea("idea-3".into()));
+        let records = [
+            record(pause, "you", PlanActionFrom::WebUi, None, None),
+            record(
+                resume,
+                "you",
+                PlanActionFrom::WebUi,
+                page(UiPage::Tasks),
+                None,
+            ),
+            record(
+                pause,
+                "you",
+                PlanActionFrom::WebUi,
+                page(UiPage::Lead),
+                Some("ship"),
+            ),
+            record(
+                resume,
+                "you",
+                PlanActionFrom::CommandLine,
+                None,
+                Some("ship"),
+            ),
+            record(pause, "you", PlanActionFrom::Api, None, None),
+            record(pause, lead, PlanActionFrom::Lead, None, Some("ship")),
+            record(resume, "you", PlanActionFrom::Idea, idea, None),
+            record(pause, "a token", PlanActionFrom::CommandLine, None, None),
+            record(pause, "peer bob", PlanActionFrom::WebUi, None, None),
+        ];
+        for record in &records {
+            log.record_plan_pause(record);
+        }
+        let read: Vec<PlanPauseRecord> = AuditLog::read_records(log.path(), 10)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::PlanPause(pause) => Some(pause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, records);
+        let said: Vec<String> = records.iter().map(PlanPauseRecord::text).collect();
+        assert_eq!(
+            said,
+            [
+                "Paused plan 12 (from the web UI): what it holds.",
+                "Resumed plan 12 (from the web UI, Tasks page): what it holds.",
+                "Paused step ship of plan 12 (from the web UI, Lead page): what it holds.",
+                "Resumed step ship of plan 12 (from the CLI): what it holds.",
+                "Paused plan 12 (from the API): what it holds.",
+                "Paused step ship of plan 12 (from lead session \"Fix the build\"): what it holds.",
+                "Resumed plan 12 (from idea-3): what it holds.",
+                "Paused plan 12 (from the CLI): what it holds.",
+                "Paused plan 12 (by peer bob, from the web UI): what it holds.",
             ]
         );
     }

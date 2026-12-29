@@ -18,8 +18,8 @@ pub(super) struct AuditSearch {
     /// Show only entries of these kinds, comma-separated: task, merge (an automatic merge),
     /// pause, control, stand_in, merge_hold, limits, peer_review, peer_approval, peer_account,
     /// knowledge_share, conversation, chat_memory, chat_action, chat_tool_action,
-    /// plan_priority, plan_wait, peer_name, fix_main, owner_merge, inbox_call, inbox_run, inbox_act,
-    /// inbox_delete, inbox_done, branch_removed, worker_edit.
+    /// plan_priority, plan_wait, plan_pause, peer_name, fix_main, owner_merge, inbox_call,
+    /// inbox_run, inbox_act, inbox_delete, inbox_done, branch_removed, worker_edit.
     #[arg(long, value_name = "KINDS", conflicts_with = "export")]
     pub kind: Option<String>,
     /// Show only what these did, comma-separated: you, lead (a lead session), boss (this agent
@@ -27,8 +27,8 @@ pub(super) struct AuditSearch {
     /// request) and token (no known user).
     #[arg(long, value_name = "WHO", conflicts_with = "export")]
     pub by: Option<String>,
-    /// Show only what was asked from these, comma-separated: web_ui, cli, lead, schedule and api.
-    /// An entry that doesn't say where it came from matches none of them.
+    /// Show only what was asked from these, comma-separated: web_ui, cli, lead, schedule, api
+    /// and idea. An entry that doesn't say where it came from matches none of them.
     #[arg(long, value_name = "WHERE", conflicts_with = "export")]
     pub from: Option<String>,
     /// Show only entries from this time on: a span back from now (7d, 24h, 30m), a date
@@ -216,6 +216,10 @@ pub(super) fn run_audit(
             }
             AuditRecord::PlanWait(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::PlanPause(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.text());
                 continue;
             }
             AuditRecord::ChatToolAction(record) => {

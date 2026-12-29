@@ -1564,7 +1564,7 @@ async function pauseCases() {
   pause.focus();
   await fire(pause, "click");
   await settle();
-  assert.deepEqual(requests, [{ url: "/api/plans/752/pause", method: "POST", body: null }]);
+  assert.deepEqual(requests, [{ url: "/api/plans/752/pause", method: "POST", body: '{"page":"tasks"}' }]);
   assert.deepEqual(buttonOf(actIn(box, "plan:752", "pause")), ["Pausing…", "Pausing plan 752…", "true"]);
   assert.equal(tasksCard(752).querySelector('[data-pause="752:"]').textContent, "Pausing…", "in Tasks too");
   await fire(actIn(box, "plan:752", "pause"), "click");
@@ -1586,7 +1586,7 @@ async function pauseCases() {
   // Resume plan, from the keyboard, sends POST /api/plans/752/resume.
   await fire(document.activeElement, "keydown", { key: "Enter" });
   await settle();
-  assert.deepEqual(requests.at(-1), { url: "/api/plans/752/resume", method: "POST", body: null });
+  assert.deepEqual(requests.at(-1), { url: "/api/plans/752/resume", method: "POST", body: '{"page":"tasks"}' });
   // Space presses it too; the agent's refusal shows in its words, and the button is back.
   answer = () => {
     throw new Error("plan 730 isn't paused");
@@ -1595,7 +1595,7 @@ async function pauseCases() {
   const space = await fire(document.activeElement, "keydown", { key: " " });
   await settle();
   assert.ok(space.defaultPrevented);
-  assert.deepEqual(requests.at(-1), { url: "/api/plans/730/resume", method: "POST", body: null });
+  assert.deepEqual(requests.at(-1), { url: "/api/plans/730/resume", method: "POST", body: '{"page":"tasks"}' });
   assert.equal(toasts.at(-1), "error: plan 730 isn't paused");
   assert.deepEqual(buttonOf(actIn(box, "plan:730", "pause")), ["Resume plan", "Resume plan 730", null]);
 

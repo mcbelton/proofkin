@@ -35,6 +35,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("chat_tool_action", Kind::ChatToolAction),
     ("plan_priority", Kind::PlanPriority),
     ("plan_wait", Kind::PlanWait),
+    ("plan_pause", Kind::PlanPause),
     ("peer_name", Kind::PeerName),
     ("fix_main", Kind::FixMain),
     ("owner_merge", Kind::OwnerMerge),
@@ -67,6 +68,7 @@ pub enum Kind {
     ChatToolAction,
     PlanPriority,
     PlanWait,
+    PlanPause,
     PeerName,
     FixMain,
     OwnerMerge,
@@ -118,12 +120,14 @@ pub const FROM: &[(&str, Source)] = &[
     ("lead", Source::Lead),
     ("schedule", Source::Schedule),
     ("api", Source::Api),
+    ("idea", Source::Idea),
 ];
 
 /// Where what an entry says came from, when the log knows: the web UI (its Chat, Inbox and
-/// settings among it), the command line, a lead session's tools, or the boss's own timed work
-/// (the Inbox's looks and the changes its handlers make on their own, Fix main first's watch,
-/// chat conversations' retention). An entry the log doesn't know the source of has none.
+/// settings among it), the command line, a lead session's tools, an Idea that took its plan
+/// along, or the boss's own timed work (the Inbox's looks and the changes its handlers make on
+/// their own, Fix main first's watch, chat conversations' retention). An entry the log doesn't
+/// know the source of has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     WebUi,
@@ -131,6 +135,7 @@ pub enum Source {
     Lead,
     Schedule,
     Api,
+    Idea,
 }
 
 impl From<super::InboxFrom> for Source {
@@ -149,7 +154,19 @@ impl From<PlanActionFrom> for Source {
             PlanActionFrom::CommandLine => Self::Cli,
             PlanActionFrom::Lead => Self::Lead,
             PlanActionFrom::Api => Self::Api,
+            PlanActionFrom::Idea => Self::Idea,
         }
+    }
+}
+
+/// Who `by` is, as a plan's pause or a change to its waits names them, asked from `from`: none
+/// for a pause kept from before that was recorded (#4359).
+fn paused_by(by: &str, from: Option<PlanActionFrom>) -> By {
+    match by {
+        "you" => By::You,
+        "a token" => By::Token,
+        _ if from == Some(PlanActionFrom::Lead) || by.starts_with("lead session ") => By::Lead,
+        _ => By::Peer,
     }
 }
 
@@ -171,6 +188,7 @@ impl AuditRecord {
             Self::ChatAction(r) => r.ts_ms,
             Self::PlanPriority(r) => r.ts_ms,
             Self::PlanWait(r) => r.ts_ms,
+            Self::PlanPause(r) => r.ts_ms,
             Self::ChatToolAction(r) => r.ts_ms,
             Self::PeerName(r) => r.ts_ms,
             Self::FixMain(r) => r.ts_ms,
@@ -204,6 +222,7 @@ impl AuditRecord {
             Self::ChatAction(_) => Kind::ChatAction,
             Self::PlanPriority(_) => Kind::PlanPriority,
             Self::PlanWait(_) => Kind::PlanWait,
+            Self::PlanPause(_) => Kind::PlanPause,
             Self::ChatToolAction(_) => Kind::ChatToolAction,
             Self::PeerName(_) => Kind::PeerName,
             Self::FixMain(_) => Kind::FixMain,
@@ -233,6 +252,10 @@ impl AuditRecord {
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::BranchRemoved(_) => By::Boss,
+            // A step's pause, carried over by a resume of its run (#2454).
+            Self::MergeHold(r) if r.merge_hold == super::MergeHoldEvent::StepHold => {
+                paused_by(&r.by, r.from)
+            }
             Self::MergeHold(r) => match r.from {
                 Some(PlanActionFrom::Lead) => By::Lead,
                 // The plan's own merge=hold.
@@ -248,12 +271,10 @@ impl AuditRecord {
             },
             Self::PlanPriority(r) if r.by == "you" => By::You,
             Self::PlanPriority(_) => By::Boss,
-            Self::PlanWait(r) => match r.by.as_str() {
-                "you" => By::You,
-                "a token" => By::Token,
-                _ if r.from == PlanActionFrom::Lead => By::Lead,
-                _ => By::Peer,
-            },
+            Self::PlanWait(super::PlanWaitRecord { by, from, .. })
+            | Self::PlanPause(super::PlanPauseRecord { by, from, .. }) => {
+                paused_by(by, Some(*from))
+            }
             Self::FixMain(r) => match r.fix_main {
                 FixMainEvent::RevertApproved
                 | FixMainEvent::RevertDeclined
@@ -278,6 +299,7 @@ impl AuditRecord {
                 from => Some(from.into()),
             },
             Self::PlanWait(r) => Some(r.from.into()),
+            Self::PlanPause(r) => Some(r.from.into()),
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => {
                 Some(Source::WebUi)
             }
@@ -335,6 +357,7 @@ impl AuditRecord {
             Self::ChatAction(r) => r.describe(),
             Self::PlanPriority(r) => r.describe(),
             Self::PlanWait(r) => r.describe(),
+            Self::PlanPause(r) => r.text(),
             Self::ChatToolAction(r) => r.describe(),
             Self::PeerName(r) => r.describe(),
             Self::FixMain(r) => r.describe(),
@@ -647,6 +670,55 @@ mod tests {
         }
     }
 
+    /// #4359: a plan's pause is by who asked, as a change to its waits is: the owner, a lead
+    /// session, another GitHub account or a token.
+    #[test]
+    fn a_plan_pause_is_by_who_asked_for_it() {
+        for (by, from, who) in [
+            ("you", PlanActionFrom::WebUi, By::You),
+            ("you", PlanActionFrom::Idea, By::You),
+            ("lead session \"release\"", PlanActionFrom::Lead, By::Lead),
+            ("peer bob", PlanActionFrom::WebUi, By::Peer),
+            ("peer bob", PlanActionFrom::Idea, By::Peer),
+            ("a token", PlanActionFrom::CommandLine, By::Token),
+        ] {
+            let record = AuditRecord::PlanPause(PlanPauseRecord {
+                ts_ms: 1,
+                plan_pause: PlanPauseEvent::Pause,
+                by: by.into(),
+                from,
+                place: None,
+                plan: 12,
+                run: "run-1".into(),
+                step: None,
+                held: "no step starts until you resume it".into(),
+            });
+            assert_eq!(record.by(), who, "{by}, {from:?}");
+        }
+        // Carried over by a resume of its run, a step's pause is still its caller's, also one
+        // kept from before where it came from was.
+        let (web, lead) = (Some(PlanActionFrom::WebUi), Some(PlanActionFrom::Lead));
+        for (by, from, who) in [
+            ("you", web, By::You),
+            ("you", None, By::You),
+            ("lead session \"release\"", lead, By::Lead),
+            ("lead session \"release\"", None, By::Lead),
+            ("peer bob", web, By::Peer),
+            ("a token", Some(PlanActionFrom::Api), By::Token),
+        ] {
+            let record = AuditRecord::MergeHold(MergeHoldRecord {
+                merge_hold: MergeHoldEvent::StepHold,
+                pull: None,
+                carried: Some(HoldCarried {
+                    run: "run-0".into(),
+                    plan: Some(11),
+                }),
+                ..hold(1, by, from, "build", 0)
+            });
+            assert_eq!(record.by(), who, "{by}, {from:?}");
+        }
+    }
+
     /// #2499: the audit API's search keeps the entries with each of its words (in the entry's
     /// text, step, pull request, plan or peer), of its kinds, by whom and from where it names,
     /// and in its time; and refuses a kind, by or from it doesn't know.
@@ -730,7 +802,7 @@ mod tests {
                 "",
                 "",
                 "mail",
-                "from is one of web_ui, cli, lead, schedule, api, not \"mail\"",
+                "from is one of web_ui, cli, lead, schedule, api, idea, not \"mail\"",
             ),
         ] {
             let error = Filter::of_query(None, Some(kind), Some(by), Some(from), None, None, now)
