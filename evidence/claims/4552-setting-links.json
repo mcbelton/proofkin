@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-SETTING-LINKS-4552",
+      "area": "ui",
+      "claim": "A link can open one setting of the web UI's Settings page (issue #4552): #settings/<section>/<setting>, such as #settings/agent/auto-resume, opens the section, scrolls to the setting's card, puts the focus on its heading and marks the card for a moment. It does so once per navigation, also for a link opened as the page loads whose card shows later; a refresh never scrolls or takes the focus again. An unknown setting and the section's own link open the section's top, a peer's and a stand-in message's addresses work as before, and the page writes no history entry of its own. Back, or closing Settings, returns the focus to the main page's link that opened it, such as each of the Schedules panel's two, or to the gear when that link no longer shows. Get started's Peer approvals opens the Pull request reviews card this way, the card its guided steps fill in.",
+      "tests": [
+        "ui::a_settings_link_opens_one_setting_and_focuses_it_once",
+        "ui::each_schedules_link_opens_its_settings_card_and_back_returns_to_schedules",
+        "ui::get_starteds_peer_approvals_opens_the_pull_request_reviews_card"
+      ]
+    }
+  ]
+}

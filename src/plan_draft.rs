@@ -902,6 +902,53 @@ impl Available {
         config.map(|config| config.host)
     }
 
+    /// The names of the folders this agent shares, besides its data folder.
+    fn own_folders(&self) -> Vec<String> {
+        self.profile
+            .as_ref()
+            .map(crate::workers::folders)
+            .unwrap_or_default()
+    }
+
+    /// The agent's own digital workers among the connected peers, by their allowlist names. A
+    /// peer that only says it is one of them isn't (see [`Recipients::workers`]).
+    fn own_workers(&self) -> Vec<String> {
+        self.peers
+            .iter()
+            .filter(|peer| self.recipients.workers.contains(&peer.id))
+            .map(|peer| format!("@{}", peer.name))
+            .collect()
+    }
+
+    /// What the prompt says of who runs a step (#4488): peers, never this agent, whose own
+    /// digital workers take the work a goal asks of the agent itself. Their folders and MCP
+    /// servers are in the list of what the agent may use ([`Self::text`]), not here.
+    fn runners_section(&self) -> String {
+        let workers = self.own_workers();
+        let own = if workers.is_empty() {
+            "No digital worker of this agent's own is connected. When the goal asks this agent \
+             itself to do work (\"this agent itself\", \"the boss\"), ask the owner in the \
+             questions block who should do it instead."
+                .to_owned()
+        } else {
+            format!(
+                "This agent's own digital workers connected now: {}. Each is a peer that runs \
+                 its steps on this agent's machine, in the folders and with the MCP servers \
+                 listed for it above. When the goal asks this agent itself to do work (\"this \
+                 agent itself\", \"the boss\"), put that work on the one of them that has the \
+                 folder and the MCP servers it needs (`@name:folder`), not on `#any` or on \
+                 another peer, whatever squad a repository's plan conventions give, and write \
+                 `pin=strict` on each model step you put there: without it, those conventions, \
+                 or the worker being away, move the step to a squad. When none of them clearly \
+                 fits, or several fit equally well, ask the owner in the questions block which \
+                 one should do it, naming each one that could, and draft the step on the closest \
+                 one meanwhile.",
+                workers.join(", ")
+            )
+        };
+        format!("{RUNNERS}\n\n{own}")
+    }
+
     /// What it holds, for the model: names, never contents.
     pub(crate) fn text(&self) -> String {
         let mut text = String::from(
@@ -916,6 +963,13 @@ impl Available {
         } else {
             &peers
         };
+        let folders = self.own_folders();
+        if !folders.is_empty() {
+            text += "\nThis agent's own folders, which no step can run in:\n";
+            for folder in folders {
+                text += &format!("- folder {folder}: not runnable by steps\n");
+            }
+        }
         text += "\nSquads (#squad: a step runs on its least busy member):\n";
         text += &squads_text(&self.squads);
         text += "\nSkills (skill=name):\n";
@@ -1276,6 +1330,14 @@ const STEP_REACH: &str = "## What a step's task can reach\n\n\
     names (#N), the results of the steps it runs after, and its `context=` topics. Tell a step \
     to use what it is given, and say in its text whatever else it needs.";
 
+/// What the drafter is told of `@me` (#4488): the plan check refuses it as the target of
+/// anything but a sign-off.
+const RUNNERS: &str = "## Who runs a step\n\n\
+    Plan steps run on peers: a step names a connected peer or a squad (or `@workiq`). `@me` is \
+    this agent and its owner, and it only approves (`approve @me`). Never write `@me:FOLDER` \
+    as a step's target, whatever the goal says: the plan check refuses it, and this agent's \
+    own folders are listed only to say that no step can run in them.";
+
 /// What the prompt's part on the files a step changes and reads says of the paths no task may
 /// touch, as the policy's own rules list them ([`crate::llm::policy::off_limits`]), and of a
 /// repository's `.proofkin/` (#2300): the plan check refuses a step that asks to change one.
@@ -1486,12 +1548,14 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
     text += STEP_REACH;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
+    text += "\n\n";
+    text += &available.runners_section();
     if available.squads.is_any(ANY_SQUAD) {
         text += "\n\nSquad `#any` is built in: every peer on this agent's allowlist. A step any \
                  peer sharing its folder can do goes on `#any:folder` (the least busy \
                  connected peer that can run it there), unless the owner's goal names a peer \
-                 or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
-                 `#any`.";
+                 or a squad, or asks this agent itself to do the work (see Who runs a step). \
+                 Sign-offs still go to a person (`@me` or `@name`), never to `#any`.";
     }
     text += &maps::section(
         &available.conventions.file_maps,
@@ -2748,7 +2812,7 @@ mod tests {
              - #any: every peer on your allowlist (built in)\n- #devs: alice\n",
             "A step any peer sharing its folder can do goes on `#any:folder` (the least busy \
              connected peer that can run it there), unless the owner's goal names a peer or a \
-             squad.",
+             squad, or asks this agent itself to do the work (see Who runs a step).",
             "Sign-offs still go to a person (`@me` or `@name`), never to `#any`.",
         ] {
             assert!(asked.contains(said), "{said:?} in {asked}");
@@ -3657,6 +3721,48 @@ mod tests {
             assert!(asked.contains(said), "{said:?} in {asked}");
         }
         assert!(!asked.contains("## What the plan should do"), "{asked}");
+    }
+
+    /// Issue #4488: a goal for this agent itself names no peer, so its step on the agent's own
+    /// digital worker would go to the squad of folder app's plan conventions. The prompt says
+    /// to pin it, and the pinned step stays on the worker.
+    #[tokio::test]
+    async fn a_step_for_this_agent_itself_stays_on_its_worker_over_a_conventions_squad() {
+        use crate::plan::conventions::{Conventions, RepoConventions};
+
+        let mut f = fixture();
+        f.available.recipients.workers = vec![f.available.peers[0].id];
+        f.available.peers[0].shares[0].repo = Some("acme/app".into());
+        f.available.conventions.repos.push(RepoConventions {
+            folder: "app".into(),
+            repo: "acme/app".into(),
+            host: "github.com".into(),
+            conventions: Conventions::parse("---\nsquad: devs\n---\n").unwrap(),
+            missing_docs: Vec::new(),
+        });
+        let ask = goal("This agent itself reads the parser and says what it does");
+        let asked = prompt(&ask, &f.available);
+        for said in [
+            "connected now: @alice. ",
+            "write `pin=strict` on each model step you put there",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+
+        for (option, target) in [("pin=strict ", "@alice"), ("", "#devs")] {
+            let written = format!(
+                "claim: C-1 The parser is explained\n\
+                 read @alice:app {option}Read the parser and say what it does\n\
+                 ok after read approve @me claims=C-1 Is it clear?"
+            );
+            let model = Scripted::new(&[fenced(&written)]);
+            let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+            let step = format!("\nread {target}:app {option}Read the parser");
+            assert!(drafted.plan.contains(&step), "{}", drafted.plan);
+        }
     }
 
     /// Issue #2835: folder app's repository, acme/app, leaves the whole suite to the pull

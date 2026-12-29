@@ -336,6 +336,7 @@ async function loadState() {
     // view, the Inbox once its page shows (#3523), with only what Needs you lists of it before,
     // and the agent's settings once a page of them shows (settingRead).
     await Promise.all([liveAudit(), runs, liveOps(), loadSchedules(), readSettings(), loadWorkers(),
+      typeof liveScheduleSettings === "function" ? liveScheduleSettings() : null,
       loadChats(), loadChatMemory(),
       typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
       typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
