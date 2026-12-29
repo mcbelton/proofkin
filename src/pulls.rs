@@ -286,6 +286,12 @@ pub struct LessonsRepair {
     /// ([`crate::repo_lessons::repair_refusal`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<crate::repo_lessons::Lesson>,
+    /// It is a compaction, and `lessons` are the lines it rewrote, as they are at `head`: a
+    /// round may change only those exact lines (#4460,
+    /// [`crate::repo_lessons::compaction_repair_refusal`]). Older workers ignore it; the boss
+    /// checks what they push the same way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
     /// Why the worker refused to push its last round's change, as it said after
     /// [`LESSONS_REFUSED`] (#3032), such as which lesson line broke which rule: the round's
     /// model is told it, so it doesn't make the same mistake. None once a round pushed, and
