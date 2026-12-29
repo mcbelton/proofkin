@@ -12147,6 +12147,19 @@ fn a_draft_started_from_the_schedule_dialog_says_it_is_for_a_schedule() {
 }
 
 #[test]
+fn the_schedules_panel_says_how_runs_resume_and_who_answers_sign_offs_linked_to_each_setting() {
+    plan_editor_case("tests/schedules.test.cjs", "settings");
+}
+
+/// Following each link of the Schedules panel opens Settings with its card scrolled into view,
+/// its heading focused and only it marked; Back shows the main page again with the focus on the
+/// link followed, or on the gear when that link no longer shows or didn't open Settings.
+#[test]
+fn each_schedules_link_opens_its_settings_card_and_back_returns_to_schedules() {
+    plan_editor_case("tests/schedules.test.cjs", "links");
+}
+
+#[test]
 fn plan_mode_keeps_the_current_checks_problems_underlines_and_note() {
     plan_editor_case("tests/plan_check.test.cjs", "composer");
 }
@@ -27901,6 +27914,16 @@ fn settings_deep_links_open_their_section_and_search_finds_a_setting() {
     settings_cases("routes");
 }
 
+/// `#settings/<section>/<setting>` (#4552) scrolls to that setting's card, focuses its heading and
+/// marks it briefly, once per navigation: also for a link opened as the page loads whose card
+/// shows later, and never again on a refresh. An unknown setting and the section's own link open
+/// the section's top; a peer's and a stand-in message's addresses stay theirs; the page writes no
+/// history entry of its own.
+#[test]
+fn a_settings_link_opens_one_setting_and_focuses_it_once() {
+    settings_cases("setting-links");
+}
+
 /// The main page keeps the peers, feed, composer and tasks with no configuration cards, and its
 /// links to settings (Set up GitHub and the others) each open a section that exists.
 #[test]
@@ -28638,6 +28661,13 @@ fn get_starteds_step_3_counts_the_checks_on_the_workers_folders() {
 #[test]
 fn get_starteds_step_4_lists_connected_coding_peers_and_offline_ones_apart() {
     start_steps_cases("workers");
+}
+
+/// Get started's Peer approvals opens the Pull request reviews card by its own link (#4552), the
+/// card that has the controls its guided steps go to.
+#[test]
+fn get_starteds_peer_approvals_opens_the_pull_request_reviews_card() {
+    start_steps_cases("approvals");
 }
 
 /// Runs one section of tests/start_more.test.cjs in node: a capability of Get started's Set up

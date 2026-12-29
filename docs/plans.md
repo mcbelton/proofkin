@@ -2170,8 +2170,9 @@ and how they differ from planning lessons:
 Your profile's own model can write a plan for you, from a goal in your words or from a
 GitHub issue, knowing the peers, folders, checks, squads and skills you may use. You review the
 plan, then run it yourself. The model puts a step any peer sharing the folder can do on the
-built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a squad, so a
-profile with no squads gets plans that wait for no one peer. Sign-offs still go to a person
+built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a squad, or
+asks for [the agent itself](#draft-agent-itself), so a profile with no squads gets plans that
+wait for no one peer. Sign-offs still go to a person
 (`@me` or `@name`), never to `#any`.
 For a plan that does a sub-issue's work directly, the model gets its parent from GitHub
 so it can use the parent in `track:`.
@@ -2213,6 +2214,20 @@ step's CI-fix and review rounds pick their model and effort by what each is abou
 When your goal or issue describes features in one folder that build on each other, the
 model can draft them as one plan. It gives each feature its own pull request step and
 makes the next feature wait for that pull request to merge.
+
+<a id="draft-agent-itself"></a>
+
+Steps run on peers, never on the agent that drafts the plan: `@me` only approves
+(`approve @me`), and the plan check refuses `@me:folder`. When your goal asks for the agent
+itself ("this agent itself", "the boss"), the drafter is told to put that work on one of the
+agent's own [digital workers](accounts-and-profiles.md#digital-workers), which run on its
+machine: the connected one with the folder and the MCP servers the work needs, such as
+`@devbox-keeper:devbox-desk`. It is told to pin the step there with `pin=strict`, so that
+neither a repository's plan conventions nor the worker being away moves it to a squad. When
+none clearly fits, or several do, it is told to ask you which one, naming them
+([questions](#draft-questions)). It also sees the names of the agent's own shared folders,
+each marked as not runnable by steps
+([#4488](https://github.com/mcbelton/proofkin/issues/4488)).
 
 When parts of the work don't need each other's work, such as code in one area and its docs
 or tests in another, the model lays them out in parallel: a step of its own for each part,
@@ -2525,9 +2540,12 @@ for drafting. They are apart from the defaults tasks run at, which they don't ch
   label sets it instead, and the model reads the issue's labels, its severity label (`Sev1`
   to `Sev4`) as context ([Fix main first](fix-main-first.md#priority-from-labels)).
 - What this agent may use, as the plan check sees it:
-  - connected peers and digital workers, with their roles and providers;
+  - connected peers and digital workers, with their roles and providers, and each digital
+    worker's folders and MCP servers;
   - the folders each shares with you, with its access and checks, and whether it takes
     team or pull request steps;
+  - this agent's own folders, marked as not runnable by steps, so the drafter doesn't guess
+    at them;
   - squads, skills and the factory agents plans may use (`agent=`);
   - knowledge topic names (`context=`) and each folder's MCP server names (`mcp=`);
   - whether Work IQ is signed in and changes are on;
@@ -3665,7 +3683,11 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   **Schedules** panel shows each schedule in plain words ("Weekdays at 08:30"), when it
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs
-  appear as tasks, like any plan.
+  appear as tasks, like any plan. The panel also shows whether failed runs resume on
+  their own and who answers your sign-offs, each linked to its setting
+  (`#settings/agent/auto-resume`, `#settings/agent/delegate`). When sign-offs aren't
+  delegated, a scheduled plan that waits for your sign-off skips its next runs until you
+  answer.
 - **Last run.** For a plan without `claim:` lines, the result comes from its steps:
 
   | The run ended with | The card shows | `proofkin schedule list` shows |

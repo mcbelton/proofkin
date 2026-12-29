@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "plan-draft-own-workers",
+      "area": "plans",
+      "claim": "The drafting prompt says that plan steps run on peers, that @me only approves and that @me:FOLDER is never a step's target. It lists the agent's own shared folders by name, each as not runnable by steps, and names the agent's own digital workers among the connected peers, whose folders and MCP servers its list of peers gives; a peer that only says it is one isn't named. For a goal that asks for the agent itself, it tells the model to use the one of them with the folder and the MCP servers the work needs, and to ask the owner which one, naming them, when none clearly fits or several do. It says to pin such a step with pin=strict, which keeps it on the worker where a repository's plan conventions name a squad, and its rule that puts steps on #any leaves these goals out. A model that goes by the prompt drafts a step on that worker, which the plan check takes, or asks that question. With no digital worker connected, the prompt says so and names none.",
+      "tests": [
+        "plan_draft::the_prompt_names_the_agents_digital_workers_and_says_no_step_runs_on_me",
+        "plan_draft::a_goal_for_this_agent_itself_drafts_a_step_on_its_digital_worker",
+        "plan_draft::a_goal_for_this_agent_itself_asks_which_digital_worker_when_several_fit",
+        "plan_draft::the_prompt_names_no_digital_worker_when_the_agent_has_none",
+        "lib::plan_draft::a_step_for_this_agent_itself_stays_on_its_worker_over_a_conventions_squad",
+        "lib::plan_draft::the_prompt_says_steps_any_peer_sharing_the_folder_can_do_go_on_any"
+      ]
+    }
+  ]
+}

@@ -1788,6 +1788,24 @@ atEachWidth("The message open is in the address, which a reload, Back or a link 
     await follow(past.at(-1));
     assert.ok(!reading());
     assert.equal(past.at(-1), "#settings/standin");
+    // From the link to the stand-in's card (#4552), a message picked adds its address, and Back
+    // closes it and keeps the card's link.
+    const card = "#settings/standin/standin";
+    past.splice(0, past.length, card);
+    await follow(card);
+    await open("m4m4m4m4");
+    assert.deepEqual(past, [card, "#settings/standin/message/m4m4m4m4"]);
+    past.pop();
+    await follow(past.at(-1));
+    assert.ok(!reading());
+    assert.deepEqual(past, [card]);
+    // The card's link names the message still shown after another section, as the section's does.
+    await open("m4m4m4m4");
+    past.push("#settings/github");
+    await follow(past.at(-1));
+    past.push(card);
+    await follow(past.at(-1));
+    assert.equal(past.at(-1), "#settings/standin/message/m4m4m4m4");
     // A link to a message no row lists reads it on its own; one that is gone says so.
     routes["GET /api/standin/log/m9m9m9m9"] = message("m9m9m9m9", 9000, ADELE, { question: "When did we ship 1.0?" });
     past.push("#settings/standin/message/m9m9m9m9");

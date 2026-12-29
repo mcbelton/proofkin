@@ -4954,13 +4954,22 @@ function standinMessageIn(hash) {
   }
 }
 
+/// Whether the address `hash` is the stand-in's section with no message: its own link, or one to
+/// a setting in it, such as #settings/standin/standin (#4552).
+function standinSectionIn(hash) {
+  return /^#settings\/standin(?:\/[^/]+)?$/.test(hash ?? "");
+}
+
 /// Puts the message `id` in the page's address, or takes it out (null), while the address is
 /// the stand-in's section, so a reload, Back or a copied link opens it again (#3801). Picking a
 /// row adds an entry to the browser's history (`push`); what moves on by itself replaces it.
 function standinAddress(id, push = false) {
   if (typeof location === "undefined" || typeof history === "undefined") return;
-  if (location.hash !== "#settings/standin" && standinMessageIn(location.hash) === null) return;
+  const section = standinSectionIn(location.hash);
+  if (!section && standinMessageIn(location.hash) === null) return;
   standinState.addressed = id;
+  // No message to take out: a link to a setting stays as it is.
+  if (!id && section) return;
   const hash = id ? `#settings/standin/message/${encodeURIComponent(id)}` : "#settings/standin";
   if (hash !== location.hash) history[push ? "pushState" : "replaceState"](history.state, "", hash);
 }
@@ -4974,7 +4983,7 @@ async function standinFollow(hash) {
   const before = standinState.addressed;
   standinState.addressed = id;
   // Elsewhere, as the page starts, nothing of the stand-in's section is looked for.
-  if (!id && hash !== "#settings/standin") return;
+  if (!id && !standinSectionIn(hash)) return;
   const workspace = $("#standin-workspace");
   if (!id) {
     if (!workspace) return;
