@@ -2892,7 +2892,12 @@ impl Executor for DeclineBoss {
                     .unwrap()
                     .contains("Review this line.")
             );
-            let decline = comments.last().unwrap()["body"].as_str().unwrap();
+            let decline = comments
+                .iter()
+                .rfind(|comment| comment["author"]["__typename"] != "Bot")
+                .unwrap()["body"]
+                .as_str()
+                .unwrap();
             assert!(decline.starts_with("Not changed: Reviewed."));
             assert!(decline.ends_with(REPLY_MARKER));
         }
@@ -19114,34 +19119,55 @@ fn a_writers_reply_reopens_a_resolved_scanners_thread_and_a_bots_doesnt() {
 /// on a person's: it upholds one, and its ask to redo the other hands that to another round.
 #[test]
 fn the_boss_reviews_declines_on_scanners_threads_writers_replied_to() {
-    with_fake_gh(
+    boss_reviews_scanners_declines(
         "the_boss_reviews_declines_on_scanners_threads_writers_replied_to",
-        async |gh| {
-            let model = DeclineBoss::split_decisions();
-            let mut f = Fixture::for_declines(gh, Mode::HonorRedo, model.clone()).await;
-            for thread in f.state["threads"].as_array_mut().unwrap() {
-                let comments = thread["comments"].as_array_mut().unwrap();
-                comments[0]["author"] = json!({"login": SCANNER, "__typename": "Bot"});
-                let id = format!("{}-asked", thread["id"].as_str().unwrap());
-                let asked = comment(&id, "writer", "User", "Please fix it.");
-                thread["comments"].as_array_mut().unwrap().push(asked);
-            }
-            f.save();
-            let profile = f.decline_profile(true);
-            let run = f.decline_plan(&profile, "", "", RunContext::default());
-            run.says("the boss upheld 1 declined comment and asked for 1 to be redone")
-                .await;
-            assert!(matches!(run.finish().await, StepState::Done { .. }));
-            assert_eq!(model.calls(), 1);
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                f.calls("BossResolveReviewThread"),
-                [json!({"id": "uphold"})]
-            );
-            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "redo"})]);
-            f.shutdown().await;
-        },
+        &[],
     );
+}
+
+/// #4455: the same when the scanner and another bot commented after the round's declines.
+#[test]
+fn the_boss_reviews_declines_on_scanners_threads_bots_commented_on_since() {
+    boss_reviews_scanners_declines(
+        "the_boss_reviews_declines_on_scanners_threads_bots_commented_on_since",
+        &[SCANNER, "renovate[bot]"],
+    );
+}
+
+/// Runs test `name`: the boss reviews two declines on a scanner's threads, each with a comment
+/// by every bot of `later` right after the decline.
+fn boss_reviews_scanners_declines(name: &str, later: &[&str]) {
+    with_fake_gh(name, async |gh| {
+        let model = DeclineBoss::split_decisions();
+        let mut f = Fixture::for_declines(gh, Mode::HonorRedo, model.clone()).await;
+        for thread in f.state["threads"].as_array_mut().unwrap() {
+            let comments = thread["comments"].as_array_mut().unwrap();
+            comments[0]["author"] = json!({"login": SCANNER, "__typename": "Bot"});
+            let id = format!("{}-asked", thread["id"].as_str().unwrap());
+            let asked = comment(&id, "writer", "User", "Please fix it.");
+            thread["comments"].as_array_mut().unwrap().push(asked);
+            let later = later.iter().map(|bot| {
+                let id = format!("{}-{bot}", thread["id"].as_str().unwrap());
+                comment(&id, bot, "Bot", "Still there.")
+            });
+            let later: Vec<_> = later.collect();
+            thread["followUp"] = json!(later);
+        }
+        f.save();
+        let profile = f.decline_profile(true);
+        let run = f.decline_plan(&profile, "", "", RunContext::default());
+        run.says("the boss upheld 1 declined comment and asked for 1 to be redone")
+            .await;
+        assert!(matches!(run.finish().await, StepState::Done { .. }));
+        assert_eq!(model.calls(), 1);
+        assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            f.calls("BossResolveReviewThread"),
+            [json!({"id": "uphold"})]
+        );
+        assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "redo"})]);
+        f.shutdown().await;
+    });
 }
 
 /// #4455: right before it merges, the boss counts a scanner's open thread as it does a

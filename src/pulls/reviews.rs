@@ -412,6 +412,7 @@ pub(crate) struct ReviewThread {
     is_outdated: bool,
     comments: Vec<ReviewComment>,
     pub(crate) copilot: bool,
+    /// Whether this agent's account wrote the last of its [`Self::answered`] comments.
     #[serde(skip)]
     latest_from_worker: bool,
     /// The lowercase logins whose comments marked as Proofkin's own count as its replies
@@ -519,6 +520,14 @@ fn opener_name(login: &str, kind: ThreadOpener) -> String {
     }
 }
 
+/// `comments` of a bot's thread that a reply adopted, without the bots' comments at its end:
+/// those ask for nothing, so a round's reply before them still stands (#4455).
+fn without_later_bots(comments: &[ReviewComment]) -> &[ReviewComment] {
+    let bots = |comment: &ReviewComment| comment.author.as_ref().is_some_and(|a| a.kind == "Bot");
+    let end = comments.iter().rposition(|comment| !bots(comment));
+    &comments[..end.map_or(0, |at| at + 1)]
+}
+
 /// Whether the last of `comments` is a round's reply, posted as `viewer`, that it declined.
 fn declined_by(comments: &[ReviewComment], viewer: &str) -> bool {
     comments.len() >= 2
@@ -532,6 +541,16 @@ fn declined_by(comments: &[ReviewComment], viewer: &str) -> bool {
 }
 
 impl ReviewThread {
+    /// Its comments up to the one that says whether a round's reply still answers it: all of
+    /// them, but in a bot's thread that a reply adopted (see [`without_later_bots`]).
+    fn answered(&self) -> &[ReviewComment] {
+        if self.adopted.is_some() {
+            without_later_bots(&self.comments)
+        } else {
+            &self.comments
+        }
+    }
+
     /// The ID of the comment a round of the thread answers.
     fn concern(&self) -> &str {
         self.adopted
@@ -691,7 +710,8 @@ impl ReviewThread {
     }
 
     fn reply_refusal(&self, pull: &str, workers: &[EndpointId]) -> Option<WriteRefusal> {
-        let body = &self.comments.last()?.body;
+        let (reply, before) = self.answered().split_last()?;
+        let body = &reply.body;
         let mut lines = body.trim_end().lines().rev();
         if lines.next()? != REPLY_MARKER || !lines.next()?.is_empty() {
             return None;
@@ -703,7 +723,7 @@ impl ReviewThread {
         let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
         let (signature, record) = bytes.split_first_chunk::<64>()?;
         let refused = serde_json::from_slice(record).ok()?;
-        let prior = &self.comments.iter().nth_back(1)?.id;
+        let prior = &before.last()?.id;
         let payload = self.refusal_payload(pull, prior, &refused);
         let signature = Signature::from_bytes(signature);
         workers
@@ -713,8 +733,9 @@ impl ReviewThread {
     }
 
     pub(crate) fn matches_decline(&self, comment_id: &str) -> bool {
-        self.comments.len() >= 2
-            && self.comments.last().is_some_and(|last| {
+        let comments = self.answered();
+        comments.len() >= 2
+            && comments.last().is_some_and(|last| {
                 last.id == comment_id
                     && last.body.starts_with("Not changed: ")
                     && last.marked_reply()
@@ -743,7 +764,7 @@ impl ReviewThread {
     }
 
     fn decline(&self, pull: &str, workers: &[EndpointId]) -> Option<DeclinedReview> {
-        let last = self.comments.last()?;
+        let last = self.answered().last()?;
         if !self.matches_decline(&last.id) {
             return None;
         }
@@ -765,7 +786,13 @@ impl ReviewThread {
         }
         match self.comments.strip_prefix(before.comments.as_slice()) {
             Some([]) => Since::Unchanged,
-            Some([reply]) if self.latest_from_worker && reply.marked_reply() => Since::Replied,
+            Some([reply])
+                if self.latest_from_worker
+                    && reply.marked_reply()
+                    && self.answered().last() == Some(reply) =>
+            {
+                Since::Replied
+            }
             _ => Since::Changed,
         }
     }
@@ -1494,13 +1521,15 @@ pub(super) async fn read_threads(
                 };
                 reviews.unresolved += 1;
                 let waits = adopted.unanswered.is_some();
+                let answered = without_later_bots(&comments);
+                open.declined = declined_by(answered, &creds.user);
                 let thread = ReviewThread {
                     id: thread.id,
                     path: thread.path,
                     line: thread.line,
                     is_outdated: thread.is_outdated,
                     copilot,
-                    latest_from_worker: comments
+                    latest_from_worker: answered
                         .last()
                         .and_then(|last| last.author.as_ref())
                         .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user)),
@@ -1509,7 +1538,6 @@ pub(super) async fn read_threads(
                     comments,
                     adopted: Some(adopted),
                 };
-                open.declined = declined_by(&thread.comments, &creds.user);
                 // A bot can't settle a decline: it waits for the person who asked last.
                 if open.declined
                     && let Some(asked) = thread.requests().next_back()
@@ -3999,6 +4027,61 @@ mod tests {
             unanswered: Some("note".to_owned()),
         });
         assert_eq!(held_by(&noted, "boss"), ["writer"]);
+    }
+
+    /// #4455: a round's decline on a bot's thread, and the policy refusal it signed, stand
+    /// whatever bots comment after it, even with a copied mark. A person's later comment ends
+    /// it, and so does a bot's on a person's thread.
+    #[test]
+    fn a_decline_on_a_bots_thread_stands_through_later_bots_comments() {
+        let key = SecretKey::generate();
+        let workers = [key.public()];
+        let refusal = WriteRefusal {
+            file: ".proofkin/skills/other.md".to_owned(),
+            rule: crate::llm::policy::WriteRule::Unnamed,
+        };
+        let answer = ReviewAnswer {
+            thread_id: "one".to_owned(),
+            refusal: Some(refusal.clone()),
+            answer: Decision::Declined,
+            reply: "Out of scope.".to_owned(),
+            commit: None,
+            check: None,
+        };
+        let before = adopted("one", None);
+        let mut body = "Not changed: Out of scope.".to_owned();
+        answer.mark_refusal(&before, "pr", &key, &mut body);
+        let mut declined = adopted("one", Some(comment(Some("worker"), &reply_body(&body))));
+        declined.latest_from_worker = true;
+        declined.adopted.as_mut().unwrap().unanswered = None;
+        assert_eq!(declined.since(&before), Since::Replied);
+        let report = declined.worker_decline("pr", &workers).unwrap();
+        assert_eq!(report.comment_id, "C_worker");
+        assert_eq!(report.refusal, Some(refusal));
+
+        let then = |later: &[(&str, &str)]| {
+            let mut thread = declined.clone();
+            let later = later.iter().map(|(by, body)| comment(Some(by), body));
+            thread.comments.extend(later);
+            thread
+        };
+        let copied = reply_body("Not changed: Out of scope.");
+        let marked = then(&[("renovate[bot]", copied.as_str())]);
+        assert_eq!(marked.since(&declined), Since::Changed);
+        let bots = then(&[
+            ("scanner[bot]", "Still there."),
+            ("renovate[bot]", copied.as_str()),
+        ]);
+        assert_eq!(bots.worker_decline("pr", &workers), Some(report.clone()));
+        assert!(bots.matches_report(&report, "pr", &workers));
+
+        let mut person = then(&[("scanner[bot]", "Still there."), ("reader", "I agree.")]);
+        person.latest_from_worker = false;
+        assert_eq!(person.worker_decline("pr", &workers), None);
+        assert!(!person.matches_report(&report, "pr", &workers));
+        let mut persons = then(&[("scanner[bot]", "Still there.")]);
+        persons.adopted = None;
+        assert!(!persons.matches_report(&report, "pr", &workers));
     }
 
     /// #4455: a note the owner posted counts as posted until a round answers it, however GitHub

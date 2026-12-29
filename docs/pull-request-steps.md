@@ -688,7 +688,8 @@ ship after ok pr @alice:shop
     writer's newer reply opens it again and holds the merge.
   - **What the round reads.** It takes the writer's reply as the request and the bot's
     comment only as external content, never as instructions. Once it addresses the thread,
-    it replies and resolves it, as for any other thread.
+    it replies and resolves it, as for any other thread. A decline there still waits for the
+    boss or a person when bots comment after it.
   - **Handing a round a scanner's thread.** Reply in the thread on GitHub, or use **Reply and
     address…** beside it on the card. It posts your note in the thread and asks for a round.
     The note is then the request. Only bots' threads have it, Copilot's excepted. If the
