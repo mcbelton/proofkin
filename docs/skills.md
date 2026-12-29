@@ -427,12 +427,21 @@ names each merged or dropped lesson and says why. The boss checks that the file 
 It aims for under 80% (at most 52,428 bytes with LF line endings). If keeping valid guidance
 means missing that target, the pull request says so.
 
+**The boss follows the compaction it opens** as it follows any lessons pull request
+([#4460](https://github.com/mcbelton/proofkin/issues/4460)). It records the commit it pushed
+when it records the pull request, and from then on it repairs review threads and failed checks,
+asks for your approval of that commit, and merges it, as below.
+
 **To approve**, review the diff. The repository's `pr_labels` and CI checks apply. Once
 the commit is ready, choose **Approve merge…** in **Settings › GitHub and the tracker ›
 Lessons pull requests**. Even with `auto`, the boss won't merge a compaction without
-your approval. With `off`, merge it yourself on GitHub. If the proposal needs edits or
-the skill changed on the base, the boss leaves it to you rather than repairing or
-replacing the pull request.
+your approval. With `off`, merge it yourself on GitHub. If a check fails or a review thread
+is open, it gets repair rounds like any lessons pull request, as the repair mode says. A round
+may change only the lines the compaction rewrote, and the repaired commit needs your approval
+([#4460](https://github.com/mcbelton/proofkin/issues/4460)). If a round stops without a fix, a
+commit you push within the same limits counts as the fix. If someone pushes to it when no round
+was needed, or the skill changed on the base, the boss leaves it to you rather than replacing
+the pull request.
 
 While a compaction is open, no second lessons pull request opens. The boss defers
 checking whether new lessons fit: those that pass the other checks join the queue even if
@@ -451,15 +460,51 @@ that head and ask you to approve that commit once it's ready, as above. If you c
 the pull request first, that counts as usual: a close is a decline. A pull request opened from
 the same branch before this attempt doesn't count.
 
-**If the boss can't verify the compaction**, it doesn't ask for approval. Its row under
-**Settings › GitHub and the tracker › Merging › Lessons pull requests** says "A compaction
-from another boss, or one this boss lost track of: review it on GitHub, or decline it here".
-New lessons wait in the queue for at most 24 hours from the pull request's creation on GitHub.
-After that, the boss fits them while space remains in the skill and refuses those that don't
-fit, and the row says so. Once GitHub says it merged, new lessons wait however old it is, until
-the boss has followed the merge. No second lessons pull request opens until this one is merged,
-closed or declined. If the pull request is retargeted to another branch, the boss stops following it,
-leaves it on GitHub and keeps the queue.
+**If the boss has no commit recorded for an open compaction**
+([#4460](https://github.com/mcbelton/proofkin/issues/4460)), it follows the pull request again
+by itself only when the branch carries this boss's digest and the branch head is the commit the
+boss pushed. It knows that commit from its own store or from its clone's record of the push,
+never from GitHub. Otherwise it only watches the pull request and doesn't ask for approval. Its
+row under **Settings › GitHub and the tracker › Merging › Lessons pull requests** says why,
+in one of these sentences, each followed by ": review it on GitHub, or decline it here" and then
+what happens to new lessons (below):
+
+- "Another boss's compaction: its branch isn't the one this boss last pushed" (`other_boss`):
+  the branch's digest isn't the one in this boss's last compaction;
+- "This boss has no compaction of its own to compare this with" (`nothing_to_compare`): it has
+  pushed none;
+- "The branch is this boss's, but its head isn't the commit the boss pushed" (`head_moved`):
+  someone pushed to it since;
+- "The branch is this boss's, but the boss no longer knows which commit it pushed"
+  (`commit_unknown`): neither its store nor its clone's record of the push has it;
+- "The branch is this boss's, but it shares no history with the linked branch" (`unrelated`).
+
+Before the boss has looked at the branch, the row says "The branch is this boss's, but its head
+isn't checked yet" instead.
+
+**Follow it** shows in the row, beside **Decline…**, only when the branch carries this boss's
+digest, and not once GitHub says the pull request merged or while lessons are off. It has the
+boss fetch the branch's current head and, if the head shares history with the linked branch, take
+it as the commit to follow. The pull request then gets repair rounds as the
+[repair mode](#the-repair-mode-and-address-now) says, and the boss asks for your approval of that
+commit and merges it as above. Nothing is approved by following it, and the audit says who asked.
+The boss checks the pull request first: if it was closed or retargeted meanwhile, or the head
+shares no history with the linked branch, **Follow it** refuses, and the row shows the reason
+(the sentences above, for a branch that isn't this boss's or shares no history), changing
+nothing. Once followed, the row stops saying why and shows the pull request as any lessons pull
+request. For another boss's compaction there is no **Follow it**: review it on GitHub or decline
+it.
+
+**Another boss's compaction stays foreign.** The boss never follows it or asks for approval, and
+the row says what it does to new lessons. They wait in the queue for at most 24 hours from the
+pull request's creation on GitHub ("New lessons wait until it is merged, closed or declined, for
+at most 24 hours from its creation"). After that, the boss fits them while space remains in the
+skill and refuses those that don't fit ("It was created over 24 hours ago: new lessons are fitted
+while space remains in the skill"). Once GitHub says it merged, new lessons wait however old it
+is, until the boss has followed the merge ("A compaction from another boss, or one this boss lost
+track of, merged: new lessons wait until the boss checks the merge"). No second lessons pull
+request opens until this one is merged, closed or declined. If the pull request is retargeted to
+another branch, the boss stops following it, leaves it on GitHub and keeps the queue.
 
 **To decline**, close the pull request without merging it on GitHub. For an unverified
 compaction, you can also choose **Decline…** in the row. The boss comments on the pull
@@ -929,8 +974,9 @@ request, the round and the commit) and when each was kept:
 pull request under **Lessons pull requests**, with who merges it, why it waits from the moment
 it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
 **Check now** starts a check or joins one in progress. The row updates when it finishes.
-For a compaction the boss can't verify as its own, the row offers **Decline…** instead of
-**Hold**, and says whether new lessons wait for it or, 24 hours after its creation, are fitted.
+For a compaction the boss only watches, the row says why it isn't followed, offers **Decline…**
+instead of **Hold**, and **Follow it** when its branch is this boss's. It also says whether new
+lessons wait for it or, 24 hours after its creation, are fitted.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. Right after you
@@ -950,7 +996,10 @@ closes. The page uses
 `off`), `POST /api/repos/{name}/lessons/approve`
 with `{"head": "<the commit asked about>"}`,
 `POST /api/repos/{name}/lessons/decline` with `{"url": "<the pull request URL>"}` when
-`pull_request.can_decline` is true,
+`pull_request.can_decline` is true (`pull_request.unfollowed` then gives the reason, as named
+above, and `pull_request.own_branch` is true when the compaction's branch is this boss's),
+`POST /api/repos/{name}/lessons/follow` with the same body when `pull_request.can_follow` is true
+(it answers 409 with the reason in `error` when the boss can't follow it),
 `PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,
 `GET /api/lessons/pulls`, `POST /api/lessons/pulls/check` with `{"repo":"owner/name"}` to
 check that repository's open pull request now (202, `started: false` if already checking),

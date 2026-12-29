@@ -1145,6 +1145,11 @@ pub(super) fn needed(
                 // A new round's task is saved with it before it is sent: a restart, even one
                 // before it was sent, rejoins that task rather than sending another.
                 let rejoin = task.is_some();
+                if open.compaction && !rejoin {
+                    // The boss checked this head, also one that a lost round pushed (#4460).
+                    open.commit = head.clone();
+                    store.compaction.pushed(&open.branch, &head);
+                }
                 let task = task.unwrap_or_else(|| {
                     let id = workers.reserve();
                     if let Some(r) = open.repair.as_mut() {
@@ -1326,8 +1331,13 @@ pub(crate) fn request(
             file: pull.file.clone(),
             head: head.to_owned(),
             round,
-            // Those it rejected left the pull request's lessons as it removed their lines.
-            lessons: pull.lessons.clone(),
+            // Those it rejected left the pull request's lessons as it removed their lines. A
+            // compaction has only the lines it rewrote.
+            lessons: if pull.compaction {
+                pull.rewritten.clone()
+            } else {
+                pull.lessons.clone()
+            },
             last_refusal,
             asked,
         })),
@@ -1499,7 +1509,7 @@ pub fn waited(profile: &Profile, now: u64) -> Vec<(String, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
@@ -1556,7 +1566,7 @@ mod tests {
     /// The boss's peers, as a test sets them: who may repair, the others with what they miss,
     /// which tasks run, each assignment sent, and the task its round saved when each was sent.
     #[derive(Default)]
-    struct FakeWorkers {
+    pub(in crate::repo_lessons) struct FakeWorkers {
         eligible: Mutex<Vec<Worker>>,
         others: Mutex<Vec<Candidate>>,
         /// Those that may go on with a round they run, if not those eligible.
@@ -1567,17 +1577,17 @@ mod tests {
         reserved: std::sync::atomic::AtomicU64,
         released: Mutex<Vec<u64>>,
         /// The request each assignment sent, as its worker gets it ([`request`]).
-        requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
+        pub(in crate::repo_lessons) requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
     }
 
     impl FakeWorkers {
-        fn with(names: &[&str]) -> Self {
+        pub(in crate::repo_lessons) fn with(names: &[&str]) -> Self {
             let workers = Self::default();
             *workers.eligible.lock().unwrap() = names.iter().map(|name| worker(name)).collect();
             workers
         }
 
-        fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
+        pub(in crate::repo_lessons) fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
             self.sent.lock().unwrap().clone()
         }
     }

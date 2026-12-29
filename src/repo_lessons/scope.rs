@@ -222,7 +222,7 @@ pub(super) fn bullet(line: &str) -> bool {
 }
 
 /// The lines of `lines` that `other` hasn't, each as many times as `lines` has it more.
-fn minus<'a>(lines: &[&'a str], other: &[&str]) -> Vec<&'a str> {
+pub(super) fn minus<'a>(lines: &[&'a str], other: &[&str]) -> Vec<&'a str> {
     let mut there: HashMap<&str, usize> = HashMap::new();
     for line in other {
         *there.entry(line).or_default() += 1;

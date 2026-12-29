@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use super::proposals::{
     BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
 };
-use super::{Following, Github, LessonsPull, Skill, Store, ask, clean, git, line, merge, scope};
+use super::{
+    Cited, Following, Github, Lesson, LessonsPull, Skill, Store, ask, clean, git, git_output, line,
+    merge, scope,
+};
 use crate::boundary::{guard, wrap};
 use crate::evidence::sha256_hex;
 use crate::github::Repo;
@@ -23,8 +26,44 @@ use crate::{Executor, Profile};
 /// How long after its creation a compaction this boss didn't check holds back fitting.
 const FOREIGN_HOLD_SECS: u64 = 24 * 60 * 60;
 
-const FOREIGN: &str = "A compaction from another boss, or one this boss lost track of: \
-     review it on GitHub, or decline it here";
+const REVIEW: &str = "review it on GitHub, or decline it here";
+
+/// Why the boss only watches a compaction instead of following it to its merge (#4460).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unfollowed {
+    /// Its branch carries another boss's digest.
+    OtherBoss,
+    /// This boss has pushed no compaction to compare it with.
+    NothingToCompare,
+    /// Its branch is this boss's, but its head isn't the commit the boss pushed.
+    HeadMoved,
+    /// Its branch is this boss's, but the boss no longer knows the commit it pushed.
+    CommitUnknown,
+    /// Its branch is this boss's, but shares no history with the linked branch.
+    Unrelated,
+}
+
+impl Unfollowed {
+    pub(super) fn words(self) -> String {
+        let why = match self {
+            Self::OtherBoss => {
+                "Another boss's compaction: its branch isn't the one this boss last pushed"
+            }
+            Self::NothingToCompare => "This boss has no compaction of its own to compare this with",
+            Self::HeadMoved => {
+                "The branch is this boss's, but its head isn't the commit the boss pushed"
+            }
+            Self::CommitUnknown => {
+                "The branch is this boss's, but the boss no longer knows which commit it pushed"
+            }
+            Self::Unrelated => {
+                "The branch is this boss's, but it shares no history with the linked branch"
+            }
+        };
+        format!("{why}: {REVIEW}")
+    }
+}
 
 impl LessonsPull {
     pub(super) fn foreign_compaction(&self) -> bool {
@@ -39,8 +78,9 @@ impl LessonsPull {
                 || now.saturating_sub(self.at_unix) < FOREIGN_HOLD_SECS)
     }
 
-    /// What the row of a foreign compaction says at `now`.
-    pub(super) fn foreign_notice(&self, now: u64) -> String {
+    /// What the row of a foreign compaction says at `now`, not followed because of `why`: none
+    /// when the boss has yet to look at a branch of its own.
+    pub(super) fn foreign_notice(&self, why: Option<Unfollowed>, now: u64) -> String {
         if self.following.merged {
             return "A compaction from another boss, or one this boss lost track of, merged: new \
                     lessons wait until the boss checks the merge"
@@ -53,7 +93,11 @@ impl LessonsPull {
             "It was created over 24 hours ago: new lessons are fitted while space remains in the \
              skill"
         };
-        format!("{FOREIGN}. {lessons}")
+        let why = why.map_or_else(
+            || format!("The branch is this boss's, but its head isn't checked yet: {REVIEW}"),
+            Unfollowed::words,
+        );
+        format!("{why}. {lessons}")
     }
 }
 
@@ -66,14 +110,29 @@ pub(super) struct State {
     seen: String,
     /// After a decline, a fresh size refusal and the end of the wait are both required.
     declined_at: Option<u64>,
-    /// The checked input while opening a compaction; otherwise a local scheduling hint.
+    /// The digest of the skill this boss last pushed a compaction of: its branch carries it.
+    /// Before #4460 it was also the scheduling [`hint`](Self::hint).
     local: Option<String>,
+    /// The digest of the full skill in the clone when the boss last tried to draft, empty for
+    /// none: the same one isn't due again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    /// The boss's last commit on a compaction's branch (#4460). It outlives the pull request's
+    /// record, which a lost create reply or a close drops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed: Option<Pushed>,
     /// Kept across a lost create reply, until the pull request is recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     opening: Option<Opening>,
     pub(super) retry_at: u64,
     /// Propose even a small queue once the fetched branch contains this merge.
     pub(super) flush_after: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Pushed {
+    branch: String,
+    commit: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +212,12 @@ impl State {
         (self.pending && !self.waiting(now))
             || (self.declined_at.is_none()
                 && local_candidate(repo)
-                    .is_some_and(|hash| hash != self.seen && self.local.as_ref() != Some(&hash)))
+                    .is_some_and(|hash| hash != self.seen && self.hinted() != Some(&hash)))
+    }
+
+    fn hinted(&self) -> Option<&String> {
+        let hint = self.hint.as_ref().or(self.local.as_ref());
+        hint.filter(|hash| !hash.is_empty())
     }
 
     /// Two bosses drafting the same skill race for the same new-branch lease, not
@@ -163,9 +227,42 @@ impl State {
         format!("{BRANCH}compact-{}-{attempt}", &digest(text)[..16])
     }
 
+    /// Whether `branch` carries the digest of this boss's last compaction, as
+    /// [`branch`](Self::branch) names it; None when it has pushed none.
+    pub(super) fn own_branch(&self, branch: &str) -> Option<bool> {
+        let own = self.local.as_deref()?.get(..16)?;
+        let named = branch
+            .strip_prefix(BRANCH)
+            .and_then(|rest| rest.strip_prefix("compact-"))
+            .and_then(|rest| rest.split_once('-'));
+        Some(named.is_some_and(|(hash, attempt)| hash == own && !attempt.is_empty()))
+    }
+
+    /// Why this boss doesn't follow foreign compaction `pull`, as far as it knows without
+    /// asking GitHub: None when it has yet to look at a branch of its own.
+    pub(super) fn unfollowed(&self, pull: &LessonsPull) -> Option<Unfollowed> {
+        match self.own_branch(&pull.branch) {
+            None => Some(Unfollowed::NothingToCompare),
+            Some(false) => Some(Unfollowed::OtherBoss),
+            Some(true) => pull
+                .following
+                .unfollowed
+                .filter(|why| !matches!(why, Unfollowed::NothingToCompare | Unfollowed::OtherBoss)),
+        }
+    }
+
+    /// The boss's last commit on compaction branch `branch` is `commit`.
+    pub(super) fn pushed(&mut self, branch: &str, commit: &str) {
+        self.pushed = Some(Pushed {
+            branch: branch.to_owned(),
+            commit: commit.to_owned(),
+        });
+    }
+
     pub(super) fn remember_opening(
         &mut self,
         branch: &str,
+        commit: &str,
         skill: &Skill,
         rewrite: String,
         warning: &str,
@@ -173,6 +270,8 @@ impl State {
     ) {
         // Fetching doesn't update the reading copy. Record the input used to name the branch.
         self.local = Some(digest(&skill.text));
+        self.hint = self.local.clone();
+        self.pushed(branch, commit);
         self.opening = Some(Opening {
             branch: branch.to_owned(),
             file: skill.file.clone(),
@@ -182,12 +281,10 @@ impl State {
         });
     }
 
-    fn opening_for(&self, suffix: &str, file: &str) -> Option<&Opening> {
-        let (hash, attempt) = suffix.split_once('-')?;
-        let local = self.local.as_deref()?;
-        self.opening.as_ref().filter(|opening| {
-            !attempt.is_empty() && local.get(..16) == Some(hash) && opening.file == file
-        })
+    fn opening_for(&self, branch: &str, file: &str) -> Option<&Opening> {
+        self.opening
+            .as_ref()
+            .filter(|opening| self.own_branch(branch) == Some(true) && opening.file == file)
     }
 }
 
@@ -377,10 +474,9 @@ pub(super) async fn existing(
     base: &str,
 ) -> Result<Option<String>> {
     let api = github.api();
-    let prefix = format!("{BRANCH}compact-");
     let state = Store::read(&profile.dir, repo)?.compaction;
     let mut found = None;
-    let mut verified = false;
+    let mut best = None;
     for open in open_compactions(api, repo).await? {
         let OpenCompaction {
             number,
@@ -388,9 +484,8 @@ pub(super) async fn existing(
             at_unix,
         } = open;
         // One numbered before this attempt is an earlier one, reopened.
-        let opening = branch
-            .strip_prefix(&prefix)
-            .and_then(|suffix| state.opening_for(suffix, &skill.file))
+        let opening = state
+            .opening_for(&branch, &skill.file)
             .filter(|opening| number > opening.after);
         let checked = if let Some(opening) = opening {
             let head = github.fetch_branch(repo, &branch).await?;
@@ -401,16 +496,18 @@ pub(super) async fn existing(
             None
         };
         // Another pull can hold the same rewrite. Prefer the branch we recorded, then the
-        // first checked one, then the first foreign one.
-        let done = match &state.opening {
-            Some(opening) => checked.is_some() && opening.branch == branch,
-            None => true,
+        // first checked one, then the first on a branch of ours, then the first foreign one.
+        let (rank, last) = match &state.opening {
+            Some(opening) if checked.is_some() && opening.branch == branch => (3, true),
+            Some(_) if checked.is_some() => (2, false),
+            opening if state.own_branch(&branch) == Some(true) => (1, opening.is_none()),
+            _ => (0, false),
         };
-        if done || found.is_none() || (checked.is_some() && !verified) {
-            verified = checked.is_some();
+        if Some(rank) > best {
+            best = Some(rank);
             found = Some((number, branch, at_unix, checked));
         }
-        if done {
+        if last {
             break;
         }
     }
@@ -428,12 +525,10 @@ pub(super) async fn existing(
         return Ok(None);
     };
     let url = format!("https://{}/{}/pull/{number}", repo.host, repo.slug);
-    Store::update(&profile.dir, repo, |store| {
+    let (notice, unchecked) = Store::update(&profile.dir, repo, |store| {
         if let Some(open) = &store.pull {
-            return Ok(Some(format!(
-                "Already following lessons pull request {}",
-                open.url
-            )));
+            let notice = format!("Already following lessons pull request {}", open.url);
+            return Ok((notice, None));
         }
         ensure!(
             store.compaction.opening == state.opening && store.compaction.local == state.local,
@@ -453,26 +548,193 @@ pub(super) async fn existing(
             commit: String::new(),
             following: Following::opened(),
             repair: None,
+            rewritten: Vec::new(),
         };
         let notice = if let (Some(opening), Some((head, fork))) = (&state.opening, checked) {
             pull.base = fork;
             pull.size_warning = opening.warning.clone();
+            store.compaction.pushed(&pull.branch, &head);
             pull.commit = head;
             store.compaction.finished(&skill.text, None);
             format!("Recovered lessons compaction {url} for its owner to approve")
         } else {
-            pull.following.waiting = Some(FOREIGN.to_owned());
+            pull.following.waiting = None;
             store.compaction.retry_at = 0;
             store.compaction.opening = None;
             if over {
                 format!("Lessons compaction {url} ended before the boss recorded it")
             } else {
-                format!("Lessons compaction {url}: {FOREIGN}")
+                format!("Lessons compaction {url}")
             }
         };
+        let unchecked = (pull.foreign_compaction() && !over).then(|| pull.clone());
         store.pull = Some(pull);
-        Ok(Some(notice))
+        anyhow::Ok((notice, unchecked))
+    })??;
+    let Some(pull) = unchecked else {
+        return Ok(Some(notice));
+    };
+    // It is recorded: a failure here must not hide it, and the next look tries again.
+    Ok(Some(match match_back(github, profile, repo, &pull).await {
+        Ok(Matched::Followed(notice)) => notice,
+        Ok(Matched::Not(why)) => format!("{notice}: {}", why.words()),
+        Err(error) => format!(
+            "{notice}: the boss couldn't check whether it is its own: {}",
+            line(&format!("{error:#}"))
+        ),
+    }))
+}
+
+/// What became of a compaction recorded without its commit.
+pub(super) enum Matched {
+    /// The boss follows it to its merge again: what to say of it.
+    Followed(String),
+    Not(Unfollowed),
+}
+
+/// The commit this boss last pushed to compaction branch `branch`, from what it holds itself:
+/// its record, or its clone's own push. A fetch moves the clone's branch to whatever head
+/// GitHub has, so only the reflog entry that `git push` writes counts.
+async fn pushed_commit(repo: &Repo, state: &State, branch: &str) -> Result<Option<String>> {
+    if let Some(pushed) = state.pushed.as_ref().filter(|p| p.branch == branch) {
+        return Ok(Some(pushed.commit.clone()));
+    }
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let args = ["reflog", "show", "--format=%H%x09%gs", &tracking, "--"];
+    let out = git_output(&repo.path, &args).await?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|entry| entry.split_once('\t'))
+        .find(|(_, what)| *what == "update by push")
+        .map(|(commit, _)| commit.to_owned()))
+}
+
+/// Follows `pull`, an open compaction recorded without its commit, to its merge again if it is
+/// this boss's own: its branch carries the boss's digest, and its head is the commit the boss
+/// knows it pushed. Otherwise saves why not.
+pub(super) async fn match_back(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    pull: &LessonsPull,
+) -> Result<Matched> {
+    let state = Store::read(&profile.dir, repo)?.compaction;
+    let why = match state.own_branch(&pull.branch) {
+        None => Unfollowed::NothingToCompare,
+        Some(false) => Unfollowed::OtherBoss,
+        Some(true) => match pushed_commit(repo, &state, &pull.branch).await? {
+            None => Unfollowed::CommitUnknown,
+            Some(commit) => {
+                let head = github.fetch_branch(repo, &pull.branch).await?;
+                if head != commit {
+                    Unfollowed::HeadMoved
+                } else if follow_at(github, profile, repo, pull, &state, &head).await? {
+                    return Ok(Matched::Followed(format!(
+                        "Lessons compaction {} is this boss's own, at the commit it pushed: the \
+                         boss follows it again, for its owner to approve",
+                        pull.url
+                    )));
+                } else {
+                    Unfollowed::Unrelated
+                }
+            }
+        },
+    };
+    let words = why.words();
+    if pull.following.unfollowed != Some(why) || pull.following.waiting.as_ref() != Some(&words) {
+        Store::update(&profile.dir, repo, |store| {
+            let open = store.pull.as_mut();
+            if let Some(open) =
+                open.filter(|open| open.number == pull.number && open.foreign_compaction())
+            {
+                open.following.unfollowed = Some(why);
+                open.following.waiting = Some(words);
+            }
+        })?;
+    }
+    Ok(Matched::Not(why))
+}
+
+/// Records `head` as the boss's commit on foreign compaction `pull`, so that its repairs, its
+/// owner's approval and its merge apply to it. False when it shares no history with the linked
+/// branch. `state` is what its branch was checked against: it must still be the store's.
+pub(super) async fn follow_at(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    pull: &LessonsPull,
+    state: &State,
+    head: &str,
+) -> Result<bool> {
+    let base = github.fetch(repo).await?;
+    let Some(fork) = merge::common_ancestor(repo, head, &base).await? else {
+        return Ok(false);
+    };
+    let before = file_at(&repo.path, &fork, &pull.file).await?;
+    let after = file_at(&repo.path, head, &pull.file).await?;
+    Store::update(&profile.dir, repo, |store| {
+        let open = store.pull.as_mut();
+        let Some(open) = open
+            .filter(|open| open.number == pull.number && open.foreign_compaction())
+            .filter(|_| store.compaction == *state)
+        else {
+            bail!("the compaction changed while the boss checked it: retrying later");
+        };
+        open.commit = head.to_owned();
+        open.base = fork;
+        open.size_warning = size_warning(&before, &after);
+        open.following = Following {
+            held: open.following.held.take(),
+            ..Following::opened()
+        };
+        // An earlier decline still delays the next compaction, unless this one merges.
+        if store.compaction.declined_at.is_none() {
+            let flush_after = store.compaction.flush_after.take();
+            store.compaction.finished(&before, flush_after.as_deref());
+        }
+        store.compaction.pushed(&pull.branch, head);
+        Ok(true)
     })?
+}
+
+/// The lines compacted skill `after` has in its Lessons section that `before` hasn't, as
+/// lessons with the evidence each cites: a repair round may reword or drop only those.
+pub(super) fn rewritten(before: &str, after: &str) -> Vec<Lesson> {
+    scope::minus(&merge::split(after).1, &merge::split(before).1)
+        .into_iter()
+        .filter(|line| scope::bullet(line))
+        .filter_map(|line| {
+            let evidence = evidence(line)?
+                .split(", ")
+                .map(cited_piece)
+                .collect::<Option<Vec<_>>>()?;
+            Some(Lesson {
+                id: digest(line)[..16].to_owned(),
+                text: lesson_said(line).to_owned(),
+                evidence,
+                run: String::new(),
+                at_unix: 0,
+                review_trusted: None,
+            })
+        })
+        .collect()
+}
+
+/// A piece of a lesson line's evidence: `#12 ci-1 abcdef123456`, or without its commit.
+fn cited_piece(piece: &str) -> Option<Cited> {
+    let (number, round) = piece.trim().strip_prefix('#')?.split_once(' ')?;
+    let (round, commit) = round
+        .rsplit_once(' ')
+        .filter(|(_, last)| last.len() >= 7 && last.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or((round, ""));
+    Some(Cited {
+        pull_request: number.parse().ok()?,
+        round: round.to_owned(),
+        commit: commit.to_owned(),
+    })
 }
 
 /// Whether `commit`, the merge of a pull [`existing`] found, compacted `file`: it changed
@@ -537,10 +799,10 @@ pub(super) async fn draft(
     let state = Store::read(&profile.dir, repo)?.compaction;
     if !candidate(&skill.text) || (state.declined_at.is_none() && state.seen == digest(&skill.text))
     {
-        if state.pending || state.local != local || state.opening.is_some() {
+        if state.pending || state.hinted() != local.as_ref() || state.opening.is_some() {
             Store::update(&profile.dir, repo, |store| {
                 store.compaction.pending = false;
-                store.compaction.local = local;
+                store.compaction.hint = Some(local.unwrap_or_default());
                 store.compaction.opening = None;
             })?;
         }
@@ -558,7 +820,7 @@ pub(super) async fn draft(
         }
         store.compaction.retry_at = now.saturating_add(3600);
         store.compaction.pending = true;
-        store.compaction.local = local;
+        store.compaction.hint = Some(local.unwrap_or_default());
         store.compaction.opening = None;
         true
     })?;

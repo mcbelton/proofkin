@@ -81,11 +81,14 @@ pub(crate) mod release_flow;
 mod repair;
 mod scope;
 
+pub use compaction::Unfollowed;
 pub use merge::{Following, GRACE, MergeMode, approve, deps_on, hold, mode_of, set_deps, set_mode};
 pub(crate) use merge::{Readiness, merge_hold};
+#[cfg(test)]
+pub(crate) use proposals::tests::watched_compaction;
 pub use proposals::{
-    By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
-    line_of, listing, repair_now, set_on, tend_all,
+    By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK,
+    follow_compaction, is_on, line_of, listing, repair_now, set_on, tend_all,
 };
 pub(crate) use proposals::{audit as audit_repo, decline_compaction, scheduled, tend_scheduled};
 pub(crate) use repair::request as repair_request;

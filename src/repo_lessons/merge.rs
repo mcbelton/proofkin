@@ -39,14 +39,15 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::compaction::{self, Unfollowed};
 use super::proposals::{
     BRANCH, By, LessonsPull, REMOVED, Rejected, SECTION, audit, cites, commit_file, description,
     file_at, headings, label_pull, lesson_said, number_of, paired, plural, pr_labels, size_warning,
     with_lessons,
 };
 use super::{
-    Github, Lesson, MAX_SKILL_BYTES, Store, development_skill, git, git_output, git_stdout,
-    lf_bytes, line,
+    Github, Lesson, MAX_SKILL_BYTES, RepairState, Store, development_skill, git, git_output,
+    git_stdout, lf_bytes, line, scope,
 };
 use crate::Profile;
 use crate::github::Repo;
@@ -304,6 +305,9 @@ pub struct Following {
     /// that up yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merged: bool,
+    /// Why the boss only watches a compaction it has no commit for (#4460), as it last looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfollowed: Option<Unfollowed>,
 }
 
 impl Following {
@@ -670,12 +674,10 @@ impl Follow<'_> {
         let (id, ready, passed) = match readiness {
             Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
-            Readiness::Repair(_) if pull.compaction => {
-                return follow
-                    .leave(&head, "the compaction needs changes; review it on GitHub")
-                    .await;
-            }
             Readiness::Repair(needs) if needs.head == head => {
+                if pull.compaction {
+                    follow.save_rewritten(&head).await?;
+                }
                 return super::repair::needed(profile, repo, pull, workers, asked, &needs, now);
             }
             Readiness::Repair(_) => {
@@ -913,7 +915,7 @@ impl Follow<'_> {
             return left("it changes the development skill outside its Lessons section");
         }
         if pull.compaction {
-            if head != pull.commit || fork != pull.base {
+            if fork != pull.base || (head != pull.commit && !self.repaired(head, &after).await?) {
                 return left("the compaction changed since the boss proposed it");
             }
             if base != fork
@@ -964,6 +966,74 @@ impl Follow<'_> {
                 .map(|(on, lesson)| (lesson, added[on].to_owned()))
                 .collect(),
         ))
+    }
+
+    /// Whether a repair round moved this compaction's head from the boss's commit to `head`,
+    /// whose skill says `after`, changing only the compaction's own lines as a round may
+    /// ([`scope::refusal`]). Once no round runs, `head` is the boss's commit.
+    async fn repaired(&self, head: &str, after: &str) -> Result<bool> {
+        let (repo, pull) = (self.repo, self.pull);
+        let Some(repair) = &pull.repair else {
+            return Ok(false);
+        };
+        let running = matches!(repair.state, RepairState::Assigned | RepairState::Running);
+        let by_round = match repair.state {
+            RepairState::Assigned | RepairState::Running => true,
+            RepairState::Ended => repair.head == pull.commit,
+            RepairState::Blocked => repair.head == head || repair.head == pull.commit,
+            RepairState::Waiting => false,
+        };
+        if !by_round
+            || common_ancestor(repo, head, &pull.commit).await?.as_ref() != Some(&pull.commit)
+        {
+            return Ok(false);
+        }
+        let changed = changed_files(repo, &pull.commit, head).await?;
+        let from = file_at(&repo.path, &pull.commit, &pull.file).await?;
+        if scope::refusal(&pull.file, &changed, &from, after, &pull.rewritten).is_some() {
+            return Ok(false);
+        }
+        if running {
+            // Each look at a running round compares with the commit it started from.
+            return Ok(true);
+        }
+        let before = file_at(&repo.path, &pull.base, &pull.file).await?;
+        Store::update(&self.profile.dir, repo, |store| {
+            let open = store.pull.as_mut();
+            if let Some(open) =
+                open.filter(|open| open.number == pull.number && open.commit == pull.commit)
+            {
+                open.commit = head.to_owned();
+                open.size_warning = size_warning(&before, after);
+                store.compaction.pushed(&pull.branch, head);
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// Saves the lines this compaction rewrote, as they are at `head`: its next repair round
+    /// may change only those. A running round keeps those it was sent.
+    async fn save_rewritten(&self, head: &str) -> Result<()> {
+        let (repo, pull) = (self.repo, self.pull);
+        if pull
+            .repair
+            .as_ref()
+            .is_some_and(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+        {
+            return Ok(());
+        }
+        let before = file_at(&repo.path, &pull.base, &pull.file).await?;
+        let after = file_at(&repo.path, head, &pull.file).await?;
+        let lines = compaction::rewritten(&before, &after);
+        if lines != pull.rewritten {
+            Store::update(&self.profile.dir, repo, |store| {
+                let open = store.pull.as_mut();
+                if let Some(open) = open.filter(|open| open.number == pull.number) {
+                    open.rewritten = lines;
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// Leaves it to its owner at `head`, because of `reason`: told and audited once.
@@ -1209,6 +1279,9 @@ impl Follow<'_> {
                 open.labels.extend_from_slice(&added);
                 open.size_warning = warning.clone();
                 open.base = base.to_owned();
+                if open.compaction {
+                    store.compaction.pushed(&open.branch, &merge);
+                }
                 open.following.ready = None;
                 open.following.asking = None;
                 open.following.waiting = Some(format!(
@@ -1301,6 +1374,7 @@ impl Follow<'_> {
             commit: resolved.to_owned(),
             following: Following::opened(),
             repair: None,
+            rewritten: Vec::new(),
         };
         let old = pull.number;
         Store::update(&self.profile.dir, repo, |store| {
