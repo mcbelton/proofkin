@@ -18,7 +18,7 @@ use tokio::process::Command;
 use super::maintenance::{KeptRound, Stop};
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
-use crate::fix_main::MainCi;
+use crate::fix_main::{MainCi, stopped_step};
 use crate::github::jobs::{HeadJobs, Job};
 use crate::github::{
     GithubCredentials, RAW_API, RawApi, Repeat, Repo, gh_program, retry_transient,
@@ -824,10 +824,36 @@ const GITHUB_FAILURES: &[&str] = &[
 
 /// Why a failed job's `log` shows it failed for GitHub's reasons rather than its code's: the
 /// first error GitHub Actions marked in it (`##[error]`), when that is one of
-/// [`GITHUB_FAILURES`] or an HTTP 5xx status. A failed build or test step's first marked error
-/// is its exit code, so its output (even one naming a server error) doesn't count.
-fn github_failure(log: &str) -> Option<String> {
-    github_reason(first_marked_error(log)?)
+/// [`GITHUB_FAILURES`] or an HTTP 5xx status, or says that GitHub stopped a step at the step's
+/// own time limit (#4492). A failed build or test step's first marked error is its exit code, so
+/// its output (even one naming a server error or a timeout) doesn't count.
+fn github_failure(log: &str) -> Option<GithubFailure> {
+    let error = first_marked_error(log)?;
+    let Some((step, minutes)) = stopped_step(error) else {
+        return github_reason(error).map(GithubFailure::Said);
+    };
+    let step = plain_words(step);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    Some(GithubFailure::StepTimeout(format!(
+        "{step} timed out after {minutes} {unit}"
+    )))
+}
+
+/// Why a job failed for GitHub's reasons rather than its code's, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GithubFailure {
+    /// GitHub's or its runner's words, or the setup step the job failed in ([`setup_step`]).
+    Said(String),
+    /// The step GitHub stopped at its own `timeout-minutes`, and those minutes (#4492): "Tests
+    /// (part 2 of 5) timed out after 50 minutes".
+    StepTimeout(String),
+}
+
+impl std::fmt::Display for GithubFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Said(why) | Self::StepTimeout(why)) = self;
+        f.write_str(why)
+    }
 }
 
 fn first_marked_error(log: &str) -> Option<&str> {
@@ -835,15 +861,15 @@ fn first_marked_error(log: &str) -> Option<&str> {
     Some(error.trim())
 }
 
-/// Whether `error` says the job ran past its time limit. Ask it of the whole message, since
-/// [`github_reason`] cuts a long one, which can name the runner before the limit.
+/// Whether `error` says the job, or a step of it, ran past its time limit. Ask it of the whole
+/// message, since [`github_reason`] cuts a long one, which can name the runner before the limit.
 fn timed_out(error: &str) -> bool {
-    error.to_ascii_lowercase().contains(TIMED_OUT)
+    error.to_ascii_lowercase().contains(TIMED_OUT) || stopped_step(error).is_some()
 }
 
 /// [`github_failure`], where `rerun` says the job is a re-run: one that timed out isn't
 /// GitHub's failure then.
-fn github_failure_of(log: &str, rerun: bool) -> Option<String> {
+fn github_failure_of(log: &str, rerun: bool) -> Option<GithubFailure> {
     github_failure(log).filter(|_| !(rerun && first_marked_error(log).is_some_and(timed_out)))
 }
 
@@ -858,16 +884,21 @@ fn github_reason(error: &str) -> Option<String> {
     if !server_status && !GITHUB_FAILURES.iter().any(|sign| lower.contains(sign)) {
         return None;
     }
-    let mut why: String = error
+    Some(plain_words(error))
+}
+
+/// `text` as a reason gives it: on one line, without backticks, and cut after 100 characters.
+fn plain_words(text: &str) -> String {
+    let mut words: String = text
         .replace(char::is_control, " ")
         .replace('`', "'")
         .chars()
         .take(100)
         .collect();
-    if error.chars().nth(100).is_some() {
-        why.push('…');
+    if text.chars().nth(100).is_some() {
+        words.push('…');
     }
-    Some(why)
+    words
 }
 
 /// A failed job re-run without spending a CI fix.
@@ -878,6 +909,8 @@ pub(crate) struct CiRerun {
     why: String,
     /// It failed only on known flakes, not for GitHub's reasons.
     flake: bool,
+    /// GitHub stopped a step of it at the step's own time limit, as `why` says (#4492).
+    step_timeout: bool,
 }
 
 pub(crate) enum Rerun {
@@ -888,15 +921,20 @@ pub(crate) enum Rerun {
 }
 
 impl CiRerun {
-    /// The step's card note: "re-ran `changes`: it failed for GitHub's reasons (Server Error)".
+    /// The step's card note: "re-ran `changes`: it failed for GitHub's reasons (Server Error)",
+    /// or "`test`: Tests (part 2 of 5) timed out after 50 minutes, so it runs once more".
     pub(crate) fn note(&self, job: &str) -> String {
+        if self.step_timeout {
+            return format!("`{job}`: {}, so it runs once more", self.why);
+        }
         format!("re-ran `{job}`: it failed {}", self.why)
     }
 
     /// What a CI-fix round's report says when the re-run failed again.
     pub(crate) fn tried(&self, job: &str) -> String {
+        let failed = if self.step_timeout { "" } else { "it failed " };
         format!(
-            "Re-ran `{job}` once first: it failed {}, and its re-run failed too.",
+            "Re-ran `{job}` once first: {failed}{}, and its re-run failed too.",
             self.why
         )
     }
@@ -915,7 +953,7 @@ pub struct CiLog {
     pub(crate) source: String,
     /// The first marked error in the full log, a check annotation if there was no log, or the
     /// setup step the job failed in ([`setup_step`]).
-    pub(crate) github_failure: Option<String>,
+    pub(crate) github_failure: Option<GithubFailure>,
     /// The whole log, redacted as `text` is, which the round saves for its model to search
     /// ([`save_logs`]); none when the job's log wasn't available.
     whole: Option<String>,
@@ -1013,7 +1051,7 @@ impl CiLog {
             text: why.clone(),
             holds: "The check run's annotation (no job log)".to_owned(),
             source: "read the check run's annotation".to_owned(),
-            github_failure: Some(why),
+            github_failure: Some(GithubFailure::Said(why)),
             whole: None,
             report: None,
             artifacts: artifacts::Artifacts::default(),
@@ -1811,7 +1849,7 @@ impl FailedCheck {
             }
             if read.github_failure.is_none() {
                 match failed_setup(rerun).await {
-                    Ok(why) => read.github_failure = why,
+                    Ok(why) => read.github_failure = why.map(GithubFailure::Said),
                     Err(_) if tries < LOG_TRIES => {
                         // In case no later try gives a log.
                         own.get_or_insert_with(|| log.into_owned());
@@ -1830,7 +1868,7 @@ impl FailedCheck {
             let mut read = CiLog::read(&log, "the failed job's own log", attempt);
             if read.github_failure.is_none() {
                 let setup = failed_setup(is_rerun == Some(true)).await;
-                read.github_failure = setup.ok().flatten();
+                read.github_failure = setup.ok().flatten().map(GithubFailure::Said);
             }
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
@@ -1944,8 +1982,27 @@ impl FailedCheck {
             job: self.job,
             why,
             flake: false,
+            step_timeout: false,
         };
         (self.name.clone(), rerun)
+    }
+
+    /// This check's re-run, as it failed for GitHub's reasons: `failure`.
+    pub(crate) fn reran_for_github(&self, failure: &GithubFailure) -> (String, CiRerun) {
+        match failure {
+            GithubFailure::Said(why) => self.reran(format!("for GitHub's reasons ({why})")),
+            GithubFailure::StepTimeout(why) => {
+                let (name, rerun) = self.reran(why.clone());
+                let step_timeout = true;
+                (
+                    name,
+                    CiRerun {
+                        step_timeout,
+                        ..rerun
+                    },
+                )
+            }
+        }
     }
 
     /// Whether this check, as its `log` says, failed only because jobs of its run did that are
@@ -4005,7 +4062,8 @@ mod tests {
                 "this maybe resolved by re-running job",
             ),
         ] {
-            assert_eq!(github_failure(&log).as_deref(), Some(why), "{log}");
+            let said = GithubFailure::Said(why.to_owned());
+            assert_eq!(github_failure(&log), Some(said), "{log}");
         }
         // A failed test's output can name a server error: its step's marked error is its exit.
         let failed_test = [
@@ -4021,6 +4079,132 @@ mod tests {
             github_failure("##[error]Process exited with status 500"),
             None
         );
+    }
+
+    /// GitHub's line in the log of a job of pull request #4490, whose runner was slow (#4492).
+    const STEP_TIMEOUT: &str =
+        "##[error]The action 'Tests (part 2 of 5)' has timed out after 50 minutes.";
+    const TIMED_OUT_PART: &str = "test-windows (part 2)";
+
+    /// The log of a job whose first marked error is `error`, after a test passed.
+    fn part_log(error: &str) -> String {
+        [
+            "        PASS [   0.031s] ( 903/1301) proofkin plan::tests::reads_a_plan",
+            error,
+            "##[error]Process completed with exit code 1.",
+        ]
+        .map(|line| {
+            format!("{TIMED_OUT_PART}\tTests (part 2 of 5)\t2026-12-29T10:22:50.1Z {line}\n")
+        })
+        .concat()
+    }
+
+    /// What a round does about the job with this `log` while its run goes on.
+    fn while_part_runs(log: &str, rerun: bool, past: bool) -> waiting::WhileRunning {
+        waiting::while_running(
+            TIMED_OUT_PART,
+            "in_progress",
+            Some(log),
+            None,
+            rerun,
+            past,
+            Duration::from_secs(60 * 60),
+        )
+    }
+
+    /// Issue #4492: a job whose first marked error says that GitHub stopped a step at the step's
+    /// own time limit waits for its run to complete, to be re-run then, and the card names the
+    /// step and its minutes. The words for a job past its own limit stay as they were.
+    #[test]
+    fn a_step_stopped_at_its_time_limit_is_rerun_once_its_run_completes_and_the_card_says_why() {
+        let log = part_log(STEP_TIMEOUT);
+        let why = "`test-windows (part 2)`: Tests (part 2 of 5) timed out after 50 minutes";
+        assert_eq!(
+            while_part_runs(&log, false, false),
+            waiting::WhileRunning::Wait(format!(
+                "{why}, so it runs once more, once its run's other jobs finish (up to the \
+                 workflow's timeout, 1 h)"
+            ))
+        );
+        assert_eq!(
+            while_part_runs(&log, false, true),
+            waiting::WhileRunning::GiveUp {
+                why: format!(
+                    "{why}, but its run didn't complete within its workflow's timeout (1 h), so \
+                     it couldn't be re-run"
+                ),
+                github: true,
+            }
+        );
+        let check = FailedCheck::named(TIMED_OUT_PART);
+        let reran = |log: &str| {
+            let read = CiLog::read(log, "the failed job's log", 1).of_attempt(false);
+            check.reran_for_github(&read.github_failure.expect("GitHub's failure"))
+        };
+        let (name, rerun) = reran(&log);
+        assert_eq!(rerun.note(&name), format!("{why}, so it runs once more"));
+        assert_eq!(
+            rerun.tried(&name),
+            "Re-ran `test-windows (part 2)` once first: Tests (part 2 of 5) timed out after 50 \
+             minutes, and its re-run failed too."
+        );
+        let (name, rerun) = reran("##[error]The action 'Run `x`' has timed out after 1 minutes.");
+        assert_eq!(
+            rerun.note(&name),
+            "`test-windows (part 2)`: Run 'x' timed out after 1 minute, so it runs once more"
+        );
+        let job = "The job has exceeded the maximum execution time of 1h0m0s";
+        let (name, rerun) = reran(&part_log(&format!("##[error]{job}")));
+        assert_eq!(
+            rerun.note(&name),
+            format!("re-ran `test-windows (part 2)`: it failed for GitHub's reasons ({job})")
+        );
+    }
+
+    /// Issue #4492: when the re-run of a job whose step timed out times out too, on the same
+    /// head, its log goes to a CI fix. A new head has no re-run of the job recorded, so the job's
+    /// first run there is re-run once again.
+    #[test]
+    fn a_step_that_times_out_again_on_its_head_gets_a_ci_fix_and_a_new_head_its_own_rerun() {
+        let log = part_log(STEP_TIMEOUT);
+        let failure = |rerun: bool| {
+            let read = CiLog::read(&log, "the failed job's log", 1);
+            read.of_attempt(rerun).github_failure
+        };
+        let mut rounds = crate::pulls::reviews::MaintenanceRounds::default();
+        let first = failure(false).expect("GitHub's failure");
+        let (name, rerun) = FailedCheck::named(TIMED_OUT_PART).reran_for_github(&first);
+        rounds.record_ci_rerun("head", &name, rerun);
+        assert!(rounds.ci_rerun("head", &name).is_some());
+        assert_eq!(failure(true), None);
+        assert_eq!(
+            while_part_runs(&log, true, false),
+            waiting::WhileRunning::ReadNow
+        );
+
+        assert!(rounds.ci_rerun("new head", &name).is_none());
+        assert_eq!(failure(false), Some(first));
+    }
+
+    /// Issue #4492: only the job's first marked error says that GitHub stopped a step. A failed
+    /// test whose output mentions a timeout, in GitHub's words too, goes to the model at once.
+    #[test]
+    fn a_failed_test_whose_output_only_mentions_a_timeout_goes_to_the_model() {
+        let words = STEP_TIMEOUT.strip_prefix("##[error]").unwrap();
+        let exit = "##[error]Process completed with exit code 101.";
+        for log in [
+            format!("test waits ... FAILED\n{words}\n{exit}\n"),
+            format!("test waits ... FAILED\n{exit}\n{STEP_TIMEOUT}\n"),
+            format!("test waits ... FAILED\n##[error]expected: {words}\n{exit}\n"),
+            // A failed assertion prints a log in quotes, its line ends escaped.
+            format!("  left: {:?}\n{exit}\n", format!("{STEP_TIMEOUT}\n")),
+            format!("##[error]The action 'waits' has timed out after a while.\n{exit}\n"),
+        ] {
+            let read = CiLog::read(&log, "the failed job's log", 1).of_attempt(false);
+            assert_eq!(read.github_failure, None, "{log}");
+            let look = while_part_runs(&log, false, false);
+            assert_eq!(look, waiting::WhileRunning::ReadNow, "{log}");
+        }
     }
 
     /// Issue #1657: a CI-fix round saves the failed job's whole log, redacted as the excerpt it
