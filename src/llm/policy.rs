@@ -1541,12 +1541,14 @@ impl Workspace {
 }
 
 /// Whether `word` of a shell command names what may run a string as a command of its own, in
-/// PowerShell or cmd, where a `\` before a separator is the drive's root (`cmd /c '(cd \)'`). A
-/// POSIX shell reads one there as an escape.
+/// PowerShell or cmd, where a `\` before a separator is the drive's root (`cmd /c '(cd \)'`), by
+/// its bare name or past a module or folder (`Microsoft.PowerShell.Utility\Invoke-Expression`,
+/// `.\tools\pwsh.exe`). A POSIX shell reads one there as an escape.
 fn runs_strings(word: &str) -> bool {
     const RUNNERS: &[&str] = &["cmd", "powershell", "pwsh", "iex", "invoke-expression"];
     let lower = word.to_lowercase();
-    RUNNERS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower))
+    let name = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    RUNNERS.contains(&name.strip_suffix(".exe").unwrap_or(name))
         || lower.ends_with("env:comspec")
         || lower.starts_with("[scriptblock]")
 }
@@ -2517,6 +2519,10 @@ pub(crate) mod tests {
             r#"powershell.exe -Command "(Set-Location \); Get-Content Windows\win.ini""#,
             r"& $env:ComSpec /c 'dir \|more'",
             r"iex '(Set-Location \)'",
+            // Their runners named past a module or a folder of the workspace.
+            r"Microsoft.PowerShell.Utility\Invoke-Expression '(Set-Location \); gc Windows\win.ini'",
+            r"& .\tools\pwsh.exe -Command '(Set-Location \); Get-Content Windows\win.ini'",
+            r"tools/cmd.exe /c '(cd \)&type Windows\win.ini'",
             r"& ([scriptblock]::Create('(Set-Location \)'))",
             r#"echo "$(Get-ChildItem \)""#,
             r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,

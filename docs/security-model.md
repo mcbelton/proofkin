@@ -1309,9 +1309,10 @@ path to a file right in the drive's root whose name starts with one of those isn
 Outside quotes, whatever follows it, and standing alone (`Get-ChildItem \`), a lone `\` still
 names the drive's root and is refused. So is one in quotes where the check can't be sure what
 the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote), or in a
-command that names `cmd`, `powershell`, `pwsh`, `iex`, `Invoke-Expression`, `$env:ComSpec` or
-`[scriptblock]`, which may run the string (`cmd /c '(cd \)'`). A real root path such as
-`\Windows\win.ini`, a
+command that names `cmd`, `powershell`, `pwsh`, `iex`, `Invoke-Expression` (each also past a
+module or folder, as `Microsoft.PowerShell.Utility\Invoke-Expression` or `.\tools\pwsh.exe`),
+`$env:ComSpec` or `[scriptblock]`, which may run the string (`cmd /c '(cd \)'`). A real root
+path such as `\Windows\win.ini`, a
 wildcard such as `\w*\win.ini`, the files those commands search and the pattern files they read
 (`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
 its shell: one with a here-document or here-string, a quote over several lines, an escaped or
