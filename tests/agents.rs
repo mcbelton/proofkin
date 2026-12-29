@@ -11571,6 +11571,7 @@ async fn a_failed_plan_teaches_the_boss_and_the_next_draft_reads_its_lesson() {
         SquadStore::default(),
         proofkin::plan::Recipients::of(&boss, &profile),
         &proofkin::github::clones::Clones::of(&profile),
+        None,
     )
     .await;
     let draft_prompt = prompt(

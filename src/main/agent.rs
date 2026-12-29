@@ -1163,7 +1163,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             &squads_now,
                         ));
                     }
-                    let conventions = proofkin::plan::conventions::Linked::of(&profile);
+                    let conventions = proofkin::plan::conventions::Linked::of_plan(&profile, &plan);
                     problems.extend(conventions.check(
                         &text,
                         &peers,
@@ -1172,6 +1172,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         &|folder| profile.config.plan_checks_in(folder),
                         None,
                     ));
+                    problems.extend(conventions.unread_notes());
                     problems.extend(clones.problems());
                     for p in &problems {
                         println!(

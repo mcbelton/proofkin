@@ -148,7 +148,7 @@ fn moved(
     profile: &Profile,
     is_here: impl Fn(&Target) -> bool,
 ) -> Plan {
-    let conventions = Linked::of(profile);
+    let conventions = Linked::of_plan(profile, drafted);
     let mut moved = drafted.clone();
     for step in &mut moved.steps {
         if !step.runs_model() || step.pin.own || !is_here(&step.target) {
