@@ -1114,7 +1114,8 @@ ship after ok pr @alice:shop
   it runs once more". A runner that was slow, not the code, leaves the tests too little time
   after a long build. A second timeout of the same job on the same head is the code's and asks
   for a CI fix, with the re-run's log. A failed test whose output only mentions a timeout isn't
-  one: it goes to the model. Only the job's log shows a step's timeout, not its annotations.
+  one: it goes to the model. This rule reads a step's timeout only in the job's log, not in
+  the check run's annotations (the main-branch CI check reads those, in `fix_main`).
   A CI fix that waited for a free slot reads the head's checks again
   once it has one, by the latest attempt of each check run, and fixes the checks failing then.
   It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
