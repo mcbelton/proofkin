@@ -30,6 +30,27 @@ pub(super) fn signoff_steps(
         .collect()
 }
 
+/// Whether sign-off `step` is one the boss's model may answer when the owner's profile
+/// delegates theirs: `approve @me`, unless the step or its plan keeps it for the owner, or it
+/// signs off Microsoft 365 changes. `earlier` is the steps before it (see [`ancestors`]).
+pub(crate) fn delegable(
+    plan: &Plan,
+    step: &Step,
+    earlier: &std::collections::BTreeSet<String>,
+) -> bool {
+    !plan.delegate_off
+        && !step.delegate_off
+        && step.approve
+        && matches!(&step.target, Target::Peer(name) if name == "me")
+        && !plan.steps.iter().any(|maker| {
+            let signoff = &step.id;
+            maker.applies_changes().is_some_and(|proposer| {
+                earlier.contains(&maker.id)
+                    || (earlier.contains(proposer) && ancestors(plan, &maker.id).contains(signoff))
+            })
+        })
+}
+
 /// Keeps the review criteria for every eligible sign-off, even when delegation is
 /// off: the boss can take it up later while the same approval request is open. `sent_back`
 /// is what earlier sign-offs of the step were sent back for (see
@@ -42,18 +63,7 @@ pub(super) fn delegated_review(
     sent_back: &[String],
 ) -> Option<crate::signoff::Review> {
     let profile = ctx.owner_profile.as_ref()?;
-    if plan.delegate_off
-        || step.delegate_off
-        || !step.approve
-        || !matches!(&step.target, Target::Peer(name) if name == "me")
-        || plan.steps.iter().any(|maker| {
-            let signoff = &step.id;
-            maker.applies_changes().is_some_and(|proposer| {
-                earlier.contains(&maker.id)
-                    || (earlier.contains(proposer) && ancestors(plan, &maker.id).contains(signoff))
-            })
-        })
-    {
+    if !delegable(plan, step, earlier) {
         return None;
     }
     let origin = match &ctx.run_id {

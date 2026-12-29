@@ -4,21 +4,17 @@
 //! high-confidence formats are matched (well-known token prefixes, key blocks,
 //! connection-string secrets), so ordinary code and text pass unchanged.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 /// (kind, pattern, capture group holding the secret: 0 = the whole match).
 const PATTERNS: &[(&str, &str, usize)] = &[
+    // Of a key block whose end was cut off (output tails), everything after BEGIN.
     (
         "private-key",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
-        0,
-    ),
-    // A key block whose end was cut off (output tails): everything after BEGIN.
-    (
-        "private-key",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
         0,
     ),
     ("github-token", r"\bgithub_pat_[A-Za-z0-9_]{40,}", 0),
@@ -102,6 +98,43 @@ pub fn redact(text: &str) -> (String, usize) {
         out = result;
     }
     (out, count)
+}
+
+/// Where the secrets in `text` are, each with what marks it as one (`password=`).
+fn secrets(text: &str) -> impl Iterator<Item = Range<usize>> {
+    COMPILED
+        .iter()
+        .flat_map(move |(_, re, _)| re.find_iter(text).map(|found| found.range()))
+}
+
+/// Where the secret in `text` that goes on across byte `at` starts, if one does.
+pub(crate) fn secret_across(text: &str, at: usize) -> Option<usize> {
+    secrets(text)
+        .filter(|secret| secret.start < at && at < secret.end)
+        .map(|secret| secret.start)
+        .min()
+}
+
+/// The part of `text` to keep as its last `most` bytes before it is redacted, so that nothing of
+/// a secret is kept without what marks it as one. A secret the cut falls in goes whole. One that
+/// also reaches the end of `text` can go on in what comes next, so its start is kept instead.
+pub(crate) fn end_of(text: &str, most: usize) -> Range<usize> {
+    if text.len() <= most {
+        return 0..text.len();
+    }
+    let secrets: Vec<_> = secrets(text).collect();
+    let mut cut = text.ceil_char_boundary(text.len() - most);
+    while let Some(secret) = secrets
+        .iter()
+        .filter(|secret| secret.start < cut && cut < secret.end)
+        .max_by_key(|secret| secret.end)
+    {
+        if secret.end == text.len() {
+            return secret.start..text.floor_char_boundary(secret.start + most);
+        }
+        cut = secret.end;
+    }
+    cut..text.len()
 }
 
 /// `text` redacted, with a note saying so when anything was removed.

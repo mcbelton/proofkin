@@ -1374,8 +1374,9 @@ const ACTIVITY_OPEN_LINES = 20;
 /** The most lines an attempt's log keeps (step_activity::MAX_LINES). */
 const ACTIVITY_MAX_LINES = 200;
 
-/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, and
- * which folds you opened or closed, by their key, so a live redraw keeps them (#2783). */
+/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, which
+ * folds you opened or closed, by their key, so a live redraw keeps them (#2783), and the keys of
+ * the lines it drew among the earlier ones. */
 let activityShown = null;
 
 /** A step's or task's name in the activity log's words: "step build", "task #12". */
@@ -1437,6 +1438,51 @@ function activitySkippedLine(line) {
   const older = line.ok === false && line.text.match(
     /^(tool \S+) failed: This tool call was not run because the user rejected another tool call in the same batch/);
   return older ? { ...line, ok: null, text: `${older[1]} ${how}` } : null;
+}
+
+/** What a failed command's line kept of why it failed (#4447), as labels and texts: the whole
+ * command, then the tool's error, or the exit code and the output's last lines. Empty for any
+ * other line, and for one from an older peer. */
+function activityFailureParts(line) {
+  if (line.kind !== "command" || line.ok !== false) return [];
+  return [
+    line.command ? ["Whole command", line.command] : null,
+    line.error ? ["Error", line.error] : null,
+    line.exit_code != null ? [`Exit code ${line.exit_code}`] : null,
+    line.output ? ["Last lines of its output", line.output] : null,
+  ].filter(Boolean);
+}
+
+/** A key for each of an attempt's `lines`, the same in every draw of the dialog. Lines alike in
+ * the same millisecond are told apart by their order. */
+function activityLineKeys(roundKey, lines) {
+  const seen = new Map();
+  return lines.map((line) => {
+    const key = `line:${roundKey}|${line.at_ms}|${line.text}`;
+    const nth = seen.get(key) ?? 0;
+    seen.set(key, nth + 1);
+    return `${key}|${nth}`;
+  });
+}
+
+/** An event in the Activity… dialog: a failed command's line opens to why it failed (#4447),
+ * all of it untrusted text, and has the whole command in its tooltip. */
+function activityDialogLineNode(line, key) {
+  const parts = activityFailureParts(line);
+  const node = activityLineNode(line);
+  if (!parts.length) return node;
+  if (line.command) node.setAttribute("title", line.command);
+  // .inbox-body and .check-live are the page's plain fold and its box for output.
+  node.querySelector(".activity-text").replaceWith(
+    activityFold(key, false, { class: "activity-text inbox-body" }, wholeWords(line.text),
+      ...parts.flatMap(([label, text]) => [
+        el("p", { class: "muted small", text: label }),
+        text ? el("pre", {
+          class: "check-live", role: "region", tabindex: "0", "data-key": `${key}|${label}`,
+          "aria-label": `${label}, ${stamp(line.at_ms)}`, text,
+        }) : null,
+      ])));
+  return node;
 }
 
 /** One event of a step's activity log (#2783): when, how it ended (the text says it too, so
@@ -1524,6 +1570,7 @@ function activityRoundNode(round, newest, leftToCi) {
     ? round.summary?.replace(/ \((?:all )?passed\)/, "") : round.summary;
   const earlier = lines.slice(0, Math.max(0, lines.length - ACTIVITY_OPEN_LINES));
   const recent = lines.slice(earlier.length);
+  const keys = activityLineKeys(key, lines);
   const leftOut = round.left_out ?? 0;
   const dropped = leftOut
     ? `${nOf(leftOut, "older line")} left out: each attempt keeps its newest ${ACTIVITY_MAX_LINES}`
@@ -1531,14 +1578,21 @@ function activityRoundNode(round, newest, leftToCi) {
   const body = [];
   if (earlier.length) {
     const label = `Show ${nOf(earlier.length, "earlier line")}${dropped ? ` (${dropped})` : ""}`;
+    const { opened, earlier: before } = activityShown ?? {};
+    const inEarlier = keys.slice(0, earlier.length);
+    // A line you opened stays in view as newer ones push it in here, even if you closed this
+    // fold before; closed after that, it stays closed.
+    if (inEarlier.some((k) => opened?.get(k) && !before.has(k))) opened.set(`earlier:${key}`, true);
+    for (const k of inEarlier) before?.add(k);
     body.push(activityFold(`earlier:${key}`, false, { class: "activity-earlier" }, [label],
       el("ol", { class: "activity-lines", "aria-label": `Earlier events of ${title}` },
-        ...earlier.map(activityLineNode))));
+        ...earlier.map((line, i) => activityDialogLineNode(line, keys[i])))));
   } else if (dropped) {
     body.push(el("p", { class: "muted small", text: `${dropped}.` }));
   }
   body.push(recent.length
-    ? el("ol", { class: "activity-lines", "aria-label": `Events of ${title}` }, ...recent.map(activityLineNode))
+    ? el("ol", { class: "activity-lines", "aria-label": `Events of ${title}` },
+      ...recent.map((line, i) => activityDialogLineNode(line, keys[earlier.length + i])))
     : el("p", { class: "muted small", text: "No events logged yet." }));
   return activityFold(`round:${key}`, newest, { class: "activity-round" }, [
     el("span", { class: "activity-round-title" }, ...wholeWords(title)),
@@ -1581,8 +1635,8 @@ async function readShownActivity(shown) {
 }
 
 /** Draws the Activity… dialog's log again, as its step's card has it now; nothing while it is
- * as drawn. It keeps its folds as you left them, where it scrolled to and the fold you were
- * on. */
+ * as drawn. It keeps its folds as you left them, where it and its boxes of output scrolled to,
+ * and the fold or box you were on. */
 function drawActivityDialog() {
   const shown = activityShown;
   if (!shown) return;
@@ -1602,6 +1656,8 @@ function drawActivityDialog() {
   const active = document.activeElement;
   const focusKey = active && body.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
   const top = body.scrollTop;
+  const tops = new Map([...body.querySelectorAll("pre[data-key]")].filter((node) => node.scrollTop)
+    .map((node) => [node.dataset.key, node.scrollTop]));
   const rounds = [...(activity.rounds ?? [])].reverse();
   const nodes = rounds.map((round, i) => activityRoundNode(round, i === 0, leftToCi));
   if (!nodes.length) nodes.push(el("p", { class: "muted", text: "Nothing logged yet." }));
@@ -1613,9 +1669,14 @@ function drawActivityDialog() {
   }
   body.replaceChildren(...nodes);
   body.scrollTop = top;
+  for (const node of body.querySelectorAll("pre[data-key]")) {
+    if (tops.has(node.dataset.key)) node.scrollTop = tops.get(node.dataset.key);
+  }
   if (focusKey) {
     const again = [...body.querySelectorAll("[data-key]")].find((node) => node.dataset.key === focusKey);
-    (again ?? body).focus();
+    again?.focus();
+    // Gone, or in a fold you closed, where nothing takes the focus.
+    if (document.activeElement !== again) body.focus();
   }
 }
 
@@ -1628,7 +1689,7 @@ function openActivityDialog(id, opener) {
   $("#activity-h").replaceChildren(...wholeWords(`Activity of ${name}`));
   $("#activity-desc").replaceChildren(...wholeWords(`What ${name} did, by round and attempt, the newest first. `
     + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`));
-  activityShown = { id, drawn: null, opened: new Map() };
+  activityShown = { id, drawn: null, opened: new Map(), earlier: new Set() };
   drawActivityDialog();
   dialog.addEventListener("close", () => {
     activityShown = null;

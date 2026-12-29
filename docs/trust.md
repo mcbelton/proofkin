@@ -201,7 +201,15 @@ section is the source.
   record, in `runs/<run>/activity.json`. Secrets are redacted from each line before it is cut.
   It keeps no diffs and no full output, only one line per event, and at most each attempt's
   newest 200 lines, with a count of the lines left out
-  ([the activity log](plan-view-data.md#a-steps-activity-log)).
+  ([the activity log](plan-view-data.md#a-steps-activity-log)). The exception is a failed
+  command's line ([#4447](https://github.com/mcbelton/proofkin/issues/4447)): it brings its
+  whole command, at most 4 KB, and why it failed to the boss. A shell call that failed or was
+  refused keeps the first lines of the tool's error; a command that exited non-zero keeps its
+  exit code and the last 30 lines of its output, at most 4 KB. All of it is redacted as the
+  activity log is, and bounded at 32 KB per attempt, which its newest failed commands keep: an
+  older failed line then shows only its text, as a line from an older peer does. The whole
+  output stays in the session log on the peer's machine, and the Activity dialog doesn't read
+  it.
 - **A draft for a project, and the check of its plan, hold nothing from the conventions of a
   repository outside that project**
   ([#4421](https://github.com/mcbelton/proofkin/issues/4421)). Conventions are trusted for

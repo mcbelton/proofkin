@@ -500,6 +500,7 @@ mod tests {
             images: Vec::new(),
             offers: Vec::new(),
             questions: Vec::new(),
+            for_schedule: false,
             agents: Default::default(),
         }
     }

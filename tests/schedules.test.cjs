@@ -3,8 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { document, Node, $, fire, mount } = require("./fake-page.cjs");
-const { loadApp, statement } = require("./app-loader.cjs");
+const { document, Node, $, fire, mount, newEvent } = require("./fake-page.cjs");
+const { loadApp, slice, statement } = require("./app-loader.cjs");
 
 process.env.TZ = "America/Los_Angeles";
 const index = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "utf8");
@@ -487,9 +487,281 @@ async function check() {
   assert.equal($("#schedule-form").hasAttribute("data-saved"), false);
 }
 
+const settled = () => new Promise(setImmediate);
+
+/** Wires the dialog as the page does, with its discard guard (`asked` gets its questions). */
+function wireDialog(asked = []) {
+  $("#schedule-form").requestSubmit = () => $("#schedule-form").dispatchEvent(newEvent("submit"));
+  app.confirmDialog = async ({ title }) => {
+    asked.push(title);
+    return false;
+  };
+  vm.runInContext(slice('onDialogReady("#schedule-dialog"', 'onDialogReady("#confirm-dialog"'), app);
+  app.guardDialog(dialog);
+}
+
+const SIGNED = "note @worker Read README.md\nconfirm after note approve @me Is it right?";
+const WAIT = "Step confirm waits for a person to approve it in every run.";
+const TO_MODEL = "Step confirm goes to the boss's model: no person signs it off.";
+/** An agent that holds a plan with `approve @me` until its waits are confirmed, unless it
+ * `holds` none, and answers `delegated`; the bodies it was asked to save. */
+function holdingAgent({ delegated, warnings, holds = true } = {}) {
+  const sent = [];
+  app.api = async (url, init) => {
+    if (url === "/api/schedule-check") return {};
+    if (url === "/api/schedule-preview") return { ok: true, time_zone: zone, parts, next };
+    const body = JSON.parse(init.body);
+    sent.push(body);
+    if (body.name === "bad name") throw Object.assign(new Error("Not a name."), { status: 400, body: { field: "name" } });
+    if (holds && (body.plan ?? schedule.plan).includes("approve @me") && !body.confirm_waits) {
+      throw Object.assign(new Error("The plan waits for a person."), {
+        status: 400, body: { waits: [{ step: "confirm", warning: WAIT }], delegated, warnings },
+      });
+    }
+    return { schedules: [{ ...schedule, name: body.name ?? schedule.name }], delegated, warnings, time_zone: zone };
+  };
+  return sent;
+}
+
+async function waits() {
+  const asked = [];
+  wireDialog(asked);
+  const box = $("#schedule-waits");
+  const anyway = $("#schedule-anyway");
+  const offered = () => !$("#schedule-anyway-field").hidden;
+  const press = async (button) => {
+    button.focus();
+    await fire(button, "click");
+    await settled();
+  };
+  const save = async () => {
+    await fire($("#schedule-form"), "submit");
+    await settled();
+  };
+  const open = async (plan, edit) => {
+    composer.value = plan;
+    app.openScheduleDialog(edit);
+    await settled();
+  };
+  toasts.length = 0;
+  drafts.length = 0;
+  $("#when-repeat").value = "daily";
+  $("#when-time").value = "09:00";
+
+  // A plan with no such step is saved at once.
+  let sent = holdingAgent();
+  await open(schedule.plan);
+  name.value = "plain";
+  await save();
+  assert.equal(dialog.open, false);
+  assert.equal(sent.length, 1);
+  assert.ok(!("confirm_waits" in sent[0]));
+
+  // Held: the warning names the step, what was entered stays, and nothing is saved.
+  sent = holdingAgent({ delegated: [{ step: "review", warning: "Step review goes to the boss's model." }], warnings: [WAIT, "away isn't connected."] });
+  drafts.length = 0;
+  await open(SIGNED);
+  assert.ok(!offered());
+  name.value = "nightly";
+  await fire(name, "input");
+  await save();
+  assert.ok(dialog.open);
+  assert.equal(name.value, "nightly");
+  assert.deepEqual(box.querySelectorAll("li").map((li) => li.textContent), [WAIT, "Step review goes to the boss's model."]);
+  assert.match(box.textContent, /isn't scheduled yet.*For your information, these don't wait for a person/);
+  assert.equal($("#schedule-warning").textContent, "away isn't connected.", "a warning shows once");
+  assert.equal($("#schedule-error").textContent, "");
+  assert.deepEqual(drafts, []);
+  // Announced, with its button outside what is announced, and described by it.
+  assert.equal(box.getAttribute("role"), "alert");
+  assert.ok(offered());
+  assert.ok(!box.contains(anyway));
+  assert.equal(anyway.localName, "button");
+  assert.equal(anyway.getAttribute("type"), "button", "Enter in a field never confirms");
+  assert.equal(anyway.getAttribute("aria-describedby"), box.id);
+  assert.equal(anyway.textContent, "Schedule anyway");
+
+  // Cancel asks before it drops what was held; Schedule asks for the confirmation again.
+  await press($("#schedule-cancel"));
+  assert.deepEqual(asked, ["Discard this schedule?"]);
+  assert.ok(dialog.open);
+  await save();
+  assert.ok(sent.every((body) => !("confirm_waits" in body)));
+  assert.ok(dialog.open && offered());
+
+  // A changed plan asks again, though the last one's confirmation was on show.
+  composer.value = `${SIGNED} Really?`;
+  await press(anyway);
+  assert.equal(sent.at(-1).plan, composer.value);
+  assert.ok(!("confirm_waits" in sent.at(-1)));
+  assert.ok(dialog.open && offered());
+
+  // Another refusal shows as before, by its field, and leaves the confirmation.
+  name.value = "bad name";
+  await press(anyway);
+  assert.equal($("#schedule-error").textContent, "Not a name.");
+  assert.equal(document.activeElement, name);
+  assert.ok(offered());
+
+  // Only Schedule anyway confirms, once however often it is pressed.
+  name.value = "nightly";
+  const before = sent.length;
+  const answer = app.api;
+  let go;
+  app.api = async (...args) => {
+    await new Promise((resolve) => { go = resolve; });
+    return answer(...args);
+  };
+  await press(anyway);
+  assert.equal(anyway.textContent, "Saving…");
+  await press(anyway);
+  await press($("#schedule-submit"));
+  await save();
+  go();
+  await settled();
+  assert.equal(sent.length, before + 1);
+  assert.equal(sent.at(-1).confirm_waits, true);
+  assert.deepEqual(drafts, [`${SIGNED} Really?`]);
+  assert.match($("#schedule-h").textContent, /^Scheduled 'nightly'/);
+  assert.equal(box.textContent, "");
+  assert.ok(!offered());
+  await press($("#schedule-cancel"));
+  assert.equal(dialog.open, false, "Done closes without asking");
+
+  // Editing: the plan it is replaced with is held, and choosing the old plan again clears it.
+  sent = holdingAgent();
+  await open(SIGNED, schedule);
+  $("#schedule-replan").checked = true;
+  await fire($("#schedule-replan"), "change");
+  await save();
+  assert.match(box.textContent, /Your changes aren't saved yet/);
+  assert.equal(anyway.textContent, "Save anyway");
+  $("#schedule-replan").checked = false;
+  await fire($("#schedule-replan"), "change");
+  assert.equal(box.textContent, "");
+  assert.ok(!offered());
+  $("#schedule-replan").checked = true;
+  await fire($("#schedule-replan"), "change");
+  await save();
+  assert.ok(!("confirm_waits" in sent.at(-1)), "a changed plan asks again");
+  await press(anyway);
+  assert.deepEqual(sent.at(-1), { when: "daily 09:00", plan: SIGNED, confirm_waits: true });
+  assert.equal(dialog.open, false);
+}
+
+async function delegated() {
+  wireDialog();
+  const sent = holdingAgent({ delegated: [{ step: "confirm", warning: TO_MODEL }], holds: false });
+  composer.value = SIGNED;
+  app.openScheduleDialog();
+  name.value = "nightly";
+  await fire($("#schedule-form"), "submit");
+  await settled();
+  assert.equal(sent.length, 1);
+  assert.ok(!("confirm_waits" in sent[0]));
+  assert.match($("#schedule-h").textContent, /^Scheduled 'nightly'/);
+  assert.equal($("#schedule-warning").textContent, TO_MODEL);
+  assert.equal($("#schedule-warning").getAttribute("role"), "status");
+  assert.ok($("#schedule-anyway-field").hidden);
+  assert.equal($("#schedule-waits").textContent, "");
+  assert.equal($("#schedule-cancel").textContent, "Done");
+  dialog.close();
+}
+
+async function draft() {
+  wireDialog();
+  mount(index, "form", 'class="plan-describe" id="plan-describe"');
+  for (const [tag, id] of [["textarea", "plan-editor-text"], ["section", "plan-editor-page"], ["button", "schedule-open"],
+    ["h1", "plan-editor-h"], ["p", "plan-editor-what"], ["p", "plan-editor-error"], ["div", "plan-editor-check"]]) {
+    const node = document.createElement(tag);
+    node.setAttribute("id", id);
+    document.body.append(node);
+  }
+  $("#plan-editor-page").hidden = true;
+  Object.assign(app, { HTMLElement: Node, setInterval() {}, clearInterval() {}, Event: function Event(type) { return newEvent(type); } });
+  vm.runInContext([...["let tracker = null;", "let planDrafting", "let draftListState", "let draftTree"].map(statement),
+    slice('$("#plan-describe").addEventListener("submit"', '$("#plan-draft-cancel")'),
+    slice('$("#plan-editor-page").addEventListener("close"', '$("#plan-editor-run").addEventListener')].join("\n"), app);
+  loadUi("plan-text.js");
+  const sent = [];
+  Object.assign(app, {
+    api: async (url, init) => {
+      if (url === "/api/plans/draft/defaults") return { model: null, effort: "high", usual: [] };
+      if (url !== "/api/plans/draft") return {};
+      if (!init) return { providers: [{ provider: "copilot", model: "planner-1" }], tracker: null, github_signed_in: false };
+      sent.push(JSON.parse(init.body));
+      return { plan: schedule.plan, problems: [], provider: "copilot", model: "planner-1", effort: null, tries: 1 };
+    },
+    confirmDialog: async () => true,
+    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }), runsAt: () => null },
+    renderPlanDraftModels() {}, syncPlanDraftImages() {}, planDraftImages: () => null, showPlanHint() {},
+    renderPlanExplain() {}, schedulePlanCheck() {}, syncEditorModels() {}, syncEditorKind() {},
+    editorTrack: { sync() {} }, PLAN_SUGGEST_SOURCES: {},
+    planBuilder: {
+      view: () => "text", reset() {}, active: () => false,
+      setView: (view, { focus = true } = {}) => { if (view === "describe") app.showPlanDescribe({ focus }); },
+    },
+  });
+  const drafting = async () => {
+    await settled();
+    $("#plan-draft-goal").value = "Summarize the open issues";
+    await fire($("#plan-describe"), "submit");
+    return sent.at(-1);
+  };
+
+  composer.value = schedule.plan;
+  // The fake page's dataset has no delete, which opening on an edited schedule before relies on.
+  name.removeAttribute("data-edit");
+  app.openScheduleDialog();
+  assert.ok(!$("#schedule-draft-field").hidden);
+  name.value = "nightly";
+  await fire($("#schedule-draft"), "click");
+  assert.equal(dialog.open, false);
+  assert.equal($("#plan-editor-page").hidden, false);
+  assert.equal($("#plan-draft-for-schedule").hidden, false);
+  assert.equal((await drafting()).for_schedule, true);
+  assert.equal((await drafting()).for_schedule, true, "drafted again before the editor closes");
+  app.planEditorClose();
+  assert.equal(document.activeElement, $("#schedule-open"));
+  app.openScheduleDialog();
+  assert.equal(name.value, "nightly");
+  dialog.close();
+
+  app.openPlanDraft();
+  assert.equal($("#plan-draft-for-schedule").hidden, true);
+  assert.ok(!("for_schedule" in await drafting()), "a draft started elsewhere isn't for a schedule");
+  app.planEditorClose();
+  app.openScheduleDialog(schedule);
+  assert.ok($("#schedule-draft-field").hidden, "only a new schedule offers a draft");
+  dialog.close();
+
+  // The Graph view's own Describe drafts for a schedule too, in the same visit only.
+  for (const id of ["plan-editor-body", "plan-editor-tip", "plan-editor-graph", "plan-view", "plan-builder"]) {
+    const node = document.createElement("div");
+    node.setAttribute("id", id);
+    document.body.append(node);
+  }
+  let graph;
+  const builder = loadApp({ document, Node, state: {}, planText: {}, localStorage: { setItem() {} },
+    planDesigner: { problemsOn: () => [], mount: (_, how) => {
+      graph = how;
+      return { draw() {} };
+    } } });
+  Object.assign(builder, { api: app.api, planEditorViewShown() {}, checkPlan: async () => {} });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "plan-builder.js"), "utf8"), builder, { filename: "plan-builder.js" });
+  vm.runInContext('planBuilder.setView("graph", { focus: false })', builder);
+  builder.setPlanDraftForSchedule(true);
+  await graph.describe("Summarize");
+  assert.deepEqual(sent.at(-1), { goal: "Summarize", for_schedule: true });
+  builder.setPlanDraftForSchedule(false);
+  await graph.describe("Summarize");
+  assert.deepEqual(sent.at(-1), { goal: "Summarize" });
+}
+
 (async () => {
-  for (const section of process.argv[2] ? [process.argv[2]] : ["times", "live", "focus", "fields", "check", "claimless"]) {
-    await ({ times, live, focus, fields, check, claimless })[section]();
+  const sections = { times, live, focus, fields, check, claimless, waits, delegated, draft };
+  for (const section of process.argv[2] ? [process.argv[2]] : Object.keys(sections)) {
+    await sections[section]();
     console.log(`ok: ${section}`);
   }
 })();

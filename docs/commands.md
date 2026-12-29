@@ -124,7 +124,10 @@ Choose the profile with `--profile NAME`. Each list says when it has nothing to 
   `schedule add` when the list is empty. For **Run now** and **Edit**, use
   **Schedules** in the web UI. **Run now** asks the running agent to start the plan so
   it can prevent overlapping runs. **Edit** keeps the last run; `schedule add` with the
-  same name replaces the schedule instead.
+  same name replaces the schedule instead. A plan with a step that waits for a person (a
+  sign-off by someone, or a merge held or left to the owner) stalls its schedule, which skips its
+  slots meanwhile, so `schedule add` refuses it and names the step unless you pass
+  `--confirm-waits`. A sign-off the profile delegates to the boss's model doesn't need it.
 - `proofkin monitor add|list|remove` manages checks that run regularly. An empty
   `monitor list` points to `monitor add`. Pass the check's name, not its command:
   `--check health` selects the check defined by `proofkin share add … --check health=COMMAND`.

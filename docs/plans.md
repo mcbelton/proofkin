@@ -2655,7 +2655,8 @@ asks for the one change its question proposes, as in “Should I drop step docs?
 missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
 `dropped_part` warning stays until you restore that step, claim, `wait:` or `project:`
-line, or limit. What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
+line, or limit. What you remove yourself adds none, nor do the claims and sign-offs a redraft
+from [**Schedule…**](#scheduled-plans) leaves out. A team plan shows them in the approval request. They don't cause
 a retry or block **Run plan**. The separate `// decision:` check above still reports
 changed decisions, even ones you asked to change.
 
@@ -3105,7 +3106,8 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 - **Activity log** (#2783): each step keeps a short log by round and attempt, one timestamped
   line per key event: a file edited (its path, `+n/−m`), a command or test and how it ended, a
   check and its result, a missing or failed tool (such as the checks tool), and a commit made
-  or pushed. Never diffs or output, and redacted like the run record. Each attempt keeps its
+  or pushed. A failed command also keeps [why it failed](plan-view-data.md#why-a-command-failed).
+  Never diffs or other output, and redacted like the run record. Each attempt keeps its
   newest 200 lines and says how many it left out. The boss keeps it in
   `runs/<run>/activity.json`, so it stays through the step's checks, after it ends, after a
   restart and in a run that resumes it. The step's card shows its latest 3 events, newest
@@ -3553,7 +3555,7 @@ weekday-morning review of what changed, an hourly end-to-end check through a pee
 run is an ordinary [evidence run](evidence-driven-development.md).
 
 ```powershell
-proofkin schedule add nightly-learn --when "daily 02:00" --playbook learn --set peer=alice --profile boss
+proofkin schedule add nightly-learn --when "daily 02:00" --playbook learn --set peer=alice --confirm-waits --profile boss
 proofkin schedule add smoke --when "every 1h" --plan smoke.plan --profile boss
 proofkin schedule list --profile boss          # next run, last verdict and earlier results
 proofkin schedule pause smoke --profile boss   # resume / remove
@@ -3605,6 +3607,32 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   `proofkin schedule list` show the last skipped run and why ("Skipped 21:41: the run before
   was still going"). If the agent missed one or more slots while off, it runs the plan
   **once** at startup. A late start doesn't shift later slots.
+- **A run that waits for a person stalls the schedule.** While a run waits, every later slot
+  is skipped, so a plan with a step that waits for someone would run once and then wait for
+  that person again and again. These steps wait:
+  - a sign-off (`approve @…`), unless it is an `approve @me` that the profile delegates to the
+    boss's model. One kept for you, such as with `delegate=off`, still waits;
+  - a `pr` step whose merge is left to you, by `merge=owner` or because
+    [**Merge pull requests automatically**](#what-the-boss-does-by-itself) is off, as it is by default;
+  - a `pr` step that starts with its merge held (`merge=hold`).
+
+  Such a plan is **refused until you confirm it**, with a warning for each step, for example
+  "each run waits for your sign-off in step confirm, and the schedule skips its slots
+  meanwhile". **Schedule…** keeps what you entered and offers **Schedule anyway** (**Save
+  anyway** when you change the plan of a schedule), and asks again if the plan changes after
+  the warning. The API takes `confirm_waits: true`, and `proofkin schedule add` takes
+  `--confirm-waits`. The `learn` playbook in the example above ends with your sign-off, so it
+  needs the flag. A delegated sign-off needs no confirmation: a warning says that it goes to
+  the boss's model. Schedules you already have keep running, and changing only their times
+  asks nothing.
+- **A plan drafted for a schedule has no sign-off and no claims.** When you draft it from
+  **Schedule…**, or your words say it of the plan itself ("a plan for a schedule", "this plan
+  runs every hour"), the drafter adds neither, except
+  your sign-off that an `@workiq apply=` step needs. When only your words said so, the draft has
+  a warning that its sign-offs and claims were left out, and a redraft still names each one the
+  plan before it had. A goal about something else that runs every hour, or about a release
+  schedule, keeps them.
+  Claims are optional in a plan: the plan check doesn't require them.
 - After a [restart](#a-scheduled-run-that-was-going-when-the-agent-restarted), a recovered
   run still holds its schedule. **Run now** is refused and due times are skipped until it
   ends. Its result, including a cancellation or failure, belongs to that schedule alone,
@@ -3621,6 +3649,9 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   running web UI, or with one from an older release, the CLI uses the saved profile and
   allowlist. A peer's folders and
   checks can only be verified when the peer is connected.
+- **Draft a plan for this schedule…**, in the **Schedule…** dialog, opens the plan editor on
+  **Describe**. The draft request tells the drafter the plan is for a schedule, until you close
+  the editor. The name and time you picked are there when you press **Schedule…** again.
 - The plan is checked again before each run. If it can't start (say a peer it
   needs is still reconnecting after a restart), it is tried again every 2 minutes for an
   hour, then recorded as **missed** with the reason, and the schedule counts on from then.

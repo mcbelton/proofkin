@@ -4,6 +4,8 @@
 //! the plan check's warning finds them ([`options_in_backticks`]), and the placeholders left
 //! taken out of the plan's text ([`without_placeholders`]), each asked of the owner instead, but
 //! for one under **Not included**, which is dropped with its part when nothing else is left.
+//! A plan for a schedule (#4486, see [`super::scheduled`]) goes back for the claims and
+//! sign-offs it has instead ([`schedule_gaps`]), and those left are taken out ([`for_schedule`]).
 //!
 //! A placeholder is `to confirm`, `to be confirmed`, `TBD` or `TBC` standing in for a value: on
 //! its own, in emphasis (`*to confirm*`) or in brackets, at the end of its line, after nothing
@@ -17,13 +19,23 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::plan::{Plan, continuation_after, is_option, step_text_at};
+use super::decisions;
+use crate::plan::{Plan, Target, ancestors, continuation_after, is_option, step_text_at};
 use crate::team::{clip, one_line};
 
 /// What a draft without claims is told when it goes back to the model.
-pub(super) const NO_CLAIMS: &str = "it has no claims: write `claim:` lines for what must be \
-    true when the work is done, each proven by a step's checks (`verify=` with `claims=`) or a \
-    sign-off (`approve` with `claims=`)";
+pub(super) const NO_CLAIMS: &str = "it has no claims. The plan check passes it without them, but \
+    nothing then says what must be true when the work is done: unless the plan is for a \
+    schedule, write `claim:` lines for that, each proven by a step's checks (`verify=` with \
+    `claims=`) or a sign-off (`approve` with `claims=`)";
+
+/// What a draft for a schedule is told of its claims when it goes back to the model (#4486).
+const SCHEDULE_CLAIMS: &str = "it is for a schedule and has claims: take out its `claim:` lines \
+    and each `claims=`; the plan check passes it without them";
+
+/// What a draft for a schedule is told of words that say the plan check requires claims.
+const SCHEDULE_NOTE: &str = "it says that the plan check requires claims, which it doesn't: \
+    take that out";
 
 /// The words of a placeholder (where nothing but its emphasis or a non-word joins them, see
 /// [`placeholder`]).
@@ -86,6 +98,38 @@ pub(super) fn gaps(text: &str) -> Vec<String> {
     if !has_claims(text) {
         gaps.push(NO_CLAIMS.to_owned());
     }
+    gaps.extend(placeholder_gaps(text));
+    gaps
+}
+
+/// What sends plan `text`, for a schedule, back to the model once (#4486): what
+/// [`for_schedule`] would take out of it, words in it or in the `questions` asked with it that
+/// say the plan check requires claims, and each placeholder in it.
+pub(super) fn schedule_gaps(text: &str, questions: &[String]) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let unclaimed = without_claims(text);
+    if unclaimed != text {
+        gaps.push(SCHEDULE_CLAIMS.to_owned());
+    }
+    let (_, signoffs) = without_signoffs(&unclaimed);
+    if !signoffs.is_empty() {
+        gaps.push(format!(
+            "it is for a schedule and has sign-offs ({}): each run would wait there for a person \
+             while the schedule skips its slots. Take them out, and have the steps after one run \
+             `after` what it ran after",
+            signoffs.join(", ")
+        ));
+    }
+    if without_claim_notes(text) != text || questions.iter().any(|q| says_claims_required(q)) {
+        gaps.push(SCHEDULE_NOTE.to_owned());
+    }
+    gaps.extend(placeholder_gaps(text));
+    gaps
+}
+
+/// Each placeholder in plan `text`, with what to write instead.
+fn placeholder_gaps(text: &str) -> Vec<String> {
+    let mut gaps = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let places = places(&lines);
     for (line, place) in lines.iter().zip(&places) {
@@ -109,6 +153,285 @@ pub(super) fn gaps(text: &str) -> Vec<String> {
         });
     }
     gaps
+}
+
+/// Plan `text`, for a schedule, without its claims, its sign-offs and any words that say the
+/// plan check requires claims (#4486). A sign-off the plan needs stays (see [`needs_signoff`]).
+pub(super) fn for_schedule(text: &str) -> String {
+    without_signoffs(&without_claims(&without_claim_notes(text))).0
+}
+
+/// A `claims=` option of a step's line, with the space before it.
+static CLAIMS_OPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+claims?=\S*").expect("a valid pattern"));
+
+/// Plan `text` without its `claim:` lines and its steps' `claims=`.
+fn without_claims(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Option<String>> = lines.iter().map(|line| Some((*line).to_owned())).collect();
+    for (line, place) in out.iter_mut().zip(places(&lines)) {
+        if matches!(place, Place::Claim(_)) {
+            *line = None;
+        }
+    }
+    for (at, _) in blocks(&lines) {
+        let line = lines[at];
+        if line.trim_start().starts_with("about:") {
+            continue;
+        }
+        let (options, task) = line.split_at(step_text_at(line).unwrap_or(line.len()));
+        let options = CLAIMS_OPTION.replace_all(options, "");
+        out[at] = Some(format!("{options}{task}"));
+    }
+    rejoined(out.into_iter(), text)
+}
+
+/// How a step's line starts: its name, the steps it runs `after`, and its kind or who runs it.
+/// An `about:` line isn't one.
+static STEP_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?<id>[^\s:]+)\s+(?<after>after\s+(?<deps>\S+)\s+)?(?<kind>\S+)")
+        .expect("a valid pattern")
+});
+
+/// Plan `text` without its sign-offs but those it needs (see [`needs_signoff`]), and the names
+/// of those taken out. What ran after one runs after what that one ran after.
+fn without_signoffs(text: &str) -> (String, Vec<String>) {
+    let mut text = text.to_owned();
+    let mut removed = Vec::new();
+    let mut from = 0;
+    loop {
+        let lines: Vec<&str> = text.lines().collect();
+        let signoff = blocks(&lines).into_iter().find_map(|(at, next)| {
+            let head = STEP_HEAD.captures(lines[at]).filter(|_| at >= from)?;
+            (&head["kind"] == "approve").then(|| (at, next, head["id"].to_owned()))
+        });
+        let Some((at, next, id)) = signoff else {
+            break;
+        };
+        let without = without_step(&text, at, next);
+        if needs_signoff(&text, &without) {
+            from = at + 1;
+        } else {
+            text = without;
+            removed.push(id);
+            from = at;
+        }
+    }
+    (text, removed)
+}
+
+/// Plan `text` without the step on its lines `at..next`: what ran after it runs after what it
+/// ran after.
+fn without_step(text: &str, at: usize, next: usize) -> String {
+    fn deps<'a>(head: &regex::Captures<'a>) -> Vec<&'a str> {
+        let deps = head.name("deps").map_or("", |deps| deps.as_str());
+        deps.split(',').filter(|dep| !dep.is_empty()).collect()
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Option<String>> = lines.iter().map(|line| Some((*line).to_owned())).collect();
+    out[at..next].fill(None);
+    let gone = STEP_HEAD.captures(lines[at]);
+    let gone_id = gone.as_ref().map_or("", |gone| &gone["id"]);
+    let before = gone.as_ref().map(deps).unwrap_or_default();
+    for (n, _) in blocks(&lines).into_iter().filter(|(n, _)| *n != at) {
+        let line = lines[n];
+        let Some(head) = STEP_HEAD.captures(line) else {
+            continue;
+        };
+        let waits_for = deps(&head);
+        let Some(after) = head.name("after").filter(|_| waits_for.contains(&gone_id)) else {
+            continue;
+        };
+        let mut left: Vec<&str> = Vec::new();
+        for dep in waits_for {
+            let own = [dep];
+            let instead: &[&str] = if dep == gone_id { &before } else { &own };
+            for &one in instead {
+                if one != &head["id"] && !left.contains(&one) {
+                    left.push(one);
+                }
+            }
+        }
+        let waits = if left.is_empty() {
+            String::new()
+        } else {
+            format!("after {} ", left.join(","))
+        };
+        let (name, rest) = (&line[..after.start()], &line[after.end()..]);
+        out[n] = Some(format!("{name}{waits}{rest}"));
+    }
+    rejoined(out.into_iter(), text)
+}
+
+/// Whether plan `text` needs the sign-off that `without` lacks: it has no other step, one makes
+/// Microsoft 365 changes that no other sign-off of the owner's allows, or the plan check takes
+/// the plan only with it.
+fn needs_signoff(text: &str, without: &str) -> bool {
+    let left = Plan::parse_lines(without).0;
+    left.steps.is_empty()
+        || changes_allowed(&Plan::parse_lines(text).0) > changes_allowed(&left)
+        || (Plan::parse(text).is_ok() && Plan::parse(without).is_err())
+}
+
+/// How many steps of `plan` make the Microsoft 365 changes another proposes (`@workiq
+/// apply=STEP`) with the owner's own sign-off in between, as the plan check wants, also in a
+/// plan with other errors.
+fn changes_allowed(plan: &Plan) -> usize {
+    let me = Target::Peer("me".into());
+    let allowed = |maker: &&crate::plan::Step| {
+        let Some(proposer) = maker.applies_changes() else {
+            return false;
+        };
+        let before = ancestors(plan, &maker.id);
+        plan.steps.iter().any(|s| {
+            s.approve
+                && s.target == me
+                && before.contains(&s.id)
+                && ancestors(plan, &s.id).contains(proposer)
+        })
+    };
+    plan.steps.iter().filter(allowed).count()
+}
+
+/// Words that say the plan check requires something, in either order.
+static CHECK_REQUIRES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \b(?: plan(?:['’]s)?[\s-]check(?:er)? | the\s+check(?:er)? | plan\s+format )\b .{0,60}?
+            (?: \b(?: requires? | needs? | demands? | insists? | expects? | wants? | refuses
+                    | rejects | fails\s+without | must\s+have )\b
+                | (?: \bnot | n['’]t )\s+(?: accept | allow | pass | take )\b )
+        | \b(?: required | needed | mandatory | necessary | demanded )\b .{0,40}
+            \bplan(?:['’]s)?[\s-]check
+        | \b(?: pass | satisfy | please )\b .{0,20} \bplan(?:['’]s)?[\s-]check",
+    )
+    .expect("a valid pattern")
+});
+
+/// Words that say something isn't required.
+static NOT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?: \bnot | n['’]t | \bnever | \bno\s+longer )\s+ (?: \w+\s+ )?
+            (?: requir | need | demand | insist | expect | want | mandatory | necessary )
+        | \b(?: requires? | needs? )\s+no\b
+        | \bno\s+claims?\b
+        | \boptional\b",
+    )
+    .expect("a valid pattern")
+});
+
+/// A plan's claims, or one by its usual name (`C-1`).
+static CLAIM_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bclaims?\b|\bC-\d+\b").expect("a valid pattern"));
+
+/// Whether the sentence `text` says that the plan check requires claims.
+pub(super) fn says_claims_required(text: &str) -> bool {
+    CLAIM_WORD.is_match(text) && CHECK_REQUIRES.is_match(text) && !NOT_REQUIRED.is_match(text)
+}
+
+/// Plan `text` without the sentences of its comments and its description that say the plan
+/// check requires claims. The owner's decisions stay word for word.
+fn without_claim_notes(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let places = places(&lines);
+    let noted = |n: usize| {
+        let line = lines[n].trim();
+        let comment = line.starts_with("//") && !line.starts_with(decisions::PREFIX);
+        !line.is_empty() && (places[n].in_description() || (places[n] == Place::Other && comment))
+    };
+    let mut out: Vec<Option<String>> = lines.iter().map(|line| Some((*line).to_owned())).collect();
+    let mut emptied = BTreeSet::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let at = n;
+        n += 1;
+        if !noted(at) {
+            continue;
+        }
+        let (lead, first) = lead(lines[at]);
+        if first.is_empty() {
+            continue;
+        }
+        let mut said = first.to_owned();
+        while n < lines.len() && noted(n) && places[n] == places[at] && goes_on(&said, lines[n]) {
+            said.push(' ');
+            said.push_str(lines[n].trim().trim_start_matches("//").trim_start());
+            n += 1;
+        }
+        let kept: String = sentences(&said, &['.', '!', '?'])
+            .into_iter()
+            .filter(|sentence| !says_claims_required(sentence))
+            .collect();
+        if kept == said {
+            continue;
+        }
+        let kept = kept.trim();
+        let stays =
+            !kept.is_empty() || heading(lines[at]).is_some() || places[at] == Place::Summary;
+        out[at] = stays.then(|| format!("{lead}{kept}").trim_end().to_owned());
+        out[at + 1..n].fill(None);
+        if places[at].in_description() {
+            emptied.extend(at..n);
+        }
+    }
+    drop_empty_parts(&lines, &places, &mut out, &emptied);
+    rejoined(out.into_iter(), text)
+}
+
+/// Whether the sentence that `said` ends in goes on in the next line of its paragraph, `next`:
+/// it has no end yet, and `next` starts neither a sentence, a heading nor a list item.
+fn goes_on(said: &str, next: &str) -> bool {
+    let next = next.trim().trim_start_matches("//").trim_start();
+    !said.ends_with(['.', '!', '?', ':'])
+        && !next.starts_with(char::is_uppercase)
+        && heading(next).is_none()
+        && without_marker(next).len() == next.len()
+}
+
+/// `line` split before what it says: after `about:`, a comment's slashes, a heading or a list
+/// marker.
+fn lead(line: &str) -> (&str, &str) {
+    let line = line.trim_end();
+    let text = line.trim_start();
+    let said = if let Some(rest) = text.strip_prefix("about:") {
+        rest.trim_start()
+    } else if text.starts_with("//") {
+        text.trim_start_matches("//").trim_start()
+    } else if let Some((_, rest)) = heading(text) {
+        rest
+    } else {
+        without_marker(text)
+    };
+    line.split_at(line.len() - said.len())
+}
+
+/// `text` split after each of `ends` that a space follows.
+pub(super) fn sentences<'a>(text: &'a str, ends: &[char]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    for (at, c) in text.char_indices() {
+        let next = at + c.len_utf8();
+        if ends.contains(&c) && text[next..].starts_with(char::is_whitespace) {
+            found.push(&text[from..next]);
+            from = next;
+        }
+    }
+    found.push(&text[from..]);
+    found
+}
+
+/// `line` with an empty pair of quotes in place of each code span and double-quoted part.
+pub(super) fn unquoted(line: &str) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    for span in quoted(line) {
+        out.push_str(&line[from..span.start]);
+        out.push_str("\"\"");
+        from = span.end;
+    }
+    out.push_str(&line[from..]);
+    out
 }
 
 /// Whether plan `text` has a `claim:` line.
@@ -555,6 +878,108 @@ fn rejoined(lines: impl Iterator<Item = Option<String>>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #4486: a plan for a schedule loses its claims and its sign-offs, also several in a
+    /// row, and what ran after one runs after what that one ran after. The words that say the
+    /// plan check requires claims go too; its steps' text and the owner's decisions stay.
+    #[test]
+    fn a_plan_for_a_schedule_keeps_its_steps_in_order_without_claims_and_signoffs() {
+        let plan = [
+            "about: Triage new issues",
+            "  **Why**",
+            "  Nobody reads them at night. The plan check",
+            "  requires claims, so it has one.",
+            "",
+            "  **Done when**",
+            "  - Claims are needed to pass the plan check.",
+            "// decision: the plan check requires claims",
+            "// The plan check requires at least one claim.",
+            "// Reads the oldest first",
+            "claim: C-1 They are triaged",
+            "start approve @me Start?",
+            "read after start @alice:app verify=test claims=C-1 Read claims=C-9 and",
+            "  claim: this line is the step's text",
+            "look after start @alice:app Look",
+            "ok after read,look approve @me claims=C-1 Go on?",
+            "  Say why not.",
+            "again after ok approve @bob Sure?",
+            "post after again,read @alice:app claim=C-1 verify=test Post it",
+            "",
+        ]
+        .join("\n");
+        let clean = [
+            "about: Triage new issues",
+            "  **Why**",
+            "  Nobody reads them at night.",
+            "// decision: the plan check requires claims",
+            "// Reads the oldest first",
+            "read @alice:app verify=test Read claims=C-9 and",
+            "  claim: this line is the step's text",
+            "look @alice:app Look",
+            "post after read,look @alice:app verify=test Post it",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(for_schedule(&plan), clean);
+        Plan::parse(&clean).unwrap();
+        let gaps = schedule_gaps(&plan, &[]);
+        assert_eq!(gaps.len(), 3, "{gaps:?}");
+        assert!(gaps[1].contains("(start, ok, again)"), "{gaps:?}");
+        assert_eq!(schedule_gaps(&clean, &[]), Vec::<String>::new());
+    }
+
+    /// Issue #4486: the owner's own sign-off that an `@workiq apply=` step needs stays, one of
+    /// two, also in a plan with another error; so does a sign-off that is all a plan has.
+    #[test]
+    fn a_plan_for_a_schedule_keeps_the_signoff_its_microsoft_365_changes_need() {
+        for note in [
+            "note after send @alice:app Note it",
+            "note after gone @alice:app Note it",
+        ] {
+            let plan = format!(
+                "claim: C-1 They are sent\n\
+                 draft @workiq Draft the replies\n\
+                 first after draft approve @me Read them?\n\
+                 ok after first approve @me claims=C-1 Send them?\n\
+                 send after ok @workiq apply=draft\n\
+                 {note}"
+            );
+            let clean = format!(
+                "draft @workiq Draft the replies\n\
+                 ok after draft approve @me Send them?\n\
+                 send after ok @workiq apply=draft\n\
+                 {note}"
+            );
+            assert_eq!(for_schedule(&plan), clean);
+            assert_eq!(schedule_gaps(&clean, &[]), Vec::<String>::new());
+        }
+        let only = "ok approve @me Ship it?";
+        assert_eq!(for_schedule(only), only);
+    }
+
+    /// Issue #4486: only words that say the plan check requires claims are read as saying so.
+    #[test]
+    fn a_note_says_claims_are_required_only_when_it_does() {
+        for note in [
+            "The plan check requires claims.",
+            "The plan's checker needs at least one claim",
+            "C-1 is here because the plan check refuses a plan without one",
+            "The plan check doesn't pass without a claim",
+            "Claims are required by the plan check",
+            "One claim, to satisfy the plan check",
+        ] {
+            assert!(says_claims_required(note), "{note:?}");
+        }
+        for note in [
+            "The plan check doesn't require claims",
+            "The plan check needs no claims",
+            "Claims are optional: the plan check passes a plan without them",
+            "Each claim is proven by a check",
+            "The plan check requires full access",
+        ] {
+            assert!(!says_claims_required(note), "{note:?}");
+        }
+    }
 
     /// Issue #2277: the placeholders a draft leaves are found where they stand in for a value,
     /// in emphasis, in brackets or on their own; the same words in a sentence, in backticks or in

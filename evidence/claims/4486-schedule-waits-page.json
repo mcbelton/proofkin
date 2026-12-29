@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "schedule-waits-page",
+      "area": "squads",
+      "claim": "In the web UI's Schedule… dialog, a plan the agent holds because a step waits for a person isn't saved until the owner presses Schedule anyway: the dialog stays open with what was entered, announces each step's warning, and asks again when the plan changed. A sign-off delegated to a model asks for nothing: its warning shows with the saved schedule. A draft started from the dialog tells the agent it is for a schedule, and one started elsewhere doesn't (#4486).",
+      "tests": [
+        "ui::a_plan_that_waits_for_a_person_is_scheduled_only_once_its_warning_is_confirmed",
+        "ui::a_plan_whose_sign_off_is_delegated_is_scheduled_at_once_with_its_warning",
+        "ui::a_draft_started_from_the_schedule_dialog_says_it_is_for_a_schedule"
+      ]
+    }
+  ]
+}

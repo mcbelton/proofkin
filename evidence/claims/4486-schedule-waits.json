@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "SCH-WAITS-4486",
+      "area": "plans",
+      "claim": "A plan with a step that waits for a person (a sign-off, or a pull request whose merge is left to the owner or held) is saved in a schedule only once that is confirmed: with confirm_waits when a schedule is added or its plan is changed through the API, and with --confirm-waits for proofkin schedule add. Without it, the refusal names each such step and nothing is saved. The plan check runs first, an edit that keeps the saved plan needs no confirmation, and a plan with no such step is saved as before.",
+      "tests": [
+        "lib::schedule::a_plans_waits_for_a_person_follow_its_options_and_the_profiles_settings",
+        "ui::a_schedule_that_waits_for_a_person_is_saved_only_once_confirmed",
+        "ui::schedule_add_refuses_a_plan_that_waits_for_a_person_without_confirm_waits"
+      ]
+    },
+    {
+      "id": "SCH-WAITS-DELEGATED-4486",
+      "area": "plans",
+      "claim": "A sign-off the profile delegates to the boss's model, by the rule a run itself uses, needs no confirmation to be scheduled and is listed apart from the steps that wait. Someone else's sign-off, an owner merge, and a sign-off kept for the owner with delegate=off, delegate: off or because it approves Microsoft 365 changes still need it.",
+      "tests": [
+        "lib::plan::pull_requests::delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff",
+        "lib::schedule::a_plans_waits_for_a_person_follow_its_options_and_the_profiles_settings",
+        "ui::a_schedule_whose_sign_offs_are_delegated_is_saved_without_confirmation",
+        "ui::schedule_add_refuses_a_plan_that_waits_for_a_person_without_confirm_waits"
+      ]
+    }
+  ]
+}
