@@ -309,6 +309,37 @@ pub(super) async fn decline_lessons(
     Ok(Json(answer))
 }
 
+/// Has the boss follow linked repository `name`'s open lessons compaction at `url`, which it
+/// only watches, from its branch's head, as its owner asked here (#4460): audited. One it can't
+/// follow, as another boss's, is refused with the reason. The boss then looks at it at once,
+/// and it still merges only once its owner approves it.
+pub(super) async fn follow_lessons(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let url = body["url"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| bad_request("say which lessons compaction to follow in url"))?;
+    let profile = s.profile_now();
+    let repo = super::repo_skill::linked(&profile, &name)?;
+    let followed = repo_lessons::follow_compaction(&profile, &repo, url, &owner(&s)).await;
+    // A refusal can change it too: the boss drops one retargeted meanwhile.
+    lessons_changed(&s);
+    let notice = followed.map_err(|e| {
+        let why = repo_lessons::error_line(&format!("{e:#}"));
+        (StatusCode::CONFLICT, Json(json!({ "error": why })))
+    })?;
+    s.system("info", notice.clone());
+    if let Some(pull) = repo_lessons::open_pull(&profile, &repo).map_err(internal)? {
+        s.lessons.soon(&repo, &pull);
+    }
+    let Json(mut answer) = shown(&s, &profile, &repo)?;
+    answer["notice"] = json!(notice);
+    Ok(Json(answer))
+}
+
 #[derive(Deserialize)]
 struct HoldBody {
     held: bool,
@@ -1451,6 +1482,69 @@ mod tests {
         let (status, started) = boss.post(path, body).await;
         assert_eq!(status, 202, "{started}");
         assert_eq!(started["started"], true);
+    }
+
+    /// Issue #4460: Follow it, through the web UI's API, has the boss follow a compaction on
+    /// its own branch from the head GitHub has. The row's data gave the reason and offered it
+    /// before; afterwards it does neither, and nothing is approved.
+    #[tokio::test]
+    async fn follow_it_has_the_boss_follow_the_compaction_on_its_own_branch() {
+        let boss = super::super::images::tests::boss().await;
+        let profile = boss.server.shared.profile_now();
+        let watched = repo_lessons::watched_compaction(&profile, true).await;
+        let row = async || {
+            let (status, body) = boss.get("/api/lessons/pulls").await;
+            assert_eq!(status, 200, "{body}");
+            body["pulls"][0]["pull_request"].clone()
+        };
+        let before = row().await;
+        assert_eq!(before["unfollowed"], "head_moved");
+        assert_eq!(before["can_follow"], true);
+        assert_eq!(before["can_decline"], true);
+        let path = "/api/repos/app/lessons/follow";
+        assert_eq!(boss.post(path, json!({})).await.0, 400);
+
+        let (status, body) = boss.post(path, json!({"url": watched.url})).await;
+        assert_eq!(status, 200, "{body}");
+        let notice = body["notice"].as_str().unwrap();
+        assert!(notice.contains(&watched.head[..12]), "{notice}");
+        for pull in [body["pull_request"].clone(), row().await] {
+            for gone in ["can_follow", "can_decline", "unfollowed", "approved"] {
+                assert!(pull.get(gone).is_none(), "{gone}: {pull}");
+            }
+            assert_eq!(pull["own_branch"], true);
+        }
+        let pull = repo_lessons::open_pull(&profile, &watched.repo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pull.commit, watched.head);
+        let audit = std::fs::read_to_string(profile.audit_path()).unwrap();
+        assert!(audit.contains("followed again at"), "{audit}");
+    }
+
+    /// Issue #4460: the web UI's API doesn't offer to follow another boss's compaction, and
+    /// refuses to with the reason, leaving it as it was.
+    #[tokio::test]
+    async fn follow_it_is_refused_with_the_reason_for_another_bosss_compaction() {
+        let boss = super::super::images::tests::boss().await;
+        let profile = boss.server.shared.profile_now();
+        let watched = repo_lessons::watched_compaction(&profile, false).await;
+        let listed = async || boss.get("/api/repos/app/lessons").await.1["pull_request"].clone();
+        let before = listed().await;
+        assert_eq!(before["unfollowed"], "other_boss");
+        assert_eq!(before["can_decline"], true);
+        assert!(before.get("can_follow").is_none(), "{before}");
+
+        let path = "/api/repos/app/lessons/follow";
+        let (status, body) = boss.post(path, json!({"url": watched.url})).await;
+        assert_eq!(status, 409, "{body}");
+        let why = body["error"].as_str().unwrap();
+        assert!(why.starts_with("Another boss's compaction"), "{why}");
+        assert_eq!(listed().await, before);
+        let pull = repo_lessons::open_pull(&profile, &watched.repo)
+            .unwrap()
+            .unwrap();
+        assert!(pull.commit.is_empty());
     }
 
     /// A peer that shares a folder for the repair but doesn't serve Copilot, which runs its

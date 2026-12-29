@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4460-10",
+      "area": "pull-requests",
+      "claim": "Asked by its owner to follow its own compaction at a commit it didn't push, the boss first checks that commit as it checks a compaction it drafts: only the Lessons section changes, the skill shrinks, no lesson is added, and each changed line passes the lesson checks and cites only evidence of the lessons it replaces. Otherwise it refuses with the reason and changes nothing (#4460).",
+      "tests": [
+        "lib::repo_lessons::compaction::a_compaction_the_boss_did_not_draft_must_pass_the_checks_of_one_it_did",
+        "lib::repo_lessons::proposals::follow_it_refuses_a_head_that_fails_the_checks_of_a_drafted_compaction"
+      ]
+    }
+  ]
+}

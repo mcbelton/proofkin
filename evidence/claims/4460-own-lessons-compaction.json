@@ -1,0 +1,54 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4460-1",
+      "area": "pull-requests",
+      "claim": "The boss records the commit it pushed when it opens a lessons compaction and keeps it through later looks. A review thread or a failed check then gets a repair round limited to the lines the compaction rewrote, and the repaired head merges only once its owner approves it. Without any repair round, a push by someone else doesn't become the boss's commit (#4460).",
+      "tests": [
+        "lib::repo_lessons::proposals::an_opened_compaction_keeps_its_commit_and_gets_repairs_then_merges_once_approved",
+        "lib::repo_lessons::proposals::a_push_outside_a_repair_does_not_become_the_compactions_commit"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-2",
+      "area": "pull-requests",
+      "claim": "A lessons compaction recorded without its commit is followed again when the boss has a record of pushing its branch, in its store or its clone, and its head is the commit the boss pushed (#4460).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_compaction_without_its_commit_is_followed_again_at_the_commit_the_boss_pushed"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-3",
+      "area": "pull-requests",
+      "claim": "The boss doesn't follow its own compaction by itself at a head it can't show it pushed: the lessons data says that the head moved, and that the branch is the boss's. Asked by its owner, the boss follows the current head, which still needs the owner's approval to merge (#4460).",
+      "tests": [
+        "lib::repo_lessons::proposals::an_own_compaction_at_another_head_says_why_and_is_followed_only_when_its_owner_asks"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-4",
+      "area": "pull-requests",
+      "claim": "A compaction whose branch doesn't carry this boss's digest as a whole, or carries it without a record that this boss pushed that branch, or that the boss has none of its own to compare with, stays foreign with that reason, gets no repair round, and can't be followed at its owner's request (#4460).",
+      "tests": [
+        "lib::repo_lessons::proposals::another_bosss_compaction_stays_foreign_and_cannot_be_followed"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-5",
+      "area": "pull-requests",
+      "claim": "The web UI's API says why the boss doesn't follow an open lessons compaction and whether its owner can have it followed. Asked to, the boss follows one on its own branch from the head GitHub has, audited and without approving it; it refuses another boss's with the reason and leaves it as it was (#4460).",
+      "tests": [
+        "lib::ui::repo_lessons::follow_it_has_the_boss_follow_the_compaction_on_its_own_branch",
+        "lib::ui::repo_lessons::follow_it_is_refused_with_the_reason_for_another_bosss_compaction"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-4460-6",
+      "area": "web-ui",
+      "claim": "The Merging card's row of a lessons compaction the boss only watches says why, still links it on GitHub and offers Decline…. It offers Follow it, named with the pull request, only when the branch is this boss's. After a success the row shows the pull request as followed and takes the focus; after a refusal it shows the reason, or the list does once the row is gone (#4460).",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    }
+  ]
+}

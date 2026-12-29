@@ -1011,11 +1011,21 @@ fn on_round(
     Ok(())
 }
 
+/// What the boss read of a compaction at the head it checked, which its repair needs name.
+pub(super) struct Checked {
+    /// The lines the compaction rewrote, as they are at that head.
+    pub(super) rewritten: Vec<super::Lesson>,
+    pub(super) size_warning: String,
+}
+
 /// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
 /// `workers`, or none (it then waits for its owner, as before #2816): assigns it as the
 /// repository's repair setting says as it saves the assignment, or the round its owner `asked`
-/// for (#2889), waits for its worker, or stops (see the module's docs). What it said, and, when
-/// its owner asked, what became of their ask.
+/// for (#2889), waits for its worker, or stops (see the module's docs). A new round of a
+/// compaction, which `checked` is of, may change only the lines it rewrote as they are at the
+/// head that `needs` names; a rejoined one keeps those it was sent. What it said, and, when its
+/// owner asked, what became of their ask.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn needed(
     profile: &Profile,
     repo: &Repo,
@@ -1023,6 +1033,7 @@ pub(super) fn needed(
     workers: Option<&dyn Workers>,
     asked: Option<&RepairAsk>,
     needs: &Needs,
+    checked: Option<Checked>,
     now: u64,
 ) -> Result<Followed> {
     let Some(workers) = workers else {
@@ -1155,6 +1166,25 @@ pub(super) fn needed(
                 (Some((worker, round, head, task, rejoin)), told, answer)
             }
         };
+        let starts = matches!(&send, Some((.., rejoin)) if !rejoin);
+        // A round that goes on compares with the commit it started from.
+        let settled = open.repair.as_ref().is_some_and(|r| {
+            r.head == needs.head
+                && (starts || !matches!(r.state, RepairState::Assigned | RepairState::Running))
+        });
+        if let Some(checked) = checked.filter(|_| settled) {
+            // The round before may have pushed this head and ended while the boss looked, or
+            // been lost: saved with what the repair does next, or the next look would take the
+            // head for someone else's push (#4460).
+            if open.commit != needs.head {
+                open.commit = needs.head.clone();
+                open.size_warning = checked.size_warning;
+            }
+            store.compaction.pushed(&open.branch, &needs.head);
+            if starts {
+                open.rewritten = checked.rewritten;
+            }
+        }
         // Computed after a refused ask put its repair back as it was, as it then lets go of
         // nothing.
         let after = open
@@ -1326,8 +1356,14 @@ pub(crate) fn request(
             file: pull.file.clone(),
             head: head.to_owned(),
             round,
-            // Those it rejected left the pull request's lessons as it removed their lines.
-            lessons: pull.lessons.clone(),
+            // Those it rejected left the pull request's lessons as it removed their lines. A
+            // compaction has only the lines it rewrote.
+            lessons: if pull.compaction {
+                pull.rewritten.clone()
+            } else {
+                pull.lessons.clone()
+            },
+            exact: pull.compaction,
             last_refusal,
             asked,
         })),
@@ -1499,7 +1535,7 @@ pub fn waited(profile: &Profile, now: u64) -> Vec<(String, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
@@ -1556,7 +1592,7 @@ mod tests {
     /// The boss's peers, as a test sets them: who may repair, the others with what they miss,
     /// which tasks run, each assignment sent, and the task its round saved when each was sent.
     #[derive(Default)]
-    struct FakeWorkers {
+    pub(in crate::repo_lessons) struct FakeWorkers {
         eligible: Mutex<Vec<Worker>>,
         others: Mutex<Vec<Candidate>>,
         /// Those that may go on with a round they run, if not those eligible.
@@ -1567,18 +1603,23 @@ mod tests {
         reserved: std::sync::atomic::AtomicU64,
         released: Mutex<Vec<u64>>,
         /// The request each assignment sent, as its worker gets it ([`request`]).
-        requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
+        pub(in crate::repo_lessons) requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
     }
 
     impl FakeWorkers {
-        fn with(names: &[&str]) -> Self {
+        pub(in crate::repo_lessons) fn with(names: &[&str]) -> Self {
             let workers = Self::default();
             *workers.eligible.lock().unwrap() = names.iter().map(|name| worker(name)).collect();
             workers
         }
 
-        fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
+        pub(in crate::repo_lessons) fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
             self.sent.lock().unwrap().clone()
+        }
+
+        /// Task `task`, sent through another `FakeWorkers`, runs.
+        pub(in crate::repo_lessons) fn runs(&self, task: u64) {
+            self.live.lock().unwrap().insert(task);
         }
     }
 

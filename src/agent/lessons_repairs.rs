@@ -223,16 +223,18 @@ impl Inner {
         let Some(lessons) = asks.lessons.lock().unwrap().clone() else {
             return Ok(false);
         };
+        // A compaction's lines are those at the head the boss verified, which an earlier push
+        // of this step may have reworded.
+        let (from, refusal): (_, fn(&_, &_, &_, &_, &_) -> _) = if lessons.exact {
+            let refusal = crate::repo_lessons::compaction_repair_refusal;
+            (lessons.head.as_str(), refusal)
+        } else {
+            (from, crate::repo_lessons::repair_refusal)
+        };
         let changed = wt.changed_files(from, commit).await?;
         let before = wt.file_at(from, &lessons.file).await?;
         let after = wt.file_at(commit, &lessons.file).await?;
-        let refused = crate::repo_lessons::repair_refusal(
-            &lessons.file,
-            &changed,
-            &before,
-            &after,
-            &lessons.lessons,
-        );
+        let refused = refusal(&lessons.file, &changed, &before, &after, &lessons.lessons);
         *asks.lessons_told.lock().unwrap() = None;
         let Some(refused) = refused else {
             return Ok(false);

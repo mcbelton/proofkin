@@ -469,6 +469,7 @@ let lessonsPulls;
 let lessonsPullsLoad = 0;
 let lessonsPullsError = "";
 const lessonsActing = new Map();
+// Why Check now or Follow it was refused, by pull request: `act`, and `text` in the agent's words.
 const lessonsCheckErrors = new Map();
 // How far the boss goes with a repair (#2816), as /api/lessons/pulls says: its most rounds, and
 // its most rounds in a row that leave the head as it was.
@@ -593,8 +594,10 @@ function lessonsRepairNodes(p) {
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
  * who merges it, or the commit its owner approved, and why it waits, Address now… while it
  * needs a repair and none runs, Approve merge… when the boss asks, and Hold or Release… unless
- * its owner merges it. Needs you goes to the row itself, so it can take the focus. A foreign
- * compaction offers Decline… instead, with the boss's notice about fitting new lessons. */
+ * its owner merges it. Needs you goes to the row itself, so it can take the focus. A
+ * compaction the boss only watches offers Decline… instead, with the boss's notice of why it
+ * isn't followed and about fitting new lessons, and Follow it when its branch is this boss's
+ * (#4460). */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
@@ -617,9 +620,12 @@ function lessonsPullRow(p) {
   else if (pull.held) why.push(`held by ${pull.held}`);
   if (pull.next_look) why.push(`Looks again ${stamp(Date.parse(pull.next_look))}`);
   const checkWord = acting === "check" ? "Checking…" : "Check now";
-  const error = lessonsCheckErrors.get(pull.url);
+  const refused = lessonsCheckErrors.get(pull.url);
+  // Followed since, as at the boss's own look: why Follow it was refused no longer holds.
+  const error = refused?.act === "follow" && !pull.can_decline ? "" : refused?.text;
   const approving = acting === "approve";
   const declineWord = acting === "decline" ? "Declining…" : "Decline…";
+  const followWord = acting === "follow" ? "Following…" : "Follow it";
   const holding = acting === "hold" || acting === "release";
   const held = Boolean(pull.held);
   const holdWord = holding ? (held ? "Releasing" : "Holding") : held ? "Release" : "Hold";
@@ -628,7 +634,8 @@ function lessonsPullRow(p) {
     pull.can_decline ? null : el("p", { class: "muted small", text: merge.join(" · ") }),
     why.length ? el("p", { class: "muted small lessons-wait", text: why.join(" · ") }) : null,
     pull.can_decline ? el("p", { class: "muted small" },
-      "Merge or close it on GitHub. Decline closes it without merging and lets new lessons fit.") : null,
+      "Merge or close it on GitHub. Decline closes it without merging and lets new lessons fit.",
+      pull.can_follow ? " Follow it has the boss check the branch's current commit, then repair the pull request as your repair setting says. The boss merges it only once you approve." : "") : null,
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
       lessonsRepairWanted(p) ? el("button", {
@@ -643,6 +650,12 @@ function lessonsPullRow(p) {
         ...drawnBusy(acting),
         onclick: () => approveLessonsMerge(p),
       }, approving ? "Approving…" : "Approve merge…") : null,
+      pull.can_follow ? el("button", {
+        type: "button", class: "btn small", "data-follow-lessons": p.name,
+        "aria-label": `${followWord}: lessons compaction ${name}`,
+        ...drawnBusy(acting),
+        onclick: () => followLessonsCompaction(p),
+      }, followWord) : null,
       pull.can_decline ? el("button", {
         type: "button", class: "btn small", "data-decline-lessons": p.name,
         "aria-label": `${declineWord} lessons compaction ${name}`,
@@ -668,14 +681,18 @@ function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button, or the row, that has focus keeps it when the list is drawn again.
-  const marks = ["data-approve-lessons", "data-decline-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons", "data-lessons-row"];
+  const marks = ["data-approve-lessons", "data-follow-lessons", "data-decline-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons", "data-lessons-row"];
   const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
   const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
   list.replaceChildren(...(lessonsPulls === undefined ? [el("li", { class: "muted small", text: "Loading…" })]
     : lessonsPulls.length ? lessonsPulls.map(lessonsPullRow)
     : [el("li", { class: "muted small", text: "None open." })]));
-  if (key) (list.querySelector(`[${mark}="${CSS.escape(key)}"]`) ?? $("#lessons-pulls-h"))?.focus();
+  if (key) {
+    const drawn = (m) => list.querySelector(`[${m}="${CSS.escape(key)}"]`);
+    // Follow it goes once the boss follows the pull request: its row says so.
+    (drawn(mark) ?? (mark === "data-follow-lessons" ? drawn("data-lessons-row") : null) ?? $("#lessons-pulls-h"))?.focus();
+  }
   $("#lessons-pulls-error").textContent = lessonsPullsError;
 }
 
@@ -706,8 +723,8 @@ function showLessonsPull(name) {
 
 /** Does `act` on lessons pull request `p` by `request` (its path and options), after `ask`
  * says yes: its button says so meanwhile, `done` goes in a toast, and a refusal shows on
- * the row for Check now, under the list otherwise. `key` names the request's idempotency
- * key (requestKey), let go once it succeeds. */
+ * the row for Check now and Follow it, under the list otherwise or once the row is gone. `key`
+ * names the request's idempotency key (requestKey), let go once it succeeds. */
 async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) {
   if (lessonsActing.has(p.name)) return;
   const button = () => document.querySelector(`[${mark}="${CSS.escape(p.name)}"]`);
@@ -728,14 +745,15 @@ async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) 
     lessonsActing.delete(p.name);
     await loadLessonsPulls();
     if (refused) {
-      if (act === "check" && lessonsPulls?.some((row) => row.pull_request.url === p.pull_request.url)) {
-        lessonsCheckErrors.set(p.pull_request.url, refused);
+      const onRow = act === "check" || act === "follow";
+      if (onRow && lessonsPulls?.some((row) => row.pull_request.url === p.pull_request.url)) {
+        lessonsCheckErrors.set(p.pull_request.url, { act, text: refused });
       } else {
         lessonsPullsError = refused;
       }
       renderLessonsPulls();
     }
-    if (act !== "check" && act !== "decline") (button() ?? $("#lessons-pulls-h"))?.focus();
+    if (!["check", "decline", "follow"].includes(act)) (button() ?? $("#lessons-pulls-h"))?.focus();
   }
 }
 
@@ -769,6 +787,22 @@ function approveLessonsMerge(p) {
       method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ head }),
     }],
     done: `Approved: the boss merges lessons pull request ${name} once it is still ready`,
+  });
+}
+
+/** Has the boss follow compaction `p`, which it only watches, from its branch's head (#4460). It
+ * asks nothing first: Hold stops the boss again, and a merge still needs its owner's approval.
+ * The agent refuses one whose branch isn't this boss's, with the reason. */
+function followLessonsCompaction(p) {
+  const { url } = p.pull_request;
+  const key = `lessons-follow:${url}`;
+  return lessonsPullAct(p, "follow", {
+    mark: "data-follow-lessons",
+    key,
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/follow`, {
+      method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ url }),
+    }],
+    done: ({ notice }) => notice,
   });
 }
 
