@@ -214,9 +214,39 @@ const GIT_LOG_LONG: &[&str] = &[
     "ws-error-highlight",
 ];
 
+/// The long options of `git log` whose value is a regex.
+const GIT_LOG_REGEXES: &[&str] = &["author", "committer", "grep", "grep-reflog"];
+
 /// The options of `git log` and `git diff` that take no value apart from them, though the name
 /// of one of [`GIT_LOG_LONG`] starts with theirs.
 const GIT_LOG_FLAGS: &[&str] = &["color", "color-moved", "decorate", "stat", "word-diff"];
+
+/// The dashes PowerShell reads before a parameter's name.
+const DASHES: [char; 4] = ['-', '\u{2013}', '\u{2014}', '\u{2015}'];
+
+/// `Select-String`'s parameters that take no value.
+const SELECT_STRING_SWITCHES: &[&str] = &[
+    "allmatches",
+    "casesensitive",
+    "list",
+    "noemphasis",
+    "notmatch",
+    "quiet",
+    "raw",
+    "simplematch",
+];
+
+/// `Select-String`'s parameters that take a value, but for `-Pattern`.
+const SELECT_STRING_VALUES: &[&str] = &[
+    "context",
+    "culture",
+    "encoding",
+    "exclude",
+    "include",
+    "inputobject",
+    "literalpath",
+    "path",
+];
 
 /// An argument of a shell command, as a shell splits it at unquoted whitespace, and on Windows,
 /// where the shell is PowerShell, at unquoted commas.
@@ -308,45 +338,44 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// Where the shell command `text` has the arguments of a search that takes a regex and runs none
-/// of them as a command: those of one of [`SEARCHES`], and those after the subcommand of `git
-/// grep`, `git log` and `git diff`. None in a part or a command that may run something else, as
-/// in [`spans`], nor of a `git grep` that names a pager to run (`-O`), or may once the shell
-/// expands an argument ([`Arg::moves`], `"$pager x"`).
-pub(super) fn search_arguments(text: &str) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
+/// Where the shell command `text` has the arguments that a search surely or likely takes for its
+/// regex, past those of [`spans`]: `Select-String`'s first argument with no name, the values of
+/// `git log`'s [`GIT_LOG_REGEXES`], and the pattern of `rg`, `grep`, `findstr`, `git log` and
+/// `git diff` where an argument the shell expands may give it another role (`rg '\(' $dir`).
+/// Never the files a search reads, nor, where its role isn't sure, one with a `..`, which as a
+/// path could lead anywhere on the drive (`'\(x\..\Windows'`). None in a part or a command that
+/// may run something else, as in [`spans`]. Only a regex's escapes may be skipped in these, not
+/// their other words.
+pub(super) fn likely_regexes(text: &str) -> Vec<Range<usize>> {
+    let mut regexes = Vec::new();
     let Some((segments, git_is_git)) = commands(text) else {
-        return found;
+        return regexes;
     };
-    for segment in segments.iter().filter(|segment| !segment.opaque) {
+    for (i, segment) in segments.iter().enumerate() {
         let args = &segment.args;
-        let searched = match invoked(segment, text).as_deref() {
-            Some(name) if SEARCHES.contains(&name) => &args[1..],
-            Some("git") if git_is_git => git_search_arguments(args),
-            _ => &[],
+        if segment.opaque || args.iter().any(|arg| arg.unsure || arg.text == "--%") {
+            continue;
+        }
+        let found = match invoked(segment, text).as_deref() {
+            Some("rg") => searched(args, RG_SHORT, RG_LONG, &[]),
+            Some("grep") => searched(args, GREP_SHORT, GREP_LONG, &[]),
+            Some("findstr") => findstr(args),
+            Some("select-string" | "sls") => unnamed_pattern(args),
+            Some("git") if git_is_git => git_log_regexes(args),
+            _ => Vec::new(),
         };
-        found.extend(searched.iter().map(|arg| arg.span.clone()));
+        // A comma at the end goes on with the list, and the command, on the next line.
+        let sure = !args.iter().skip(1).any(|arg| arg.moves)
+            && !continues(&segments, i)
+            && !args.last().is_some_and(|arg| arg.listed);
+        let found = found.into_iter().filter_map(|i| args.get(i));
+        regexes.extend(
+            found
+                .filter(|arg| !arg.expands && (sure || !arg.text.contains("..")))
+                .map(|arg| arg.span.clone()),
+        );
     }
-    found
-}
-
-/// Those of `args`, a `git` command's, that [`search_arguments`] finds.
-fn git_search_arguments(args: &[Arg]) -> &[Arg] {
-    let (own, rest) = args.split_at(subcommand(args).min(args.len()));
-    let Some((name, rest)) = rest.split_first() else {
-        return &[];
-    };
-    let pager = |arg: &Arg| arg.moves || opens_pager(arg) || arg.text.starts_with("--op");
-    let searches = match name.text.as_str() {
-        "grep" => !rest.iter().any(pager),
-        "log" | "diff" => true,
-        _ => false,
-    };
-    if searches && !own.iter().any(|arg| arg.moves) {
-        rest
-    } else {
-        &[]
-    }
+    regexes
 }
 
 /// The parts of the shell command `text`, and whether `git` surely runs git in them. `None` if
@@ -760,8 +789,25 @@ fn git(args: &[Arg]) -> Vec<usize> {
         "grep" if !args.iter().any(opens_pager) => {
             searched(args, GIT_GREP_SHORT, GIT_GREP_LONG, GIT_GREP_OPERATORS)
         }
-        "log" => pickaxe(args, "GS"),
-        "diff" => pickaxe(args, "G"),
+        "log" => pickaxe(args, "GS", &[]),
+        "diff" => pickaxe(args, "G", &[]),
+        _ => Vec::new(),
+    };
+    found.into_iter().map(|i| i + at).collect()
+}
+
+/// Which of `args`, a `git` command's, hold a regex of `git log` or `git diff`: as [`git`] finds
+/// them, and the values of `git log`'s [`GIT_LOG_REGEXES`]. None where a shell may expand one of
+/// git's own options, before the subcommand, into others.
+fn git_log_regexes(args: &[Arg]) -> Vec<usize> {
+    let at = subcommand(args);
+    let Some(name) = args.get(at) else {
+        return Vec::new();
+    };
+    let found = match name.text.as_str() {
+        _ if args[..at].iter().any(|arg| arg.moves) => Vec::new(),
+        "log" => pickaxe(&args[at..], "GS", GIT_LOG_REGEXES),
+        "diff" => pickaxe(&args[at..], "G", &[]),
         _ => Vec::new(),
     };
     found.into_iter().map(|i| i + at).collect()
@@ -788,11 +834,12 @@ fn opens_pager(arg: &Arg) -> bool {
 }
 
 /// Which of `args`, a `git log` or `git diff` command's from its subcommand on, hold the value of
-/// one of the short options `patterns`. None from the first `--` on, which git looks for before
-/// it reads any option, nor from `--end-of-options` on, past which `git diff --no-index` reads
-/// `-G` as a path, and none in a command with a long option cut short, as in [`searched`], or
-/// with one that takes a value after others in one argument (`-pS`): it may take the next.
-fn pickaxe(args: &[Arg], patterns: &str) -> Vec<usize> {
+/// one of the short options `patterns` or the long options `regexes`. None from the first `--` on,
+/// which git looks for before it reads any option, nor from `--end-of-options` on, past which
+/// `git diff --no-index` reads `-G` as a path, and none in a command with a long option cut short,
+/// as in [`searched`], or with one that takes a value after others in one argument (`-pS`): it may
+/// take the next.
+fn pickaxe(args: &[Arg], patterns: &str, regexes: &[&str]) -> Vec<usize> {
     let mut found = Vec::new();
     let end = args
         .iter()
@@ -802,8 +849,14 @@ fn pickaxe(args: &[Arg], patterns: &str) -> Vec<usize> {
     while i < end {
         let arg = args[i].text.as_str();
         if let Some(name) = arg.strip_prefix("--") {
-            if GIT_LOG_LONG.contains(&name) {
+            let attached = name.split_once('=').map(|(name, _)| name);
+            if attached.is_some_and(|name| regexes.contains(&name)) {
+                found.push(i);
+            } else if GIT_LOG_LONG.contains(&name) {
                 i += 1;
+                if regexes.contains(&name) && i < end {
+                    found.push(i);
+                }
             } else if !GIT_LOG_FLAGS.contains(&name)
                 && GIT_LOG_LONG.iter().any(|option| option.starts_with(name))
             {
@@ -871,6 +924,43 @@ fn select_string(args: &[Arg]) -> Vec<usize> {
         }
     }
     found
+}
+
+/// Which of `args`, a `Select-String` command's, hold its pattern given without `-Pattern`: the
+/// first with no parameter's name, with each item of a list. None with a `-Pattern`, however cut
+/// short, as the first is then a file, nor past a parameter this doesn't know, which may take it.
+fn unnamed_pattern(args: &[Arg]) -> Vec<usize> {
+    // A parameter's name, and whether its value is the next argument (`-Path x`, `-Path: x`).
+    let parameter = |arg: &Arg| {
+        let lower = arg.text.to_lowercase();
+        let rest = lower
+            .strip_prefix(DASHES)
+            .filter(|_| DASHES.contains(&arg.lead))?;
+        let (name, value) = rest.split_once(':').unwrap_or((rest, ""));
+        Some((name.to_owned(), value.is_empty()))
+    };
+    let named = |arg: &Arg| parameter(arg).is_some_and(|(name, _)| "pattern".starts_with(&name));
+    if args.iter().skip(1).any(named) {
+        return Vec::new();
+    }
+    let list_end = |mut at: usize| {
+        while args.get(at).is_some_and(|arg| arg.listed) {
+            at += 1;
+        }
+        at
+    };
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        match parameter(arg) {
+            None => return (i..=list_end(i)).collect(),
+            Some((name, _)) if SELECT_STRING_SWITCHES.contains(&name.as_str()) => i += 1,
+            Some((name, apart)) if SELECT_STRING_VALUES.contains(&name.as_str()) => {
+                i = list_end(i + usize::from(apart)) + 1;
+            }
+            Some(_) => break,
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

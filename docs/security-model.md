@@ -1303,11 +1303,14 @@ in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts
 escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+](){}|^$`), with no `..`
 and no wildcard (`*`, `?`, `[`), isn't taken for a path from the drive's root either while
 nothing by that name is there (issue #3220). Nor is a word of only backslashes that a `|`, `(`,
-`)`, `{` or `}` follows inside a quoted argument (single or double quotes) of `Select-String`,
-`sls`, `rg`, `grep`, `findstr`, `git grep`, `git log` or `git diff`: the `\` of `'then\(\|\|'`
-escapes the next character, so it is part of a regex (issue #4456). So a quoted path given to one
-of those commands, to a file right in the drive's root whose name starts with one of those
-characters, isn't caught.
+`)`, `{` or `}` follows inside the quoted regex (single or double quotes) of a search: the `\` of
+`'then\(\|\|'` escapes the next character (issue #4456). Besides the patterns above, that covers
+the first unnamed argument of `Select-String` and `sls`, and the `--grep`, `--author`,
+`--committer` and `--grep-reflog` values of `git log`. The files a search reads aren't covered:
+`rg . '\(x\..\Windows\win.ini'` is refused. Where a variable, splat, value in parentheses or words
+past a redirection may make the pattern a file (`rg '\(' $folder`), its `\` is skipped only if the
+pattern has no `..`. There, a path to a file or folder right in the drive's root whose name starts
+with one of those characters isn't caught.
 Outside quotes, whatever follows it, and standing alone (`Get-ChildItem \`), a lone `\` still
 names the drive's root and is refused. So is one in quotes where the check can't be sure what
 the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote, any after

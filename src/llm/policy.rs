@@ -1411,8 +1411,9 @@ impl Workspace {
     /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
     /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted program's
     /// path with spaces ([`Self::quoted_programs`]), nor the backslashes that escape a separator
-    /// in a quoted string ([`escapes_separator`]) of a search's arguments
-    /// ([`patterns::search_arguments`]): any other command may run the string.
+    /// in a quoted string ([`escapes_separator`]) of a search's regex
+    /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
+    /// another command may run the string.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1460,12 +1461,12 @@ impl Workspace {
         }
         let regexes = patterns::spans(text);
         let programs = self.quoted_programs(text);
-        let arguments = patterns::search_arguments(text);
+        let likely = patterns::likely_regexes(text);
         let mut strings = quoted_strings(text);
         strings.retain(|s| {
-            arguments
+            likely
                 .iter()
-                .any(|argument| argument.start <= s.start && s.end <= argument.end)
+                .any(|regex| regex.start <= s.start && s.end <= regex.end)
         });
         spans
             .into_iter()
@@ -2485,9 +2486,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// #4456: a backslash before a `|`, a parenthesis or a brace in a quoted argument of a search
-    /// is a regex's escape, while one outside quotes, before anything else, or in a string of
-    /// another command, which may run it, is the drive's root.
+    /// #4456: a backslash before a `|`, a parenthesis or a brace in the quoted regex of a search
+    /// is an escape, while one outside quotes, before anything else, in a file the search reads,
+    /// or in a string of another command, which may run it, is the drive's root.
     #[cfg(windows)]
     #[test]
     fn a_quoted_backslash_that_escapes_a_separator_is_no_path() {
@@ -2500,6 +2501,10 @@ pub(crate) mod tests {
             r"git log --grep='\(x\)'",
             r"git log --grep='\(x\)' $branch",
             r"rg '\(' $folder; cmd /c ver",
+            r"rg 'foo\(bar'",
+            r#"git grep -n "a\|b""#,
+            r"git log --author '\(x\)' -- src",
+            r"Select-String -Path src\main.rs -CaseSensitive '\(', '\)'",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -2554,6 +2559,24 @@ pub(crate) mod tests {
                 r#"$pager = '-O'; git grep "$pager powershell -NoProfile -Command "#,
                 r#"'(cd \); gc Windows\win.ini'" x"#,
             ),
+            // The files a search reads, which `..` may lead anywhere on the drive.
+            r"rg . '\(x\..\Windows\win.ini'",
+            r"rg -f '\{x\..\Windows\win.ini' src",
+            r"grep x '\)x\..\Windows\win.ini'",
+            r"findstr x '\(x\..\Windows\win.ini'",
+            r"git grep x -- '\|x\..\Windows\win.ini'",
+            r"git log -- '\(x\..\Windows\win.ini'",
+            r"git diff --no-index x '\(x\..\Windows\win.ini'",
+            r"Select-String -Pattern x -Path '\(x\..\Windows\win.ini'",
+            r"Select-String x '\(x\..\Windows\win.ini'",
+            r"Select-String -Path: '\(x\..\Windows\win.ini' x",
+            r"Select-String '\(x\..\Windows\win.ini' -Pattern x",
+            "Select-String '\\(x\\..\\Windows\\win.ini' \u{2013}Pattern x",
+            "Select-String '\\(x\\..\\Windows\\win.ini',\n'y' -Pattern x",
+            // A pattern that what the shell expands may make a file.
+            r"rg '\(x\..\Windows\win.ini' $options",
+            r"Select-String '\(x\..\Windows\win.ini' @options",
+            r"Select-String '\(x\..\Windows\win.ini' (gci) -Pattern x",
             r#"echo "$(Get-ChildItem \)""#,
             r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
         ] {
