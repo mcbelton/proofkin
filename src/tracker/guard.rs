@@ -9,11 +9,13 @@
 //! step issues and their comments, its plan record, and the issues its plan names for its steps.
 //! So do the issues filed about a run once it ended, such as its performance fixes: they go
 //! where it is tracked, and the guard reads who can read again first (see [`at_filing`]).
-//! The repositories of those named issues count as ones the run works in: a run is never tracked,
-//! nor writes to another issue, where more people can read it than can read one of them (#4430).
+//! The repositories of those named issues, and of the run's own (`track:`), count as ones the run
+//! works in: a run is never tracked, nor writes to another issue, where more people can read it
+//! than can read one of them (#4430).
 //! The plan check says each problem as an error with its fixes (see [`problems`]), and the guard
 //! reads both visibilities again when a run starts, resumes a stopped run, or goes on after a
-//! restart: a run it refuses then doesn't run (see [`refused`]). The profile's tracker link has
+//! restart (then for the step issues it kept too, see [`at_resume`]): a run it refuses then
+//! doesn't run (see [`refused`]). The profile's tracker link has
 //! no exception. A run that works in no repository keeps the plan check's warning about a task's
 //! public issues (see [`Destination::warning`]). Mapping a repository to a tracker more people
 //! can read than it is refused too, from the command line and from Settings (see [`at_link`]).
@@ -148,6 +150,16 @@ impl Place {
             ) => host.eq_ignore_ascii_case(h) && repo.eq_ignore_ascii_case(r),
             (Self::Boards { project, .. }, Mapped::Boards { project: p, .. }) => project.same(p),
             _ => false,
+        }
+    }
+
+    /// It as a tracker is named.
+    fn into_tracker(self) -> TrackerRef {
+        match self {
+            Self::Github { host, repo } => TrackerRef::Github { host, repo },
+            Self::Boards { project, .. } => TrackerRef::Boards {
+                project: project.to_string(),
+            },
         }
     }
 
@@ -324,26 +336,30 @@ pub(super) fn mapped_to(profile: &Profile, repo: &RepoRef, place: &Place) -> boo
     matches!(super::mapping::of_repo(profile, repo), Ok(Some(mapped)) if place.is(&mapped))
 }
 
-/// Why a run whose `step` works on `issue` isn't tracked in `place`, as `exposed` says, and the
-/// ways out: its steps read the issue, and what they answer goes there.
+/// Why a run whose `step` (none: the run itself) works on `issue` isn't tracked in `place`, as
+/// `exposed` says, and the ways out: its steps read the issue, and what they answer goes there.
 fn issue_refusal(
-    step: &str,
+    step: Option<&str>,
     issue: &ResolvedIssue,
     place: &Place,
     exposed: Exposed,
 ) -> PrivacyRefusal {
     let repo = &issue.repo;
+    let (who, run) = match step {
+        Some(step) => (format!("step {step}"), "this run"),
+        None => ("this run".to_owned(), "it"),
+    };
     let problem = match exposed {
         Exposed::More { readers, tracker } => format!(
-            "step {step} works on {issue}, whose repository is {}, but this run would write to \
+            "{who} works on {issue}, whose repository is {}, but {run} would write to \
              issues in {place}, which is {}: more people could read of the issue there than can \
              read its repository",
             readers.word(),
             tracker.word()
         ),
         Exposed::Unread { error, tracker } => format!(
-            "step {step} works on {issue}, but couldn't check who can read {repo} ({error:#}), \
-             and this run would write to issues in {place}, which is {}",
+            "{who} works on {issue}, but couldn't check who can read {repo} ({error:#}), \
+             and {run} would write to issues in {place}, which is {}",
             tracker.word()
         ),
     };
@@ -357,14 +373,14 @@ fn issue_refusal(
     }
 }
 
-/// Checks tracking a run that works in `repos`, on its steps' `issues` (see [`step_issues`]), in
+/// Checks tracking a run that works in `repos`, on `issues` (see [`issues_worked_on`]), in
 /// `place`, as `seen` reads who can read them. A run some of whose folders' repositories are
 /// unknown is tracked only in a private place.
 async fn check_place(
     profile: &Profile,
     place: &Place,
     repos: &WorkRepos,
-    issues: &[(&str, ResolvedIssue)],
+    issues: &[(Option<&str>, ResolvedIssue)],
     seen: &dyn Visibility,
 ) -> Result<(), Unsafe> {
     for repo in &repos.known {
@@ -403,7 +419,7 @@ async fn check_place(
         .map_err(Unsafe::Unknown)?
         && let Some((step, issue)) = issues.iter().find(|(_, issue)| issue.repo == *repo)
     {
-        return Err(Unsafe::Refused(issue_refusal(step, issue, place, exposed)));
+        return Err(Unsafe::Refused(issue_refusal(*step, issue, place, exposed)));
     }
     if repos.unknown.is_empty() {
         return Ok(());
@@ -493,13 +509,14 @@ pub(super) async fn at_link(
     }
 }
 
-/// The issue each step of `plan` works on (`issue=`), with the step, when its run, which works in
-/// `repos`, is tracked in `place` on GitHub (see [`IssuePlaces::step`]).
-fn step_issues<'p>(
+/// The issues `plan`'s run, which works in `repos`, works on when it is tracked in `place` on
+/// GitHub: its own (`track:`), which is in `place`, with no step, then each step's (`issue=`),
+/// with the step (see [`IssuePlaces::step`]).
+fn issues_worked_on<'p>(
     plan: &'p Plan,
     repos: &WorkRepos,
     place: &Place,
-) -> Vec<(&'p str, ResolvedIssue)> {
+) -> Vec<(Option<&'p str>, ResolvedIssue)> {
     let Place::Github { host, repo } = place else {
         return Vec::new();
     };
@@ -512,14 +529,57 @@ fn step_issues<'p>(
             repo: repos.issues.step(step, &tracker)?,
             number: step.issue.as_ref()?.number(),
         };
-        Some((step.id.as_str(), issue))
+        Some((Some(step.id.as_str()), issue))
     };
-    plan.steps.iter().filter_map(issue).collect()
+    let own = plan.run_issue().map(|issue| {
+        let (repo, number) = (tracker.clone(), issue.number());
+        (None, ResolvedIssue { repo, number })
+    });
+    let steps = plan.steps.iter().filter_map(issue);
+    own.into_iter().chain(steps).collect()
 }
 
-/// What a run tracked in `place`, whose steps work on `issues`, writes to: `place`, and the
-/// repositories of those issues.
-fn written(issues: &[(&str, ResolvedIssue)], place: &Place) -> Vec<Place> {
+/// [`issues_worked_on`] when `plan`'s run goes on from the issues `tracked` kept, with those it
+/// was given for its steps rather than made: it reads and updates them where they were, wherever
+/// the plan's project has their references now. One on another host isn't updated.
+fn issues_kept<'p>(
+    plan: &'p Plan,
+    repos: &WorkRepos,
+    place: &Place,
+    tracked: &'p TrackedRun,
+) -> Vec<(Option<&'p str>, ResolvedIssue)> {
+    let mut issues = issues_worked_on(plan, repos, place);
+    let Place::Github { host, repo } = place else {
+        return issues;
+    };
+    for (step, kept) in &tracked.steps {
+        let (on, slug) = kept.location().unwrap_or((host, repo));
+        let issue = ResolvedIssue {
+            repo: RepoRef {
+                host: on.to_ascii_lowercase(),
+                slug: slug.to_owned(),
+            },
+            number: kept.number,
+        };
+        // The issues a run makes for its steps are in its tracker.
+        let given = !place.holds(&issue.repo)
+            || plan
+                .steps
+                .iter()
+                .any(|s| s.id == *step && s.issue.is_some());
+        if given
+            && on.eq_ignore_ascii_case(host)
+            && !issues.iter().any(|(_, known)| known.same(&issue))
+        {
+            issues.push((Some(step.as_str()), issue));
+        }
+    }
+    issues
+}
+
+/// What a run tracked in `place` that works on `issues` writes to: `place`, and the repositories
+/// of those issues.
+fn written(issues: &[(Option<&str>, ResolvedIssue)], place: &Place) -> Vec<Place> {
     let mut places = vec![place.clone()];
     for (_, issue) in issues {
         let named = Place::Github {
@@ -559,14 +619,14 @@ pub(crate) fn trackers_written(
     let Some(place) = run_place(profile, plan, repos)? else {
         return Ok(Vec::new());
     };
-    let places = written(&step_issues(plan, repos, &place), &place);
-    let tracker = |place: Place| match place {
-        Place::Github { host, repo } => TrackerRef::Github { host, repo },
-        Place::Boards { project, .. } => TrackerRef::Boards {
-            project: project.to_string(),
-        },
-    };
-    Ok(places.into_iter().map(tracker).collect())
+    let places = written(&issues_worked_on(plan, repos, &place), &place);
+    Ok(places.into_iter().map(Place::into_tracker).collect())
+}
+
+/// `repo`'s own tracker, which the people who read `repo` read (see [`Place::own`]): a pull
+/// request opened in `repo` is read by them too.
+pub(crate) fn own_tracker(repo: &RepoRef) -> Result<TrackerRef> {
+    Place::own(repo).map(Place::into_tracker)
 }
 
 /// The tracker the plan check holds `plan`'s run to.
@@ -659,7 +719,7 @@ pub(super) async fn problems_seen(
         _ => return Vec::new(),
     };
     let mut problems = Vec::new();
-    let issues = step_issues(plan, repos, &place);
+    let issues = issues_worked_on(plan, repos, &place);
     for place in written(&issues, &place) {
         match check_place(profile, &place, repos, &issues, seen).await {
             Err(Unsafe::Refused(refused)) => problems.push(refused.problem()),
@@ -679,10 +739,10 @@ pub(super) async fn problems_seen(
     problems
 }
 
-/// Checks tracking `plan`'s run in `place` as it starts or resumes, when it works in `repos`,
-/// with who can read them read again by `seen`: a refusal (see [`refused`]), or an error when
-/// who can read the tracker couldn't be read, or when it isn't private and the repositories of
-/// some of the run's folders are unknown, so the run isn't tracked there.
+/// Checks tracking `plan`'s run in `place` as it starts, when it works in `repos`, with who can
+/// read them read again by `seen`: a refusal (see [`refused`]), or an error when who can read the
+/// tracker couldn't be read, or when it isn't private and the repositories of some of the run's
+/// folders are unknown, so the run isn't tracked there.
 pub(super) async fn at_start(
     profile: &Profile,
     plan: &Plan,
@@ -690,9 +750,34 @@ pub(super) async fn at_start(
     repos: &WorkRepos,
     seen: &dyn Visibility,
 ) -> Result<()> {
-    let issues = step_issues(plan, repos, place);
-    for place in written(&issues, place) {
-        match check_place(profile, &place, repos, &issues, seen).await {
+    let issues = issues_worked_on(plan, repos, place);
+    at_run(profile, place, repos, &issues, seen).await
+}
+
+/// [`at_start`] when the run goes on from the issues `tracked` kept, which it checks too (see
+/// [`issues_kept`]).
+pub(super) async fn at_resume(
+    profile: &Profile,
+    plan: &Plan,
+    place: &Place,
+    repos: &WorkRepos,
+    tracked: &TrackedRun,
+    seen: &dyn Visibility,
+) -> Result<()> {
+    let issues = issues_kept(plan, repos, place, tracked);
+    at_run(profile, place, repos, &issues, seen).await
+}
+
+/// [`at_start`] of a run that works on `issues`.
+async fn at_run(
+    profile: &Profile,
+    place: &Place,
+    repos: &WorkRepos,
+    issues: &[(Option<&str>, ResolvedIssue)],
+    seen: &dyn Visibility,
+) -> Result<()> {
+    for place in written(issues, place) {
+        match check_place(profile, &place, repos, issues, seen).await {
             Ok(()) => {}
             Err(Unsafe::Refused(refused)) => return Err(refused.into()),
             Err(Unsafe::Unresolved(readers)) => {
@@ -1048,6 +1133,106 @@ mod tests {
             text.contains("works on corp.ghe.com/acme/app#497"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_private_issue_never_writes_to_its_steps_public_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::tracker::testing::two_hosts_profile(dir.path());
+        let seen = Seen::new(&[
+            ("github.com/acme/app", Readers::Public),
+            ("github.com/acme/keys", Readers::Private),
+        ]);
+        let text = "track: acme/keys#497\nfix @worker issue=acme/app#12 Fix it";
+        let plan = Plan::parse(text).unwrap();
+        let repos = work_repositories(&profile, &plan, &[], &SquadStore::default());
+
+        let problems = problems_seen(&profile, &plan, None, &repos, &seen).await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].error);
+        assert_eq!(problems[0].code, Some("tracker_readers"));
+        assert!(
+            problems[0].message.starts_with(
+                "this run works on github.com/acme/keys#497, whose repository is private, but it \
+                 would write to issues in github.com/acme/app, which is public: "
+            ),
+            "{}",
+            problems[0].message
+        );
+        let err = start_seen(&profile, &plan, "r1", "boss", &info_of(&repos), &seen)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused(&err).unwrap().code, "tracker_readers");
+
+        // No more people read the step's issue: it passes.
+        seen.set("github.com/acme/app", Readers::Private);
+        let problems = problems_seen(&profile, &plan, None, &repos, &seen).await;
+        assert_eq!(problems, []);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_is_checked_with_the_step_issues_it_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::tracker::testing::two_hosts_profile(dir.path());
+        let seen = Seen::new(&[
+            ("github.com/acme/app", Readers::Public),
+            ("github.com/acme/keys", Readers::Private),
+        ]);
+        let kept = |repo: &str, number| IssueRef {
+            number,
+            url: format!("https://github.com/{repo}/issues/{number}"),
+        };
+        let tracked = |repo: &str, step: &str, issue| TrackedRun {
+            repo: Some(repo.into()),
+            issue: Some(kept(repo, 5)),
+            steps: [(step.to_owned(), issue)].into_iter().collect(),
+            ..TrackedRun::default()
+        };
+        let works = |plan: &Plan| work_repositories(&profile, plan, &[], &SquadStore::default());
+
+        // The step's #497 was acme/keys' when the run started; the project has it in the public
+        // tracker now.
+        crate::project::tests::save_shop(
+            &profile,
+            &["github.com/acme/app"],
+            Some("github.com/acme/app"),
+        );
+        let plan = Plan::parse("project: shop\nfix @worker issue=#497 Fix it").unwrap();
+        let repos = works(&plan);
+        assert_eq!(
+            problems_seen(&profile, &plan, None, &repos, &seen).await,
+            []
+        );
+        let run = tracked("acme/app", "fix", kept("acme/keys", 497));
+        let info = info_of(&repos);
+        let errors = [
+            take_up_seen(&profile, &plan, "r2", "boss", &run, &info, &seen)
+                .await
+                .err(),
+            resume_seen(&profile, &plan, "r1", "boss", &run, &info, &seen)
+                .await
+                .err(),
+        ];
+        for err in errors {
+            let err = err.unwrap();
+            let text = format!("{err:#}");
+            assert_eq!(refused(&err).unwrap().code, "tracker_readers", "{text}");
+            assert!(
+                text.contains("step fix works on github.com/acme/keys#497"),
+                "{text}"
+            );
+        }
+
+        // An issue the run made for a step in its private tracker is no issue it was given.
+        let text = "tracker: acme/keys\nfix @worker issue=acme/app#12 Fix it\nnote @worker Note it";
+        let plan = Plan::parse(text).unwrap();
+        let repos = works(&plan);
+        let place = run_place(&profile, &plan, &repos).unwrap().unwrap();
+        let run = tracked("acme/keys", "note", kept("acme/keys", 6));
+        at_resume(&profile, &plan, &place, &repos, &run, &seen)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

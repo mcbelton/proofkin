@@ -306,15 +306,14 @@ impl<'a> IssueResolver<'a> {
     }
 
     /// For the issues of `plan`'s steps (`issue=`), whose run works in `repos` (see
-    /// [`work_repositories`]). [`Self::for_run_issue`] says its run's own.
+    /// [`work_repositories`]). [`Self::for_run_issue`] says its run's own, which in a project
+    /// doesn't say where a bare number is: only the plan's `tracker:` does.
     pub fn for_steps(profile: &'a Profile, plan: &Plan, repos: &WorkRepos) -> Result<Self> {
-        let named = super::linking::named_tracker(profile, plan, repos)?;
         let default = match run_tracker(profile, plan, repos)? {
             Some(tracker) => Some(tracker),
             None => plans_tracker(profile, plan, repos)?,
         };
         Ok(Self {
-            named,
             default,
             on_own_host: false,
             ..Self::for_run_issue(profile, plan, repos)?
@@ -1230,6 +1229,9 @@ mod tests {
             bare("tracker: corp.ghe.com/acme/web\n").unwrap(),
             "corp.ghe.com/acme/web#497"
         );
+        // The issue the run works on says where the run is tracked, not where #497 is.
+        let on_app = "track: corp.ghe.com/acme/app#12\n";
+        assert_eq!(bare(on_app).unwrap(), "corp.ghe.com/acme/tasks#497");
 
         save_shop(&profile, &[CORP], None);
         for header in ["", outside] {
@@ -1237,7 +1239,7 @@ mod tests {
         }
 
         save_shop(&profile, &two, None);
-        for header in ["", outside, "track: off\n"] {
+        for header in ["", outside, on_app, "track: off\n"] {
             let text = error(bare(header));
             assert!(
                 text.ends_with(

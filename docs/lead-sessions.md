@@ -494,11 +494,17 @@ repository. `read_issue`, `close_issue` and `run_plan_after` take each form:
   issue instead. Once it has read such an issue, filing an issue in one of those trackers, or
   running a plan, posting a review or closing an issue with a note there, waits for your
   approval, even in a session acting on its own. So does running a plan with a step whose issue
-  (`issue=`) is in such a repository, wherever the plan is tracked. The approval names the private
+  (`issue=`) is in such a repository, wherever the plan is tracked, or one that opens a pull request
+  in such a repository, even with `track: off`. The approval names the private
   issue. Proofkin doesn't compare the words themselves: check that they say nothing of it before
   you approve. The board (`board_items`) and a draft count as `read_issue` does: once the lead has
   seen a private issue's title on the board, or had a plan drafted for one, these wait too. So do
   the sub-issues and needs `read_issue` lists with an issue, whichever repositories they are in.
+- A work repository's issues stay on managed machines. Once the lead has read one, running a plan,
+  resuming a run or moving a step waits for your approval when a step may run on a peer whose
+  machine is personal or not known to be managed, even your own peer and in a session acting on its
+  own: the lead's words may tell of the issue without naming it. The approval names the issue and
+  the peers. Steps in a work repository's folder never go to such peers, so they don't make it wait.
 - When the turn runs [on a peer](#a-lead-on-a-peer) whose machine may not have the issue's
   text, or the title of a sub-issue or need of it, `read_issue` is refused there, and so is
   `board_items` when the tracker's issues may not go there. A session

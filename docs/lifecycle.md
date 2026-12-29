@@ -1141,10 +1141,13 @@ issue, its step issues and their comments, its plan record, and the issues its p
 its steps (`issue=owner/repo#N`). So do the [performance fixes](commands.md#performance-tests-perf) you
 file from a run once it ended: they go where the run is tracked, and the guard reads who can
 read again first, refusing them with the error and fixes it would refuse the run with. The
-repository of each issue a step works on counts as one the run works in, even when no step's
-folder is in it (#4430): the step reads the issue, and what it answers goes to the run's issues.
-So a step on a private repository's issue is refused in a public tracker, and also beside a step
-on a public repository's issue, which the run would comment on.
+repository of each issue a step works on, and of the run's own issue (`track:`), counts as one the
+run works in, even when no step's folder is in it (#4430): the steps read the issue, and what they
+answer goes to the run's issues. So a step on a private repository's issue is refused in a public
+tracker, and also beside a step on a public repository's issue, which the run would comment on; so
+is a run on a private repository's issue with such a step. A run that resumes, or goes on after a
+restart, is checked with the step issues it was given when it started too, wherever its project
+has their numbers now.
 
 - **The plan check** says each problem as an error, with its fixes: track the repository in its
   own issues (`proofkin tracker link own --repo <repository>`), map it to a tracker

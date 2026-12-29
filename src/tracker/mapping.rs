@@ -1912,6 +1912,41 @@ api @dev:api Add the orders endpoint
     }
 
     #[tokio::test]
+    async fn a_trackers_account_never_reaches_a_repository_connected_to_none_on_another_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        connect(&profile, repo(GHE, "acme/tasks"), "bob");
+        let issues = |title: &str| json!({ "visibility": "PRIVATE", "issues": { "10": { "title": title, "body": "" } } });
+        let hosts = json!({ GHE: {
+            "accounts": { "bob": "bob-token" },
+            "repos": { "acme/tasks": issues("Tasks"), "acme/vault": issues("Vault") },
+        } });
+        std::fs::write(dir.path().join("hosts.json"), hosts.to_string()).unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let mut config = TrackerConfig::load(&profile.tracker_path())
+            .unwrap()
+            .unwrap();
+        (config.host, config.repo) = (GHE.into(), "acme/tasks".into());
+        config.project = None;
+        let creds = config.credentials(&profile, &gh).await.unwrap();
+        let api = GhApi::with_cli(creds, gh).with_accounts_of(&profile);
+        let tracker = Tracker::connect(Arc::new(api), config).await.unwrap();
+        let found = tracker.issues_in("acme/tasks", &[10]).await.unwrap();
+        assert_eq!(found[&10].title, "Tasks");
+
+        let asked = two_hosts_asked(dir.path());
+        for _ in 0..2 {
+            let err = tracker.issues_in("acme/vault", &[10]).await.err().unwrap();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("corp.ghe.com/acme/vault has no account on corp.ghe.com"),
+                "{err}"
+            );
+        }
+        assert_eq!(two_hosts_asked(dir.path()), asked);
+    }
+
+    #[tokio::test]
     async fn a_private_repositorys_tracker_changed_to_a_public_one_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let profile = linked_profile(&dir.path().join("profiles"));

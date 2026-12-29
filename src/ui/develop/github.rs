@@ -521,6 +521,43 @@ async fn state_on_host(
     Ok((issue.repo.to_string(), state))
 }
 
+/// [`issue_state`] of issue `number` of `repo`, asked of its host with the account connected to
+/// it there: `owner/repo` is on `profile`'s host, and none is this agent's tracker. With its
+/// repository as `repo` names it, or as [`crate::tracker::repo_on`] names the tracker's.
+async fn named_issue_state(
+    profile: &Profile,
+    cli: &Cli,
+    repo: Option<&str>,
+    number: u64,
+) -> Result<(String, after::ItemState)> {
+    if let Some(issue) = on_host(repo, number) {
+        return state_on_host(profile, cli, &issue).await;
+    }
+    let own = crate::tracker::own_host(profile);
+    let (named, repo) = match repo {
+        Some(slug) => {
+            let repo = RepoRef {
+                host: own,
+                slug: slug.to_owned(),
+            };
+            (slug.to_owned(), repo)
+        }
+        None => {
+            let path = crate::tracker::Slot::Main.path(profile);
+            let config = crate::tracker::TrackerConfig::load(&path)?
+                .context("this agent has no tracker: give the issue's repository as owner/name")?;
+            let named = crate::tracker::repo_on(&own, &config.host, &config.repo);
+            let repo = RepoRef {
+                host: config.host,
+                slug: config.repo,
+            };
+            (named, repo)
+        }
+    };
+    let (_, state) = state_on_host(profile, cli, &ResolvedIssue { repo, number }).await?;
+    Ok((named, state))
+}
+
 /// Whether pull request `number` of linked repository `repo` (none: `folder`'s) is open, merged
 /// or closed, as its repository's own host says, asked with the account connected to it there;
 /// with its repository as [`crate::tracker::repo_on`] names it.
@@ -1036,31 +1073,11 @@ impl LeadGithub for LiveGithub {
         repo: Option<&str>,
         number: u64,
     ) -> Result<(String, after::ItemState)> {
-        use after::ItemKind;
-
         let cli = Cli::gh();
-        if kind == ItemKind::PullRequest {
-            return pull_on_host(profile, &cli, folder, repo, number).await;
+        match kind {
+            after::ItemKind::PullRequest => pull_on_host(profile, &cli, folder, repo, number).await,
+            after::ItemKind::Issue => named_issue_state(profile, &cli, repo, number).await,
         }
-        if let Some(issue) = on_host(repo, number) {
-            return state_on_host(profile, &cli, &issue).await;
-        }
-        let Some(slug) = repo else {
-            let path = crate::tracker::Slot::Main.path(profile);
-            let config = crate::tracker::TrackerConfig::load(&path)?
-                .context("this agent has no tracker: give the issue's repository as owner/name")?;
-            let own = crate::tracker::own_host(profile);
-            let named = crate::tracker::repo_on(&own, &config.host, &config.repo);
-            let repo = RepoRef {
-                host: config.host,
-                slug: config.repo,
-            };
-            let issue = ResolvedIssue { repo, number };
-            let (_, state) = state_on_host(profile, &cli, &issue).await?;
-            return Ok((named, state));
-        };
-        let api = crate::tracker::GhApi::new(profile.github()?);
-        Ok((slug.to_owned(), issue_state(&api, slug, number).await?))
     }
 
     async fn pull_request_state(
@@ -2522,6 +2539,41 @@ mod tests {
         for call in two_hosts_asked(dir.path()) {
             assert_eq!(call, ("corp.ghe.com".to_owned(), "corp-token".to_owned()));
         }
+    }
+
+    /// Issue #4430: an issue a wait names as `owner/repo` is asked with the account connected to
+    /// that repository, which the profile's own may not read; one connected to none is asked with
+    /// the profile's.
+    #[tokio::test]
+    async fn an_issues_state_by_owner_and_name_is_asked_with_its_repositorys_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_hosts_gh(dir.path());
+        let profile = two_hosts_profile(dir.path());
+        let vault = RepoRef {
+            host: "github.com".into(),
+            slug: "acme/vault".into(),
+        };
+        crate::tracker::testing::connect(&profile, vault, "bob");
+        let repo = |state: &str| {
+            json!({
+                "visibility": "PRIVATE",
+                "issues": { "497": { "title": "Rotate the keys", "state": state } },
+            })
+        };
+        let hosts = json!({ "github.com": {
+            "accounts": { "alice": "gh-token", "bob": "bob-token" },
+            "repos": { "acme/app": repo("OPEN"), "acme/vault": repo("CLOSED") },
+        } });
+        std::fs::write(dir.path().join("hosts.json"), hosts.to_string()).unwrap();
+        for (slug, state) in [
+            ("acme/vault", after::ItemState::Completed),
+            ("acme/app", after::ItemState::Open),
+        ] {
+            let found = named_issue_state(&profile, &gh, Some(slug), 497).await;
+            assert_eq!(found.unwrap(), (slug.to_owned(), state));
+        }
+        let tokens = two_hosts_asked(dir.path()).into_iter().map(|(_, t)| t);
+        assert_eq!(tokens.collect::<Vec<_>>(), ["bob-token", "gh-token"]);
     }
 
     /// Issue #4430: whether a pull request merged is asked of its linked repository's own host,

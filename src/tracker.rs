@@ -168,7 +168,7 @@ use comments::{
 };
 pub use filing::{Filed, IssueToFile};
 pub use guard::{PrivacyRefusal, REFUSED_BY, Readers, problems as guard_problems, refused};
-pub(crate) use guard::{UNRESOLVED as REPO_UNKNOWN, trackers_written};
+pub(crate) use guard::{UNRESOLVED as REPO_UNKNOWN, own_tracker, trackers_written};
 pub use issue_refs::{
     ISSUE_FORMS, IssuePlaces, IssueRead, IssueResolver, ResolvedIssue, parse_issue_ref,
 };

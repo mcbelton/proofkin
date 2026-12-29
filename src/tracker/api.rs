@@ -24,7 +24,8 @@ pub trait Api: Send + Sync {
     }
 
     /// The API with the account the issues of `repo`, another repository on the same host, are
-    /// reached with, when that is another account than this one's.
+    /// reached with, when that is another account than this one's. An error when none is
+    /// connected to it: this one's account never stands in for it.
     async fn of_repo(&self, _repo: &str) -> Result<Option<Arc<dyn Api>>> {
         Ok(None)
     }
@@ -261,26 +262,20 @@ impl Api for GhApi {
         let mut known = others.known.lock().await;
         let key = repo.to_ascii_lowercase();
         if !known.contains_key(&key) {
-            let connected = crate::repo_account::kept_github(profile, host, repo)?.is_some()
-                || github_host(profile).is_ok_and(|own| own.eq_ignore_ascii_case(host));
-            let api = if connected {
-                let cli = self.cli.clone().unwrap_or_else(Cli::gh);
-                let creds = super::mapping::issues_credentials(profile, host, repo, &cli)
-                    .await
-                    .with_context(|| format!("reading the account of {host}/{repo}"))?;
-                // A repository's own token names no account: two of them may be two accounts'.
-                let same = creds.user.eq_ignore_ascii_case(&self.creds.user)
-                    && creds.token == self.creds.token;
-                (!same).then(|| {
-                    Arc::new(Self {
-                        creds,
-                        cli: self.cli.clone(),
-                        others: None,
-                    })
+            let cli = self.cli.clone().unwrap_or_else(Cli::gh);
+            let creds = super::mapping::issues_credentials(profile, host, repo, &cli)
+                .await
+                .with_context(|| format!("reading the account of {host}/{repo}"))?;
+            // A repository's own token names no account: two of them may be two accounts'.
+            let same = creds.user.eq_ignore_ascii_case(&self.creds.user)
+                && creds.token == self.creds.token;
+            let api = (!same).then(|| {
+                Arc::new(Self {
+                    creds,
+                    cli: self.cli.clone(),
+                    others: None,
                 })
-            } else {
-                None
-            };
+            });
             known.insert(key.clone(), api);
         }
         Ok(known[&key].clone().map(|api| api as Arc<dyn Api>))

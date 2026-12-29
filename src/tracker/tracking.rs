@@ -468,7 +468,7 @@ pub(super) async fn resume_seen(
         return Ok(None);
     };
     let place = guard::Place::of_config(&config);
-    guard::at_start(profile, plan, &place, &info.repos, seen).await?;
+    guard::at_resume(profile, plan, &place, &info.repos, tracked, seen).await?;
     resume_with(
         config.api(profile).await?,
         config,
@@ -573,7 +573,7 @@ pub(super) async fn take_up_seen(
         return Ok(None);
     };
     let place = guard::Place::of_config(&config);
-    guard::at_start(profile, plan, &place, &info.repos, seen).await?;
+    guard::at_resume(profile, plan, &place, &info.repos, tracked, seen).await?;
     let api = config.api(profile).await?;
     let info = &with_runs(profile, info);
     take_up_with(api, config, plan, run_id, agent, Some(store), tracked, info)

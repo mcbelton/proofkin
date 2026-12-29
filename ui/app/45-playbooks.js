@@ -717,7 +717,7 @@ function trackChoice(box, input, changed, shown) {
     number.setAttribute("placeholder", boards ? "#12 or ado:organization/project#12" : "#12 or owner/repo#12");
     // Where the issue is is the agent's to say (#4430): never the linked tracker's of that number.
     const placed = boards ? null : planText.placedNote(text);
-    if (document.activeElement !== repo) repo.value = placed ? track.repo ?? "" : name;
+    if (document.activeElement !== repo) repo.value = placed ? track.repo ?? planText.trackerOf(text) ?? "" : name;
     const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
     const active = !box.hidden && track.kind !== "off";
     const valid = placed || (boards ? planText.boardsProject(name) !== null : planText.validTrackerRepo(name));

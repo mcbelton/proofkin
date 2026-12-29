@@ -498,9 +498,13 @@ cases.push(
   ["a project's issue is where the project has it",
     ["#497", "acme/app#497"].map((issue) => planText.placedNote(`project: shop\ntrack: ${issue}\na @x Do it`).join("")).join("\n"),
     ["#497", "acme/app#497"].map((issue) => `Running it works on ${issue}, in the repository project shop has it in. The plan check asks which when the project doesn't say.`).join("\n")],
+  ["a project's bare issue is where the project has it, whatever tracker: names",
+    planText.placedNote("project: shop\ntracker: acme/other\ntrack: #497\na @x Do it")?.join(""),
+    "Running it works on #497, in the repository project shop has it in. The plan check asks which when the project doesn't say."],
   ["any other issue is in the plan's tracker",
-    JSON.stringify(["track: #497", "track: acme/app#497", "project: shop\ntracker: acme/app\ntrack: #497", "project: shop\ntrack: Ship it"]
-      .map((lines) => planText.placedNote(`${lines}\na @x Do it`))), "[null,null,null,null]"],
+    JSON.stringify(["track: #497", "track: acme/app#497", "project: shop\ntracker: acme/other\ntrack: acme/app#497",
+      "project: shop\ntracker: ado:acme/shop\ntrack: #497", "project: shop\ntrack: Ship it"]
+      .map((lines) => planText.placedNote(`${lines}\na @x Do it`))), "[null,null,null,null,null]"],
   ["the existing issue chooses the destination when there is no header or link",
     planText.trackerForPlan("track: acme/docs#42", { signed_in: true }).repo, "acme/docs"],
   ["a signed-in profile without a link starts without a repository",

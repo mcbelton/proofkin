@@ -923,8 +923,10 @@ const planText = (() => {
   }
 
   /// What running the plan does with an existing issue only the agent can place (#4430), for the
-  /// line under the tracking choice: one that names its host, or one of a plan in a project that
-  /// names no tracker: of its own. Null for any other: it is in trackerForPlan's repository.
+  /// line under the tracking choice: one that names its host, or one of a plan in a project, whose
+  /// tracker: places it only when it is the project's too. Null for any other: it is in
+  /// trackerForPlan's repository. Null too for a work item in Azure Boards, and for an issue in
+  /// another repository than tracker: names, which the line says to change.
   function placedNote(text) {
     const track = trackOf(text);
     if (track.kind !== "issue") return null;
@@ -933,7 +935,8 @@ const planText = (() => {
       return [`${works}, on the host it names: its repository needs a connected GitHub account there.`];
     }
     const project = headerOf(text, "project");
-    if (!project || trackerOf(text) != null) return null;
+    const tracker = trackerOf(text);
+    if (!project || namesBoards(tracker) || tracker != null && track.repo && !sameTrackerRepo(track.repo, tracker)) return null;
     return [`${works}, in the repository project ${project} has it in. The plan check asks which when the project doesn't say.`];
   }
 

@@ -1457,6 +1457,23 @@ impl Recipients {
         targets: impl IntoIterator<Item = &'a Target>,
         squads: &SquadStore,
     ) -> Vec<String> {
+        self.named(targets, squads)
+            .into_iter()
+            .filter(|name| {
+                self.trust
+                    .get_by_name(name)
+                    .is_some_and(|peer| !self.trust.owns(&self.own, &peer.id))
+            })
+            .collect()
+    }
+
+    /// The names `targets` may run on, on the allowlist or not: a peer's, or a squad's members'
+    /// (`#any`: every peer on the allowlist).
+    pub(crate) fn named<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Target>,
+        squads: &SquadStore,
+    ) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         for target in targets {
             match target {
@@ -1475,13 +1492,6 @@ impl Recipients {
             }
         }
         names
-            .into_iter()
-            .filter(|name| {
-                self.trust
-                    .get_by_name(name)
-                    .is_some_and(|peer| !self.trust.owns(&self.own, &peer.id))
-            })
-            .collect()
     }
 
     /// [`Recipients::refusal`] for a step whose content is Microsoft 365 `labels`, with
