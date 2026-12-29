@@ -408,6 +408,7 @@ function settingReaders() {
   if (typeof loadInboxStanding === "function") reads.standing = loadInboxStanding;
   if (typeof loadTunnel === "function") reads.tunnel = loadTunnel;
   if (typeof loadDevices === "function") reads.devices = loadDevices;
+  if (typeof loadDraftDefaults === "function") reads["draft-defaults"] = loadDraftDefaults;
   if (typeof loadSettingsHistory === "function") reads.history = loadSettingsHistory;
   return reads;
 }
@@ -961,6 +962,7 @@ function initSettingsControls() {
   $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
   $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
   initPeerReviews();
+  initDraftDefaults();
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
@@ -1296,6 +1298,7 @@ function init() {
   $("#plan-draft-issue").addEventListener("change", planDraftIssueChanged);
   $("#plan-draft-goal").addEventListener("input", planDraftGoalTyped);
   $("#plan-draft-restart").addEventListener("click", planDraftRestartClicked);
+  $("#plan-draft-stop").addEventListener("click", stopPlanDraft);
   $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
   $("#plan-draft-provider").addEventListener("change", renderPlanDraftModels);
   $("#plan-draft-issue").addEventListener("input", (e) => {
