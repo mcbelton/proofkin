@@ -1411,8 +1411,8 @@ impl Workspace {
     /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
     /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted program's
     /// path with spaces ([`Self::quoted_programs`]), nor the backslashes that escape a separator
-    /// in a quoted string ([`escapes_separator`]) that nothing in the command may run
-    /// ([`runs_strings`]).
+    /// in a quoted string ([`escapes_separator`]) of a search's arguments
+    /// ([`patterns::search_arguments`]): any other command may run the string.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1460,11 +1460,13 @@ impl Workspace {
         }
         let regexes = patterns::spans(text);
         let programs = self.quoted_programs(text);
-        let strings = if words.iter().any(|word| runs_strings(word)) {
-            Vec::new()
-        } else {
-            quoted_strings(text)
-        };
+        let arguments = patterns::search_arguments(text);
+        let mut strings = quoted_strings(text);
+        strings.retain(|s| {
+            arguments
+                .iter()
+                .any(|argument| argument.start <= s.start && s.end <= argument.end)
+        });
         spans
             .into_iter()
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
@@ -1540,24 +1542,13 @@ impl Workspace {
     }
 }
 
-/// Whether `word` of a shell command names what may run a string as a command of its own, in
-/// PowerShell or cmd, where a `\` before a separator is the drive's root (`cmd /c '(cd \)'`), by
-/// its bare name or past a module or folder (`Microsoft.PowerShell.Utility\Invoke-Expression`,
-/// `.\tools\pwsh.exe`). A POSIX shell reads one there as an escape.
-fn runs_strings(word: &str) -> bool {
-    const RUNNERS: &[&str] = &["cmd", "powershell", "pwsh", "iex", "invoke-expression"];
-    let lower = word.to_lowercase();
-    let name = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
-    RUNNERS.contains(&name.strip_suffix(".exe").unwrap_or(name))
-        || lower.ends_with("env:comspec")
-        || lower.starts_with("[scriptblock]")
-}
-
 /// Where `text`, a PowerShell command, surely has the inside of a quoted string (`'…'`, `"…"`).
 /// It stops at the first it can't be sure of, as every quote after it may then open or close
 /// another string: one over several lines, which a comment's quote may open too, and a `"` with a
-/// command of its own (`$(...)`) or an escape. A command with a block comment, a curly quote,
-/// `--%` or `${...}`, any of which may hold a quote that opens no string, has none.
+/// command of its own (`$(...)`) or an escape. It stops at an escape outside quotes too, which
+/// may hide a command's name (`` Set-Alias r`g iex ``) or a quote. A command with a block
+/// comment, a curly quote, `--%` or `${...}`, any of which may hold a quote that opens no string,
+/// has none.
 fn quoted_strings(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     if text.contains(patterns::CURLY_QUOTES) || ["<#", "--%", "${"].iter().any(|s| text.contains(s))
@@ -1565,12 +1556,9 @@ fn quoted_strings(text: &str) -> Vec<std::ops::Range<usize>> {
         return found;
     }
     let mut open = None;
-    let mut chars = text.char_indices();
-    while let Some((at, c)) = chars.next() {
+    for (at, c) in text.char_indices() {
         match open {
-            None if c == '`' => {
-                chars.next();
-            }
+            None if c == '`' => break,
             None if matches!(c, '\'' | '"') => open = Some((at + 1, c)),
             None => {}
             Some((start, quote)) if c == quote => {
@@ -2470,6 +2458,13 @@ pub(crate) mod tests {
             r"git grep -f'\Windows\win.ini' x",
             r"git --git-dir=\Windows grep x",
             r"git diff -O \Windows\win.ini -G x",
+            // Past `--end-of-options`, `-G` is a path, and past an operator of `git grep`'s no
+            // argument is the pattern.
+            r"git diff --no-index --end-of-options -G ..\..",
+            r"git diff --no-index --end-of-options -G \Windows\win.ini",
+            r"git grep '(' ..\..\x",
+            r"git grep --not ..\..\x",
+            r"git grep --end-of-options -e ..\..\x",
             // What takes the option before a path for its value: `-S` after `-p`, `-S` once
             // Windows PowerShell leaves out the empty argument, and `--shallow-file`.
             r"git diff --no-index -pS -G \Windows\win.ini src\main.rs",
@@ -2479,14 +2474,18 @@ pub(crate) mod tests {
             r"git grep '\.x' src; Get-Content \Windows\win.ini",
             r"git grep '\.x' src | Get-Content \Windows\win.ini",
             r"Set-Alias git gc; git grep '\Windows\win.ini'",
+            r"$function:git = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+            r"${function:git} = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+            r"$alias:git = 'gc'; git grep '\Windows\win.ini'",
         ] {
             let why = w.check_command(bad).unwrap_or_default();
             assert!(why.contains("is outside the workspace"), "{bad}: {why}");
         }
     }
 
-    /// #4456: a backslash before a `|`, a parenthesis or a brace in a quoted string is a regex's
-    /// escape, while one outside quotes, or before anything else, is the drive's root.
+    /// #4456: a backslash before a `|`, a parenthesis or a brace in a quoted argument of a search
+    /// is a regex's escape, while one outside quotes, before anything else, or in a string of
+    /// another command, which may run it, is the drive's root.
     #[cfg(windows)]
     #[test]
     fn a_quoted_backslash_that_escapes_a_separator_is_no_path() {
@@ -2495,6 +2494,9 @@ pub(crate) mod tests {
             r"Select-String -Pattern '\('",
             r"Select-String '\(\)' src\main.rs",
             r#"Select-String "\{\}|\|" src\main.rs"#,
+            r"Get-ChildItem src | ForEach-Object { sls '\(' $_ }",
+            r"git log --grep='\(x\)'",
+            r"rg '\(' $folder; cmd /c ver",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -2524,6 +2526,27 @@ pub(crate) mod tests {
             r"& .\tools\pwsh.exe -Command '(Set-Location \); Get-Content Windows\win.ini'",
             r"tools/cmd.exe /c '(cd \)&type Windows\win.ini'",
             r"& ([scriptblock]::Create('(Set-Location \)'))",
+            r#"& "$env:windir\System32\cmd.exe" /c '(cd \)&type Windows\win.ini'"#,
+            concat!(
+                r"& ([System.Management.Automation.ScriptBlock]::Create(",
+                r"'(Set-Location \); gc Windows\win.ini'))",
+            ),
+            r"$ExecutionContext.InvokeCommand.InvokeScript('(cd \); gc Windows\win.ini')",
+            r#"python -c "import os; os.system('(cd \\)&type Windows\\win.ini')""#,
+            r#"npx -c "(cd \)&type Windows\win.ini""#,
+            r"npx -c {rg x '&(cd \)&type Windows\win.ini'}",
+            r"function rg { npx -c $args[0] }; rg '(cd \)&type Windows\win.ini'",
+            // PowerShell drops an escape's backtick from a name, and opens no string at the quote
+            // after one.
+            r"i`ex '(Set-Location \); Get-Content Windows\win.ini'",
+            r"Set-Alias r`g iex; rg '(cd \); gc Windows\win.ini'",
+            r"i`ex $env:DEFINES; rg '(cd \); gc Windows\win.ini'",
+            r#"rg `" ; iex '(cd \); gc Windows\win.ini' ; rg `""#,
+            // What git runs: another subcommand's command, an option's, and a pager.
+            r"git submodule foreach '(cd \)&type Windows\win.ini'",
+            r"git -c diff.external='(cd \)&type Windows\win.ini' diff",
+            r"git grep -O'(cd \)&type Windows\win.ini' x",
+            r"git grep --open-files-in-pager='(cd \)&type Windows\win.ini' x",
             r#"echo "$(Get-ChildItem \)""#,
             r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
         ] {

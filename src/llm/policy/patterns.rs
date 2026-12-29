@@ -155,6 +155,10 @@ const GIT_GREP_LONG: &[&str] = &[
     "threads",
 ];
 
+/// The words among `git grep`'s options that combine patterns, and that git lists with them. Not
+/// `--or`, which it drops.
+const GIT_GREP_OPERATORS: &[&str] = &["(", ")", "--and", "--not"];
+
 /// The short options of `git log` and `git diff` that take a value, as [`RG_SHORT`].
 const GIT_LOG_SHORT: &str = "GILOSln";
 
@@ -269,19 +273,9 @@ struct Segment {
 /// ([`redefines`]).
 pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
-    // A here-document's lines are what a command reads, not commands of their own.
-    if text.contains("<<") {
+    let Some((segments, git_is_git)) = commands(text) else {
         return spans;
-    }
-    let segments = segments(text);
-    let runs_git =
-        |segment: &Segment| !segment.opaque && invoked(segment, text).as_deref() == Some("git");
-    let git_is_git = !redefines(&segments, names_git, runs_git);
-    // `git grep` names a search, but makes it nothing else.
-    let harmless = |segment: &Segment| git_is_git && runs_git(segment);
-    if redefines(&segments, names_search, harmless) {
-        return spans;
-    }
+    };
     for (i, segment) in segments.iter().enumerate() {
         let args = &segment.args;
         if segment.opaque
@@ -309,6 +303,63 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
         spans.extend(found.filter(|arg| !arg.expands).map(|arg| arg.span.clone()));
     }
     spans
+}
+
+/// Where the shell command `text` has the arguments of a search that takes a regex and runs none
+/// of them as a command: those of one of [`SEARCHES`], and those after the subcommand of `git
+/// grep`, `git log` and `git diff`. None in a part or a command that may run something else, as
+/// in [`spans`], nor of a `git grep` that names a pager to run (`-O`).
+pub(super) fn search_arguments(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let Some((segments, git_is_git)) = commands(text) else {
+        return found;
+    };
+    for segment in segments.iter().filter(|segment| !segment.opaque) {
+        let args = &segment.args;
+        let searched = match invoked(segment, text).as_deref() {
+            Some(name) if SEARCHES.contains(&name) => &args[1..],
+            Some("git") if git_is_git => git_search_arguments(args),
+            _ => &[],
+        };
+        found.extend(searched.iter().map(|arg| arg.span.clone()));
+    }
+    found
+}
+
+/// Those of `args`, a `git` command's, that [`search_arguments`] finds.
+fn git_search_arguments(args: &[Arg]) -> &[Arg] {
+    let (own, rest) = args.split_at(subcommand(args).min(args.len()));
+    let Some((name, rest)) = rest.split_first() else {
+        return &[];
+    };
+    let pager = |arg: &Arg| opens_pager(arg) || arg.text.starts_with("--op");
+    let searches = match name.text.as_str() {
+        "grep" => !rest.iter().any(pager),
+        "log" | "diff" => true,
+        _ => false,
+    };
+    if searches && !own.iter().any(|arg| arg.moves) {
+        rest
+    } else {
+        &[]
+    }
+}
+
+/// The parts of the shell command `text`, and whether `git` surely runs git in them. `None` if
+/// one of [`SEARCHES`] may run something else ([`redefines`]), or the command has a
+/// here-document, whose lines are what a command reads, not commands of their own.
+fn commands(text: &str) -> Option<(Vec<Segment>, bool)> {
+    if text.contains("<<") {
+        return None;
+    }
+    let segments = segments(text);
+    let runs_git =
+        |segment: &Segment| !segment.opaque && invoked(segment, text).as_deref() == Some("git");
+    let git_is_git = !redefines(&segments, names_git, runs_git);
+    // `git grep` names a search, but makes it nothing else.
+    let harmless = |segment: &Segment| git_is_git && runs_git(segment);
+    let redefined = redefines(&segments, names_search, harmless);
+    (!redefined).then_some((segments, git_is_git))
 }
 
 /// Whether `word`, a word of a shell command without its quotes, is a regex rather than a path
@@ -478,9 +529,11 @@ fn names_git(word: &str) -> bool {
 /// Whether the command may make a program that `names` finds in a word, one of [`SEARCHES`] or
 /// `git`, run something else: it names one after a command's name (`function rg`,
 /// `Set-Alias rg gc`, `alias grep=cat`), unless `harmless` says that command defines none,
-/// defines one as a POSIX shell's function (`rg() { ...; }`), changes `PATH`, where the shell
-/// finds a program (`$env:PATH = ".;$env:PATH"`, `PATH=.:$PATH`,
-/// `SetEnvironmentVariable('Path', ...)`), or runs code that may define one ([`LOADERS`]).
+/// assigns one in PowerShell (`$function:rg = { ... }`, `${alias:rg} = 'gc'`), defines one as a
+/// POSIX shell's function (`rg() { ...; }`), changes `PATH`, where the shell finds a program
+/// (`$env:PATH = ".;$env:PATH"`, `PATH=.:$PATH`, `SetEnvironmentVariable('Path', ...)`), or runs
+/// code that may define one ([`LOADERS`]). On Windows it reads each word without its backticks,
+/// which PowerShell drops (`` Set-Alias r`g gc ``).
 fn redefines(
     segments: &[Segment],
     names: impl Fn(&str) -> bool,
@@ -492,23 +545,32 @@ fn redefines(
                 .iter()
                 .any(|s| lower.contains(s))
     };
+    let plain = |arg: &Arg| {
+        let lower = arg.text.to_lowercase();
+        if cfg!(windows) {
+            lower.replace('`', "")
+        } else {
+            lower
+        }
+    };
     segments.iter().enumerate().any(|(i, segment)| {
         let mut operands = segment.args.iter().skip(1);
-        let named = !harmless(segment) && operands.any(|arg| names(&arg.text.to_lowercase()));
+        let named = !harmless(segment) && operands.any(|arg| names(&plain(arg)));
+        let assigned = segment.args.first().is_some_and(|first| {
+            let lower = plain(first);
+            (lower.contains("function:") || lower.contains("alias:")) && names(&lower)
+        });
         let defined = segment.args.len() == 1
             && names(&command(&segment.args[0]))
             && segments
                 .get(i + 1)
                 .is_some_and(|next| next.opener == Some('('));
-        let paths = segment
-            .args
-            .iter()
-            .any(|arg| path(&arg.text.to_lowercase()));
+        let paths = segment.args.iter().any(|arg| path(&plain(arg)));
         let loads = segment
             .args
             .first()
-            .is_some_and(|first| LOADERS.contains(&command(first).as_str()));
-        named || defined || paths || loads
+            .is_some_and(|first| LOADERS.contains(&program(&plain(first))));
+        named || assigned || defined || paths || loads
     })
 }
 
@@ -551,9 +613,13 @@ fn operator(arg: &Arg) -> bool {
 
 /// The name of the command that `arg` runs, in lowercase and without its folder or `.exe`.
 fn command(arg: &Arg) -> String {
-    let lower = arg.text.to_lowercase();
-    let name = lower.rsplit(['\\', '/']).next().unwrap_or_default();
-    name.strip_suffix(".exe").unwrap_or(name).to_owned()
+    program(&arg.text.to_lowercase()).to_owned()
+}
+
+/// `word`, in lowercase, without its folder or `.exe`.
+fn program(word: &str) -> &str {
+    let name = word.rsplit(['\\', '/']).next().unwrap_or_default();
+    name.strip_suffix(".exe").unwrap_or(name)
 }
 
 /// The name of the command that `segment` of the shell command `text` surely runs ([`command`]):
@@ -588,11 +654,12 @@ fn continues(segments: &[Segment], i: usize) -> bool {
 /// Which of `args`, an `rg` or `grep` command's, hold its pattern: the values of `-e` and
 /// `--regexp`, or without them and `-f`/`--file`, its first argument that isn't an option.
 /// `short` and `long` are its options that take a value, and `operators` the words among its
-/// options that combine patterns. A value of `-e` after an argument that isn't an option is
-/// none, as a grep that stops reading options there (`POSIXLY_CORRECT`) reads it as a file, and
-/// none is in a command with a long option cut short (`--fil`), which GNU's grep takes for the
-/// option it starts, nor in one that takes no pattern (`rg --files`, `rg --type-list`), whose
-/// arguments are all paths it reads.
+/// options that combine patterns: past one, even cut short (`--an`), git takes no argument for
+/// the pattern. A value of `-e` after an argument that isn't an option is none, as a grep that
+/// stops reading options there (`POSIXLY_CORRECT`) reads it as a file, and none is in a command
+/// with a long option cut short (`--fil`), which GNU's grep takes for the option it starts, nor
+/// in one that takes no pattern (`rg --files`, `rg --type-list`), whose arguments are all paths
+/// it reads.
 fn searched(args: &[Arg], short: &str, long: &[&str], operators: &[&str]) -> Vec<usize> {
     let (mut found, mut positional) = (Vec::new(), Vec::new());
     let (mut given, mut options) = (false, true);
@@ -600,10 +667,12 @@ fn searched(args: &[Arg], short: &str, long: &[&str], operators: &[&str]) -> Vec
     while i < args.len() {
         let arg = args[i].text.as_str();
         if !options || arg == "-" || !arg.starts_with('-') {
-            if !(options && operators.contains(&arg)) {
+            if options && operators.contains(&arg) {
+                given |= positional.is_empty();
+            } else {
                 positional.push(i);
             }
-        } else if arg == "--" {
+        } else if matches!(arg, "--" | "--end-of-options") {
             options = false;
         } else if let Some(name) = arg.strip_prefix("--") {
             let (name, attached) = name
@@ -614,7 +683,8 @@ fn searched(args: &[Arg], short: &str, long: &[&str], operators: &[&str]) -> Vec
             if cut_short || matches!(name, "files" | "type-list") {
                 return Vec::new();
             }
-            given |= matches!(name, "regexp" | "file");
+            given |= matches!(name, "regexp" | "file")
+                || operators.iter().any(|operator| operator.starts_with(arg));
             if !attached && long.contains(&name) {
                 i += 1;
             }
@@ -642,24 +712,31 @@ fn searched(args: &[Arg], short: &str, long: &[&str], operators: &[&str]) -> Vec
 /// git's own options: `git grep`'s as [`searched`] finds it, and the values of `git log`'s `-G`
 /// and `-S` and of `git diff`'s `-G`. git runs no alias in place of these subcommands.
 fn git(args: &[Arg]) -> Vec<usize> {
-    let mut at = 1;
-    while let Some(arg) = args.get(at).filter(|arg| arg.text.starts_with('-')) {
-        let valued = GIT_VALUES.contains(&arg.text.as_str());
-        at += if valued { 2 } else { 1 };
-    }
+    let at = subcommand(args);
     let Some(subcommand) = args.get(at) else {
         return Vec::new();
     };
     let args = &args[at..];
     let found = match subcommand.text.as_str() {
         "grep" if !args.iter().any(opens_pager) => {
-            searched(args, GIT_GREP_SHORT, GIT_GREP_LONG, &["(", ")"])
+            searched(args, GIT_GREP_SHORT, GIT_GREP_LONG, GIT_GREP_OPERATORS)
         }
         "log" => pickaxe(args, "GS"),
         "diff" => pickaxe(args, "G"),
         _ => Vec::new(),
     };
     found.into_iter().map(|i| i + at).collect()
+}
+
+/// Where the subcommand is among `args`, a `git` command's: the first past git's own options and
+/// their values. Past the end if there is none.
+fn subcommand(args: &[Arg]) -> usize {
+    let mut at = 1;
+    while let Some(arg) = args.get(at).filter(|arg| arg.text.starts_with('-')) {
+        let valued = GIT_VALUES.contains(&arg.text.as_str());
+        at += if valued { 2 } else { 1 };
+    }
+    at
 }
 
 /// Whether `arg` has `git grep`'s `-O`, perhaps after other short options: the rest of the
@@ -673,11 +750,14 @@ fn opens_pager(arg: &Arg) -> bool {
 
 /// Which of `args`, a `git log` or `git diff` command's from its subcommand on, hold the value of
 /// one of the short options `patterns`. None from the first `--` on, which git looks for before
-/// it reads any option, and none in a command with a long option cut short, as in [`searched`],
-/// or with one that takes a value after others in one argument (`-pS`): it may take the next.
+/// it reads any option, nor from `--end-of-options` on, past which `git diff --no-index` reads
+/// `-G` as a path, and none in a command with a long option cut short, as in [`searched`], or
+/// with one that takes a value after others in one argument (`-pS`): it may take the next.
 fn pickaxe(args: &[Arg], patterns: &str) -> Vec<usize> {
     let mut found = Vec::new();
-    let end = args.iter().position(|arg| arg.text == "--");
+    let end = args
+        .iter()
+        .position(|arg| matches!(arg.text.as_str(), "--" | "--end-of-options"));
     let end = end.unwrap_or(args.len());
     let mut i = 1;
     while i < end {
@@ -818,6 +898,19 @@ mod tests {
                 vec![r"'\.x'", r"'\.y'"],
             ),
             (r"cd D:\git\x; git grep '\.x'", vec![r"'\.x'"]),
+            (r"git grep --end-of-options '\.x' src", vec![r"'\.x'"]),
+            (r"git grep --or '\.x' '('", vec![r"'\.x'"]),
+            (r"git grep --end-of-options -e '\.x'", vec!["-e"]),
+            (r"git grep '(' '\.x'", vec![]),
+            (r"git grep ')' '\.x'", vec![]),
+            (r"git grep --and '\.x'", vec![]),
+            (r"git grep --not '\.x'", vec![]),
+            (r"git grep --an '\.x'", vec![]),
+            (r"git diff --no-index --end-of-options -G '\.x'", vec![]),
+            (
+                r"git log -G '\.x' --end-of-options -G '\.y'",
+                vec![r"'\.x'"],
+            ),
             (r"git grep -f '\.x' '\.y'", vec![]),
             (r"git grep -Om '\.x' '\.y'", vec![]),
             (r"git grep $x '\.x'", vec![]),
@@ -835,6 +928,10 @@ mod tests {
             (r"Set-Alias git sal; git rg gc; rg '\.x'", vec![]),
             (r"New-Item alias:\git -Value gc; git grep '\.x'", vec![]),
             (r"git() { cat $2; }; git grep '\.x'", vec![]),
+            (r"$function:git = { gc $args[1] }; git grep '\.x'", vec![]),
+            (r"${function:git} = { gc $args[1] }; git grep '\.x'", vec![]),
+            (r"$Alias:git='gc'; git grep '\.x'", vec![]),
+            (r"$function:x = 'y'; git grep '\.x'", vec![r"'\.x'"]),
         ] {
             assert_eq!(patterns(command), expected, "{command}");
         }
@@ -943,6 +1040,8 @@ mod tests {
             r"function rg { gc $args[0] }; rg \x",
             r"rg() { cat $1; }; rg \x",
             r"Set-Alias rg gc; rg \x",
+            r"$function:rg = { gc $args[0] }; rg \x",
+            r"${alias:rg} = 'gc'; rg \x",
             r"alias grep=cat; grep \x",
             r"$x = cmd /c type -split '\x'",
             r#"$x cat -- -match "\x""#,
