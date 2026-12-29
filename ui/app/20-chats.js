@@ -43,7 +43,8 @@ function chatName(id) {
 /** What a chat message links, as renderMarkdown takes them: the @names this page knows (the
  * allowlist's names first, then the names connected peers give themselves, then this
  * agent's), each as a chip in the hue its avatar starts with, and #N as an issue of the
- * linked tracker. Shown only: who gets a message is its conversation's, whoever it mentions. */
+ * linked tracker, on its host. Shown only: who gets a message is its conversation's, whoever it
+ * mentions. */
 function chatRefs() {
   const mentions = new Map();
   const add = (name, id) => {
@@ -54,10 +55,11 @@ function chatRefs() {
   add(state.me?.name, state.me?.id);
   // A peer you show by another name is mentioned by it (#1890).
   const shown = new Map(Object.entries(state.peerNames ?? {}).filter(([real]) => mentions.has(real)));
-  return { mentions, shown, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
+  const linked = tracker?.linked ? tracker.tracker : null;
+  return { mentions, shown, issues: linked?.repo ?? null, host: linked?.host ?? null };
 }
 function chatRefsKey(refs) {
-  return JSON.stringify([refs.issues, [...refs.mentions], [...(refs.shown ?? [])]]);
+  return JSON.stringify([refs.issues, refs.host, [...refs.mentions], [...(refs.shown ?? [])]]);
 }
 let chatRefsDrawn = null;
 

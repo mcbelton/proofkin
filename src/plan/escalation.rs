@@ -345,7 +345,7 @@ impl Escalations {
         let carries = Carries {
             own,
             m365: own || step.m365.is_some() || !self.labeled.is_disjoint(&earlier),
-            work: work_given(&moved, step, peers, recipients, &[]),
+            work: work_given(&moved, step, peers, recipients, |_| None),
         };
         let kept_off = kept_off(step, peers, squads, recipients, &carries);
         let routes = PullRequestRoutes::new(&moved, squads);

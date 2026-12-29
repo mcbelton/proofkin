@@ -40,6 +40,8 @@ pub struct IssueText {
     pub host: String,
     /// Whether the step works on it (`issue=`), rather than naming it in its own words.
     pub works_on: bool,
+    /// Whether everyone can read its repository, so its title may go anywhere.
+    pub public: bool,
     /// Its title, body and the comments people wrote on it, redacted and cut.
     pub text: String,
 }
@@ -51,6 +53,7 @@ impl IssueText {
             issue: issue.to_owned(),
             host: crate::github::default_host().to_owned(),
             works_on: true,
+            public: false,
             text: text.to_owned(),
         }
     }

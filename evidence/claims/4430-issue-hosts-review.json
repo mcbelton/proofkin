@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "ISSUE-HOST-UNTRACKED-WORK-4430",
+      "area": "work repositories",
+      "claim": "In an untracked plan (track: off) that names a work repository's issue, every step stays on managed machines, as its words may tell the issue: the plan check refuses one pinned to a personal member. A drafted plan that leaves the issue out while a step is for another member goes back to the model to name it (issue #4430).",
+      "tests": [
+        "lib::plan::managed::plan_check_refuses_a_work_issues_text_pinned_to_personal_member",
+        "plan_draft::a_private_issues_plan_that_no_tracker_may_have_says_why_it_isnt_tracked"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-PRIVATE-4430",
+      "area": "develop",
+      "claim": "Once a lead session has seen a private issue on the board or had a plan drafted for one, filing an issue in a tracker its text may not go to waits for the owner's approval, even in a session acting on its own. A session that read a work repository's issue sends no turn to a peer that may not have it (issue #4430).",
+      "tests": [
+        "lib::ui::develop::changes::after_a_board_with_a_private_issue_a_lead_on_its_own_asks_before_it_files",
+        "lib::ui::develop::drafts::after_a_draft_for_a_private_issue_a_lead_on_its_own_asks_before_it_files",
+        "lib::ui::develop::turns::a_session_that_read_a_work_issue_sends_no_turn_to_a_peer_that_may_not_have_it"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-CLOSE-4430",
+      "area": "develop",
+      "claim": "An issue Lead closes by owner/repo alone is closed only for merged work and a tracker on the host it is on, never for another host's issue of the same repository name and number. Whether the pull request its work merged in did merge is asked of that pull request's own host, with the account connected to its repository there (issue #4430).",
+      "tests": [
+        "lib::ui::develop::upkeep::an_issue_named_without_its_host_is_closed_only_for_that_hosts_merged_work",
+        "lib::ui::develop::upkeep::an_issues_merged_pull_request_is_asked_of_its_own_host",
+        "lib::ui::develop::github::a_pull_requests_state_is_asked_of_its_own_host"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-DEFAULT-4430",
+      "area": "plans",
+      "claim": "Without a project, owner/repo#N in a draft is on the profile's GitHub host, whichever host the linked tracker is on, and in a run it is on the run's tracker's host. In a project, one outside it is on the host the project's plans are tracked on, in a draft and a message to Lead as in a plan (issue #4430).",
+      "tests": [
+        "lib::tracker::issue_refs::a_drafts_repository_is_on_the_profiles_host_and_a_runs_on_its_trackers",
+        "lib::tracker::issue_refs::a_draft_and_a_plan_of_a_project_place_a_repository_outside_it_on_the_same_host",
+        "lib::ui::develop::github::a_tools_issue_is_rewritten_to_the_repository_its_session_means"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-RUN-ACCOUNTS-4430",
+      "area": "GitHub accounts",
+      "claim": "A run reads, comments on, assigns and closes a step's issue in another repository than its tracker's with the account that repository is connected to, on a host with several accounts, and the tracker's own issues with the tracker's (issue #4430).",
+      "tests": [
+        "lib::tracker::run::a_step_issue_of_another_account_is_read_changed_and_closed_with_that_account",
+        "lib::tracker::mapping::a_trackers_issues_of_other_repositories_are_read_with_their_own_accounts"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "claims": [
+    {
+      "id": "ISSUE-HOST-PLAN-CHECK-4430",
+      "area": "plans",
+      "claim": "In a plan with a project, the plan check takes an issue's address, host/owner/repo#N, owner/repo#N and #N, in track: and in a step's issue=, for the project's issue, with acme/app and issue 497 on both corp.ghe.com and github.com. A bare #N is the project's tracker's, else its only repository's, else the check asks which; so it does for a name the project has on two hosts. A repository outside the project means what it did (issue #4430).",
+      "tests": [
+        "lib::tracker::issue_refs::each_form_of_an_issue_in_a_project_is_the_projects_in_the_plan_check",
+        "lib::tracker::issue_refs::a_bare_number_in_a_project_is_its_trackers_else_its_only_repositorys_else_asked",
+        "lib::tracker::issue_refs::a_name_the_project_has_on_two_hosts_is_asked_and_one_outside_it_means_what_it_did",
+        "lib::plan::parsing::an_issue_on_a_named_host_is_read_in_track_and_issue_kept_and_never_taken_for_a_title"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-DRAFT-4430",
+      "area": "plans",
+      "claim": "Drafting a plan from an issue, in any of its forms, with or without a project, reads the issue on its own host with that host's account, never the other host's of the same repository name and number, and the plan names that same issue in track: or issue=. An issue that could be in several of the project's repositories is asked about, each listed as the reference to write, before a model runs or a host is asked (issue #4430).",
+      "tests": [
+        "plan_draft::a_draft_reads_its_issue_where_it_is_and_its_plan_names_that_one",
+        "plan_draft::a_draft_asks_which_issue_when_its_project_doesnt_settle_it"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-ACCOUNTS-4430",
+      "area": "GitHub accounts",
+      "claim": "An issue, its comments and who wrote it are read on its own host with the account connected there. A host with no connected account gets no request, whatever address a plan gives: the error says to connect the repository (issue #4430).",
+      "tests": [
+        "lib::tracker::issue_refs::an_issue_and_its_comments_are_read_on_its_own_host_with_the_account_connected_there",
+        "lib::tracker::issue_refs::a_repository_with_no_account_says_to_connect_it_and_its_host_gets_no_request",
+        "lib::tracker::source::who_wrote_an_issue_on_another_host_isnt_read_on_the_trackers"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-PRIVATE-TEXT-4430",
+      "area": "work repositories",
+      "claim": "The text of an issue in a private repository, or in one whose visibility can't be read, goes to no public tracker: a plan drafted from it is tracked in the issue's own repository, or not at all, saying why, and a run that would write to a public tracker is refused. A work repository's issue goes only to members on managed machines, which the plan check says before the run starts, and a private issue's title stays out of the commits of another repository's folder (issue #4430).",
+      "tests": [
+        "plan_draft::a_private_issues_plan_is_never_tracked_in_a_public_repository",
+        "plan_draft::a_private_issues_plan_that_no_tracker_may_have_says_why_it_isnt_tracked",
+        "lib::tracker::issue_refs::a_private_or_unreadable_repositorys_text_never_goes_to_a_public_tracker",
+        "lib::tracker::issue_refs::a_work_repositorys_text_goes_only_to_members_on_managed_machines",
+        "lib::tracker::guard::a_private_repositorys_issue_never_has_a_run_that_writes_to_a_public_tracker",
+        "lib::plan::managed::plan_check_refuses_a_work_issues_text_pinned_to_personal_member",
+        "lib::plan::running::a_private_issues_title_and_another_hosts_issues_stay_out_of_a_folders_commits"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-RUNS-4430",
+      "area": "tracker",
+      "claim": "A run reads, updates and closes its steps' issues on their own host only: with acme/app on two hosts, a run on one never writes to the other's issue of the same number, nor does the pull request of an untracked plan close it (issue #4430).",
+      "tests": [
+        "lib::tracker::run::a_run_reads_updates_and_closes_its_steps_issue_on_its_own_host_only",
+        "lib::tracker::run::a_run_on_one_host_never_writes_to_the_issue_of_the_same_name_on_the_other",
+        "lib::tracker::run::an_untracked_pull_request_closes_its_steps_issue_only_on_that_issues_host"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-BACKLOG-4430",
+      "area": "backlog",
+      "claim": "The backlog and Fix main first match a plan's issues with their host, live or from a saved run: a project's plan on corp.ghe.com/acme/app#497 isn't the work of github.com/acme/app#497, so it neither takes over nor finishes that backlog item (issue #4430).",
+      "tests": [
+        "lib::backlog::scheduler::a_projects_plan_on_another_hosts_issue_isnt_the_backlog_items_work",
+        "lib::tracker::issue_refs::a_live_plans_issues_are_on_their_own_host_and_fix_main_first_takes_only_its_own",
+        "lib::tracker::issue_refs::a_saved_runs_issues_are_on_the_host_its_record_says"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-4430",
+      "area": "develop",
+      "claim": "In a project's session, Lead's tools take an issue for the project's: Lead reads it on its own host with that host's account, asks when the project doesn't settle which, and names it with its host in what the owner approves. Its state, its closing, a message's #N and a kept plan's wait are that issue's too, and events of another host's issue of the same number don't wake the session. For a private issue, Lead is told which trackers its text may not go to (issue #4430).",
+      "tests": [
+        "lib::ui::develop::github::lead_reads_each_form_of_a_projects_issue_on_its_own_host",
+        "lib::ui::develop::github::a_private_issue_says_which_trackers_its_text_stays_out_of",
+        "lib::ui::develop::github::an_issue_a_project_doesnt_settle_is_asked_about_never_guessed",
+        "lib::ui::develop::github::a_tools_issue_is_rewritten_to_the_repository_its_session_means",
+        "lib::ui::develop::github::a_wait_named_in_any_form_may_be_the_issue_it_names_only",
+        "lib::ui::develop::github::an_issues_state_and_kind_and_its_closing_are_asked_of_its_own_host",
+        "lib::ui::develop::github::a_projects_repository_is_on_the_host_its_members_say",
+        "lib::ui::develop::mentions::a_projects_numbers_are_its_repositorys_or_none",
+        "lib::ui::develop::tools::a_projects_session_reads_and_waits_for_the_projects_issue",
+        "lib::ui::develop::upkeep::an_issues_merged_work_and_tracker_are_its_own_hosts",
+        "lib::ui::develop::watch::a_sweep_asks_github_about_merged_step_issues_but_not_about_tasks_in_azure_boards",
+        "lib::ui::develop::each_kind_of_event_on_what_a_session_made_wakes_its_lead_once_with_all_of_them"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-UI-4430",
+      "area": "web UI",
+      "claim": "The web UI takes an issue with its host, or its address, where it takes #N, and links an issue to its own host: #N in a message to the linked tracker's, on whichever host that is, and in a project's session to the project's repository, or to none when nothing says which. The plan editor never looks up a project's issue, or one that names its host, in the linked tracker (issue #4430).",
+      "tests": [
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::issue_numbers_in_chat_link_to_the_linked_trackers_issues",
+        "ui::plan_draft_takes_a_work_item_and_says_by_its_field_why_it_cant_be_read",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

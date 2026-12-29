@@ -50,8 +50,9 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
   resources), its checks' typical times and costs per folder, and when it is expected to have
   room. Read it before you choose where steps run.
 - `board_items`: the items on the project's board.
-- `read_issue`: an issue with its sub-issues and the issues it needs. Read it before you file
-  one, so you don't file the same thing twice.
+- `read_issue`: an issue with its sub-issues and the issues it needs: `issue` as it was
+  written (see [Which issue a reference means](#which-issue-a-reference-means)), or its
+  `number` and `repo`. Read it before you file one, so you don't file the same thing twice.
 - `read_pull_request`: a pull request with every file it changes (with its additions and
   deletions), its checks (and the failing job's log), its review threads and its diff. A
   large pull request's diff is cut: its `diff_note` says where, and which files it leaves
@@ -69,6 +70,33 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 `get_plan` first: a failed step's starts with why it failed. When the result was cut, read
 the step's whole output with `get_step`. Answer from what they say, not from when the step
 ended or what came after it: its run's report isn't saved until the whole run ends.
+
+### Which issue a reference means
+
+People write an issue in four forms: `#N`, `owner/repo#N`, `host/owner/repo#N` and its
+address (`https://host/owner/repo/issues/N`). `read_issue`, `close_issue` and
+`run_plan_after` take each: pass it on as it was written, and don't turn it into another.
+
+In a session of a project:
+
+- `#N` is an issue of the project: of the tracker it names, else of its only repository. It
+  never means a repository outside the project, not even this agent's own tracker.
+- `owner/repo#N` is that repository of the project, on its host. The same `owner/repo` can be
+  on two hosts, each with its own issue N.
+- When the project doesn't settle which repository it is, the call is refused with the
+  references it could be. Ask the owner which one they mean, giving them those; never guess,
+  and never try one to see. When no account can read the issue, say so with what the refusal
+  says to connect; never read another repository's issue N instead.
+- `read_issue`'s answer has the issue's full name (`issue`, as in
+  `corp.ghe.com/acme/app#497`). Give it that name in your answers and in every plan you
+  write (`issue=`, `track:`), and name what its text calls `#N` as its `naming` says.
+- **A private issue's text stays where it may go.** When the answer has
+  `keep_its_text_out_of`, don't put the issue's title, text or comments, quoted or in your own
+  words, in what goes to those trackers: an issue you file, a plan tracked there. Name the
+  issue instead, and tell the owner why. A turn on a member's machine that may not have the
+  issue is refused it: tell the owner.
+
+Without a project, `#N` is an issue of this agent's tracker.
 
 ## 3. An issue per item
 
@@ -106,7 +134,9 @@ saying what to change, or edit only the affected lines. Keep every other line wo
 word, including test cases, guards and **Not included**.
 
 The folder's plan conventions decide `checks:`, `verify=`, squads and models.
-Put `issue=#N` on the step that does the work so it gets the issue's text and comments.
+Put `issue=#N` on the step that does the work so it gets the issue's text and comments; in a
+project, write the issue's full name, as `read_issue` gives it
+(`issue=corp.ghe.com/acme/app#497`).
 Never name a repository skill in place of `implement-change` or `code-review`: it already
 goes with every step in its folder.
 
@@ -161,13 +191,13 @@ its id.
 
 A plan that must wait for another item goes to `run_plan_after`, not to a script: the
 `plan`, and either the `issue` whose closing as completed starts it, or the `pull_request`
-whose merge starts it (`repo` when it is another repository's; else the tracker's for an
-issue, the folder's for a pull request). The agent keeps it across restarts and Tasks shows
-it under Waiting to start, where the owner can cancel it. If the issue closes as not planned,
-the pull request closes unmerged or the owner cancels it, the plan doesn't start and you hear
-so (a "Waiting plan not started" event); when it starts you hear its plan and run (a "Waiting
-plan started" event) and follow it like any plan you ran. An item that closed already starts
-the plan at once, or is refused when it closed the other way.
+whose merge starts it (`repo` when it is another repository's; else the project's or the
+tracker's for an issue, the folder's for a pull request). The agent keeps it across restarts
+and Tasks shows it under Waiting to start, where the owner can cancel it. If the issue closes
+as not planned, the pull request closes unmerged or the owner cancels it, the plan doesn't
+start and you hear so (a "Waiting plan not started" event); when it starts you hear its plan
+and run (a "Waiting plan started" event) and follow it like any plan you ran. An item that
+closed already starts the plan at once, or is refused when it closed the other way.
 
 ## 6. Review a pull request
 

@@ -4,8 +4,9 @@
 //
 // What a text links is up to who shows it (`refs`, all optional): `mentions` (a Map of the
 // names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
-// `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, or to that pull
-// request for a number in `pulls` (a Set of the numbers known to be its pull requests, #2332),
+// `issues` (a GitHub repository, owner/repo) makes #N a link to that issue on `host` (that
+// repository's, github.com when left out, #4430), or to that pull request for a number in
+// `pulls` (a Set of the numbers known to be its pull requests, #2332),
 // and `breaks` keeps a paragraph's line breaks (a chat message's bubble shows them); `shown`
 // (a Map of peers' real names to the names their owner shows them by, #1890) shows a mentioned
 // peer by that name, its real one in its tooltip. Without them, @name
@@ -28,6 +29,8 @@
 
 // GitHub's owner/repo, as a tracker's repository is named: nothing else becomes a link.
 const MD_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+// The host that repository is on.
+const MD_REPO_HOST = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
 // @name where a name starts (not in an e-mail address), as peers' names are written; #N not
 // in owner/repo#N, an HTML entity or a word.
 const MD_REFS = /(?<![\w@.#&/-])@(?<name>[A-Za-z0-9_-][A-Za-z0-9._-]{0,63})|(?<![\w@.#&/-])#(?<issue>[1-9]\d{0,8})(?![\w-])/g;
@@ -98,12 +101,13 @@ function mdHost(url) {
 }
 
 /// `text` with the @names of the peers in refs.mentions as chips (the name kept as text, so
-/// the color never says it alone) and #N as links to issue N of refs.issues, named and linked
-/// as pull request N when refs.pulls has N (GitHub numbers both in one sequence); the rest, and
-/// any @name or #N it doesn't know, stays text.
+/// the color never says it alone) and #N as links to issue N of refs.issues on refs.host, named
+/// and linked as pull request N when refs.pulls has N (GitHub numbers both in one sequence); the
+/// rest, and any @name or #N it doesn't know, stays text.
 function mdRefs(text, refs) {
   const mentions = refs.mentions instanceof Map && refs.mentions.size ? refs.mentions : null;
-  const repo = typeof refs.issues === "string" && MD_REPO.test(refs.issues) ? refs.issues : null;
+  const site = refs.host || "github.com";
+  const repo = typeof refs.issues === "string" && MD_REPO.test(refs.issues) && MD_REPO_HOST.test(site) ? refs.issues : null;
   if (!mentions && !repo) return mdShow(text, refs);
   const nodes = [];
   let last = 0;
@@ -125,7 +129,7 @@ function mdRefs(text, refs) {
       }
     } else if (issue && repo) {
       const pull = refs.pulls instanceof Set && refs.pulls.has(Number(issue));
-      const href = `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`;
+      const href = `https://${site}/${repo}/${pull ? "pull" : "issues"}/${issue}`;
       const kind = pull ? "Pull request" : "Issue";
       const attrs = { class: "md-issue", href, target: "_blank", rel: "noopener" };
       if (refs.untrusted) {

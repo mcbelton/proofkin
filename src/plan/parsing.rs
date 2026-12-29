@@ -9,10 +9,10 @@ use super::checking::free_id;
 use super::priority::parse_line as parse_priority;
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
-    ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_LABEL_CHARS,
-    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, NamedWorkItem, Pin,
-    Plan, SquadStore, Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, label_ok,
-    valid_workiq_agent_id, waits,
+    ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, IssueKey, Kind, MAX_CHANGE_ROUNDS,
+    MAX_LABEL_CHARS, MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue,
+    NamedWorkItem, Pin, Plan, SquadStore, Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET,
+    ancestors, label_ok, valid_workiq_agent_id, waits,
 };
 use crate::llm::Provider;
 use crate::profile::validate_name;
@@ -42,7 +42,7 @@ pub(crate) fn split_tracker_host(tracker: &str) -> (Option<&str>, &str) {
 
 /// Whether `tracker:` names a GitHub repository: `owner/repo`, or `host/owner/repo` on a host
 /// such as a GHE.com one.
-fn valid_tracker_repo(tracker: &str) -> bool {
+pub(crate) fn valid_tracker_repo(tracker: &str) -> bool {
     let (host, repo) = split_tracker_host(tracker);
     let host_ok = host.is_none_or(|host| {
         host.contains('.')
@@ -73,8 +73,9 @@ fn parse_track(rest: &str) -> Result<Track> {
     let rest = rest.trim();
     if rest.is_empty() {
         bail!(
-            "track: needs #<issue number>, owner/repo#N, a work item as \
-             ado:<organization>/<project>#N, a title for a new issue, or off"
+            "track: needs #<issue number>, owner/repo#N, host/owner/repo#N or the issue's \
+             address, a work item as ado:<organization>/<project>#N, a title for a new issue, \
+             or off"
         );
     }
     if rest.eq_ignore_ascii_case("off") {
@@ -85,7 +86,9 @@ fn parse_track(rest: &str) -> Result<Track> {
             .map(Track::WorkItem)
             .map_err(|e| anyhow!("track: {e:#}"));
     }
-    if let Some(issue) = NamedIssue::parse(rest) {
+    if let Some(issue) =
+        crate::tracker::parse_issue_ref(rest).map_err(|e| anyhow!("track: {e:#}"))?
+    {
         return Ok(Track::Issue(issue));
     }
     if rest.starts_with('#') {
@@ -380,13 +383,18 @@ impl Plan {
             .or_else(|| self.run_issue()?.repo())
     }
 
-    /// The host of the GitHub repository `tracker:` names, when it names one
-    /// (`tracker: host/owner/repo`); else the profile's GitHub host is the run's.
+    /// The host of [`Plan::tracking_repo`], when the plan names one (`tracker: host/owner/repo`,
+    /// or without a `tracker:`, `track: host/owner/repo#N`); else the profile's GitHub host is
+    /// the run's.
     pub fn tracking_host(&self) -> Option<&str> {
-        self.tracker
+        match self
+            .tracker
             .as_deref()
             .filter(|tracker| !crate::tracker::names_boards(tracker))
-            .and_then(|tracker| split_tracker_host(tracker).0)
+        {
+            Some(tracker) => split_tracker_host(tracker).0,
+            None => self.run_issue()?.host(),
+        }
     }
 
     /// The Azure DevOps project whose Azure Boards track the run (`ado:<organization>/<project>`),
@@ -434,23 +442,47 @@ impl Plan {
             );
         }
         let run = self.run_issue();
-        if let (Some(repo), Some(issue)) = (self.tracker.as_deref(), run)
-            && !crate::tracker::names_boards(repo)
-            && issue
-                .repo()
-                .is_some_and(|name| !split_tracker_host(repo).1.eq_ignore_ascii_case(name))
+        if let (Some(named), Some(issue)) = (self.tracker.as_deref(), run)
+            && !crate::tracker::names_boards(named)
         {
-            bail!(
-                "tracker: {repo} conflicts with track: {issue}; they must name the same repository"
-            );
+            let (host, repo) = split_tracker_host(named);
+            let other = |mine: Option<&str>, theirs: Option<&str>| {
+                mine.zip(theirs)
+                    .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+            };
+            if other(Some(repo), issue.repo()) || other(host, issue.host()) {
+                bail!(
+                    "tracker: {named} conflicts with track: {issue}; they must name the same \
+                     repository"
+                );
+            }
         }
-        let repo = self.tracking_repo().or(default_repo);
-        let key = |issue: &NamedIssue| issue.identity(repo);
-        let run_key = run.map(key);
+        // In a project, its repositories say where an issue named without a host or a
+        // repository is (see crate::tracker::IssueResolver), which this check doesn't know.
+        let (repo, host) = match self.project {
+            Some(_) => (None, None),
+            None => (self.tracking_repo().or(default_repo), self.tracking_host()),
+        };
+        let key = |issue: &NamedIssue| -> IssueKey {
+            let (repo, number) = issue.identity(repo);
+            let host = issue.host().or(host).map(str::to_ascii_lowercase);
+            (host, repo, number)
+        };
+        self.check_own_issues(|issue| Ok(key(issue)), run.map(key))
+    }
+
+    /// Checks that no step works on the run's own issue (`run`, as `key` tells it), and no two
+    /// steps on one, whatever forms the plan names them in: `key` tells an issue from any other.
+    pub(crate) fn check_own_issues(
+        &self,
+        key: impl Fn(&NamedIssue) -> Result<IssueKey>,
+        run_key: Option<IssueKey>,
+    ) -> Result<()> {
+        let run = self.run_issue();
         let mut issues = HashMap::new();
         for step in &self.steps {
             let Some(issue) = &step.issue else { continue };
-            let issue_key = key(issue);
+            let issue_key = key(issue).with_context(|| format!("step '{}'", step.id))?;
             if let Some(run) = run.filter(|_| run_key.as_ref() == Some(&issue_key)) {
                 bail!(
                     "step '{}' works on {issue}, the run's own issue (track: {run}); its steps get sub-issues",
@@ -804,7 +836,9 @@ with `claims=ID`) prove it.
 - `tracker: owner/repo` (or `tracker: host/owner/repo` for a repository on another host the \
 owner has an account on, such as a GHE.com one): the repository the run and its new step \
 issues are tracked in, with the account mapped to it on its host, at most one. A bare #N in \
-`track:` or `issue=` refers to the run's repository. Without it, the run uses the tracker \
+`track:` or `issue=` refers to the run's repository, but in a `project:` to the project's \
+tracker, or its only repository; it can't make #N one outside the project. Without it, the \
+run uses the tracker \
 the repository it works in maps to (`proofkin tracker link <tracker> --repo <repository>`), \
 else the linked tracker (the tasks tracker for `kind: task` if linked) for a repository on \
 its host or none, unless a qualified `track:` names another repository. Neither explicit \
@@ -814,7 +848,8 @@ Boards instead: the run gets a work item of the project's backlog type and each 
 under it, with the account of a repository connected in that project; such a plan names no \
 GitHub issue (no `track: #N`, `track: owner/repo#N` or `issue=`).
 - `track: #N` (the run works on issue N), `track: owner/repo#N` (also chooses the run's \
-repository, which must match `tracker:` if given), `track: ado:organization/project#N` (the \
+repository, which must match `tracker:` if given; `host/owner/repo#N` or the issue's address, \
+`https://host/owner/repo/issues/N`, names its host too), `track: ado:organization/project#N` (the \
 run works on work item N of that Azure DevOps project's Azure Boards: its Tasks go under that \
 work item and its comments go there, and the work item keeps its state; it tracks the run in \
 that project, which must match `tracker:` if given), `track: a title` (a new issue with that \
@@ -825,7 +860,9 @@ or `track: owner/repo#N`: name the same issue one way, not both.
 plan's work is in, at most one. Its run is tracked in the project's tracker unless \
 `tracker:`, `track: owner/repo#N` or `track: ado:organization/project#N` names another, and \
 its pull requests merge in the project's order: one in a repository that lands later waits \
-until the plan's pull requests in those that land before it merge.
+until the plan's pull requests in those that land before it merge. `owner/repo#N` that names \
+one of its repositories is on that repository's host. When it names no tracker and has \
+several repositories, write which issue you mean instead of a bare #N.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
 - `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \
@@ -923,7 +960,8 @@ the agent's instructions first, its skills and MCP servers added.
 - `workiq=all` (or `workiq=email,meetings,files,teams,people,connectors`): its own words \
 are searched in Microsoft 365 with Work IQ first, and what is found goes in front of its \
 task (Work IQ must be signed in).
-- `issue=#N` or `issue=owner/repo#N`: the step works on that issue and gets its text. A \
+- `issue=#N` or `issue=owner/repo#N` (or `host/owner/repo#N`, or the issue's address): the \
+step works on that issue and gets its text. A \
 step's `issue=` can't be the run's own `track: #N` or `track: owner/repo#N`: name the same \
 issue one way, not both.
 - `timeout=30m` (s, m, h or d; at most 7d): the longest its task may run; then it is \
@@ -1494,9 +1532,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "timeout" => timeout = Some(parse_timeout(value)?),
                     "issue" => {
-                        issue = Some(NamedIssue::parse(value).ok_or_else(|| {
-                            anyhow!("issue= needs an issue number, e.g. issue=#12 or issue=owner/repo#12, got {value:?}")
-                        })?);
+                        issue = Some(
+                            crate::tracker::parse_issue_ref(value)
+                                .map_err(|e| anyhow!("issue= {e:#}"))?
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "issue= needs an issue number, e.g. issue=#12 or \
+                                         issue=owner/repo#12 (or host/owner/repo#12, or the \
+                                         issue's address), got {value:?}"
+                                    )
+                                })?,
+                        );
                     }
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
@@ -2297,6 +2343,52 @@ mod tests {
     }
 
     #[test]
+    fn an_issue_on_a_named_host_is_read_in_track_and_issue_kept_and_never_taken_for_a_title() {
+        let hosted = NamedIssue::Hosted {
+            host: "corp.ghe.com".into(),
+            repo: "acme/app".into(),
+            number: 497,
+        };
+        for form in [
+            "corp.ghe.com/acme/app#497",
+            "Corp.GHE.com/acme/app#497",
+            "https://corp.ghe.com/acme/app/issues/497",
+            "https://corp.ghe.com/acme/app/issues/497/",
+            "https://corp.ghe.com/acme/app/issues/497?tab=all#issuecomment-1",
+        ] {
+            let plan = Plan::parse(&format!("track: {form}\na @x Do it")).unwrap();
+            assert_eq!(plan.track, Some(Track::Issue(hosted.clone())), "{form}");
+            assert_eq!(plan.tracking_repo(), Some("acme/app"));
+            assert_eq!(plan.tracking_host(), Some("corp.ghe.com"));
+            let plan = Plan::parse(&format!("a @x issue={form} Do it")).unwrap();
+            assert_eq!(plan.steps[0].issue.as_ref(), Some(&hosted), "{form}");
+            assert_eq!(plan.steps[0].prompt, "Do it");
+            let saved = serde_json::to_value(&plan).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Plan>(saved).unwrap(),
+                plan,
+                "a saved run keeps the host"
+            );
+        }
+        for wrong in [
+            "corp.ghe.com/acme/app#",
+            "corp.ghe.com/acme/app#0",
+            "corp.ghe.com/acme/app",
+            "https://corp.ghe.com/acme/app",
+            "https://corp.ghe.com/acme/app/pull/497",
+            "https://corp.ghe.com/acme/app/issues/new",
+            "https://corp.ghe.com/acme/app/issues/497 Rotate the keys",
+        ] {
+            let err = Plan::parse(&format!("track: {wrong}\na @x Do it")).unwrap_err();
+            assert!(err.to_string().contains("track: "), "{wrong}: {err}");
+        }
+        for title in ["Fix acme/app#497 on corp.ghe.com", "Move to corp.ghe.com"] {
+            let plan = Plan::parse(&format!("track: {title}\na @x Do it")).unwrap();
+            assert_eq!(plan.track, Some(Track::New(title.into())));
+        }
+    }
+
+    #[test]
     fn the_plan_check_compares_the_repository_and_number_of_named_issues() {
         for (text, problem) in [
             (
@@ -2319,10 +2411,21 @@ mod tests {
                 "tracker: acme/app\na @x issue=#4 Do it\nb @x issue=ACME/APP#4 Test",
                 "both work on issue",
             ),
+            (
+                "track: corp.ghe.com/acme/app#4\n\
+                 a @x issue=https://corp.ghe.com/Acme/App/issues/4 Do it",
+                "the run's own issue",
+            ),
+            (
+                "tracker: github.com/acme/app\ntrack: corp.ghe.com/acme/app#4\na @x Do it",
+                "conflicts with track:",
+            ),
         ] {
             let err = Plan::parse(text).unwrap_err();
             assert!(err.to_string().contains(problem), "{text}: {err}");
         }
+        let two_hosts = "track: corp.ghe.com/acme/app#4\na @x issue=github.com/acme/app#4 Do it";
+        assert!(Plan::parse(two_hosts).is_ok(), "two issues of one number");
         let plan = Plan::parse("track: #4\na @x issue=ACME/App#4 Do it").unwrap();
         assert!(plan.check_issues(Some("acme/app")).is_err());
         assert!(plan.check_issues(Some("acme/other")).is_ok());

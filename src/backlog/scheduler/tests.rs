@@ -961,6 +961,43 @@ async fn a_bare_number_of_a_same_named_tracker_on_another_host_isnt_the_backlog_
     assert_eq!(fake.at(11).await.current, [1]);
 }
 
+/// Issue #4430: a project's plan works on the project's issue, not on the backlog item of the
+/// same repository name and number on the board's host.
+#[tokio::test]
+async fn a_projects_plan_on_another_hosts_issue_isnt_the_backlog_items_work() {
+    let (_dir, profile) = fixture();
+    crate::project::tests::save_shop(&profile, &["corp.ghe.com/example/app"], None);
+    let mut fake = Fake::new(&profile, quick(1));
+    fake.at(10).await;
+    for (id, form) in [
+        ("bare", "#3"),
+        ("named", "example/app#3"),
+        ("hosted", "corp.ghe.com/example/app#3"),
+    ] {
+        let text = format!("project: shop\ntrack: {form}\nwork @worker Do it");
+        fake.save(id, &text, None, true);
+    }
+    assert_eq!(fake.at(11).await.run_id(3), None);
+    // Without the project the same reference names the item.
+    fake.save(
+        "own",
+        "track: example/app#3\nwork @worker Do it",
+        None,
+        true,
+    );
+    assert_eq!(fake.at(12).await.run_id(3), Some("own"));
+
+    // The plan's tracker: doesn't place a step's bare number: its project does.
+    fake.approve(
+        1,
+        "project: shop\ntracker: github.com/example/app\nwork @worker issue=#1 Do it",
+    );
+    assert_eq!(
+        fake.at(13).await.needs_you()[&1],
+        "#1 in the plan means corp.ghe.com/example/app#1; write github.com/example/app#1"
+    );
+}
+
 #[tokio::test]
 async fn issues_filed_to_track_a_run_are_not_the_backlog_items_it_works_on() {
     let (_dir, profile) = fixture();

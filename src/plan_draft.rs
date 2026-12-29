@@ -18,7 +18,9 @@
 //! [`Offer`]). A draft runs, grants, sends and changes nothing. A plan drafted for an issue
 //! takes its `priority:` from the issue's priority label (`P0` urgent, `P1` high, `P2` normal,
 //! `P3` and `P4` low, #1879), and the drafter reads its severity label (`Sev1` to `Sev4`) as
-//! context.
+//! context. An issue is the one [`tracker::IssueResolver`] says, with the project the request
+//! names: one it can't settle is asked about before a model runs. The plan names that same issue,
+//! and is tracked only where the issue's text may go ([`placed`], #4430).
 //!
 //! A draft carries no placeholder for what the goal, the issue or the owner's decisions settle
 //! (#2277). The model asks the owner what none of them settles in a block after the plan's, and
@@ -78,6 +80,7 @@ mod defaults;
 mod kept_parts;
 mod limit;
 mod maps;
+mod placed;
 mod questions;
 mod related;
 pub(crate) mod running;
@@ -91,6 +94,7 @@ pub(crate) use kept_parts::{Revision, dropped_parts, still_dropped};
 pub use limit::TRY_LIMIT;
 pub(crate) use limit::TooLong;
 pub(crate) use maps::FileMap;
+pub use placed::{Found, Placement};
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
 
@@ -130,8 +134,9 @@ pub struct Ask {
     /// What the plan should do, in the owner's words.
     #[serde(default)]
     pub goal: Option<String>,
-    /// The issue it is for: a number in the tracker or `owner/repo#N`, or a work item in Azure
-    /// Boards, `ado:<organization>/<project>#N` (#1891).
+    /// The issue it is for, in any of [`tracker::ISSUE_FORMS`], or a work item in Azure Boards,
+    /// `ado:<organization>/<project>#N` (#1891). A bare number is in the project's tracker, or in
+    /// the linked one without a project.
     #[serde(default, deserialize_with = "issue_of")]
     pub issue: Option<Subject>,
     /// The provider whose model writes it (default: the first the profile is signed in to).
@@ -204,8 +209,8 @@ const FROM_INBOX: &str = "**From the Inbox**";
 const FROM_INBOX_TEXT: &str = "Drafted by Proofkin for a request in the owner's Inbox, which \
     one of the owner's Inbox handlers proposed: the owner didn't write it.";
 
-/// What a plan is drafted for: an issue on GitHub (`#N`, `owner/repo#N`), or a work item in an
-/// Azure DevOps project's Azure Boards (`ado:<organization>/<project>#N`, #1891).
+/// What a plan is drafted for: an issue on GitHub (see [`tracker::parse_issue_ref`]), or a work
+/// item in an Azure DevOps project's Azure Boards (`ado:<organization>/<project>#N`, #1891).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {
     Issue(NamedIssue),
@@ -213,7 +218,7 @@ pub enum Subject {
 }
 
 impl Subject {
-    /// The issue or work item `text` names (`#N`, `N`, `owner/repo#N` or
+    /// The issue or work item `text` names (`N`, one of [`tracker::ISSUE_FORMS`] or
     /// `ado:<organization>/<project>#N`); none when it is empty.
     pub fn parse(text: &str) -> Result<Option<Self>> {
         let text = text.trim();
@@ -224,11 +229,12 @@ impl Subject {
         if value.is_empty() {
             return Ok(None);
         }
-        match NamedIssue::parse(value) {
+        match tracker::parse_issue_ref(value)? {
             Some(issue) => Ok(Some(Self::Issue(issue))),
             None => bail!(
-                "{text:?} isn't an issue: write #N or owner/repo#N, or a work item as \
-                 ado:<organization>/<project>#N"
+                "{text:?} isn't an issue: write {}, or a work item as \
+                 ado:<organization>/<project>#N",
+                tracker::ISSUE_FORMS
             ),
         }
     }
@@ -295,9 +301,9 @@ impl Ask {
         }
         if self.goal().is_empty() && self.issue.is_none() && self.plan().is_empty() {
             bail!(
-                "say what the plan should do (the goal), name an issue (#N or owner/repo#N) or a \
-                 work item (ado:<organization>/<project>#N), or give a plan and what should \
-                 change in it"
+                "say what the plan should do (the goal), name an issue ({}) or a work item \
+                 (ado:<organization>/<project>#N), or give a plan and what should change in it",
+                tracker::ISSUE_FORMS
             );
         }
         Ok(())
@@ -349,8 +355,23 @@ impl Ask {
         })
     }
 
-    /// The request this asks for, with the issue or work item read by [`read_issue`] and the
-    /// project found by [`Ask::project`]. Only an issue's sub-issues come with it (`tree`).
+    /// The request this asks for, with what [`read_issue`] found: an issue is named as the plan
+    /// names it (see [`Placement`]).
+    pub(crate) fn request_found(&self, found: Option<Found>) -> Request {
+        let (read, placed) = match found {
+            Some(found) => (Some(found.read), found.placed),
+            None => (None, None),
+        };
+        let mut request = self.request(read);
+        if let (Some(placed), Some((reference, _))) = (&placed, &mut request.issue) {
+            *reference = placed.reference.clone();
+        }
+        request.placed = placed;
+        request
+    }
+
+    /// The request this asks for, with the text of its issue or work item. Only an issue's
+    /// sub-issues come with it (`tree`).
     pub fn request(&self, issue: Option<IssueForDraft>) -> Request {
         let (issue, work_item) = match (self.issue.clone(), issue) {
             (Some(Subject::Issue(named)), Some(read)) => (Some((named, read)), None),
@@ -381,6 +402,7 @@ impl Ask {
             ),
             open_issues: Vec::new(),
             inbox: self.inbox.clone(),
+            placed: None,
         }
     }
 }
@@ -427,6 +449,8 @@ pub struct Request {
     pub open_issues: Vec<OpenIssue>,
     /// The plan is for a request in the owner's Inbox (#2384, see [`FromInbox`]).
     pub inbox: Option<FromInbox>,
+    /// Which issue `issue` is, on its host, and where the plan may be tracked (#4430).
+    pub placed: Option<Placement>,
 }
 
 /// An attachment of the request the drafter may give a step: by naming `topic` in the step's
@@ -847,10 +871,25 @@ impl Available {
             return self.default_destination(plan);
         }
         let repo = self.plans_tracker(plan)?;
-        [self.tracker.as_ref(), self.tasks_tracker.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|dest| dest.repo.eq_ignore_ascii_case(&repo))
+        // The linked tracker of that name can be another host's repository.
+        let here = |slot: Slot| match (plan.tracking_host(), self.tracker_host(slot)) {
+            (Some(named), Some(host)) => host.eq_ignore_ascii_case(named),
+            _ => true,
+        };
+        [
+            (self.tracker.as_ref(), Slot::Main),
+            (self.tasks_tracker.as_ref(), Slot::Tasks),
+        ]
+        .into_iter()
+        .filter_map(|(dest, slot)| Some((dest?, slot)))
+        .find(|(dest, slot)| dest.repo.eq_ignore_ascii_case(&repo) && here(*slot))
+        .map(|(dest, _)| dest)
+    }
+
+    /// The host of the GitHub repository `slot` links.
+    fn tracker_host(&self, slot: Slot) -> Option<String> {
+        let config = TrackerConfig::load(&slot.path(self.profile.as_ref()?)).ok()?;
+        config.map(|config| config.host)
     }
 
     /// What it holds, for the model: names, never contents.
@@ -917,6 +956,19 @@ impl Available {
         {
             text += &format!("\nThis profile's GitHub host: {host}\n");
         }
+        // Named with its host when that isn't the profile's, as a plan names it.
+        let tracked_in = |slot: Slot, repo: &str| {
+            let own = self
+                .profile
+                .as_ref()
+                .and_then(|profile| tracker::github_host(profile).ok());
+            match (self.tracker_host(slot), own) {
+                (Some(host), Some(own)) if !host.eq_ignore_ascii_case(&own) => {
+                    format!("{host}/{repo}")
+                }
+                _ => repo.to_owned(),
+            }
+        };
         // A slot linked to an Azure DevOps project tracks runs in its Azure Boards.
         let boards = |slot: Slot| {
             self.profile
@@ -933,7 +985,7 @@ impl Available {
         text += &match (&self.tracker, boards(Slot::Main)) {
             (Some(tracker), _) => format!(
                 "\nThe tracker's repository (track:, issue=#N): {}\n",
-                tracker.repo
+                tracked_in(Slot::Main, &tracker.repo)
             ),
             (None, Some(boards)) => format!("\nThe tracker: {boards}\n"),
             (None, None) => {
@@ -943,7 +995,7 @@ impl Available {
         text += &match (&self.tasks_tracker, boards(Slot::Tasks)) {
             (Some(tracker), _) => format!(
                 "The tracker for tasks (kind: task): {}, {}\n",
-                tracker.repo,
+                tracked_in(Slot::Tasks, &tracker.repo),
                 tracker
                     .visibility
                     .as_deref()
@@ -1293,7 +1345,9 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
         if let Some(parent) = &issue.parent {
             text += &format!("{reference} is a sub-issue of {parent}.\n\n");
         }
-        if let Some(repo) = repo {
+        if let Some(placed) = &request.placed {
+            text += &placed.tracking_text();
+        } else if let Some(repo) = repo {
             text += &format!(
                 "If the plan's linked default isn't {repo}, write `tracker: {repo}` for \
                 work in that repository. If the run is tracked elsewhere, name this issue on its \
@@ -1345,6 +1399,10 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
             Some(profile) => tracker::project_tracked_in(profile, project, &available.peers),
             None => project.tracked_in(),
         };
+        let tracking = match request.placed.as_ref().and_then(Placement::line) {
+            Some(line) => format!("Write `{line}`, as the issue's section above says."),
+            None => format!("Leave out `tracker:`: the run is tracked in {tracked_in}."),
+        };
         text += &format!(
             "## The project\n\nThe plan is in project {name}, of one or more repositories:\n\n{}\n\n\
              Write `project: {name}` first. Put each step in a folder linked to the repository \
@@ -1355,7 +1413,7 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
              for a `pr` step in another repository with `after` only when its work needs \
              that change merged first (the web app's work that calls the API's new \
              endpoint), and never make a `pr` step wait for one in a repository that lands \
-             after its own. Leave out `tracker:`: the run is tracked in {tracked_in}.\n\n",
+             after its own. {tracking}\n\n",
             wrap(
                 "the project",
                 &crate::project::prompt_text(project, &available.peers, &tracked_in)
@@ -1373,7 +1431,7 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
     );
     if !request.for_peer {
         text += &related::section(
-            &request.open_issues,
+            &placed::open_issues(request),
             &available.conventions.running,
             request.issue.as_ref().map(|(reference, _)| reference),
             available.tracker.as_ref().map(|dest| dest.repo.as_str()),
@@ -1461,7 +1519,13 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
              `tracker: owner/repo` to track the plan with its work. Count only steps working \
              in a folder, not sign-offs, `@workiq` or team steps. Don't switch repositories \
              for `kind: task`, `track: off`, or when the owner or issue calls for another \
-             tracking destination. Don't put a host in `tracker:`.\n\n\
+             tracking destination.\n\n\
+             A repository or issue named without a host is on the project's or the tracker's \
+             host, else on this profile's GitHub host. For one on another host, write \
+             `tracker: host/owner/repo`, `track: host/owner/repo#N` and \
+             `issue=host/owner/repo#N`; `track:` and `issue=` also take an issue's address \
+             (`https://host/owner/repo/issues/N`). All the GitHub issues a plan names are on its \
+             tracker's host.\n\n\
              To track the run in an Azure DevOps project's Azure Boards instead, as the owner's \
              request or the linked tracker says, write `tracker: ado:organization/project` (for \
              example `tracker: ado:acme/shop`): the run gets a work item there and each step a \
@@ -1904,6 +1968,10 @@ pub(crate) async fn write(
         let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // Its review steps get a second attempt before it is checked (#2490).
         let plan = tidy::review_attempts(&plan);
+        let plan = match &request.placed {
+            Some(placed) if !plan.is_empty() => placed.settled(&plan, available),
+            _ => plan,
+        };
         if plan.is_empty() {
             named.push(false);
             return Reading {
@@ -1930,6 +1998,10 @@ pub(crate) async fn write(
             &available.knowledge,
         );
         problems.extend(available.missing_docs(&plan, request));
+        if let Some(placed) = &request.placed {
+            Problem::add_new(&mut problems, placed.problems(&plan, available));
+            problems.extend(placed.unnamed(&plan, available));
+        }
         let errors = errors_of(&problems);
         let gaps = if named.contains(&true) {
             Vec::new()
@@ -2011,10 +2083,12 @@ pub(crate) async fn write(
         )
     );
     let plan = with_label_priority(plan, request);
+    let plan = kept_private(plan, request, available).await;
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
-    let mut warning = match (parsed.as_ref(), &available.profile) {
+    let checked: Vec<Problem> = match (parsed.as_ref(), &available.profile) {
         (Ok(plan), Some(profile))
-            if plan.tracking_repo().is_some() && available.destination(plan).is_none() =>
+            if request.placed.is_some()
+                || (plan.tracking_repo().is_some() && available.destination(plan).is_none()) =>
         {
             let repos =
                 tracker::work_repositories(profile, plan, &available.peers, &available.squads);
@@ -2027,6 +2101,7 @@ pub(crate) async fn write(
     };
     // The privacy guard's errors, with who can read the tracker and the repositories read now
     // (#2197).
+    let mut warning = Vec::new();
     if let (Ok(plan), Some(profile)) = (parsed.as_ref(), &available.profile) {
         warning.extend(
             tracker::guard_problems(profile, plan, &available.peers, &available.squads).await,
@@ -2061,7 +2136,11 @@ pub(crate) async fn write(
         &request.offers,
         &available.knowledge,
     );
+    Problem::add_new(&mut problems, checked);
     problems.extend(warning);
+    if let Some(placed) = &request.placed {
+        problems.extend(placed.unnamed(&plan, available));
+    }
     problems.extend(available.with_conventions(without_header(&plan), request).1);
     problems.extend(available.missing_docs(&plan, request));
     problems.extend(available.clones.problems());
@@ -2098,6 +2177,30 @@ pub(crate) async fn write(
     })
 }
 
+/// `plan`, drafted for the issue of `request`, untracked when that issue's repository is private
+/// and the privacy guard refuses to track the run where the plan says (see
+/// [`tracker::guard_problems`]), with a comment that says why.
+async fn kept_private(plan: String, request: &Request, available: &Available) -> String {
+    let (Some(placed), Some(profile)) = (&request.placed, &available.profile) else {
+        return plan;
+    };
+    let Ok(parsed) = Plan::parse(&plan) else {
+        return plan;
+    };
+    if !placed.private() {
+        return plan;
+    }
+    let problems =
+        tracker::guard_problems(profile, &parsed, &available.peers, &available.squads).await;
+    let refused = problems
+        .iter()
+        .find(|p| p.error && p.code.is_some_and(|code| code.starts_with("tracker_")));
+    match refused {
+        Some(refused) => placed.untracked(&plan, &refused.message),
+        None => plan,
+    }
+}
+
 /// The providers the profile is signed in to, whose models could write a plan.
 pub fn signed_in(profile: &Profile) -> Vec<Provider> {
     let Ok(accounts) = profile.account_profile() else {
@@ -2129,24 +2232,19 @@ pub fn provider_for(profile: &Profile, asked: Option<Provider>) -> Result<Provid
     }
 }
 
-/// Reads the issue and its parent from the named repository or the main tracker, or the work
-/// item from its project's Azure Boards (see [`tracker::work_item_for_draft`]).
-pub async fn read_issue(profile: &Profile, issue: &Subject) -> Result<IssueForDraft> {
-    let issue = match issue {
-        Subject::Issue(issue) => issue,
-        Subject::WorkItem(item) => return tracker::work_item_for_draft(profile, item).await,
-    };
-    let tracker = match issue.repo() {
-        Some(repo) => tracker::open_repo(profile, repo, Slot::Main).await?,
-        None => match tracker::open(profile, Slot::Main).await? {
-            Some(tracker) => tracker,
-            None => bail!(
-                "profile '{}' has no tracker; give the issue as owner/repo#N",
-                profile.name
-            ),
-        },
-    };
-    tracker.issue_for_draft(issue.number()).await
+/// Reads the issue `ask` names, if it names one, and its parent, where [`tracker::IssueResolver`]
+/// says it is for a draft in `project` with `peers` connected, or the work item from its
+/// project's Azure Boards (see [`tracker::work_item_for_draft`]). An issue that could be in
+/// several repositories is an error that asks which. `given` is the issue or work item as an
+/// Inbox handler read it already, which isn't read again.
+pub async fn read_issue(
+    profile: &Profile,
+    ask: &Ask,
+    project: Option<&Project>,
+    peers: &[PeerInfo],
+    given: Option<IssueForDraft>,
+) -> Result<Option<Found>> {
+    placed::read(profile, ask, project, peers, given).await
 }
 
 /// Records `drafted`, which `by` asked for at `started`, in the profile's audit (whose own
@@ -2270,11 +2368,8 @@ pub async fn draft_offline(
     let project = ask.project(profile)?;
     let provider = provider_for(profile, ask.provider)?;
     let model = ask.pick_model(profile, provider)?;
-    let issue = match &ask.issue {
-        Some(issue) => Some(read_issue(profile, issue).await?),
-        None => None,
-    };
     let (peers, recipients) = connected(profile, wait, network).await?;
+    let found = read_issue(profile, ask, project.as_ref(), &peers, None).await?;
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
     let clones = Clones::of(profile);
     let planned_in = ask.planned_in(profile, project.as_ref());
@@ -2297,7 +2392,7 @@ pub async fn draft_offline(
     .await?;
     let request = Request {
         project,
-        ..ask.request(issue)
+        ..ask.request_found(found)
     };
     let drafted = write(executor.as_ref(), model, &request, &available, progress).await;
     executor.stop().await;

@@ -434,9 +434,13 @@ pub(in crate::ui) mod tests {
         pub(super) filed: Mutex<Vec<IssueToFile>>,
         pub(super) reviews: Mutex<Vec<(Option<String>, Review)>>,
         pub(super) items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        /// The repository of each pull request item_state was asked about, as it was named.
+        pub(super) pulls_of: Mutex<Vec<Option<String>>>,
         pub(super) checks: Mutex<HashMap<u64, github::CheckRun>>,
         pub(super) reran: Mutex<Vec<github::CheckRun>>,
         pub(super) issues: Mutex<HashMap<u64, Value>>,
+        /// The items of its board, as board_items reads them.
+        pub(super) board: Mutex<Vec<Value>>,
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
         /// A pull still open at approval, but closed by the time the review runs.
@@ -453,6 +457,10 @@ pub(in crate::ui) mod tests {
         /// about, request by request, with their repository.
         pub(super) kinds: Mutex<HashMap<u64, after::ItemKind>>,
         pub(super) kinds_asked: Mutex<Vec<(String, Vec<u64>)>>,
+        /// The trackers no issue's text may go to, and the issues asked about, each with the
+        /// tracker (#4430).
+        pub(super) kept_out: Mutex<Vec<String>>,
+        pub(super) kept_out_asked: Mutex<Vec<(String, String)>>,
         pub(super) rest: Arc<FakeRest>,
         release: Arc<FakeReleases>,
     }
@@ -801,6 +809,10 @@ pub(in crate::ui) mod tests {
             number: u64,
         ) -> Result<(String, after::ItemState)> {
             let state = self.items.lock().unwrap().get(&(kind, number)).copied();
+            if kind == after::ItemKind::PullRequest {
+                let named = repo.map(str::to_owned);
+                self.pulls_of.lock().unwrap().push(named);
+            }
             Ok((
                 repo.unwrap_or("acme/app").to_owned(),
                 state.unwrap_or(after::ItemState::Open),
@@ -850,7 +862,7 @@ pub(in crate::ui) mod tests {
         }
 
         async fn board_items(&self, _: &Profile) -> Result<Value> {
-            Ok(json!({ "items": [], "notes": [] }))
+            Ok(json!({ "items": *self.board.lock().unwrap(), "notes": [] }))
         }
 
         async fn main_runs(&self, _: &Profile) -> Result<Vec<github::MainRun>> {
@@ -911,6 +923,19 @@ pub(in crate::ui) mod tests {
                 "listed_sub_issues": [{ "number": 8, "title": "The page", "state": "open" }],
                 "needs": [],
             }))
+        }
+
+        async fn kept_out_of(
+            &self,
+            _: &Profile,
+            issue: &crate::tracker::ResolvedIssue,
+            tracker: &crate::tracker::TrackerRef,
+        ) -> Option<String> {
+            let tracker = tracker.to_string();
+            let asked = (issue.to_string(), tracker.clone());
+            self.kept_out_asked.lock().unwrap().push(asked);
+            let kept = self.kept_out.lock().unwrap().contains(&tracker);
+            kept.then(|| format!("{} is private, but {tracker} is public", issue.repo))
         }
 
         async fn read_pull_request(
@@ -1719,9 +1744,11 @@ pub(in crate::ui) mod tests {
         };
         follow::plan_ended(&s, "run-2", 6, "passed", Some(&tracked));
         let why = ": all its sub-issues are";
+        // The same repository on another host has none of the issues it follows (#4430).
+        follow::issues_closed(&s, "corp.ghe.com", "acme/app", &[42, 50], why);
         // 42 is the issue the lead filed, 50 the one its run is tracked on.
-        follow::issues_closed(&s, "ACME/app", &[42, 50, 51], why);
-        follow::issues_closed(&s, "acme/app", &[42], why);
+        follow::issues_closed(&s, "github.com", "ACME/app", &[42, 50, 51], why);
+        follow::issues_closed(&s, "github.com", "acme/app", &[42], why);
 
         let session = f.messages(&id, 4).await;
         let woke = &session["messages"][2];

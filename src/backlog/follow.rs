@@ -6,9 +6,9 @@ use std::sync::Arc;
 use super::*;
 use crate::agent::PeerInfo;
 use crate::plan::waits::run_problem;
-use crate::plan::{Plan, SquadStore};
+use crate::plan::{NamedIssue, Plan, SquadStore, Step};
 use crate::runs::{RunRecord, index::RunIndex};
-use crate::tracker::TrackedRun;
+use crate::tracker::{SavedIssue, TrackedRun};
 
 /// The boss as a pass sees it: its running plans, and who may run a plan's steps, which
 /// decides the repository a bare issue number is of.
@@ -29,8 +29,16 @@ impl Live {
         }
     }
 
-    fn issues(&self, profile: &Profile, plan: &Plan) -> Vec<(String, u64)> {
-        crate::fix_main::live_issues(profile, plan, &self.peers, &self.squads)
+    /// The issues `plan` names, each where its run takes it to be.
+    fn issues(&self, profile: &Profile, plan: &Plan) -> Vec<Issue> {
+        crate::tracker::issues_of_plan(profile, plan, &self.peers, &self.squads)
+            .into_iter()
+            .map(|issue| Issue {
+                host: Some(issue.repo.host),
+                repo: issue.repo.slug,
+                number: issue.number,
+            })
+            .collect()
     }
 }
 
@@ -47,24 +55,17 @@ impl ReadyPlan {
         let Ok(plan) = Plan::parse(&self.text) else {
             return Vec::new();
         };
-        if !plan.names_issues()
-            || plan
-                .tracking_host()
-                .is_some_and(|h| !h.eq_ignore_ascii_case(&config.host))
-        {
-            return Vec::new();
-        }
         live.issues(profile, &plan)
             .into_iter()
-            .filter_map(|(repo, n)| {
-                (n != number && repo.eq_ignore_ascii_case(&config.repo) && board.contains_key(&n))
-                    .then_some(n)
-            })
+            .filter(|issue| issue.is_in(&config.host, &config.repo, None))
+            .map(|issue| issue.number)
+            .filter(|n| *n != number && board.contains_key(n))
             .collect()
     }
 
     /// Why the plan can't start for item `number`: its run would take the item's bare number
-    /// as another repository's issue.
+    /// as another repository's issue, as its project may have it even when the plan names its
+    /// tracker.
     pub(super) fn misdirected(
         &self,
         profile: &Profile,
@@ -73,56 +74,81 @@ impl ReadyPlan {
         live: &Live,
     ) -> Option<String> {
         let plan = Plan::parse(&self.text).ok()?;
-        if plan.tracking_repo().is_some() || !bare(&plan).any(|n| n == number) {
+        if plan.project.is_none() && plan.tracking_repo().is_some() {
+            return None;
+        }
+        let bare = |issue: &NamedIssue| issue.repo().is_none() && issue.number() == number;
+        let own = plan.run_issue().is_some_and(bare);
+        let named = |step: &&Step| step.issue.as_ref().is_some_and(bare);
+        if !own && !plan.steps.iter().any(|step| named(&step)) {
             return None;
         }
         let repos = crate::tracker::work_repositories(profile, &plan, &live.peers, &live.squads);
         let run = crate::tracker::run_tracker(profile, &plan, &repos).ok()??;
+        let steps = plan.steps.iter().filter(named);
+        let means = own
+            .then(|| run.clone())
+            .into_iter()
+            .chain(steps.filter_map(|step| repos.issues.step(step, &run)))
+            .find(|repo| {
+                !repo.host.eq_ignore_ascii_case(&config.host)
+                    || !repo.slug.eq_ignore_ascii_case(&config.repo)
+            })?;
         if !run.host.eq_ignore_ascii_case(&config.host) {
-            // `owner/repo#N` in a plan is on its run's host too, so only its tracker can say.
+            // A run's issues are all on its tracker's host, so it needs a tracker there too.
             return Some(format!(
-                "#{number} in the plan means {run}#{number}; add tracker: {}/{}",
+                "#{number} in the plan means {means}#{number}; add tracker: {}/{}",
                 config.host, config.repo
             ));
         }
-        (!run.slug.eq_ignore_ascii_case(&config.repo)).then(|| {
-            format!(
-                "#{number} in the plan means {}#{number}; write {}#{number}",
-                run.slug, config.repo
-            )
-        })
+        let elsewhere = !means.host.eq_ignore_ascii_case(&config.host);
+        let (meant, item) = if elsewhere {
+            let item = format!("{}/{}", config.host, config.repo);
+            (means.to_string(), item)
+        } else {
+            (means.slug, config.repo.clone())
+        };
+        Some(format!(
+            "#{number} in the plan means {meant}#{number}; write {item}#{number}"
+        ))
     }
-}
-
-/// The issues a plan names by number alone.
-fn bare(plan: &Plan) -> impl Iterator<Item = u64> {
-    let steps = plan.steps.iter().filter_map(|step| step.issue.as_ref());
-    plan.run_issue()
-        .into_iter()
-        .chain(steps)
-        .filter(|issue| issue.repo().is_none())
-        .map(|issue| issue.number())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Saved {
     finished_unix: u64,
     issues: Vec<Issue>,
-    /// The plan of an untracked run whose bare numbers need the boss's peers and squads.
+    /// The plan of a run that doesn't say where an issue it names is: that takes the profile,
+    /// with its projects, and the boss's peers and squads.
     unresolved: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Issue {
+    /// None when it isn't known: the profile's own.
     host: Option<String>,
     repo: String,
     number: u64,
 }
 
+impl Issue {
+    /// Whether it is in `repo` on `host`, when one whose host isn't known is on `own`.
+    fn is_in(&self, host: &str, repo: &str, own: Option<&String>) -> bool {
+        let on = self.host.as_ref().or(own);
+        self.repo.eq_ignore_ascii_case(repo) && on.is_none_or(|on| on.eq_ignore_ascii_case(host))
+    }
+}
+
+impl From<SavedIssue> for Issue {
+    fn from((host, repo, number): SavedIssue) -> Self {
+        Self { host, repo, number }
+    }
+}
+
 impl Saved {
     pub(crate) fn of(record: &RunRecord) -> Self {
         let issues = match Plan::parse(&record.plan_text) {
-            Ok(plan) => issues(&plan, record.tracked.as_ref()),
+            Ok(plan) => saved_issues(&plan, record.tracked.as_ref()),
             Err(_) => Some(Vec::new()),
         };
         Self {
@@ -134,34 +160,10 @@ impl Saved {
 }
 
 /// The issues the plan names: never mentions in step text, `wait:` lines or PR numbers, nor
-/// the issues a tracked run filed for its steps. None if what is saved of the run doesn't say
-/// which repository its bare numbers are of.
-fn issues(plan: &Plan, tracked: Option<&TrackedRun>) -> Option<Vec<Issue>> {
-    if tracked.is_some_and(TrackedRun::in_boards) {
-        return Some(Vec::new());
-    }
-    let location = tracked.and_then(|t| {
-        let mut filed = t.issue.iter().chain(t.steps.values());
-        filed.find_map(|issue| issue.location())
-    });
-    let default = plan
-        .tracking_repo()
-        .or_else(|| tracked?.repo.as_deref())
-        .or(location.map(|(_, repo)| repo));
-    if default.is_none() && bare(plan).next().is_some() {
-        return None;
-    }
-    let host = plan.tracking_host().or(location.map(|(host, _)| host));
-    Some(on(host, crate::fix_main::plan_issues(plan, default)))
-}
-
-fn on(host: Option<&str>, issues: Vec<(String, u64)>) -> Vec<Issue> {
-    let issue = |(repo, number)| Issue {
-        host: host.map(str::to_owned),
-        repo,
-        number,
-    };
-    issues.into_iter().map(issue).collect()
+/// the issues a tracked run filed for its steps (see [`crate::tracker::saved_issues`]).
+fn saved_issues(plan: &Plan, tracked: Option<&TrackedRun>) -> Option<Vec<Issue>> {
+    let saved = crate::tracker::saved_issues(plan, tracked)?;
+    Some(saved.into_iter().map(Issue::from).collect())
 }
 
 fn live_issues(
@@ -170,7 +172,7 @@ fn live_issues(
     tracked: Option<&TrackedRun>,
     live: &Live,
 ) -> Vec<Issue> {
-    issues(plan, tracked).unwrap_or_else(|| on(plan.tracking_host(), live.issues(profile, plan)))
+    saved_issues(plan, tracked).unwrap_or_else(|| live.issues(profile, plan))
 }
 
 /// Run IDs sort by launch time, unlike started_unix which a resume inherits.
@@ -204,13 +206,7 @@ impl Journal {
         }
         let mut add = |id: &str, issues: &[Issue]| {
             for issue in issues {
-                if issue.repo.eq_ignore_ascii_case(repo)
-                    && issue
-                        .host
-                        .as_ref()
-                        .or(default_host.as_ref())
-                        .is_none_or(|h| h.eq_ignore_ascii_case(host))
-                {
+                if issue.is_in(host, repo, default_host.as_ref()) {
                     newest(journal.latest.entry(issue.number).or_default(), id);
                 }
             }

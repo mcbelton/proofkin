@@ -1879,11 +1879,16 @@ async fn a_plan_drafted_for_and_run_on_an_existing_work_item_reads_it_and_puts_i
     let named = proofkin::plan_draft::Subject::parse("ado:acme/app#1")
         .unwrap()
         .unwrap();
-    let read = proofkin::plan_draft::read_issue(profile, &named)
+    let ask = proofkin::plan_draft::Ask {
+        issue: Some(named),
+        ..Default::default()
+    };
+    let read = proofkin::plan_draft::read_issue(profile, &ask, None, &[], None)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
-        read.text,
+        read.read.text,
         "ado:acme/app#1 Export orders as CSV\n\n\
          Description:\nCustomers export their orders.\n\n\
          Acceptance criteria:\nA header row\n\n\

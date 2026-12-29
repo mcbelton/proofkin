@@ -153,7 +153,7 @@ pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text
 use parsing::{add_workiq, union};
 pub(crate) use parsing::{
     continuation_after, is_option, parse_timeout, parse_tracker, split_tracker_host, step_text_at,
-    with_agent,
+    valid_tracker_repo, with_agent,
 };
 pub use placement::{Choice, choose_peer, model_wait};
 pub(crate) use placement::{off_machine, pause_wait};
@@ -855,16 +855,33 @@ pub struct ClaimDef {
     pub text: String,
 }
 
-/// An issue in the run's repository or an explicitly named GitHub repository.
-/// Bare numbers retain their representation in saved runs.
+/// An issue in the run's repository or an explicitly named GitHub repository, on the host it
+/// names or on the one the plan's project or tracker gives it (see
+/// [`crate::tracker::IssueResolver`]). Bare numbers retain their representation in saved runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NamedIssue {
     Local(u64),
-    Qualified { repo: String, number: u64 },
+    /// Before `Qualified`, which would read it and drop its host.
+    Hosted {
+        /// In lower case.
+        host: String,
+        repo: String,
+        number: u64,
+    },
+    Qualified {
+        repo: String,
+        number: u64,
+    },
 }
 
+/// What tells an issue from any other: its host, repository and number, in lower case, each
+/// none where it isn't known.
+pub(crate) type IssueKey = (Option<String>, Option<String>, u64);
+
 impl NamedIssue {
+    /// The issue `text` names without a host, as `#N` or `owner/repo#N`
+    /// ([`crate::tracker::parse_issue_ref`] takes every form).
     pub fn parse(text: &str) -> Option<Self> {
         if let Some(number) = issue_number(text) {
             return Some(Self::Local(number));
@@ -884,13 +901,23 @@ impl NamedIssue {
     pub fn repo(&self) -> Option<&str> {
         match self {
             Self::Local(_) => None,
-            Self::Qualified { repo, number: _ } => Some(repo),
+            Self::Hosted { repo, .. } | Self::Qualified { repo, .. } => Some(repo),
+        }
+    }
+
+    /// The host it names, if it names one.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Hosted { host, .. } => Some(host),
+            Self::Local(_) | Self::Qualified { .. } => None,
         }
     }
 
     pub fn number(&self) -> u64 {
         match self {
-            Self::Local(number) | Self::Qualified { repo: _, number } => *number,
+            Self::Local(number) | Self::Hosted { number, .. } | Self::Qualified { number, .. } => {
+                *number
+            }
         }
     }
 
@@ -900,10 +927,21 @@ impl NamedIssue {
             self.number(),
         )
     }
+
+    /// Whether it is `other`, when one that names no repository is in `repo` and one that names
+    /// no host is on `host`. Hosts that aren't both known don't tell them apart.
+    fn same(&self, other: &Self, repo: Option<&str>, host: Option<&str>) -> bool {
+        let hosts = self.host().or(host).zip(other.host().or(host));
+        self.identity(repo) == other.identity(repo)
+            && hosts.is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
 }
 
 impl std::fmt::Display for NamedIssue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(host) = self.host() {
+            write!(formatter, "{host}/")?;
+        }
         write!(
             formatter,
             "{}#{}",
@@ -1339,6 +1377,10 @@ pub struct Recipients {
     /// machines (#2311, see [`crate::work_guard`]): the profile's work accounts and connected
     /// repositories. Without them, only Azure Repos and GitHub Enterprise ones are.
     pub work: crate::work_guard::WorkAccounts,
+    /// The owner's profile, for the plan check to say which issues' text the steps get (see
+    /// [`preflight`]). Without it, that is checked as each step is sent. On the heap: a plan run
+    /// has several of these in its stack frame, which a test thread's 2 MiB stack must fit.
+    pub owner: Option<Arc<crate::profile::Profile>>,
 }
 
 impl Recipients {
@@ -1357,6 +1399,7 @@ impl Recipients {
             github_host: None,
             runs_dir: None,
             work: Default::default(),
+            owner: None,
         }
     }
 
@@ -1379,6 +1422,7 @@ impl Recipients {
             github_host: profile.github_host(),
             runs_dir: Some(profile.runs_dir()),
             work: crate::work_guard::WorkAccounts::or_strict(profile),
+            owner: Some(Arc::new(profile.clone())),
         }
     }
 
@@ -1416,6 +1460,23 @@ impl Recipients {
         targets: impl IntoIterator<Item = &'a Target>,
         squads: &SquadStore,
     ) -> Vec<String> {
+        self.named(targets, squads)
+            .into_iter()
+            .filter(|name| {
+                self.trust
+                    .get_by_name(name)
+                    .is_some_and(|peer| !self.trust.owns(&self.own, &peer.id))
+            })
+            .collect()
+    }
+
+    /// The names `targets` may run on, on the allowlist or not: a peer's, or a squad's members'
+    /// (`#any`: every peer on the allowlist).
+    pub(crate) fn named<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Target>,
+        squads: &SquadStore,
+    ) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         for target in targets {
             match target {
@@ -1434,13 +1495,6 @@ impl Recipients {
             }
         }
         names
-            .into_iter()
-            .filter(|name| {
-                self.trust
-                    .get_by_name(name)
-                    .is_some_and(|peer| !self.trust.owns(&self.own, &peer.id))
-            })
-            .collect()
     }
 
     /// [`Recipients::refusal`] for a step whose content is Microsoft 365 `labels`, with
