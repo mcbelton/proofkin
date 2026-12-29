@@ -1158,6 +1158,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Schedules** heading when none remain. Times use your browser's format (for example,
   **9:00 AM**) in the agent's zone, named beside the times if yours differs.
   The dialog checks the plan before saving it and focuses the field that needs correcting.
+  If the plan has a step that waits for a person (a sign-off by someone, or a merge held or
+  left to the owner), the dialog warns that each run waits and the schedule skips its slots
+  meanwhile, and saving needs a confirmation. A sign-off delegated to the boss's model
+  shows a warning that says so, with no confirmation. `POST /api/schedules`, and
+  `PUT /api/schedules/{name}` with a new plan, take
+  `confirm_waits: true` to confirm. Without it, such a plan gets a 400 with `error` and
+  `waits`, a list of `{step, warning}`. The 400 and the answer to a saved schedule both
+  carry `delegated`, a list of the same form for sign-offs that go to the boss's model.
   **Custom (as text)** accepts day lists with or without spaces, like `mon, wed 17:00`.
   See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
   While the card is in view or **Get started** is open, the list refreshes when a run

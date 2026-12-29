@@ -39,7 +39,7 @@ function checkFirstView(scale, { live = false } = {}) {
     ? ["needs", "plan:366", "plan:361", "plan:341", "plan:335", "ended", "plan:355", "task:354", "plan:350", "task:349"]
     : ["needs", "plan:2701", "plan:2698", "plan:2692", "plan:2689", "ended", "plan:2709", "task:2708", "task:2707", "plan:2686"]);
   assert.equal(list.querySelectorAll("*").length, small ? 225 : 207, "Tasks elements");
-  const elements = live ? (small ? 2047 : 2028) : (small ? 1704 : 1686);
+  const elements = live ? (small ? 2048 : 2029) : (small ? 1705 : 1687);
   assert.equal(document.getElementsByTagName("*").length, elements, "first view elements");
 }
 

@@ -13,6 +13,8 @@
 //! after the gap that day. If the clock repeats a time, only the first occurrence counts.
 //! The UI and CLI check plans before saving. An unknown peer is an error; an
 //! allowlisted peer being offline is a warning. Each run checks the plan again.
+//! A plan with a step that waits for a person is saved only once that is confirmed
+//! (see [`person_waits`]).
 //!
 //! A schedule skips each slot that falls due while its previous run is still going.
 //! It runs next at the first scheduled slot after that run ends. A late start doesn't
@@ -561,6 +563,64 @@ fn verdict_steps_done(verdict: &str) -> Option<bool> {
     Some(total > 0 && done.parse::<usize>().ok()? == total)
 }
 
+/// A step of a scheduled plan that needs a decision in each run, and what to know of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepWait {
+    pub step: String,
+    pub warning: String,
+}
+
+/// The decisions each run of a scheduled plan needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonWaits {
+    /// The steps that wait for a person: the schedule skips its slots meanwhile.
+    pub waits: Vec<StepWait>,
+    /// The owner's sign-offs that go to the boss's model instead.
+    pub delegated: Vec<StepWait>,
+}
+
+/// The steps of `plan` that wait for a person when it runs with the settings `config`:
+/// sign-offs, and pull requests whose merge is left to the owner. A sign-off the boss's model
+/// answers, by the rule a run uses ([`crate::plan::delegable`]), is listed apart.
+pub fn person_waits(
+    plan: &crate::plan::Plan,
+    config: &crate::profile::ProfileConfig,
+) -> PersonWaits {
+    use crate::plan::{Target, ancestors, delegable};
+    use crate::profile::PlanMerge;
+
+    let mut found = PersonWaits::default();
+    for step in &plan.steps {
+        let id = &step.id;
+        let wait = if step.approve {
+            if config.delegate_signoffs && delegable(plan, step, &ancestors(plan, id)) {
+                found.delegated.push(StepWait {
+                    step: id.clone(),
+                    warning: format!("the sign-off in step {id} goes to the boss's model"),
+                });
+                continue;
+            }
+            match &step.target {
+                Target::Peer(name) if name != "me" => format!("{name}'s sign-off in step {id}"),
+                _ => format!("your sign-off in step {id}"),
+            }
+        } else if step.pr && (step.merge_owner || config.plan_merge == PlanMerge::Owner) {
+            format!("you to merge the pull request of step {id}")
+        } else if step.pr && step.merge_hold {
+            format!("you to release the held merge in step {id}")
+        } else {
+            continue;
+        };
+        found.waits.push(StepWait {
+            step: id.clone(),
+            warning: format!(
+                "each run waits for {wait}, and the schedule skips its slots meanwhile"
+            ),
+        });
+    }
+    found
+}
+
 /// When a schedule runs, for display: `{"every_minutes": 30}` or
 /// `{"days": ["mon", ...], "time": "09:00"}` (no days: every day).
 pub fn when_parts(when: &str) -> Option<serde_json::Value> {
@@ -1078,6 +1138,70 @@ mod tests {
         DateTime::parse_from_rfc3339(text)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    /// Which steps wait for a person, and which sign-offs go to the boss's model, by the
+    /// profile's settings and what the plan keeps for its owner.
+    #[test]
+    fn a_plans_waits_for_a_person_follow_its_options_and_the_profiles_settings() {
+        use crate::profile::{PlanMerge, ProfileConfig};
+
+        let listed = |text: &str, delegate_signoffs: bool, plan_merge: PlanMerge| {
+            let mut config: ProfileConfig = serde_json::from_str("{}").unwrap();
+            config.delegate_signoffs = delegate_signoffs;
+            config.plan_merge = plan_merge;
+            let plan = crate::plan::Plan::parse(text).unwrap();
+            let found = person_waits(&plan, &config);
+            let warnings = |steps: Vec<StepWait>| -> Vec<String> {
+                steps.into_iter().map(|wait| wait.warning).collect()
+            };
+            (warnings(found.waits), warnings(found.delegated))
+        };
+        let waits = |what: &str| {
+            let warning =
+                format!("each run waits for {what}, and the schedule skips its slots meanwhile");
+            (vec![warning], Vec::new())
+        };
+        let none = (Vec::new(), Vec::new());
+        let (owner, auto) = (PlanMerge::Owner, PlanMerge::Auto);
+
+        let mine = "work @w Do it\nconfirm after work approve @me Good?";
+        let yours = waits("your sign-off in step confirm");
+        assert_eq!(listed(mine, false, auto), yours);
+        assert_eq!(
+            listed(mine, true, auto),
+            (
+                Vec::new(),
+                vec!["the sign-off in step confirm goes to the boss's model".to_owned()]
+            )
+        );
+        for kept in [
+            "work @w Do it\nconfirm after work approve @me delegate=off Good?",
+            "delegate: off\nwork @w Do it\nconfirm after work approve @me Good?",
+            "draft @w Propose a mail\nconfirm after draft approve @me Send it?\n\
+             send after confirm @workiq apply=draft",
+        ] {
+            assert_eq!(listed(kept, true, auto), yours, "{kept}");
+        }
+        assert_eq!(
+            listed(
+                "work @w Do it\nconfirm after work approve @carol Good?",
+                true,
+                auto
+            ),
+            waits("carol's sign-off in step confirm")
+        );
+
+        let ship = |option: &str| format!("work @w:app Do it\nship after work pr @w:app{option}");
+        let merge = waits("you to merge the pull request of step ship");
+        assert_eq!(listed(&ship(" merge=owner"), true, auto), merge);
+        assert_eq!(listed(&ship(""), true, owner), merge);
+        assert_eq!(
+            listed(&ship(" merge=hold"), true, auto),
+            waits("you to release the held merge in step ship")
+        );
+        assert_eq!(listed(&ship(""), true, auto), none);
+        assert_eq!(listed("work @w Do it", false, owner), none);
     }
 
     #[test]
