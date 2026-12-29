@@ -36,7 +36,9 @@
 // A section with only a few items shows only the find bar (#2500): paneFilterWanted says when
 // its toolbar shows. A spec with sorts but no chips is a sort-only toolbar. A spec's
 // `counted(item)`, when it has one, says which items its count and status line count: the
-// Inbox's done-elsewhere requests show but count in none (#2892).
+// Inbox's done-elsewhere requests show but count in none (#2892). A spec's `renamed`
+// ({ is: { ended: ["done", "failed"] } }) says which chips a value it no longer has stands for,
+// so an older link, or what the browser kept, doesn't hide what it showed (#4602).
 "use strict";
 
 /** How long the list must settle before the status line says how much it shows. */
@@ -75,14 +77,15 @@ function paneFilterDefaults(spec) {
 }
 
 /** `raw` as a state of `spec`'s toolbar: { on: { param: [values] }, sort }, with only the chips
- * the spec has (in its order, each once, a parameter without any left out), any value of an
- * open parameter (each once, as given, up to PANE_FILTER_OPEN_MAX), and a sort it has (else the
- * default). */
+ * the spec has (in its order, each once, a parameter without any left out; a value it renamed as
+ * the chips it stands for), any value of an open parameter (each once, as given, up to
+ * PANE_FILTER_OPEN_MAX), and a sort it has (else the default). */
 function paneFilterClean(spec, raw) {
   const on = {};
   for (const param of paneFilterParams(spec)) {
     const given = raw?.on?.[param];
-    const list = Array.isArray(given) ? given.map(String) : [];
+    const renamed = new Map(Object.entries(spec.renamed?.[param] ?? {}));
+    const list = (Array.isArray(given) ? given.map(String) : []).flatMap((v) => renamed.get(v) ?? [v]);
     const wanted = new Set(list);
     const values = paneFilterOpen(spec, param)
       ? [...new Set(list.filter((v) => v !== "" && v.length <= PANE_FILTER_OPEN_LEN))].slice(0, PANE_FILTER_OPEN_MAX)

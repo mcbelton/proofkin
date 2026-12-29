@@ -122,6 +122,8 @@ function shownStatus(t) {
 }
 
 function taskWait(t) {
+  // What ended waits for nothing, whatever it still carries (#4602).
+  if (t.status !== "running" && t.status !== "waiting") return null;
   if (t.approval_wait?.kind === "answer") {
     return { kind: "person", text: t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}` };
   }
@@ -129,8 +131,9 @@ function taskWait(t) {
   const { waiting, phase } = t.progress ?? {};
   switch (waiting) {
     case "github": return { kind: "external", text: "Waiting on GitHub" };
-    case "merge": return t.paused?.merge ? { kind: "person", text: "Waiting for the merge hold to be released" }
-      : { kind: "external", text: "Waiting to merge" };
+    case "merge": if (!t.paused?.merge) return { kind: "external", text: "Waiting to merge" };
+      // Held, and a sign-off holds it too (#4575).
+      return { kind: "person", text: mergeHoldDue(t) ? "Waiting for the merge hold to be released" : "Waiting for a sign-off" };
     case "retry": return { kind: "external", text: "Waiting to retry" };
     case "peer": return { kind: "external", text: "Waiting for its peer" };
     case "folder": return { kind: "external", text: "Waiting for a folder" };
@@ -1856,7 +1859,9 @@ function taskDetailsNode(t, title) {
   return details;
 }
 
-function taskNode(t, planGoing = false) {
+/** The card of task or step `t`; `unstarted`, whether its work is in Tasks' Not started (#4602),
+ * where nothing says it started. */
+function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotStarted([t])) {
   const summary = t.prompt == null && t.title != null;
   if (!summary) openTaskDetails().delete(t.id);
   const needs = t.status === "running" && t.pull_request && t.progress?.needs;
@@ -1899,10 +1904,12 @@ function taskNode(t, planGoing = false) {
   const ran = t.status === "running" ? (waits ? `${duration(elapsed)} so far` : `running ${duration(elapsed)}`)
     : t.finished_ms ? `took ${duration(elapsed)}` : null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
+  const held = unstarted && (t.paused?.waits?.length || t.progress?.text);
   const meta = t.status === "waiting"
     ? t.approval_wait || paused ? null
-      : el("div", { class: "task-meta" }, ...wholeWords((t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via))
-    : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
+      : el("div", { class: "task-meta" },
+        ...wholeWords((t.after?.length ? `Waits for: ${t.after.join(", ")}` : held ? "Not started yet" : "Starting…") + via))
+    : el("div", { class: "task-meta" }, `${unstarted ? "Sent" : "Started"} ${stamp(t.started_ms)}`,
       ran ? " · " : null,
       ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null, "data-waiting": waits || null }, ran) : null,
       t.usage ? " · " : null,
@@ -2067,7 +2074,7 @@ function taskNode(t, planGoing = false) {
     }, "Resume…"));
   }
   // Its owner holds, stops or pauses a step of a running plan, and resumes it (#1035).
-  const stepPause = t.paused?.step;
+  const stepPause = t.status === "running" || t.status === "waiting" ? t.paused?.step : null;
   const pullRounds = t.pull_request && t.status === "running";
   if (stepPause) {
     node.append(pausedLine(stepPause, pullRounds
@@ -2096,9 +2103,9 @@ function taskNode(t, planGoing = false) {
     const releasing = mergeGoing && mergeReleases.has(`${t.plan}:${t.step}`);
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "Merge held" }),
-      t.status === "running" && t.progress?.ready_pull_request
-        ? ` Ready, held by ${since}. The boss merges it once the hold is released and CI is green. The time it stays held doesn't count against the step's timeout.`
-        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold, and the time it stays held doesn't count against the step's timeout.`,
+      mergeHoldDue(t)
+        ? `: ${heldPullWords(t)} is ready to merge. Held by ${since}. The boss merges it once the hold is released and CI is green. The time it stays held doesn't count against the step's timeout.`
+        : `: waits for you once its pull request is ready. Held by ${since}. Its progress says what it waits for; once ready, the time it stays held doesn't count against the step's timeout.`,
       mergeGoing ? el("button", {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
         title: "Asks first: the boss then merges it as soon as it's ready",
@@ -2277,12 +2284,92 @@ function planStepPullLabel(s) {
 }
 
 /** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
- * and when it started. */
+ * and when it started, or, while none of its steps has, when it was added (#4602). */
 function planTitle(planId, steps) {
   const resumes = steps.find((s) => s.resumes)?.resumes;
   const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
   const start = steps[0].plan_run?.started_ms ?? steps[0].started_ms;
-  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(start)}`;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · ${workNotStarted(steps) ? "added" : "started"} ${stamp(start)}`;
+}
+
+/** Whether the work of `steps` (a plan's, or a task alone: [it]) is in Tasks' Not started
+ * (ui/task-groups.js, #4602): none of its steps has started, nor one of the runs it resumes. */
+function workNotStarted(steps) {
+  if (typeof taskGroupOf !== "function" || !steps.some((s) => s.status === "waiting" || s.status === "running")) return false;
+  const tasks = typeof state === "object" && state ? state.tasks ?? [] : [];
+  const all = [...steps];
+  const runs = new Set();
+  // The runs a resumed run resumes are read as they are added.
+  for (const { resumes } of all) {
+    if (!resumes || runs.has(resumes)) continue;
+    runs.add(resumes);
+    all.push(...tasks.filter((t) => t.run === resumes));
+  }
+  return taskGroupOf(steps, all) === "not-started";
+}
+
+/** What wait `w` of the plan of `steps` waits for, by name (#4602): a plan with its issue,
+ * "plan 4737 (#4476)", or "pull request #4600" or "issue #4476", as the work in `tasks` tells
+ * them apart. One nothing here tells apart stays "#4600", as the plan wrote it. */
+function planWaitName(w, steps, tasks) {
+  const plan = /^plan (\d+)$/i.exec(w.wait)?.[1];
+  if (plan) {
+    const its = tasks.filter((t) => t.plan === Number(plan));
+    const issue = its.find((s) => s.shape?.named_issue && s.issue)?.issue ?? its.find((s) => s.plan_issue)?.plan_issue;
+    if (!issue) return `plan ${plan}`;
+    return `plan ${plan} (${planText.isWorkItem(issue) ? "work item " : "#"}${issue.number})`;
+  }
+  const [, named, digits] = /^([^\s#]+)?#(\d+)$/.exec(w.wait) ?? [];
+  if (!digits) return w.wait;
+  const number = Number(digits);
+  const repoOf = (url) => /^https?:\/\/[^/]+\/(.+?)\/(?:issues|pull)\/\d+/.exec(url ?? "")?.[1].toLowerCase();
+  const repo = named?.toLowerCase() ?? repoOf(steps.find((s) => s.plan_issue)?.plan_issue.url)
+    ?? steps.find((s) => s.shape?.repo)?.shape.repo.toLowerCase();
+  const same = (ref) => ref?.number === number && (!repo || repoOf(ref.url) === repo);
+  const pull = w.work || new RegExp(`pull request (?:[^\\s#]+)?#${digits}\\b`, "i").test(w.text ?? "")
+    || (!named && steps.some((s) => s.paused?.overlaps?.some((o) => o.pull === number)))
+    || tasks.some((t) => same(planStepPull(t)));
+  if (pull) return `pull request ${w.wait}`;
+  return tasks.some((t) => same(t.issue) || same(t.plan_issue)) ? `issue ${w.wait}` : w.wait;
+}
+
+/** What step `s`, which hasn't started, waits for before it can: { at, what } when an hourly
+ * limit says when it frees a task, else { what }, such as "a free slot on w1" or "w1 to upgrade
+ * to v0.40.0"; null when its card has nothing to say of it. */
+function stepStartWait(s) {
+  const { phase, waiting, text = "" } = s.progress ?? {};
+  if (waiting === "signoff") return null;
+  if (s.status === "running" && phase === "queued" && !waiting) {
+    const peer = peerShown(s.peer ?? String(s.target ?? "").split(":")[0]);
+    const hold = reportedHold(s.progress);
+    if (!hold) return { what: `a free slot on ${peer}` };
+    const what = { memory: "memory", disk: "disk space", cpu: "the processors", check: "a free check slot", budget: "a free slot" }[hold.kind];
+    return { what: `${what} on ${peer}'s machine` };
+  }
+  const limit = /^waiting for ([^\s:]+'s hourly limit \(\d+ tasks\)): it frees one at (\d\d:\d\d)$/.exec(text);
+  if (limit) return { at: limit[2], what: limit[1] };
+  const turn = /^waiting for its turn: ([^(;]+)/.exec(text);
+  if (turn) return { what: `its turn, ${turn[1].trim()}` };
+  const what = /^(?:waiting|waits) for ([^:;(]+)/.exec(text)?.[1].trim();
+  return what ? { what } : null;
+}
+
+/** What a Not started plan of `steps` waits for, in one phrase (#4602): "Starts after plan 4737
+ * (#4476) and pull request #4600.", "Waits for a free slot on w1.", or "Starts at 23:41, when
+ * w1's hourly limit (20 tasks) frees one."; null once it started, or while nothing says. */
+function planStartsText(steps) {
+  if (!workNotStarted(steps)) return null;
+  const waits = steps.find((s) => s.paused?.waits)?.paused.waits ?? [];
+  const after = [...new Set(waits.map((w) => planWaitName(w, steps, state.tasks ?? [])))];
+  const own = steps.map(stepStartWait).filter(Boolean);
+  const rest = [...new Set(own.filter((w) => !w.at).map((w) => w.what))];
+  const times = [...new Set(own.filter((w) => w.at).map((w) => `at ${w.at}, when ${w.what} frees one`))];
+  const text = [
+    after.length ? `starts after ${resumeAnd(after)}` : null,
+    rest.length ? `waits for ${resumeAnd(rest)}` : null,
+    times.length ? `starts ${resumeAnd(times)}` : null,
+  ].filter(Boolean).join("; ");
+  return text ? `${text.charAt(0).toUpperCase()}${text.slice(1)}.` : null;
 }
 
 function cancellationLine(output) {
@@ -2344,7 +2431,7 @@ function planNode(planId, steps, plans = null) {
         const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
-        const stepPause = s.paused?.step;
+        const stepPause = going(s) ? s.paused?.step : null;
         // A step that goes on in a later run says where, and goes there (#2785).
         const goesOn = resumedIn != null ? `in plan ${resumedIn}` : null;
         const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, goesOn, review]
@@ -2419,7 +2506,9 @@ function planNode(planId, steps, plans = null) {
       }, icon(ICONS.stop), "Cancel plan") : null));
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
   // Closed, its steps are drawn as it opens (#3184), but while the find looks through them.
-  const stepList = () => el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended)));
+  const unstarted = workNotStarted(steps);
+  const starts = planStartsText(steps);
+  const stepList = () => el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended, unstarted)));
   let stepsDrawn = open || (typeof taskGroupsFindOn === "function" && taskGroupsFindOn());
   const details = el("details", { class: "plan-steps", open: open || undefined },
     el("summary", { text: `Steps (${steps.length})`, "data-focus": `plan-steps:${planId}` }), stepsDrawn ? stepList() : null);
@@ -2446,6 +2535,7 @@ function planNode(planId, steps, plans = null) {
     resumeParts.basis ?? null,
     stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.reason ?? stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
+    starts ? el("p", { class: "task-meta plan-starts" }, ...wholeWords(starts)) : null,
     ...(lead ? [] : active ? planWaitParts(planId, steps) : planWaitsOver(steps)),
     // What its owner can do while a step waits for the peer holding its branch (#4013), its
     // steps closed too: on a family's outer card, of its newest run.
@@ -3518,13 +3608,13 @@ function taskCardClock(steps) {
 }
 
 /** What plan `root`'s card says of the runs that its family builds on or that build on it, and
- * of those plans' state ("Continued in plan 91 · running", and whether Resume… asks first):
- * those change with other plans' tasks. */
+ * of those plans' state ("Continued in plan 91 · running", and whether Resume… asks first), and
+ * of what it starts after: those change with other plans' tasks. */
 function taskCardLinks(plans, root) {
   return JSON.stringify(planFamilyMembers(plans, root).map((id) => {
     const p = plans.get(id);
     const continued = typeof planFamilyContinued === "function" ? planFamilyContinued(p, plans).map((c) => c.text) : null;
-    return [p.buildsOn, p.continuedIn, continued, p.automatic, p.how];
+    return [p.buildsOn, p.continuedIn, continued, p.automatic, p.how, planStartsText(p.steps)];
   }));
 }
 

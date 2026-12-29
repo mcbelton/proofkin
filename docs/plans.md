@@ -1834,10 +1834,10 @@ while, for example during a release (#1125):
   `proofkin pr hold <number|url> --profile boss` (this needs the boss's web UI running). Add
   `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
   start it held. While held, the step keeps the pull request up to date and ready: conflicts,
-  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
-  you since 20:58. The boss merges it once the hold is released and CI is green.**, or that it
-  isn't ready yet and its progress says why. **Release hold…**
-  in that notice, **Release…** in Settings › Merging › Held pull requests, or
+  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Merge held: pull
+  request #1190 is ready to merge. Held by you since 20:58. The boss merges it once the hold is
+  released and CI is green.**, or, until then or while a sign-off holds it too, **Merge held:
+  waits for you once its pull request is ready.** **Release hold…** in that notice, **Release…** in Settings › Merging › Held pull requests, or
   `proofkin pr release <number|url> --profile boss` lets the boss merge it once ready,
   through the merge queue. In the web UI a release asks first (**Release the hold on #1190?
   The boss merges it as soon as it's ready: CI passed and sign-offs approved.**), and it

@@ -117,7 +117,7 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.doesNotMatch(ready.textContent, /merges it once it's green/);
   const [line] = held(ready);
   assert.equal(line.textContent,
-    "Merge held Ready, held by you since at 1000. The boss merges it once the hold is released and CI is green. "
+    "Merge held: pull request #7 is ready to merge. Held by you since at 1000. The boss merges it once the hold is released and CI is green. "
       + "The time it stays held doesn't count against the step's timeout.Release hold…");
   assert.equal(button(ready, "Hold merge"), undefined);
   const release = button(line, "Release hold…");
@@ -164,8 +164,13 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   // Held and not ready yet: it says so, and that once ready the time held doesn't count (#2607).
   const notReady = step({ paused: holdBy, progress: { phase: "pull_request", text: "fixing CI" } });
   assert.equal(held(card.taskNode(notReady, true))[0].textContent,
-    "Merge held Held by you since at 1000. Not ready yet (its progress says why); once ready, it waits until you "
-      + "release the hold, and the time it stays held doesn't count against the step's timeout.Release hold…");
+    "Merge held: waits for you once its pull request is ready. Held by you since at 1000. Its progress says what it "
+      + "waits for; once ready, the time it stays held doesn't count against the step's timeout.Release hold…");
+  // Nor is it due while a sign-off holds it too, which the server's state says (#4575).
+  const unsigned = card.taskNode(step({ paused: holdBy, state: "waiting" }), true);
+  assert.match(held(unsigned)[0].textContent, /^Merge held: waits for you once its pull request is ready\./);
+  assert.match(unsigned.textContent, /Waiting for a sign-off/);
+  assert.doesNotMatch(unsigned.textContent, /merge hold to be released/);
 
   // A refusal shows in the server's words.
   answer = async () => { throw new Error("step ship's merge is already held"); };

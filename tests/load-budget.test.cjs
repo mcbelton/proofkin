@@ -140,8 +140,8 @@ async function firstCardReads(first) {
   await scrollToCard($("#tasks-h").closest("section"));
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
-  assert.equal($('#task-list [data-group-toggle="ended"]').getAttribute("aria-expanded"), "true");
-  assert.ok($("#task-group-ended .task.done .task-details"), "Ended shows a done task on its first page");
+  assert.equal($('#task-list [data-group-toggle="done"]').getAttribute("aria-expanded"), "true");
+  assert.ok($("#task-group-done .task.done .task-details"), "Done shows a task on its first page");
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));
@@ -212,7 +212,7 @@ async function detailsOnOpen() {
   assert.equal($(selector).getAttribute("aria-expanded"), "true");
   assert.ok(shown().length > preview.length, "the Lead answer expands beyond its preview");
 
-  const task = $("#task-group-ended .task.done");
+  const task = $("#task-group-done .task.done");
   assert.equal(task.dataset.task, scale === "1" ? "354" : "2708");
   await openDetail(task.querySelector(".task-details summary"), `/api/tasks/${task.dataset.task}`);
   assert.ok(task.querySelector(".task-details .result")?.textContent, "the task shows its output");

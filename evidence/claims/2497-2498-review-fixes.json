@@ -21,7 +21,7 @@
     {
       "id": "TASK-GROUPS-REVEAL",
       "area": "web UI",
-      "claim": "A link to a card in Tasks (showStep, Resumed in plan N, a lead session's and a tracker item's plan links, through taskGroupsReveal in ui/task-groups.js, #2498) expands the groups that hold the card, Ended before today too, keeps them expanded in the browser's storage, and gives the card the focus, a run inside its family's card too. When the filters or the find hide the card, a note over the list says so (\"Task #3 is hidden by the filters or the find.\") with the focus on its Clear, and no toast says the card is gone; Clear clears the filters and the find, removes them from the address and focuses the card; the note goes once the card shows by itself. Only a card Tasks doesn't have is said to be gone (\"Plan 99 isn't in Tasks any more\"), or the link's own fallback runs.",
+      "claim": "A link to a card in Tasks (showStep, Resumed in plan N, a lead session's and a tracker item's plan links, through taskGroupsReveal in ui/task-groups.js, #2498) expands the group that holds the card, Ended before today too, keeps it expanded in the browser's storage, and gives the card the focus, a run inside its family's card too. When the filters or the find hide the card, a note over the list says so (\"Task #3 is hidden by the filters or the find.\") with the focus on its Clear, and no toast says the card is gone; Clear clears the filters and the find, removes them from the address and focuses the card; the note goes once the card shows by itself. Only a card Tasks doesn't have is said to be gone (\"Plan 99 isn't in Tasks any more\"), or the link's own fallback runs.",
       "tests": [
         "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
       ]

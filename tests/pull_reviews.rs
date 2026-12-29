@@ -2772,6 +2772,55 @@ fn an_unattended_pull_request_waits_for_signoffs_before_or_alongside_its_step_an
     );
 }
 
+/// Issue #4575: while a sign-off holds a held pull request's merge too, its step says so, so it
+/// isn't due for whoever holds it; once the sign-off is approved, only the hold is left.
+#[test]
+fn a_held_unattended_pull_request_names_the_signoff_it_waits_for_until_it_is_approved() {
+    with_fake_gh(
+        "a_held_unattended_pull_request_names_the_signoff_it_waits_for_until_it_is_approved",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.hold_merge("ship", "you"));
+            let run = f.unattended_plan_in(
+                &[
+                    "ship after impl pr @worker:app update=off comments=off ci=off",
+                    "along after impl approve @me Sign off alongside the pull request",
+                ],
+                RunContext {
+                    pauses: pauses.clone(),
+                    ..RunContext::default()
+                },
+            );
+            run.says(
+                "ready to merge once sign-off `along` is approved; merge held by you until \
+                 released",
+            )
+            .await;
+            let last = run.updates.lock().unwrap().last().unwrap().clone();
+            assert_eq!(last.waiting, Some(Waiting::Merge));
+            assert!(last.merge_signoff, "not due yet");
+            wait_for("the sign-off", || !f.boss.approvals().is_empty()).await;
+            let along = f.boss.approvals()[0].id;
+            f.boss
+                .answer_approval(along, true, "Merge it")
+                .await
+                .unwrap();
+            run.says("ready to merge; merge held by you: the boss merges it once")
+                .await;
+            let last = run.updates.lock().unwrap().last().unwrap().clone();
+            assert_eq!(last.waiting, Some(Waiting::Merge));
+            assert!(!last.merge_signoff, "only the hold is left");
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(pauses.release_merge("ship"));
+            let ship = run.finish().await;
+            assert!(matches!(ship, StepState::Done { .. }), "{ship:?}");
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 const REVIEW_THREADS_SOURCE: &str = r#"<external_content source="GitHub declined review threads">"#;
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
 const UPHOLD_REASON: &str = "The signed work already handles this.";
