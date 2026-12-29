@@ -3,7 +3,7 @@
     {
       "id": "BACKGROUND-COMMAND-KEEPS-EARLIER-READS-4447",
       "area": "plans",
-      "claim": "A command that ran in the background and failed keeps in its activity line the end of all its output (#4447): what the call that started it and every read of its shell said, also when the read that reports its exit code has no output. Output that a read says again is kept once, a token split between two reads is redacted, and at most 64 KB is held in memory between reads, cut at the start of a line.",
+      "claim": "A command that ran in the background and failed keeps in its activity line the end of all its output (#4447): what the call that started it and every read of its shell said, also when the read that reports its exit code has no output. Output that a read says again is kept once, a token split between two reads is redacted, and at most 64 KB is held in memory between reads.",
       "tests": [
         "lib::llm::copilot::a_background_command_that_fails_keeps_what_its_earlier_reads_said"
       ]

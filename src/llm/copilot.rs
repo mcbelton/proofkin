@@ -1064,14 +1064,87 @@ struct ActivityEvents {
 /// A command that runs on in the background.
 struct Background {
     command: String,
-    /// The end of what its shell's results said so far ([`joined_output`]). It is only in
-    /// memory and not redacted yet, as a secret can go on in the next read: the log redacts it.
-    output: String,
+    output: ReadOutput,
 }
 
-/// The most bytes a [`Background`] keeps of its output, and [`saved_end`] reads of one the CLI
-/// saved. Far more than a failed command's line keeps, so that what a cut leaves of a secret of
-/// several lines isn't in what the line keeps.
+/// The end of what the results of a background command's shell said so far, without terminal
+/// codes. It is only in memory and not redacted yet, as a secret can go on in the next read: the
+/// log redacts it.
+#[derive(Default)]
+struct ReadOutput {
+    text: String,
+    /// How many of the last line breaks in `text` only stand between two reads. A result doesn't
+    /// say whether its last line ended, so a secret can go on across them.
+    breaks: usize,
+}
+
+impl ReadOutput {
+    /// Adds what the next read said. It may say again all that the ones before it said, which is
+    /// then kept once.
+    fn add(&mut self, more: &str) {
+        let more = more.trim_end_matches(['\r', '\n']);
+        if more.trim().is_empty() {
+            return;
+        }
+        let code = crate::step_activity::started_code(&self.text)
+            .map(|at| self.text.split_off(at))
+            .unwrap_or_default();
+        let again = crate::step_activity::without_codes(more);
+        let whole = if self.text.is_empty() {
+            code.is_empty()
+        } else {
+            // A part of one line can be in the next read by chance, such as a secret's first
+            // letter.
+            again.starts_with(&self.text)
+                || (self.text.contains('\n') && again.contains(&self.text))
+        };
+        if whole {
+            self.text = again;
+            self.breaks = 0;
+        } else {
+            self.join(&code, more);
+        }
+        let kept = crate::redact::end_of(&self.text, OUTPUT_END);
+        if kept.end < self.text.len() {
+            self.breaks = 0;
+        }
+        self.text = self.text[kept].to_owned();
+    }
+
+    /// Adds `more` after the terminal `code` the text ended inside of, if it did: on a new line,
+    /// unless the code or a secret goes on in it. The reads that have a part of that secret are
+    /// then joined, for it to be redacted whole.
+    fn join(&mut self, code: &str, more: &str) {
+        let more = crate::step_activity::without_codes(&format!("{code}{more}"));
+        let first = more.split('\n').next().unwrap_or_default();
+        let mut joined = usize::from(!code.is_empty());
+        let mut line = first.to_owned();
+        for (n, part) in self.text.rsplit('\n').take(self.breaks + 1).enumerate() {
+            line.insert_str(0, part);
+            let secret = crate::redact::secret_across(&line, line.len() - first.len());
+            if secret.is_some_and(|start| start < part.len()) {
+                joined = n + 1;
+            }
+        }
+        if joined == 0 {
+            self.text.push('\n');
+        } else {
+            let parts = self.text.rsplit('\n').take(joined);
+            let len = parts.map(str::len).sum::<usize>() + joined - 1;
+            let parts = self.text.split_off(self.text.len() - len);
+            self.text.push_str(&parts.replace('\n', ""));
+        }
+        self.breaks = if more.contains('\n') {
+            0
+        } else {
+            self.breaks + 1 - joined
+        };
+        self.text.push_str(&more);
+    }
+}
+
+/// The most bytes a [`ReadOutput`] and [`saved_end`] keep of an output: far more than a failed
+/// command's line does, as what they keep isn't redacted yet.
 const OUTPUT_END: usize = 64 * 1024;
 
 /// The longest a command is in the attempt's log, in characters.
@@ -1192,35 +1265,6 @@ fn command_output(result: &str) -> &str {
     }
 }
 
-/// The output of a command in the background: what its `earlier` results said, then `more`. A
-/// read may say again all that the ones before it said, which is then kept once.
-fn joined_output(earlier: &str, more: &str) -> String {
-    let earlier = earlier.trim_end();
-    if more.trim().is_empty() {
-        return earlier.to_owned();
-    }
-    if more.contains(earlier) {
-        return more.to_owned();
-    }
-    // A secret that one read ends in and the next goes on with stays whole, to be redacted.
-    let redacted = |text: &str| crate::redact::redact(text).0;
-    let last = earlier.rsplit('\n').next().unwrap_or_default();
-    let first = more.split('\n').next().unwrap_or_default();
-    let split = redacted(&format!("{last}{first}")) != redacted(last) + &redacted(first);
-    format!("{earlier}{}{more}", if split { "" } else { "\n" })
-}
-
-/// The last [`OUTPUT_END`] bytes of `output`, from the start of a line, so that no part of a
-/// secret on the line that is cut stays.
-fn output_end(output: String) -> String {
-    if output.len() <= OUTPUT_END {
-        return output;
-    }
-    let end = &output[output.ceil_char_boundary(output.len() - OUTPUT_END)..];
-    end.split_once(['\n', '\r'])
-        .map_or_else(String::new, |(_, lines)| lines.to_owned())
-}
-
 /// What the command printed, by a shell tool's `result`, which `said` this to the model. Of an
 /// output too long for the model, `result` has only the start, so this is the end of the file
 /// the CLI saved it in: none when that can't be read, as the start isn't why a command failed.
@@ -1247,7 +1291,9 @@ fn saved_in(text: &str) -> Option<&str> {
 /// The end of the output that the CLI saved in `path`. A command can print the CLI's note too,
 /// so only a file named as the CLI's, in the temp folder it shares with Proofkin, is read.
 fn saved_end(path: &str) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read;
+    /// How many bytes of it are read at once: more than [`OUTPUT_END`].
+    const SAVED_PART: u64 = 1024 * 1024;
     let name = Path::new(path.trim()).file_name()?.to_str()?;
     if !name.contains("-copilot-tool-output-") {
         return None;
@@ -1258,13 +1304,23 @@ fn saved_end(path: &str) -> Option<String> {
         return None;
     }
     let mut file = std::fs::File::open(&path).ok()?;
-    // One byte more than is kept, so that output_end drops the line this starts in.
-    let most = OUTPUT_END as u64 + 1;
-    file.seek(SeekFrom::Start(found.len().saturating_sub(most)))
-        .ok()?;
-    let mut end = Vec::new();
-    file.take(most).read_to_end(&mut end).ok()?;
-    Some(output_end(String::from_utf8_lossy(&end).into_owned()))
+    // All of it is read, as a private key can start long before the end. The first part is the
+    // short one, so that no character in the end that is kept is split between two parts.
+    let mut left = found.len();
+    let mut end = String::new();
+    while left > 0 {
+        let part = match left % SAVED_PART {
+            0 => SAVED_PART,
+            short => short,
+        };
+        let mut bytes = Vec::new();
+        file.by_ref().take(part).read_to_end(&mut bytes).ok()?;
+        end.push_str(&String::from_utf8_lossy(&bytes));
+        end = crate::step_activity::without_codes(&end);
+        end = end[crate::redact::end_of(&end, OUTPUT_END)].to_owned();
+        left -= part;
+    }
+    Some(end)
 }
 
 /// Logs how `command` ended in the attempt's log: by its exit code when it says one. When it
@@ -1421,8 +1477,9 @@ impl ActivityEvents {
                         && success != Some(false)
                         && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
                     {
-                        let output = shell_output(&data["result"], said.unwrap_or_default());
-                        let output = output_end(output.unwrap_or_default());
+                        let said = shell_output(&data["result"], said.unwrap_or_default());
+                        let mut output = ReadOutput::default();
+                        output.add(&said.unwrap_or_default());
                         self.shells
                             .insert(shell.to_owned(), Background { command, output });
                     } else {
@@ -1440,16 +1497,17 @@ impl ActivityEvents {
                     {
                         let code = said.and_then(exit_code);
                         // After output that can't be read, the earlier one isn't the end.
-                        let joined = shell_output(&data["result"], said.unwrap_or_default())
-                            .map_or_else(String::new, |more| joined_output(output, &more));
+                        match shell_output(&data["result"], said.unwrap_or_default()) {
+                            Some(more) => output.add(&more),
+                            None => *output = ReadOutput::default(),
+                        }
                         if code.is_some() {
                             let ok = code == Some(0);
-                            command_ended(activity, command, ok, code, Some(joined));
+                            let said = std::mem::take(&mut output.text);
+                            command_ended(activity, command, ok, code, Some(said));
                         } else if stop {
                             let text = format!("ran `{}`: stopped", logged_command(command));
                             activity.log(EventKind::Command, None, &text);
-                        } else {
-                            *output = output_end(joined);
                         }
                         if code.is_some() || stop {
                             self.shells.remove(&shell);
@@ -2921,37 +2979,50 @@ mod tests {
         );
     }
 
+    /// The output that the line of a command keeps which ran in the background and failed, when
+    /// the call that started it and then each read of its shell said `results`.
+    fn background_output(results: &[&str]) -> String {
+        use crate::step_activity::AttemptLog;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let log = AttemptLog::new(None, Some(1));
+        let activity = ActivityReporter::logging(log.clone());
+        let mut events = ActivityEvents::default();
+        for (n, said) in results.iter().enumerate() {
+            let tool = if n == 0 { "bash" } else { "read_bash" };
+            let arguments = json!({"command": "cargo build", "shellId": "b"});
+            let start = json!({"toolCallId": "c", "toolName": tool, "arguments": arguments});
+            events.note(&activity, &workspace, "tool.execution_start", &start);
+            let how = if n + 1 == results.len() {
+                "completed with exit code 2"
+            } else {
+                "is still running"
+            };
+            let said = format!("{said}\n<shellId: b {how}>");
+            let end = json!({"toolCallId": "c", "success": true, "result": {"content": said}});
+            events.note(&activity, &workspace, "tool.execution_complete", &end);
+        }
+        let lines = log.snapshot().lines;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].failure.exit_code, Some(2));
+        lines[0].failure.output.clone().unwrap_or_default()
+    }
+
+    /// The output that the line of a failed command keeps when the CLI saved it, `text`, in a
+    /// file.
+    fn long_output(text: &str) -> Value {
+        let (_file, preview) = saved_output(text);
+        let said = format!("{preview}\n<exited with exit code 1>");
+        let end = json!({"success": true, "result": {"content": said}});
+        shell_line("cargo test", end)["output"].clone()
+    }
+
     /// Issue #4447: a failed background command keeps the end of all its output, not only of the
     /// read that says how it ended, which may have none. What a read says again is kept once, and
     /// a secret that goes on in the next read is redacted.
     #[test]
     fn a_background_command_that_fails_keeps_what_its_earlier_reads_said() {
-        use crate::step_activity::AttemptLog;
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let output = |results: &[&str]| {
-            let log = AttemptLog::new(None, Some(1));
-            let activity = ActivityReporter::logging(log.clone());
-            let mut events = ActivityEvents::default();
-            for (n, said) in results.iter().enumerate() {
-                let tool = if n == 0 { "bash" } else { "read_bash" };
-                let arguments = json!({"command": "cargo build", "shellId": "b"});
-                let start = json!({"toolCallId": "c", "toolName": tool, "arguments": arguments});
-                events.note(&activity, &workspace, "tool.execution_start", &start);
-                let how = if n + 1 == results.len() {
-                    "completed with exit code 2"
-                } else {
-                    "is still running"
-                };
-                let said = format!("{said}\n<shellId: b {how}>");
-                let end = json!({"toolCallId": "c", "success": true, "result": {"content": said}});
-                events.note(&activity, &workspace, "tool.execution_complete", &end);
-            }
-            let lines = log.snapshot().lines;
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert_eq!(lines[0].failure.exit_code, Some(2));
-            lines[0].failure.output.clone().unwrap_or_default()
-        };
+        let output = background_output;
         let all = "Compiling x\nerror[E0425]";
         assert_eq!(output(&["Compiling x", "error[E0425]", ""]), all);
         assert_eq!(output(&["", "Compiling x", "", all]), all);
@@ -2966,14 +3037,15 @@ mod tests {
             "token [REDACTED:github-token]\nfailed"
         );
 
-        // What it keeps between reads is bounded, and starts with a whole line.
+        // What it keeps between reads is bounded.
         let long: Vec<String> = (0..20_000).map(|n| format!("line {n}")).collect();
         let whole = long.join("\n");
         assert_eq!(output(&["", &whole, ""]), long[19_970..].join("\n"));
-        let kept = output_end(whole.clone());
-        assert!(kept.len() <= OUTPUT_END);
-        assert!(whole.ends_with(&format!("\n{kept}")));
-        assert_eq!(output_end("x".repeat(OUTPUT_END + 1)), "");
+        let mut kept = ReadOutput::default();
+        kept.add(&whole);
+        kept.add("the end");
+        assert_eq!(kept.text.len(), OUTPUT_END);
+        assert!(format!("{whole}\nthe end").ends_with(&kept.text));
 
         // A read too long for the model has its end in the file the CLI saved it in. When that
         // can't be read, what came before it isn't the end of the output.
@@ -2983,6 +3055,78 @@ mod tests {
         assert_eq!(output(&["Compiling x", &preview]), last);
         drop(file);
         assert_eq!(output(&["Compiling x", &preview, ""]), "");
+    }
+
+    /// Issue #4447: a secret in any number of reads is redacted, also when a terminal color code,
+    /// whole or itself split, comes right before it; other reads stay on lines of their own.
+    #[test]
+    fn a_secret_split_between_any_number_of_reads_is_redacted() {
+        let (ten, twenty) = ("a1B2c3D4e5", "a1B2c3D4e5a1B2c3D4e5");
+        let start = format!("ghp_{ten}");
+        let redacted = "[REDACTED:github-token]";
+        let ended = format!("{twenty}\nfailed");
+        assert_eq!(
+            background_output(&["", &format!("token {start}"), ten, &ended, ""]),
+            format!("token {redacted}\nfailed")
+        );
+        // The read before it doesn't hide where it starts, nor the one after it where it ends.
+        assert_eq!(
+            background_output(&["Compiling", &start, ten, &ended]),
+            format!("Compiling\n{redacted}\nfailed")
+        );
+        let npm = format!("npm_{ten}");
+        let rest = format!("{twenty}a1B2c3");
+        assert_eq!(
+            background_output(&["Compiling", &npm, &rest, "failed"]),
+            "Compiling\n[REDACTED:npm-token]\nfailed"
+        );
+        // Its first letter alone is in the next read by chance.
+        assert_eq!(
+            background_output(&["g", &format!("hp_{twenty}g"), &ended]),
+            format!("{redacted}\nfailed")
+        );
+        let token = format!("{twenty}{twenty}");
+        for (first, next) in [
+            (format!("\u{1b}[33mghp_{ten}"), format!("{twenty}\u{1b}[0m")),
+            ("\u{1b}[3".to_owned(), format!("3mghp_{token}\u{1b}[0m")),
+        ] {
+            assert_eq!(background_output(&["", &first, &next, ""]), redacted);
+        }
+    }
+
+    /// Issue #4447: a private key longer than what is kept of an output before it is redacted is
+    /// redacted, whether it ended or not, in reads and in the file the CLI saved an output in.
+    #[test]
+    fn a_private_key_longer_than_the_kept_output_is_redacted() {
+        let body = "a1B2c3D4\n".repeat(OUTPUT_END / 4);
+        let open = format!("Compiling\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n{body}");
+        let rest = "-----END PGP PRIVATE KEY BLOCK-----\nfailed";
+        let key = format!("{open}{rest}");
+        let redacted = "[REDACTED:private-key]";
+        assert_eq!(background_output(&["", &key, ""]), "\nfailed");
+        assert_eq!(background_output(&["", &open, ""]), redacted);
+        assert_eq!(background_output(&["", &open, &body, "a1B2"]), redacted);
+        assert_eq!(background_output(&[&open, &body, rest]), "\nfailed");
+
+        assert_eq!(long_output(&key), "\nfailed");
+        assert_eq!(long_output(&open), redacted);
+        // One that starts more than a part of the file before its end.
+        assert_eq!(long_output(&format!("{open}{}", body.repeat(10))), redacted);
+    }
+
+    /// Issue #4447: a last line longer than what is kept of an output before it is redacted keeps
+    /// its end, with no part of a secret that the cut falls in.
+    #[test]
+    fn a_failed_command_whose_last_line_is_very_long_keeps_its_end() {
+        let line = format!("{{{}}}", "\"é\":1,".repeat(OUTPUT_END / 4));
+        let from = line.ceil_char_boundary(line.len() - 4096);
+        assert_eq!(background_output(&["", &line, ""]), line[from..]);
+        assert_eq!(long_output(&line), line[from..]);
+
+        let secret = format!("ghp_{}", "a1B2".repeat(10));
+        let cut = format!("{secret} {}", "x".repeat(OUTPUT_END - 20));
+        let kept = crate::redact::end_of(&cut, OUTPUT_END);
+        assert_eq!(cut[kept], cut[secret.len()..]);
     }
 
     /// Issue #4447: a shell call that failed or was refused keeps the tool's error, whether or

@@ -106,15 +106,30 @@ impl Failure {
     }
 }
 
+static CODES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+        .expect("valid regex")
+});
+
+/// Where the terminal code that `text` ends inside of starts, if it does.
+pub(crate) fn started_code(text: &str) -> Option<usize> {
+    static STARTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[ -/]*)\z").expect("valid regex")
+    });
+    STARTED.find(text).map(|code| code.start())
+}
+
+/// `text` without its terminal codes, but for one it ends inside of: what comes next ends it.
+pub(crate) fn without_codes(text: &str) -> String {
+    let (whole, started) = text.split_at(started_code(text).unwrap_or(text.len()));
+    format!("{}{started}", CODES.replace_all(whole, ""))
+}
+
 /// `text` with its lines kept, without terminal codes or other control characters, redacted.
 /// The codes go first: one right before a secret would hide where the secret starts. The other
 /// control characters go once it is redacted, as one can be all that ends a secret (the NUL
 /// between two variables of `/proc/self/environ`), and it is redacted again without them.
 fn readable(text: &str) -> String {
-    static CODES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
-            .expect("valid regex")
-    });
     let text = crate::redact::redact(&CODES.replace_all(text, "")).0;
     let text: String = text
         .replace("\r\n", "\n")
