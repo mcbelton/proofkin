@@ -17101,6 +17101,7 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::ChatAction(_)
             | AuditRecord::PlanPriority(_)
             | AuditRecord::PlanWait(_)
+            | AuditRecord::PlanPause(_)
             | AuditRecord::ChatToolAction(_)
             | AuditRecord::PeerName(_)
             | AuditRecord::FixMain(_)

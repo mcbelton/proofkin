@@ -1844,6 +1844,7 @@ mod tests {
             by: "you".into(),
             at: 1_765_000_000,
             from: Some(MergeHoldFrom::Lead),
+            place: None,
         };
         earlier.holds = Some(crate::plan::RunHolds {
             steps: [("ok".to_owned(), held.clone())].into(),
@@ -1905,6 +1906,7 @@ mod tests {
             by: "you".into(),
             at: 1_765_000_000,
             from: None,
+            place: None,
         };
         earlier.holds = Some(crate::plan::RunHolds {
             steps: [("ok".to_owned(), held)].into(),
@@ -1929,6 +1931,7 @@ mod tests {
             Some(crate::ui::PauseView {
                 by: "you".into(),
                 at_ms: 1_765_000_000_000,
+                from: None,
             })
         );
         f.agent.shutdown().await;

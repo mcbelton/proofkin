@@ -384,8 +384,9 @@ pub(super) async fn carry_out(
             (Some(*plan), done)
         }
         Upkeep::Pause { plan, step, resume } => {
-            let changed =
-                crate::ui::plan_controls::pause_plan(s, *plan, Some(step), *resume, &origin.by());
+            use crate::ui::plan_controls::{PauseCaller, pause_plan};
+            let caller = PauseCaller::lead(origin.by());
+            let changed = pause_plan(s, *plan, Some(step), *resume, &caller);
             let did = if *resume { "resumed" } else { "paused" };
             let done = changed.map_err(refusal).map(|message| Done {
                 text: format!("{did} step {step} of plan {plan}"),
@@ -1001,6 +1002,36 @@ mod tests {
         ];
         assert_eq!(f.feed(), lines);
         assert_eq!(audited(&f), lines);
+        // And one line for each as any pause has (#4359), from the session.
+        let pauses = [
+            format!(
+                "Paused step build of plan 5 (from {lead}): it doesn't run until you resume it."
+            ),
+            format!("Resumed step build of plan 5 (from {lead}): it can run again."),
+        ];
+        let log = crate::audit::AuditLog::read_records(&s.info.profile.audit_path(), 100);
+        let logged: Vec<String> = log
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                crate::audit::AuditRecord::PlanPause(record) => {
+                    assert_eq!(record.from, crate::audit::PlanActionFrom::Lead);
+                    Some(record.text())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(logged, pauses);
+        let said: Vec<String> = s
+            .feed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| text.starts_with("Paused ") || text.starts_with("Resumed "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(said, pauses);
         assert!(f.audit().iter().all(|entry| entry.task_id == 5));
         let link = "#plan-5".to_owned();
         assert_eq!(

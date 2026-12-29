@@ -2463,6 +2463,7 @@ mod tests {
             by: "alice".into(),
             at: 1,
             from: None,
+            place: None,
         });
         frozen.save().unwrap();
         assert_eq!(look("ready", now + 2).await.approved.as_ref(), Some(&head));
