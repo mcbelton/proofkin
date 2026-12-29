@@ -234,6 +234,7 @@ function lead() {
   for (const [tag, id] of [["p", "develop-project-note"], ["button", "develop-project-use"]]) {
     body.append(sandbox.el(tag, { id }));
   }
+  sandbox.github = { repos: [] };
   const picked = (repo) => {
     sandbox.state.projects = [{ name: "solo", repos: [repo] }];
     folder.value = "notes";
